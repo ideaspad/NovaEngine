@@ -1556,4 +1556,982 @@ inline uint64_t RunSuite13() noexcept {
     return fp;
 }
 
+// ---- WSTACK-22: Cross-Scene Window Lifecycle Policies & Stale Epoch Ticket Invalidation ----
+inline uint64_t RunSuite22() noexcept {
+    const char* kSuite = "WSTACK-22";
+    const uint64_t failBefore = g_failures;
+    uint64_t fp = kFnvOffset;
+
+    HeapAllocator heap{};
+    {
+        const AllocatorContext alloc = MakeAllocatorContext(heap);
+        RhiFixture fx;
+        CHECK(kSuite, fx.Init(alloc));
+
+        UiSystem ui;
+        UiSystemConfig uiCfg{};
+        uiCfg.allocator = alloc;
+        uiCfg.device = fx.device.Get();
+        uiCfg.graphics2D = &fx.g2d;
+        uiCfg.meshSubmitMode = UiMeshSubmitMode::CpuTransformed;
+        CHECK(kSuite, ui.Initialize(uiCfg).IsOk());
+        RegisterBaseVirtualFiles(kSuite, ui);
+
+        const UiContextHandle ctx = ui.CreateContext(StringView("ws22_ctx"), 1280, 720, 1.0f).Value();
+        RegisterGameDataModel(kSuite, ui, ctx);
+        CHECK(kSuite, ui.SetDispatchContext(ctx, 1u, 1u, 100u).IsOk());
+
+        BridgeCallbackLog cbLog{};
+        UiWindowStack stack;
+        UiWindowStackConfig sCfg{};
+        sCfg.allocator = alloc;
+        sCfg.uiSystem = &ui;
+        sCfg.context = ctx;
+        sCfg.callbacks = MakeBridgeCallbacks(cbLog);
+        CHECK(kSuite, stack.Initialize(sCfg).IsOk());
+
+        // Initial scene state & negative argument guards.
+        CHECK(kSuite, !stack.IsInSceneTransition());
+        CHECK(kSuite, stack.CurrentSceneEpoch() == 0u);
+        CHECK(kSuite, stack.OnSceneTransitionBegin(0u).Code() == ErrorCode::InvalidArgument);
+        CHECK(kSuite, stack.OnSceneTransitionComplete(1u).Code() == ErrorCode::InvalidState);
+
+        // Layer 0: Persistent HUD across scenes.
+        UiWindowDesc hudDesc = MakeHudDesc();
+        hudDesc.isHudLayer = true;
+        hudDesc.sceneTransitionPolicy = UiSceneTransitionPolicy::PersistAcrossScene;
+        CHECK(kSuite, stack.PushWindow(hudDesc).IsOk());
+
+        // Layer 1: HideAndRestoreOnScene Inventory (with custom saved focus & scroll).
+        static const char* kScrollInvRml =
+            "<rml><head><link type=\"text/rcss\" href=\"theme_en.rcss\"/></head>"
+            "<body><div class=\"inv-panel\" style=\"overflow-y: auto;\" data-model=\"game_ui\">"
+            "<div id=\"inv_title\" class=\"title\">Inventory</div>"
+            "<div id=\"inv_scroll\" style=\"display: block; width: 320px; height: 120px; overflow-y: auto;\">"
+            "<button id=\"slot_sword\" data-event-click=\"inv_use(102)\">Iron Sword</button>"
+            "<button id=\"slot_potion\" data-event-click=\"inv_use(202)\">Health Potion</button>"
+            "<button id=\"slot_shield\" data-event-click=\"inv_use(302)\">Oak Shield</button>"
+            "<div style=\"display: block; height: 260px;\">Spacer</div>"
+            "</div></div></body></rml>";
+        UiWindowDesc invDesc = MakeInventoryDesc();
+        invDesc.isInlineRml = true;
+        invDesc.rmlContent = StringView(kScrollInvRml);
+        invDesc.sceneTransitionPolicy = UiSceneTransitionPolicy::HideAndRestoreOnScene;
+        CHECK(kSuite, stack.PushWindow(invDesc).IsOk());
+        CHECK(kSuite, ui.UpdateContext(ctx).IsOk());
+        CHECK(kSuite, stack.FocusWindowElement(StringView("inventory"), StringView("slot_potion")).IsOk());
+        CHECK(kSuite, stack.SetWindowElementScroll(StringView("inventory"), StringView("inv_scroll"), 0.0f, 36.0f).IsOk());
+
+        // Layer 2: CloseOnSceneChange ItemDetail.
+        UiWindowDesc detailDesc = MakeDetailDesc();
+        detailDesc.sceneTransitionPolicy = UiSceneTransitionPolicy::CloseOnSceneChange;
+        CHECK(kSuite, stack.PushWindow(detailDesc).IsOk());
+
+        // Layer 3: CloseOnSceneChange Closing window (async close ticket from epoch 0).
+        UiWindowDesc closingWinDesc = MakeDetailDesc();
+        closingWinDesc.windowId = StringView("scene_closing_win");
+        closingWinDesc.sceneTransitionPolicy = UiSceneTransitionPolicy::CloseOnSceneChange;
+        CHECK(kSuite, stack.PushWindow(closingWinDesc).IsOk());
+        const Result<UiWindowCloseTicket> staleCloseRes = stack.BeginCloseWindow(StringView("scene_closing_win"));
+        CHECK(kSuite, staleCloseRes.IsOk() && staleCloseRes.Value().sceneEpoch == 0u);
+        const UiWindowCloseTicket staleCloseTicket = staleCloseRes.Value();
+
+        // Layer 4: HideAndRestoreOnScene Modal ConfirmDialog.
+        UiWindowDesc confirmDesc = MakeConfirmDesc(true, false);
+        confirmDesc.sceneTransitionPolicy = UiSceneTransitionPolicy::HideAndRestoreOnScene;
+        CHECK(kSuite, stack.PushWindow(confirmDesc).IsOk());
+        CHECK(kSuite, ui.UpdateContext(ctx).IsOk());
+        CHECK(kSuite, stack.HasActiveModalBarrier());
+        CHECK(kSuite, stack.GetFocusedWindowId() == StringView("confirm_dialog"));
+        CHECK(kSuite, stack.GetFocusedElementId() == StringView("btn_confirm"));
+
+        // Async Preparing tickets created in epoch 0: one CloseOnSceneChange, one PersistAcrossScene.
+        UiWindowDesc prepCloseDesc = MakeDetailDesc();
+        prepCloseDesc.windowId = StringView("prep_close_win");
+        prepCloseDesc.sceneTransitionPolicy = UiSceneTransitionPolicy::CloseOnSceneChange;
+        const Result<UiWindowPrepareTicket> prepCloseRes = stack.BeginPushWindow(prepCloseDesc, true);
+        CHECK(kSuite, prepCloseRes.IsOk() && prepCloseRes.Value().sceneEpoch == 0u);
+        const UiWindowPrepareTicket prepCloseTicket = prepCloseRes.Value();
+
+        UiWindowDesc prepPersistDesc = MakeDetailDesc();
+        prepPersistDesc.windowId = StringView("prep_persist_win");
+        prepPersistDesc.sceneTransitionPolicy = UiSceneTransitionPolicy::PersistAcrossScene;
+        const Result<UiWindowPrepareTicket> prepPersistRes = stack.BeginPushWindow(prepPersistDesc, true);
+        CHECK(kSuite, prepPersistRes.IsOk() && prepPersistRes.Value().sceneEpoch == 0u);
+        const UiWindowPrepareTicket prepPersistTicket = prepPersistRes.Value();
+
+        // Start active press capture on confirm_dialog before scene transition.
+        const UiRectI confRect =
+            stack.GetWindowElementRect(StringView("confirm_dialog"), StringView("btn_confirm")).Value();
+        CHECK(kSuite, stack.ProcessPointerDown(1u, confRect.CenterX(), confRect.CenterY(), 1u).Value().captureStarted);
+        CHECK(kSuite, stack.IsPointerCaptureActive());
+        const uint32_t cancelAllBefore = cbLog.cancelAllCalls;
+
+        // Drain earlier invalidations so we can observe WindowClosed invalidations from scene transition.
+        FixedArray<UiTextureInvalidationEvent, 8> invEvents{};
+        (void)stack.DrainTextureInvalidations(invEvents.AsSpan());
+
+        // ---- Begin Scene Transition to Epoch 1 ----
+        CHECK(kSuite, stack.OnSceneTransitionBegin(1u).IsOk());
+        CHECK(kSuite, stack.IsInSceneTransition());
+        CHECK(kSuite, stack.CurrentSceneEpoch() == 0u);
+        CHECK(kSuite, !stack.IsPointerCaptureActive());
+        CHECK(kSuite, cbLog.cancelAllCalls == cancelAllBefore + 1u);
+
+        // CloseOnSceneChange windows closed cleanly & emitted WindowClosed texture invalidations.
+        CHECK(kSuite, !stack.IsWindowAlive(StringView("item_detail")));
+        CHECK(kSuite, !stack.IsWindowAlive(StringView("scene_closing_win")));
+        CHECK(kSuite, stack.GetWindowState(StringView("prep_close_win")) == UiWindowState::Idle);
+        const size_t closedInvCount = stack.DrainTextureInvalidations(invEvents.AsSpan());
+        CHECK(kSuite, closedInvCount == 2u);
+        CHECK(kSuite, invEvents[0].reason == UiTextureInvalidationReason::WindowClosed);
+        CHECK(kSuite, invEvents[1].reason == UiTextureInvalidationReason::WindowClosed);
+
+        // HideAndRestoreOnScene windows hidden during transition, modal barrier lifted!
+        CHECK(kSuite, stack.IsWindowAlive(StringView("inventory")));
+        CHECK(kSuite, !stack.IsWindowVisible(StringView("inventory")));
+        CHECK(kSuite, stack.IsWindowAlive(StringView("confirm_dialog")));
+        CHECK(kSuite, !stack.IsWindowVisible(StringView("confirm_dialog")));
+        CHECK(kSuite, !stack.HasActiveModalBarrier());
+        UiWindowInfo invInfo{};
+        UiWindowInfo confInfo{};
+        CHECK(kSuite, stack.GetWindowInfo(StringView("inventory"), invInfo).IsOk());
+        CHECK(kSuite, stack.GetWindowInfo(StringView("confirm_dialog"), confInfo).IsOk());
+        CHECK(kSuite, invInfo.hiddenBySceneTransition && !invInfo.acceptingActions &&
+                          invInfo.sceneTransitionPolicy == UiSceneTransitionPolicy::HideAndRestoreOnScene);
+        CHECK(kSuite, confInfo.hiddenBySceneTransition && !confInfo.acceptingActions);
+        CHECK(kSuite, stack.FocusWindowElement(StringView("confirm_dialog"), StringView("btn_confirm")).Code() ==
+                          ErrorCode::InvalidState);
+
+        // PersistAcrossScene HUD stays visible, active, and receives clicks during transition!
+        CHECK(kSuite, stack.IsWindowAlive(StringView("hud")));
+        CHECK(kSuite, stack.IsWindowVisible(StringView("hud")));
+        CHECK(kSuite, stack.GetFocusedWindowId() == StringView("hud"));
+        const UiRectI skillRect = stack.GetWindowElementRect(StringView("hud"), StringView("btn_skill")).Value();
+        CHECK(kSuite, ui.BeginStep(ctx, 2u).IsOk());
+        const Result<UiInputRouteResult> hudClick =
+            stack.ProcessPointerClick(skillRect.CenterX(), skillRect.CenterY(), 2u);
+        CHECK(kSuite, hudClick.IsOk() && hudClick.Value().triggeredClick &&
+                          hudClick.Value().hitWindowId.Equals(StringView("hud")));
+        FixedArray<UiActionEvent, 8> drained{};
+        CHECK(kSuite, ui.DrainActionEvents(ctx, drained.AsSpan()) == 1u);
+        CHECK(kSuite, drained[0].actionId == 101u);
+
+        // Stale async prepare & close tickets from old scene epoch rejected with StaleLease!
+        CHECK(kSuite, stack.CompletePushWindow(prepCloseTicket).Code() == ErrorCode::StaleLease);
+        CHECK(kSuite, stack.CancelPreparingWindow(prepCloseTicket).Code() == ErrorCode::StaleLease);
+        CHECK(kSuite, stack.CompleteCloseWindow(staleCloseTicket).Code() == ErrorCode::StaleLease);
+        CHECK(kSuite, stack.GetStats().sceneStaleTicketsRejected >= 3u);
+
+        // PersistAcrossScene preparing window completes cleanly across scene transition!
+        CHECK(kSuite, stack.CompletePushWindow(prepPersistTicket).IsOk());
+        CHECK(kSuite, stack.IsWindowAlive(StringView("prep_persist_win")));
+        CHECK(kSuite, stack.IsWindowVisible(StringView("prep_persist_win")));
+        CHECK(kSuite, stack.CloseWindow(StringView("prep_persist_win")).IsOk());
+
+        // Idempotent repeat OnSceneTransitionBegin(1u) & wrong complete epoch guard.
+        const uint64_t beginsBeforeRepeat = stack.GetStats().sceneTransitionBegins;
+        CHECK(kSuite, stack.OnSceneTransitionBegin(1u).IsOk());
+        CHECK(kSuite, stack.GetStats().sceneTransitionBegins == beginsBeforeRepeat);
+        CHECK(kSuite, stack.OnSceneTransitionComplete(99u).Code() == ErrorCode::StaleLease);
+        CHECK(kSuite, stack.IsInSceneTransition());
+
+        // ---- Complete Scene Transition to Epoch 1 ----
+        CHECK(kSuite, stack.OnSceneTransitionComplete(1u).IsOk());
+        CHECK(kSuite, !stack.IsInSceneTransition());
+        CHECK(kSuite, stack.CurrentSceneEpoch() == 1u);
+
+        // HideAndRestoreOnScene windows restored with modal barrier & deterministic focus stack!
+        CHECK(kSuite, stack.IsWindowVisible(StringView("inventory")));
+        CHECK(kSuite, stack.IsWindowVisible(StringView("confirm_dialog")));
+        CHECK(kSuite, stack.HasActiveModalBarrier());
+        CHECK(kSuite, cbLog.lastModalActive);
+        CHECK(kSuite, stack.GetFocusedWindowId() == StringView("confirm_dialog"));
+        CHECK(kSuite, stack.GetFocusedElementId() == StringView("btn_confirm"));
+        CHECK(kSuite, stack.GetWindowInfo(StringView("confirm_dialog"), confInfo).IsOk());
+        CHECK(kSuite, !confInfo.hiddenBySceneTransition && confInfo.acceptingActions);
+
+        // Modal barrier blocks clicks on HUD again after restore!
+        CHECK(kSuite, ui.BeginStep(ctx, 3u).IsOk());
+        const Result<UiInputRouteResult> blockedHud =
+            stack.ProcessPointerClick(skillRect.CenterX(), skillRect.CenterY(), 3u);
+        CHECK(kSuite, blockedHud.IsOk() && blockedHud.Value().blockedByModal && !blockedHud.Value().triggeredClick);
+        CHECK(kSuite, ui.PendingActionEvents(ctx).IsEmpty());
+
+        // Pop confirm_dialog -> focus stack deterministically restores inventory #slot_potion & scroll!
+        CHECK(kSuite, stack.PopWindow().IsOk());
+        CHECK(kSuite, !stack.HasActiveModalBarrier());
+        CHECK(kSuite, stack.GetFocusedWindowId() == StringView("inventory"));
+        CHECK(kSuite, stack.GetFocusedElementId() == StringView("slot_potion"));
+        float sl = 0.0f;
+        float st = 0.0f;
+        CHECK(kSuite, stack.GetWindowElementScroll(StringView("inventory"), StringView("inv_scroll"), sl, st).IsOk());
+        CHECK(kSuite, st >= 1.0f);
+
+        // Backward epoch rejected; superseded transition epoch 2 -> 3 commits cleanly!
+        CHECK(kSuite, stack.OnSceneTransitionBegin(1u).Code() == ErrorCode::StaleLease);
+        CHECK(kSuite, stack.OnSceneTransitionBegin(2u).IsOk());
+        CHECK(kSuite, stack.OnSceneTransitionBegin(3u).IsOk());
+        CHECK(kSuite, stack.OnSceneTransitionComplete(2u).Code() == ErrorCode::StaleLease);
+        CHECK(kSuite, stack.OnSceneTransitionComplete(3u).IsOk());
+        CHECK(kSuite, stack.CurrentSceneEpoch() == 3u && !stack.IsInSceneTransition());
+
+        const UiWindowStackStats stats = stack.GetStats();
+        CHECK(kSuite, stats.sceneTransitionBegins == 3u);
+        CHECK(kSuite, stats.sceneTransitionCompletes == 2u);
+        CHECK(kSuite, stats.sceneClosedWindowCount >= 3u);
+        CHECK(kSuite, stats.sceneHiddenWindowCount >= 2u);
+        CHECK(kSuite, stats.sceneRestoredWindowCount >= 2u);
+        fp = FoldU64(fp, stats.sceneTransitionBegins);
+        fp = FoldU64(fp, stats.sceneTransitionCompletes);
+        fp = FoldU64(fp, stats.sceneClosedWindowCount);
+        fp = FoldU64(fp, stats.sceneHiddenWindowCount);
+        fp = FoldU64(fp, stats.sceneRestoredWindowCount);
+        fp = FoldU64(fp, stats.sceneStaleTicketsRejected);
+
+        stack.ClearAll();
+        CHECK(kSuite, stack.GetLiveRmlDocumentCount() == 0u);
+        stack.Shutdown();
+        CHECK(kSuite, ui.DestroyContext(ctx).IsOk());
+        ui.Shutdown();
+    }
+    VerifyZeroLeaks(kSuite, heap);
+
+    if (g_failures == failBefore) {
+        ++g_passedSuites;
+        printf("PASS %s scene_close=1 scene_hide_restore=1 scene_persist=1 stale_epoch_reject=1 fp=%016" PRIx64 "\n",
+               kSuite, fp);
+    }
+    return fp;
+}
+
+// ---- WSTACK-23: OS/System Interruption Recovery, Capture Cancel, Policy Enforcement & Nested Idempotency ----
+inline uint64_t RunSuite23() noexcept {
+    const char* kSuite = "WSTACK-23";
+    const uint64_t failBefore = g_failures;
+    uint64_t fp = kFnvOffset;
+
+    HeapAllocator heap{};
+    {
+        const AllocatorContext alloc = MakeAllocatorContext(heap);
+        RhiFixture fx;
+        CHECK(kSuite, fx.Init(alloc));
+
+        UiSystem ui;
+        UiSystemConfig uiCfg{};
+        uiCfg.allocator = alloc;
+        uiCfg.device = fx.device.Get();
+        uiCfg.graphics2D = &fx.g2d;
+        uiCfg.meshSubmitMode = UiMeshSubmitMode::CpuTransformed;
+        CHECK(kSuite, ui.Initialize(uiCfg).IsOk());
+        RegisterBaseVirtualFiles(kSuite, ui);
+
+        const UiContextHandle ctx = ui.CreateContext(StringView("ws23_ctx"), 1280, 720, 1.0f).Value();
+        RegisterGameDataModel(kSuite, ui, ctx);
+        CHECK(kSuite, ui.SetDispatchContext(ctx, 1u, 1u, 100u).IsOk());
+
+        BridgeCallbackLog cbLog{};
+        UiWindowStack stack;
+        UiWindowStackConfig sCfg{};
+        sCfg.allocator = alloc;
+        sCfg.uiSystem = &ui;
+        sCfg.context = ctx;
+        sCfg.callbacks = MakeBridgeCallbacks(cbLog);
+        CHECK(kSuite, stack.Initialize(sCfg).IsOk());
+
+        // Initial state & idempotent End when not interrupted.
+        CHECK(kSuite, !stack.IsInterrupted());
+        CHECK(kSuite, stack.GetInterruptionDepth() == 0u);
+        CHECK(kSuite, stack.OnSystemInterruptionEnd().IsOk());
+        CHECK(kSuite, !stack.IsInterrupted() && stack.GetStats().interruptionEnds == 0u);
+
+        // Build mixed interruption-policy stack:
+        //   0: hud (PreserveState)
+        //   1: inventory (PauseAndCancelCaptures, focused #slot_potion)
+        //   2: confirm_dialog (Modal, PauseAndCancelCaptures, focused #btn_confirm)
+        //   3: item_detail (Overlay, CloseOnInterruption, focused #btn_delete)
+        UiWindowDesc hudDesc = MakeHudDesc();
+        hudDesc.interruptionPolicy = UiInterruptionPolicy::PreserveState;
+        CHECK(kSuite, stack.PushWindow(hudDesc).IsOk());
+
+        UiWindowDesc invDesc = MakeInventoryDesc();
+        invDesc.interruptionPolicy = UiInterruptionPolicy::PauseAndCancelCaptures;
+        CHECK(kSuite, stack.PushWindow(invDesc).IsOk());
+        CHECK(kSuite, stack.FocusWindowElement(StringView("inventory"), StringView("slot_potion")).IsOk());
+
+        UiWindowDesc confDesc = MakeConfirmDesc(true, false);
+        confDesc.interruptionPolicy = UiInterruptionPolicy::PauseAndCancelCaptures;
+        CHECK(kSuite, stack.PushWindow(confDesc).IsOk());
+
+        UiWindowDesc tipDesc = MakeDetailDesc();
+        tipDesc.interruptionPolicy = UiInterruptionPolicy::CloseOnInterruption;
+        CHECK(kSuite, stack.PushWindow(tipDesc).IsOk());
+
+        // Also start an async Preparing CloseOnInterruption window.
+        UiWindowDesc prepIntDesc = MakeDetailDesc();
+        prepIntDesc.windowId = StringView("prep_int_close");
+        prepIntDesc.interruptionPolicy = UiInterruptionPolicy::CloseOnInterruption;
+        const Result<UiWindowPrepareTicket> prepIntRes = stack.BeginPushWindow(prepIntDesc, true);
+        CHECK(kSuite, prepIntRes.IsOk());
+        const UiWindowPrepareTicket prepIntTicket = prepIntRes.Value();
+
+        CHECK(kSuite, ui.UpdateContext(ctx).IsOk());
+        CHECK(kSuite, stack.GetFocusedWindowId() == StringView("item_detail"));
+        CHECK(kSuite, stack.GetFocusedElementId() == StringView("btn_delete"));
+
+        // Start active drag/pointer capture on item_detail #btn_delete.
+        const UiRectI delRect = stack.GetWindowElementRect(StringView("item_detail"), StringView("btn_delete")).Value();
+        const UiRectI confRect =
+            stack.GetWindowElementRect(StringView("confirm_dialog"), StringView("btn_confirm")).Value();
+        CHECK(kSuite, stack.ProcessPointerDown(7u, delRect.CenterX(), delRect.CenterY(), 1u).Value().captureStarted);
+        CHECK(kSuite, stack.IsPointerCaptureActive());
+        const uint32_t cancelAllBefore = cbLog.cancelAllCalls;
+
+        // ---- Interruption Begin (AppBackground) ----
+        CHECK(kSuite, stack.OnSystemInterruptionBegin(UiInterruptionReason::AppBackground).IsOk());
+        CHECK(kSuite, stack.IsInterrupted() && stack.GetInterruptionDepth() == 1u);
+        CHECK(kSuite, !stack.IsPointerCaptureActive());
+        CHECK(kSuite, cbLog.cancelAllCalls == cancelAllBefore + 1u);
+
+        // Stale pointer release after interruption MUST cancel with zero clicks!
+        CHECK(kSuite, ui.BeginStep(ctx, 2u).IsOk());
+        const Result<UiInputRouteResult> staleUp =
+            stack.ProcessPointerUp(7u, delRect.CenterX(), delRect.CenterY(), 2u);
+        CHECK(kSuite, staleUp.IsOk() && staleUp.Value().captureCanceled && !staleUp.Value().triggeredClick);
+        CHECK(kSuite, ui.PendingActionEvents(ctx).IsEmpty());
+
+        // CloseOnInterruption windows closed cleanly; stale prepare ticket rejected!
+        CHECK(kSuite, !stack.IsWindowAlive(StringView("item_detail")));
+        CHECK(kSuite, stack.GetWindowState(StringView("prep_int_close")) == UiWindowState::Idle);
+        CHECK(kSuite, stack.CompletePushWindow(prepIntTicket).Code() == ErrorCode::StaleLease);
+
+        // PauseAndCancelCaptures windows suspended; PreserveState HUD untouched!
+        UiWindowInfo hudInfo{};
+        UiWindowInfo invInfo{};
+        UiWindowInfo confInfo{};
+        CHECK(kSuite, stack.GetWindowInfo(StringView("hud"), hudInfo).IsOk());
+        CHECK(kSuite, stack.GetWindowInfo(StringView("inventory"), invInfo).IsOk());
+        CHECK(kSuite, stack.GetWindowInfo(StringView("confirm_dialog"), confInfo).IsOk());
+        CHECK(kSuite, !hudInfo.pausedByInterruption && hudInfo.interruptionPolicy == UiInterruptionPolicy::PreserveState);
+        CHECK(kSuite, invInfo.pausedByInterruption && !invInfo.acceptingActions);
+        CHECK(kSuite, confInfo.pausedByInterruption && !confInfo.acceptingActions);
+
+        // Modal barrier at confirm_dialog stays intact during interruption & blocks clicks/keys/Back!
+        CHECK(kSuite, stack.HasActiveModalBarrier());
+        const Result<UiInputRouteResult> clickPausedModal =
+            stack.ProcessPointerClick(confRect.CenterX(), confRect.CenterY(), 3u);
+        CHECK(kSuite, clickPausedModal.IsOk() && clickPausedModal.Value().blockedByModal &&
+                          !clickPausedModal.Value().triggeredClick);
+        const Result<UiBackActionResult> backPausedModal = stack.ProcessBackAction(4u);
+        CHECK(kSuite, backPausedModal.IsOk() && backPausedModal.Value().handled &&
+                          backPausedModal.Value().blockedByModal && !backPausedModal.Value().closedWindow);
+        CHECK(kSuite, stack.IsWindowAlive(StringView("confirm_dialog")));
+        CHECK(kSuite, ui.PendingActionEvents(ctx).IsEmpty());
+
+        // ---- Nested / Repeated Interruptions across all 4 reasons ----
+        const uint64_t pausedCountAfterFirst = stack.GetStats().interruptionPausedWindowCount;
+        CHECK(kSuite, stack.OnSystemInterruptionBegin(UiInterruptionReason::FocusLost).IsOk());
+        CHECK(kSuite, stack.OnSystemInterruptionBegin(UiInterruptionReason::SystemOverlay).IsOk());
+        CHECK(kSuite, stack.OnSystemInterruptionBegin(UiInterruptionReason::AudioOrCall).IsOk());
+        CHECK(kSuite, stack.GetInterruptionDepth() == 4u && stack.IsInterrupted());
+        // Already-paused windows MUST NOT be double-counted!
+        CHECK(kSuite, stack.GetStats().interruptionPausedWindowCount == pausedCountAfterFirst);
+
+        // Partial unwinds stay interrupted until outermost End!
+        CHECK(kSuite, stack.OnSystemInterruptionEnd().IsOk());
+        CHECK(kSuite, stack.IsInterrupted() && stack.GetInterruptionDepth() == 3u);
+        CHECK(kSuite, stack.OnSystemInterruptionEnd().IsOk());
+        CHECK(kSuite, stack.OnSystemInterruptionEnd().IsOk());
+        CHECK(kSuite, stack.IsInterrupted() && stack.GetInterruptionDepth() == 1u);
+        CHECK(kSuite, stack.GetWindowInfo(StringView("confirm_dialog"), confInfo).IsOk() &&
+                          confInfo.pausedByInterruption);
+
+        // Final End resumes deterministically!
+        CHECK(kSuite, stack.OnSystemInterruptionEnd().IsOk());
+        CHECK(kSuite, !stack.IsInterrupted() && stack.GetInterruptionDepth() == 0u);
+        // Extra End is an idempotent no-op!
+        const uint64_t endsBeforeExtra = stack.GetStats().interruptionEnds;
+        CHECK(kSuite, stack.OnSystemInterruptionEnd().IsOk());
+        CHECK(kSuite, stack.GetStats().interruptionEnds == endsBeforeExtra);
+
+        // Verify confirm_dialog & inventory unpaused, barrier intact, focus deterministically restored!
+        CHECK(kSuite, stack.GetWindowInfo(StringView("confirm_dialog"), confInfo).IsOk());
+        CHECK(kSuite, !confInfo.pausedByInterruption && confInfo.acceptingActions);
+        CHECK(kSuite, stack.HasActiveModalBarrier());
+        CHECK(kSuite, stack.GetFocusedWindowId() == StringView("confirm_dialog"));
+        CHECK(kSuite, stack.GetFocusedElementId() == StringView("btn_confirm"));
+
+        // Fresh click on resumed confirm_dialog delivers action 104 EXACTLY ONCE!
+        CHECK(kSuite, ui.BeginStep(ctx, 5u).IsOk());
+        const Result<UiInputRouteResult> freshClick =
+            stack.ProcessPointerClick(confRect.CenterX(), confRect.CenterY(), 5u);
+        CHECK(kSuite, freshClick.IsOk() && freshClick.Value().triggeredClick);
+        FixedArray<UiActionEvent, 8> drained{};
+        CHECK(kSuite, ui.DrainActionEvents(ctx, drained.AsSpan()) == 1u && drained[0].actionId == 104u);
+
+        // Pop confirm_dialog -> focus restores to inventory #slot_potion!
+        CHECK(kSuite, stack.PopWindow().IsOk());
+        CHECK(kSuite, stack.GetFocusedWindowId() == StringView("inventory"));
+        CHECK(kSuite, stack.GetFocusedElementId() == StringView("slot_potion"));
+
+        // Modal window with CloseOnInterruption: closes cleanly & drops barrier on FocusLost!
+        UiWindowDesc closeModalDesc = MakeConfirmDesc(true, false);
+        closeModalDesc.interruptionPolicy = UiInterruptionPolicy::CloseOnInterruption;
+        CHECK(kSuite, stack.PushWindow(closeModalDesc).IsOk());
+        CHECK(kSuite, stack.HasActiveModalBarrier());
+        CHECK(kSuite, stack.OnSystemInterruptionBegin(UiInterruptionReason::FocusLost).IsOk());
+        CHECK(kSuite, !stack.IsWindowAlive(StringView("confirm_dialog")));
+        CHECK(kSuite, !stack.HasActiveModalBarrier());
+        CHECK(kSuite, !cbLog.lastModalActive);
+        CHECK(kSuite, stack.OnSystemInterruptionEnd().IsOk());
+        CHECK(kSuite, stack.GetFocusedWindowId() == StringView("inventory"));
+        CHECK(kSuite, stack.GetFocusedElementId() == StringView("slot_potion"));
+
+        const UiWindowStackStats stats = stack.GetStats();
+        CHECK(kSuite, stats.interruptionBegins == 5u);
+        CHECK(kSuite, stats.interruptionEnds == 5u);
+        CHECK(kSuite, stats.interruptionClosedWindowCount == 3u);
+        CHECK(kSuite, stats.interruptionCaptureCancelCount == 5u);
+        fp = FoldU64(fp, stats.interruptionBegins);
+        fp = FoldU64(fp, stats.interruptionEnds);
+        fp = FoldU64(fp, stats.interruptionClosedWindowCount);
+        fp = FoldU64(fp, stats.interruptionPausedWindowCount);
+        fp = FoldU64(fp, stats.interruptionCaptureCancelCount);
+
+        stack.ClearAll();
+        CHECK(kSuite, stack.GetLiveRmlDocumentCount() == 0u);
+        stack.Shutdown();
+        CHECK(kSuite, ui.DestroyContext(ctx).IsOk());
+        ui.Shutdown();
+    }
+    VerifyZeroLeaks(kSuite, heap);
+
+    if (g_failures == failBefore) {
+        ++g_passedSuites;
+        printf("PASS %s interrupt_capture=1 interrupt_policies=3 nested_idempotent=1 modal_restore=1 fp=%016" PRIx64
+               "\n",
+               kSuite, fp);
+    }
+    return fp;
+}
+
+// ---- WSTACK-24: Cross-Scene + System Interruption Overlap, Confirm Arm Pause & 25-Round Zero-Leak Soak ----
+inline uint64_t RunSuite24() noexcept {
+    const char* kSuite = "WSTACK-24";
+    const uint64_t failBefore = g_failures;
+    uint64_t fp = kFnvOffset;
+
+    HeapAllocator heap{};
+    {
+        const AllocatorContext alloc = MakeAllocatorContext(heap);
+        RhiFixture fx;
+        CHECK(kSuite, fx.Init(alloc));
+
+        UiSystem ui;
+        UiSystemConfig uiCfg{};
+        uiCfg.allocator = alloc;
+        uiCfg.device = fx.device.Get();
+        uiCfg.graphics2D = &fx.g2d;
+        uiCfg.meshSubmitMode = UiMeshSubmitMode::CpuTransformed;
+        CHECK(kSuite, ui.Initialize(uiCfg).IsOk());
+        RegisterBaseVirtualFiles(kSuite, ui);
+
+        const UiContextHandle ctx = ui.CreateContext(StringView("ws24_ctx"), 1280, 720, 1.0f).Value();
+        RegisterGameDataModel(kSuite, ui, ctx);
+        CHECK(kSuite, ui.SetDispatchContext(ctx, 1u, 1u, 100u).IsOk());
+
+        BridgeCallbackLog cbLog{};
+        UiWindowStack stack;
+        UiWindowStackConfig sCfg{};
+        sCfg.allocator = alloc;
+        sCfg.uiSystem = &ui;
+        sCfg.context = ctx;
+        sCfg.callbacks = MakeBridgeCallbacks(cbLog);
+        CHECK(kSuite, stack.Initialize(sCfg).IsOk());
+
+        // Setup HUD (Persist + Preserve) + Guarded ConfirmDialog (HideAndRestore + PauseAndCancelCaptures, 1.0s arm).
+        UiWindowDesc hudDesc = MakeHudDesc();
+        hudDesc.isHudLayer = true;
+        hudDesc.sceneTransitionPolicy = UiSceneTransitionPolicy::PersistAcrossScene;
+        hudDesc.interruptionPolicy = UiInterruptionPolicy::PreserveState;
+        CHECK(kSuite, stack.PushWindow(hudDesc).IsOk());
+
+        UiConfirmDialogDesc guardDesc{};
+        guardDesc.windowDesc = MakeConfirmDesc(true, false);
+        guardDesc.windowDesc.sceneTransitionPolicy = UiSceneTransitionPolicy::HideAndRestoreOnScene;
+        guardDesc.windowDesc.interruptionPolicy = UiInterruptionPolicy::PauseAndCancelCaptures;
+        guardDesc.confirmElementId = StringView("btn_confirm");
+        guardDesc.cancelElementId = StringView("btn_cancel");
+        guardDesc.requestTag = 777u;
+        guardDesc.confirmArmDelaySeconds = 1.0f;
+        guardDesc.autoCloseOnDecision = false;
+        CHECK(kSuite, stack.PushConfirmDialog(guardDesc).IsOk());
+        CHECK(kSuite, ui.UpdateContext(ctx).IsOk());
+        CHECK(kSuite, !stack.IsConfirmDialogArmed(StringView("confirm_dialog")));
+
+        // Overlap Order A: SceneBegin(1) -> InterruptBegin -> Update(2.0s) -> InterruptEnd -> SceneComplete(1).
+        CHECK(kSuite, stack.OnSceneTransitionBegin(1u).IsOk());
+        CHECK(kSuite, stack.OnSystemInterruptionBegin(UiInterruptionReason::AppBackground).IsOk());
+        // While hidden & paused, confirm arm delay MUST NOT expire!
+        CHECK(kSuite, stack.Update(2.0).IsOk());
+        CHECK(kSuite, !stack.IsConfirmDialogArmed(StringView("confirm_dialog")));
+
+        CHECK(kSuite, stack.OnSystemInterruptionEnd().IsOk());
+        // Still in scene transition: confirm_dialog MUST remain hidden & not accepting actions!
+        UiWindowInfo info{};
+        CHECK(kSuite, stack.GetWindowInfo(StringView("confirm_dialog"), info).IsOk());
+        CHECK(kSuite, info.hiddenBySceneTransition && !info.pausedByInterruption && !info.acceptingActions);
+        CHECK(kSuite, !stack.IsWindowVisible(StringView("confirm_dialog")));
+
+        CHECK(kSuite, stack.OnSceneTransitionComplete(1u).IsOk());
+        CHECK(kSuite, stack.IsWindowVisible(StringView("confirm_dialog")));
+        CHECK(kSuite, stack.HasActiveModalBarrier());
+        CHECK(kSuite, stack.GetFocusedWindowId() == StringView("confirm_dialog"));
+        CHECK(kSuite, stack.GetFocusedElementId() == StringView("btn_confirm"));
+        CHECK(kSuite, !stack.IsConfirmDialogArmed(StringView("confirm_dialog")));
+
+        // Overlap Order B: InterruptBegin -> SceneBegin(2) -> SceneComplete(2) -> InterruptEnd.
+        CHECK(kSuite, stack.OnSystemInterruptionBegin(UiInterruptionReason::AudioOrCall).IsOk());
+        CHECK(kSuite, stack.OnSceneTransitionBegin(2u).IsOk());
+        CHECK(kSuite, stack.OnSceneTransitionComplete(2u).IsOk());
+        // Still interrupted: confirm_dialog MUST remain paused & not accepting actions!
+        CHECK(kSuite, stack.GetWindowInfo(StringView("confirm_dialog"), info).IsOk());
+        CHECK(kSuite, !info.hiddenBySceneTransition && info.pausedByInterruption && !info.acceptingActions);
+        CHECK(kSuite, stack.Update(2.0).IsOk());
+        CHECK(kSuite, !stack.IsConfirmDialogArmed(StringView("confirm_dialog")));
+
+        CHECK(kSuite, stack.OnSystemInterruptionEnd().IsOk());
+        CHECK(kSuite, stack.GetWindowInfo(StringView("confirm_dialog"), info).IsOk());
+        CHECK(kSuite, !info.hiddenBySceneTransition && !info.pausedByInterruption && info.acceptingActions);
+        CHECK(kSuite, stack.GetFocusedWindowId() == StringView("confirm_dialog"));
+        CHECK(kSuite, stack.GetFocusedElementId() == StringView("btn_confirm"));
+
+        // Now advance 1.1s while active -> confirm dialog arms cleanly and click succeeds!
+        CHECK(kSuite, stack.Update(1.1).IsOk());
+        CHECK(kSuite, stack.IsConfirmDialogArmed(StringView("confirm_dialog")));
+        const UiRectI confRect =
+            stack.GetWindowElementRect(StringView("confirm_dialog"), StringView("btn_confirm")).Value();
+        CHECK(kSuite, ui.BeginStep(ctx, 10u).IsOk());
+        const Result<UiInputRouteResult> armedClick =
+            stack.ProcessPointerClick(confRect.CenterX(), confRect.CenterY(), 10u);
+        CHECK(kSuite, armedClick.IsOk() && armedClick.Value().triggeredClick);
+        CHECK(kSuite, stack.GetConfirmDialogResult(StringView("confirm_dialog")).Value().outcome ==
+                          UiConfirmOutcome::Confirmed);
+        FixedArray<UiActionEvent, 8> drained{};
+        CHECK(kSuite, ui.DrainActionEvents(ctx, drained.AsSpan()) == 1u && drained[0].actionId == 104u);
+        CHECK(kSuite, stack.PopWindow().IsOk());
+
+        // 25-round interleaved scene transition + nested interruption soak -> 0 leaks, 0 stale docs!
+        uint64_t nextEpoch = 10u;
+        for (uint32_t round = 0u; round < 25u; ++round) {
+            UiWindowDesc invD = MakeInventoryDesc();
+            invD.sceneTransitionPolicy = UiSceneTransitionPolicy::HideAndRestoreOnScene;
+            invD.interruptionPolicy = UiInterruptionPolicy::PauseAndCancelCaptures;
+            CHECK(kSuite, stack.PushWindow(invD).IsOk());
+
+            UiWindowDesc detD = MakeDetailDesc();
+            detD.sceneTransitionPolicy = UiSceneTransitionPolicy::CloseOnSceneChange;
+            detD.interruptionPolicy = UiInterruptionPolicy::CloseOnInterruption;
+            CHECK(kSuite, stack.PushWindow(detD).IsOk());
+
+            UiWindowDesc prepD = MakeConfirmDesc(true, false);
+            prepD.sceneTransitionPolicy = UiSceneTransitionPolicy::CloseOnSceneChange;
+            const Result<UiWindowPrepareTicket> pt = stack.BeginPushWindow(prepD, true);
+            CHECK(kSuite, pt.IsOk());
+
+            const UiInterruptionReason reason = static_cast<UiInterruptionReason>(round % 4u);
+            if ((round & 1u) == 0u) {
+                CHECK(kSuite, stack.OnSceneTransitionBegin(nextEpoch).IsOk());
+                CHECK(kSuite, stack.CompletePushWindow(pt.Value()).Code() == ErrorCode::StaleLease);
+                CHECK(kSuite, stack.OnSystemInterruptionBegin(reason).IsOk());
+                CHECK(kSuite, stack.OnSystemInterruptionEnd().IsOk());
+                CHECK(kSuite, stack.OnSceneTransitionComplete(nextEpoch).IsOk());
+            } else {
+                CHECK(kSuite, stack.OnSystemInterruptionBegin(reason).IsOk());
+                CHECK(kSuite, stack.OnSceneTransitionBegin(nextEpoch).IsOk());
+                CHECK(kSuite, stack.CompletePushWindow(pt.Value()).Code() == ErrorCode::StaleLease);
+                CHECK(kSuite, stack.OnSceneTransitionComplete(nextEpoch).IsOk());
+                CHECK(kSuite, stack.OnSystemInterruptionEnd().IsOk());
+            }
+            ++nextEpoch;
+
+            CHECK(kSuite, stack.IsWindowAlive(StringView("hud")));
+            CHECK(kSuite, stack.IsWindowAlive(StringView("inventory")));
+            CHECK(kSuite, stack.IsWindowVisible(StringView("inventory")));
+            CHECK(kSuite, !stack.IsWindowAlive(StringView("item_detail")));
+            CHECK(kSuite, stack.CloseWindow(StringView("inventory")).IsOk());
+        }
+
+        stack.ClearAll();
+        CHECK(kSuite, stack.GetStackDepth() == 0u);
+        CHECK(kSuite, stack.GetLiveRmlDocumentCount() == 0u);
+        const UiWindowStackStats finalSt = stack.GetStats();
+        CHECK(kSuite, finalSt.activeDocuments == 0u);
+        CHECK(kSuite, finalSt.pendingRequests == 0u);
+        CHECK(kSuite, finalSt.inFlightCandidateDocs == 0u);
+        fp = FoldU64(fp, finalSt.sceneTransitionCompletes);
+        fp = FoldU64(fp, finalSt.interruptionEnds);
+        fp = FoldU64(fp, finalSt.sceneStaleTicketsRejected);
+
+        stack.Shutdown();
+        CHECK(kSuite, ui.DestroyContext(ctx).IsOk());
+        ui.Shutdown();
+    }
+    VerifyZeroLeaks(kSuite, heap);
+
+    if (g_failures == failBefore) {
+        ++g_passedSuites;
+        printf("PASS %s overlap_ab=1 arm_pause=1 soak_rounds=25 leaks=0 fp=%016" PRIx64 "\n", kSuite, fp);
+    }
+    return fp;
+}
+
+// ---- WSTACK-25: CORE-48 Modal/Lifetime Isolation, ProcessPointerWheel (G-01), Hidden Focus (G-03),
+//                 Keyboard ConfirmGuard (GAP-46-02) & In-Place Active ReplaceTheme (G-01b) ----
+inline uint64_t RunSuite25() noexcept {
+    const char* kSuite = "WSTACK-25";
+    const uint64_t failBefore = g_failures;
+    uint64_t fp = kFnvOffset;
+
+    struct ObserverLog {
+        uint32_t modalEvents = 0u;
+        uint32_t closeEvents = 0u;
+        uint32_t clearEvents = 0u;
+        uint32_t shutdownEvents = 0u;
+        uint32_t sceneOrIntEvents = 0u;
+    };
+
+    auto onObserver = [](void* ud, const UiWindowStack* /*stack*/, UiWindowStackObserverEvent ev,
+                         UiWindowHandle /*win*/) noexcept {
+        auto* log = static_cast<ObserverLog*>(ud);
+        if (log == nullptr) {
+            return;
+        }
+        switch (ev) {
+            case UiWindowStackObserverEvent::ModalBarrierChanged:
+                ++log->modalEvents;
+                break;
+            case UiWindowStackObserverEvent::WindowClosed:
+                ++log->closeEvents;
+                break;
+            case UiWindowStackObserverEvent::StackCleared:
+                ++log->clearEvents;
+                break;
+            case UiWindowStackObserverEvent::StackShutdown:
+                ++log->shutdownEvents;
+                break;
+            case UiWindowStackObserverEvent::SceneOrInterruptionChanged:
+                ++log->sceneOrIntEvents;
+                break;
+        }
+    };
+
+    HeapAllocator heap{};
+    {
+        const AllocatorContext alloc = MakeAllocatorContext(heap);
+        RhiFixture fx;
+        CHECK(kSuite, fx.Init(alloc));
+
+        UiSystem ui;
+        UiSystemConfig uiCfg{};
+        uiCfg.allocator = alloc;
+        uiCfg.device = fx.device.Get();
+        uiCfg.graphics2D = &fx.g2d;
+        uiCfg.meshSubmitMode = UiMeshSubmitMode::CpuTransformed;
+        CHECK(kSuite, ui.Initialize(uiCfg).IsOk());
+        RegisterBaseVirtualFiles(kSuite, ui);
+
+        const UiContextHandle ctx = ui.CreateContext(StringView("ws25_ctx"), 1280, 720, 1.0f).Value();
+        RegisterGameDataModel(kSuite, ui, ctx);
+        CHECK(kSuite, ui.SetDispatchContext(ctx, 1u, 1u, 100u).IsOk());
+
+        // 1. Observer lifecycle & modal-barrier input-allowed guard (CORE-48).
+        CHECK(kSuite, UiWindowStack::GetCurrentlyRenderingStack() == nullptr);
+        UiWindowStack stack;
+        UiWindowStackConfig sCfg{};
+        sCfg.allocator = alloc;
+        sCfg.uiSystem = &ui;
+        sCfg.context = ctx;
+        CHECK(kSuite, stack.Initialize(sCfg).IsOk());
+
+        ObserverLog obsLog{};
+        CHECK(kSuite, stack.RegisterStackObserver(&obsLog, onObserver));
+
+        // Push base window + modal window -> verify IsWindowInputAllowed & IsWindowBlockedByModal.
+        const Result<UiWindowHandle> hHud = stack.PushWindow(MakeHudDesc());
+        CHECK(kSuite, hHud.IsOk());
+        CHECK(kSuite, stack.IsWindowInputAllowed(hHud.Value()));
+        CHECK(kSuite, !stack.IsWindowBlockedByModal(hHud.Value()));
+
+        const Result<UiWindowHandle> hModal = stack.PushWindow(MakeConfirmDesc(true, false));
+        CHECK(kSuite, hModal.IsOk());
+        CHECK(kSuite, obsLog.modalEvents == 1u);
+        CHECK(kSuite, !stack.IsWindowInputAllowed(hHud.Value()));
+        CHECK(kSuite, stack.IsWindowBlockedByModal(hHud.Value()));
+        CHECK(kSuite, stack.IsWindowInputAllowed(hModal.Value()));
+        CHECK(kSuite, !stack.IsWindowBlockedByModal(hModal.Value()));
+
+        // Async BeginCloseWindow immediately revokes IsWindowInputAllowed on the closing modal
+        // while preserving modal block on lower HUD!
+        const Result<UiWindowCloseTicket> ct = stack.BeginCloseWindow(StringView("confirm_dialog"));
+        CHECK(kSuite, ct.IsOk());
+        CHECK(kSuite, obsLog.closeEvents >= 1u);
+        CHECK(kSuite, !stack.IsWindowInputAllowed(hModal.Value()));
+        CHECK(kSuite, !stack.IsWindowInputAllowed(hHud.Value()));
+        CHECK(kSuite, stack.IsWindowBlockedByModal(hHud.Value()));
+        CHECK(kSuite, stack.CompleteCloseWindow(ct.Value()).IsOk());
+        CHECK(kSuite, stack.IsWindowInputAllowed(hHud.Value()));
+        CHECK(kSuite, !stack.IsWindowBlockedByModal(hHud.Value()));
+        CHECK(kSuite, !stack.IsWindowInputAllowed(hModal.Value()));
+
+        // 2. CORE-47 G-01: ProcessPointerWheel with nested scroll containers + modal isolation.
+        static const char* kNestedScrollRml =
+            "<rml><head><link type=\"text/rcss\" href=\"theme_en.rcss\"/><style>"
+            "scrollbarvertical { width: 12px; }"
+            "#outer_scroll { position:absolute;left:40px;top:160px;width:320px;height:220px;overflow:auto;background-color:#202c3d; }"
+            "#inner_scroll { display:block;width:260px;height:90px;overflow:auto;background-color:#304055; }"
+            ".srow { display:block;width:220px;height:32px; }"
+            "</style></head><body>"
+            "<div id=\"outer_scroll\">"
+            "<div id=\"inner_scroll\">"
+            "<button id=\"in_0\" class=\"srow\">In 0</button><button id=\"in_1\" class=\"srow\">In 1</button>"
+            "<button id=\"in_2\" class=\"srow\">In 2</button><button id=\"in_3\" class=\"srow\">In 3</button>"
+            "<button id=\"in_4\" class=\"srow\">In 4</button><button id=\"in_5\" class=\"srow\">In 5</button>"
+            "<button id=\"in_6\" class=\"srow\">In 6</button><button id=\"in_7\" class=\"srow\">In 7</button>"
+            "</div>"
+            "<button id=\"out_0\" class=\"srow\">Out 0</button><button id=\"out_1\" class=\"srow\">Out 1</button>"
+            "<button id=\"out_2\" class=\"srow\">Out 2</button><button id=\"out_3\" class=\"srow\">Out 3</button>"
+            "<button id=\"out_4\" class=\"srow\">Out 4</button><button id=\"out_5\" class=\"srow\">Out 5</button>"
+            "<button id=\"out_6\" class=\"srow\">Out 6</button><button id=\"out_7\" class=\"srow\">Out 7</button>"
+            "</div></body></rml>";
+        UiWindowDesc scrollDesc{};
+        scrollDesc.windowId = StringView("scroll_win");
+        scrollDesc.mode = UiWindowMode::Overlay;
+        scrollDesc.isInlineRml = true;
+        scrollDesc.rmlContent = StringView(kNestedScrollRml);
+        scrollDesc.defaultFocusElementId = StringView("in_0");
+        CHECK(kSuite, stack.PushWindow(scrollDesc).IsOk());
+        CHECK(kSuite, stack.Update(0.0).IsOk());
+
+        // Non-finite wheel deltas rejected.
+        CHECK(kSuite, stack.ProcessPointerWheel(100, 200, 0.0f, NAN, 0u, 1u).Code() == ErrorCode::InvalidArgument);
+        CHECK(kSuite, stack.ProcessPointerWheel(100, 200, INFINITY, 0.0f, 0u, 2u).Code() == ErrorCode::InvalidArgument);
+
+        const UiRectI innerRect = stack.GetWindowElementRect(StringView("scroll_win"), StringView("inner_scroll")).Value();
+        const UiRectI outerRect = stack.GetWindowElementRect(StringView("scroll_win"), StringView("outer_scroll")).Value();
+        CHECK(kSuite, !innerRect.IsEmpty() && !outerRect.IsEmpty());
+
+        for (uint64_t step = 0u; step < 4u; ++step) {
+            const Result<UiInputRouteResult> wr =
+                stack.ProcessPointerWheel(innerRect.CenterX(), innerRect.CenterY(), 0.0f, 3.0f, 0u, 10u + step);
+            CHECK(kSuite, wr.IsOk() && wr.Value().consumed && !wr.Value().blockedByModal);
+        }
+        for (int t = 0; t < 20; ++t) {
+            CHECK(kSuite, stack.Update(0.05).IsOk());
+        }
+        float inL = 0.0f, inT = 0.0f, outL = 0.0f, outT = 0.0f;
+        CHECK(kSuite, stack.GetWindowElementScroll(StringView("scroll_win"), StringView("inner_scroll"), inL, inT).IsOk());
+        CHECK(kSuite, stack.GetWindowElementScroll(StringView("scroll_win"), StringView("outer_scroll"), outL, outT).IsOk());
+        CHECK(kSuite, inT > 0.0f && outT == 0.0f);
+
+        // Wheel over outer area below inner scrolls outer only.
+        const int32_t outerOnlyX = outerRect.CenterX();
+        const int32_t outerOnlyY = outerRect.y + outerRect.height - 20;
+        for (uint64_t step = 0u; step < 3u; ++step) {
+            const Result<UiInputRouteResult> wr =
+                stack.ProcessPointerWheel(outerOnlyX, outerOnlyY, 0.0f, 3.0f, 0u, 20u + step);
+            CHECK(kSuite, wr.IsOk() && wr.Value().consumed);
+        }
+        for (int t = 0; t < 20; ++t) {
+            CHECK(kSuite, stack.Update(0.05).IsOk());
+        }
+        float inT2 = 0.0f, outT2 = 0.0f;
+        CHECK(kSuite, stack.GetWindowElementScroll(StringView("scroll_win"), StringView("inner_scroll"), inL, inT2).IsOk());
+        CHECK(kSuite, stack.GetWindowElementScroll(StringView("scroll_win"), StringView("outer_scroll"), outL, outT2).IsOk());
+        CHECK(kSuite, inT2 == inT && outT2 > 0.0f);
+
+        // Modal window blocks wheel bleed to lower scroll_win!
+        CHECK(kSuite, stack.PushWindow(MakeConfirmDesc(true, false)).IsOk());
+        CHECK(kSuite, stack.Update(0.0).IsOk());
+        const Result<UiInputRouteResult> modalBlockedWheel =
+            stack.ProcessPointerWheel(innerRect.CenterX(), innerRect.CenterY(), 0.0f, 3.0f, 0u, 30u);
+        CHECK(kSuite, modalBlockedWheel.IsOk() && modalBlockedWheel.Value().consumed &&
+                          modalBlockedWheel.Value().blockedByModal);
+        for (int t = 0; t < 10; ++t) {
+            CHECK(kSuite, stack.Update(0.05).IsOk());
+        }
+        float inT3 = 0.0f;
+        CHECK(kSuite, stack.GetWindowElementScroll(StringView("scroll_win"), StringView("inner_scroll"), inL, inT3).IsOk());
+        CHECK(kSuite, inT3 == inT2);
+        CHECK(kSuite, stack.PopWindow().IsOk());
+        CHECK(kSuite, stack.CloseWindow(StringView("scroll_win")).IsOk());
+
+        // 3. CORE-47 G-03: SetWindowElementVisible(..., false) migrates focus & cancels capture!
+        static const char* kRowsRml =
+            "<rml><head><link type=\"text/rcss\" href=\"theme_en.rcss\"/></head><body>"
+            "<div class=\"inv-panel\">"
+            "<button id=\"row_btn_0\">Row 0</button>"
+            "<button id=\"row_btn_1\">Row 1</button>"
+            "<div id=\"row_group\"><button id=\"row_btn_2\">Row 2</button></div>"
+            "</div></body></rml>";
+        UiWindowDesc rowsDesc{};
+        rowsDesc.windowId = StringView("rows_win");
+        rowsDesc.mode = UiWindowMode::Overlay;
+        rowsDesc.isInlineRml = true;
+        rowsDesc.rmlContent = StringView(kRowsRml);
+        rowsDesc.defaultFocusElementId = StringView("row_btn_0");
+        CHECK(kSuite, stack.PushWindow(rowsDesc).IsOk());
+        CHECK(kSuite, ui.UpdateContext(ctx).IsOk());
+        CHECK(kSuite, stack.FocusWindowElement(StringView("rows_win"), StringView("row_btn_1")).IsOk());
+        CHECK(kSuite, stack.GetFocusedElementId() == StringView("row_btn_1"));
+        const UiRectI row1Rect = stack.GetWindowElementRect(StringView("rows_win"), StringView("row_btn_1")).Value();
+        CHECK(kSuite, stack.ProcessPointerDown(5u, row1Rect.CenterX(), row1Rect.CenterY(), 40u).Value().captureStarted);
+        CHECK(kSuite, stack.IsPointerCaptureActive());
+
+        CHECK(kSuite, stack.SetWindowElementVisible(StringView("rows_win"), StringView("row_btn_1"), false).IsOk());
+        CHECK(kSuite, !stack.IsPointerCaptureActive());
+        CHECK(kSuite, stack.GetFocusedElementId() != StringView("row_btn_1"));
+        CHECK(kSuite, stack.IsWindowElementHitTarget(StringView("rows_win"), stack.GetFocusedElementId()));
+
+        // Hiding ancestor container #row_group while child #row_btn_2 has focus also migrates focus!
+        CHECK(kSuite, stack.FocusWindowElement(StringView("rows_win"), StringView("row_btn_2")).IsOk());
+        CHECK(kSuite, stack.GetFocusedElementId() == StringView("row_btn_2"));
+        CHECK(kSuite, stack.SetWindowElementVisible(StringView("rows_win"), StringView("row_group"), false).IsOk());
+        CHECK(kSuite, stack.GetFocusedElementId() != StringView("row_btn_2"));
+        CHECK(kSuite, stack.IsWindowElementHitTarget(StringView("rows_win"), stack.GetFocusedElementId()));
+        CHECK(kSuite, stack.CloseWindow(StringView("rows_win")).IsOk());
+
+        // 4. CORE-46 GAP-46-02: Keyboard Enter/Space confirm guard & single-shot autoCloseOnDecision!
+        static const char* kKbConfirmRml =
+            "<rml><head><link type=\"text/rcss\" href=\"theme_en.rcss\"/></head>"
+            "<body><div id=\"modal_backdrop\" class=\"modal-backdrop\">"
+            "<div class=\"modal-box\" data-model=\"game_ui\">"
+            "<div id=\"confirm_title\" class=\"title\">Confirm Delete</div>"
+            "<button id=\"btn_confirm\" tabindex=\"0\" style=\"tab-index: auto;\" data-event-click=\"confirm_ok(104)\">Confirm</button>"
+            "<button id=\"btn_cancel\" tabindex=\"0\" style=\"tab-index: auto;\" data-event-click=\"confirm_cancel(105)\">Cancel</button>"
+            "</div></div></body></rml>";
+        FixedArray<UiActionEvent, 8> drained{};
+        (void)ui.DrainActionEvents(ctx, drained.AsSpan());
+        UiConfirmDialogDesc kbConf{};
+        kbConf.windowDesc = MakeConfirmDesc(true, false);
+        kbConf.windowDesc.isInlineRml = true;
+        kbConf.windowDesc.rmlContent = StringView(kKbConfirmRml);
+        kbConf.confirmElementId = StringView("btn_confirm");
+        kbConf.cancelElementId = StringView("btn_cancel");
+        kbConf.requestTag = 4602u;
+        kbConf.confirmArmDelaySeconds = 0.5f;
+        kbConf.autoCloseOnDecision = true;
+        CHECK(kSuite, stack.PushConfirmDialog(kbConf).IsOk());
+        CHECK(kSuite, ui.UpdateContext(ctx).IsOk());
+        CHECK(kSuite, stack.Update(0.1).IsOk());
+        CHECK(kSuite, !stack.IsConfirmDialogArmed(StringView("confirm_dialog")));
+
+        // Unarmed Enter (13) & Space (32) MUST be blocked with 0 actions and dialog alive!
+        CHECK(kSuite, ui.BeginStep(ctx, 50u).IsOk());
+        const Result<UiKeyRouteResult> unarmedEnter = stack.ProcessKeyEventWithModifiers(13u, true, 0u, 50u, false);
+        CHECK(kSuite, unarmedEnter.IsOk() && unarmedEnter.Value().consumedByUi && !unarmedEnter.Value().gameplayKeyEdge);
+        CHECK(kSuite, stack.ProcessKeyEventWithModifiers(13u, false, 0u, 51u, false).IsOk());
+        const Result<UiKeyRouteResult> unarmedSpace = stack.ProcessKeyEventWithModifiers(32u, true, 0u, 52u, false);
+        CHECK(kSuite, unarmedSpace.IsOk() && unarmedSpace.Value().consumedByUi);
+        CHECK(kSuite, stack.ProcessKeyEventWithModifiers(32u, false, 0u, 53u, false).IsOk());
+        CHECK(kSuite, ui.DrainActionEvents(ctx, drained.AsSpan()) == 0u);
+        CHECK(kSuite, stack.IsWindowAlive(StringView("confirm_dialog")));
+        const UiConfirmDialogResult preRes = stack.GetConfirmDialogResult(StringView("confirm_dialog")).Value();
+        CHECK(kSuite, preRes.guardBlockedPrematureConfirm && preRes.blockedConfirmAttempts == 2u &&
+                          preRes.outcome == UiConfirmOutcome::Pending);
+
+        // Arm dialog -> Enter (13) fires confirm_ok(104) ONCE, auto-closes dialog, and restores focus!
+        CHECK(kSuite, stack.Update(0.5).IsOk());
+        CHECK(kSuite, stack.IsConfirmDialogArmed(StringView("confirm_dialog")));
+        CHECK(kSuite, ui.BeginStep(ctx, 51u).IsOk());
+        const Result<UiKeyRouteResult> armedEnter = stack.ProcessKeyEventWithModifiers(13u, true, 0u, 54u, false);
+        CHECK(kSuite, armedEnter.IsOk() && armedEnter.Value().consumedByUi && !armedEnter.Value().gameplayKeyEdge);
+        CHECK(kSuite, stack.ProcessKeyEventWithModifiers(13u, false, 0u, 55u, false).IsOk());
+        CHECK(kSuite, !stack.IsWindowAlive(StringView("confirm_dialog")));
+        CHECK(kSuite, stack.GetLastConfirmDialogResult().outcome == UiConfirmOutcome::Confirmed &&
+                          stack.GetLastConfirmDialogResult().requestTag == 4602u);
+        const size_t kbActs = ui.DrainActionEvents(ctx, drained.AsSpan());
+        CHECK(kSuite, kbActs == 1u && drained[0].actionId == 104u);
+        CHECK(kSuite, stack.GetFocusedWindowId() == StringView("hud"));
+
+        // 5. CORE-49 G-01b: In-place ReplaceTheme for active theme (rollback on bad RCSS / missing token, atomic swap on valid).
+        static const char* kThemeBoxRml =
+            "<rml><head><link type=\"text/rcss\" href=\"theme_en.rcss\"/></head><body>"
+            "<div class=\"inv-panel\" data-theme-bg=\"panel.bg\">"
+            "<button id=\"btn_theme_ok\">Apply</button>"
+            "</div></body></rml>";
+        UiWindowDesc themeWin{};
+        themeWin.windowId = StringView("theme_win");
+        themeWin.mode = UiWindowMode::Overlay;
+        themeWin.isInlineRml = true;
+        themeWin.rmlContent = StringView(kThemeBoxRml);
+        themeWin.defaultFocusElementId = StringView("btn_theme_ok");
+        CHECK(kSuite, stack.PushWindow(themeWin).IsOk());
+        CHECK(kSuite, ui.UpdateContext(ctx).IsOk());
+
+        UiThemeToken tokV1{};
+        tokV1.name.Assign(StringView("panel.bg"));
+        tokV1.kind = UiThemeTokenKind::Color;
+        tokV1.color = UiThemeColor{0x11u, 0x22u, 0x33u, 0xFFu};
+        UiThemeDescriptor tV1{};
+        tV1.themeId = StringView("brand");
+        tV1.tokens = Span<const UiThemeToken>(&tokV1, 1u);
+        tV1.applyStylesheet = true;
+        tV1.isInlineStylesheet = false;
+        tV1.stylesheetPathOrContent = StringView("theme_en.rcss");
+        CHECK(kSuite, stack.RegisterTheme(tV1).IsOk());
+        CHECK(kSuite, stack.SwitchTheme(StringView("brand")).IsOk());
+        const uint64_t genV1 = stack.GetThemeState().themeGeneration;
+        CHECK(kSuite, stack.GetThemeColor(StringView("panel.bg")).Value().r == 0x11u);
+
+        // Bad RCSS in-place ReplaceTheme MUST fail and preserve v1 untouched!
+        UiThemeDescriptor tBadCss = tV1;
+        tBadCss.stylesheetPathOrContent = StringView("broken.rcss");
+        CHECK(kSuite, stack.ReplaceTheme(tBadCss).Code() == ErrorCode::CompileFailed);
+        CHECK(kSuite, stack.GetThemeState().themeGeneration == genV1);
+        CHECK(kSuite, stack.GetThemeColor(StringView("panel.bg")).Value().r == 0x11u);
+
+        // Missing token in-place ReplaceTheme MUST fail and preserve v1 untouched!
+        UiThemeDescriptor tMissingTok = tV1;
+        tMissingTok.tokens = Span<const UiThemeToken>{};
+        CHECK(kSuite, stack.ReplaceTheme(tMissingTok).Code() == ErrorCode::NotFound);
+        CHECK(kSuite, stack.GetThemeState().themeGeneration == genV1);
+        CHECK(kSuite, stack.GetThemeColor(StringView("panel.bg")).Value().r == 0x11u);
+
+        // Valid v2 in-place ReplaceTheme MUST swap atomically & bump generation by 1!
+        UiThemeToken tokV2 = tokV1;
+        tokV2.color = UiThemeColor{0x44u, 0x55u, 0x66u, 0xFFu};
+        UiThemeDescriptor tV2 = tV1;
+        tV2.tokens = Span<const UiThemeToken>(&tokV2, 1u);
+        tV2.stylesheetPathOrContent = StringView("theme_zh.rcss");
+        CHECK(kSuite, stack.ReplaceTheme(tV2).IsOk());
+        CHECK(kSuite, stack.GetThemeState().themeGeneration == genV1 + 1u);
+        CHECK(kSuite, stack.GetThemeColor(StringView("panel.bg")).Value().r == 0x44u);
+        CHECK(kSuite, stack.GetFocusedWindowId() == StringView("theme_win") &&
+                          stack.GetFocusedElementId() == StringView("btn_theme_ok"));
+
+        // Verify ClearAll & Shutdown observer notifications!
+        stack.ClearAll();
+        CHECK(kSuite, obsLog.clearEvents == 1u);
+        fp = FoldU64(fp, obsLog.modalEvents);
+        fp = FoldU64(fp, obsLog.closeEvents);
+        fp = FoldU64(fp, obsLog.clearEvents);
+        fp = FoldU64(fp, stack.GetThemeState().themeGeneration);
+
+        stack.Shutdown();
+        CHECK(kSuite, obsLog.shutdownEvents == 1u);
+        CHECK(kSuite, ui.DestroyContext(ctx).IsOk());
+        ui.Shutdown();
+    }
+    VerifyZeroLeaks(kSuite, heap);
+
+    if (g_failures == failBefore) {
+        ++g_passedSuites;
+        printf("PASS %s modal_guard=1 wheel=1 hide_focus=1 kb_confirm_guard=1 replace_theme=1 leaks=0 fp=%016" PRIx64
+               "\n",
+               kSuite, fp);
+    }
+    return fp;
+}
+
 } // namespace nova_c16_tests

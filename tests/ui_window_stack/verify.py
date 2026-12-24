@@ -105,6 +105,10 @@ EXPECTED_SUITES = (
     "WSTACK-19",
     "WSTACK-20",
     "WSTACK-21",
+    "WSTACK-22",
+    "WSTACK-23",
+    "WSTACK-24",
+    "WSTACK-25",
 )
 
 PERF_METRIC_RE = re.compile(r"^PERF_METRIC\s+(.*)$", re.M)

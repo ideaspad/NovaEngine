@@ -4,6 +4,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "ui_window_stack.hpp"
+
 namespace nova::ui_presentation {
 
 namespace {
@@ -57,6 +59,81 @@ namespace {
 
 } // namespace
 
+UiPresentationBridge::~UiPresentationBridge() noexcept { DetachWindowStackObserver(); }
+
+void UiPresentationBridge::OnWindowStackObserverEvent(void* userData, const ui::UiWindowStack* stack,
+                                                      ui::UiWindowStackObserverEvent event,
+                                                      ui::UiWindowHandle /*affectedWindow*/) noexcept {
+    auto* self = static_cast<UiPresentationBridge*>(userData);
+    if (self == nullptr || stack == nullptr) {
+        return;
+    }
+    if (event == ui::UiWindowStackObserverEvent::StackShutdown) {
+        if (self->m_boundWindowStack == stack) {
+            self->m_boundWindowStack = nullptr;
+        }
+        if (self->m_capture.active && self->m_captureWindowGuard.stack == stack) {
+            self->CancelActiveCapture(CaptureCancelReason::DocumentClosed);
+        }
+        for (uint32_t i = 0u; i < self->m_candidateHitCount; ++i) {
+            if (self->m_candidateHitGuards[i].stack == stack) {
+                self->m_candidateHitGuards[i] = HitWindowGuard{};
+            }
+        }
+        for (uint32_t i = 0u; i < self->m_publishedHitCount; ++i) {
+            if (self->m_publishedHitGuards[i].stack == stack) {
+                self->m_publishedHitGuards[i] = HitWindowGuard{};
+            }
+        }
+        return;
+    }
+
+    if (self->m_capture.active && self->m_captureWindowGuard.stack == stack) {
+        const ui::UiWindowHandle h{self->m_captureWindowGuard.slot, self->m_captureWindowGuard.generation,
+                                   self->m_captureWindowGuard.stackGeneration};
+        if (!stack->IsWindowInputAllowed(h)) {
+            CaptureCancelReason reason = CaptureCancelReason::FocusLost;
+            if (event == ui::UiWindowStackObserverEvent::StackCleared || !stack->IsWindowHandleAlive(h) ||
+                stack->GetWindowState(h) == ui::UiWindowState::Closing) {
+                reason = CaptureCancelReason::DocumentClosed;
+            } else if (stack->IsWindowBlockedByModal(h)) {
+                reason = CaptureCancelReason::ModalCovered;
+            }
+            self->CancelActiveCapture(reason);
+        }
+    }
+}
+
+void UiPresentationBridge::BindWindowStackObserver(ui::UiWindowStack* stack) noexcept {
+    if (stack == nullptr || stack == m_boundWindowStack) {
+        return;
+    }
+    DetachWindowStackObserver();
+    if (stack->RegisterStackObserver(this, &UiPresentationBridge::OnWindowStackObserverEvent)) {
+        m_boundWindowStack = stack;
+    }
+}
+
+void UiPresentationBridge::DetachWindowStackObserver() noexcept {
+    if (m_boundWindowStack != nullptr) {
+        m_boundWindowStack->UnregisterStackObserver(this, &UiPresentationBridge::OnWindowStackObserverEvent);
+        m_boundWindowStack = nullptr;
+    }
+}
+
+bool UiPresentationBridge::IsHitGuardInputAllowed(const HitWindowGuard& guard,
+                                                  ErrorCode& outRejectReason) const noexcept {
+    if (guard.stack == nullptr) {
+        return true;
+    }
+    const ui::UiWindowHandle h{guard.slot, guard.generation, guard.stackGeneration};
+    if (guard.stack->IsWindowInputAllowed(h)) {
+        return true;
+    }
+    outRejectReason = guard.stack->IsWindowBlockedByModal(h) ? ErrorCode::InvalidState : ErrorCode::StaleLease;
+    return false;
+}
+
 void UiPresentationBridge::Initialize(uint64_t sessionId, uint64_t initialDeviceEpoch,
                                       const BridgeLimits& limits) noexcept {
     Reset();
@@ -76,6 +153,7 @@ void UiPresentationBridge::Initialize(uint64_t sessionId, uint64_t initialDevice
 }
 
 void UiPresentationBridge::Reset() noexcept {
+    DetachWindowStackObserver();
     m_sessionId = 1u;
     m_deviceEpoch = 1u;
     m_deviceReady = true;
@@ -113,6 +191,7 @@ void UiPresentationBridge::Reset() noexcept {
     m_candidateHitCount = 0u;
     m_publishedHitCount = 0u;
     m_capture = PointerCaptureState{};
+    m_captureWindowGuard = HitWindowGuard{};
     m_pointerEventCount = 0u;
     m_firstError.Clear();
     m_leases = LeaseCounters{};
@@ -699,6 +778,7 @@ Result<void> UiPresentationBridge::CloseDocument(const DocumentTableIdentity& id
         if (!m_publishedHits[i].identity.MatchesDocument(doc->identity)) {
             if (writeIdx != i) {
                 m_publishedHits[writeIdx] = m_publishedHits[i];
+                m_publishedHitGuards[writeIdx] = m_publishedHitGuards[i];
             }
             ++writeIdx;
         }
@@ -1511,7 +1591,24 @@ Result<void> UiPresentationBridge::RenderSlotInPlace(const DocumentTableIdentity
 
     // Emit candidate hit record if interactive (rmlui.md §4, §6).
     if (slot.desc.inputMode != SlotInputMode::None && m_candidateHitCount < m_candidateHits.Size()) {
-        PublishedSlotHitRecord& hit = m_candidateHits[m_candidateHitCount++];
+        const uint32_t hitIdx = m_candidateHitCount++;
+        HitWindowGuard guard{};
+        if (ui::UiWindowStack* renderingStack = ui::UiWindowStack::GetCurrentlyRenderingStack();
+            renderingStack != nullptr) {
+            BindWindowStackObserver(renderingStack);
+            const ui::UiWindowHandle winHandle = renderingStack->ResolveRenderingNovaViewWindow(
+                slot.desc.viewKey.View(), geomInput.contentOriginPhysical.x, geomInput.contentOriginPhysical.y,
+                geomInput.contentSizePhysical.x, geomInput.contentSizePhysical.y, true);
+            if (winHandle.IsValid()) {
+                guard.stack = renderingStack;
+                guard.slot = winHandle.slot;
+                guard.generation = winHandle.generation;
+                guard.stackGeneration = winHandle.stackGeneration;
+            }
+        }
+        m_candidateHitGuards[hitIdx] = guard;
+
+        PublishedSlotHitRecord& hit = m_candidateHits[hitIdx];
         hit = PublishedSlotHitRecord{};
         hit.presentationToken = m_nextPresentationToken;
         hit.surfaceRevision = m_currentSurfaceRevision;
@@ -1585,6 +1682,7 @@ Result<uint64_t> UiPresentationBridge::FinalizeAndPublishFrame(uint64_t gpuSubmi
     for (uint32_t i = 0u; i < m_candidateHitCount; ++i) {
         m_publishedHits[i] = m_candidateHits[i];
         m_publishedHits[i].presentationToken = token;
+        m_publishedHitGuards[i] = m_candidateHitGuards[i];
     }
 
     return Result<uint64_t>::Success(token);
@@ -1628,6 +1726,11 @@ SlotHitResult UiPresentationBridge::HitTestLogical(Vec2 logicalPoint, float dpr,
     for (uint32_t i = 0u; i < m_publishedHitCount; ++i) {
         const PublishedSlotHitRecord& rec = m_publishedHits[i];
         if (rec.inputMode == SlotInputMode::None) {
+            continue;
+        }
+        ErrorCode guardReject = ErrorCode::Ok;
+        if (!IsHitGuardInputAllowed(m_publishedHitGuards[i], guardReject)) {
+            firstSpecificReject = guardReject;
             continue;
         }
         const MountedDocument* doc = ResolveMountedDocument(rec.identity);
@@ -1756,6 +1859,13 @@ Result<SlotHitResult> UiPresentationBridge::ProcessPointerDown(uint32_t pointerI
     m_capture.presentationToken = hit.presentationToken;
     m_capture.startSourcePoint = hit.sourcePoint;
     m_capture.movedBeyondClickSlop = false;
+    m_captureWindowGuard = HitWindowGuard{};
+    for (uint32_t i = 0u; i < m_publishedHitCount; ++i) {
+        if (m_publishedHits[i].identity.MatchesBinding(docId) && m_publishedHits[i].slotIndex == hit.slotIndex) {
+            m_captureWindowGuard = m_publishedHitGuards[i];
+            break;
+        }
+    }
 
     SlotPointerEvent ev{};
     ev.kind = PointerEventKind::Down;
@@ -1774,6 +1884,12 @@ Result<SlotHitResult> UiPresentationBridge::ProcessPointerDown(uint32_t pointerI
 Result<bool> UiPresentationBridge::ProcessPointerMove(uint32_t pointerId, Vec2 logicalPoint, float dpr,
                                                       uint64_t surfaceRevision) noexcept {
     if (!m_capture.active || m_capture.pointerId != pointerId) {
+        return Result<bool>::Success(false);
+    }
+    ErrorCode guardReject = ErrorCode::Ok;
+    if (!IsHitGuardInputAllowed(m_captureWindowGuard, guardReject)) {
+        CancelActiveCapture(guardReject == ErrorCode::InvalidState ? CaptureCancelReason::ModalCovered
+                                                                   : CaptureCancelReason::DocumentClosed);
         return Result<bool>::Success(false);
     }
     if (surfaceRevision != m_publishedSurfaceRevision) {
@@ -1822,8 +1938,15 @@ Result<bool> UiPresentationBridge::ProcessPointerUp(uint32_t pointerId, Vec2 log
         // Late pointer-up after close/cancel NEVER clicks a reopened same-name slot (rmlui.md §6, §8.4).
         return Result<bool>::Success(false);
     }
+    ErrorCode guardReject = ErrorCode::Ok;
+    if (!IsHitGuardInputAllowed(m_captureWindowGuard, guardReject)) {
+        CancelActiveCapture(guardReject == ErrorCode::InvalidState ? CaptureCancelReason::ModalCovered
+                                                                   : CaptureCancelReason::DocumentClosed);
+        return Result<bool>::Success(false);
+    }
     const PointerCaptureState cap = m_capture;
     m_capture = PointerCaptureState{};
+    m_captureWindowGuard = HitWindowGuard{};
 
     const SlotHitResult hit = HitTestLogical(logicalPoint, dpr, surfaceRevision);
     const bool insideSameSlot =
@@ -1867,6 +1990,7 @@ void UiPresentationBridge::CancelActiveCapture(CaptureCancelReason /*reason*/) n
     PushPointerEvent(cancelEv);
 
     m_capture = PointerCaptureState{};
+    m_captureWindowGuard = HitWindowGuard{};
     ++m_diagnostics.canceledCaptures;
 }
 

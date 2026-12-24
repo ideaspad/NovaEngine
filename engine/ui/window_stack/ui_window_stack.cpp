@@ -22,6 +22,16 @@ constexpr uint32_t kMaxRequiredHitTargets = 8u;
 constexpr uint32_t kMaxInvalidationQueue = 8u;
 constexpr uint32_t kMaxActionQueue = 64u;
 constexpr uint32_t kMaxStepDedup = 64u;
+constexpr uint32_t kMaxStackObservers = 8u;
+constexpr uint32_t kMaxRenderingStackDepth = 8u;
+
+UiWindowStack* g_renderingStacks[kMaxRenderingStackDepth]{};
+uint32_t g_renderingStackDepth = 0u;
+
+struct StackObserverEntry {
+    void* userData = nullptr;
+    UiWindowStackObserverFn fn = nullptr;
+};
 
 [[nodiscard]] Error MakeStackError(ErrorCode code, const char* message, uint32_t position = 0u) noexcept {
     return Error{code, StringView("UI.WindowStack"), StringView(message), position};
@@ -581,10 +591,15 @@ struct WindowSlot {
 
     UiFixedText<64> windowId{};
     UiWindowMode mode = UiWindowMode::Overlay;
+    UiSceneTransitionPolicy sceneTransitionPolicy = UiSceneTransitionPolicy::CloseOnSceneChange;
+    UiInterruptionPolicy interruptionPolicy = UiInterruptionPolicy::PreserveState;
+    uint64_t sceneEpoch = 0u;
     bool isHudLayer = false;
     bool handleBackAction = true;
     bool closeOnBackdropClick = false;
     bool visible = false;
+    bool hiddenBySceneTransition = false;
+    bool pausedByInterruption = false;
     bool acceptingActions = false;
     bool subscriptionsActive = false;
 
@@ -1151,6 +1166,19 @@ struct UiWindowStackImpl {
     bool deferBeginHitValidation = false;
     bool suppressCommitTextureInvalidation = false;
 
+    // Cross-scene transition & OS/system interruption state.
+    uint64_t currentSceneEpoch = 0u;
+    uint64_t pendingSceneEpoch = 0u;
+    bool inSceneTransition = false;
+    UiFixedText<64> preTransitionFocusedWindowId{};
+    uint32_t interruptionDepth = 0u;
+    UiInterruptionReason lastInterruptionReason = UiInterruptionReason::AppBackground;
+    UiFixedText<64> preInterruptionFocusedWindowId{};
+
+    [[nodiscard]] uint64_t EffectiveSceneEpoch() const noexcept {
+        return inSceneTransition ? pendingSceneEpoch : currentSceneEpoch;
+    }
+
     // On-demand slot pointers (nullptr when Idle -> zero per-slot memory on empty stack!).
     // Slot & document generations stay persistent across frees so stale handles are always caught.
     FixedArray<WindowSlot*, UiWindowStack::kMaxWindowStackDepth> slotPtrs{};
@@ -1237,7 +1265,34 @@ struct UiWindowStackImpl {
     TabRuntime* tabRuntime = nullptr;
     ConfirmGuardRuntime* confirmRuntime = nullptr;
 
+    // Lightweight non-owning observers (e.g. UiPresentationBridge for <nova-view> modal isolation).
+    UiWindowStack* ownerStack = nullptr;
+    FixedArray<StackObserverEntry, kMaxStackObservers> stackObservers{};
+    uint32_t stackObserverCount = 0u;
+    bool renderNovaViewActive = false;
+    uint32_t renderNovaViewOrderCursor = 0u;
+    uint32_t renderNovaViewElemCursor = 0u;
+
     UiWindowStackStats stats{};
+
+    void NotifyStackObservers(UiWindowStackObserverEvent event, UiWindowHandle affectedWindow = {}) noexcept {
+        if (stackObserverCount == 0u || ownerStack == nullptr) {
+            return;
+        }
+        FixedArray<StackObserverEntry, kMaxStackObservers> snapshot{};
+        const uint32_t n = stackObserverCount;
+        for (uint32_t i = 0u; i < n; ++i) {
+            snapshot[i] = stackObservers[i];
+        }
+        if (event == UiWindowStackObserverEvent::StackShutdown) {
+            stackObserverCount = 0u;
+        }
+        for (uint32_t i = 0u; i < n; ++i) {
+            if (snapshot[i].fn != nullptr) {
+                snapshot[i].fn(snapshot[i].userData, ownerStack, event, affectedWindow);
+            }
+        }
+    }
 
     explicit UiWindowStackImpl(AllocatorContext alloc) noexcept
         : allocator(alloc), dynamicModels(alloc), actionQueue(alloc), stepDedup(alloc) {
@@ -1399,7 +1454,8 @@ struct UiWindowStackImpl {
         int32_t newExclusive = 0;
         for (int32_t i = static_cast<int32_t>(count) - 1; i >= 0; --i) {
             const WindowSlot* ws = slotPtrs[order[static_cast<uint32_t>(i)]];
-            if (ws == nullptr || (ws->state != UiWindowState::Active && ws->state != UiWindowState::Closing)) {
+            if (ws == nullptr || (ws->state != UiWindowState::Active && ws->state != UiWindowState::Closing) ||
+                ws->hiddenBySceneTransition) {
                 continue;
             }
             if (newBarrier < 0 && (ws->mode == UiWindowMode::Modal || ws->mode == UiWindowMode::Exclusive)) {
@@ -1413,8 +1469,11 @@ struct UiWindowStackImpl {
         cachedModalBarrierIndex = newBarrier;
         cachedExclusiveBaseIndex = newExclusive;
         ++stats.barrierRecomputeCount;
-        if (oldBarrier != newBarrier && callbacks.onModalBarrierChanged != nullptr) {
-            callbacks.onModalBarrierChanged(callbacks.userData, newBarrier >= 0, newBarrier);
+        if (oldBarrier != newBarrier) {
+            if (callbacks.onModalBarrierChanged != nullptr) {
+                callbacks.onModalBarrierChanged(callbacks.userData, newBarrier >= 0, newBarrier);
+            }
+            NotifyStackObservers(UiWindowStackObserverEvent::ModalBarrierChanged);
         }
     }
 
@@ -1857,7 +1916,7 @@ struct UiWindowStackImpl {
                 ws->document == nullptr) {
                 continue;
             }
-            const bool shouldShow = static_cast<int32_t>(i) >= exclusiveBase;
+            const bool shouldShow = (static_cast<int32_t>(i) >= exclusiveBase) && !ws->hiddenBySceneTransition;
             ws->visible = shouldShow;
             char zBuf[16]{};
             FormatZIndex(100 + static_cast<int32_t>(i) * 10, zBuf);
@@ -1886,7 +1945,15 @@ struct UiWindowStackImpl {
             UiWindowStackBridge::SyncContextState(*ui, context, nullptr, false, StringView(), nullptr, markDirty, false);
             return;
         }
-        const WindowSlot* topWs = slotPtrs[order[count - 1u]];
+        const WindowSlot* topVisibleWs = nullptr;
+        for (int32_t i = static_cast<int32_t>(count) - 1; i >= 0; --i) {
+            const WindowSlot* cand = slotPtrs[order[static_cast<uint32_t>(i)]];
+            if (cand != nullptr && cand->visible && !cand->hiddenBySceneTransition && cand->document != nullptr) {
+                topVisibleWs = cand;
+                break;
+            }
+        }
+        const WindowSlot* topWs = topVisibleWs != nullptr ? topVisibleWs : slotPtrs[order[count - 1u]];
         const int32_t barrierIdx = cachedModalBarrierIndex;
         StringView backdropId{};
         if (barrierIdx >= 0) {
@@ -1897,7 +1964,8 @@ struct UiWindowStackImpl {
         }
         Rml::Element* liveFocus = rmlCtx != nullptr ? rmlCtx->GetFocusElement() : nullptr;
         UiWindowStackBridge::SyncContextState(*ui, context, topWs != nullptr ? topWs->document : nullptr,
-                                              barrierIdx >= 0, backdropId, liveFocus, markDirty, true);
+                                              barrierIdx >= 0, backdropId, liveFocus, markDirty,
+                                              topVisibleWs != nullptr);
     }
 
     // A visual overlay may explicitly opt out of both pointer and keyboard
@@ -1916,6 +1984,7 @@ struct UiWindowStackImpl {
     [[nodiscard]] FocusResolution ResolveFocusTarget(WindowSlot& ws, bool preferSaved) noexcept {
         FocusResolution res{};
         if (ws.document == nullptr || !ws.visible || ws.state != UiWindowState::Active ||
+            ws.hiddenBySceneTransition || ws.pausedByInterruption ||
             IsPassiveOverlay(ws.mode, ws.document)) {
             return res;
         }
@@ -2008,7 +2077,8 @@ struct UiWindowStackImpl {
             focusedOnRoot = false;
             return;
         }
-        for (int32_t i = static_cast<int32_t>(count) - 1; i >= 0; --i) {
+        const int32_t minIdx = cachedModalBarrierIndex >= 0 ? cachedModalBarrierIndex : 0;
+        for (int32_t i = static_cast<int32_t>(count) - 1; i >= minIdx; --i) {
             WindowSlot* ws = slotPtrs[order[static_cast<uint32_t>(i)]];
             if (ws != nullptr && ws->state == UiWindowState::Active && ws->visible && ws->document != nullptr) {
                 const FocusResolution res = ResolveFocusTarget(*ws, preferSaved);
@@ -2073,11 +2143,11 @@ struct UiWindowStackImpl {
         for (int32_t i = static_cast<int32_t>(count) - 1; i >= minIdx; --i) {
             WindowSlot* ws = slotPtrs[order[static_cast<uint32_t>(i)]];
             if (ws == nullptr || (ws->state != UiWindowState::Active && ws->state != UiWindowState::Closing) ||
-                !ws->visible || ws->document == nullptr) {
+                ws->hiddenBySceneTransition || !ws->visible || ws->document == nullptr) {
                 continue;
             }
-            // Closing windows stop accepting new actions while keeping their modal barrier!
-            if (ws->state == UiWindowState::Closing || !ws->acceptingActions) {
+            // Closing or interruption-paused windows stop accepting new actions while keeping their modal barrier!
+            if (ws->state == UiWindowState::Closing || ws->pausedByInterruption || !ws->acceptingActions) {
                 if (ws->mode == UiWindowMode::Modal || ws->mode == UiWindowMode::Exclusive) {
                     out.orderIndex = i;
                     out.element = nullptr;
@@ -2400,9 +2470,15 @@ struct UiWindowStackImpl {
         InvalidatePendingThemeSwitch();
 
         const bool insertAtBase = ws->isHudLayer && (count > 0u);
+        const bool hideForScene =
+            inSceneTransition && ws->sceneTransitionPolicy == UiSceneTransitionPolicy::HideAndRestoreOnScene &&
+            ws->sceneEpoch < pendingSceneEpoch;
+        const bool pauseForInterruption =
+            interruptionDepth > 0u && ws->interruptionPolicy == UiInterruptionPolicy::PauseAndCancelCaptures;
 
         // A passive document can sit above the actual keyboard owner.
-        const bool preemptsInput = !insertAtBase && !IsPassiveOverlay(ws->mode, doc);
+        const bool preemptsInput =
+            !insertAtBase && !hideForScene && !pauseForInterruption && !IsPassiveOverlay(ws->mode, doc);
         if (preemptsInput && count > 0u) {
             const auto focused = FindOrderIndexById(focusedWindowId.View());
             WindowSlot* prevTop = slotPtrs[order[focused >= 0 ? static_cast<uint32_t>(focused) : count - 1u]];
@@ -2424,14 +2500,22 @@ struct UiWindowStackImpl {
         ws->documentGeneration = BumpGen(ws->documentGeneration);
         slotDocGenerations[slotIdx] = ws->documentGeneration;
         ws->state = UiWindowState::Active;
-        ws->visible = true;
-        ws->acceptingActions = true;
+        ws->hiddenBySceneTransition = hideForScene;
+        ws->pausedByInterruption = pauseForInterruption;
+        ws->visible = !hideForScene;
+        ws->acceptingActions = !hideForScene && !pauseForInterruption;
         ws->subscriptionsActive = true;
         ws->waitingForOldClose = false;
         ws->autoActivateOnOldClose = false;
         ws->payloadReady = false;
         ws->savedFocusElementId.Clear();
         ws->savedFocusWasRoot = false;
+        if (hideForScene) {
+            ++stats.sceneHiddenWindowCount;
+        }
+        if (pauseForInterruption) {
+            ++stats.interruptionPausedWindowCount;
+        }
 
         if (insertAtBase) {
             for (uint32_t k = count; k > 0u; --k) {
@@ -2476,6 +2560,7 @@ struct UiWindowStackImpl {
             existing.closeRequestSeq = ws.closeRequestSeq;
             existing.documentVersion = ws.documentVersion;
             existing.windowId = ws.windowId;
+            existing.sceneEpoch = ws.sceneEpoch;
             return existing;
         }
 
@@ -2506,6 +2591,8 @@ struct UiWindowStackImpl {
         ticket.closeRequestSeq = ws.closeRequestSeq;
         ticket.documentVersion = ws.documentVersion;
         ticket.windowId = ws.windowId;
+        ticket.sceneEpoch = ws.sceneEpoch;
+        NotifyStackObservers(UiWindowStackObserverEvent::WindowClosed, ticket.handle);
         return ticket;
     }
 
@@ -2563,6 +2650,7 @@ struct UiWindowStackImpl {
 
         // Notify Runtime2D / GPU cache to retire any external texture views tied to the closed window.
         EmitTextureInvalidation(UiTextureInvalidationReason::WindowClosed, closedHandle, closedWinId.View());
+        NotifyStackObservers(UiWindowStackObserverEvent::WindowClosed, closedHandle);
         RemoveTabGroupsForWindow(closedWinId.View());
         FinalizeConfirmGuardIfPending(closedWinId.View(), UiConfirmOutcome::ClosedExternally);
         InvalidatePendingThemeSwitch();
@@ -2988,6 +3076,9 @@ struct UiWindowStackImpl {
         if (toastRuntime == nullptr || deltaSeconds <= 0.0) {
             return;
         }
+        if (interruptionDepth > 0u) {
+            return;
+        }
         if (toastRuntime->config.pauseTimersDuringModal && cachedModalBarrierIndex >= 0) {
             return;
         }
@@ -3128,6 +3219,13 @@ struct UiWindowStackImpl {
         }
         for (size_t i = 0u; i < confirmRuntime->activeGuards.Size(); ++i) {
             ConfirmGuardEntry& g = confirmRuntime->activeGuards.Data()[i];
+            const int32_t orderIdx = FindOrderIndexByHandle(g.handle);
+            if (orderIdx >= 0) {
+                const WindowSlot* ws = slotPtrs[order[static_cast<uint32_t>(orderIdx)]];
+                if (ws != nullptr && (ws->hiddenBySceneTransition || ws->pausedByInterruption)) {
+                    continue;
+                }
+            }
             if (g.remainingArmSeconds > 0.0f) {
                 const double rem = static_cast<double>(g.remainingArmSeconds) - deltaSeconds;
                 g.remainingArmSeconds = rem > 0.0 ? static_cast<float>(rem) : 0.0f;
@@ -3224,6 +3322,7 @@ Result<void> UiWindowStack::Initialize(const UiWindowStackConfig& config) noexce
         return Result<void>::Failure(MakeStackError(ErrorCode::OutOfMemory, "UiWindowStackImpl allocation failed", 4));
     }
     UiWindowStackImpl* impl = ::new (mem) UiWindowStackImpl(config.allocator);
+    impl->ownerStack = this;
     impl->ui = config.uiSystem;
     impl->context = config.context;
     impl->callbacks = config.callbacks;
@@ -3261,6 +3360,11 @@ void UiWindowStack::Shutdown() noexcept {
         impl->pendingReopenCount = 0u;
         impl->cachedModalBarrierIndex = -1;
         impl->cachedExclusiveBaseIndex = 0;
+        impl->inSceneTransition = false;
+        impl->pendingSceneEpoch = 0u;
+        impl->preTransitionFocusedWindowId.Clear();
+        impl->interruptionDepth = 0u;
+        impl->preInterruptionFocusedWindowId.Clear();
         impl->DestroyConfirmRuntime();
         impl->DestroyTabRuntime();
         impl->DestroyToastRuntime();
@@ -3273,6 +3377,7 @@ void UiWindowStack::Shutdown() noexcept {
         if (hadLiveWindows) {
             impl->EmitTextureInvalidation(UiTextureInvalidationReason::StackShutdown, UiWindowHandle{}, StringView());
         }
+        impl->NotifyStackObservers(UiWindowStackObserverEvent::StackShutdown);
         impl->initialized = false;
     }
 
@@ -3334,6 +3439,40 @@ Result<void> UiWindowStack::Render(render::Graphics2D* overrideGraphics2D) noexc
     if (m_impl->ResolveLiveRmlContext() == nullptr) {
         return Result<void>::Failure(MakeStackError(ErrorCode::InvalidHandle, "UI context is no longer alive", 2));
     }
+    struct ScopedRenderGuard {
+        UiWindowStack* stack = nullptr;
+        UiWindowStackImpl* impl = nullptr;
+        bool pushed = false;
+        bool prevActive = false;
+        uint32_t prevOrder = 0u;
+        uint32_t prevElem = 0u;
+        ScopedRenderGuard(UiWindowStack* s, UiWindowStackImpl* im) noexcept : stack(s), impl(im) {
+            if (g_renderingStackDepth < kMaxRenderingStackDepth) {
+                g_renderingStacks[g_renderingStackDepth++] = s;
+                pushed = true;
+            }
+            if (impl != nullptr) {
+                prevActive = impl->renderNovaViewActive;
+                prevOrder = impl->renderNovaViewOrderCursor;
+                prevElem = impl->renderNovaViewElemCursor;
+                impl->renderNovaViewActive = true;
+                impl->renderNovaViewOrderCursor = 0u;
+                impl->renderNovaViewElemCursor = 0u;
+            }
+        }
+        ~ScopedRenderGuard() noexcept {
+            if (impl != nullptr) {
+                impl->renderNovaViewActive = prevActive;
+                impl->renderNovaViewOrderCursor = prevOrder;
+                impl->renderNovaViewElemCursor = prevElem;
+            }
+            if (pushed && g_renderingStackDepth > 0u) {
+                --g_renderingStackDepth;
+                g_renderingStacks[g_renderingStackDepth] = nullptr;
+            }
+        }
+    };
+    ScopedRenderGuard renderGuard(this, m_impl);
     return m_impl->ui->RenderContext(m_impl->context, overrideGraphics2D);
 }
 
@@ -3929,6 +4068,16 @@ Result<void> UiWindowStack::ValidateWindowCandidate(const UiWindowDesc& desc) no
         return Result<void>::Failure(
             MakeStackError(ErrorCode::InvalidArgument, "Layer 0 HUD must use UiWindowMode::Overlay", 11));
     }
+    if (static_cast<uint8_t>(desc.sceneTransitionPolicy) >
+        static_cast<uint8_t>(UiSceneTransitionPolicy::HideAndRestoreOnScene)) {
+        return Result<void>::Failure(
+            MakeStackError(ErrorCode::InvalidArgument, "invalid sceneTransitionPolicy", 15));
+    }
+    if (static_cast<uint8_t>(desc.interruptionPolicy) >
+        static_cast<uint8_t>(UiInterruptionPolicy::CloseOnInterruption)) {
+        return Result<void>::Failure(
+            MakeStackError(ErrorCode::InvalidArgument, "invalid interruptionPolicy", 16));
+    }
     Rml::SharedPtr<Rml::StyleSheetContainer> preSheet{};
     if (desc.applyInitialStyle) {
         Result<Rml::SharedPtr<Rml::StyleSheetContainer>> sRes =
@@ -3985,6 +4134,16 @@ Result<UiWindowPrepareTicket> UiWindowStack::BeginPushWindow(const UiWindowDesc&
     if (desc.isHudLayer && desc.mode != UiWindowMode::Overlay) {
         return Result<UiWindowPrepareTicket>::Failure(
             MakeStackError(ErrorCode::InvalidArgument, "Layer 0 HUD must use UiWindowMode::Overlay", 11));
+    }
+    if (static_cast<uint8_t>(desc.sceneTransitionPolicy) >
+        static_cast<uint8_t>(UiSceneTransitionPolicy::HideAndRestoreOnScene)) {
+        return Result<UiWindowPrepareTicket>::Failure(
+            MakeStackError(ErrorCode::InvalidArgument, "invalid sceneTransitionPolicy", 15));
+    }
+    if (static_cast<uint8_t>(desc.interruptionPolicy) >
+        static_cast<uint8_t>(UiInterruptionPolicy::CloseOnInterruption)) {
+        return Result<UiWindowPrepareTicket>::Failure(
+            MakeStackError(ErrorCode::InvalidArgument, "invalid interruptionPolicy", 16));
     }
     if (m_impl->FindPreparingSlotById(desc.windowId) >= 0) {
         return Result<UiWindowPrepareTicket>::Failure(
@@ -4089,10 +4248,15 @@ Result<UiWindowPrepareTicket> UiWindowStack::BeginPushWindow(const UiWindowDesc&
     ws->targetId = EncodeWindowTargetId(m_impl->stackGeneration, freeSlot, ws->generation);
     ws->windowId.Assign(desc.windowId);
     ws->mode = desc.mode;
+    ws->sceneTransitionPolicy = desc.sceneTransitionPolicy;
+    ws->interruptionPolicy = desc.interruptionPolicy;
+    ws->sceneEpoch = m_impl->EffectiveSceneEpoch();
     ws->isHudLayer = desc.isHudLayer;
     ws->handleBackAction = desc.handleBackAction;
     ws->closeOnBackdropClick = desc.closeOnBackdropClick;
     ws->visible = false;
+    ws->hiddenBySceneTransition = false;
+    ws->pausedByInterruption = false;
     ws->acceptingActions = false;
     ws->subscriptionsActive = false;
     ws->waitingForOldClose = queuedBehindClosing;
@@ -4133,6 +4297,7 @@ Result<UiWindowPrepareTicket> UiWindowStack::BeginPushWindow(const UiWindowDesc&
     ticket.requestSeq = ws->requestSeq;
     ticket.documentVersion = ws->documentVersion;
     ticket.windowId = ws->windowId;
+    ticket.sceneEpoch = ws->sceneEpoch;
     return Result<UiWindowPrepareTicket>::Success(ticket);
 }
 
@@ -4147,20 +4312,31 @@ Result<UiWindowHandle> UiWindowStack::CompletePushWindow(UiWindowPrepareTicket t
         return Result<UiWindowHandle>::Failure(
             MakeStackError(ErrorCode::InvalidHandle, "UI context is no longer alive", 2));
     }
-    // 4-tuple async callback verification: stackGeneration, slot+windowGeneration, requestSeq, documentVersion.
+    // 4-tuple + sceneEpoch async callback verification:
+    // stackGeneration, slot+windowGeneration, requestSeq, documentVersion, sceneEpoch.
+    const uint64_t effectiveEpoch = m_impl->EffectiveSceneEpoch();
     if (!ticket.IsValid() || ticket.handle.stackGeneration != m_impl->stackGeneration ||
         ticket.handle.slot > kMaxWindowStackDepth) {
         ++m_impl->stats.staleAsyncCompletionsRejected;
+        if (ticket.sceneEpoch != effectiveEpoch) {
+            ++m_impl->stats.sceneStaleTicketsRejected;
+        }
         return Result<UiWindowHandle>::Failure(
             MakeStackError(ErrorCode::StaleLease, "stale prepare ticket (stack/slot)", 3));
     }
     const uint32_t slotIdx = ticket.handle.slot - 1u;
     WindowSlot* ws = m_impl->slotPtrs[slotIdx];
     if (ws == nullptr || ws->state != UiWindowState::Preparing || ws->generation != ticket.handle.generation ||
-        ws->requestSeq != ticket.requestSeq || ws->documentVersion != ticket.documentVersion) {
+        ws->requestSeq != ticket.requestSeq || ws->documentVersion != ticket.documentVersion ||
+        ws->sceneEpoch != ticket.sceneEpoch ||
+        (ws->sceneTransitionPolicy == UiSceneTransitionPolicy::CloseOnSceneChange &&
+         ticket.sceneEpoch != effectiveEpoch)) {
         ++m_impl->stats.staleAsyncCompletionsRejected;
+        if (ticket.sceneEpoch != effectiveEpoch || (ws != nullptr && ws->sceneEpoch != ticket.sceneEpoch)) {
+            ++m_impl->stats.sceneStaleTicketsRejected;
+        }
         return Result<UiWindowHandle>::Failure(
-            MakeStackError(ErrorCode::StaleLease, "stale prepare ticket (gen/req/docVer)", 4));
+            MakeStackError(ErrorCode::StaleLease, "stale prepare ticket (gen/req/docVer/sceneEpoch)", 4));
     }
 
     if (ws->waitingForOldClose) {
@@ -4232,16 +4408,24 @@ Result<void> UiWindowStack::CancelPreparingWindow(UiWindowPrepareTicket ticket) 
     if (!IsInitialized()) {
         return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
     }
+    const uint64_t effectiveEpoch = m_impl->EffectiveSceneEpoch();
     if (!ticket.IsValid() || ticket.handle.stackGeneration != m_impl->stackGeneration ||
         ticket.handle.slot > kMaxWindowStackDepth) {
         ++m_impl->stats.staleAsyncCompletionsRejected;
+        if (ticket.sceneEpoch != effectiveEpoch) {
+            ++m_impl->stats.sceneStaleTicketsRejected;
+        }
         return Result<void>::Failure(MakeStackError(ErrorCode::StaleLease, "stale prepare ticket", 2));
     }
     const uint32_t slotIdx = ticket.handle.slot - 1u;
     WindowSlot* ws = m_impl->slotPtrs[slotIdx];
     if (ws == nullptr || ws->state != UiWindowState::Preparing || ws->generation != ticket.handle.generation ||
-        ws->requestSeq != ticket.requestSeq || ws->documentVersion != ticket.documentVersion) {
+        ws->requestSeq != ticket.requestSeq || ws->documentVersion != ticket.documentVersion ||
+        ws->sceneEpoch != ticket.sceneEpoch) {
         ++m_impl->stats.staleAsyncCompletionsRejected;
+        if (ticket.sceneEpoch != effectiveEpoch || (ws != nullptr && ws->sceneEpoch != ticket.sceneEpoch)) {
+            ++m_impl->stats.sceneStaleTicketsRejected;
+        }
         return Result<void>::Failure(MakeStackError(ErrorCode::StaleLease, "stale prepare ticket", 3));
     }
 
@@ -4299,12 +4483,14 @@ Result<UiWindowCloseTicket> UiWindowStack::BeginCloseWindow(StringView windowId)
         pt.requestSeq = pws.requestSeq;
         pt.documentVersion = pws.documentVersion;
         pt.windowId = pws.windowId;
+        pt.sceneEpoch = pws.sceneEpoch;
         (void)CancelPreparingWindow(pt);
         UiWindowCloseTicket doneTicket{};
         doneTicket.handle = pt.handle;
         doneTicket.closeRequestSeq = ++m_impl->nextCloseRequestSeq;
         doneTicket.documentVersion = pt.documentVersion;
         doneTicket.windowId = pt.windowId;
+        doneTicket.sceneEpoch = pt.sceneEpoch;
         return Result<UiWindowCloseTicket>::Success(doneTicket);
     }
     if (orderIdx < 0) {
@@ -4334,12 +4520,14 @@ Result<UiWindowCloseTicket> UiWindowStack::BeginCloseWindow(UiWindowHandle handl
         pt.requestSeq = pws.requestSeq;
         pt.documentVersion = pws.documentVersion;
         pt.windowId = pws.windowId;
+        pt.sceneEpoch = pws.sceneEpoch;
         (void)CancelPreparingWindow(pt);
         UiWindowCloseTicket doneTicket{};
         doneTicket.handle = handle;
         doneTicket.closeRequestSeq = ++m_impl->nextCloseRequestSeq;
         doneTicket.documentVersion = pt.documentVersion;
         doneTicket.windowId = pt.windowId;
+        doneTicket.sceneEpoch = pt.sceneEpoch;
         return Result<UiWindowCloseTicket>::Success(doneTicket);
     }
 
@@ -4360,16 +4548,26 @@ Result<void> UiWindowStack::CompleteCloseWindow(UiWindowCloseTicket ticket, UiWi
     if (rmlCtx == nullptr) {
         return Result<void>::Failure(MakeStackError(ErrorCode::InvalidHandle, "UI context is no longer alive", 2));
     }
+    const uint64_t effectiveEpoch = m_impl->EffectiveSceneEpoch();
     if (!ticket.IsValid() || ticket.handle.stackGeneration != m_impl->stackGeneration ||
         ticket.handle.slot > kMaxWindowStackDepth) {
         ++m_impl->stats.staleCloseCompletionsRejected;
+        if (ticket.sceneEpoch != effectiveEpoch) {
+            ++m_impl->stats.sceneStaleTicketsRejected;
+        }
         return Result<void>::Failure(MakeStackError(ErrorCode::StaleLease, "stale close ticket", 3));
     }
     const uint32_t slotIdx = ticket.handle.slot - 1u;
     const WindowSlot* ws = m_impl->slotPtrs[slotIdx];
     if (ws == nullptr || ws->state != UiWindowState::Closing || ws->generation != ticket.handle.generation ||
-        ws->closeRequestSeq != ticket.closeRequestSeq || ws->documentVersion != ticket.documentVersion) {
+        ws->closeRequestSeq != ticket.closeRequestSeq || ws->documentVersion != ticket.documentVersion ||
+        ws->sceneEpoch != ticket.sceneEpoch ||
+        (ws->sceneTransitionPolicy == UiSceneTransitionPolicy::CloseOnSceneChange &&
+         ticket.sceneEpoch != effectiveEpoch)) {
         ++m_impl->stats.staleCloseCompletionsRejected;
+        if (ticket.sceneEpoch != effectiveEpoch || (ws != nullptr && ws->sceneEpoch != ticket.sceneEpoch)) {
+            ++m_impl->stats.sceneStaleTicketsRejected;
+        }
         return Result<void>::Failure(MakeStackError(ErrorCode::StaleLease, "stale or duplicate close completion", 4));
     }
 
@@ -4527,6 +4725,7 @@ Result<void> UiWindowStack::CloseWindow(StringView windowId) noexcept {
             pt.requestSeq = pws.requestSeq;
             pt.documentVersion = pws.documentVersion;
             pt.windowId = pws.windowId;
+            pt.sceneEpoch = pws.sceneEpoch;
             return CancelPreparingWindow(pt);
         }
         return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "windowId not found", 3));
@@ -4559,6 +4758,7 @@ Result<void> UiWindowStack::CloseWindow(UiWindowHandle handle) noexcept {
         pt.requestSeq = pws.requestSeq;
         pt.documentVersion = pws.documentVersion;
         pt.windowId = pws.windowId;
+        pt.sceneEpoch = pws.sceneEpoch;
         return CancelPreparingWindow(pt);
     }
 
@@ -4612,6 +4812,8 @@ void UiWindowStack::ClearAll() noexcept {
     }
     m_impl->count = 0u;
     m_impl->pendingReopenCount = 0u;
+    m_impl->preTransitionFocusedWindowId.Clear();
+    m_impl->preInterruptionFocusedWindowId.Clear();
     ++m_impl->stackMutationEpoch;
     ++m_impl->stats.clearAllCount;
     m_impl->RecomputeBarrierCache();
@@ -4631,6 +4833,7 @@ void UiWindowStack::ClearAll() noexcept {
     if (hadLiveWindows) {
         m_impl->EmitTextureInvalidation(UiTextureInvalidationReason::StackCleared, UiWindowHandle{}, StringView());
     }
+    m_impl->NotifyStackObservers(UiWindowStackObserverEvent::StackCleared);
 }
 
 Result<void> UiWindowStack::FocusWindowElement(StringView windowId, StringView elementId) noexcept {
@@ -4651,8 +4854,9 @@ Result<void> UiWindowStack::FocusWindowElement(StringView windowId, StringView e
             MakeStackError(ErrorCode::InvalidState, "cannot focus window blocked by active modal barrier", 4));
     }
     WindowSlot* ws = m_impl->slotPtrs[m_impl->order[static_cast<uint32_t>(orderIdx)]];
-    if (ws == nullptr || ws->state != UiWindowState::Active || !ws->visible || ws->document == nullptr) {
-        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "window is hidden or closing", 5));
+    if (ws == nullptr || ws->state != UiWindowState::Active || !ws->visible || ws->document == nullptr ||
+        ws->hiddenBySceneTransition || ws->pausedByInterruption) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "window is hidden, paused, or closing", 5));
     }
     Rml::Element* target =
         elementId.IsEmpty() ? static_cast<Rml::Element*>(ws->document) : FindElementByIdSafe(ws->document, elementId);
@@ -5171,6 +5375,73 @@ Result<UiInputRouteResult> UiWindowStack::ProcessPointerClick(int32_t x, int32_t
     return ProcessPointerUp(0u, UiPointerButton::Primary, x, y, sequence);
 }
 
+Result<UiInputRouteResult> UiWindowStack::ProcessPointerWheel(int32_t x, int32_t y, float deltaX, float deltaY,
+                                                              uint32_t modifiers, uint64_t sequence) noexcept {
+    if (!IsInitialized()) {
+        return Result<UiInputRouteResult>::Failure(
+            MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
+    }
+    if (!isfinite(deltaX) || !isfinite(deltaY)) {
+        return Result<UiInputRouteResult>::Failure(
+            MakeStackError(ErrorCode::InvalidArgument, "non-finite pointer wheel delta", 2));
+    }
+    Rml::Context* rmlCtx = m_impl->ResolveLiveRmlContext();
+    if (rmlCtx == nullptr) {
+        return Result<UiInputRouteResult>::Failure(
+            MakeStackError(ErrorCode::InvalidHandle, "UI context is no longer alive", 3));
+    }
+    UiWindowStackBridge::SetNextSourceSequence(*m_impl->ui, m_impl->context, sequence);
+
+    UiInputRouteResult res{};
+    if (m_impl->count == 0u) {
+        return Result<UiInputRouteResult>::Success(res);
+    }
+
+    const bool modalActive = m_impl->cachedModalBarrierIndex >= 0;
+    const UiWindowStackImpl::HitTestOutcome hit = m_impl->HitTestAllowed(rmlCtx, x, y);
+    res.clippedOut = hit.clippedOut;
+    res.hitTargetId = hit.targetId;
+    res.hitBackdrop = hit.hitBackdrop;
+
+    if (hit.blockedByModal) {
+        (void)rmlCtx->ProcessMouseLeave();
+        ++m_impl->stats.modalBlockedPointers;
+        res.consumed = true;
+        res.blockedByModal = true;
+        if (hit.orderIndex >= 0) {
+            const WindowSlot* hws = m_impl->slotPtrs[m_impl->order[static_cast<uint32_t>(hit.orderIndex)]];
+            if (hws != nullptr) {
+                res.hitWindowId = hws->windowId;
+            }
+        }
+        AssignElementId(hit.element, res.hitElementId);
+        return Result<UiInputRouteResult>::Success(res);
+    }
+
+    if (hit.orderIndex >= 0 && hit.element != nullptr) {
+        const WindowSlot* hws = m_impl->slotPtrs[m_impl->order[static_cast<uint32_t>(hit.orderIndex)]];
+        if (hws != nullptr) {
+            res.hitWindowId = hws->windowId;
+        }
+        AssignElementId(hit.element, res.hitElementId);
+        (void)rmlCtx->ProcessMouseMove(x, y, 0);
+        const Result<bool> wheelRes =
+            m_impl->ui->ProcessPointerWheel(m_impl->context, deltaX, deltaY, modifiers, sequence);
+        if (wheelRes.IsErr()) {
+            return Result<UiInputRouteResult>::Failure(wheelRes.GetError());
+        }
+        m_impl->SyncUiSystemContext(rmlCtx, true);
+        res.consumed = true;
+        res.blockedByModal = modalActive;
+        return Result<UiInputRouteResult>::Success(res);
+    }
+
+    (void)rmlCtx->ProcessMouseLeave();
+    res.consumed = modalActive;
+    res.blockedByModal = modalActive;
+    return Result<UiInputRouteResult>::Success(res);
+}
+
 void UiWindowStack::CancelPointerCapture() noexcept {
     if (!IsInitialized()) {
         return;
@@ -5252,6 +5523,442 @@ void UiWindowStack::OnWorldChanged(uint64_t newWorldKey) noexcept {
     }
 }
 
+Result<void> UiWindowStack::OnSceneTransitionBegin(uint64_t nextSceneEpoch) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
+    }
+    Rml::Context* rmlCtx = m_impl->ResolveLiveRmlContext();
+    if (rmlCtx == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidHandle, "UI context is no longer alive", 2));
+    }
+    if (nextSceneEpoch == 0u) {
+        return Result<void>::Failure(
+            MakeStackError(ErrorCode::InvalidArgument, "nextSceneEpoch must be non-zero", 3));
+    }
+    if (nextSceneEpoch <= m_impl->currentSceneEpoch) {
+        return Result<void>::Failure(
+            MakeStackError(ErrorCode::StaleLease, "nextSceneEpoch must advance past currentSceneEpoch", 4));
+    }
+    if (m_impl->inSceneTransition) {
+        if (nextSceneEpoch == m_impl->pendingSceneEpoch) {
+            return Result<void>::Success();
+        }
+        if (nextSceneEpoch < m_impl->pendingSceneEpoch) {
+            return Result<void>::Failure(
+                MakeStackError(ErrorCode::StaleLease, "older scene transition epoch rejected", 5));
+        }
+    }
+
+    m_impl->InvalidatePendingLocaleRefresh(rmlCtx);
+    m_impl->InvalidatePendingThemeSwitch();
+
+    if (!m_impl->inSceneTransition) {
+        m_impl->preTransitionFocusedWindowId = m_impl->focusedWindowId;
+    }
+    for (uint32_t i = 0u; i < m_impl->count; ++i) {
+        WindowSlot* ws = m_impl->slotPtrs[m_impl->order[i]];
+        if (ws != nullptr && ws->state == UiWindowState::Active) {
+            m_impl->SaveScrollState(*ws);
+        }
+    }
+    if (!m_impl->focusedWindowId.IsEmpty()) {
+        const int32_t focusIdx = m_impl->FindOrderIndexById(m_impl->focusedWindowId.View());
+        if (focusIdx >= 0) {
+            WindowSlot* fws = m_impl->slotPtrs[m_impl->order[static_cast<uint32_t>(focusIdx)]];
+            if (fws != nullptr && fws->state == UiWindowState::Active) {
+                m_impl->SaveCurrentWindowFocus(rmlCtx, *fws);
+            }
+        }
+    }
+
+    const uint64_t prevCaptureTarget = m_impl->captureActive ? m_impl->capturedTargetId : 0u;
+    m_impl->CancelFocusedKeys();
+    m_impl->CancelActivePointerCapture(true, true, true);
+
+    m_impl->inSceneTransition = true;
+    m_impl->pendingSceneEpoch = nextSceneEpoch;
+    ++m_impl->stats.sceneTransitionBegins;
+
+    // 1. Cancel any Preparing slots whose policy is CloseOnSceneChange (invalidates their tickets).
+    for (uint32_t i = 0u; i < kMaxWindowStackDepth; ++i) {
+        WindowSlot* ws = m_impl->slotPtrs[i];
+        if (ws != nullptr && ws->state == UiWindowState::Preparing &&
+            ws->sceneTransitionPolicy == UiSceneTransitionPolicy::CloseOnSceneChange) {
+            m_impl->RemovePendingReopenEntry(i);
+            m_impl->ClearWindowSlotToIdle(i, rmlCtx);
+            ++m_impl->stats.prepareCanceledCount;
+            ++m_impl->stats.sceneClosedWindowCount;
+        }
+    }
+
+    // 2. Process stacked windows top-down per UiSceneTransitionPolicy.
+    FixedArray<UiWindowHandle, kMaxWindowStackDepth> closedHandles{};
+    FixedArray<UiFixedText<64>, kMaxWindowStackDepth> closedIds{};
+    uint32_t closedEventCount = 0u;
+    FixedArray<uint32_t, kMaxPendingRequests> promoteSlots{};
+    uint32_t promoteCount = 0u;
+    const bool hadBarrierBefore = m_impl->cachedModalBarrierIndex >= 0;
+
+    for (int32_t i = static_cast<int32_t>(m_impl->count) - 1; i >= 0; --i) {
+        const uint32_t orderIdx = static_cast<uint32_t>(i);
+        const uint32_t slotIdx = m_impl->order[orderIdx];
+        WindowSlot* ws = m_impl->slotPtrs[slotIdx];
+        if (ws == nullptr) {
+            continue;
+        }
+        if (ws->sceneTransitionPolicy == UiSceneTransitionPolicy::CloseOnSceneChange) {
+            const bool wasClosing = (ws->state == UiWindowState::Closing);
+            const uint32_t closedGen = ws->generation;
+            const uint64_t closedTargetId = ws->targetId;
+            const UiFixedText<64> closedWinId = ws->windowId;
+            const UiWindowHandle closedHandle{slotIdx + 1u, closedGen, m_impl->stackGeneration};
+
+            if (!wasClosing) {
+                ++m_impl->stats.closeStartedCount;
+            }
+            if (m_impl->callbacks.onCancelTarget != nullptr && closedTargetId != 0u &&
+                closedTargetId != prevCaptureTarget) {
+                m_impl->callbacks.onCancelTarget(m_impl->callbacks.userData, closedTargetId);
+            }
+
+            // Unlink any surviving queued reopen waiting on this closing window.
+            for (uint32_t r = 0u; r < m_impl->pendingReopenCount;) {
+                const uint32_t qSlot = m_impl->pendingReopenSlots[r];
+                WindowSlot* qws = m_impl->slotPtrs[qSlot];
+                if (qws != nullptr && qws->state == UiWindowState::Preparing && qws->waitingForOldClose &&
+                    ((qws->waitCloseSlot == slotIdx && qws->waitCloseGen == closedGen) ||
+                     qws->windowId.Equals(closedWinId.View()))) {
+                    m_impl->RemovePendingReopenEntry(qSlot);
+                    qws->waitingForOldClose = false;
+                    if ((qws->autoActivateOnOldClose || qws->payloadReady) && promoteCount < kMaxPendingRequests) {
+                        promoteSlots[promoteCount++] = qSlot;
+                    }
+                    continue;
+                }
+                ++r;
+            }
+
+            m_impl->ClearWindowSlotToIdle(slotIdx, rmlCtx);
+            m_impl->RemoveTabGroupsForWindow(closedWinId.View());
+            m_impl->FinalizeConfirmGuardIfPending(closedWinId.View(), UiConfirmOutcome::ClosedExternally);
+
+            for (uint32_t k = orderIdx; k + 1u < m_impl->count; ++k) {
+                m_impl->order[k] = m_impl->order[k + 1u];
+            }
+            --m_impl->count;
+            ++m_impl->stackMutationEpoch;
+            ++m_impl->stats.closeCompletedCount;
+            ++m_impl->stats.sceneClosedWindowCount;
+
+            if (closedEventCount < kMaxWindowStackDepth) {
+                closedHandles[closedEventCount] = closedHandle;
+                closedIds[closedEventCount] = closedWinId;
+                ++closedEventCount;
+            }
+        } else if (ws->sceneTransitionPolicy == UiSceneTransitionPolicy::HideAndRestoreOnScene) {
+            if (!ws->hiddenBySceneTransition) {
+                ws->hiddenBySceneTransition = true;
+                ws->acceptingActions = false;
+                if (ws->state == UiWindowState::Active) {
+                    ++m_impl->stats.sceneHiddenWindowCount;
+                }
+            }
+        }
+        // UiSceneTransitionPolicy::PersistAcrossScene stays active and visible.
+    }
+
+    m_impl->RecomputeBarrierCache();
+    const bool hasBarrierAfter = m_impl->cachedModalBarrierIndex >= 0;
+    if (hadBarrierBefore || hasBarrierAfter) {
+        UiWindowStackBridge::SuppressHeldKeysOnBarrierChange(*m_impl->ui, m_impl->context);
+    }
+
+    UiWindowStackBridge::FlushContextUpdate(*m_impl->ui, m_impl->context);
+    m_impl->SyncVisibilityAndZOrder();
+    m_impl->RestoreFocusPreservingWindow(rmlCtx, m_impl->focusedWindowId.View(), true);
+    m_impl->SyncUiSystemContext(rmlCtx, true);
+    m_impl->UpdateResourcePeaks();
+
+    for (uint32_t e = 0u; e < closedEventCount; ++e) {
+        m_impl->EmitTextureInvalidation(UiTextureInvalidationReason::WindowClosed, closedHandles[e],
+                                        closedIds[e].View());
+    }
+    for (uint32_t p = 0u; p < promoteCount; ++p) {
+        (void)m_impl->ActivatePreparingSlot(rmlCtx, promoteSlots[p], nullptr);
+    }
+    m_impl->NotifyStackObservers(UiWindowStackObserverEvent::SceneOrInterruptionChanged);
+    return Result<void>::Success();
+}
+
+Result<void> UiWindowStack::OnSceneTransitionComplete(uint64_t nextSceneEpoch) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
+    }
+    Rml::Context* rmlCtx = m_impl->ResolveLiveRmlContext();
+    if (rmlCtx == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidHandle, "UI context is no longer alive", 2));
+    }
+    if (!m_impl->inSceneTransition) {
+        return Result<void>::Failure(
+            MakeStackError(ErrorCode::InvalidState, "no scene transition in progress", 3));
+    }
+    if (nextSceneEpoch != m_impl->pendingSceneEpoch) {
+        return Result<void>::Failure(
+            MakeStackError(ErrorCode::StaleLease, "scene transition complete epoch mismatch", 4));
+    }
+
+    m_impl->InvalidatePendingLocaleRefresh(rmlCtx);
+    m_impl->InvalidatePendingThemeSwitch();
+
+    const bool hadBarrierBefore = m_impl->cachedModalBarrierIndex >= 0;
+    m_impl->currentSceneEpoch = nextSceneEpoch;
+    m_impl->pendingSceneEpoch = 0u;
+    m_impl->inSceneTransition = false;
+    ++m_impl->stats.sceneTransitionCompletes;
+
+    for (uint32_t i = 0u; i < m_impl->count; ++i) {
+        WindowSlot* ws = m_impl->slotPtrs[m_impl->order[i]];
+        if (ws != nullptr && ws->hiddenBySceneTransition) {
+            ws->hiddenBySceneTransition = false;
+            if (ws->state == UiWindowState::Active) {
+                ws->acceptingActions = !ws->pausedByInterruption;
+                ++m_impl->stats.sceneRestoredWindowCount;
+            }
+        }
+    }
+
+    ++m_impl->stackMutationEpoch;
+    m_impl->RecomputeBarrierCache();
+    const bool hasBarrierAfter = m_impl->cachedModalBarrierIndex >= 0;
+    if (hadBarrierBefore != hasBarrierAfter) {
+        UiWindowStackBridge::SuppressHeldKeysOnBarrierChange(*m_impl->ui, m_impl->context);
+    }
+
+    UiWindowStackBridge::FlushContextUpdate(*m_impl->ui, m_impl->context);
+    m_impl->SyncVisibilityAndZOrder();
+    for (uint32_t i = 0u; i < m_impl->count; ++i) {
+        WindowSlot* ws = m_impl->slotPtrs[m_impl->order[i]];
+        if (ws != nullptr && ws->visible && ws->state == UiWindowState::Active) {
+            m_impl->RestoreScrollState(*ws);
+        }
+    }
+    m_impl->RestoreFocusPreservingWindow(rmlCtx, m_impl->preTransitionFocusedWindowId.View(), true);
+    m_impl->preTransitionFocusedWindowId.Clear();
+    m_impl->SyncUiSystemContext(rmlCtx, true);
+    m_impl->UpdateResourcePeaks();
+    m_impl->NotifyStackObservers(UiWindowStackObserverEvent::SceneOrInterruptionChanged);
+    return Result<void>::Success();
+}
+
+bool UiWindowStack::IsInSceneTransition() const noexcept {
+    return IsInitialized() && m_impl->inSceneTransition;
+}
+
+uint64_t UiWindowStack::CurrentSceneEpoch() const noexcept {
+    return IsInitialized() ? m_impl->currentSceneEpoch : 0u;
+}
+
+Result<void> UiWindowStack::OnSystemInterruptionBegin(UiInterruptionReason reason) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
+    }
+    Rml::Context* rmlCtx = m_impl->ResolveLiveRmlContext();
+    if (rmlCtx == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidHandle, "UI context is no longer alive", 2));
+    }
+    if (static_cast<uint8_t>(reason) > static_cast<uint8_t>(UiInterruptionReason::AudioOrCall)) {
+        return Result<void>::Failure(
+            MakeStackError(ErrorCode::InvalidArgument, "invalid UiInterruptionReason", 3));
+    }
+
+    m_impl->InvalidatePendingLocaleRefresh(rmlCtx);
+    m_impl->InvalidatePendingThemeSwitch();
+
+    if (m_impl->interruptionDepth == 0u) {
+        m_impl->preInterruptionFocusedWindowId = m_impl->focusedWindowId;
+        for (uint32_t i = 0u; i < m_impl->count; ++i) {
+            WindowSlot* ws = m_impl->slotPtrs[m_impl->order[i]];
+            if (ws != nullptr && ws->state == UiWindowState::Active) {
+                m_impl->SaveScrollState(*ws);
+            }
+        }
+        if (!m_impl->focusedWindowId.IsEmpty()) {
+            const int32_t focusIdx = m_impl->FindOrderIndexById(m_impl->focusedWindowId.View());
+            if (focusIdx >= 0) {
+                WindowSlot* fws = m_impl->slotPtrs[m_impl->order[static_cast<uint32_t>(focusIdx)]];
+                if (fws != nullptr && fws->state == UiWindowState::Active) {
+                    m_impl->SaveCurrentWindowFocus(rmlCtx, *fws);
+                }
+            }
+        }
+    }
+
+    const uint64_t prevCaptureTarget = m_impl->captureActive ? m_impl->capturedTargetId : 0u;
+    m_impl->keyPresses = {};
+    m_impl->CancelActivePointerCapture(true, true, true);
+    ++m_impl->stats.interruptionCaptureCancelCount;
+    UiWindowStackBridge::InterruptHostTextInput(*m_impl->ui, m_impl->context);
+    UiWindowStackBridge::SuppressHeldKeysOnBarrierChange(*m_impl->ui, m_impl->context);
+
+    ++m_impl->interruptionDepth;
+    m_impl->lastInterruptionReason = reason;
+    ++m_impl->stats.interruptionBegins;
+
+    // 1. Cancel any Preparing slots whose policy is CloseOnInterruption.
+    for (uint32_t i = 0u; i < kMaxWindowStackDepth; ++i) {
+        WindowSlot* ws = m_impl->slotPtrs[i];
+        if (ws != nullptr && ws->state == UiWindowState::Preparing &&
+            ws->interruptionPolicy == UiInterruptionPolicy::CloseOnInterruption) {
+            m_impl->RemovePendingReopenEntry(i);
+            m_impl->ClearWindowSlotToIdle(i, rmlCtx);
+            ++m_impl->stats.prepareCanceledCount;
+            ++m_impl->stats.interruptionClosedWindowCount;
+        }
+    }
+
+    // 2. Enforce per-window UiInterruptionPolicy top-down.
+    FixedArray<UiWindowHandle, kMaxWindowStackDepth> closedHandles{};
+    FixedArray<UiFixedText<64>, kMaxWindowStackDepth> closedIds{};
+    uint32_t closedEventCount = 0u;
+    FixedArray<uint32_t, kMaxPendingRequests> promoteSlots{};
+    uint32_t promoteCount = 0u;
+
+    for (int32_t i = static_cast<int32_t>(m_impl->count) - 1; i >= 0; --i) {
+        const uint32_t orderIdx = static_cast<uint32_t>(i);
+        const uint32_t slotIdx = m_impl->order[orderIdx];
+        WindowSlot* ws = m_impl->slotPtrs[slotIdx];
+        if (ws == nullptr) {
+            continue;
+        }
+        if (ws->interruptionPolicy == UiInterruptionPolicy::CloseOnInterruption) {
+            const bool wasClosing = (ws->state == UiWindowState::Closing);
+            const uint32_t closedGen = ws->generation;
+            const uint64_t closedTargetId = ws->targetId;
+            const UiFixedText<64> closedWinId = ws->windowId;
+            const UiWindowHandle closedHandle{slotIdx + 1u, closedGen, m_impl->stackGeneration};
+
+            if (!wasClosing) {
+                ++m_impl->stats.closeStartedCount;
+            }
+            if (m_impl->callbacks.onCancelTarget != nullptr && closedTargetId != 0u &&
+                closedTargetId != prevCaptureTarget) {
+                m_impl->callbacks.onCancelTarget(m_impl->callbacks.userData, closedTargetId);
+            }
+
+            for (uint32_t r = 0u; r < m_impl->pendingReopenCount;) {
+                const uint32_t qSlot = m_impl->pendingReopenSlots[r];
+                WindowSlot* qws = m_impl->slotPtrs[qSlot];
+                if (qws != nullptr && qws->state == UiWindowState::Preparing && qws->waitingForOldClose &&
+                    ((qws->waitCloseSlot == slotIdx && qws->waitCloseGen == closedGen) ||
+                     qws->windowId.Equals(closedWinId.View()))) {
+                    m_impl->RemovePendingReopenEntry(qSlot);
+                    qws->waitingForOldClose = false;
+                    if ((qws->autoActivateOnOldClose || qws->payloadReady) && promoteCount < kMaxPendingRequests) {
+                        promoteSlots[promoteCount++] = qSlot;
+                    }
+                    continue;
+                }
+                ++r;
+            }
+
+            m_impl->ClearWindowSlotToIdle(slotIdx, rmlCtx);
+            m_impl->RemoveTabGroupsForWindow(closedWinId.View());
+            m_impl->FinalizeConfirmGuardIfPending(closedWinId.View(), UiConfirmOutcome::ClosedExternally);
+
+            for (uint32_t k = orderIdx; k + 1u < m_impl->count; ++k) {
+                m_impl->order[k] = m_impl->order[k + 1u];
+            }
+            --m_impl->count;
+            ++m_impl->stackMutationEpoch;
+            ++m_impl->stats.closeCompletedCount;
+            ++m_impl->stats.interruptionClosedWindowCount;
+
+            if (closedEventCount < kMaxWindowStackDepth) {
+                closedHandles[closedEventCount] = closedHandle;
+                closedIds[closedEventCount] = closedWinId;
+                ++closedEventCount;
+            }
+        } else if (ws->interruptionPolicy == UiInterruptionPolicy::PauseAndCancelCaptures) {
+            if (ws->state == UiWindowState::Active && !ws->pausedByInterruption) {
+                ws->pausedByInterruption = true;
+                ws->acceptingActions = false;
+                ++m_impl->stats.interruptionPausedWindowCount;
+            }
+        }
+        // UiInterruptionPolicy::PreserveState preserves its active state while captures are canceled.
+    }
+
+    m_impl->RecomputeBarrierCache();
+    UiWindowStackBridge::FlushContextUpdate(*m_impl->ui, m_impl->context);
+    m_impl->SyncVisibilityAndZOrder();
+    m_impl->RestoreFocusPreservingWindow(rmlCtx, m_impl->focusedWindowId.View(), true);
+    m_impl->SyncUiSystemContext(rmlCtx, true);
+    m_impl->UpdateResourcePeaks();
+
+    for (uint32_t e = 0u; e < closedEventCount; ++e) {
+        m_impl->EmitTextureInvalidation(UiTextureInvalidationReason::WindowClosed, closedHandles[e],
+                                        closedIds[e].View());
+    }
+    for (uint32_t p = 0u; p < promoteCount; ++p) {
+        (void)m_impl->ActivatePreparingSlot(rmlCtx, promoteSlots[p], nullptr);
+    }
+    m_impl->NotifyStackObservers(UiWindowStackObserverEvent::SceneOrInterruptionChanged);
+    return Result<void>::Success();
+}
+
+Result<void> UiWindowStack::OnSystemInterruptionEnd() noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
+    }
+    Rml::Context* rmlCtx = m_impl->ResolveLiveRmlContext();
+    if (rmlCtx == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidHandle, "UI context is no longer alive", 2));
+    }
+    if (m_impl->interruptionDepth == 0u) {
+        return Result<void>::Success();
+    }
+
+    --m_impl->interruptionDepth;
+    ++m_impl->stats.interruptionEnds;
+    if (m_impl->interruptionDepth > 0u) {
+        return Result<void>::Success();
+    }
+
+    for (uint32_t i = 0u; i < m_impl->count; ++i) {
+        WindowSlot* ws = m_impl->slotPtrs[m_impl->order[i]];
+        if (ws != nullptr && ws->pausedByInterruption) {
+            ws->pausedByInterruption = false;
+            if (ws->state == UiWindowState::Active && !ws->hiddenBySceneTransition) {
+                ws->acceptingActions = true;
+            }
+        }
+    }
+
+    m_impl->RecomputeBarrierCache();
+    UiWindowStackBridge::FlushContextUpdate(*m_impl->ui, m_impl->context);
+    m_impl->SyncVisibilityAndZOrder();
+    for (uint32_t i = 0u; i < m_impl->count; ++i) {
+        WindowSlot* ws = m_impl->slotPtrs[m_impl->order[i]];
+        if (ws != nullptr && ws->visible && ws->state == UiWindowState::Active) {
+            m_impl->RestoreScrollState(*ws);
+        }
+    }
+    m_impl->RestoreFocusPreservingWindow(rmlCtx, m_impl->preInterruptionFocusedWindowId.View(), true);
+    m_impl->preInterruptionFocusedWindowId.Clear();
+    m_impl->SyncUiSystemContext(rmlCtx, true);
+    m_impl->UpdateResourcePeaks();
+    m_impl->NotifyStackObservers(UiWindowStackObserverEvent::SceneOrInterruptionChanged);
+    return Result<void>::Success();
+}
+
+bool UiWindowStack::IsInterrupted() const noexcept {
+    return IsInitialized() && m_impl->interruptionDepth > 0u;
+}
+
+uint32_t UiWindowStack::GetInterruptionDepth() const noexcept {
+    return IsInitialized() ? m_impl->interruptionDepth : 0u;
+}
+
 bool UiWindowStack::IsPointerCaptureActive() const noexcept { return IsInitialized() && m_impl->captureActive; }
 
 UiPointerId UiWindowStack::GetCapturedPointerId() const noexcept {
@@ -5323,19 +6030,53 @@ Result<UiKeyRouteResult> UiWindowStack::ProcessKeyEventWithModifiers(
             const auto& stats = m_impl->stats;
             const uint64_t actions = stats.actionEventsDispatched + stats.actionEventsDropped;
             const bool editing = m_impl->ui->WantsTextInput(m_impl->context);
-            const bool stopped = UiWindowStackBridge::DispatchFocusedKey(
-                *m_impl->ui, m_impl->context, keyCode, pressed, modifiers);
-            // An RML callback can enqueue an action without stopping bubbling.
-            // Such a shortcut must not also become a gameplay edge.
-            res.consumedByUi |= stopped || editing ||
-                actions != stats.actionEventsDispatched + stats.actionEventsDropped;
-            if (pressed) *key = (res.consumedByUi || modalBarrier) ? KeyPress::Consumed : KeyPress::Passed;
-            if (auto* next = rmlCtx->GetFocusElement(); next != focus) {
-                m_impl->CancelFocusedKeys();
-                if (next && next->GetOwnerDocument() == target->document) {
-                    AssignElementId(next, m_impl->focusedElementId);
-                    m_impl->focusedOnRoot = next == target->document;
-                    m_impl->SyncUiSystemContext(rmlCtx, true);
+            const bool isActivationKey = (keyCode == 13u || keyCode == 136u || keyCode == 32u);
+            const bool canKeyboardClick =
+                focus != nullptr && focus->GetComputedValues().tab_index() == Rml::Style::TabIndex::Auto;
+            const UiFixedText<64> targetWinId = target->windowId;
+            UiFixedText<64> focusElId{};
+            AssignElementId(focus, focusElId);
+            ConfirmClickAction kbGuardAction = ConfirmClickAction::NotGuarded;
+            if (pressed && !editing && isActivationKey && canKeyboardClick) {
+                if (repeat) {
+                    if (m_impl->FindConfirmGuardIndex(targetWinId.View()) >= 0) {
+                        kbGuardAction = ConfirmClickAction::Block;
+                    }
+                } else {
+                    kbGuardAction = m_impl->EvaluateConfirmGuardClick(targetWinId.View(), focusElId.View());
+                }
+            }
+            if (kbGuardAction == ConfirmClickAction::Block) {
+                res.consumedByUi = true;
+                *key = KeyPress::Consumed;
+            } else {
+                const bool stopped = UiWindowStackBridge::DispatchFocusedKey(
+                    *m_impl->ui, m_impl->context, keyCode, pressed, modifiers);
+                // An RML callback can enqueue an action without stopping bubbling.
+                // Such a shortcut must not also become a gameplay edge.
+                res.consumedByUi |= stopped || editing ||
+                    actions != stats.actionEventsDispatched + stats.actionEventsDropped;
+                if (kbGuardAction == ConfirmClickAction::ConfirmedAutoClose ||
+                    kbGuardAction == ConfirmClickAction::CanceledAutoClose) {
+                    res.consumedByUi = true;
+                    const int32_t stillIdx = m_impl->FindOrderIndexById(targetWinId.View());
+                    if (stillIdx >= 0) {
+                        ++m_impl->stats.popCount;
+                        m_impl->CloseWindowAtOrderIndex(rmlCtx, static_cast<uint32_t>(stillIdx), true);
+                    }
+                    if (pressed) {
+                        *key = KeyPress::Canceled;
+                    }
+                } else {
+                    if (pressed) *key = (res.consumedByUi || modalBarrier) ? KeyPress::Consumed : KeyPress::Passed;
+                    if (auto* next = rmlCtx->GetFocusElement(); next != focus) {
+                        m_impl->CancelFocusedKeys();
+                        if (next && next->GetOwnerDocument() == target->document) {
+                            AssignElementId(next, m_impl->focusedElementId);
+                            m_impl->focusedOnRoot = next == target->document;
+                            m_impl->SyncUiSystemContext(rmlCtx, true);
+                        }
+                    }
                 }
             }
         }
@@ -5415,7 +6156,21 @@ Result<UiBackActionResult> UiWindowStack::ProcessBackAction(uint64_t sequence) n
             ++m_impl->stats.backActionsHandled;
             return Result<UiBackActionResult>::Success(res);
         }
-        if (ws->state != UiWindowState::Active || !ws->visible) {
+        if (ws->state != UiWindowState::Active || !ws->visible || ws->hiddenBySceneTransition) {
+            continue;
+        }
+        if (ws->pausedByInterruption) {
+            if (ws->mode == UiWindowMode::Modal || ws->mode == UiWindowMode::Exclusive) {
+                res.handled = true;
+                res.blockedByModal = true;
+                res.closedWindow = false;
+                res.handledByWindowId = ws->windowId;
+                res.newTopWindowId = m_impl->slotPtrs[m_impl->order[m_impl->count - 1u]]->windowId;
+                res.restoredFocusElementId = m_impl->focusedElementId;
+                ++m_impl->stats.modalBlockedBackActions;
+                ++m_impl->stats.backActionsHandled;
+                return Result<UiBackActionResult>::Success(res);
+            }
             continue;
         }
         if (ws->handleBackAction) {
@@ -6267,6 +7022,220 @@ Result<void> UiWindowStack::RegisterTheme(const UiThemeDescriptor& desc) noexcep
         return Result<void>::Failure(MakeStackError(ErrorCode::OutOfMemory, "theme descriptor staging failed", 12));
     }
     (void)rt->themes.TryPushBack(entry);
+    return Result<void>::Success();
+}
+
+Result<void> UiWindowStack::ReplaceTheme(const UiThemeDescriptor& desc) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
+    }
+    if (desc.themeId.IsEmpty() || desc.themeId.Size() >= 64u || !IsValidUtf8NoNul(desc.themeId)) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidArgument, "invalid themeId", 2));
+    }
+    if (desc.tokens.Size() > kMaxTokensPerTheme) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::OutOfCapacity, "theme token count exceeds max 128", 3));
+    }
+    for (size_t i = 0u; i < desc.tokens.Size(); ++i) {
+        if (!IsValidThemeToken(desc.tokens[i])) {
+            return Result<void>::Failure(MakeStackError(ErrorCode::InvalidArgument, "invalid theme token", 4));
+        }
+        for (size_t j = 0u; j < i; ++j) {
+            if (desc.tokens[j].name.Equals(desc.tokens[i].name.View())) {
+                return Result<void>::Failure(MakeStackError(ErrorCode::DuplicateKey, "duplicate theme token name", 5));
+            }
+        }
+    }
+    if (desc.applyStylesheet && desc.stylesheetPathOrContent.IsEmpty()) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidArgument, "empty theme stylesheet", 6));
+    }
+
+    ThemeRuntime* rt = m_impl->EnsureThemeRuntime();
+    if (rt == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::OutOfMemory, "ThemeRuntime alloc OOM", 7));
+    }
+    if (rt->hasPendingSwitch) {
+        return Result<void>::Failure(
+            MakeStackError(ErrorCode::InvalidState, "cannot replace theme while switch is pending", 8));
+    }
+    const int32_t existingIdx = rt->FindThemeIndex(desc.themeId);
+    if (existingIdx < 0) {
+        return RegisterTheme(desc);
+    }
+
+    // Build isolated candidate entry; existing entry stays untouched until commit succeeds.
+    void* mem = m_impl->allocator.AllocateRaw(sizeof(ThemeEntry), alignof(ThemeEntry));
+    if (mem == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::OutOfMemory, "ThemeEntry alloc OOM", 9));
+    }
+    ThemeEntry* candidate = ::new (mem) ThemeEntry(m_impl->allocator);
+    candidate->themeId.Assign(desc.themeId);
+    candidate->applyStylesheet = desc.applyStylesheet;
+    candidate->isInlineStylesheet = desc.isInlineStylesheet;
+    candidate->verifyCriticalHitTargets = desc.verifyCriticalHitTargets;
+
+    bool ok = true;
+    if (!desc.tokens.IsEmpty()) {
+        ok = candidate->tokens.Reserve(desc.tokens.Size());
+        for (size_t i = 0u; ok && i < desc.tokens.Size(); ++i) {
+            ok = candidate->tokens.TryPushBack(desc.tokens[i]);
+        }
+    }
+    if (ok && desc.applyStylesheet) {
+        if (desc.isInlineStylesheet) {
+            ok = candidate->inlineStylesheet.TryAssign(desc.stylesheetPathOrContent);
+        } else {
+            if (desc.stylesheetPathOrContent.Size() >= 128u) {
+                ok = false;
+            } else {
+                candidate->stylesheetPath.Assign(desc.stylesheetPathOrContent);
+            }
+        }
+    }
+    auto destroyCandidate = [&]() noexcept {
+        candidate->~ThemeEntry();
+        m_impl->allocator.DeallocateRaw(candidate, sizeof(ThemeEntry), alignof(ThemeEntry));
+        candidate = nullptr;
+    };
+    if (!ok) {
+        destroyCandidate();
+        return Result<void>::Failure(MakeStackError(ErrorCode::OutOfMemory, "theme descriptor staging failed", 10));
+    }
+
+    if (existingIdx != rt->activeThemeIndex) {
+        ThemeEntry* oldEntry = rt->themes.Data()[static_cast<size_t>(existingIdx)];
+        rt->themes.Data()[static_cast<size_t>(existingIdx)] = candidate;
+        oldEntry->~ThemeEntry();
+        m_impl->allocator.DeallocateRaw(oldEntry, sizeof(ThemeEntry), alignof(ThemeEntry));
+        return Result<void>::Success();
+    }
+
+    // Replacing the currently active theme: run full transactional preflight before mutating live DOM!
+    Rml::Context* rmlCtx = m_impl->ResolveLiveRmlContext();
+    if (rmlCtx == nullptr) {
+        destroyCandidate();
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidHandle, "UI context is no longer alive", 11));
+    }
+
+    Rml::SharedPtr<Rml::StyleSheetContainer> parsedSheet{};
+    if (candidate->applyStylesheet) {
+        const StringView src = candidate->isInlineStylesheet ? candidate->inlineStylesheet.View()
+                                                             : candidate->stylesheetPath.View();
+        Result<Rml::SharedPtr<Rml::StyleSheetContainer>> sRes =
+            m_impl->ParseStyleSheet(src, candidate->isInlineStylesheet);
+        if (sRes.IsErr()) {
+            destroyCandidate();
+            ++m_impl->stats.themeSwitchFailures;
+            ++m_impl->stats.themeRollbacks;
+            return Result<void>::Failure(sRes.GetError());
+        }
+        parsedSheet = std::move(sRes.Value());
+    }
+
+    for (uint32_t i = 0u; i < m_impl->count; ++i) {
+        const WindowSlot* ws = m_impl->slotPtrs[m_impl->order[i]];
+        if (ws == nullptr || ws->state != UiWindowState::Active || ws->document == nullptr) {
+            continue;
+        }
+        ErrorCode tokenErr = ErrorCode::Ok;
+        if (!ValidateThemeTokensAgainstDocument(ws->document, *candidate, m_impl->allocator, tokenErr)) {
+            destroyCandidate();
+            ++m_impl->stats.themeSwitchFailures;
+            ++m_impl->stats.themeRollbacks;
+            return Result<void>::Failure(MakeStackError(
+                tokenErr, "active window references missing or mismatched theme token", 12));
+        }
+    }
+
+    if (parsedSheet && candidate->verifyCriticalHitTargets) {
+        const int32_t exclusiveBase = m_impl->cachedExclusiveBaseIndex;
+        for (uint32_t i = 0u; i < m_impl->count; ++i) {
+            const WindowSlot* ws = m_impl->slotPtrs[m_impl->order[i]];
+            if (ws == nullptr || ws->state != UiWindowState::Active || static_cast<int32_t>(i) < exclusiveBase) {
+                continue;
+            }
+            if (ws->requiredHitCount == 0u && ws->defaultFocusElementId.IsEmpty()) {
+                continue;
+            }
+            Result<Rml::ElementDocument*> candDocRes =
+                m_impl->LoadCandidateDocument(rmlCtx, ws->rmlPath.View(), ws->inlineRml.View(), ws->isInlineRml);
+            if (candDocRes.IsErr()) {
+                destroyCandidate();
+                ++m_impl->stats.themeSwitchFailures;
+                ++m_impl->stats.themeRollbacks;
+                return Result<void>::Failure(candDocRes.GetError());
+            }
+            Rml::ElementDocument* candDoc = candDocRes.Value();
+            candDoc->SetStyleSheetContainer(parsedSheet);
+            ApplyThemeTokensToDocument(candDoc, *candidate, m_impl->allocator);
+            candDoc->UpdateDocument();
+            const Result<void> hitRes = m_impl->ValidateCandidateHitTargets(
+                rmlCtx, candDoc, ws->requiredHitIds, ws->requiredHitCount, ws->defaultFocusElementId.View(), true,
+                false);
+            m_impl->CloseDocumentSafe(rmlCtx, candDoc, false);
+            UiWindowStackBridge::FlushContextUpdate(*m_impl->ui, m_impl->context);
+            if (hitRes.IsErr()) {
+                destroyCandidate();
+                ++m_impl->stats.themeSwitchFailures;
+                ++m_impl->stats.themeRollbacks;
+                return hitRes;
+            }
+        }
+    }
+
+    // No-fail commit swap of active ThemeEntry & live DOM refresh.
+    const UiFixedText<64> prevFocusedWindowId = m_impl->focusedWindowId;
+    for (uint32_t i = 0u; i < m_impl->count; ++i) {
+        m_impl->SaveScrollState(*m_impl->slotPtrs[m_impl->order[i]]);
+    }
+    if (m_impl->count > 0u) {
+        const int32_t focusOrderIdx = m_impl->FindOrderIndexById(prevFocusedWindowId.View());
+        if (focusOrderIdx >= 0) {
+            m_impl->SaveCurrentWindowFocus(rmlCtx,
+                                           *m_impl->slotPtrs[m_impl->order[static_cast<uint32_t>(focusOrderIdx)]]);
+        }
+    }
+    m_impl->CancelActivePointerCapture(true, true, true);
+
+    ThemeEntry* oldActive = rt->themes.Data()[static_cast<size_t>(existingIdx)];
+    rt->themes.Data()[static_cast<size_t>(existingIdx)] = candidate;
+    oldActive->~ThemeEntry();
+    m_impl->allocator.DeallocateRaw(oldActive, sizeof(ThemeEntry), alignof(ThemeEntry));
+
+    rt->activeSheet = std::move(parsedSheet);
+    ++rt->themeGeneration;
+
+    const ThemeEntry& activeTheme = *rt->themes.Data()[static_cast<size_t>(existingIdx)];
+    for (uint32_t i = 0u; i < m_impl->count; ++i) {
+        WindowSlot* ws = m_impl->slotPtrs[m_impl->order[i]];
+        if (ws == nullptr || ws->state != UiWindowState::Active || ws->document == nullptr) {
+            continue;
+        }
+        if (activeTheme.applyStylesheet && rt->activeSheet) {
+            ws->document->SetStyleSheetContainer(rt->activeSheet);
+            ws->hasCustomStyle = true;
+            ws->isInlineStyle = activeTheme.isInlineStylesheet;
+            if (activeTheme.isInlineStylesheet) {
+                ws->stylePath.Clear();
+                (void)ws->inlineStyle.TryAssign(activeTheme.inlineStylesheet.View());
+            } else {
+                ws->stylePath = activeTheme.stylesheetPath;
+                ws->inlineStyle.Release();
+            }
+        }
+        ApplyThemeTokensToDocument(ws->document, activeTheme, m_impl->allocator);
+        ws->document->UpdateDocument();
+    }
+    m_impl->SyncThemeDynamicModel(rmlCtx, activeTheme);
+
+    UiWindowStackBridge::FlushContextUpdate(*m_impl->ui, m_impl->context);
+    m_impl->SyncVisibilityAndZOrder();
+    m_impl->RestoreFocusPreservingWindow(rmlCtx, prevFocusedWindowId.View(), true);
+    for (uint32_t i = 0u; i < m_impl->count; ++i) {
+        m_impl->RestoreScrollState(*m_impl->slotPtrs[m_impl->order[i]]);
+    }
+    m_impl->SyncUiSystemContext(rmlCtx, true);
+    m_impl->EmitTextureInvalidation(UiTextureInvalidationReason::ThemeChanged, UiWindowHandle{}, StringView());
+    ++m_impl->stats.themeSwitchSuccesses;
     return Result<void>::Success();
 }
 
@@ -7434,6 +8403,17 @@ Result<void> UiWindowStack::SetWindowElementVisible(StringView windowId, StringV
     }
     // Preserve display:flex / inline-flex / inline-block (both stylesheet & inline) across hide/show!
     if (!visible) {
+        Rml::Element* liveFocus = rmlCtx->GetFocusElement();
+        const bool wasLiveFocused =
+            (liveFocus != nullptr && IsElementDescendantOrSelf(el, liveFocus)) ||
+            (m_impl->focusedWindowId.Equals(windowId) && m_impl->focusedElementId.Equals(elementId));
+
+        if (m_impl->captureActive && m_impl->capturedWindowId.Equals(windowId) &&
+            ((m_impl->capturedElementPtr != nullptr && IsElementDescendantOrSelf(el, m_impl->capturedElementPtr)) ||
+             m_impl->capturedElementId.Equals(elementId))) {
+            m_impl->CancelActivePointerCapture(true, true);
+        }
+
         if (el->GetComputedValues().display() != Rml::Style::Display::None && !el->HasAttribute("__nova_prev_display")) {
             if (const Rml::Property* localDisp = el->GetLocalProperty(Rml::PropertyId::Display); localDisp != nullptr) {
                 const Rml::String prev = localDisp->ToString();
@@ -7444,6 +8424,15 @@ Result<void> UiWindowStack::SetWindowElementVisible(StringView windowId, StringV
         }
         el->SetProperty(Rml::PropertyId::Display, Rml::Property(Rml::Style::Display::None));
         ws.document->UpdateDocument();
+
+        if (wasLiveFocused) {
+            const FocusResolution res = m_impl->ResolveFocusTarget(ws, true);
+            if (res.element != nullptr) {
+                m_impl->ApplyFocusToWindow(rmlCtx, ws, res.element, res.kind, true);
+            } else {
+                m_impl->RestoreFocusPreservingWindow(rmlCtx, StringView(), true);
+            }
+        }
     } else {
         if (el->HasAttribute("__nova_prev_display")) {
             const Rml::String prev = el->GetAttribute<Rml::String>("__nova_prev_display", Rml::String());
@@ -7923,6 +8912,11 @@ Result<void> UiWindowStack::GetWindowInfo(StringView windowId, UiWindowInfo& out
             outInfo.acceptingActions = false;
             outInfo.subscriptionsActive = false;
             outInfo.isHudLayer = ws.isHudLayer;
+            outInfo.sceneTransitionPolicy = ws.sceneTransitionPolicy;
+            outInfo.interruptionPolicy = ws.interruptionPolicy;
+            outInfo.hiddenBySceneTransition = ws.hiddenBySceneTransition;
+            outInfo.pausedByInterruption = ws.pausedByInterruption;
+            outInfo.sceneEpoch = ws.sceneEpoch;
             return Result<void>::Success();
         }
         return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "windowId not found", 2));
@@ -7953,6 +8947,11 @@ Result<void> UiWindowStack::GetWindowInfo(StringView windowId, UiWindowInfo& out
     outInfo.savedScrollLeft = ws.savedScrollLeft;
     outInfo.savedScrollTop = ws.savedScrollTop;
     outInfo.isHudLayer = ws.isHudLayer;
+    outInfo.sceneTransitionPolicy = ws.sceneTransitionPolicy;
+    outInfo.interruptionPolicy = ws.interruptionPolicy;
+    outInfo.hiddenBySceneTransition = ws.hiddenBySceneTransition;
+    outInfo.pausedByInterruption = ws.pausedByInterruption;
+    outInfo.sceneEpoch = ws.sceneEpoch;
     return Result<void>::Success();
 }
 
@@ -7962,6 +8961,128 @@ bool UiWindowStack::HasActiveModalBarrier() const noexcept {
 
 int32_t UiWindowStack::GetModalBarrierIndex() const noexcept {
     return IsInitialized() ? m_impl->cachedModalBarrierIndex : -1;
+}
+
+UiWindowStack* UiWindowStack::GetCurrentlyRenderingStack() noexcept {
+    return g_renderingStackDepth > 0u ? g_renderingStacks[g_renderingStackDepth - 1u] : nullptr;
+}
+
+bool UiWindowStack::RegisterStackObserver(void* userData, UiWindowStackObserverFn fn) noexcept {
+    if (!IsInitialized() || fn == nullptr) {
+        return false;
+    }
+    for (uint32_t i = 0u; i < m_impl->stackObserverCount; ++i) {
+        if (m_impl->stackObservers[i].userData == userData && m_impl->stackObservers[i].fn == fn) {
+            return true;
+        }
+    }
+    if (m_impl->stackObserverCount >= kMaxStackObservers) {
+        return false;
+    }
+    m_impl->stackObservers[m_impl->stackObserverCount++] = StackObserverEntry{userData, fn};
+    return true;
+}
+
+void UiWindowStack::UnregisterStackObserver(void* userData, UiWindowStackObserverFn fn) noexcept {
+    if (m_impl == nullptr || fn == nullptr) {
+        return;
+    }
+    for (uint32_t i = 0u; i < m_impl->stackObserverCount; ++i) {
+        if (m_impl->stackObservers[i].userData == userData && m_impl->stackObservers[i].fn == fn) {
+            for (uint32_t j = i; j + 1u < m_impl->stackObserverCount; ++j) {
+                m_impl->stackObservers[j] = m_impl->stackObservers[j + 1u];
+            }
+            --m_impl->stackObserverCount;
+            m_impl->stackObservers[m_impl->stackObserverCount] = StackObserverEntry{};
+            return;
+        }
+    }
+}
+
+UiWindowHandle UiWindowStack::ResolveRenderingNovaViewWindow(StringView viewKey, float originX, float originY,
+                                                             float width, float height, bool interactive) noexcept {
+    if (!IsInitialized() || !m_impl->renderNovaViewActive || viewKey.IsEmpty() ||
+        m_impl->ResolveLiveRmlContextConst() == nullptr) {
+        return UiWindowHandle{};
+    }
+    auto searchRange = [&](uint32_t startOrder, uint32_t startElem, uint32_t endOrderExclusive,
+                           bool advanceCursor) noexcept -> UiWindowHandle {
+        for (uint32_t oi = startOrder; oi < endOrderExclusive && oi < m_impl->count; ++oi) {
+            const uint32_t slotIdx = m_impl->order[oi];
+            const WindowSlot* ws = m_impl->slotPtrs[slotIdx];
+            if (ws == nullptr || !ws->visible || ws->hiddenBySceneTransition || ws->document == nullptr ||
+                (ws->state != UiWindowState::Active && ws->state != UiWindowState::Closing)) {
+                continue;
+            }
+            uint32_t elemOrdinal = 0u;
+            for (Rml::Element* el = ws->document; el != nullptr; el = NextWindowNode(ws->document, el)) {
+                if (el->GetTagName() != "nova-view") {
+                    continue;
+                }
+                const uint32_t curOrdinal = elemOrdinal++;
+                if (oi == startOrder && curOrdinal < startElem) {
+                    continue;
+                }
+                if (!el->IsVisible(true)) {
+                    continue;
+                }
+                const Rml::String attrKey = el->GetAttribute<Rml::String>("view-key", "");
+                if (StringView(attrKey.c_str(), attrKey.size()) != viewKey) {
+                    continue;
+                }
+                const Rml::String im = el->GetAttribute<Rml::String>("input-mode", "none");
+                const bool elInteractive = (im == "box" || im == "shape");
+                if (elInteractive != interactive) {
+                    continue;
+                }
+                const Rml::Vector2f absOrigin = el->GetAbsoluteOffset(Rml::BoxArea::Content);
+                const Rml::Vector2f boxSize = el->GetBox().GetSize(Rml::BoxArea::Content);
+                if (fabsf(absOrigin.x - originX) <= 0.5f && fabsf(absOrigin.y - originY) <= 0.5f &&
+                    fabsf(boxSize.x - width) <= 0.5f && fabsf(boxSize.y - height) <= 0.5f) {
+                    if (advanceCursor) {
+                        m_impl->renderNovaViewOrderCursor = oi;
+                        m_impl->renderNovaViewElemCursor = curOrdinal + 1u;
+                    }
+                    return UiWindowHandle{slotIdx + 1u, ws->generation, m_impl->stackGeneration};
+                }
+            }
+        }
+        return UiWindowHandle{};
+    };
+
+    const UiWindowHandle forward =
+        searchRange(m_impl->renderNovaViewOrderCursor, m_impl->renderNovaViewElemCursor, m_impl->count, true);
+    if (forward.IsValid()) {
+        return forward;
+    }
+    return searchRange(0u, 0u, m_impl->count, false);
+}
+
+bool UiWindowStack::IsWindowInputAllowed(UiWindowHandle handle) const noexcept {
+    if (!IsInitialized() || !handle.IsValid()) {
+        return false;
+    }
+    const int32_t orderIdx = m_impl->FindOrderIndexByHandle(handle);
+    if (orderIdx < 0) {
+        return false;
+    }
+    const WindowSlot* ws = m_impl->slotPtrs[m_impl->order[static_cast<uint32_t>(orderIdx)]];
+    if (ws == nullptr || ws->state != UiWindowState::Active || !ws->visible || !ws->acceptingActions ||
+        ws->hiddenBySceneTransition || ws->pausedByInterruption) {
+        return false;
+    }
+    if (m_impl->cachedModalBarrierIndex >= 0 && orderIdx < m_impl->cachedModalBarrierIndex) {
+        return false;
+    }
+    return true;
+}
+
+bool UiWindowStack::IsWindowBlockedByModal(UiWindowHandle handle) const noexcept {
+    if (!IsInitialized() || !handle.IsValid() || m_impl->cachedModalBarrierIndex < 0) {
+        return false;
+    }
+    const int32_t orderIdx = m_impl->FindOrderIndexByHandle(handle);
+    return orderIdx >= 0 && orderIdx < m_impl->cachedModalBarrierIndex;
 }
 
 uint64_t UiWindowStack::GetInteractionGeneration() const noexcept {

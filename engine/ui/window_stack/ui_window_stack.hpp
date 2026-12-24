@@ -49,6 +49,25 @@ enum class UiWindowCloseReason : uint8_t {
     TimedOut = 2,
 };
 
+enum class UiSceneTransitionPolicy : uint8_t {
+    CloseOnSceneChange = 0,
+    PersistAcrossScene = 1,
+    HideAndRestoreOnScene = 2,
+};
+
+enum class UiInterruptionPolicy : uint8_t {
+    PreserveState = 0,
+    PauseAndCancelCaptures = 1,
+    CloseOnInterruption = 2,
+};
+
+enum class UiInterruptionReason : uint8_t {
+    AppBackground = 0,
+    FocusLost = 1,
+    SystemOverlay = 2,
+    AudioOrCall = 3,
+};
+
 // A pointer number is unique only inside a connected device generation. The
 // one-argument form reserves the anonymous device for direct UI injection.
 struct UiPointerId {
@@ -88,13 +107,14 @@ struct UiWindowPrepareTicket {
     uint64_t requestSeq = 0u;
     uint64_t documentVersion = 0u;
     UiFixedText<64> windowId{};
+    uint64_t sceneEpoch = 0u;
 
     [[nodiscard]] constexpr bool IsValid() const noexcept {
         return handle.IsValid() && requestSeq != 0u && documentVersion != 0u;
     }
     [[nodiscard]] constexpr bool operator==(const UiWindowPrepareTicket& other) const noexcept {
         return handle == other.handle && requestSeq == other.requestSeq &&
-               documentVersion == other.documentVersion;
+               documentVersion == other.documentVersion && sceneEpoch == other.sceneEpoch;
     }
     [[nodiscard]] constexpr bool operator!=(const UiWindowPrepareTicket& other) const noexcept {
         return !(*this == other);
@@ -107,13 +127,14 @@ struct UiWindowCloseTicket {
     uint64_t closeRequestSeq = 0u;
     uint64_t documentVersion = 0u;
     UiFixedText<64> windowId{};
+    uint64_t sceneEpoch = 0u;
 
     [[nodiscard]] constexpr bool IsValid() const noexcept {
         return handle.IsValid() && closeRequestSeq != 0u && documentVersion != 0u;
     }
     [[nodiscard]] constexpr bool operator==(const UiWindowCloseTicket& other) const noexcept {
         return handle == other.handle && closeRequestSeq == other.closeRequestSeq &&
-               documentVersion == other.documentVersion;
+               documentVersion == other.documentVersion && sceneEpoch == other.sceneEpoch;
     }
     [[nodiscard]] constexpr bool operator!=(const UiWindowCloseTicket& other) const noexcept {
         return !(*this == other);
@@ -169,6 +190,19 @@ struct UiWindowStackCallbacks {
     void (*onExternalTextureInvalidated)(void* userData, const UiTextureInvalidationEvent& event) noexcept = nullptr;
 };
 
+class UiWindowStack;
+
+enum class UiWindowStackObserverEvent : uint8_t {
+    ModalBarrierChanged = 0,
+    WindowClosed = 1,
+    StackCleared = 2,
+    StackShutdown = 3,
+    SceneOrInterruptionChanged = 4,
+};
+
+using UiWindowStackObserverFn = void (*)(void* userData, const UiWindowStack* stack,
+                                         UiWindowStackObserverEvent event, UiWindowHandle affectedWindow) noexcept;
+
 struct UiWindowDesc {
     StringView windowId{};
     UiWindowMode mode = UiWindowMode::Overlay;
@@ -186,6 +220,8 @@ struct UiWindowDesc {
     // Layer 0 optional base HUD: pinned at index 0 beneath normal windows, automatically hidden by
     // Exclusive layers, receives Overlay fall-through clicks, and blocked by Modal/Exclusive barriers.
     bool isHudLayer = false;
+    UiSceneTransitionPolicy sceneTransitionPolicy = UiSceneTransitionPolicy::CloseOnSceneChange;
+    UiInterruptionPolicy interruptionPolicy = UiInterruptionPolicy::PreserveState;
 };
 
 struct UiDeclaredView {
@@ -218,6 +254,11 @@ struct UiWindowInfo {
     float savedScrollLeft = 0.0f;
     float savedScrollTop = 0.0f;
     bool isHudLayer = false;
+    UiSceneTransitionPolicy sceneTransitionPolicy = UiSceneTransitionPolicy::CloseOnSceneChange;
+    UiInterruptionPolicy interruptionPolicy = UiInterruptionPolicy::PreserveState;
+    bool hiddenBySceneTransition = false;
+    bool pausedByInterruption = false;
+    uint64_t sceneEpoch = 0u;
 };
 
 struct UiInputRouteResult {
@@ -341,6 +382,19 @@ struct UiWindowStackStats {
     uint64_t themeRollbacks = 0u;
     uint64_t tabSwitchCount = 0u;
     uint64_t confirmGuardBlockedCount = 0u;
+
+    // C16 cross-scene transition policy & OS/system interruption recovery telemetry.
+    uint64_t sceneTransitionBegins = 0u;
+    uint64_t sceneTransitionCompletes = 0u;
+    uint64_t sceneClosedWindowCount = 0u;
+    uint64_t sceneHiddenWindowCount = 0u;
+    uint64_t sceneRestoredWindowCount = 0u;
+    uint64_t sceneStaleTicketsRejected = 0u;
+    uint64_t interruptionBegins = 0u;
+    uint64_t interruptionEnds = 0u;
+    uint64_t interruptionClosedWindowCount = 0u;
+    uint64_t interruptionPausedWindowCount = 0u;
+    uint64_t interruptionCaptureCancelCount = 0u;
 };
 
 // ---- Reusable Game UI Component Types (Toast Queue, Tabbed Panel, Modal Confirm Guard) ----
@@ -566,10 +620,25 @@ public:
     [[nodiscard]] Result<UiInputRouteResult> ProcessPointerCancel(UiPointerId pointerId, uint64_t sequence = 0u) noexcept;
     [[nodiscard]] Result<UiInputRouteResult> ProcessPointerClick(int32_t x, int32_t y,
                                                                  uint64_t sequence = 0u) noexcept;
+    [[nodiscard]] Result<UiInputRouteResult> ProcessPointerWheel(int32_t x, int32_t y, float deltaX, float deltaY,
+                                                                 uint32_t modifiers = 0u,
+                                                                 uint64_t sequence = 0u) noexcept;
     void CancelPointerCapture() noexcept;
     void OnWindowFocusLost() noexcept;
     void OnSurfaceChanged(uint64_t newSurfaceVersion) noexcept;
     void OnWorldChanged(uint64_t newWorldKey) noexcept;
+
+    // Transactional cross-scene window lifecycle policy controls.
+    [[nodiscard]] Result<void> OnSceneTransitionBegin(uint64_t nextSceneEpoch) noexcept;
+    [[nodiscard]] Result<void> OnSceneTransitionComplete(uint64_t nextSceneEpoch) noexcept;
+    [[nodiscard]] bool IsInSceneTransition() const noexcept;
+    [[nodiscard]] uint64_t CurrentSceneEpoch() const noexcept;
+
+    // OS / system interruption recovery controls (app background, focus lost, system overlay, audio/call).
+    [[nodiscard]] Result<void> OnSystemInterruptionBegin(UiInterruptionReason reason) noexcept;
+    [[nodiscard]] Result<void> OnSystemInterruptionEnd() noexcept;
+    [[nodiscard]] bool IsInterrupted() const noexcept;
+    [[nodiscard]] uint32_t GetInterruptionDepth() const noexcept;
     [[nodiscard]] bool IsPointerCaptureActive() const noexcept;
     [[nodiscard]] UiPointerId GetCapturedPointerId() const noexcept;
     [[nodiscard]] bool IsPointerCaptureClickEligible() const noexcept;
@@ -607,6 +676,7 @@ public:
 
     // Theme token registry & transactional theme switching (Prepare / Commit / Rollback).
     [[nodiscard]] Result<void> RegisterTheme(const UiThemeDescriptor& desc) noexcept;
+    [[nodiscard]] Result<void> ReplaceTheme(const UiThemeDescriptor& desc) noexcept;
     [[nodiscard]] Result<void> UnregisterTheme(StringView themeId) noexcept;
     [[nodiscard]] bool HasTheme(StringView themeId) const noexcept;
     [[nodiscard]] Result<void> PrepareThemeSwitch(StringView themeId) noexcept;
@@ -685,6 +755,13 @@ public:
     [[nodiscard]] Result<void> GetWindowInfo(StringView windowId, UiWindowInfo& outInfo) const noexcept;
     [[nodiscard]] bool HasActiveModalBarrier() const noexcept;
     [[nodiscard]] int32_t GetModalBarrierIndex() const noexcept;
+    [[nodiscard]] static UiWindowStack* GetCurrentlyRenderingStack() noexcept;
+    [[nodiscard]] bool RegisterStackObserver(void* userData, UiWindowStackObserverFn fn) noexcept;
+    void UnregisterStackObserver(void* userData, UiWindowStackObserverFn fn) noexcept;
+    [[nodiscard]] UiWindowHandle ResolveRenderingNovaViewWindow(StringView viewKey, float originX, float originY,
+                                                                float width, float height, bool interactive) noexcept;
+    [[nodiscard]] bool IsWindowInputAllowed(UiWindowHandle handle) const noexcept;
+    [[nodiscard]] bool IsWindowBlockedByModal(UiWindowHandle handle) const noexcept;
     [[nodiscard]] uint64_t GetInteractionGeneration() const noexcept;
     [[nodiscard]] uint64_t GetSurfaceVersion() const noexcept;
     [[nodiscard]] uint64_t GetWorldKey() const noexcept;

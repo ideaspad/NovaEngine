@@ -1,4 +1,5 @@
 #include <inttypes.h>
+#include <math.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1808,14 +1809,15 @@ int main() {
         nova_c16_tests::RunSuite10, nova_c16_tests::RunSuite11, nova_c16_tests::RunSuite12, nova_c16_tests::RunSuite13,
         nova_wp09_tests::RunSuite14, nova_wp09_tests::RunSuite15, nova_wp09_tests::RunSuite16, nova_wp09_tests::RunSuite17,
         nova_c15_components_tests::RunSuite18, nova_c15_components_tests::RunSuite19, nova_c15_components_tests::RunSuite20,
-        nova_c15_components_tests::RunSuite21
+        nova_c15_components_tests::RunSuite21, nova_c16_tests::RunSuite22, nova_c16_tests::RunSuite23,
+        nova_c16_tests::RunSuite24, nova_c16_tests::RunSuite25
     };
     for (auto runSuite : suites) {
         overallFp = FoldU64(overallFp, runSuite());
     }
 
-    printf("UI_WINDOW_STACK_TESTS suites=%d/21 checks=%" PRIu64 " failures=%" PRIu64
+    printf("UI_WINDOW_STACK_TESTS suites=%d/25 checks=%" PRIu64 " failures=%" PRIu64
            " allocs=%" PRIu64 "/%" PRIu64 " leaks=%" PRIu64 " overall_fp=%016" PRIx64 "\n",
            g_passedSuites, g_checks, g_failures, g_totalAllocs, g_totalDeallocs, g_totalLeaks, overallFp);
-    return (g_failures == 0u && g_passedSuites == 21 && g_totalLeaks == 0u) ? 0 : 1;
+    return (g_failures == 0u && g_passedSuites == 25 && g_totalLeaks == 0u) ? 0 : 1;
 }

@@ -10,6 +10,12 @@
 #include "ui_presentation_math.hpp"
 #include "ui_presentation_types.hpp"
 
+namespace nova::ui {
+class UiWindowStack;
+struct UiWindowHandle;
+enum class UiWindowStackObserverEvent : uint8_t;
+} // namespace nova::ui
+
 namespace nova::ui_presentation {
 
 class UiPresentationBridge {
@@ -17,7 +23,7 @@ public:
     static constexpr uint32_t kIsolateSurfaceDim = 16u;
 
     UiPresentationBridge() noexcept = default;
-    ~UiPresentationBridge() = default;
+    ~UiPresentationBridge() noexcept;
     UiPresentationBridge(const UiPresentationBridge&) = delete;
     UiPresentationBridge& operator=(const UiPresentationBridge&) = delete;
 
@@ -231,6 +237,20 @@ private:
         bool movedBeyondClickSlop = false;
     };
 
+    struct HitWindowGuard {
+        const ui::UiWindowStack* stack = nullptr;
+        uint32_t slot = 0u;
+        uint32_t generation = 0u;
+        uint32_t stackGeneration = 0u;
+    };
+
+    static void OnWindowStackObserverEvent(void* userData, const ui::UiWindowStack* stack,
+                                           ui::UiWindowStackObserverEvent event,
+                                           ui::UiWindowHandle affectedWindow) noexcept;
+    void BindWindowStackObserver(ui::UiWindowStack* stack) noexcept;
+    void DetachWindowStackObserver() noexcept;
+    [[nodiscard]] bool IsHitGuardInputAllowed(const HitWindowGuard& guard, ErrorCode& outRejectReason) const noexcept;
+
     [[nodiscard]] SourceEntry* FindSourceMut(uint64_t worldKey, uint64_t sourceInstanceId) noexcept;
     [[nodiscard]] const SourceEntry* FindSourceConst(uint64_t worldKey, uint64_t sourceInstanceId) const noexcept;
     [[nodiscard]] TargetEntry* FindTargetMut(uint32_t targetSlot) noexcept;
@@ -286,11 +306,15 @@ private:
     uint32_t m_frameDrawCount = 0u;
 
     FixedArray<PublishedSlotHitRecord, kMaxSlotsPerDocument * kMaxDocuments> m_candidateHits{};
+    FixedArray<HitWindowGuard, kMaxSlotsPerDocument * kMaxDocuments> m_candidateHitGuards{};
     uint32_t m_candidateHitCount = 0u;
     FixedArray<PublishedSlotHitRecord, kMaxSlotsPerDocument * kMaxDocuments> m_publishedHits{};
+    FixedArray<HitWindowGuard, kMaxSlotsPerDocument * kMaxDocuments> m_publishedHitGuards{};
     uint32_t m_publishedHitCount = 0u;
 
     PointerCaptureState m_capture{};
+    HitWindowGuard m_captureWindowGuard{};
+    ui::UiWindowStack* m_boundWindowStack = nullptr;
     FixedArray<SlotPointerEvent, kMaxPointerEvents> m_pointerEvents{};
     uint32_t m_pointerEventCount = 0u;
 
