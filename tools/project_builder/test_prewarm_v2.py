@@ -1,13 +1,21 @@
 """Check the Runtime2D Web bootstrap contract against the generated shader payloads."""
 from __future__ import annotations
 
+import copy
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+from nova_builder import prewarm as legacy_prewarm
 from nova_builder import prewarm_v2 as prewarm
+from nova_builder.profiles import ResolveError
 
 
 MANIFEST = "shaders/web/WebGL2/pso_prewarm.json"
@@ -251,3 +259,253 @@ class Runtime2DPrewarmTests(unittest.TestCase):
                 prewarm.canonical_json_v2_bytes(bad_pkg), expected_target="web", expected_backend="WebGL2"
             )
         self.assertEqual(err_prefix.exception.code, "shader_schema")
+
+    def test_deterministic_byte_identical_output_across_input_permutations(self):
+        pkg_a, bundles_a = build_web()
+        bytes_a = prewarm.canonical_json_v2_bytes(pkg_a)
+
+        # Permuting stages, programs, pipelines, uses (and duplicating identical rows) yields byte-identical output.
+        rebuilt = prewarm.build_pso_prewarm_v2(
+            target="web",
+            backend_type="WebGL2",
+            build_id="web-ten",
+            stages=list(reversed(pkg_a["stages"])) + [pkg_a["stages"][0]],
+            programs=list(reversed(pkg_a["programs"])) + [pkg_a["programs"][0]],
+            pipelines=list(reversed(pkg_a["pipelines"])) + [pkg_a["pipelines"][0]],
+            uses=list(reversed(pkg_a["uses"])) + [pkg_a["uses"][0]],
+        )
+        self.assertEqual(prewarm.canonical_json_v2_bytes(rebuilt), bytes_a)
+
+        # Reordering builtin_shader_passes.json rows yields byte-identical JSON AND byte-identical NVSH bundle.
+        rows_rev = list(reversed(prewarm.read_builtin_passes()))
+        with patch.object(prewarm, "read_builtin_passes", return_value=rows_rev):
+            pkg_b, bundles_b = build_web()
+        self.assertEqual(prewarm.canonical_json_v2_bytes(pkg_b), bytes_a)
+        self.assertEqual(bundles_b, bundles_a)
+
+    def test_json_strictness_nan_dup_keys_recursion_and_unhashable_types(self):
+        pkg, _ = build_web()
+        raw = prewarm.canonical_json_v2_bytes(pkg)
+
+        # 1. NaN / Infinity / -Infinity rejected in both pso_prewarm.json and builtin_shader_passes.json.
+        for bad_tok in (b"NaN", b"Infinity", b"-Infinity"):
+            mut = raw.replace(b'"totalVariants":4', b'"totalVariants":' + bad_tok, 1)
+            with self.subTest(token=bad_tok), self.assertRaises(prewarm.ShaderPackageError) as err:
+                prewarm.validate_pso_prewarm_v2(mut)
+            self.assertEqual(err.exception.code, "shader_schema")
+
+        with tempfile.TemporaryDirectory() as td, patch.object(prewarm, "_BUILTIN_SHADERS_ROOT", Path(td)):
+            (Path(td) / "builtin_shader_passes.json").write_text('{"shaderPasses": NaN}', encoding="utf-8")
+            with self.assertRaises(prewarm.ShaderPackageError) as err:
+                prewarm.read_builtin_passes()
+            self.assertEqual(err.exception.code, "shader_artifact")
+
+        # 2. Duplicate JSON keys rejected.
+        dup_raw = raw.replace(b'"schemaVersion":2', b'"schemaVersion":2,"schemaVersion":2', 1)
+        with self.assertRaises(prewarm.ShaderPackageError) as err:
+            prewarm.validate_pso_prewarm_v2(dup_raw)
+        self.assertEqual(err.exception.code, "shader_schema")
+
+        # 3. Deeply nested JSON does not crash with RecursionError.
+        for deep in (b"[" * 100000 + b"]" * 100000, b'{"a":' * 50000 + b"1" + b"}" * 50000):
+            with self.assertRaises(prewarm.ShaderPackageError) as err:
+                prewarm.validate_pso_prewarm_v2(deep)
+            self.assertEqual(err.exception.code, "shader_schema")
+
+        # 4. BOM, trailing newline, empty, >4 MiB, non-bytes rejected cleanly.
+        for bad_raw, code in (
+            (b"", "shader_artifact"),
+            (b"\xef\xbb\xbf" + raw, "shader_schema"),
+            (raw + b"\n", "shader_schema"),
+            (b" " * (prewarm.MAX_PREWARM_V2_BYTES + 1), "shader_artifact"),
+            ("not-bytes", "shader_artifact"),
+        ):
+            with self.subTest(case=code, size=len(bad_raw)), self.assertRaises(prewarm.ShaderPackageError) as err:
+                prewarm.validate_pso_prewarm_v2(bad_raw)  # type: ignore[arg-type]
+            self.assertEqual(err.exception.code, code)
+
+        # 5. Unhashable list/dict in enum positions raise ShaderPackageError (never TypeError).
+        def _mut_and_check(mutator):
+            doc = copy.deepcopy(pkg)
+            mutator(doc)
+            with self.assertRaises(prewarm.ShaderPackageError):
+                prewarm.validate_pso_prewarm_v2(prewarm.canonical_json_v2_bytes(doc))
+
+        _mut_and_check(lambda d: d["stages"][0].__setitem__("stage", []))
+        _mut_and_check(lambda d: d["stages"][0].__setitem__("outputOrientation", {}))
+        _mut_and_check(lambda d: d["pipelines"][0]["vertexLayout"]["attributes"][0].__setitem__(2, []))
+        _mut_and_check(lambda d: d["pipelines"][0]["primitive"].__setitem__(0, []))
+        _mut_and_check(lambda d: d["pipelines"][0]["depthStencil"].__setitem__(0, {}))
+        _mut_and_check(lambda d: d["pipelines"][0]["colorTargets"][0].__setitem__(0, []))
+        _mut_and_check(lambda d: d["pipelines"][0]["colorTargets"][0][3].__setitem__(0, []))
+        _mut_and_check(lambda d: d["uses"][0].__setitem__(0, []))
+        _mut_and_check(lambda d: d["uses"][0].__setitem__(4, {}))
+
+    def test_build_and_validate_reject_unknown_duplicate_pipeline_keys_and_bad_versions(self):
+        pkg, _ = build_web()
+
+        # Unknown pipelineKey in uses raises ShaderPackageError("shader_coverage"), never KeyError.
+        bad_uses = copy.deepcopy(pkg["uses"])
+        bad_uses[0][6] = "f" * 64
+        with self.assertRaises(prewarm.ShaderPackageError) as err:
+            prewarm.build_pso_prewarm_v2(
+                target="web", backend_type="WebGL2", build_id="web-ten",
+                stages=pkg["stages"], programs=pkg["programs"], pipelines=pkg["pipelines"], uses=bad_uses,
+            )
+        self.assertEqual(err.exception.code, "shader_coverage")
+
+        # Forged preexisting pipelineKey or programKey is rejected instead of silently overwritten.
+        bad_pl = copy.deepcopy(pkg["pipelines"])
+        bad_pl[0]["pipelineKey"] = "e" * 64
+        with self.assertRaises(prewarm.ShaderPackageError) as err:
+            prewarm.build_pso_prewarm_v2(
+                target="web", backend_type="WebGL2", build_id="web-ten",
+                stages=pkg["stages"], programs=pkg["programs"], pipelines=bad_pl, uses=pkg["uses"],
+            )
+        self.assertEqual(err.exception.code, "shader_pipeline")
+
+        bad_pr = copy.deepcopy(pkg["programs"])
+        bad_pr[0]["programKey"] = "e" * 64
+        with self.assertRaises(prewarm.ShaderPackageError) as err:
+            prewarm.build_pso_prewarm_v2(
+                target="web", backend_type="WebGL2", build_id="web-ten",
+                stages=pkg["stages"], programs=bad_pr, pipelines=pkg["pipelines"], uses=pkg["uses"],
+            )
+        self.assertEqual(err.exception.code, "shader_program")
+
+        # Unknown extra key on pipeline/program/stage rejected fail-closed.
+        extra_pl = copy.deepcopy(pkg["pipelines"])
+        extra_pl[0]["unexpectedField"] = 1
+        with self.assertRaises(prewarm.ShaderPackageError) as err:
+            prewarm.build_pso_prewarm_v2(
+                target="web", backend_type="WebGL2", build_id="web-ten",
+                stages=pkg["stages"], programs=pkg["programs"], pipelines=extra_pl, uses=pkg["uses"],
+            )
+        self.assertEqual(err.exception.code, "shader_schema")
+
+        # Duplicate pipeline entry in serialized pso_prewarm.json rejected by validator.
+        dup_pl_doc = copy.deepcopy(pkg)
+        dup_pl_doc["pipelines"].append(copy.deepcopy(dup_pl_doc["pipelines"][0]))
+        with self.assertRaises(prewarm.ShaderPackageError) as err:
+            prewarm.validate_pso_prewarm_v2(prewarm.canonical_json_v2_bytes(dup_pl_doc))
+        self.assertEqual(err.exception.code, "shader_schema")
+
+        # Version field validation: engineCacheVersion & schemaVersion reject bool/float/overflow/wrong int.
+        for bad_ver in (0, 2, True, 1.0, "1", 2**32):
+            with self.subTest(engineCacheVersion=bad_ver), self.assertRaises(prewarm.ShaderPackageError) as err:
+                prewarm.build_pso_prewarm_v2(
+                    target="web", backend_type="WebGL2", build_id="web-ten",
+                    stages=pkg["stages"], programs=pkg["programs"], pipelines=pkg["pipelines"], uses=pkg["uses"],
+                    engine_cache_version=bad_ver,  # type: ignore[arg-type]
+                )
+            self.assertEqual(err.exception.code, "shader_schema")
+
+        for bad_sv in (1, 3, True, 2.0, "2", -1, 2**32):
+            doc_sv = copy.deepcopy(pkg)
+            doc_sv["schemaVersion"] = bad_sv
+            with self.subTest(schemaVersion=bad_sv), self.assertRaises(prewarm.ShaderPackageError) as err:
+                prewarm.validate_pso_prewarm_v2(prewarm.canonical_json_v2_bytes(doc_sv))
+            self.assertEqual(err.exception.code, "shader_schema")
+
+        # Bool/float/str slot count k in uses rejected instead of coerced.
+        for bad_k in (True, False, 4.0, "4", 2**32):
+            u_bad = copy.deepcopy(pkg["uses"])
+            u_bad[0][5] = bad_k
+            with self.subTest(k=bad_k), self.assertRaises(prewarm.ShaderPackageError):
+                prewarm.build_pso_prewarm_v2(
+                    target="web", backend_type="WebGL2", build_id="web-ten",
+                    stages=pkg["stages"], programs=pkg["programs"], pipelines=pkg["pipelines"], uses=u_bad,
+                )
+
+        # validate_shader_passes_config rejects falsy non-list legacy fields and unhashable orientations/usage.
+        for bad_cfg in (
+            "not-a-dict",
+            {"shaderVariants": 0},
+            {"requiredShaderVariants": False},
+        ):
+            with self.assertRaises(prewarm.ShaderPackageError):
+                prewarm.validate_shader_passes_config(bad_cfg)  # type: ignore[arg-type]
+
+        sample_pass = copy.deepcopy(prewarm.read_builtin_passes()[0])
+        sample_pass["materialId"] = "custom.mat"
+        sample_pass["orientations"] = [["Direct"]]
+        with self.assertRaises(prewarm.ShaderPackageError):
+            prewarm.validate_shader_passes_config({"shaderPasses": [sample_pass]})
+
+        sample_pass["orientations"] = ["Direct"]
+        sample_pass["usage"] = [[["bootstrap"], ""]]
+        with self.assertRaises(prewarm.ShaderPackageError):
+            prewarm.validate_shader_passes_config({"shaderPasses": [sample_pass]})
+
+        # extract_project_material_bindings fails closed on dangling project pipelineKey.
+        dangling = copy.deepcopy(pkg)
+        dangling["uses"].append(["project", "custom.x", "main", "", "bootstrap", 0, "d" * 64])
+        with self.assertRaises(prewarm.ShaderPackageError) as err:
+            prewarm.extract_project_material_bindings(dangling)
+        self.assertEqual(err.exception.code, "shader_coverage")
+
+    def test_legacy_prewarm_table_hardening_u32_targets_and_determinism(self):
+        # Unknown/retired targets and mismatched (target, backend) fail closed.
+        for target, backend in (
+            ("unknown_platform", "WebGL2"),
+            ("wechat", "WebGL2"),
+            ("ohos", "Vulkan"),
+            ([], "WebGL2"),
+            ("web", "Vulkan"),
+            ("web", "None"),
+            ("headless", "WebGL2"),
+            ("web", "DirectX9"),
+        ):
+            with self.subTest(target=target, backend=backend), self.assertRaises(ResolveError):
+                legacy_prewarm.build_pso_prewarm_table(
+                    project_config={}, target=target, gpu_backend=backend, build_id="b1"  # type: ignore[arg-type]
+                )
+
+        # Integer range/overflow/bool validation on header & samplerSlots.
+        for field, bad_val in (
+            ("gpuVendorId", True),
+            ("gpuVendorId", -1),
+            ("gpuVendorId", 2**32),
+            ("deviceId", 1.5),
+            ("deviceId", "12"),
+            ("driverVersion", None),
+        ):
+            with self.subTest(field=field, bad_val=bad_val), self.assertRaises(ResolveError):
+                legacy_prewarm.build_pso_prewarm_table(
+                    project_config={field: bad_val}, target="web", gpu_backend="WebGL2", build_id="b1"
+                )
+
+        for bad_cv in (0, -1, True, 1.0, 2**32):
+            with self.subTest(engine_cache_version=bad_cv), self.assertRaises(ResolveError):
+                legacy_prewarm.build_pso_prewarm_table(
+                    project_config={}, target="web", gpu_backend="WebGL2", build_id="b1",
+                    engine_cache_version=bad_cv,  # type: ignore[arg-type]
+                )
+
+        # Non-bool compiled="false" and zero variantIdentities and u32 overflow samplerSlots rejected.
+        good_v = {"variantKey": "a", "backend": "WebGL2", "compiled": True, "binaryHash": "1" * 64, "tier": "bootstrap"}
+        for bad_patch in (
+            {"compiled": "false"},
+            {"variantIdentities": {"WebGL2": "0" * 64}},
+            {"samplerSlots": 2**32},
+            {"samplerSlots": True},
+            {"defines": "NOT_A_LIST"},
+            {"passRtFormats": "RGBA8_UNORM"},
+        ):
+            with self.subTest(bad_patch=bad_patch), self.assertRaises(ResolveError):
+                legacy_prewarm.build_pso_prewarm_table(
+                    project_config={"shaderVariants": [{**good_v, **bad_patch}]},
+                    target="web", gpu_backend="WebGL2", build_id="b1",
+                )
+
+        # Deterministic ordering regardless of input variant/define order.
+        v1 = {**good_v, "variantKey": "z_var", "binaryHash": "1" * 64, "defines": ["B=2", "A=1"]}
+        v2 = {**good_v, "variantKey": "a_var", "binaryHash": "2" * 64, "defines": ["D=4", "C=3"]}
+        t1 = legacy_prewarm.build_pso_prewarm_table(
+            project_config={"shaderVariants": [v1, v2]}, target="web", gpu_backend="WebGL2", build_id="b1"
+        )
+        t2 = legacy_prewarm.build_pso_prewarm_table(
+            project_config={"shaderVariants": [dict(v2, defines=["C=3", "D=4"]), dict(v1, defines=["A=1", "B=2"])]},
+            target="web", gpu_backend="WebGL2", build_id="b1",
+        )
+        self.assertEqual(prewarm.canonical_json_v2_bytes(t1), prewarm.canonical_json_v2_bytes(t2))

@@ -111,6 +111,8 @@ RETIRED_MODULES: frozenset[str] = frozenset({"animation_fixed"})
 
 def check_retired_target(target: str) -> None:
     """Reject ADR-0020 retired export targets with an explicit migration error."""
+    if type(target) is not str:
+        raise ResolveError("unknown_target", f"Unknown export target: {target!r}", {"target": target})
     info = RETIRED_TARGETS.get(target)
     if info is not None:
         raise ResolveError(
@@ -127,6 +129,8 @@ def check_retired_target(target: str) -> None:
 
 def check_retired_profile(profile_name: str) -> None:
     """Reject ADR-0020 retired minigame profile names with an explicit migration error."""
+    if type(profile_name) is not str:
+        raise ResolveError("unknown_profile", f"Unknown FeatureProfile: {profile_name!r}", {"profile": profile_name})
     replacement = RETIRED_PROFILES.get(profile_name)
     if replacement is None and profile_name.startswith("release-2d-minigame-"):
         replacement = "release-2d-web-static or release-2d-web-source"
@@ -378,7 +382,7 @@ def resolve_target_policy(target: str, backend: str | None = None) -> dict[str, 
     if backend is None:
         if len(allowed) > 1:
             raise ResolveError("missing_backend", f"Specify --backend for {target}: {', '.join(allowed)}", details)
-    elif backend not in allowed:
+    elif type(backend) is not str or backend not in allowed:
         raise ResolveError("unsupported_backend", f"Unsupported graphics target {target}/{backend}", details)
     else:
         policy.update(gpuBackend=backend, rhiModule=BACKEND_MODULES[backend])
@@ -389,6 +393,8 @@ def check_project_target(
     project: dict[str, Any], target: str, profile: str, policy: dict[str, Any],
 ) -> None:
     """An explicit project declaration is a constraint, never a replacement for --backend."""
+    if not isinstance(project, dict):
+        raise ResolveError("invalid_project_config", "project_config must be a JSON object", {"target": target})
     expected = {
         "target": target, "profile": profile, "backend": policy["gpuBackend"],
         "backendType": policy["gpuBackend"], "gpuBackend": policy["gpuBackend"],
@@ -499,8 +505,37 @@ def resolve_feature_profile(
             },
         )
 
-    requested_extra = list(project_config.get("extraModules", []))
-    requested_switches = dict(project_config.get("featureSwitches", {}))
+    raw_extra = project_config.get("extraModules", [])
+    if type(raw_extra) is not list:
+        raise ResolveError("invalid_project_config", "'extraModules' must be a JSON array", {"field": "extraModules"})
+    requested_extra: list[str] = []
+    for mod in raw_extra:
+        if type(mod) is not str or not mod:
+            raise ResolveError("unknown_module", f"Invalid module name {mod!r} in extraModules", {"module": mod})
+        requested_extra.append(mod)
+    requested_extra.sort()
+
+    raw_switches = project_config.get("featureSwitches", {})
+    if type(raw_switches) is not dict:
+        raise ResolveError("invalid_feature_switch", "'featureSwitches' must be a JSON object", {"field": "featureSwitches"})
+    requested_switches: dict[str, Any] = dict(raw_switches)
+
+    switch_to_module = {
+        "enableRhi": policy.get("rhiModule") or "rhi_vulkan",
+        "enableUi": "ui_rmlui",
+        "enableDebugDraw": "debug_draw",
+        "enableAiProbe": "ai_probe",
+        "enableJit": "dascript_jit",
+    }
+    for switch_name, enabled in sorted(requested_switches.items()):
+        if type(switch_name) is not str or (switch_name not in ("spine", "compute") and switch_name not in switch_to_module):
+            raise ResolveError("unknown_switch", f"Unknown feature switch: {switch_name}", {"switch": switch_name})
+        if type(enabled) is not bool:
+            raise ResolveError(
+                "invalid_feature_switch",
+                f"Feature switch '{switch_name}' must be a boolean",
+                {"switch": switch_name},
+            )
 
     # Strict JIT policy check (e.g., iOS strictly forbids JIT).
     if requested_switches.get("enableJit") and not policy.get("jitAllowed", False):
@@ -529,42 +564,26 @@ def resolve_feature_profile(
             raise ResolveError("unknown_module", f"Unknown requested module '{mod}'", {"module": mod})
         seed_modules.append(mod)
 
-    for switch_name, enabled in requested_switches.items():
-        if switch_name in ("spine", "compute"):
-            if type(enabled) is not bool:
-                raise ResolveError(
-                    "invalid_feature_switch",
-                    f"Feature switch '{switch_name}' must be a boolean",
-                    {"switch": switch_name},
-                )
-            if not enabled:
-                continue
-            if switch_name == "spine" and target == "headless":
+    for switch_name, enabled in sorted(requested_switches.items()):
+        if not enabled:
+            continue
+        if switch_name == "spine":
+            if target == "headless":
                 raise ResolveError(
                     "spine_headless_forbidden",
                     "Spine cannot be enabled on headless target",
                     {"target": target, "switch": "spine"},
                 )
-            if switch_name == "compute" and policy["gpuBackend"] in ("WebGL2", "GLES3", "None", "Null"):
+            continue
+        if switch_name == "compute":
+            if policy["gpuBackend"] in ("WebGL2", "GLES3", "None", "Null"):
                 raise ResolveError(
                     "compute_unsupported_backend",
                     f"Compute cannot be enabled on target '{target}' backend '{policy['gpuBackend']}'",
                     {"target": target, "backend": policy["gpuBackend"], "switch": "compute"},
                 )
             continue
-        if not enabled:
-            continue
-        switch_to_module = {
-            "enableRhi": policy.get("rhiModule") or "rhi_vulkan",
-            "enableUi": "ui_rmlui",
-            "enableDebugDraw": "debug_draw",
-            "enableAiProbe": "ai_probe",
-            "enableJit": "dascript_jit",
-        }
-        mapped = switch_to_module.get(switch_name)
-        if not mapped:
-            raise ResolveError("unknown_switch", f"Unknown feature switch: {switch_name}", {"switch": switch_name})
-        seed_modules.append(mapped)
+        seed_modules.append(switch_to_module[switch_name])
 
     # Validate forbidden modules & dev-tool leakage in release profiles.
     forbidden = set(profile["forbiddenModules"])
@@ -633,12 +652,36 @@ def resolve_feature_profile(
     stripped = sorted(m for m in MODULE_DAG if m not in enabled_set)
 
     # Check project scene component references against stripped modules unless explicit StripPolicy exists.
-    strip_policy: dict[str, str] = dict(project_config.get("stripPolicy", {}))
+    raw_strip_policy = project_config.get("stripPolicy", {})
+    if type(raw_strip_policy) is not dict:
+        raise ResolveError("invalid_project_config", "'stripPolicy' must be a JSON object", {"field": "stripPolicy"})
+    strip_policy: dict[str, str] = {}
+    for comp_key, action_val in raw_strip_policy.items():
+        if type(comp_key) is not str or type(action_val) is not str or action_val not in ("remove", "replace_placeholder"):
+            raise ResolveError(
+                "invalid_project_config",
+                f"Invalid stripPolicy entry {comp_key!r}: {action_val!r}",
+                {"field": "stripPolicy"},
+            )
+        strip_policy[comp_key] = action_val
+
+    raw_scenes = project_config.get("scenes", [])
+    if type(raw_scenes) is not list:
+        raise ResolveError("invalid_project_config", "'scenes' must be a JSON array", {"field": "scenes"})
     stripped_replacements: list[dict[str, str]] = []
     violations: list[dict[str, str]] = []
-    for scene in project_config.get("scenes", []):
+    for scene in raw_scenes:
+        if type(scene) is not dict:
+            raise ResolveError("invalid_project_config", "Each entry in 'scenes' must be a JSON object", {"field": "scenes"})
         scene_path = scene.get("path", "<unknown_scene>")
-        for comp in scene.get("components", []):
+        if type(scene_path) is not str:
+            raise ResolveError("invalid_project_config", "Scene 'path' must be a string", {"field": "scenes.path"})
+        raw_comps = scene.get("components", [])
+        if type(raw_comps) is not list:
+            raise ResolveError("invalid_project_config", "Scene 'components' must be a JSON array", {"field": "scenes.components"})
+        for comp in raw_comps:
+            if type(comp) is not str:
+                raise ResolveError("invalid_project_config", f"Scene component must be a string (got {comp!r})", {"field": "scenes.components"})
             owner_mod = COMPONENT_MODULE_MAP.get(comp)
             if owner_mod and owner_mod not in enabled_set:
                 action = strip_policy.get(comp)
@@ -665,10 +708,20 @@ def resolve_feature_profile(
         )
 
     # Build LTO/dead-strip retention allowlist (docs/packaging.md §2.1).
+    def _str_list(field_name: str, default: list[str]) -> list[str]:
+        val = project_config.get(field_name, default)
+        if type(val) is not list or any(type(item) is not str for item in val):
+            raise ResolveError(
+                "invalid_project_config",
+                f"'{field_name}' must be an array of strings",
+                {"field": field_name},
+            )
+        return sorted(set(val))
+
     allowlist = {
-        "reflectionTypes": sorted(set(project_config.get("reflectionTypes", ["Transform2D", "Sprite2D"]))),
-        "aotBindings": sorted(set(project_config.get("aotBindings", ["nova_gameplay_tick", "nova_hud_bind"]))),
-        "stringReferencedAssets": sorted(set(project_config.get("stringAssets", ["content/bootstrap.pak"]))),
+        "reflectionTypes": _str_list("reflectionTypes", ["Transform2D", "Sprite2D"]),
+        "aotBindings": _str_list("aotBindings", ["nova_gameplay_tick", "nova_hud_bind"]),
+        "stringReferencedAssets": _str_list("stringAssets", ["content/bootstrap.pak"]),
     }
 
     capability_table = {

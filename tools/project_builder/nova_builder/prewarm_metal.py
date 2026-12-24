@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import hashlib
+import shutil
 import struct
-from typing import Any
+import subprocess
+import sys
+from typing import Any, Callable
 
 from .prewarm_v2 import (
     NVSH_MAX_BUNDLE_BYTES,
@@ -21,6 +24,67 @@ MIN_MSL_BASELINE = (2 << 16) | (4 << 8)  # ADR-0031: MSL 2.4 (0x00020400)
 _METAL_STAGE_NAMES = {1: "vertex", 2: "fragment", 4: "compute"}
 _MTLB_STAGE_TYPE = {1: 0, 2: 1, 4: 2}
 _METAL_SLOT_LIMITS = (0, 31, 8, 16)
+MAX_METAL_BINDINGS_PER_STAGE = 64
+
+
+def probe_apple_metal_sdk(
+    *,
+    platform_name: str | None = None,
+    which_fn: Callable[[str], str | None] | None = None,
+    run_fn: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Honestly probe whether Apple Xcode iPhoneOS Metal tools (xcrun + metal + metallib) exist."""
+    plat = sys.platform if platform_name is None else platform_name
+    if plat != "darwin":
+        return {
+            "available": False,
+            "platform": plat,
+            "reason": f"Apple Metal SDK requires macOS (darwin), current host is {plat}",
+            "tools": {},
+        }
+    finder = shutil.which if which_fn is None else which_fn
+    xcrun = finder("xcrun")
+    if not xcrun:
+        return {
+            "available": False,
+            "platform": plat,
+            "reason": "xcrun not found in PATH (Apple Xcode Command Line Tools / SDK unavailable)",
+            "tools": {},
+        }
+    runner = subprocess.run if run_fn is None else run_fn
+    found: dict[str, str] = {"xcrun": xcrun}
+    for tool in ("metal", "metallib"):
+        try:
+            proc = runner(
+                [xcrun, "--sdk", "iphoneos", "--find", tool],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return {
+                "available": False,
+                "platform": plat,
+                "reason": f"Failed to probe Apple iphoneos SDK tool '{tool}' via xcrun: {exc}",
+                "tools": found,
+            }
+        resolved = (proc.stdout or "").strip()
+        if proc.returncode != 0 or not resolved:
+            detail = (proc.stderr or "").strip() or f"exit {proc.returncode}"
+            return {
+                "available": False,
+                "platform": plat,
+                "reason": f"Apple iphoneos SDK tool '{tool}' unavailable ({detail})",
+                "tools": found,
+            }
+        found[tool] = resolved
+    return {
+        "available": True,
+        "platform": plat,
+        "reason": "ok",
+        "tools": found,
+    }
 
 
 def _inspect_device_library(data: memoryview, ios: int, msl: int) -> dict[str, int] | None:
@@ -37,6 +101,8 @@ def _inspect_device_library(data: memoryview, ios: int, msl: int) -> dict[str, i
             size == len(data) and 88 <= start and end <= modules < modules + module_bytes <= size):
         return None
     count, = struct.unpack_from("<I", data, start)
+    if count == 0 or count > length // 8:
+        return None
     pos = start + 4
     functions: dict[str, int] = {}
     for _ in range(count):
@@ -113,11 +179,15 @@ def verify_nvsh_v2_bytes(
         if not ok:
             raise ShaderPackageError(code, f"Invalid NVSH v2 {label}", field=label, **ctx)
 
-    require((target, backend_type) == ("ios", "Metal"), "target", "shader_target")
+    require(type(target) is str and type(backend_type) is str and (target, backend_type) == ("ios", "Metal"),
+            "target", "shader_target")
     require(_is_uint32(expected_min_ios) and expected_min_ios >= MIN_IOS_BASELINE
             and _is_uint32(expected_msl) and expected_msl >= MIN_MSL_BASELINE
             and (expected_msl & 0xFF) == 0 and ((expected_msl >> 8) & 0xFF) <= 99,
             "iOS/MSL target lock", "shader_target")
+    if not isinstance(raw, (bytes, bytearray, memoryview)):
+        raise ShaderPackageError("shader_artifact", "Invalid NVSH v2 raw buffer type", field="raw", **ctx)
+    raw = bytes(memoryview(raw).cast("B"))
     require(88 <= len(raw) <= NVSH_MAX_BUNDLE_BYTES, "size", "shader_artifact")
     require(raw[:8] == b"NVSH\x02\0\0\0", "magic/version", "shader_target")
     require(struct.unpack_from("<I4B", raw, 8) == (88, RHI_BACKEND_METAL, 1, 1, 0),
@@ -170,7 +240,8 @@ def verify_nvsh_v2_bytes(
         previous_key = key
         require(not reserved and not tail and stage in _METAL_STAGE_NAMES and orientation in (0, 1)
                 and not (stage != 1 and orientation), f"{field}.stage/orientation")
-        require(lib < libs and start == next_map and start + count <= maps, f"{field}.indices")
+        require(lib < libs and start == next_map and start + count <= maps and count <= MAX_METAL_BINDINGS_PER_STAGE,
+                f"{field}.indices")
         used.add(lib)
         next_map += count
         require(off == next_name and 0 < length <= 127 and off + length <= names + name_size,

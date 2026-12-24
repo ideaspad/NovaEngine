@@ -181,6 +181,81 @@ class TargetProfileTests(unittest.TestCase):
                 self.assertEqual(nova_build.main(args), 2)
                 self.assertEqual(read.call_count, 1)
 
+    def test_unknown_and_non_string_targets_profiles_backends_fail_closed(self):
+        for bad_target in (None, [], {}, 123, "", "unknown_target", "Windows", "WEB"):
+            with self.subTest(bad_target=bad_target), self.assertRaises(ResolveError) as err:
+                resolve_target_policy(bad_target)  # type: ignore[arg-type]
+            self.assertEqual(err.exception.code, "unknown_target")
+
+        for bad_backend in ("", 123, [], {}, "webgl2", "Auto"):
+            with self.subTest(bad_backend=bad_backend), self.assertRaises(ResolveError) as err:
+                resolve_target_policy("web", bad_backend)  # type: ignore[arg-type]
+            self.assertEqual(err.exception.code, "unsupported_backend")
+
+        for bad_profile in (None, [], 123, "", "unknown-profile"):
+            with self.subTest(bad_profile=bad_profile), self.assertRaises(ResolveError) as err:
+                resolve_feature_profile("web", bad_profile, {})  # type: ignore[arg-type]
+            self.assertEqual(err.exception.code, "unknown_profile")
+
+    def test_feature_switches_fail_closed_on_unknown_falsy_and_non_bool(self):
+        # Unknown feature switch MUST fail closed even when set to False.
+        with self.assertRaises(ResolveError) as err:
+            resolve_feature_profile("web", WEB, {"featureSwitches": {"unknownSwitch": False}})
+        self.assertEqual(err.exception.code, "unknown_switch")
+
+        # Non-boolean feature switches MUST fail closed instead of truthy/falsy coercion.
+        for switch_name, bad_val in (
+            ("enableUi", "false"),
+            ("enableUi", 1),
+            ("enableDebugDraw", 0),
+            ("enableRhi", "yes"),
+            ("enableJit", "false"),
+            ("spine", 1),
+            ("compute", "true"),
+        ):
+            with self.subTest(switch=switch_name, val=bad_val), self.assertRaises(ResolveError) as err:
+                resolve_feature_profile("web", "dev-desktop", {"featureSwitches": {switch_name: bad_val}})
+            self.assertEqual(err.exception.code, "invalid_feature_switch")
+
+    def test_malformed_project_config_and_deterministic_module_ordering(self):
+        for bad_cfg in (
+            None,
+            [],
+            "not-a-dict",
+            {"extraModules": "graphics_2d"},
+            {"extraModules": [[]]},
+            {"featureSwitches": ["enableUi"]},
+            {"stripPolicy": "remove"},
+            {"stripPolicy": {"DebugDrawGizmo": "ignore_me"}},
+            {"scenes": "not-a-list"},
+            {"scenes": [{"path": "s.json", "components": [[]]}]},
+            {"reflectionTypes": [1, "Transform2D"]},
+            {"aotBindings": "single"},
+        ):
+            with self.subTest(bad_cfg=bad_cfg), self.assertRaises(ResolveError):
+                resolve_feature_profile("web", WEB, bad_cfg)  # type: ignore[arg-type]
+
+        # Permuted extraModules and featureSwitches yield identical deterministic enabledModules.
+        r1 = resolve_feature_profile(
+            "macos", "dev-desktop",
+            {
+                "extraModules": ["dascript_aot_nano", "dascript_serialized_reader"],
+                "featureSwitches": {"compute": True, "spine": True, "enableUi": True},
+            },
+        )
+        r2 = resolve_feature_profile(
+            "macos", "dev-desktop",
+            {
+                "extraModules": ["dascript_serialized_reader", "dascript_aot_nano"],
+                "featureSwitches": {"enableUi": True, "spine": True, "compute": True},
+            },
+        )
+        self.assertEqual(r1, r2)
+        self.assertEqual(
+            json.dumps(r1, sort_keys=True, separators=(",", ":")),
+            json.dumps(r2, sort_keys=True, separators=(",", ":")),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

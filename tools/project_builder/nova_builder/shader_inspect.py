@@ -317,7 +317,7 @@ def _validate_dxil_payload(payload: memoryview, stage: int) -> str | None:
     if not any(payload[4:20]):
         return "unsigned/zero DXBC digest"
     dxbc_version, declared_size, part_count = struct.unpack_from("<III", payload, 20)
-    max_parts = (size - 32) // 4
+    max_parts = (size - 32) // 12
     if dxbc_version != 1 or declared_size != size or part_count == 0 or part_count > max_parts:
         return "malformed DXBC container header fields"
 
@@ -449,6 +449,8 @@ def _inspect_mtlb_functions(data: memoryview, min_ios: int, msl: int) -> dict[st
         return None
 
     count = struct.unpack_from("<I", data, start)[0]
+    if count == 0 or count > length // 8:
+        return None
     cursor = start + 4
     end = cursor + length
     functions: dict[str, int] = {}
@@ -617,6 +619,12 @@ def _inspect_nvsh_v1(
             "InvalidRemapTable",
             "D3D12 NVSH v1 bundle must have >=1 variant and zero ESSL remap tables",
         )
+    if bundle_backend == BACKEND_VULKAN and (uniform_remap_count != 0 or sampler_remap_count != 0):
+        return fail(
+            "corrupt_table",
+            "InvalidRemapTable",
+            "Vulkan NVSH v1 bundle must have zero ESSL remap tables",
+        )
 
     entry_table_bytes = variant_count * NVSH_V1_ENTRY_SIZE
     uniform_table_bytes = uniform_remap_count * NVSH_V1_UNIFORM_REMAP_SIZE
@@ -631,6 +639,7 @@ def _inspect_nvsh_v1(
         or not _check_range(total_bytes, sampler_remap_offset, sampler_table_bytes)
         or (string_table_size > 0 and string_table_offset < NVSH_HEADER_SIZE)
         or not _check_range(total_bytes, string_table_offset, string_table_size)
+        or payload_region_offset < NVSH_HEADER_SIZE
         or payload_region_offset > total_bytes
     ):
         return fail(
@@ -638,6 +647,25 @@ def _inspect_nvsh_v1(
             "TableOutOfBounds",
             "NVSH v1 section table offset/size exceeds bundle bounds or overlaps header",
         )
+
+    sections = [
+        (0, NVSH_HEADER_SIZE, "header"),
+        (entry_table_offset, entry_table_offset + entry_table_bytes, "entryTable"),
+        (uniform_remap_offset, uniform_remap_offset + uniform_table_bytes, "uniformRemapTable"),
+        (sampler_remap_offset, sampler_remap_offset + sampler_table_bytes, "samplerRemapTable"),
+        (string_table_offset, string_table_offset + string_table_size, "stringTable"),
+        (payload_region_offset, total_bytes, "payloadRegion"),
+    ]
+    non_empty_sections = sorted((s for s in sections if s[1] > s[0]), key=lambda x: (x[0], x[1]))
+    for idx in range(1, len(non_empty_sections)):
+        prev_start, prev_end, prev_name = non_empty_sections[idx - 1]
+        cur_start, _cur_end, cur_name = non_empty_sections[idx]
+        if cur_start < prev_end:
+            return fail(
+                "corrupt_table",
+                "TableOutOfBounds",
+                f"NVSH v1 section '{cur_name}' ({cur_start}) overlaps '{prev_name}' ({prev_start}..{prev_end})",
+            )
 
     # Validate uniform & sampler remap string references upfront.
     uniform_remaps: list[tuple[int, int, int, bytes]] = []
@@ -676,6 +704,8 @@ def _inspect_nvsh_v1(
     seen_entry_detail_keys: set[tuple[str, str, str]] = set()
     entry_point_names: list[str] = []
     seen_entry_names: set[str] = set()
+    payload_sha_cache: dict[tuple[int, int], bytes] = {}
+    allowed_entry_flags = ENTRY_FLAG_COMPILED | ENTRY_FLAG_FIXUP_CLIPSPACE | ENTRY_FLAG_FLIP_VERT_Y
 
     for i in range(variant_count):
         pos = i + 1
@@ -696,14 +726,14 @@ def _inspect_nvsh_v1(
             sampler_slot_count,
             uniform_block_count,
             vertex_attr_count,
-            _pad1,
+            pad1,
             payload_offset,
             payload_size,
             uniform_start,
             uniform_len,
             sampler_start,
             sampler_len,
-            _pad2,
+            pad2,
             variant_hash64,
         ) = struct.unpack_from("<7I4BI4H7IQ", raw, e_off)
 
@@ -724,8 +754,8 @@ def _inspect_nvsh_v1(
                 pos,
             )
 
-        if stage not in VALID_STAGES or surface_kind not in VALID_SURFACE_KINDS or pad0 != 0:
-            return fail("corrupt_table", "InvalidEntry", f"entry[{i}] has invalid stage/surfaceKind/padding", pos)
+        if stage not in VALID_STAGES or surface_kind not in VALID_SURFACE_KINDS or pad0 != 0 or pad1 != 0 or pad2 != 0 or (flags & ~allowed_entry_flags) != 0:
+            return fail("corrupt_table", "InvalidEntry", f"entry[{i}] has invalid stage/surfaceKind/flags/padding", pos)
 
         if target_backend not in NVSH_V1_BACKENDS or (
             bundle_backend != BACKEND_AUTO and target_backend != bundle_backend
@@ -749,13 +779,11 @@ def _inspect_nvsh_v1(
         fixup_clipspace = bool(flags & ENTRY_FLAG_FIXUP_CLIPSPACE)
         flip_vert_y = bool(flags & ENTRY_FLAG_FLIP_VERT_Y)
 
-        if stage == STAGE_COMPUTE and (surface_kind != SURFACE_DIRECT or fixup_clipspace or flip_vert_y):
-            return fail("corrupt_table", "InvalidEntry", f"entry[{i}] compute stage has invalid orientation/flags", pos)
+        if stage != STAGE_VERTEX and (surface_kind != SURFACE_DIRECT or fixup_clipspace or flip_vert_y):
+            return fail("corrupt_table", "InvalidEntry", f"entry[{i}] non-vertex stage has invalid orientation/flags", pos)
 
-        if target_backend == BACKEND_D3D12 and (
-            fixup_clipspace or flip_vert_y or (stage != STAGE_VERTEX and surface_kind != SURFACE_DIRECT)
-        ):
-            return fail("corrupt_table", "InvalidEntry", f"entry[{i}] D3D12 stage has invalid orientation/flags", pos)
+        if target_backend != BACKEND_WEBGL2 and (fixup_clipspace or flip_vert_y):
+            return fail("corrupt_table", "InvalidEntry", f"entry[{i}] non-WebGL2 stage has invalid GL orientation flags", pos)
 
         if payload_offset < payload_region_offset or not _check_range(total_bytes, payload_offset, payload_size):
             return fail(
@@ -841,7 +869,12 @@ def _inspect_nvsh_v1(
 
         if compiled:
             if verify_checksums:
-                if payload_sha == _ZERO_SHA256 or hashlib.sha256(payload_view).digest() != payload_sha:
+                cache_key = (payload_offset, payload_size)
+                actual_payload_sha = payload_sha_cache.get(cache_key)
+                if actual_payload_sha is None:
+                    actual_payload_sha = hashlib.sha256(payload_view).digest()
+                    payload_sha_cache[cache_key] = actual_payload_sha
+                if payload_sha == _ZERO_SHA256 or actual_payload_sha != payload_sha:
                     return fail("corrupt_table", "ChecksumMismatch", f"entry[{i}] payload SHA-256 mismatch", pos)
             expected_hash = _compute_canonical_variant_hash64(
                 shader_id,
@@ -870,7 +903,7 @@ def _inspect_nvsh_v1(
         sampler_binding_total += sampler_slot_count
         total_binding_count += uniform_block_count + sampler_slot_count
         vertex_attr_total += vertex_attr_count
-        total_payload_bytes += payload_size
+        total_payload_bytes = min(0xFFFFFFFF, total_payload_bytes + payload_size)
 
         ep_str = entry_point_bytes.decode("utf-8")
         stage_str = STAGE_SHORT_NAMES[stage]
@@ -1013,6 +1046,7 @@ def _inspect_nvsh_v2(
             )
         if (
             length == 0
+            or lib_digest == _ZERO_SHA256
             or not _is_zero_metal_padding(raw, cursor, offset, total_bytes)
             or (i != 0 and lib_digest <= prev_lib_digest)
             or min_ios < MIN_METAL_IOS_VERSION
@@ -1224,7 +1258,13 @@ def inspect_shader_package_bytes(
     file_path: str | None = None,
 ) -> dict[str, Any]:
     """Fail-closed inspector for raw NVSH v1 or NVSH v2 bytes."""
-    raw = memoryview(data)
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        raise ShaderInspectError(
+            "invalid_input",
+            f"NVSH inspector expects bytes-like object (got {type(data).__name__})",
+            {"type": type(data).__name__},
+        )
+    raw = memoryview(data).cast("B")
     total_bytes = len(raw)
     file_sha256 = hashlib.sha256(raw).hexdigest() if total_bytes <= NVSH_MAX_BUNDLE_BYTES else ""
 
@@ -1398,7 +1438,8 @@ def inspect_shader_package_file(
         )
 
     try:
-        data = p.read_bytes()
+        with p.open("rb") as fh:
+            data = fh.read(NVSH_MAX_BUNDLE_BYTES + 1)
     except OSError as exc:
         raise ShaderInspectError(
             "read_failed",

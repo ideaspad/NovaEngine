@@ -1,14 +1,26 @@
 """N00 G12 wire fixtures, independent of SDKs. These bytes are never device artifacts."""
 from __future__ import annotations
 
+import array
 import hashlib
 from pathlib import Path
 import struct
+import sys
 import tempfile
 import unittest
 
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
 from nova_builder import prewarm_v2 as package
-from nova_builder.prewarm import ShaderPackageError, verify_nvsh_v2_bytes
+from nova_builder.prewarm import ShaderPackageError, probe_apple_metal_sdk, verify_nvsh_v2_bytes
+from nova_builder.shader_inspect import (
+    BACKEND_VULKAN,
+    ShaderInspectError,
+    inspect_shader_package_bytes,
+    inspect_shader_package_file,
+)
 
 
 LOCK = dict(expected_min_ios=15 << 16, expected_msl=(2 << 16) + (4 << 8))
@@ -276,3 +288,184 @@ class NativePrewarmTests(unittest.TestCase):
             (root / alias).write_bytes(blob)
             with self.assertRaisesRegex(ShaderPackageError, "Unreferenced stage"):
                 package.validate_pso_prewarm_v2(package.canonical_json_v2_bytes(doc), package_root=root)
+
+    def test_probe_apple_metal_sdk_fail_closed_and_mocked_darwin(self):
+        class _FakeProc:
+            def __init__(self, rc: int, stdout: str = "", stderr: str = ""):
+                self.returncode = rc
+                self.stdout = stdout
+                self.stderr = stderr
+
+        for non_mac in ("win32", "linux"):
+            res = probe_apple_metal_sdk(platform_name=non_mac)
+            self.assertFalse(res["available"])
+            self.assertIn("macOS", res["reason"])
+
+        no_xcrun = probe_apple_metal_sdk(platform_name="darwin", which_fn=lambda _name: None)
+        self.assertFalse(no_xcrun["available"])
+        self.assertIn("xcrun", no_xcrun["reason"])
+
+        missing_metal = probe_apple_metal_sdk(
+            platform_name="darwin",
+            which_fn=lambda _name: "/usr/bin/xcrun",
+            run_fn=lambda *_a, **_kw: _FakeProc(1, "", "unable to find utility metal"),
+        )
+        self.assertFalse(missing_metal["available"])
+        self.assertIn("metal", missing_metal["reason"])
+
+        mocked_ok = probe_apple_metal_sdk(
+            platform_name="darwin",
+            which_fn=lambda _name: "/usr/bin/xcrun",
+            run_fn=lambda cmd, **_kw: _FakeProc(0, f"/Xcode/{cmd[-1]}\n"),
+        )
+        self.assertTrue(mocked_ok["available"])
+        self.assertEqual(mocked_ok["tools"]["metal"], "/Xcode/metal")
+        self.assertEqual(mocked_ok["tools"]["metallib"], "/Xcode/metallib")
+
+    def test_live_apple_metal_sdk_prewarm_honest_skip(self):
+        probe = probe_apple_metal_sdk()
+        if not probe["available"]:
+            self.skipTest(f"Apple Metal SDK unavailable: {probe['reason']}")
+        self.assertTrue(Path(probe["tools"]["metal"]).exists())
+        self.assertTrue(Path(probe["tools"]["metallib"]).exists())
+
+    def test_nvsh_v2_non_bytes_pathological_mtlb_and_metal_slot_limits(self):
+        for bad_raw in ("NVSH", None, 123, []):
+            with self.subTest(bad_raw=type(bad_raw).__name__), self.assertRaises(ShaderPackageError) as caught:
+                verify_nvsh_v2_bytes(bad_raw, **LOCK)  # type: ignore[arg-type]
+            self.assertEqual(caught.exception.code, "shader_artifact")
+
+        # Pathological MTLB function count (0xFFFFFFFF) must fail fast, not spin.
+        bad_mtlb = bytearray(metal_wire())
+        struct.pack_into("<I", bad_mtlb, 424 + 88, 0xFFFFFFFF)
+        bad_mtlb[344:376] = hashlib.sha256(bad_mtlb[424:]).digest()
+        with self.assertRaises(ShaderPackageError) as caught:
+            verify_nvsh_v2_bytes(reseal(bad_mtlb), **LOCK)
+        self.assertEqual(caught.exception.code, "shader_target")
+
+        # Metal reflection exceeding hardware texture slot limit (8 textures -> index 8 is out of bounds).
+        resources = [[0, i, "texture", 0, []] for i in range(9)]
+        metal_bindings = [[0, i, 0, "texture", i] for i in range(9)]
+        refl = {"layout": {"inputs": [], "resources": resources}, "blocks": [], "pairs": [], "metalBindings": metal_bindings}
+        with self.assertRaises(ShaderPackageError) as caught:
+            package.validate_stage_reflection(refl, stage="fragment", is_essl=False, is_metal=True)
+        self.assertEqual(caught.exception.code, "shader_target")
+
+    def test_nvsh_v1_serializer_and_verifier_integer_bounds_and_wire_strictness(self):
+        base = windows_stage(dxil_wire())
+        # u16 overflow / bool / negative on entry header counts must fail with ShaderPackageError (not struct.error).
+        for field in ("samplerSlotCount", "uniformBlockCount", "vertexAttributeCount"):
+            for bad_val in (-1, 0x10000, True, "1", 1.5):
+                with self.subTest(field=field, bad_val=bad_val), self.assertRaises(ShaderPackageError):
+                    package.serialize_nvsh_v1_bytes(4, [dict(base, **{field: bad_val})])
+
+        # Duplicate variantKey and mismatched payloadSha256 and zero reflectionSha256 rejected on serialize.
+        with self.assertRaises(ShaderPackageError):
+            package.serialize_nvsh_v1_bytes(4, [base, dict(base)])
+        with self.assertRaises(ShaderPackageError):
+            package.serialize_nvsh_v1_bytes(4, [dict(base, payloadSha256="a" * 64)])
+        with self.assertRaises(ShaderPackageError):
+            package.serialize_nvsh_v1_bytes(4, [dict(base, reflectionSha256="0" * 64)])
+        with self.assertRaises(ShaderPackageError):
+            package.serialize_nvsh_v1_bytes(4, [dict(base, stageBit=2, fixupClipspace=True)])
+
+        # Verify NVSH v1 rejects headerFlags != 0, reserved header bytes, entry padding, unknown flags, zero digests.
+        valid = package.serialize_nvsh_v1_bytes(4, [base])
+        mutations = [
+            ("header_flags", 6, struct.pack("<H", 1)),
+            ("reserved_hdr", 13, b"\x01"),
+            ("entry_pad0", 88 + 31, b"\x01"),
+            ("entry_pad1", 88 + 42, struct.pack("<H", 1)),
+            ("entry_pad2", 88 + 68, struct.pack("<I", 1)),
+            ("unknown_flags", 88 + 32, struct.pack("<I", 1 | 0x8)),
+            ("zero_refl_sha", 88 + 112, bytes(32)),
+            ("zero_layout_sha", 88 + 144, bytes(32)),
+        ]
+        for label, off, patch_bytes in mutations:
+            with self.subTest(case=label):
+                mut = bytearray(valid)
+                mut[off : off + len(patch_bytes)] = patch_bytes
+                with self.assertRaises(ShaderPackageError):
+                    package.verify_nvsh_v1_bytes(reseal(mut))
+        with self.assertRaises(ShaderPackageError):
+            package.verify_nvsh_v1_bytes("not-bytes")  # type: ignore[arg-type]
+
+    def test_shader_inspect_robustness_on_corrupt_containers(self):
+        # Non-bytes input raises structured ShaderInspectError instead of TypeError.
+        for bad in ("NVSH", None, 42, []):
+            with self.subTest(bad=type(bad).__name__), self.assertRaises(ShaderInspectError) as err:
+                inspect_shader_package_bytes(bad)  # type: ignore[arg-type]
+            self.assertEqual(err.exception.code, "invalid_input")
+
+        # Typed memoryview (e.g. uint32 array) is safely cast to raw bytes.
+        doc, files = package.build_default_builtin_prewarm_v2(target="android", backend_type="Vulkan", build_id="insp1")
+        vk_blob = next(iter(files.values()))
+        # Pad length to multiple of 4 is already guaranteed for SPIR-V bundle; check if multiple of 4.
+        if len(vk_blob) % 4 == 0:
+            arr = array.array("I")
+            arr.frombytes(vk_blob)
+            rep = inspect_shader_package_bytes(memoryview(arr))
+            self.assertTrue(rep["ok"], rep)
+            self.assertEqual(rep["variantCount"], len(doc["stages"]))
+
+        # Truncation across every header boundary fails closed with zeroed aggregates.
+        for cut in (0, 1, 4, 7, 8, 12, 55, 87):
+            rep = inspect_shader_package_bytes(vk_blob[:cut])
+            self.assertFalse(rep["ok"])
+            self.assertEqual(rep["integrityStatus"], "truncated")
+            self.assertEqual(rep["variantCount"], 0)
+            self.assertEqual(rep["entryPoints"], [])
+
+        # Corrupt NVSH v1 containers: header-overlap payloadRegionOffset, overlapping sections, Vulkan remaps, pad/flags.
+        overlap_payload = bytearray(vk_blob)
+        struct.pack_into("<I", overlap_payload, 52, 40)  # payloadRegionOffset < 88
+        rep_ov = inspect_shader_package_bytes(reseal(overlap_payload))
+        self.assertFalse(rep_ov["ok"])
+        self.assertEqual(rep_ov["integrityStatus"], "bounds_overflow")
+
+        overlap_sections = bytearray(vk_blob)
+        struct.pack_into("<I", overlap_sections, 44, 88)  # stringTableOffset overlaps entryTable
+        rep_sec = inspect_shader_package_bytes(reseal(overlap_sections))
+        self.assertFalse(rep_sec["ok"])
+        self.assertEqual(rep_sec["integrityStatus"], "corrupt_table")
+
+        vk_with_remaps = bytearray(vk_blob)
+        struct.pack_into("<I", vk_with_remaps, 28, 1)  # uniformRemapCount=1 on Vulkan
+        rep_vk_rm = inspect_shader_package_bytes(reseal(vk_with_remaps))
+        self.assertFalse(rep_vk_rm["ok"])
+        self.assertEqual(rep_vk_rm["cppIntegrityStatus"], "InvalidRemapTable")
+
+        for label, off, patch_bytes in (
+            ("pad1", 88 + 42, struct.pack("<H", 1)),
+            ("pad2", 88 + 68, struct.pack("<I", 1)),
+            ("unknown_flag", 88 + 32, struct.pack("<I", 1 | 0x10)),
+            ("vk_gl_flag", 88 + 32, struct.pack("<I", 1 | 2)),
+        ):
+            with self.subTest(v1_corrupt=label):
+                mut = bytearray(vk_blob)
+                mut[off : off + len(patch_bytes)] = patch_bytes
+                rep_m = inspect_shader_package_bytes(reseal(mut))
+                self.assertFalse(rep_m["ok"])
+                self.assertEqual(rep_m["integrityStatus"], "corrupt_table")
+
+        # NVSH v2: zero library digest rejected even when verify_checksums=False; pathological MTLB count rejected.
+        zero_lib_v2 = bytearray(metal_wire())
+        zero_lib_v2[344:376] = bytes(32)
+        rep_z = inspect_shader_package_bytes(reseal(zero_lib_v2), verify_checksums=False)
+        self.assertFalse(rep_z["ok"])
+        self.assertEqual(rep_z["cppIntegrityStatus"], "InvalidMetalLibrary")
+
+        bad_mtlb_v2 = bytearray(metal_wire())
+        struct.pack_into("<I", bad_mtlb_v2, 424 + 88, 0xFFFFFFFF)
+        bad_mtlb_v2[344:376] = hashlib.sha256(bad_mtlb_v2[424:]).digest()
+        rep_cnt = inspect_shader_package_bytes(reseal(bad_mtlb_v2))
+        self.assertFalse(rep_cnt["ok"])
+        self.assertEqual(rep_cnt["cppIntegrityStatus"], "InvalidMetalLibrary")
+
+        # File inspector on truncated file & clean failure.
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "tiny.nvsh"
+            p.write_bytes(b"NVSH")
+            rep_f = inspect_shader_package_file(p)
+            self.assertFalse(rep_f["ok"])
+            self.assertEqual(rep_f["integrityStatus"], "truncated")

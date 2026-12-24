@@ -72,9 +72,11 @@ ENTRY_FLAG_COMPILED = 1 << 0
 ENTRY_FLAG_FIXUP_CLIPSPACE = 1 << 1
 ENTRY_FLAG_FLIP_VERT_Y = 1 << 2
 
-HEX64_LOWER_RE = re.compile(r"^[0-9a-f]{64}$")
+HEX64_LOWER_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 ZERO_HEX64 = "0" * 64
 UINT32_MAX = 0xFFFFFFFF
+UINT16_MAX = 0xFFFF
+_METAL_SLOT_LIMITS_BY_KIND = {"buffer": 31, "texture": 8, "sampler": 16}
 
 SHADER_ERROR_CODES = (
     "shader_artifact",
@@ -366,6 +368,10 @@ def _reject_dup_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return out
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"forbidden JSON constant '{token}'")
+
+
 def _compute_nvsh_variant_hash64(
     shader_id: str,
     variant_key: str,
@@ -523,8 +529,10 @@ def _validate_nvsh_payload(
 
 def serialize_nvsh_v1_bytes(bundle_backend: int, variants: list[dict[str, Any]]) -> bytes:
     """Serialize deterministic NVSH v1 wire bytes bit-compatible with SerializeShaderBundle()."""
-    if bundle_backend not in (RHI_BACKEND_WEBGL2, RHI_BACKEND_VULKAN, RHI_BACKEND_D3D12):
-        raise ShaderPackageError("shader_target", f"Invalid NVSH v1 bundle backend {bundle_backend}")
+    if type(bundle_backend) is not int or bundle_backend not in (RHI_BACKEND_WEBGL2, RHI_BACKEND_VULKAN, RHI_BACKEND_D3D12):
+        raise ShaderPackageError("shader_target", f"Invalid NVSH v1 bundle backend {bundle_backend!r}")
+    if type(variants) is not list:
+        raise ShaderPackageError("shader_schema", "NVSH v1 variants must be a list")
     if bundle_backend == RHI_BACKEND_D3D12 and not variants:
         raise ShaderPackageError("shader_stage", "Empty DXIL bundle")
     if len(variants) > NVSH_MAX_BUNDLE_VARIANTS:
@@ -532,57 +540,125 @@ def serialize_nvsh_v1_bytes(bundle_backend: int, variants: list[dict[str, Any]])
 
     string_table = bytearray()
 
-    def _append_str(text: str) -> tuple[int, int]:
+    def _append_str(text: Any, label: str) -> tuple[int, int]:
+        if type(text) is not str or not text:
+            raise ShaderPackageError("shader_stage", f"Invalid or empty NVSH string '{label}'")
         raw = text.encode("utf-8")
         if b"\x00" in raw:
-            raise ShaderPackageError("shader_stage", f"Embedded NUL in NVSH string '{text}'")
+            raise ShaderPackageError("shader_stage", f"Embedded NUL in NVSH string '{label}'")
         off = len(string_table)
         string_table.extend(raw)
         string_table.append(0)
         return off, len(raw)
 
+    def _check_u16(val: Any, label: str) -> int:
+        if type(val) is not int or not (0 <= val <= UINT16_MAX):
+            raise ShaderPackageError("shader_schema", f"NVSH {label} must be uint16 (got {val!r})", field=label)
+        return val
+
+    def _check_u32_field(val: Any, label: str) -> int:
+        if not _is_uint32(val):
+            raise ShaderPackageError("shader_schema", f"NVSH {label} must be uint32 (got {val!r})", field=label)
+        return val
+
     entry_metas: list[dict[str, Any]] = []
     uniform_metas: list[tuple[int, int, int, int, int]] = []
     sampler_metas: list[tuple[int, int, int, int, int, int, int]] = []
+    seen_variant_keys: set[str] = set()
     payload_cursor = 0
 
-    for var in variants:
-        sid_off, sid_len = _append_str(str(var["shaderId"]))
-        vk_off, vk_len = _append_str(str(var["variantKey"]))
-        ep_off, ep_len = _append_str(str(var["entryPoint"]))
+    for idx_v, var in enumerate(variants):
+        if type(var) is not dict:
+            raise ShaderPackageError("shader_schema", f"NVSH variant[{idx_v}] must be a dict")
+        for req_k in ("shaderId", "variantKey", "entryPoint", "stageBit", "targetBackend", "payloadFormat", "surfaceKind", "payload", "reflectionSha256", "layoutSha256"):
+            if req_k not in var:
+                raise ShaderPackageError("shader_schema", f"NVSH variant[{idx_v}] missing required field '{req_k}'", field=req_k)
+        sid_off, sid_len = _append_str(var["shaderId"], f"variants[{idx_v}].shaderId")
+        vk_off, vk_len = _append_str(var["variantKey"], f"variants[{idx_v}].variantKey")
+        ep_off, ep_len = _append_str(var["entryPoint"], f"variants[{idx_v}].entryPoint")
+        if var["variantKey"] in seen_variant_keys:
+            raise ShaderPackageError("shader_stage", f"Duplicate variantKey '{var['variantKey']}' in NVSH v1 serialize", key=var["variantKey"])
+        seen_variant_keys.add(var["variantKey"])
 
         u_start = len(uniform_metas)
-        u_list = list(var.get("uniformBlocks", ()))
-        for grp, bnd, idx, bname in u_list:
-            n_off, n_len = _append_str(str(bname))
-            uniform_metas.append((int(grp), int(bnd), int(idx), n_off, n_len))
+        raw_u = var.get("uniformBlocks", ())
+        if not isinstance(raw_u, (list, tuple)):
+            raise ShaderPackageError("shader_schema", f"variants[{idx_v}].uniformBlocks must be a sequence")
+        u_list = list(raw_u)
+        if len(uniform_metas) + len(u_list) > NVSH_MAX_BUNDLE_REMAPS:
+            raise ShaderPackageError("shader_schema", f"NVSH v1 uniform remap count exceeds {NVSH_MAX_BUNDLE_REMAPS}")
+        for ui, row in enumerate(u_list):
+            if not isinstance(row, (list, tuple)) or len(row) != 4:
+                raise ShaderPackageError("shader_schema", f"variants[{idx_v}].uniformBlocks[{ui}] must be 4-tuple")
+            grp, bnd, idx, bname = row
+            if not (_is_uint32(grp) and grp < 4 and _is_uint32(bnd) and bnd < 16 and _is_uint32(idx)):
+                raise ShaderPackageError("shader_stage", f"variants[{idx_v}].uniformBlocks[{ui}] binding out of range")
+            n_off, n_len = _append_str(bname, f"variants[{idx_v}].uniformBlocks[{ui}].name")
+            uniform_metas.append((grp, bnd, idx, n_off, n_len))
 
         s_start = len(sampler_metas)
-        s_list = list(var.get("combinedSamplers", ()))
-        for ig, ib, sg, sb, unit, uname in s_list:
-            n_off, n_len = _append_str(str(uname))
-            sampler_metas.append((int(ig), int(ib), int(sg), int(sb), int(unit), n_off, n_len))
+        raw_s = var.get("combinedSamplers", ())
+        if not isinstance(raw_s, (list, tuple)):
+            raise ShaderPackageError("shader_schema", f"variants[{idx_v}].combinedSamplers must be a sequence")
+        s_list = list(raw_s)
+        if len(sampler_metas) + len(s_list) > NVSH_MAX_BUNDLE_REMAPS:
+            raise ShaderPackageError("shader_schema", f"NVSH v1 sampler remap count exceeds {NVSH_MAX_BUNDLE_REMAPS}")
+        for si_idx, row in enumerate(s_list):
+            if not isinstance(row, (list, tuple)) or len(row) != 6:
+                raise ShaderPackageError("shader_schema", f"variants[{idx_v}].combinedSamplers[{si_idx}] must be 6-tuple")
+            ig, ib, sg, sb, unit, uname = row
+            if not (
+                _is_uint32(ig) and ig < 4 and _is_uint32(ib) and ib < 16
+                and _is_uint32(sg) and sg < 4 and _is_uint32(sb) and sb < 16
+                and _is_uint32(unit)
+            ):
+                raise ShaderPackageError("shader_stage", f"variants[{idx_v}].combinedSamplers[{si_idx}] binding out of range")
+            n_off, n_len = _append_str(uname, f"variants[{idx_v}].combinedSamplers[{si_idx}].name")
+            sampler_metas.append((ig, ib, sg, sb, unit, n_off, n_len))
 
-        payload_bytes: bytes = bytes(var["payload"])
+        raw_payload = var["payload"]
+        if not isinstance(raw_payload, (bytes, bytearray, memoryview)):
+            raise ShaderPackageError("shader_stage", f"variants[{idx_v}].payload must be bytes-like")
+        payload_bytes: bytes = bytes(memoryview(raw_payload).cast("B"))
         payload_cursor = (payload_cursor + 3) & ~3
         payload_rel_off = payload_cursor
         payload_cursor += len(payload_bytes)
 
-        payload_sha = bytes.fromhex(var["payloadSha256"]) if var.get("payloadSha256") else hashlib.sha256(payload_bytes).digest()
-        refl_sha = bytes.fromhex(var["reflectionSha256"])
-        layout_sha = bytes.fromhex(var["layoutSha256"])
-        stage_bit = int(var["stageBit"])
-        t_backend = int(var["targetBackend"])
-        p_fmt = int(var["payloadFormat"])
-        surf = int(var["surfaceKind"])
+        actual_payload_sha = hashlib.sha256(payload_bytes).digest()
+        if var.get("payloadSha256") is not None:
+            psha_hex = _check_hex64(var["payloadSha256"], code="shader_stage", field=f"variants[{idx_v}].payloadSha256")
+            payload_sha = bytes.fromhex(psha_hex)
+            if payload_sha != actual_payload_sha:
+                raise ShaderPackageError(
+                    "shader_stage",
+                    f"variants[{idx_v}].payloadSha256 disagrees with payload bytes",
+                    expected=actual_payload_sha.hex(),
+                    actual=psha_hex,
+                )
+        else:
+            payload_sha = actual_payload_sha
+        refl_sha = bytes.fromhex(_check_hex64(var["reflectionSha256"], code="shader_stage", field=f"variants[{idx_v}].reflectionSha256"))
+        layout_sha = bytes.fromhex(_check_hex64(var["layoutSha256"], code="shader_stage", field=f"variants[{idx_v}].layoutSha256"))
+        stage_bit = _check_u32_field(var["stageBit"], f"variants[{idx_v}].stageBit")
+        t_backend = _check_u32_field(var["targetBackend"], f"variants[{idx_v}].targetBackend")
+        p_fmt = _check_u32_field(var["payloadFormat"], f"variants[{idx_v}].payloadFormat")
+        surf = _check_u32_field(var["surfaceKind"], f"variants[{idx_v}].surfaceKind")
+        compiled_flag = var.get("compiled", True)
+        fixup_flag = var.get("fixupClipspace", False)
+        flip_flag = var.get("flipVertY", False)
+        if type(compiled_flag) is not bool or type(fixup_flag) is not bool or type(flip_flag) is not bool:
+            raise ShaderPackageError("shader_schema", f"variants[{idx_v}] boolean flags must be bool")
         if t_backend != bundle_backend or (t_backend != RHI_BACKEND_WEBGL2 and (u_list or s_list)):
             raise ShaderPackageError("shader_target", "Invalid v1 backend or unexpected ESSL mapping")
-        if ((stage_bit == STAGE_BIT_FRAGMENT and surf != SURFACE_DIRECT)
-                or (t_backend != RHI_BACKEND_WEBGL2 and (var.get("fixupClipspace") or var.get("flipVertY")))):
+        if (
+            surf not in (SURFACE_DIRECT, SURFACE_OFFSCREEN_FBO)
+            or (stage_bit == STAGE_BIT_FRAGMENT and (surf != SURFACE_DIRECT or fixup_flag or flip_flag))
+            or (t_backend != RHI_BACKEND_WEBGL2 and (fixup_flag or flip_flag))
+        ):
             raise ShaderPackageError("shader_target", "Invalid v1 stage orientation")
         _validate_nvsh_payload(t_backend, p_fmt, stage_bit, payload_bytes, var["entryPoint"], ctx={})
         vhash64 = _compute_nvsh_variant_hash64(
-            str(var["shaderId"]), str(var["variantKey"]), str(var["entryPoint"]),
+            var["shaderId"], var["variantKey"], var["entryPoint"],
             stage_bit, t_backend, p_fmt, surf, layout_sha, payload_sha,
         )
         entry_metas.append({
@@ -591,12 +667,12 @@ def serialize_nvsh_v1_bytes(bundle_backend: int, variants: list[dict[str, Any]])
             "ep_off": ep_off, "ep_len": ep_len,
             "stage_bit": stage_bit, "target_backend": t_backend,
             "payload_format": p_fmt, "surface_kind": surf,
-            "compiled": bool(var.get("compiled", True)),
-            "fixup_clipspace": bool(var.get("fixupClipspace", False)),
-            "flip_vert_y": bool(var.get("flipVertY", False)),
-            "sampler_slot_count": int(var.get("samplerSlotCount", len(s_list))),
-            "uniform_block_count": int(var.get("uniformBlockCount", len(u_list))),
-            "vertex_attr_count": int(var.get("vertexAttributeCount", 0)),
+            "compiled": compiled_flag,
+            "fixup_clipspace": fixup_flag,
+            "flip_vert_y": flip_flag,
+            "sampler_slot_count": _check_u16(var.get("samplerSlotCount", len(s_list)), f"variants[{idx_v}].samplerSlotCount"),
+            "uniform_block_count": _check_u16(var.get("uniformBlockCount", len(u_list)), f"variants[{idx_v}].uniformBlockCount"),
+            "vertex_attr_count": _check_u16(var.get("vertexAttributeCount", 0), f"variants[{idx_v}].vertexAttributeCount"),
             "payload_rel_off": payload_rel_off,
             "payload": payload_bytes,
             "u_start": u_start, "u_len": len(u_list),
@@ -691,25 +767,30 @@ def verify_nvsh_v1_bytes(
 ) -> dict[str, Any]:
     """Strictly parse and verify an NVSH v1 bundle, rejecting wrong version, backend Auto, bad offsets, or bad digests."""
     ctx = {"path": path, "target": target, "backend_type": backend_type, "build_id": build_id}
+    if not isinstance(raw, (bytes, bytearray, memoryview)):
+        raise ShaderPackageError("shader_artifact", "Invalid NVSH v1 raw buffer type", **ctx)
+    raw = bytes(memoryview(raw).cast("B"))
     size = len(raw)
     if size < NVSH_V1_HEADER_SIZE:
         raise ShaderPackageError("shader_stage", f"Truncated NVSH header ({size} < {NVSH_V1_HEADER_SIZE})", **ctx)
     if size > NVSH_MAX_BUNDLE_BYTES:
         raise ShaderPackageError("shader_artifact", f"NVSH bundle exceeds 64 MiB limit ({size})", **ctx)
 
-    magic, version, _flags, header_size, bundle_backend = struct.unpack_from("<IHHIB", raw, 0)
+    magic, version, header_flags, header_size, bundle_backend = struct.unpack_from("<IHHIB", raw, 0)
     if magic != NVSH_MAGIC:
         raise ShaderPackageError("shader_stage", f"Invalid NVSH magic 0x{magic:08x}", **ctx)
-    if version != NVSH_V1_VERSION:
+    if version != NVSH_V1_VERSION or header_flags != 0:
         raise ShaderPackageError(
             "shader_target",
-            f"Unsupported NVSH version {version} (expected {NVSH_V1_VERSION})",
+            f"Unsupported NVSH version {version} (headerFlags=0x{header_flags:04x}, expected v{NVSH_V1_VERSION})",
             expected=NVSH_V1_VERSION,
             actual=version,
             **ctx,
         )
     if header_size != NVSH_V1_HEADER_SIZE:
         raise ShaderPackageError("shader_stage", f"Invalid NVSH header size {header_size}", **ctx)
+    if raw[13] != 0 or raw[14] != 0 or raw[15] != 0:
+        raise ShaderPackageError("shader_stage", "Non-zero reserved bytes in NVSH v1 header [13..15]", **ctx)
     if bundle_backend == 0 or bundle_backend not in (RHI_BACKEND_WEBGL2, RHI_BACKEND_VULKAN, RHI_BACKEND_D3D12):
         raise ShaderPackageError(
             "shader_target",
@@ -819,6 +900,9 @@ def verify_nvsh_v1_bytes(
 
     entries_by_key: dict[str, dict[str, Any]] = {}
     entries_list: list[dict[str, Any]] = []
+    payload_sha_cache: dict[tuple[int, int], bytes] = {}
+    allowed_entry_flags = ENTRY_FLAG_COMPILED | ENTRY_FLAG_FIXUP_CLIPSPACE | ENTRY_FLAG_FLIP_VERT_Y
+    zero32 = b"\x00" * 32
     for i in range(variant_count):
         e_off = entry_off + i * NVSH_V1_ENTRY_SIZE
         (
@@ -826,13 +910,13 @@ def verify_nvsh_v1_bytes(
             vk_off, vk_len,
             ep_off, ep_len,
             stage_bit,
-            t_backend, p_fmt, surf, _pad0,
+            t_backend, p_fmt, surf, pad0,
             flags,
-            samp_cnt, ubo_cnt, vattr_cnt, _pad1,
+            samp_cnt, ubo_cnt, vattr_cnt, pad1,
             payload_off, payload_len,
             u_start, u_len,
             s_start, s_len,
-            _pad2,
+            pad2,
             vhash64,
         ) = struct.unpack_from("<IIIIIIIBBBBIHHHHIIIIIIIQ", raw, e_off)
         payload_sha = raw[e_off + 80 : e_off + 112]
@@ -843,6 +927,10 @@ def verify_nvsh_v1_bytes(
         variant_key = _read_str(vk_off, vk_len, f"entries[{i}].variantKey")
         entry_point = _read_str(ep_off, ep_len, f"entries[{i}].entryPoint")
 
+        if pad0 != 0 or pad1 != 0 or pad2 != 0 or (flags & ~allowed_entry_flags) != 0:
+            raise ShaderPackageError("shader_stage", f"NVSH entry '{variant_key}' has non-zero padding or unknown flags", key=variant_key, **ctx)
+        if payload_sha == zero32 or refl_sha == zero32 or layout_sha == zero32:
+            raise ShaderPackageError("shader_stage", f"NVSH entry '{variant_key}' contains all-zero digest", key=variant_key, **ctx)
         if (flags & ENTRY_FLAG_COMPILED) == 0:
             raise ShaderPackageError("shader_stage", f"NVSH entry '{variant_key}' is marked uncompiled", key=variant_key, **ctx)
         if t_backend != bundle_backend:
@@ -864,14 +952,39 @@ def verify_nvsh_v1_bytes(
                 **ctx,
             )
         if (surf not in (SURFACE_DIRECT, SURFACE_OFFSCREEN_FBO)
-                or (stage_bit == STAGE_BIT_FRAGMENT and surf != SURFACE_DIRECT)):
-            raise ShaderPackageError("shader_target", f"Invalid surfaceKind {surf} in NVSH entry '{variant_key}'", key=variant_key, **ctx)
+                or (stage_bit == STAGE_BIT_FRAGMENT and (surf != SURFACE_DIRECT or (flags & (ENTRY_FLAG_FIXUP_CLIPSPACE | ENTRY_FLAG_FLIP_VERT_Y))))):
+            raise ShaderPackageError("shader_target", f"Invalid surfaceKind/flags in NVSH entry '{variant_key}'", key=variant_key, **ctx)
         if t_backend != RHI_BACKEND_WEBGL2 and (flags & (ENTRY_FLAG_FIXUP_CLIPSPACE | ENTRY_FLAG_FLIP_VERT_Y)):
             raise ShaderPackageError("shader_target", "Non-ESSL stage carries GL flags", key=variant_key, **ctx)
         if u_start > uniform_count or u_len > (uniform_count - u_start):
             raise ShaderPackageError("shader_stage", f"NVSH entry '{variant_key}' uniform remap range out of bounds", key=variant_key, **ctx)
         if s_start > sampler_count or s_len > (sampler_count - s_start):
             raise ShaderPackageError("shader_stage", f"NVSH entry '{variant_key}' sampler remap range out of bounds", key=variant_key, **ctx)
+        if t_backend == RHI_BACKEND_WEBGL2:
+            if u_len != ubo_cnt or s_len != samp_cnt:
+                raise ShaderPackageError("shader_stage", f"NVSH entry '{variant_key}' WebGL2 remap counts disagree with entry header", key=variant_key, **ctx)
+            seen_u_gb: set[tuple[int, int]] = set()
+            seen_u_idx: set[int] = set()
+            seen_u_names: set[str] = set()
+            for grp, bnd, uidx, bname in uniform_remaps[u_start : u_start + u_len]:
+                if grp >= 4 or bnd >= 16 or (grp, bnd) in seen_u_gb or uidx in seen_u_idx or bname in seen_u_names:
+                    raise ShaderPackageError("shader_stage", f"NVSH entry '{variant_key}' invalid or duplicate uniform remap", key=variant_key, **ctx)
+                seen_u_gb.add((grp, bnd))
+                seen_u_idx.add(uidx)
+                seen_u_names.add(bname)
+            seen_s_units: set[int] = set()
+            seen_s_pairs: set[tuple[int, int, int, int]] = set()
+            seen_s_names: set[str] = set()
+            for ig, ib, sg, sb, unit, uname in sampler_remaps[s_start : s_start + s_len]:
+                if (
+                    ig >= 4 or ib >= 16 or sg >= 4 or sb >= 16
+                    or unit in seen_s_units or (ig, ib, sg, sb) in seen_s_pairs
+                    or uname in seen_s_names or uname in seen_u_names
+                ):
+                    raise ShaderPackageError("shader_stage", f"NVSH entry '{variant_key}' invalid or duplicate sampler remap", key=variant_key, **ctx)
+                seen_s_units.add(unit)
+                seen_s_pairs.add((ig, ib, sg, sb))
+                seen_s_names.add(uname)
         if payload_off < payload_region_off or payload_off > size or payload_len > (size - payload_off):
             raise ShaderPackageError("shader_stage", f"NVSH entry '{variant_key}' payload offset/size out of bounds", key=variant_key, **ctx)
         if p_fmt in (PAYLOAD_FMT_SPIRV13, PAYLOAD_FMT_DXIL) and (payload_off % 4) != 0:
@@ -879,7 +992,11 @@ def verify_nvsh_v1_bytes(
 
         payload_bytes = raw[payload_off : payload_off + payload_len]
         _validate_nvsh_payload(t_backend, p_fmt, stage_bit, payload_bytes, entry_point, ctx={**ctx, "key": variant_key})
-        actual_payload_sha = hashlib.sha256(payload_bytes).digest()
+        cache_key = (payload_off, payload_len)
+        actual_payload_sha = payload_sha_cache.get(cache_key)
+        if actual_payload_sha is None:
+            actual_payload_sha = hashlib.sha256(payload_bytes).digest()
+            payload_sha_cache[cache_key] = actual_payload_sha
         if actual_payload_sha != payload_sha:
             raise ShaderPackageError(
                 "shader_stage",
@@ -1133,9 +1250,9 @@ def validate_stage_reflection(
             if prev_mb is not None and key3 <= prev_mb:
                 raise ShaderPackageError("shader_schema", "metalBindings must be strictly ascending by (group,binding,element)", field=mbfield, **c)
             prev_mb = key3
-            if (grp, bnd) not in res_map or res_map[(grp, bnd)][0] != kind:
+            if (grp, bnd) not in res_map or type(kind) is not str or res_map[(grp, bnd)][0] != kind:
                 raise ShaderPackageError("shader_stage", f"metalBinding ({grp},{bnd}) mismatches resource kind '{kind}'", field=mbfield, **c)
-            if m_idx != next_slot[kind]:
+            if m_idx != next_slot[kind] or m_idx >= _METAL_SLOT_LIMITS_BY_KIND[kind]:
                 raise ShaderPackageError(
                     "shader_target", f"Noncanonical Metal {stage} {kind} index for ({grp},{bnd})",
                     field=mbfield, expected=next_slot[kind], actual=m_idx, **c,
@@ -1362,7 +1479,7 @@ def _validate_pipeline_fixed_state(
         loc, slot, fmt, off = a
         if not (_is_uint32(loc) and loc < 16) or not _is_uint32(slot) or not _is_uint32(off):
             raise ShaderPackageError("shader_pipeline", f"Invalid vertex attribute numbers {a}", field=af, **c)
-        if fmt not in VERTEX_FORMAT_SPEC:
+        if type(fmt) is not str or fmt not in VERTEX_FORMAT_SPEC:
             raise ShaderPackageError("shader_pipeline", f"Unsupported vertex format '{fmt}'", field=af, actual=fmt, **c)
         if loc <= prev_loc:
             raise ShaderPackageError("shader_schema", "vertexLayout.attributes must be strictly ascending by location", field=af, **c)
@@ -1401,13 +1518,22 @@ def _validate_pipeline_fixed_state(
 
     if type(primitive) is not list or len(primitive) != 3:
         raise ShaderPackageError("shader_pipeline", "primitive must be [topology,cullMode,frontFace]", field=f"{field}.primitive", **c)
-    if primitive[0] not in VALID_PRIMITIVE_TOPOLOGIES or primitive[1] not in VALID_CULL_MODES or primitive[2] not in VALID_FRONT_FACES:
+    if (
+        type(primitive[0]) is not str or primitive[0] not in VALID_PRIMITIVE_TOPOLOGIES
+        or type(primitive[1]) is not str or primitive[1] not in VALID_CULL_MODES
+        or type(primitive[2]) is not str or primitive[2] not in VALID_FRONT_FACES
+    ):
         raise ShaderPackageError("shader_pipeline", f"Invalid primitive state {primitive}", field=f"{field}.primitive", **c)
 
     if type(depth_stencil) is not list or len(depth_stencil) != 4:
         raise ShaderPackageError("shader_pipeline", "depthStencil must be [format,depthWriteEnabled,depthCompare,stencilEnabled]", field=f"{field}.depthStencil", **c)
     ds_fmt, ds_write, ds_cmp, ds_stencil = depth_stencil
-    if ds_fmt not in VALID_DEPTH_FORMATS or type(ds_write) is not bool or ds_cmp not in VALID_COMPARE_OPS or type(ds_stencil) is not bool:
+    if (
+        type(ds_fmt) is not str or ds_fmt not in VALID_DEPTH_FORMATS
+        or type(ds_write) is not bool
+        or type(ds_cmp) is not str or ds_cmp not in VALID_COMPARE_OPS
+        or type(ds_stencil) is not bool
+    ):
         raise ShaderPackageError("shader_pipeline", f"Invalid depthStencil state {depth_stencil}", field=f"{field}.depthStencil", **c)
 
     if type(color_targets) is not list or not color_targets or len(color_targets) > 4:
@@ -1417,12 +1543,16 @@ def _validate_pipeline_fixed_state(
         if type(ct) is not list or len(ct) != 5:
             raise ShaderPackageError("shader_pipeline", f"{cf} must be [format,writeMask,enabled,color,alpha]", field=cf, **c)
         ct_fmt, mask, enabled, color_blend, alpha_blend = ct
-        if ct_fmt not in VALID_COLOR_FORMATS or not (_is_uint32(mask) and mask <= 15) or type(enabled) is not bool:
+        if type(ct_fmt) is not str or ct_fmt not in VALID_COLOR_FORMATS or not (_is_uint32(mask) and mask <= 15) or type(enabled) is not bool:
             raise ShaderPackageError("shader_pipeline", f"Invalid colorTarget {ct}", field=cf, **c)
         for bname, comp in (("color", color_blend), ("alpha", alpha_blend)):
             if type(comp) is not list or len(comp) != 3:
                 raise ShaderPackageError("shader_pipeline", f"{cf}.{bname} must be [srcFactor,dstFactor,operation]", field=cf, **c)
-            if comp[0] not in VALID_BLEND_FACTORS or comp[1] not in VALID_BLEND_FACTORS or comp[2] not in VALID_BLEND_OPS:
+            if (
+                type(comp[0]) is not str or comp[0] not in VALID_BLEND_FACTORS
+                or type(comp[1]) is not str or comp[1] not in VALID_BLEND_FACTORS
+                or type(comp[2]) is not str or comp[2] not in VALID_BLEND_OPS
+            ):
                 raise ShaderPackageError("shader_pipeline", f"Invalid blend component {comp} in {cf}.{bname}", field=cf, **c)
             if not enabled and comp != ["One", "Zero", "Add"]:
                 raise ShaderPackageError(
@@ -1555,50 +1685,93 @@ def build_pso_prewarm_v2(
     engine_cache_version: int = PREWARM_V2_ENGINE_CACHE_VERSION,
 ) -> dict[str, Any]:
     """Assemble, deduplicate, sort, compute derived indices, and validate a canonical pso_prewarm.json v2 document."""
-    profile = SHADER_PACKAGE_TARGETS.get((target, backend_type))
+    profile = SHADER_PACKAGE_TARGETS.get((target, backend_type)) if (type(target) is str and type(backend_type) is str) else None
     if profile is None:
         raise ShaderPackageError(
             "shader_target",
             f"Unsupported (target, backendType) pair ({target!r}, {backend_type!r})",
-            target=target,
-            backend_type=backend_type,
-            build_id=build_id,
+            target=target if type(target) is str else "",
+            backend_type=backend_type if type(backend_type) is str else "",
+            build_id=build_id if type(build_id) is str else "",
         )
-    ctx = {"target": target, "backend_type": backend_type, "build_id": build_id}
+    ctx = {"target": target, "backend_type": backend_type, "build_id": build_id if type(build_id) is str else ""}
     _check_valid_build_id(build_id, ctx=ctx)
+    if type(engine_cache_version) is not int or engine_cache_version != PREWARM_V2_ENGINE_CACHE_VERSION:
+        raise ShaderPackageError(
+            "shader_schema",
+            f"engineCacheVersion must be {PREWARM_V2_ENGINE_CACHE_VERSION} (got {engine_cache_version!r})",
+            field="engineCacheVersion",
+            expected=PREWARM_V2_ENGINE_CACHE_VERSION,
+            actual=engine_cache_version,
+            **ctx,
+        )
+    for tname, tval in (("stages", stages), ("programs", programs), ("pipelines", pipelines), ("uses", uses)):
+        if type(tval) is not list:
+            raise ShaderPackageError("shader_schema", f"{tname} must be a list", field=tname, **ctx)
+
+    def _clone_json_obj(val: Any, label: str) -> dict[str, Any]:
+        if type(val) is not dict:
+            raise ShaderPackageError("shader_schema", f"{label} must be a JSON object", field=label, **ctx)
+        try:
+            cloned = json.loads(
+                canonical_json_v2_bytes(val).decode("utf-8"),
+                object_pairs_hook=_reject_dup_keys,
+                parse_constant=_reject_json_constant,
+            )
+        except (TypeError, ValueError, RecursionError) as exc:
+            raise ShaderPackageError("shader_schema", f"Non-canonical value in {label}: {exc}", field=label, **ctx) from exc
+        return cloned
 
     # Deduplicate stages by variantKey, aborting on conflicting payloads or reflection for same key.
+    required_stage_in = frozenset({"stage", "entryPoint", "outputOrientation", "bundlePath", "payloadSha256", "request", "reflection"})
     stages_by_key: dict[str, dict[str, Any]] = {}
-    for st in stages:
-        st_copy = json.loads(canonical_json_v2_bytes(st).decode("utf-8"))
+    for idx_s, st in enumerate(stages):
+        sfield = f"stages[{idx_s}]"
+        st_copy = _clone_json_obj(st, sfield)
+        unknown_s = sorted(set(st_copy.keys()) - STAGE_KEYS_V2)
+        missing_s = sorted(required_stage_in - set(st_copy.keys()))
+        if unknown_s or missing_s:
+            raise ShaderPackageError("shader_schema", f"{sfield} key mismatch (missing={missing_s}, unknown={unknown_s})", field=sfield, **ctx)
+        stage_name = st_copy["stage"]
+        if type(stage_name) is not str or stage_name not in VALID_STAGES_V2:
+            raise ShaderPackageError("shader_stage", f"Invalid stage '{stage_name}'", field=f"{sfield}.stage", **ctx)
+        entry_pt = _check_clean_utf8_string(st_copy["entryPoint"], code="shader_stage", field=f"{sfield}.entryPoint", ctx=ctx)
+        if profile["essl"] and entry_pt != "main":
+            raise ShaderPackageError("shader_stage", f"ESSL stage entryPoint must be 'main' (got '{entry_pt}')", field=f"{sfield}.entryPoint", **ctx)
+        orient = st_copy["outputOrientation"]
+        if type(orient) is not str or orient not in VALID_ORIENTATIONS_V2:
+            raise ShaderPackageError("shader_target", f"Invalid outputOrientation '{orient}'", field=f"{sfield}.outputOrientation", **ctx)
+        if stage_name == "fragment" and orient != "Direct":
+            raise ShaderPackageError("shader_target", "Fragment stage outputOrientation must be 'Direct'", field=f"{sfield}.outputOrientation", **ctx)
         refl = validate_stage_reflection(
             st_copy["reflection"],
-            stage=st_copy["stage"],
+            stage=stage_name,
             is_essl=profile["essl"],
             is_metal=profile["metal"],
+            field=f"{sfield}.reflection",
             ctx=ctx,
         )
         layout_sha = canonical_sha256_v2(refl["layout"])
         refl_sha = canonical_sha256_v2(refl)
-        req = _validate_stage_request(st_copy["request"], field="stage.request", ctx=ctx)
+        req = _validate_stage_request(st_copy["request"], field=f"{sfield}.request", ctx=ctx)
         vkey = compute_stage_variant_key(
             target=target,
             backend_type=backend_type,
             nvsh_version=profile["nvshVersion"],
-            stage=st_copy["stage"],
-            entry_point=st_copy["entryPoint"],
-            output_orientation=st_copy["outputOrientation"],
+            stage=stage_name,
+            entry_point=entry_pt,
+            output_orientation=orient,
             request=req,
             layout_sha256=layout_sha,
         )
         norm_st = {
             "variantKey": vkey,
-            "stage": st_copy["stage"],
-            "entryPoint": st_copy["entryPoint"],
-            "outputOrientation": st_copy["outputOrientation"],
-            "bundlePath": validate_package_rel_path(st_copy["bundlePath"], code="shader_artifact", field="stage.bundlePath", ctx=ctx),
+            "stage": stage_name,
+            "entryPoint": entry_pt,
+            "outputOrientation": orient,
+            "bundlePath": validate_package_rel_path(st_copy["bundlePath"], code="shader_artifact", field=f"{sfield}.bundlePath", ctx=ctx),
             "nvshVersion": profile["nvshVersion"],
-            "payloadSha256": _check_hex64(st_copy["payloadSha256"], code="shader_stage", field="stage.payloadSha256", ctx=ctx),
+            "payloadSha256": _check_hex64(st_copy["payloadSha256"], code="shader_stage", field=f"{sfield}.payloadSha256", ctx=ctx),
             "layoutSha256": layout_sha,
             "reflectionSha256": refl_sha,
             "request": req,
@@ -1621,18 +1794,25 @@ def build_pso_prewarm_v2(
 
     # Build & deduplicate programs from VS+FS reflections.
     programs_by_key: dict[str, dict[str, Any]] = {}
-    for pr in programs:
-        vs_key = str(pr["vs"])
-        fs_key = str(pr["fs"])
+    for idx_p, pr_raw in enumerate(programs):
+        pfield = f"programs[{idx_p}]"
+        pr = _clone_json_obj(pr_raw, pfield)
+        unknown_p = sorted(set(pr.keys()) - PROGRAM_KEYS_V2)
+        missing_p = sorted({"vs", "fs"} - set(pr.keys()))
+        if unknown_p or missing_p:
+            raise ShaderPackageError("shader_schema", f"{pfield} key mismatch (missing={missing_p}, unknown={unknown_p})", field=pfield, **ctx)
+        vs_key = _check_hex64(pr["vs"], code="shader_program", field=f"{pfield}.vs", ctx=ctx)
+        fs_key = _check_hex64(pr["fs"], code="shader_program", field=f"{pfield}.fs", ctx=ctx)
         if vs_key not in stages_by_key or fs_key not in stages_by_key:
-            raise ShaderPackageError("shader_program", f"Program references missing stage (vs={vs_key}, fs={fs_key})", **ctx)
+            raise ShaderPackageError("shader_program", f"Program references missing stage (vs={vs_key}, fs={fs_key})", field=pfield, **ctx)
         vs_rec = stages_by_key[vs_key]
         fs_rec = stages_by_key[fs_key]
         if vs_rec["stage"] != "vertex" or fs_rec["stage"] != "fragment":
-            raise ShaderPackageError("shader_program", "Program vs/fs stage roles mismatch", **ctx)
-        link_opts = list(pr.get("linkOptions", []))
-        if link_opts:
-            raise ShaderPackageError("shader_program", "v2 first edition requires linkOptions=[]", **ctx)
+            raise ShaderPackageError("shader_program", "Program vs/fs stage roles mismatch", field=pfield, **ctx)
+        raw_lo = pr.get("linkOptions", [])
+        if type(raw_lo) is not list or raw_lo:
+            raise ShaderPackageError("shader_program", "v2 first edition requires linkOptions=[]", field=f"{pfield}.linkOptions", **ctx)
+        link_opts: list[str] = []
         inputs, mat_layout, mapping, mapping_sha = merge_program_reflection(
             vs_rec["reflection"], fs_rec["reflection"], is_essl=profile["essl"], is_metal=profile["metal"], ctx=ctx
         )
@@ -1660,16 +1840,33 @@ def build_pso_prewarm_v2(
             "mappingSha256": mapping_sha,
             "linkOptions": link_opts,
         }
+        for name in ("programKey", "inputs", "materialLayout", "mapping", "mappingSha256"):
+            if name in pr and (type(pr[name]) is not type(norm_pr[name]) or pr[name] != norm_pr[name]):
+                raise ShaderPackageError(
+                    "shader_program",
+                    f"Program {name} disagrees with derived value",
+                    field=name,
+                    expected=norm_pr[name],
+                    actual=pr[name],
+                    **ctx,
+                )
         if pkey in programs_by_key and programs_by_key[pkey] != norm_pr:
             raise ShaderPackageError("shader_program", f"Conflicting program records share programKey '{pkey}'", key=pkey, **ctx)
         programs_by_key[pkey] = norm_pr
 
     # Build & deduplicate pipelines.
+    required_pl_in = frozenset({"programKey", "vertexLayout", "primitive", "depthStencil", "colorTargets", "sampleCount"})
     pipelines_by_key: dict[str, dict[str, Any]] = {}
-    for pl in pipelines:
-        prog_key = str(pl["programKey"])
+    for idx_pl, pl_raw in enumerate(pipelines):
+        plfield = f"pipelines[{idx_pl}]"
+        pl = _clone_json_obj(pl_raw, plfield)
+        unknown_pl = sorted(set(pl.keys()) - PIPELINE_KEYS_V2)
+        missing_pl = sorted(required_pl_in - set(pl.keys()))
+        if unknown_pl or missing_pl:
+            raise ShaderPackageError("shader_schema", f"{plfield} key mismatch (missing={missing_pl}, unknown={unknown_pl})", field=plfield, **ctx)
+        prog_key = _check_hex64(pl["programKey"], code="shader_pipeline", field=f"{plfield}.programKey", ctx=ctx)
         if prog_key not in programs_by_key:
-            raise ShaderPackageError("shader_pipeline", f"Pipeline references missing programKey '{prog_key}'", **ctx)
+            raise ShaderPackageError("shader_pipeline", f"Pipeline references missing programKey '{prog_key}'", field=plfield, **ctx)
         _validate_pipeline_fixed_state(
             vertex_layout=pl["vertexLayout"],
             primitive=pl["primitive"],
@@ -1677,6 +1874,7 @@ def build_pso_prewarm_v2(
             color_targets=pl["colorTargets"],
             sample_count=pl["sampleCount"],
             program_inputs=programs_by_key[prog_key]["inputs"],
+            field=plfield,
             ctx=ctx,
         )
         pl_key = compute_pipeline_key(
@@ -1687,6 +1885,15 @@ def build_pso_prewarm_v2(
             color_targets=pl["colorTargets"],
             sample_count=pl["sampleCount"],
         )
+        if "pipelineKey" in pl and (type(pl["pipelineKey"]) is not str or pl["pipelineKey"] != pl_key):
+            raise ShaderPackageError(
+                "shader_pipeline",
+                f"Pipeline pipelineKey disagrees with derived value",
+                field="pipelineKey",
+                expected=pl_key,
+                actual=pl["pipelineKey"],
+                **ctx,
+            )
         norm_pl = {
             "pipelineKey": pl_key,
             "programKey": prog_key,
@@ -1702,19 +1909,33 @@ def build_pso_prewarm_v2(
 
     # Deduplicate & sort uses.
     unique_uses_map: dict[tuple[Any, ...], list[Any]] = {}
-    for u in uses:
+    for idx_u, u in enumerate(uses):
+        ufield = f"uses[{idx_u}]"
         if type(u) is not list or len(u) != 7:
-            raise ShaderPackageError("shader_schema", "Each use entry must be a 7-element tuple", **ctx)
+            raise ShaderPackageError("shader_schema", "Each use entry must be a 7-element tuple", field=ufield, **ctx)
+        source, mat_id, pass_id, scene_id, tier, k_val, pl_key = u
+        if type(source) is not str or source not in VALID_USE_SOURCES:
+            raise ShaderPackageError("shader_schema", f"Invalid use source '{source}'", field=f"{ufield}[0]", **ctx)
+        _check_clean_utf8_string(mat_id, allow_empty=False, code="shader_schema", field=f"{ufield}[1]", ctx=ctx)
+        _check_clean_utf8_string(pass_id, allow_empty=False, code="shader_schema", field=f"{ufield}[2]", ctx=ctx)
+        _check_clean_utf8_string(scene_id, allow_empty=True, code="shader_schema", field=f"{ufield}[3]", ctx=ctx)
+        if type(tier) is not str or tier not in VALID_TIER_SET_V2:
+            raise ShaderPackageError("shader_coverage", f"Invalid use tier '{tier}'", field=f"{ufield}[4]", **ctx)
+        if not _is_uint32(k_val) or k_val not in VALID_SLOT_AXES:
+            raise ShaderPackageError("shader_schema", f"Invalid use slot count k={k_val!r}", field=f"{ufield}[5]", **ctx)
+        _check_hex64(pl_key, code="shader_coverage", field=f"{ufield}[6]", ctx=ctx)
+        if pl_key not in pipelines_by_key:
+            raise ShaderPackageError("shader_coverage", f"{ufield} references missing pipelineKey '{pl_key}'", field=ufield, key=pl_key, **ctx)
         key_tuple = (
-            _utf8_key(str(u[0])),
-            _utf8_key(str(u[1])),
-            _utf8_key(str(u[2])),
-            _utf8_key(str(u[3])),
-            _utf8_key(str(u[4])),
-            int(u[5]),
-            _utf8_key(str(u[6])),
+            _utf8_key(source),
+            _utf8_key(mat_id),
+            _utf8_key(pass_id),
+            _utf8_key(scene_id),
+            _utf8_key(tier),
+            k_val,
+            _utf8_key(pl_key),
         )
-        unique_uses_map[key_tuple] = [str(u[0]), str(u[1]), str(u[2]), str(u[3]), str(u[4]), int(u[5]), str(u[6])]
+        unique_uses_map[key_tuple] = [source, mat_id, pass_id, scene_id, tier, k_val, pl_key]
     sorted_uses = [unique_uses_map[k] for k in sorted(unique_uses_map)]
 
     tiers, builtin_pipelines, required_variants = _derive_indices_from_uses(sorted_uses, pipelines_by_key, programs_by_key)
@@ -1731,7 +1952,7 @@ def build_pso_prewarm_v2(
         "diskCacheHeader": {
             "backendType": backend_type,
             "buildId": build_id,
-            "engineCacheVersion": int(engine_cache_version),
+            "engineCacheVersion": engine_cache_version,
             "gpuVendorId": None,
             "deviceId": None,
             "driverVersion": None,
@@ -1778,6 +1999,9 @@ def validate_pso_prewarm_v2(
         "build_id": expected_build_id or "",
         "path": manifest_rel_path,
     }
+    if not isinstance(raw_bytes, (bytes, bytearray, memoryview)):
+        raise ShaderPackageError("shader_artifact", "pso_prewarm.json v2 input must be bytes-like", **base_ctx)
+    raw_bytes = bytes(memoryview(raw_bytes).cast("B"))
     if len(raw_bytes) == 0:
         raise ShaderPackageError("shader_artifact", "Empty pso_prewarm.json v2 file", **base_ctx)
     if len(raw_bytes) > MAX_PREWARM_V2_BYTES:
@@ -1793,14 +2017,14 @@ def validate_pso_prewarm_v2(
 
     try:
         text = raw_bytes.decode("utf-8")
-        root = json.loads(text, object_pairs_hook=_reject_dup_keys)
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        root = json.loads(text, object_pairs_hook=_reject_dup_keys, parse_constant=_reject_json_constant)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
         raise ShaderPackageError("shader_schema", f"Malformed pso_prewarm.json v2 JSON: {exc}", **base_ctx) from exc
 
     # Reject non-canonical JSON bytes (whitespace, trailing newline, unsorted keys, bad escapes).
     try:
         canonical_reencoded = canonical_json_v2_bytes(root)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, RecursionError) as exc:
         raise ShaderPackageError("shader_schema", f"Non-canonical JSON value in pso_prewarm.json v2: {exc}", **base_ctx) from exc
     if raw_bytes != canonical_reencoded:
         raise ShaderPackageError("shader_schema", "pso_prewarm.json v2 is not encoded as canonical C(root) bytes", **base_ctx)
@@ -1925,13 +2149,13 @@ def validate_pso_prewarm_v2(
         prev_stage_key = vk_b
 
         stage = st["stage"]
-        if stage not in VALID_STAGES_V2:
+        if type(stage) is not str or stage not in VALID_STAGES_V2:
             raise ShaderPackageError("shader_stage", f"Invalid stage '{stage}'", field=f"{sfield}.stage", key=vkey, **ctx)
         entry_point = _check_clean_utf8_string(st["entryPoint"], code="shader_stage", field=f"{sfield}.entryPoint", ctx=ctx)
         if profile["essl"] and entry_point != "main":
             raise ShaderPackageError("shader_stage", f"ESSL stage entryPoint must be 'main' (got '{entry_point}')", field=f"{sfield}.entryPoint", key=vkey, **ctx)
         orient = st["outputOrientation"]
-        if orient not in VALID_ORIENTATIONS_V2:
+        if type(orient) is not str or orient not in VALID_ORIENTATIONS_V2:
             raise ShaderPackageError("shader_target", f"Invalid outputOrientation '{orient}'", field=f"{sfield}.outputOrientation", key=vkey, **ctx)
         if stage == "fragment" and orient != "Direct":
             raise ShaderPackageError("shader_target", "Fragment stage outputOrientation must be 'Direct'", field=f"{sfield}.outputOrientation", key=vkey, **ctx)
@@ -2024,17 +2248,20 @@ def validate_pso_prewarm_v2(
 
         # If package_root is provided, verify actual NVSH binary file and stage cross-consistency!
         if package_root is not None:
-            nvsh_unres = package_root.joinpath(*bundle_path.split("/"))
-            if nvsh_unres.is_symlink():
-                raise ShaderPackageError(
-                    "shader_artifact",
-                    f"Symlink NVSH bundle rejected: '{bundle_path}'",
-                    field=f"{sfield}.bundlePath",
-                    key=vkey,
-                    **ctx,
-                )
-            nvsh_disk = nvsh_unres.resolve()
-            if not nvsh_disk.is_relative_to(package_root.resolve()) or not nvsh_disk.is_file():
+            resolved_pkg_root = package_root.resolve()
+            cur_seg = resolved_pkg_root
+            for seg in bundle_path.split("/"):
+                cur_seg = cur_seg / seg
+                if cur_seg.is_symlink():
+                    raise ShaderPackageError(
+                        "shader_artifact",
+                        f"Symlink NVSH bundle rejected: '{bundle_path}'",
+                        field=f"{sfield}.bundlePath",
+                        key=vkey,
+                        **ctx,
+                    )
+            nvsh_disk = cur_seg.resolve()
+            if not nvsh_disk.is_relative_to(resolved_pkg_root) or not nvsh_disk.is_file():
                 raise ShaderPackageError(
                     "shader_artifact",
                     f"Missing or escaped NVSH bundle file '{bundle_path}'",
@@ -2146,10 +2373,11 @@ def validate_pso_prewarm_v2(
 
         stages_by_key[vkey] = st
 
-    for bundle_path, bundle in nvsh_cache.items():
+    for bundle_path in sorted(nvsh_cache, key=_utf8_key):
+        bundle = nvsh_cache[bundle_path]
         if bundle["entriesByKey"]:
             raise ShaderPackageError("shader_coverage", f"Unreferenced stage in NVSH bundle '{bundle_path}'",
-                                     key=next(iter(bundle["entriesByKey"])), **ctx)
+                                     key=min(bundle["entriesByKey"], key=_utf8_key), **ctx)
 
     # 2. Validate programs
     programs_by_key: dict[str, dict[str, Any]] = {}
@@ -2285,12 +2513,12 @@ def validate_pso_prewarm_v2(
         if type(u) is not list or len(u) != 7:
             raise ShaderPackageError("shader_schema", f"{ufield} must be 7-element tuple", field=ufield, **ctx)
         source, mat_id, pass_id, scene_id, tier, k_val, pl_key = u
-        if source not in VALID_USE_SOURCES:
+        if type(source) is not str or source not in VALID_USE_SOURCES:
             raise ShaderPackageError("shader_schema", f"Invalid use source '{source}'", field=f"{ufield}[0]", **ctx)
         _check_clean_utf8_string(mat_id, allow_empty=False, code="shader_schema", field=f"{ufield}[1]", ctx=ctx)
         _check_clean_utf8_string(pass_id, allow_empty=False, code="shader_schema", field=f"{ufield}[2]", ctx=ctx)
         _check_clean_utf8_string(scene_id, allow_empty=True, code="shader_schema", field=f"{ufield}[3]", ctx=ctx)
-        if tier not in VALID_TIER_SET_V2:
+        if type(tier) is not str or tier not in VALID_TIER_SET_V2:
             raise ShaderPackageError("shader_coverage", f"Invalid use tier '{tier}'", field=f"{ufield}[4]", **ctx)
         if tier == "scene" and not scene_id:
             raise ShaderPackageError("shader_coverage", "scene tier use requires non-empty sceneId", field=f"{ufield}[3]", **ctx)
@@ -2437,15 +2665,28 @@ def _infer_is_mesh(vertex_layout: dict[str, Any]) -> bool:
 
 def extract_project_material_bindings(package: dict[str, Any]) -> list[dict[str, Any]]:
     """Extract deterministic per-material layout & pipeline bindings for all project uses (TD-019/TD-025)."""
-    stages_by_key = {st["variantKey"]: st for st in package.get("stages", [])}
-    programs_by_key = {pr["programKey"]: pr for pr in package.get("programs", [])}
-    pipelines_by_key = {pl["pipelineKey"]: pl for pl in package.get("pipelines", [])}
+    if type(package) is not dict:
+        raise ShaderPackageError("shader_schema", "Shader package must be a JSON object")
+    ctx = {
+        "target": str(package.get("target", "")),
+        "backend_type": str(package.get("backendType", "")),
+        "build_id": str(package.get("buildId", "")),
+    }
+    try:
+        stages_by_key = {st["variantKey"]: st for st in package.get("stages", [])}
+        programs_by_key = {pr["programKey"]: pr for pr in package.get("programs", [])}
+        pipelines_by_key = {pl["pipelineKey"]: pl for pl in package.get("pipelines", [])}
+    except (TypeError, KeyError) as exc:
+        raise ShaderPackageError("shader_schema", f"Malformed shader package tables: {exc}", **ctx) from exc
 
+    raw_uses = package.get("uses", [])
+    if type(raw_uses) is not list:
+        raise ShaderPackageError("shader_schema", "Shader package 'uses' must be a list", field="uses", **ctx)
     unique_pairs = sorted(
         {
             (use[1], use[2])
-            for use in package.get("uses", [])
-            if use[0] == "project"
+            for use in raw_uses
+            if type(use) is list and len(use) == 7 and use[0] == "project"
         },
         key=lambda pair: (_utf8_key(pair[0]), _utf8_key(pair[1])),
     )
@@ -2456,19 +2697,25 @@ def extract_project_material_bindings(package: dict[str, Any]) -> list[dict[str,
             field="uses",
             expected=MAX_PROJECT_SHADER_PASSES,
             actual=len(unique_pairs),
-            target=str(package.get("target", "")),
-            backend_type=str(package.get("backendType", "")),
-            build_id=str(package.get("buildId", "")),
+            **ctx,
         )
     slot_id_by_pair = {pair: idx + 1 for idx, pair in enumerate(unique_pairs)}
 
     bindings: list[dict[str, Any]] = []
-    for use in package.get("uses", []):
+    for use in raw_uses:
+        if type(use) is not list or len(use) != 7:
+            raise ShaderPackageError("shader_schema", "Use entry must be a 7-element list", field="uses", **ctx)
         source, mat_id, pass_id, scene_id, tier, slot_count, pl_key = use
         if source != "project":
             continue
+        if pl_key not in pipelines_by_key:
+            raise ShaderPackageError("shader_coverage", f"Project use references unknown pipelineKey '{pl_key}'", field="uses", key=str(pl_key), **ctx)
         pl = pipelines_by_key[pl_key]
+        if pl["programKey"] not in programs_by_key:
+            raise ShaderPackageError("shader_coverage", f"Pipeline '{pl_key}' references unknown programKey", field="pipelines", key=str(pl_key), **ctx)
         pr = programs_by_key[pl["programKey"]]
+        if pr["vs"] not in stages_by_key or pr["fs"] not in stages_by_key:
+            raise ShaderPackageError("shader_coverage", f"Program '{pr['programKey']}' references unknown stage", field="programs", key=str(pr["programKey"]), **ctx)
         vs = stages_by_key[pr["vs"]]
         fs = stages_by_key[pr["fs"]]
         bindings.append({
@@ -2517,6 +2764,8 @@ def validate_project_shader_passes_package(
     build_id: str = "",
 ) -> list[dict[str, Any]]:
     """Cross-check compiled project shaderPasses against declared shader IDs, fixed states, and layout digests (TD-019)."""
+    if type(package) is not dict or type(project_passes) is not list:
+        raise ShaderPackageError("shader_schema", "Invalid package or project_passes input type", target=target, backend_type=backend_type, build_id=build_id)
     ctx = {"target": target or package.get("target", ""), "backend_type": backend_type or package.get("backendType", ""), "build_id": build_id or package.get("buildId", "")}
     stages_by_key = {st["variantKey"]: st for st in package.get("stages", [])}
     programs_by_key = {pr["programKey"]: pr for pr in package.get("programs", [])}
@@ -2553,8 +2802,20 @@ def validate_project_shader_passes_package(
                 key=pl_key,
                 **ctx,
             )
+        if pl_key not in pipelines_by_key:
+            raise ShaderPackageError(
+                "shader_coverage",
+                f"Project shader pass use ({mat_id!r}, {pass_id!r}) references unknown pipelineKey '{pl_key}'",
+                field="uses",
+                key=str(pl_key),
+                **ctx,
+            )
         pl = pipelines_by_key[pl_key]
+        if pl["programKey"] not in programs_by_key:
+            raise ShaderPackageError("shader_coverage", f"Pipeline '{pl_key}' references unknown programKey", field="pipelines", key=str(pl_key), **ctx)
         pr = programs_by_key[pl["programKey"]]
+        if pr["vs"] not in stages_by_key or pr["fs"] not in stages_by_key:
+            raise ShaderPackageError("shader_coverage", f"Program '{pr['programKey']}' references unknown stage", field="programs", key=str(pr["programKey"]), **ctx)
         vs = stages_by_key[pr["vs"]]
         fs = stages_by_key[pr["fs"]]
         orient = vs["outputOrientation"]
@@ -2619,18 +2880,23 @@ def validate_shader_passes_config(
 ) -> list[dict[str, Any]]:
     """Validate nova.project.json shaderPasses per SHADER_PACKAGE.md §1.1, rejecting non-empty legacy tables."""
     ctx = {"target": target, "backend_type": backend_type, "build_id": build_id}
+    if type(project_config) is not dict:
+        raise ShaderPackageError("shader_schema", "project_config must be a JSON object", **ctx)
     legacy_variants = project_config.get("shaderVariants")
     legacy_required = project_config.get("requiredShaderVariants")
-    if legacy_variants or legacy_required:
+    if (
+        (legacy_variants is not None and (type(legacy_variants) is not list or bool(legacy_variants)))
+        or (legacy_required is not None and (type(legacy_required) is not list or bool(legacy_required)))
+    ):
         bad_fields: list[str] = []
         legacy_keys: list[str] = []
-        if legacy_variants:
+        if legacy_variants is not None and (type(legacy_variants) is not list or bool(legacy_variants)):
             bad_fields.append("shaderVariants")
             if isinstance(legacy_variants, list):
                 for item in legacy_variants:
                     if isinstance(item, dict) and item.get("variantKey"):
                         legacy_keys.append(str(item["variantKey"]))
-        if legacy_required:
+        if legacy_required is not None and (type(legacy_required) is not list or bool(legacy_required)):
             bad_fields.append("requiredShaderVariants")
             if isinstance(legacy_required, list):
                 legacy_keys.extend(str(k) for k in legacy_required)
@@ -2737,14 +3003,19 @@ def validate_shader_passes_config(
             raise ShaderPackageError("shader_schema", f"{pfield}.slotCounts must be [0] or non-empty subset of [1,2,4,8]", field=f"{pfield}.slotCounts", **ctx)
 
         orients = p["orientations"]
-        if type(orients) is not list or not orients or len(orients) != len(set(orients)) or any(o not in VALID_ORIENTATIONS_V2 for o in orients):
+        if (
+            type(orients) is not list
+            or not orients
+            or any(type(o) is not str or o not in VALID_ORIENTATIONS_V2 for o in orients)
+            or len(orients) != len(set(orients))
+        ):
             raise ShaderPackageError("shader_target", f"{pfield}.orientations must be non-empty unique subset of ['Direct','OffscreenFbo']", field=f"{pfield}.orientations", **ctx)
 
         usage = p["usage"]
         if type(usage) is not list or not usage:
             raise ShaderPackageError("shader_coverage", f"{pfield}.usage must be a non-empty array of [tier,sceneId]", field=f"{pfield}.usage", **ctx)
         for j, u in enumerate(usage):
-            if type(u) is not list or len(u) != 2 or u[0] not in VALID_TIER_SET_V2:
+            if type(u) is not list or len(u) != 2 or type(u[0]) is not str or u[0] not in VALID_TIER_SET_V2:
                 raise ShaderPackageError("shader_coverage", f"{pfield}.usage[{j}] must be [tier,sceneId]", field=f"{pfield}.usage[{j}]", **ctx)
             _check_clean_utf8_string(u[1], allow_empty=True, code="shader_schema", field=f"{pfield}.usage[{j}][1]", ctx=ctx)
             if u[0] == "scene" and not u[1]:
@@ -2847,8 +3118,12 @@ def _load_compiled_runtime2d_spirv_builtins() -> dict[tuple[str, str], bytes]:
 def read_builtin_passes() -> list[dict[str, Any]]:
     source = _BUILTIN_SHADERS_ROOT / "builtin_shader_passes.json"
     try:
-        rows = json.loads(source.read_bytes(), object_pairs_hook=_reject_dup_keys)["shaderPasses"]
-    except (OSError, KeyError, ValueError, TypeError) as exc:
+        rows = json.loads(
+            source.read_bytes(),
+            object_pairs_hook=_reject_dup_keys,
+            parse_constant=_reject_json_constant,
+        )["shaderPasses"]
+    except (OSError, KeyError, ValueError, TypeError, RecursionError) as exc:
         raise ShaderPackageError("shader_artifact", f"Cannot load Runtime2D passes: {exc}") from exc
     required = {f"Runtime2D.{family}{blend}" for family in ("Quad", "Mesh")
                 for blend in ("Alpha", "Premul", "Opaque", "Additive", "Multiply")}
@@ -2870,12 +3145,15 @@ def build_default_builtin_prewarm_v2(
     Reads real compiled GLSL ES 3.00 / SPIR-V 1.3 payloads from engine/runtime_2d/shaders/generated/ (no fake
     binary stubs). Targets without precompiled shaders must use the G06 toolchain.
     """
-    profile = SHADER_PACKAGE_TARGETS.get((target, backend_type))
+    profile = SHADER_PACKAGE_TARGETS.get((target, backend_type)) if (type(target) is str and type(backend_type) is str) else None
     if profile is None:
         raise ShaderPackageError(
             "shader_target", f"Unsupported v2 target/backend ({target!r}, {backend_type!r})",
-            target=target, backend_type=backend_type, build_id=build_id,
+            target=target if type(target) is str else "",
+            backend_type=backend_type if type(backend_type) is str else "",
+            build_id=build_id if type(build_id) is str else "",
         )
+    _check_valid_build_id(build_id, ctx={"target": target, "backend_type": backend_type, "build_id": build_id if type(build_id) is str else ""})
     nvsh_rel = f"shaders/{target}/{backend_type}/builtin_runtime2d.nvsh"
     is_essl = profile["essl"]
     nvsh_ver = profile["nvshVersion"]
@@ -3062,6 +3340,7 @@ def build_default_builtin_prewarm_v2(
         pipelines=pipelines_in,
         uses=uses_in,
     )
+    nvsh_inputs.sort(key=lambda item: _utf8_key(item["variantKey"]))
     nvsh_bytes = serialize_nvsh_v1_bytes(profile["nvshBackend"], nvsh_inputs)
     verify_nvsh_v1_bytes(
         nvsh_bytes,

@@ -255,6 +255,23 @@ class TargetManifestTests(unittest.TestCase):
         self.files["pso_prewarm.json"] = b"{}"
         self.assert_rejected("headless packages")
 
+    def test_prewarm_manifest_rejects_nan_dup_keys_and_bad_versions_in_package(self):
+        self.package("web", "WebGL2", "release-2d-web-static", shaders=True)
+        self.assertEqual([], self.validate())
+        prewarm_path = "shaders/web/WebGL2/pso_prewarm.json"
+        orig = self.files[prewarm_path]
+        for label, mutated in (
+            ("dup_key", orig.replace(b'"schemaVersion":2', b'"schemaVersion":2,"schemaVersion":2', 1)),
+            ("nan_val", orig.replace(b'"totalVariants":4', b'"totalVariants":NaN', 1)),
+            ("bad_schema_ver", orig.replace(b'"schemaVersion":2', b'"schemaVersion":3', 1)),
+            ("bad_cache_ver", orig.replace(b'"engineCacheVersion":1', b'"engineCacheVersion":2', 1)),
+        ):
+            with self.subTest(case=label):
+                self.files[prewarm_path] = mutated
+                self.manifest["prewarmManifest"]["sha256"] = sha256_hex(mutated)
+                self.bootstrap["prewarmManifest"]["sha256"] = sha256_hex(mutated)
+                self.assert_rejected("PREWARM_ERROR")
+
 
 if __name__ == "__main__":
     unittest.main()

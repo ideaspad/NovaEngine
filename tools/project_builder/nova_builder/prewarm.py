@@ -34,8 +34,8 @@ from .prewarm_v2 import (
     validate_stage_reflection,
     verify_nvsh_v1_bytes,
 )
-from .prewarm_metal import verify_nvsh_v2_bytes
-from .profiles import ResolveError
+from .prewarm_metal import probe_apple_metal_sdk, verify_nvsh_v2_bytes
+from .profiles import PLATFORM_POLICIES, ResolveError, check_retired_target
 
 SUPPORTED_BACKENDS = ("Vulkan", "WebGL2", "Metal")
 TIERS = ("bootstrap", "scene", "optional")
@@ -46,7 +46,8 @@ VALID_ORIENTATIONS = {
     "fbo": "fbo",
     "offscreen_fbo": "fbo",
 }
-HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+HEX64_RE = re.compile(r"\A[0-9a-fA-F]{64}\Z")
+_UINT32_MAX = 0xFFFFFFFF
 
 # Built-in Runtime2D pipelines must be accounted independently even when the project table is empty (C08-01 §6.4).
 RUNTIME2D_BUILTIN_PIPELINES: tuple[dict[str, Any], ...] = (
@@ -57,11 +58,37 @@ RUNTIME2D_BUILTIN_PIPELINES: tuple[dict[str, Any], ...] = (
 )
 
 
+def _check_clean_str(val: Any, field: str, *, allow_empty: bool = False, details: dict[str, Any] | None = None) -> str:
+    if type(val) is not str:
+        raise ResolveError("invalid_shader_variant", f"{field} must be a string", {**(details or {}), "field": field})
+    if not allow_empty and not val.strip():
+        raise ResolveError("invalid_shader_variant", f"{field} must be a non-empty string", {**(details or {}), "field": field})
+    for ch in val:
+        cp = ord(ch)
+        if cp < 0x20 or cp == 0x7F or 0xD800 <= cp <= 0xDFFF:
+            raise ResolveError(
+                "invalid_shader_variant",
+                f"{field} contains forbidden control character or lone surrogate U+{cp:04X}",
+                {**(details or {}), "field": field},
+            )
+    return val
+
+
+def _check_u32(val: Any, field: str, *, min_value: int = 0, details: dict[str, Any] | None = None) -> int:
+    if type(val) is not int or val < min_value or val > _UINT32_MAX:
+        raise ResolveError(
+            "invalid_shader_variant",
+            f"{field} must be an integer in {min_value}..{_UINT32_MAX} (got {val!r})",
+            {**(details or {}), "field": field},
+        )
+    return val
+
+
 def _resolve_variant_key(variant: dict[str, Any], target: str, gpu_backend: str) -> str:
     """Resolve full canonical variant identity (C08-01 §5.1), rejecting truncated identities."""
     identities = variant.get("variantIdentities")
     if identities is not None:
-        if not isinstance(identities, dict):
+        if type(identities) is not dict:
             raise ResolveError(
                 "invalid_shader_variant",
                 "Shader variant 'variantIdentities' must be a JSON object",
@@ -69,17 +96,17 @@ def _resolve_variant_key(variant: dict[str, Any], target: str, gpu_backend: str)
             )
         if gpu_backend in identities:
             full_id = identities[gpu_backend]
-            if not isinstance(full_id, str) or not HEX64_RE.fullmatch(full_id):
+            if type(full_id) is not str or not HEX64_RE.fullmatch(full_id) or full_id == ("0" * 64):
                 raise ResolveError(
                     "invalid_shader_variant",
-                    f"Shader variantIdentities['{gpu_backend}'] must be a full 64-hex SHA-256 identity (no truncation)",
+                    f"Shader variantIdentities['{gpu_backend}'] must be a non-zero full 64-hex SHA-256 identity (no truncation)",
                     {"target": target, "backend": gpu_backend, "variantKey": str(full_id)},
                 )
             return full_id.lower()
     key = variant.get("variantKey")
-    if not isinstance(key, str) or not key.strip():
+    if type(key) is not str or not key.strip():
         raise ResolveError("invalid_shader_variant", "Shader variant missing variantKey", {"variant": variant})
-    return key
+    return _check_clean_str(key, "variantKey", details={"target": target, "backend": gpu_backend})
 
 
 def build_pso_prewarm_table(
@@ -95,16 +122,53 @@ def build_pso_prewarm_table(
     Blocks packaging if any required variant for the target backend is uncompiled, missing,
     duplicated, or carries malformed digests/fields (EXPORT-08 + C08-01 §5).
     """
+    if type(project_config) is not dict:
+        raise ResolveError("invalid_shader_variant", "project_config must be a JSON object", {"field": "project_config"})
+    if type(target) is not str or not target:
+        raise ResolveError("unknown_target", f"Unknown export target: {target!r}", {"target": target})
+    check_retired_target(target)
+    if target not in PLATFORM_POLICIES:
+        raise ResolveError("unknown_target", f"Unknown export target: {target}", {"target": target})
+    if type(gpu_backend) is not str or not gpu_backend:
+        raise ResolveError(
+            "unsupported_shader_backend",
+            f"Unsupported GPU backend '{gpu_backend!r}' for shader prewarm table",
+            {"target": target, "backend": gpu_backend},
+        )
+
+    base_details = {"target": target, "backend": gpu_backend}
+    clean_build_id = _check_clean_str(build_id, "buildId", details=base_details)
+    if len(clean_build_id.encode("utf-8")) > 63:
+        raise ResolveError(
+            "invalid_shader_variant",
+            f"buildId UTF-8 byte length must be in 1..63 (got {len(clean_build_id.encode('utf-8'))})",
+            {**base_details, "field": "buildId"},
+        )
+    vendor_id = _check_u32(project_config.get("gpuVendorId", 0), "gpuVendorId", details=base_details)
+    device_id = _check_u32(project_config.get("deviceId", 0), "deviceId", details=base_details)
+    driver_version = _check_clean_str(project_config.get("driverVersion", "0.0.0"), "driverVersion", details=base_details)
+    cache_ver = _check_u32(engine_cache_version, "engineCacheVersion", min_value=1, details=base_details)
+
     cache_header = {
-        "gpuVendorId": int(project_config.get("gpuVendorId", 0)),
-        "deviceId": int(project_config.get("deviceId", 0)),
-        "driverVersion": str(project_config.get("driverVersion", "0.0.0")),
+        "gpuVendorId": vendor_id,
+        "deviceId": device_id,
+        "driverVersion": driver_version,
         "backendType": gpu_backend,
-        "engineCacheVersion": int(engine_cache_version),
-        "buildId": build_id,
+        "engineCacheVersion": cache_ver,
+        "buildId": clean_build_id,
     }
 
+    raw_variants_val = project_config.get("shaderVariants", [])
+    if type(raw_variants_val) is not list:
+        raise ResolveError("invalid_shader_variant", "shaderVariants must be a JSON array", base_details)
+
     if gpu_backend == "None":
+        if target != "headless":
+            raise ResolveError(
+                "unsupported_shader_backend",
+                f"GPU backend 'None' is only valid for headless target (got target '{target}')",
+                base_details,
+            )
         return {
             "schemaVersion": 1,
             "target": target,
@@ -115,55 +179,79 @@ def build_pso_prewarm_table(
             "requiredVariants": [],
             "tiers": {"bootstrap": [], "scene": [], "optional": []},
             "totalVariants": 0,
-            "filteredOutCount": len(project_config.get("shaderVariants", [])),
+            "filteredOutCount": len(raw_variants_val),
         }
 
     if gpu_backend not in SUPPORTED_BACKENDS:
         raise ResolveError(
             "unsupported_shader_backend",
             f"Unsupported GPU backend '{gpu_backend}' for shader prewarm table",
-            {"target": target, "backend": gpu_backend},
+            base_details,
+        )
+    policy = PLATFORM_POLICIES[target]
+    allowed_backends = () if target == "headless" else (policy["backends"] if "backends" in policy else (policy["gpuBackend"],))
+    if gpu_backend not in allowed_backends:
+        raise ResolveError(
+            "unsupported_shader_backend",
+            f"GPU backend '{gpu_backend}' is not supported for target '{target}'",
+            {**base_details, "supportedBackends": list(allowed_backends)},
         )
 
-    raw_required = list(project_config.get("requiredShaderVariants", []))
+    raw_required_val = project_config.get("requiredShaderVariants", [])
+    if type(raw_required_val) is not list:
+        raise ResolveError("invalid_shader_variant", "requiredShaderVariants must be a JSON array", base_details)
     required_keys: list[str] = []
     seen_required: set[str] = set()
-    for rk in raw_required:
-        if not isinstance(rk, str) or not rk.strip():
+    for rk in raw_required_val:
+        if type(rk) is not str or not rk.strip():
             raise ResolveError(
                 "invalid_shader_variant",
                 "requiredShaderVariants entries must be non-empty strings",
-                {"target": target, "backend": gpu_backend},
+                base_details,
             )
-        if rk not in seen_required:
-            seen_required.add(rk)
-            required_keys.append(rk)
-    raw_variants = list(project_config.get("shaderVariants", []))
+        clean_rk = _check_clean_str(rk, "requiredShaderVariants", details=base_details)
+        if clean_rk not in seen_required:
+            seen_required.add(clean_rk)
+            required_keys.append(clean_rk)
+    raw_variants = list(raw_variants_val)
 
     compiled_by_key: dict[str, dict[str, Any]] = {}
     filtered_out = 0
     uncompiled_required: list[dict[str, Any]] = []
 
     for variant in raw_variants:
-        if not isinstance(variant, dict):
+        if type(variant) is not dict:
             raise ResolveError(
                 "invalid_shader_variant",
                 "Shader variant entry must be a JSON object",
-                {"target": target, "backend": gpu_backend},
+                base_details,
             )
         backend = variant.get("backend")
+        if type(backend) is not str or not backend.strip():
+            raise ResolveError(
+                "invalid_shader_variant",
+                "Shader variant entry must specify a non-empty string 'backend'",
+                base_details,
+            )
         if backend != gpu_backend:
             filtered_out += 1
             continue
         key = _resolve_variant_key(variant, target, gpu_backend)
         tier = variant.get("tier", "scene")
-        if tier not in TIERS:
+        if type(tier) is not str or tier not in TIERS:
             raise ResolveError(
                 "invalid_shader_variant",
                 f"Shader variant '{key}' has unsupported tier '{tier}' (expected one of {', '.join(TIERS)})",
                 {"target": target, "backend": gpu_backend, "variantKey": key, "tier": tier},
             )
-        is_compiled = bool(variant.get("compiled", False))
+        raw_compiled = variant.get("compiled", False)
+        if type(raw_compiled) is not bool:
+            raise ResolveError(
+                "invalid_shader_variant",
+                f"Shader variant '{key}' field 'compiled' must be a boolean",
+                {"target": target, "backend": gpu_backend, "variantKey": key},
+            )
+        is_compiled = raw_compiled
         binary_hash = variant.get("binaryHash")
         if binary_hash is None:
             if gpu_backend == "WebGL2":
@@ -179,7 +267,7 @@ def build_pso_prewarm_table(
                 )
             continue
         # Match WarmupManifest's digest and cross-tier uniqueness checks before export.
-        if not isinstance(binary_hash, str) or not HEX64_RE.fullmatch(binary_hash) or binary_hash == ("0" * 64):
+        if type(binary_hash) is not str or not HEX64_RE.fullmatch(binary_hash) or binary_hash == ("0" * 64):
             raise ResolveError(
                 "invalid_shader_variant",
                 f"Shader variant '{key}' requires a non-zero 64-hex SHA-256 binaryHash",
@@ -193,7 +281,7 @@ def build_pso_prewarm_table(
             )
 
         stage = variant.get("stage")
-        if stage is not None and stage not in VALID_STAGES:
+        if stage is not None and (type(stage) is not str or stage not in VALID_STAGES):
             raise ResolveError(
                 "invalid_shader_variant",
                 f"Shader variant '{key}' has invalid stage '{stage}' (expected vertex, fragment, or compute)",
@@ -202,7 +290,7 @@ def build_pso_prewarm_table(
 
         reflection_sha = variant.get("reflectionSha256")
         if reflection_sha is not None:
-            if not isinstance(reflection_sha, str) or not HEX64_RE.fullmatch(reflection_sha) or reflection_sha == ("0" * 64):
+            if type(reflection_sha) is not str or not HEX64_RE.fullmatch(reflection_sha) or reflection_sha == ("0" * 64):
                 raise ResolveError(
                     "invalid_shader_variant",
                     f"Shader variant '{key}' requires a non-zero 64-hex SHA-256 reflectionSha256",
@@ -210,7 +298,7 @@ def build_pso_prewarm_table(
                 )
 
         raw_orient = variant.get("outputOrientation", "default_fb")
-        if not isinstance(raw_orient, str) or raw_orient not in VALID_ORIENTATIONS:
+        if type(raw_orient) is not str or raw_orient not in VALID_ORIENTATIONS:
             raise ResolveError(
                 "invalid_shader_variant",
                 f"Shader variant '{key}' has unsupported outputOrientation '{raw_orient}'",
@@ -219,32 +307,74 @@ def build_pso_prewarm_table(
         norm_orient = VALID_ORIENTATIONS[raw_orient]
 
         shader_hash = variant.get("inputDigest") or variant.get("shaderHash") or binary_hash
-        if not isinstance(shader_hash, str) or not shader_hash.strip():
+        if type(shader_hash) is not str or not shader_hash.strip():
             raise ResolveError(
                 "invalid_shader_variant",
                 f"Shader variant '{key}' has invalid shaderHash",
                 {"target": target, "backend": gpu_backend, "variantKey": key},
             )
+        _check_clean_str(shader_hash, "shaderHash", details={"target": target, "backend": gpu_backend, "variantKey": key})
 
         layout = variant.get("layoutSha256") or variant.get("layout", "std140")
-        if not isinstance(layout, str) or not layout.strip():
+        if type(layout) is not str or not layout.strip():
             raise ResolveError(
                 "invalid_shader_variant",
                 f"Shader variant '{key}' has invalid layout",
                 {"target": target, "backend": gpu_backend, "variantKey": key},
             )
+        _check_clean_str(layout, "layout", details={"target": target, "backend": gpu_backend, "variantKey": key})
+
+        raw_defines = variant.get("defines", [])
+        if type(raw_defines) is not list:
+            raise ResolveError(
+                "invalid_shader_variant",
+                f"Shader variant '{key}' field 'defines' must be a list of strings",
+                {"target": target, "backend": gpu_backend, "variantKey": key},
+            )
+        clean_defines = sorted(
+            {_check_clean_str(d, "defines", details={"target": target, "backend": gpu_backend, "variantKey": key}) for d in raw_defines},
+            key=lambda s: s.encode("utf-8"),
+        )
+
+        raw_rt_formats = variant.get("passRtFormats", ["RGBA8_UNORM"])
+        if type(raw_rt_formats) is not list or not raw_rt_formats:
+            raise ResolveError(
+                "invalid_shader_variant",
+                f"Shader variant '{key}' field 'passRtFormats' must be a non-empty list of strings",
+                {"target": target, "backend": gpu_backend, "variantKey": key},
+            )
+        clean_rt_formats = [
+            _check_clean_str(fmt, "passRtFormats", details={"target": target, "backend": gpu_backend, "variantKey": key})
+            for fmt in raw_rt_formats
+        ]
+
+        vlayout = _check_clean_str(
+            variant.get("vertexLayout", "pos2_uv2_col4"),
+            "vertexLayout",
+            details={"target": target, "backend": gpu_backend, "variantKey": key},
+        )
+        cver = _check_clean_str(
+            variant.get("compilerVersion", "slang-2026.1"),
+            "compilerVersion",
+            details={"target": target, "backend": gpu_backend, "variantKey": key},
+        )
+        sampler_slots = _check_u32(
+            variant.get("samplerSlots", 1),
+            "samplerSlots",
+            details={"target": target, "backend": gpu_backend, "variantKey": key},
+        )
 
         entry: dict[str, Any] = {
             "variantKey": key,
             "shaderHash": shader_hash,
-            "defines": sorted(variant.get("defines", [])),
+            "defines": clean_defines,
             "layout": layout,
-            "passRtFormats": list(variant.get("passRtFormats", ["RGBA8_UNORM"])),
-            "vertexLayout": variant.get("vertexLayout", "pos2_uv2_col4"),
+            "passRtFormats": clean_rt_formats,
+            "vertexLayout": vlayout,
             "backend": gpu_backend,
-            "compilerVersion": variant.get("compilerVersion", "slang-2026.1"),
+            "compilerVersion": cver,
             "outputOrientation": norm_orient,
-            "samplerSlots": int(variant.get("samplerSlots", 1)),
+            "samplerSlots": sampler_slots,
             "binaryHash": binary_hash,
             "tier": tier,
         }
@@ -262,6 +392,7 @@ def build_pso_prewarm_table(
                 )
 
     if uncompiled_required:
+        uncompiled_required.sort(key=lambda u: (u["variantKey"].encode("utf-8"), u["reason"]))
         names = ", ".join(f"{u['variantKey']}({u['reason']})" for u in uncompiled_required)
         raise ResolveError(
             "uncompiled_shader_variant",
@@ -270,7 +401,7 @@ def build_pso_prewarm_table(
         )
 
     tiers: dict[str, list[dict[str, Any]]] = {t: [] for t in TIERS}
-    for key in sorted(compiled_by_key):
+    for key in sorted(compiled_by_key, key=lambda s: s.encode("utf-8")):
         entry = compiled_by_key[key]
         tiers[entry["tier"]].append(entry)
 
@@ -281,7 +412,7 @@ def build_pso_prewarm_table(
         "diskCacheHeader": cache_header,
         "builtinPipelines": [dict(p) for p in RUNTIME2D_BUILTIN_PIPELINES],
         "builtinPipelinesRequired": len(RUNTIME2D_BUILTIN_PIPELINES),
-        "requiredVariants": sorted(seen_required),
+        "requiredVariants": sorted(seen_required, key=lambda s: s.encode("utf-8")),
         "tiers": tiers,
         "totalVariants": len(compiled_by_key),
         "filteredOutCount": filtered_out,
