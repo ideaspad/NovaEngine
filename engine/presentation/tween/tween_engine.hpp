@@ -6,6 +6,7 @@
 #include "tween_types.hpp"
 #include "tween_easing.hpp"
 #include "tween_plan.hpp"
+#include "tween_sequence.hpp"
 
 namespace nova::tween {
 
@@ -46,6 +47,9 @@ public:
     // Submits a sealed plan (copied into pre-allocated pool storage at commit time).
     // Safe to call re-entrantly during notification dispatch (lands in back queue for next turn).
     [[nodiscard]] Result<RequestTicket> Submit(const TweenPlan& plan, const SubmitOptions& options) noexcept;
+    [[nodiscard]] Result<RequestTicket> SubmitSequence(const TweenSequencePlan& sequence,
+                                                       const SubmitOptions& options) noexcept;
+    [[nodiscard]] Result<RequestTicket> SubmitGroup(const TweenGroup& group, const SubmitOptions& options) noexcept;
     [[nodiscard]] ResolveResult Resolve(RequestTicket ticket) const noexcept;
     // Resolve commands at a fixed-step commit boundary without consuming visual time.
     [[nodiscard]] Result<void> CommitPending(IPropertyBridge& bridge) noexcept;
@@ -54,6 +58,7 @@ public:
     [[nodiscard]] Result<void> Pause(TweenHandle handle) noexcept;
     [[nodiscard]] Result<void> Resume(TweenHandle handle) noexcept;
     [[nodiscard]] Result<void> SetSpeed(TweenHandle handle, double speed) noexcept;
+    [[nodiscard]] Result<void> SetPlaybackRate(TweenHandle handle, double playbackRate) noexcept;
     [[nodiscard]] Result<void> Reverse(TweenHandle handle) noexcept;
     [[nodiscard]] Result<void> Seek(TweenHandle handle, TimeNs totalTimeNs) noexcept;
     [[nodiscard]] Result<TweenHandle> Restart(TweenHandle handle) noexcept;
@@ -157,9 +162,11 @@ private:
         TimeNs endNs = 0;
         EaseType ease = EaseType::Linear;
         CustomCurveRef customCurve{};
+        CubicBezierEaseParams cubicBezierEase{};
         uint32_t declarationOrder = 0;
         uint32_t prevOnTrackOffset = kInvalidIndex;
         bool startsFromCaptured = false;
+        bool reverseTime = false;
         bool inUse = false;
     };
 

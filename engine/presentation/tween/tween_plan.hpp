@@ -35,6 +35,7 @@ struct TweenSegmentSpec {
     TimeNs durationNs = 0;
     EaseType ease = EaseType::Linear;
     CustomCurveRef customCurve{};
+    CubicBezierEaseParams cubicBezierEase{};
     uint64_t onStartTag = 0;
     uint64_t onCompleteTag = 0;
 
@@ -49,6 +50,15 @@ struct TweenSegmentSpec {
         spec.durationNs = durationNs;
         spec.ease = ease;
         spec.delayNs = delayNs;
+        return spec;
+    }
+
+    [[nodiscard]] static TweenSegmentSpec FromToCubicBezier(PropertyBindingKey binding, PropertyValue from,
+                                                            PropertyValue to, TimeNs durationNs,
+                                                            CubicBezierEaseParams bezier,
+                                                            TimeNs delayNs = 0) noexcept {
+        TweenSegmentSpec spec = FromTo(binding, from, to, durationNs, EaseType::CubicBezier, delayNs);
+        spec.cubicBezierEase = bezier;
         return spec;
     }
 
@@ -93,10 +103,12 @@ struct CompiledSegment {
     TimeNs endNs = 0;
     EaseType ease = EaseType::Linear;
     CustomCurveRef customCurve{};
+    CubicBezierEaseParams cubicBezierEase{};
     uint32_t declarationOrder = 0;
     uint32_t trackIndex = 0;         // Index into CompiledPlan::tracks
     uint32_t prevOnTrackIndex = kInvalidIndex;
     bool startsFromCaptured = false; // True for first To/By/Punch/Shake on track
+    bool reverseTime = false;        // True when flattened from an odd Rewind/ping-pong child cycle
 };
 
 // Groups segments targeting the exact same (target, fieldId, channelMask, valueType).

@@ -17,6 +17,9 @@ namespace {
     if (spec.ease == EaseType::CustomCurve && !spec.customCurve.IsValid()) {
         return false;
     }
+    if (spec.ease == EaseType::CubicBezier && !spec.cubicBezierEase.IsValid()) {
+        return false;
+    }
     const uint8_t mask = spec.binding.channelMask;
     switch (spec.kind) {
         case SegmentKind::FromTo:
@@ -493,7 +496,9 @@ Result<void> TweenPlanBuilder::Seal(const PlanLimits& limits, TweenPlan& outPlan
         dst.endNs = dst.startNs + src.spec.durationNs;
         dst.ease = src.spec.ease;
         dst.customCurve = src.spec.customCurve;
+        dst.cubicBezierEase = src.spec.cubicBezierEase;
         dst.declarationOrder = src.declarationOrder;
+        dst.reverseTime = false;
         (void)candidate.segments.TryPushBack(dst);
     }
 

@@ -6,4 +6,5 @@
 #include "tween_types.hpp"
 #include "tween_easing.hpp"
 #include "tween_plan.hpp"
+#include "tween_sequence.hpp"
 #include "tween_engine.hpp"

@@ -163,10 +163,121 @@ double CustomCurveTable::Evaluate(double t) const noexcept {
            (static_cast<double>(k1.value) - static_cast<double>(k0.value)) * localT;
 }
 
+bool IsValidCubicBezierEase(double x1, double y1, double x2, double y2) noexcept {
+    return isfinite(x1) && isfinite(y1) && isfinite(x2) && isfinite(y2) &&
+           x1 >= 0.0 && x1 <= 1.0 && x2 >= 0.0 && x2 <= 1.0;
+}
+
+Result<double> EvaluateCubicBezierEase(double x1, double y1, double x2, double y2, double t) noexcept {
+    if (!IsValidCubicBezierEase(x1, y1, x2, y2)) {
+        return MakeTweenError(ErrorCode::InvalidArgument,
+                              StringView("invalid cubic-bezier control points: x1/x2 must be in [0,1] and all finite"));
+    }
+    if (!isfinite(t)) {
+        return MakeTweenError(ErrorCode::InvalidArgument, StringView("non-finite t for cubic-bezier ease"));
+    }
+    if (t <= 0.0) {
+        return 0.0;
+    }
+    if (t >= 1.0) {
+        return 1.0;
+    }
+    if (x1 == y1 && x2 == y2) {
+        return t;
+    }
+
+    // Horner coefficients for B_x(u) = ((ax * u + bx) * u + cx) * u
+    const double cx = 3.0 * x1;
+    const double bx = 3.0 * (x2 - x1) - cx;
+    const double ax = 1.0 - cx - bx;
+
+    const double cy = 3.0 * y1;
+    const double by = 3.0 * (y2 - y1) - cy;
+    const double ay = 1.0 - cy - by;
+
+    auto sampleX = [ax, bx, cx](double u) noexcept -> double {
+        return ((ax * u + bx) * u + cx) * u;
+    };
+    auto sampleDerivX = [ax, bx, cx](double u) noexcept -> double {
+        return (3.0 * ax * u + 2.0 * bx) * u + cx;
+    };
+    auto sampleY = [ay, by, cy](double u) noexcept -> double {
+        return ((ay * u + by) * u + cy) * u;
+    };
+
+    constexpr double kEpsilon = 1e-11;
+    constexpr double kMinDerivative = 1e-9;
+    constexpr int kMaxNewtonIters = 8;
+    constexpr int kMaxBisectIters = 64;
+
+    double lo = 0.0;
+    double hi = 1.0;
+    double u = t;
+    bool converged = false;
+
+    for (int iter = 0; iter < kMaxNewtonIters; ++iter) {
+        const double err = sampleX(u) - t;
+        if (fabs(err) <= kEpsilon) {
+            converged = true;
+            break;
+        }
+        if (err < 0.0) {
+            lo = u;
+        } else {
+            hi = u;
+        }
+        const double dx = sampleDerivX(u);
+        if (fabs(dx) < kMinDerivative) {
+            break;
+        }
+        const double nextU = u - err / dx;
+        if (!(nextU > lo && nextU < hi)) {
+            break;
+        }
+        u = nextU;
+    }
+
+    if (!converged) {
+        for (int iter = 0; iter < kMaxBisectIters; ++iter) {
+            u = 0.5 * (lo + hi);
+            if (u <= lo || u >= hi) {
+                break;
+            }
+            const double err = sampleX(u) - t;
+            if (fabs(err) <= kEpsilon) {
+                break;
+            }
+            if (err < 0.0) {
+                lo = u;
+            } else {
+                hi = u;
+            }
+        }
+    }
+
+    return sampleY(u);
+}
+
+Result<double> EvaluateCubicBezierEase(const CubicBezierEaseParams& params, double t) noexcept {
+    return EvaluateCubicBezierEase(params.x1, params.y1, params.x2, params.y2, t);
+}
+
 double EvaluateEase(EaseType ease, double t, const CustomCurveTable* customCurve) noexcept {
+    return EvaluateEase(ease, t, customCurve, nullptr);
+}
+
+double EvaluateEase(EaseType ease, double t, const CustomCurveTable* customCurve,
+                    const CubicBezierEaseParams* cubicBezier) noexcept {
     const double x = Clamp01(t);
     if (ease == EaseType::CustomCurve) {
         return customCurve != nullptr ? customCurve->Evaluate(x) : x;
+    }
+    if (ease == EaseType::CubicBezier) {
+        if (cubicBezier == nullptr) {
+            return x;
+        }
+        const Result<double> res = EvaluateCubicBezierEase(*cubicBezier, x);
+        return res.IsOk() ? res.Value() : x;
     }
     if (ease == EaseType::StepEnd) {
         return x >= 1.0 ? 1.0 : 0.0;
@@ -249,6 +360,7 @@ double EvaluateEase(EaseType ease, double t, const CustomCurveTable* customCurve
         case EaseType::StepEnd:
         case EaseType::StepStart:
         case EaseType::CustomCurve:
+        case EaseType::CubicBezier:
             return x;
     }
     return x;

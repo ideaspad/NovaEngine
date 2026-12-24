@@ -42,6 +42,7 @@ enum class EaseType : uint8_t {
     StepEnd,   // 0 for x < 1, 1 at x == 1
     StepStart, // 0 at x == 0, 1 for x > 0
     CustomCurve,
+    CubicBezier,
 };
 
 // Frozen reference overshoot/elastic parameters (tween.md §4).
@@ -78,8 +79,51 @@ struct CustomCurveTable {
     [[nodiscard]] double Evaluate(double t) const noexcept;
 };
 
+// CSS-style cubic-bezier(x1, y1, x2, y2) easing parameters.
+// x1 and x2 MUST be finite and within [0, 1]; y1 and y2 MUST be finite (may overshoot [0, 1]).
+struct CubicBezierEaseParams {
+    double x1 = 0.0;
+    double y1 = 0.0;
+    double x2 = 1.0;
+    double y2 = 1.0;
+
+    [[nodiscard]] bool IsValid() const noexcept {
+        return isfinite(x1) && isfinite(y1) && isfinite(x2) && isfinite(y2) &&
+               x1 >= 0.0 && x1 <= 1.0 && x2 >= 0.0 && x2 <= 1.0;
+    }
+
+    [[nodiscard]] static constexpr CubicBezierEaseParams Linear() noexcept {
+        return CubicBezierEaseParams{0.0, 0.0, 1.0, 1.0};
+    }
+    [[nodiscard]] static constexpr CubicBezierEaseParams Ease() noexcept {
+        return CubicBezierEaseParams{0.25, 0.1, 0.25, 1.0};
+    }
+    [[nodiscard]] static constexpr CubicBezierEaseParams EaseIn() noexcept {
+        return CubicBezierEaseParams{0.42, 0.0, 1.0, 1.0};
+    }
+    [[nodiscard]] static constexpr CubicBezierEaseParams EaseOut() noexcept {
+        return CubicBezierEaseParams{0.0, 0.0, 0.58, 1.0};
+    }
+    [[nodiscard]] static constexpr CubicBezierEaseParams EaseInOut() noexcept {
+        return CubicBezierEaseParams{0.42, 0.0, 0.58, 1.0};
+    }
+
+    [[nodiscard]] constexpr bool operator==(const CubicBezierEaseParams&) const noexcept = default;
+};
+
+// Validates cubic-bezier easing control points (x1, x2 in [0, 1]; all finite).
+[[nodiscard]] bool IsValidCubicBezierEase(double x1, double y1, double x2, double y2) noexcept;
+
+// Deterministic cubic-bezier easing evaluator using Newton-Raphson with bisection fallback.
+// Fail-closed: rejects invalid control points (x1/x2 outside [0, 1] or NaN/Inf) or non-finite t.
+// Clamps finite t <= 0 to 0.0 and t >= 1 to 1.0 exactly.
+[[nodiscard]] Result<double> EvaluateCubicBezierEase(double x1, double y1, double x2, double y2, double t) noexcept;
+[[nodiscard]] Result<double> EvaluateCubicBezierEase(const CubicBezierEaseParams& params, double t) noexcept;
+
 // Evaluates standard easing curves with exact continuous endpoints f(0) == 0.0 and f(1) == 1.0.
 [[nodiscard]] double EvaluateEase(EaseType ease, double t, const CustomCurveTable* customCurve = nullptr) noexcept;
+[[nodiscard]] double EvaluateEase(EaseType ease, double t, const CustomCurveTable* customCurve,
+                                  const CubicBezierEaseParams* cubicBezier) noexcept;
 
 // Shortest-arc angle interpolation in radians; exact half-turn (pi) tie-breaks positive (+pi).
 [[nodiscard]] float LerpAngleShortestArc(float fromRad, float toRad, double factor) noexcept;

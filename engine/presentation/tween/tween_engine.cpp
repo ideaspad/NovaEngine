@@ -441,6 +441,30 @@ Result<RequestTicket> TweenEngine::Submit(const TweenPlan& plan, const SubmitOpt
     return RequestTicket{m_config.sessionId, m_config.worldKey, reqId};
 }
 
+Result<RequestTicket> TweenEngine::SubmitSequence(const TweenSequencePlan& sequence,
+                                                  const SubmitOptions& options) noexcept {
+    if (!m_initialized) {
+        return MakeTweenError(ErrorCode::InvalidState, StringView("TweenEngine not initialized"));
+    }
+    if (!sequence.IsSealed()) {
+        ++m_totalRejected;
+        return MakeTweenError(ErrorCode::InvalidArgument,
+                              StringView("TweenSequencePlan must be sealed before SubmitSequence"));
+    }
+    return Submit(sequence.Plan(), options);
+}
+
+Result<RequestTicket> TweenEngine::SubmitGroup(const TweenGroup& group, const SubmitOptions& options) noexcept {
+    if (!m_initialized) {
+        return MakeTweenError(ErrorCode::InvalidState, StringView("TweenEngine not initialized"));
+    }
+    if (!group.IsSealed()) {
+        ++m_totalRejected;
+        return MakeTweenError(ErrorCode::InvalidArgument, StringView("TweenGroup must be sealed before SubmitGroup"));
+    }
+    return Submit(group.Plan(), options);
+}
+
 ResolveResult TweenEngine::Resolve(RequestTicket ticket) const noexcept {
     ResolveResult res{};
     if (!m_initialized || !ticket.IsValid()) {
@@ -518,6 +542,10 @@ Result<void> TweenEngine::SetSpeed(TweenHandle handle, double speed) noexcept {
     cmd.speedFixed = fixed;
     (void)q.commands.TryPushBack(cmd);
     return Result<void>::Success();
+}
+
+Result<void> TweenEngine::SetPlaybackRate(TweenHandle handle, double playbackRate) noexcept {
+    return SetSpeed(handle, playbackRate);
 }
 
 Result<void> TweenEngine::Reverse(TweenHandle handle) noexcept {
@@ -1356,10 +1384,12 @@ void TweenEngine::ExecuteSubmitCommand(const PendingSubmitPayload& payload, cons
         dstSeg.endNs = srcSeg.endNs;
         dstSeg.ease = srcSeg.ease;
         dstSeg.customCurve = srcSeg.customCurve;
+        dstSeg.cubicBezierEase = srcSeg.cubicBezierEase;
         dstSeg.declarationOrder = srcSeg.declarationOrder;
         dstSeg.prevOnTrackOffset = (srcSeg.prevOnTrackIndex == kInvalidIndex) ? kInvalidIndex
                                                                               : (segOffset + srcSeg.prevOnTrackIndex);
         dstSeg.startsFromCaptured = srcSeg.startsFromCaptured;
+        dstSeg.reverseTime = srcSeg.reverseTime;
         dstSeg.inUse = true;
     }
     for (uint32_t e = 0; e < payload.eventCount; ++e) {
@@ -1511,6 +1541,7 @@ void TweenEngine::ExecuteControlCommand(const QueuedCommand& cmd, const StepCloc
             if (cmd.seekTimeNs >= 0 && (row.repeatCount == 0u || cmd.seekTimeNs <= row.totalDurationNs)) {
                 row.totalCursorNs = cmd.seekTimeNs;
                 row.speedRemainder = 0;
+                row.activated = true;
                 row.justResetThisStep = true;
             }
             break;
@@ -1590,11 +1621,17 @@ PropertyValue TweenEngine::EvaluateSegmentValue(const LiveSegment& seg, const Pr
         rawT = reverseTime ? (localTimeNs < seg.startNs ? 0.0 : 1.0) : (localTimeNs >= seg.startNs ? 1.0 : 0.0);
     }
 
+    if (seg.reverseTime) {
+        rawT = 1.0 - rawT;
+    }
+
     const CustomCurveTable* curvePtr = nullptr;
     if (seg.ease == EaseType::CustomCurve && seg.customCurve.curveIndex < m_customCurves.Size()) {
         curvePtr = &m_customCurves[seg.customCurve.curveIndex];
     }
-    const double eased = EvaluateEase(seg.ease, rawT, curvePtr);
+    const CubicBezierEaseParams* bezierPtr =
+        (seg.ease == EaseType::CubicBezier) ? &seg.cubicBezierEase : nullptr;
+    const double eased = EvaluateEase(seg.ease, rawT, curvePtr, bezierPtr);
 
     PropertyValue startVal = baseVal;
     PropertyValue endVal = baseVal;

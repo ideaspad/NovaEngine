@@ -21,6 +21,7 @@ inline constexpr uint64_t kSpeedScale = UINT64_C(1000000);
 inline constexpr uint64_t kMaxSpeedFixed = UINT64_C(1000000000000); // 1,000,000x
 inline constexpr uint32_t kMaxGeneration = UINT32_C(0x00FFFFFF);
 inline constexpr uint32_t kInvalidIndex = UINT32_MAX;
+inline constexpr uint32_t kMaxBoundedRepeatCount = UINT32_C(1000000);
 
 [[nodiscard]] constexpr TimeNs MillisecondsToNs(int64_t ms) noexcept {
     return ms * kNsPerMillisecond;
@@ -345,6 +346,54 @@ enum class LoopMode : uint8_t {
     Incremental = 4, // Single-segment linear only: a + (b - a) * (lap + f(u))
 };
 
+// Explicit bounded repeat / infinite loop / ping-pong (yoyo) configuration.
+struct RepeatConfig {
+    LoopMode mode = LoopMode::Once;
+    uint32_t repeatCount = 1; // Bounded cycle count when infinite == false (1..kMaxBoundedRepeatCount)
+    bool infinite = false;    // Explicit infinite loop flag (maps to internal repeatCount == 0)
+
+    [[nodiscard]] constexpr bool IsValid() const noexcept {
+        if (infinite) {
+            return mode != LoopMode::Once && mode != LoopMode::Incremental;
+        }
+        if (repeatCount == 0u || repeatCount > kMaxBoundedRepeatCount) {
+            return false;
+        }
+        if (mode == LoopMode::Once) {
+            return repeatCount == 1u;
+        }
+        return true;
+    }
+
+    [[nodiscard]] constexpr uint32_t EffectiveRepeatCount() const noexcept {
+        return infinite ? 0u : repeatCount;
+    }
+
+    [[nodiscard]] static constexpr RepeatConfig Once() noexcept {
+        return RepeatConfig{LoopMode::Once, 1u, false};
+    }
+    [[nodiscard]] static constexpr RepeatConfig Loop(uint32_t count) noexcept {
+        return RepeatConfig{LoopMode::Restart, count, false};
+    }
+    [[nodiscard]] static constexpr RepeatConfig LoopInfinite() noexcept {
+        return RepeatConfig{LoopMode::Restart, 0u, true};
+    }
+    [[nodiscard]] static constexpr RepeatConfig PingPong(uint32_t count) noexcept {
+        return RepeatConfig{LoopMode::Rewind, count, false};
+    }
+    [[nodiscard]] static constexpr RepeatConfig PingPongInfinite() noexcept {
+        return RepeatConfig{LoopMode::Rewind, 0u, true};
+    }
+    [[nodiscard]] static constexpr RepeatConfig Yoyo(uint32_t count) noexcept {
+        return RepeatConfig{LoopMode::Yoyo, count, false};
+    }
+    [[nodiscard]] static constexpr RepeatConfig YoyoInfinite() noexcept {
+        return RepeatConfig{LoopMode::Yoyo, 0u, true};
+    }
+
+    [[nodiscard]] constexpr bool operator==(const RepeatConfig&) const noexcept = default;
+};
+
 enum class ConflictPolicy : uint8_t {
     Reject = 0,   // Default: active absolute occupancy returns AlreadyExists
     Replace = 1,  // Atomic: preflight new allocation, capture base excl. additive, stop overlapping old roots
@@ -395,6 +444,8 @@ struct TweenInspectInfo {
     uint64_t speedFixed = kSpeedScale;
     uint64_t lastUpdateSequence = 0;
     uint64_t scopeId = 0;
+
+    [[nodiscard]] constexpr bool IsInfinite() const noexcept { return repeatCount == 0u; }
 };
 
 enum class NotificationKind : uint8_t {
