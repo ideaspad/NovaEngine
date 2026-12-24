@@ -691,6 +691,13 @@ void RunDimension2_Boundary() {
         const bool bothDone[2] = {true, true};
         Check(ComputeContiguousLegacyCompleted(1u, submitted, bothDone, 2u) == 3u,
               "d2_legacy_both_done_advances_to_3");
+        // Empty and already-completed slots never regress or advance past pending.
+        Check(ComputeContiguousLegacyCompleted(5u, nullptr, nullptr, 0u) == 5u, "d2_legacy_empty_noop");
+        const uint64_t sub3[3] = {5u, 7u, 6u};
+        const bool sig3a[3] = {true, true, false};
+        Check(ComputeContiguousLegacyCompleted(5u, sub3, sig3a, 3u) == 5u, "d2_legacy_3slot_ooo_blocks_at_6");
+        const bool sig3b[3] = {true, true, true};
+        Check(ComputeContiguousLegacyCompleted(5u, sub3, sig3b, 3u) == 7u, "d2_legacy_3slot_all_done_7");
 
         VkWsiHarness h{};
         h.BeginDevice(1u, SwapchainSyncMode::Modern, true);
@@ -702,6 +709,170 @@ void RunDimension2_Boundary() {
         h.TeardownDevice();
         Check(h.vuidErrors == 0u && h.liveSwapchains == 0u && h.liveSemaphores == 0u && h.liveFences == 0u,
               "d2_max_8_images_zero_leaks");
+    }
+
+    // 2F. Exhaustive PlanSubmitSync matrix across Classic, Modern, and Enhanced modes.
+    {
+        for (uint32_t m = 0; m < 3u; ++m) {
+            const SwapchainSyncMode mode = allModes[m];
+            const bool usesTl = ModeUsesTimeline(mode);
+
+            // Background/compute submit (not acquired).
+            const PresentSubmitSync bg = PlanSubmitSync(mode, false, 0u, false, 10u);
+            Check(!bg.waitAcquireBinary && !bg.waitPriorTimeline && !bg.signalReadyBinary &&
+                      bg.signalTimeline == usesTl && bg.signalTimelineValue == (usesTl ? 10u : 0u),
+                  "d2_plan_bg_submit");
+
+            // First submit after acquire (not finishing).
+            const PresentSubmitSync first = PlanSubmitSync(mode, true, 0u, false, 11u);
+            Check(first.waitAcquireBinary && !first.waitPriorTimeline && !first.signalReadyBinary &&
+                      first.signalTimeline == usesTl && first.signalTimelineValue == (usesTl ? 11u : 0u),
+                  "d2_plan_first_after_acquire");
+
+            // Single-submit frame (acquire + finish combined).
+            const PresentSubmitSync single = PlanSubmitSync(mode, true, 0u, true, 12u);
+            Check(single.waitAcquireBinary && !single.waitPriorTimeline && single.signalReadyBinary &&
+                      single.signalTimeline == usesTl && single.signalTimelineValue == (usesTl ? 12u : 0u),
+                  "d2_plan_single_submit_frame");
+
+            // Intermediate submit after acquire-wait already submitted.
+            const PresentSubmitSync mid = PlanSubmitSync(mode, true, 11u, false, 13u);
+            Check(!mid.waitAcquireBinary && !mid.waitPriorTimeline && !mid.signalReadyBinary &&
+                      mid.signalTimeline == usesTl && mid.signalTimelineValue == (usesTl ? 13u : 0u),
+                  "d2_plan_intermediate_submit");
+
+            // Finishing submit after prior acquire-wait submit -> chains timeline wait in Modern/Enhanced.
+            const PresentSubmitSync fin = PlanSubmitSync(mode, true, 11u, true, 14u);
+            Check(!fin.waitAcquireBinary && fin.signalReadyBinary && fin.waitPriorTimeline == usesTl &&
+                      fin.waitTimelineValue == (usesTl ? 11u : 0u) && fin.signalTimeline == usesTl &&
+                      fin.signalTimelineValue == (usesTl ? 14u : 0u),
+                  "d2_plan_finishing_submit_chains_timeline");
+
+            // Guard against non-monotonic submitValue <= priorPresentValue: never emits backwards wait.
+            const PresentSubmitSync nonMono = PlanSubmitSync(mode, true, 14u, true, 14u);
+            Check(!nonMono.waitPriorTimeline && nonMono.waitTimelineValue == 0u && nonMono.signalReadyBinary,
+                  "d2_plan_non_monotonic_no_backward_wait");
+        }
+    }
+
+    // 2G. CommitReplacement validation, out-of-order Enhanced retired fence reaping,
+    //     maxDrops cap / nullptr outDroppedIds, and out-of-bounds index no-ops.
+    {
+        SwapchainRetireState s{};
+        s.BeginDeviceGeneration(3u, SwapchainSyncMode::Enhanced);
+        bool dropOld = false;
+        uint64_t droppedId = 0u;
+
+        // Invalid CommitReplacement inputs rejected without mutating state.
+        Check(!s.CommitReplacement(0u, 3u, dropOld, droppedId) && s.swapchainGeneration == 0u,
+              "d2_commit_zero_id_rejected");
+        Check(!s.CommitReplacement(10u, 0u, dropOld, droppedId) && s.swapchainGeneration == 0u,
+              "d2_commit_zero_images_rejected");
+        Check(!s.CommitReplacement(10u, kSwapchainMaxImages + 1u, dropOld, droppedId) && s.swapchainGeneration == 0u,
+              "d2_commit_too_many_images_rejected");
+
+        // Build 3 retired chains (S10, S20, S30) with pending presents + active S40.
+        Check(s.CommitReplacement(10u, 3u, dropOld, droppedId) && !dropOld, "d2_ooo_s10");
+        Check(s.OnAcquireSuccess(0u, true, false), "d2_ooo_acq_s10");
+        s.OnPresentResult(0u, PresentOutcome::Success, true);
+
+        Check(s.PrepareOldSwapchainId() == 10u && s.CommitReplacement(20u, 3u, dropOld, droppedId) && !dropOld,
+              "d2_ooo_s20");
+        Check(s.OnAcquireSuccess(1u, true, false), "d2_ooo_acq_s20");
+        s.OnPresentResult(1u, PresentOutcome::Success, true);
+
+        Check(s.PrepareOldSwapchainId() == 20u && s.CommitReplacement(30u, 3u, dropOld, droppedId) && !dropOld,
+              "d2_ooo_s30");
+        Check(s.OnAcquireSuccess(2u, true, false), "d2_ooo_acq_s30");
+        s.OnPresentResult(2u, PresentOutcome::Success, true);
+
+        Check(s.PrepareOldSwapchainId() == 30u && s.CommitReplacement(40u, 3u, dropOld, droppedId) && !dropOld,
+              "d2_ooo_s40");
+        Check(s.retiredCount == 3u, "d2_ooo_three_retired");
+
+        // Out-of-bounds fence/remove calls are safe no-ops.
+        s.OnActivePresentFenceSignaled(kSwapchainMaxImages);
+        s.OnRetiredPresentFenceSignaled(99u, 0u);
+        s.OnRetiredPresentFenceSignaled(0u, kSwapchainMaxImages);
+        s.RemoveRetiredAt(99u);
+        Check(s.retiredCount == 3u, "d2_ooo_oob_ops_safe");
+
+        // Signal middle retired chain (index 1, id=20) first -> reaps ONLY id=20 and compacts [10, 30].
+        s.OnRetiredPresentFenceSignaled(1u, 1u);
+        uint64_t drops[4]{};
+        Check(s.ReapCompletedRetired(0u, drops, 4u) == 1u && drops[0] == 20u && s.retiredCount == 2u &&
+                  s.retired[0].chainId == 10u && s.retired[1].chainId == 30u,
+              "d2_ooo_reap_middle_compacts");
+
+        // Signal remaining two (10 and 30) and reap with maxDrops=1 cap -> both reaped, only 1 written.
+        s.OnRetiredPresentFenceSignaled(0u, 0u);
+        s.OnRetiredPresentFenceSignaled(1u, 2u);
+        uint64_t capped[2] = {0xDEADu, 0xBEEFu};
+        Check(s.ReapCompletedRetired(0u, capped, 1u) == 2u && capped[0] == 10u && capped[1] == 0xBEEFu &&
+                  s.retiredCount == 0u,
+              "d2_ooo_reap_respects_max_drops");
+
+        // OnTeardownDrain with nullptr outDroppedIds still returns count and drains cleanly.
+        Check(s.OnTeardownDrain(nullptr, 0u) == 1u && s.active.chainId == 0u, "d2_ooo_teardown_nullptr_ok");
+    }
+
+    // 2H. At retired capacity (8), an active chain WITHOUT pending presents can still be replaced immediately.
+    {
+        SwapchainRetireState s{};
+        s.BeginDeviceGeneration(1u, SwapchainSyncMode::Modern);
+        bool dropOld = false;
+        uint64_t droppedId = 0u;
+        Check(s.CommitReplacement(100u, 3u, dropOld, droppedId), "d2_cap_idle_init");
+        for (uint32_t k = 0; k < kSwapchainMaxRetired; ++k) {
+            Check(s.OnAcquireSuccess(0u, true, false), "d2_cap_idle_acq");
+            s.OnPresentResult(0u, PresentOutcome::Success, true);
+            (void)s.PrepareOldSwapchainId();
+            Check(s.CommitReplacement(101u + k, 3u, dropOld, droppedId) && !dropOld, "d2_cap_idle_fill");
+        }
+        Check(s.retiredCount == kSwapchainMaxRetired && !s.active.HasPendingPresent(), "d2_cap_idle_full_active_clean");
+        Check(s.CanBeginCreateChain(), "d2_cap_idle_allows_create_when_active_idle");
+        (void)s.PrepareOldSwapchainId();
+        Check(s.CommitReplacement(200u, 3u, dropOld, droppedId) && dropOld && droppedId == 108u &&
+                  s.retiredCount == kSwapchainMaxRetired,
+              "d2_cap_idle_drops_old_immediately");
+        // Verify retireAfter boundary: completedValue == retireAfter - 1 must NOT reap; == retireAfter reaps all 8.
+        Check(s.OnAcquireSuccess(0u, true, false), "d2_cap_idle_first_acq");
+        s.OnAcquireWaitSubmitted(50u);
+        s.OnPresentResult(0u, PresentOutcome::Success, true);
+        Check(s.OnAcquireSuccess(0u, true, false), "d2_cap_idle_reacq");
+        s.OnAcquireWaitSubmitted(55u);
+        Check(s.retireAfter == 55u && s.ReapCompletedRetired(54u, nullptr, 0u) == 0u &&
+                  s.retiredCount == kSwapchainMaxRetired,
+              "d2_cap_idle_no_reap_before_retire_after");
+        Check(s.ReapCompletedRetired(55u, nullptr, 0u) == kSwapchainMaxRetired && s.retiredCount == 0u &&
+                  s.retireAfter == 0u,
+              "d2_cap_idle_reaps_exact_at_retire_after");
+    }
+
+    // 2I. Interleaved background (non-present) submits between frames never corrupt presentValue
+    //     or prematurely retire ancestors across Classic, Modern, and Enhanced.
+    for (uint32_t m = 0; m < 3u; ++m) {
+        VkWsiHarness h{};
+        h.BeginDevice(1u, allModes[m], true);
+        Check(h.CreateOrRecreateSwapchain(3u), "d2_bg_init");
+        uint32_t img = 0;
+        Check(h.Submit(), "d2_bg_pre_acquire_compute");
+        Check(h.Acquire(img) && h.Submit() && h.Present(img), "d2_bg_frame0");
+        Check(h.Submit(), "d2_bg_post_present_compute");
+        Check(h.CreateOrRecreateSwapchain(3u), "d2_bg_recreate");
+        // 4 background submits on new chain must NOT retire S0 in Classic/Modern.
+        for (uint32_t b = 0; b < 4u; ++b) {
+            uint64_t tok = 0;
+            Check(h.Submit(false, &tok), "d2_bg_between_frames_compute");
+            h.AdvanceGpuQueueTo(tok);
+            (void)h.PollAndReap(false);
+        }
+        if (!ModeUsesPresentFences(allModes[m])) {
+            Check(h.retire.retiredCount == 1u, "d2_bg_compute_never_prematurely_retires");
+        }
+        h.TeardownDevice();
+        Check(h.vuidErrors == 0u && h.liveSwapchains == 0u && h.liveSemaphores == 0u && h.liveFences == 0u,
+              "d2_bg_zero_leaks");
     }
 }
 
@@ -775,25 +946,58 @@ void RunDimension3_Failure() {
               "d3_alloc_surflost_zero_leaks");
     }
 
-    // 3D. DeviceLost invalidates device generation & callbacks immediately.
+    // 3D. DeviceLost invalidates device generation & callbacks immediately, and drains multiple
+    //     retired + active chains cleanly on teardown with zero leaks.
     {
         VkWsiHarness h{};
         h.BeginDevice(42u, SwapchainSyncMode::Modern, true);
         Check(h.CreateOrRecreateSwapchain(3u), "d3_devlost_create");
+        // Create 2 retired chains so DeviceLost must drain active + 2 retired (3 total).
+        for (uint32_t r = 0; r < 2u; ++r) {
+            uint32_t img = 0;
+            Check(h.Acquire(img) && h.Submit() && h.Present(img), "d3_devlost_seed_present");
+            Check(h.CreateOrRecreateSwapchain(3u), "d3_devlost_seed_recreate");
+        }
+        Check(h.retire.retiredCount == 2u && h.liveSwapchains == 3u, "d3_devlost_has_retired_chains");
         const uint32_t scGen = h.retire.swapchainGeneration;
+        Check(h.retire.IsCallbackValid(42u, 0u), "d3_devlost_device_cb_valid_before");
         Check(h.retire.IsCallbackValid(42u, scGen), "d3_devlost_cb_valid_before");
+        Check(!h.retire.IsCallbackValid(42u, scGen - 1u), "d3_devlost_stale_sc_cb_rejected_before");
+        Check(!h.retire.IsCallbackValid(0u, 0u), "d3_devlost_zero_gen_cb_rejected");
         uint32_t img = 0;
         Check(h.Acquire(img) && h.Submit(), "d3_devlost_acq_sub");
         Check(!h.Present(img, PresentOutcome::DeviceLost), "d3_devlost_present");
         Check(h.retire.deviceLost && h.retire.deviceGeneration == 0u, "d3_devlost_marked");
-        Check(!h.retire.IsCallbackValid(42u, scGen), "d3_devlost_cb_rejected");
+        Check(!h.retire.IsCallbackValid(42u, 0u) && !h.retire.IsCallbackValid(42u, scGen), "d3_devlost_cb_rejected");
         Check(!h.Acquire(img) && !h.CreateOrRecreateSwapchain(3u), "d3_devlost_ops_rejected");
         h.TeardownDevice();
         Check(h.vuidErrors == 0u && h.liveSwapchains == 0u && h.liveSemaphores == 0u && h.liveFences == 0u,
               "d3_devlost_zero_leaks");
     }
 
-    // 3E. Overlapping hazard write detection & serialization (direct + 64B non-coherent atom neighbor).
+    // 3E. Pause (0x0 minimize) blocks Acquire until recreate, and direct SwapchainRetireState
+    //     OOB/duplicate acquire/present guards stay safe.
+    {
+        VkWsiHarness h{};
+        h.BeginDevice(9u, SwapchainSyncMode::Modern, true);
+        Check(h.CreateOrRecreateSwapchain(3u), "d3_pause_create");
+        h.retire.paused = true;
+        uint32_t img = 0;
+        Check(!h.Acquire(img), "d3_pause_blocks_acquire");
+        Check(h.CreateOrRecreateSwapchain(3u) && !h.retire.paused, "d3_pause_cleared_on_recreate");
+        Check(h.Acquire(img), "d3_pause_acquire_after_recreate");
+        // Duplicate acquire and OOB imageIndex rejected safely.
+        Check(!h.retire.OnAcquireSuccess(0u, true, false), "d3_dup_acquire_rejected");
+        Check(!h.retire.OnAcquireSuccess(3u, true, false), "d3_oob_acquire_rejected");
+        // OOB OnPresentResult marks obsolete and clears acquired without OOB write.
+        h.retire.OnPresentResult(kSwapchainMaxImages, PresentOutcome::Success, true);
+        Check(h.retire.obsolete && !h.retire.acquired, "d3_oob_present_marks_obsolete");
+        h.TeardownDevice();
+        Check(h.vuidErrors == 0u && h.liveSwapchains == 0u && h.liveSemaphores == 0u && h.liveFences == 0u,
+              "d3_pause_zero_leaks");
+    }
+
+    // 3F. Overlapping hazard write detection & serialization (direct + 64B non-coherent atom neighbor).
     {
         BufferSyncTracker tracker{};
         u64 ovA = 0u;

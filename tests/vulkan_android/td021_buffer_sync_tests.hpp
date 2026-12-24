@@ -275,6 +275,114 @@ inline void TrackCommandBuffer(BufferSyncTracker& tracker, const IDevice& device
 
 template <typename CheckFn>
 inline void RunTd021BufferSyncTests(AllocatorContext alloc, CheckFn check) {
+    // 0. Pure AlignRangeToAtom, RangesOverlap, and BufferSyncTracker coalescing/subsumption/overflow edge cases.
+    {
+        // AlignRangeToAtom boundaries & u64 wrap safety.
+        const ByteRange emptySz = AlignRangeToAtom(64u, 0u, 512u, 64u);
+        check(emptySz.start == 64u && emptySz.end == 64u, "td021_align_zero_size");
+        const ByteRange atLimit = AlignRangeToAtom(512u, 16u, 512u, 64u);
+        check(atLimit.start == 512u && atLimit.end == 512u, "td021_align_offset_at_limit");
+        const ByteRange pastLimit = AlignRangeToAtom(600u, 16u, 512u, 64u);
+        check(pastLimit.start == 600u && pastLimit.end == 600u, "td021_align_offset_past_limit");
+        const ByteRange atom0 = AlignRangeToAtom(13u, 17u, 512u, 0u);
+        const ByteRange atom1 = AlignRangeToAtom(13u, 17u, 512u, 1u);
+        check(atom0.start == 13u && atom0.end == 30u && atom1.start == 13u && atom1.end == 30u,
+              "td021_align_atom_0_and_1");
+        const ByteRange clampedEnd = AlignRangeToAtom(96u, 32u, 112u, 64u);
+        check(clampedEnd.start == 64u && clampedEnd.end == 112u, "td021_align_clamps_to_limit");
+        const ByteRange clampedMaxSize = AlignRangeToAtom(100u, UINT64_MAX, 112u, 64u);
+        check(clampedMaxSize.start == 64u && clampedMaxSize.end == 112u, "td021_align_max_size_no_wrap");
+        const ByteRange nearU64Max = AlignRangeToAtom(UINT64_MAX - 10u, 10u, UINT64_MAX, 64u);
+        check(nearU64Max.start == ((UINT64_MAX - 10u) / 64u) * 64u && nearU64Max.end == UINT64_MAX,
+              "td021_align_near_u64_max_no_wrap");
+
+        // RangesOverlap strict half-open interval semantics.
+        check(!RangesOverlap(0u, 0u, 0u, 64u) && !RangesOverlap(0u, 64u, 64u, 64u), "td021_overlap_empty_false");
+        check(!RangesOverlap(0u, 64u, 64u, 128u) && !RangesOverlap(64u, 128u, 0u, 64u),
+              "td021_overlap_adjacent_false");
+        check(RangesOverlap(0u, 65u, 64u, 128u) && RangesOverlap(64u, 128u, 0u, 65u), "td021_overlap_1byte_true");
+        check(RangesOverlap(0u, 128u, 32u, 64u) && RangesOverlap(32u, 64u, 0u, 128u), "td021_overlap_contained_true");
+
+        // RecordRange coalescing, exact-range promotion, subsumption, and write-flag preservation.
+        BufferSyncTracker edge{};
+        u64 ov = 0u;
+        bool ow = false;
+        // Ignored inputs: null handle, already-completed submit, offset==UINT64_MAX whole-buffer.
+        edge.RecordRange(0u, 0u, 64u, 5u, false, ov, ow, 0u);
+        edge.RecordRange(500u, 0u, 64u, 5u, false, ov, ow, 5u);
+        edge.RecordRange(500u, UINT64_MAX, 0u, 6u, false, ov, ow, 5u);
+        check(edge.count == 0u && ov == 0u, "td021_record_ignores_noop_inputs");
+
+        // Adjacent ranges on same submitValue coalesce into 1 entry and OR isWrite.
+        edge.RecordRange(500u, 0u, 64u, 10u, false, ov, ow, 0u);
+        edge.RecordRange(500u, 64u, 64u, 10u, true, ov, ow, 0u);
+        check(edge.count == 1u && edge.entries[0].start == 0u && edge.entries[0].end == 128u &&
+                  edge.entries[0].isWrite,
+              "td021_record_coalesces_adjacent_same_submit");
+
+        // Exact-range match promotes submitValue in-place without growing count.
+        edge.RecordRange(500u, 0u, 128u, 12u, false, ov, ow, 0u);
+        check(edge.count == 1u && edge.entries[0].submitValue == 12u && edge.entries[0].isWrite,
+              "td021_record_promotes_exact_range");
+
+        // Subsumption: older/smaller read inside [0, 128)@12(write) is subsumed.
+        edge.RecordRange(500u, 32u, 32u, 11u, false, ov, ow, 0u);
+        check(edge.count == 1u, "td021_record_subsumes_covered_read");
+
+        // Non-subsumption when existing is read-only and incoming is write (must preserve write hazard!).
+        edge.RecordRange(600u, 0u, 256u, 15u, false, ov, ow, 0u);
+        edge.RecordRange(600u, 64u, 64u, 15u, true, ov, ow, 0u);
+        check(edge.count == 2u && edge.entries[1].isWrite, "td021_record_coalesce_preserves_write_on_same_submit");
+        // Different submitValue: read-only [0,256)@20 must NOT subsume write [64,128)@19.
+        edge.RecordRange(700u, 0u, 256u, 20u, false, ov, ow, 0u);
+        edge.RecordRange(700u, 64u, 64u, 19u, true, ov, ow, 0u);
+        check(edge.count == 4u && edge.entries[3].isWrite, "td021_record_read_does_not_subsume_write");
+
+        // Whole-buffer sizeBytes==0 from non-zero offset protects [128, UINT64_MAX) and spares [0, 64).
+        edge.RecordRange(800u, 128u, 0u, 25u, false, ov, ow, 0u);
+        check(edge.QueryWrite(800u, 0u, 64u, 1024u, 64u, ov, ow, 0u).requiredSubmit == 0u &&
+                  edge.QueryWrite(800u, 128u, 64u, 1024u, 64u, ov, ow, 0u).requiredSubmit == 25u &&
+                  edge.QueryWrite(800u, 960u, 64u, 1024u, 64u, ov, ow, 0u).requiredSubmit == 25u,
+              "td021_record_whole_buffer_from_offset");
+
+        // QueryWrite zero-handle / zero-size safety and HasSubmissionRange check.
+        const auto qZero = edge.QueryWrite(0u, 0u, 64u, 1024u, 64u, 99u, true, 0u);
+        const auto qEmpty = edge.QueryWrite(800u, 128u, 0u, 1024u, 64u, 99u, true, 0u);
+        check(qZero.requiredSubmit == 0u && !qZero.hasOtherInFlight && qEmpty.requiredSubmit == 0u &&
+                  !qEmpty.hasOtherInFlight,
+              "td021_query_zero_handle_or_size_noop");
+        check(edge.HasSubmissionRange(800u, 25u) && !edge.HasSubmissionRange(800u, 26u), "td021_has_submission_range");
+
+        // Auto-prune recovers capacity before spilling to overflowSubmit when completedValue advances.
+        BufferSyncTracker pruneRec{};
+        u64 prOv = 0u;
+        bool prOw = false;
+        for (u32 i = 0; i < BufferSyncTracker::kMaxRanges; ++i) {
+            pruneRec.RecordRange(900u, static_cast<u64>(i) * 256u, 64u, 1u, false, prOv, prOw, 0u);
+        }
+        check(pruneRec.count == BufferSyncTracker::kMaxRanges && prOv == 0u, "td021_autoprune_filled_256");
+        // Advance completedValue to 1 and record submit 2: auto-prunes all 256 stale entries, zero spill!
+        pruneRec.RecordRange(900u, 0u, 64u, 2u, true, prOv, prOw, 1u);
+        check(pruneRec.count == 1u && prOv == 0u && !prOw && pruneRec.HasActiveInFlight(900u, prOv, 1u),
+              "td021_autoprune_prevents_unnecessary_overflow");
+
+        // Overflow write propagation & completion clearing.
+        BufferSyncTracker ovWr{};
+        u64 owSub = 0u;
+        bool owFlag = false;
+        for (u32 i = 0; i < BufferSyncTracker::kMaxRanges + 4u; ++i) {
+            ovWr.RecordRange(901u, static_cast<u64>(i) * 256u, 64u, 30u, (i >= BufferSyncTracker::kMaxRanges), owSub,
+                             owFlag, 0u);
+        }
+        const auto qOv = ovWr.QueryWrite(901u, 1000000u, 64u, 2000000u, 64u, owSub, owFlag, 0u);
+        check(owSub == 30u && owFlag && qOv.requiredSubmit == 30u && qOv.hasOtherInFlight && qOv.hasOtherGpuWrite &&
+                  ovWr.HasActiveInFlight(901u, owSub, 29u),
+              "td021_overflow_write_propagated");
+        const auto qOvDone = ovWr.QueryWrite(901u, 1000000u, 64u, 2000000u, 64u, owSub, owFlag, 30u);
+        check(qOvDone.requiredSubmit == 0u && !qOvDone.hasOtherInFlight && !ovWr.HasActiveInFlight(901u, owSub, 30u),
+              "td021_overflow_clears_when_completed");
+    }
+
     // 1. Real RHI CommandEncoder -> CommandBuffer::UsageSummary() extraction.
     DeviceDesc devDesc{};
     devDesc.backend = BackendType::Null;
@@ -532,6 +640,86 @@ inline void RunTd021BufferSyncTests(AllocatorContext alloc, CheckFn check) {
                                    mrMetas[1].overflowWrite, completed)
                       .requiredSubmit == 0u,
               "td021_mr_disjoint_range128_zero_wait");
+
+        // 10b. Whole-buffer BindGroup binding (UINT64_MAX size from 256B-aligned offset) +
+        //      explicit GPU write Barrier tracking.
+        {
+            BindGroupEntry wbEntries[2]{};
+            wbEntries[0].binding = 0u;
+            wbEntries[0].resource = BindGroupResource::FromBuffer(bufA, 256u, UINT64_MAX);
+            wbEntries[1].binding = 1u;
+            wbEntries[1].resource = BindGroupResource::FromBuffer(bufC, 0u, 64u);
+            BindGroupDesc wbDesc{};
+            wbDesc.layout = bglRes.Value();
+            wbDesc.entries = Span<const BindGroupEntry>(wbEntries, 2u);
+            auto wbRes = dev.CreateBindGroup(wbDesc);
+            check(wbRes.IsOk(), "td021_wb_bg_create");
+            if (wbRes.IsOk()) {
+                CommandEncoder encWb;
+                check(encWb.Initialize(dev, alloc).IsOk(), "td021_wb_enc_init");
+                Barrier wrBarrier{};
+                wrBarrier.kind = ResourceKind::Buffer;
+                wrBarrier.handle = bufC.value;
+                wrBarrier.bufferOffset = 256u;
+                wrBarrier.bufferSize = 64u;
+                wrBarrier.srcStageMask = PipelineStage::Transfer;
+                wrBarrier.srcAccessMask = AccessFlags::TransferRead;
+                wrBarrier.dstStageMask = PipelineStage::Transfer;
+                wrBarrier.dstAccessMask = AccessFlags::TransferWrite;
+                wrBarrier.oldLayout = ResourceLayout::General;
+                wrBarrier.newLayout = ResourceLayout::General;
+                check(encWb.RecordBarriers(Span<const Barrier>(&wrBarrier, 1u)).IsOk(),
+                      "td021_wb_record_write_barrier");
+
+                RenderPassColorAttachment colorAtt2{};
+                colorAtt2.view = rtvRes.Value();
+                colorAtt2.loadOp = LoadOp::Clear;
+                colorAtt2.storeOp = StoreOp::Store;
+                RenderPassDesc rp2{};
+                rp2.colorAttachments = Span<const RenderPassColorAttachment>(&colorAtt2, 1u);
+                check(encWb.BeginRenderPass(rp2).IsOk(), "td021_wb_begin_rp");
+                check(encWb.SetBindGroup(0u, wbRes.Value()).IsOk(), "td021_wb_set_bg");
+                check(encWb.EndRenderPass().IsOk(), "td021_wb_end_rp");
+                auto cbWbRes = encWb.Finish();
+                check(cbWbRes.IsOk(), "td021_wb_finish");
+                if (cbWbRes.IsOk()) {
+                    auto tokWbRes = dev.Submit(cbWbRes.Value());
+                    check(tokWbRes.IsOk(), "td021_wb_submit");
+                    if (tokWbRes.IsOk()) {
+                        const u64 subWb = tokWbRes.Value().value;
+
+                        BufferSyncTracker wbTracker{};
+                        TrackedBufferMeta wbMetas[2]{{bufA.value, 0u, false, {}}, {bufC.value, 0u, false, {}}};
+                        TrackCommandBuffer(wbTracker, dev, cbWbRes.Value(), subWb, completed, wbMetas, 2u);
+
+                        // bufA bound from offset 256 with UINT64_MAX size -> [0, 64) and [128, 192) wait-free,
+                        // [256, 320) and [960, 1024) wait on subWb!
+                        check(wbTracker.QueryWrite(bufA.value, 0u, 64u, 1024u, 64u, wbMetas[0].overflowSubmit,
+                                                   wbMetas[0].overflowWrite, completed)
+                                      .requiredSubmit == 0u,
+                              "td021_wb_prefix_before_offset_zero_wait");
+                        check(wbTracker.QueryWrite(bufA.value, 256u, 64u, 1024u, 64u, wbMetas[0].overflowSubmit,
+                                                   wbMetas[0].overflowWrite, completed)
+                                      .requiredSubmit == subWb,
+                              "td021_wb_start_waits_whole_range");
+                        check(wbTracker.QueryWrite(bufA.value, 960u, 64u, 1024u, 64u, wbMetas[0].overflowSubmit,
+                                                   wbMetas[0].overflowWrite, completed)
+                                      .requiredSubmit == subWb,
+                              "td021_wb_tail_waits_whole_range");
+                        // bufC write barrier at [256, 320) marks hasOtherGpuWrite for disjoint query [512, 576).
+                        const auto qCDisjoint =
+                            wbTracker.QueryWrite(bufC.value, 512u, 64u, 1024u, 64u, wbMetas[1].overflowSubmit,
+                                                 wbMetas[1].overflowWrite, completed);
+                        check(qCDisjoint.requiredSubmit == 0u && qCDisjoint.hasOtherInFlight &&
+                                  qCDisjoint.hasOtherGpuWrite,
+                              "td021_wb_write_barrier_flags_gpu_write");
+
+                        dev.CompleteSubmissionsUpTo(subWb);
+                    }
+                }
+                (void)dev.DestroyBindGroup(wbRes.Value());
+            }
+        }
 
         dev.CompleteSubmissionsUpTo(subMr);
         (void)dev.DestroyTextureView(rtvRes.Value());
@@ -1073,7 +1261,7 @@ inline void RunTd021BufferSyncTests(AllocatorContext alloc, CheckFn check) {
         }
         imgTracker.CommitSubmission();
 
-        // (f) Strict negative guard: barrier validation MUST NOT be relaxed!
+        // (f) Strict negative guards: barrier validation MUST NOT be relaxed!
         //     A mismatched CopyDst -> ShaderReadOnly with TopOfPipe/None (pre-fix broken barrier)
         //     against a ShaderReadOnly physical image MUST still fail with ErrorCode::InvalidState.
         Barrier badBarrier{};
@@ -1088,6 +1276,45 @@ inline void RunTd021BufferSyncTests(AllocatorContext alloc, CheckFn check) {
         const Result<void> negRes = vkAtlas.ApplyBarrier(badBarrier);
         check(negRes.IsErr() && negRes.Code() == ErrorCode::InvalidState,
               "vk_img_barrier_negative_top_of_pipe_still_rejected");
+
+        // RepeatedUploadRead must NOT trigger for non-sampledUpload images (e.g., offscreen RT),
+        // external swapchain images, or invalid images.
+        Barrier validRepeatShape = badBarrier;
+        validRepeatShape.srcStageMask = PipelineStage::Transfer;
+        validRepeatShape.srcAccessMask = AccessFlags::TransferWrite;
+        check(vkRt.ApplyBarrier(validRepeatShape).Code() == ErrorCode::InvalidState,
+              "vk_img_barrier_negative_non_sampled_upload_rt_rejected");
+        VkImageTrackMirror vkExt = vkAtlas;
+        vkExt.external = true;
+        check(vkExt.ApplyBarrier(validRepeatShape).Code() == ErrorCode::InvalidState,
+              "vk_img_barrier_negative_external_no_repeat_bypass");
+        VkImageTrackMirror vkInvalid = vkAtlas;
+        vkInvalid.valid = false;
+        check(vkInvalid.ApplyBarrier(validRepeatShape).Code() == ErrorCode::InvalidState,
+              "vk_img_barrier_negative_invalid_no_repeat_bypass");
+
+        // Reject transition to Undefined, non-external transition to Present, and non-0/non-1 subresource ranges.
+        Barrier toUndef{};
+        toUndef.kind = ResourceKind::Texture;
+        toUndef.handle = atlasTex.value;
+        toUndef.oldLayout = ResourceLayout::ShaderReadOnly;
+        toUndef.newLayout = ResourceLayout::Undefined;
+        check(vkAtlas.ApplyBarrier(toUndef).Code() == ErrorCode::InvalidState,
+              "vk_img_barrier_negative_to_undefined_rejected");
+        Barrier toPresent = toUndef;
+        toPresent.newLayout = ResourceLayout::Present;
+        check(vkAtlas.ApplyBarrier(toPresent).Code() == ErrorCode::InvalidState,
+              "vk_img_barrier_negative_non_external_present_rejected");
+        Barrier badMip = toUndef;
+        badMip.newLayout = ResourceLayout::CopyDst;
+        badMip.baseMipLevel = 1u;
+        check(vkAtlas.ApplyBarrier(badMip).Code() == ErrorCode::InvalidState,
+              "vk_img_barrier_negative_nonzero_mip_rejected");
+        Barrier badLayerCount = toUndef;
+        badLayerCount.newLayout = ResourceLayout::CopyDst;
+        badLayerCount.layerCount = 2u;
+        check(vkAtlas.ApplyBarrier(badLayerCount).Code() == ErrorCode::InvalidState,
+              "vk_img_barrier_negative_multilayer_rejected");
 
         (void)dev.DestroyTexture(rtTex);
         (void)dev.DestroyTexture(atlasTex);
