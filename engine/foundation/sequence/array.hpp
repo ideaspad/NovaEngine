@@ -140,6 +140,15 @@ inline void RollbackRelocatedElement(T* source, T* candidate) noexcept {
         ArrayRelocator<T>::Destroy(source);
         ::new (static_cast<void*>(source)) T(std::move(*candidate));
         ArrayRelocator<T>::Destroy(candidate);
+    } else if constexpr (kMovedByRelocator && std::is_move_assignable_v<T>) {
+        // Move-only types whose move assignment is not marked noexcept were still moved out of
+        // source during relocation; restore them rather than discarding candidate and losing state.
+        *source = std::move(*candidate);
+        ArrayRelocator<T>::Destroy(candidate);
+    } else if constexpr (kMovedByRelocator && std::is_move_constructible_v<T>) {
+        ArrayRelocator<T>::Destroy(source);
+        ::new (static_cast<void*>(source)) T(std::move(*candidate));
+        ArrayRelocator<T>::Destroy(candidate);
     } else {
         (void)source;
         ArrayRelocator<T>::Destroy(candidate);
