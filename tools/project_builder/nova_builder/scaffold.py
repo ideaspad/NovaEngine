@@ -186,8 +186,26 @@ def _render_starter_2d_das(project_name: str) -> str:
     return f"""options gen2
 require nova_runtime2d
 
-// {project_name} - Starter 2D game rules (movement, companion badge, score, VFX, i18n).
+// {project_name} - Starter 2D game rules (movement, companion badge, score, wave, themes, VFX, i18n).
 // Runs identically under Web Interpreter and Nano AOT static delivery profiles.
+// @nova.policy strict_backward
+// @nova.field id=1 name=score aliases=points
+// @nova.field id=2 name=wave aliases=stage
+// @nova.field id=3 name=alive
+// @nova.field id=4 name=theme_index aliases=theme
+// @nova.field id=5 name=burst_count
+
+def theme_name_for_index(idx : int64) : string {{
+    let slot = int(idx % 4l)
+    if (slot == 1) {{
+        return "dark"
+    }} elif (slot == 2) {{
+        return "high_contrast"
+    }} elif (slot == 3) {{
+        return "default"
+    }}
+    return "nova-dark"
+}}
 
 [export]
 def on_reset(var world : Runtime2DWorldCtx) {{
@@ -195,6 +213,8 @@ def on_reset(var world : Runtime2DWorldCtx) {{
     write_field_i64(world, typeGuid, 1ul, 0l)    // score
     write_field_i64(world, typeGuid, 2ul, 1l)    // wave
     write_field_bool(world, typeGuid, 3ul, true) // alive
+    write_field_i64(world, typeGuid, 4ul, 0l)    // theme_index (0=nova-dark, 1=dark, 2=high_contrast, 3=default)
+    write_field_i64(world, typeGuid, 5ul, 0l)    // burst_count
 
     // Spawn player avatar (UUID 1:1) and orbiting companion beacon (UUID 1:2).
     queue_spawn_entity(world, 1ul, 1ul, 0ul, 0ul, 1u, 1u, 320.0f, 192.0f, 0.0f, 1.0f, 1.0f, 32.0f, 32.0f, 100)
@@ -210,11 +230,14 @@ def on_reset(var world : Runtime2DWorldCtx) {{
 
     stage_ui_bind_text(world, "hud", "title_text", "{project_name}")
     stage_ui_bind_text(world, "hud", "level_text", "1")
+    stage_ui_bind_i32(world, "hud", "wave_text", 1)
     stage_ui_bind_i32(world, "hud", "score_text", 0)
     stage_ui_bind_text(world, "hud", "status_text", "READY")
-    stage_ui_bind_text(world, "hud", "action_label", "Pulse")
+    stage_ui_bind_text(world, "hud", "action_label", "Burst")
+    stage_ui_bind_text(world, "hud", "theme_label", "Theme")
     stage_ui_bind_text(world, "hud", "locale_label", "Lang")
     stage_ui_bind_text(world, "hud", "restart_label", "Reset")
+    stage_ui_bind_text(world, "hud", "toast_text", "Ready - nova-dark")
 }}
 
 [export]
@@ -227,34 +250,53 @@ def on_step(var world : Runtime2DWorldCtx) {{
     let my = read_action_y(world, 1ul)
     let rng = next_random_u32(world)
 
+    var heroX = 320.0f
+    var heroY = 192.0f
     let heroIdx = find_entity_index_by_uuid(world, 1ul, 1ul)
     if (heroIdx >= 0) {{
-        let nx = entity_local_x(world, uint(heroIdx)) + mx * 180.0f * dt
-        let ny = entity_local_y(world, uint(heroIdx)) + my * 180.0f * dt
+        heroX = entity_local_x(world, uint(heroIdx)) + mx * 180.0f * dt
+        heroY = entity_local_y(world, uint(heroIdx)) + my * 180.0f * dt
         let rot = entity_local_rotation(world, uint(heroIdx)) + 1.25f * dt
-        queue_set_local_transform_by_uuid(world, 1ul, 1ul, nx, ny, rot, 1.0f, 1.0f)
+        queue_set_local_transform_by_uuid(world, 1ul, 1ul, heroX, heroY, rot, 1.0f, 1.0f)
         queue_set_entity_props_by_uuid(world, 1ul, 1ul, 1u, 1u, mx * 180.0f, my * 180.0f,
                                        32.0f, 32.0f, entity_hp(world, uint(heroIdx)),
                                        int64(tick), int64(rng & 0xFFFFu), 0l, 0l)
-        stage_camera_request(world, nx, ny, 1.0f, 0.0f, true, false, false, false)
+        stage_camera_request(world, heroX, heroY, 1.0f, 0.0f, true, false, false, false)
     }}
 
     var score = read_field_i64(world, typeGuid, 1ul, 0l)
+    var wave = read_field_i64(world, typeGuid, 2ul, 1l)
+    var themeIdx = read_field_i64(world, typeGuid, 4ul, 0l)
+    var burstCount = read_field_i64(world, typeGuid, 5ul, 0l)
     let evCount = ui_action_event_count(world)
     for (i in range(int(evCount))) {{
         let name = ui_action_event_name(world, uint(i))
         if (name == "ui_action") {{
             score += 10l
-            stage_vfx_event(world, 0ul, 1ul, 1ul, 320.0f, 192.0f, 0.0f, -1.0f, 10u, 0xFFFDE047u, 1.0f)
+            burstCount += 1l
+            wave = 1l + (score / 50l)
+            stage_vfx_event(world, 0ul, 1ul, 1ul, heroX, heroY, 0.0f, -1.0f, 12u, 0xFFFDE047u, 1.0f)
+            stage_ui_bind_text(world, "hud", "toast_text", "Spark burst!")
+        }} elif (name == "ui_theme_toggle") {{
+            themeIdx = (themeIdx + 1l) % 4l
+            let nextTheme = theme_name_for_index(themeIdx)
+            stage_ui_bind_text(world, "hud", "theme_label", nextTheme)
+            stage_ui_bind_text(world, "hud", "toast_text", "Theme: " + nextTheme)
         }} elif (name == "ui_locale") {{
             let cur = active_locale_tag(world)
-            stage_locale_switch(world, cur == "en" ? "zh-CN" : "en")
+            let nextLoc = cur == "en" ? "zh-CN" : "en"
+            stage_locale_switch(world, nextLoc)
+            stage_ui_bind_text(world, "hud", "toast_text", "Locale: " + nextLoc)
         }} elif (name == "ui_restart") {{
             request_restart(world)
         }}
     }}
     write_field_i64(world, typeGuid, 1ul, score)
+    write_field_i64(world, typeGuid, 2ul, wave)
+    write_field_i64(world, typeGuid, 4ul, themeIdx)
+    write_field_i64(world, typeGuid, 5ul, burstCount)
     stage_ui_bind_i32(world, "hud", "score_text", int(score))
+    stage_ui_bind_i32(world, "hud", "wave_text", int(wave))
 }}
 """
 
@@ -269,20 +311,50 @@ def _render_hud_rml(project_name: str, *, include_theme_tokens_link: bool) -> st
 <body class="theme-nova-dark" data-model="hud">
     <div id="hud_bar">
         <div id="hud_title">{{{{ title_text }}}}</div>
-        <div id="hud_level">{{{{ level_text }}}}</div>
-        <div id="hud_score">{{{{ score_text }}}}</div>
+        <div id="hud_wave">Wave {{{{ wave_text }}}}</div>
+        <div id="hud_score">Score {{{{ score_text }}}}</div>
         <div id="hud_status">{{{{ status_text }}}}</div>
         <button id="action_btn" data-event-click="ui_action(1)">{{{{ action_label }}}}</button>
+        <button id="theme_btn" data-event-click="ui_theme_toggle(1)">{{{{ theme_label }}}}</button>
         <button id="locale_btn" data-event-click="ui_locale(1)">{{{{ locale_label }}}}</button>
         <button id="restart_btn" data-event-click="ui_restart(1)">{{{{ restart_label }}}}</button>
     </div>
+    <div id="hud_toast" class="toast-banner">{{{{ toast_text }}}}</div>
 </body>
 </rml>
 """
 
 
 def _render_theme_tokens_rcss() -> str:
-    return """/* NovaEngine RCSS Theme Tokens (nova-dark / nova-light) */
+    return """/* NovaEngine RCSS Theme Tokens (default / dark / nova-dark / high_contrast / nova-light) */
+body.theme-default {
+    --nova-bg: #f8fafc;
+    --nova-surface: #e8eef7;
+    --nova-border: #94a3b8;
+    --nova-text: #0f172a;
+    --nova-text-muted: #334155;
+    --nova-accent: #1d4ed8;
+    --nova-accent-secondary: #0f766e;
+    --nova-highlight: #b45309;
+    --nova-danger: #b91c1c;
+    --nova-toast-bg: #e2e8f0;
+    --nova-font-size-md: 16px;
+}
+
+body.theme-dark {
+    --nova-bg: #0e1116;
+    --nova-surface: #181e28;
+    --nova-border: #303a4c;
+    --nova-text: #f3f6fa;
+    --nova-text-muted: #9aa7ba;
+    --nova-accent: #3b82f6;
+    --nova-accent-secondary: #14b8a6;
+    --nova-highlight: #facc15;
+    --nova-danger: #ef4444;
+    --nova-toast-bg: #1e293b;
+    --nova-font-size-md: 16px;
+}
+
 body.theme-nova-dark {
     --nova-bg: #0b1220;
     --nova-surface: #101c2e;
@@ -293,7 +365,22 @@ body.theme-nova-dark {
     --nova-accent-secondary: #0d9488;
     --nova-highlight: #fde047;
     --nova-danger: #dc2626;
+    --nova-toast-bg: #172554;
     --nova-font-size-md: 16px;
+}
+
+body.theme-high-contrast {
+    --nova-bg: #000000;
+    --nova-surface: #000000;
+    --nova-border: #ffffff;
+    --nova-text: #ffffff;
+    --nova-text-muted: #ffee00;
+    --nova-accent: #00ffff;
+    --nova-accent-secondary: #00ff00;
+    --nova-highlight: #ffee00;
+    --nova-danger: #ff3333;
+    --nova-toast-bg: #000000;
+    --nova-font-size-md: 18px;
 }
 
 body.theme-nova-light {
@@ -306,20 +393,95 @@ body.theme-nova-light {
     --nova-accent-secondary: #0f766e;
     --nova-highlight: #b45309;
     --nova-danger: #b91c1c;
+    --nova-toast-bg: #cbd5e1;
     --nova-font-size-md: 16px;
 }
 """
+
+
+def _render_themes_json() -> dict[str, Any]:
+    """Multi-theme token registry matching engine/runtime_2d/runtime_app_ui_assets.cpp."""
+    return {
+        "schemaVersion": 1,
+        "defaultTheme": "nova-dark",
+        "themes": [
+            {
+                "id": "default",
+                "verifyCriticalHitTargets": True,
+                "tokens": [
+                    {"name": "color.panel.bg", "kind": "color", "value": "#E8EEF7FF"},
+                    {"name": "color.surface.bg", "kind": "color", "value": "#F8FAFCFF"},
+                    {"name": "color.text.primary", "kind": "color", "value": "#0F172AFF"},
+                    {"name": "color.text.secondary", "kind": "color", "value": "#334155FF"},
+                    {"name": "color.accent", "kind": "color", "value": "#1D4ED8FF"},
+                    {"name": "color.border", "kind": "color", "value": "#94A3B8FF"},
+                    {"name": "spacing.panel", "kind": "spacing", "value": 12},
+                    {"name": "spacing.gap", "kind": "spacing", "value": 8},
+                    {"name": "font.scale.body", "kind": "fontScale", "value": 1.0},
+                    {"name": "font.scale.title", "kind": "fontScale", "value": 1.15},
+                ],
+            },
+            {
+                "id": "dark",
+                "verifyCriticalHitTargets": True,
+                "tokens": [
+                    {"name": "color.panel.bg", "kind": "color", "value": "#181E28FF"},
+                    {"name": "color.surface.bg", "kind": "color", "value": "#0E1116FF"},
+                    {"name": "color.text.primary", "kind": "color", "value": "#F3F6FAFF"},
+                    {"name": "color.text.secondary", "kind": "color", "value": "#9AA7BAFF"},
+                    {"name": "color.accent", "kind": "color", "value": "#3B82F6FF"},
+                    {"name": "color.border", "kind": "color", "value": "#303A4CFF"},
+                    {"name": "spacing.panel", "kind": "spacing", "value": 14},
+                    {"name": "spacing.gap", "kind": "spacing", "value": 8},
+                    {"name": "font.scale.body", "kind": "fontScale", "value": 1.0},
+                    {"name": "font.scale.title", "kind": "fontScale", "value": 1.15},
+                ],
+            },
+            {
+                "id": "nova-dark",
+                "verifyCriticalHitTargets": True,
+                "tokens": [
+                    {"name": "color.panel.bg", "kind": "color", "value": "#121826FF"},
+                    {"name": "color.surface.bg", "kind": "color", "value": "#0B0F19FF"},
+                    {"name": "color.text.primary", "kind": "color", "value": "#F1F5F9FF"},
+                    {"name": "color.text.secondary", "kind": "color", "value": "#94A3B8FF"},
+                    {"name": "color.accent", "kind": "color", "value": "#60A5FAFF"},
+                    {"name": "color.border", "kind": "color", "value": "#293548FF"},
+                    {"name": "spacing.panel", "kind": "spacing", "value": 14},
+                    {"name": "spacing.gap", "kind": "spacing", "value": 8},
+                    {"name": "font.scale.body", "kind": "fontScale", "value": 1.0},
+                    {"name": "font.scale.title", "kind": "fontScale", "value": 1.2},
+                ],
+            },
+            {
+                "id": "high_contrast",
+                "verifyCriticalHitTargets": True,
+                "tokens": [
+                    {"name": "color.panel.bg", "kind": "color", "value": "#000000FF"},
+                    {"name": "color.surface.bg", "kind": "color", "value": "#000000FF"},
+                    {"name": "color.text.primary", "kind": "color", "value": "#FFFFFFFF"},
+                    {"name": "color.text.secondary", "kind": "color", "value": "#FFEE00FF"},
+                    {"name": "color.accent", "kind": "color", "value": "#00FFFFFF"},
+                    {"name": "color.border", "kind": "color", "value": "#FFFFFFFF"},
+                    {"name": "spacing.panel", "kind": "spacing", "value": 18},
+                    {"name": "spacing.gap", "kind": "spacing", "value": 12},
+                    {"name": "font.scale.body", "kind": "fontScale", "value": 1.2},
+                    {"name": "font.scale.title", "kind": "fontScale", "value": 1.35},
+                ],
+            },
+        ],
+    }
 
 
 def _render_hud_rcss(*, inline_tokens: bool) -> str:
     prefix = _render_theme_tokens_rcss() + "\n" if inline_tokens else ""
     return prefix + """body {
     font-family: "Microsoft YaHei";
-    font-size: 16px;
+    font-size: var(--nova-font-size-md);
     width: 100%;
     height: 100%;
     background-color: transparent;
-    color: #f8fafc;
+    color: var(--nova-text);
 }
 
 #hud_bar {
@@ -329,9 +491,9 @@ def _render_hud_rcss(*, inline_tokens: bool) -> str:
     top: 8px;
     width: 624px;
     height: 80px;
-    background-color: #101c2e;
+    background-color: var(--nova-surface);
     border-width: 1px;
-    border-color: #1e3a5f;
+    border-color: var(--nova-border);
 }
 
 #hud_title {
@@ -339,19 +501,19 @@ def _render_hud_rcss(*, inline_tokens: bool) -> str:
     position: absolute;
     left: 12px;
     top: 8px;
-    width: 240px;
+    width: 180px;
     height: 24px;
-    color: #f8fafc;
+    color: var(--nova-text);
 }
 
-#hud_level {
+#hud_wave {
     display: block;
     position: absolute;
-    left: 256px;
+    left: 196px;
     top: 8px;
-    width: 120px;
+    width: 112px;
     height: 24px;
-    color: #a5f3fc;
+    color: var(--nova-text-muted);
 }
 
 #hud_score {
@@ -361,7 +523,7 @@ def _render_hud_rcss(*, inline_tokens: bool) -> str:
     top: 42px;
     width: 160px;
     height: 24px;
-    color: #fde047;
+    color: var(--nova-highlight);
 }
 
 #hud_status {
@@ -369,35 +531,57 @@ def _render_hud_rcss(*, inline_tokens: bool) -> str:
     position: absolute;
     left: 176px;
     top: 42px;
-    width: 196px;
+    width: 132px;
     height: 24px;
-    color: #38bdf8;
+    color: var(--nova-text-muted);
 }
 
 button {
     display: block;
     position: absolute;
     top: 16px;
-    width: 76px;
+    width: 70px;
     height: 36px;
     padding-top: 10px;
     padding-left: 6px;
-    color: #ffffff;
+    color: var(--nova-text);
+    border-width: 1px;
+    border-color: var(--nova-border);
 }
 
 #action_btn {
-    left: 382px;
-    background-color: #2563eb;
+    left: 318px;
+    background-color: var(--nova-accent);
+}
+
+#theme_btn {
+    left: 394px;
+    background-color: var(--nova-surface);
 }
 
 #locale_btn {
-    left: 464px;
-    background-color: #0d9488;
+    left: 470px;
+    background-color: var(--nova-accent-secondary);
 }
 
 #restart_btn {
     left: 546px;
-    background-color: #dc2626;
+    background-color: var(--nova-danger);
+}
+
+#hud_toast {
+    display: block;
+    position: absolute;
+    left: 160px;
+    top: 96px;
+    width: 320px;
+    height: 28px;
+    padding-top: 4px;
+    padding-left: 10px;
+    background-color: var(--nova-toast-bg);
+    border-width: 1px;
+    border-color: var(--nova-border);
+    color: var(--nova-text);
 }
 """
 
@@ -407,11 +591,16 @@ def _render_en_csv(project_name: str) -> str:
         "key,text,args,note\n"
         f"hud.title,{project_name},,HUD title\n"
         'hud.level,"Stage {level}",level:number,Current stage\n'
+        'hud.wave,"Wave {wave}",wave:number,Current wave\n'
         'hud.score,"Score: {score}",score:number,Current score\n'
         "hud.status.ready,READY,,Ready state\n"
-        "hud.btn.action,Pulse,,Primary action button\n"
+        "hud.btn.action,Burst,,Trigger spark burst\n"
+        "hud.btn.theme,Theme,,Cycle active UI theme\n"
         "hud.btn.locale,中文,,Switch to Chinese\n"
         "hud.btn.restart,Reset,,Restart game\n"
+        "hud.toast.welcome,Ready,,Initial toast notification\n"
+        "hud.toast.burst,Spark burst!,,Burst triggered toast\n"
+        'hud.toast.theme_switched,"Theme: {theme}",theme:string,Theme switched toast\n'
     )
 
 
@@ -420,11 +609,16 @@ def _render_zh_cn_csv(project_name: str) -> str:
         "key,text,args,note\n"
         f"hud.title,{project_name},,HUD 标题\n"
         'hud.level,"关卡 {level}",level:number,当前关卡\n'
+        'hud.wave,"波次 {wave}",wave:number,当前波次\n'
         'hud.score,"得分: {score}",score:number,当前分数\n'
         "hud.status.ready,就绪,,就绪状态\n"
-        "hud.btn.action,脉冲,,主动作按钮\n"
+        "hud.btn.action,爆发,,触发火花爆发\n"
+        "hud.btn.theme,主题,,切换界面主题\n"
         "hud.btn.locale,EN,,切换到英文\n"
         "hud.btn.restart,重置,,重新开始\n"
+        "hud.toast.welcome,就绪,,初始提示条\n"
+        "hud.toast.burst,火花爆发!,,触发特效提示\n"
+        'hud.toast.theme_switched,"主题: {theme}",theme:string,主题切换提示\n'
     )
 
 
@@ -442,7 +636,43 @@ def _render_locale_graph() -> dict[str, Any]:
     }
 
 
-def _render_schema2_vfx_effect() -> dict[str, Any]:
+def _render_schema2_vfx_effect(*, multi_node: bool = False) -> dict[str, Any]:
+    if not multi_node:
+        return {
+            "schema": 2,
+            "assetGuid": "ab00000000000010",
+            "clock": "visual",
+            "stepHz": 120,
+            "seed": 424242,
+            "mode": "auto",
+            "recovery": "continuous",
+            "emitters": [
+                {
+                    "emitterId": 10,
+                    "space": "local",
+                    "maxParticles": 16,
+                    "bursts": [
+                        {"time": 0, "count": 8},
+                    ],
+                    "lifetime": 0.6,
+                    "size": [12, 12],
+                    "angularVelocity": 2.0,
+                    "alpha": [
+                        [0, 0],
+                        [0.25, 1],
+                        [1, 0],
+                    ],
+                    "outputs": [
+                        {
+                            "kind": "quad",
+                            "order": 0,
+                            "material": "ab00000000000101",
+                            "texture": "ab00000000000201",
+                        }
+                    ],
+                }
+            ],
+        }
     return {
         "schema": 2,
         "assetGuid": "ab00000000000010",
@@ -454,17 +684,18 @@ def _render_schema2_vfx_effect() -> dict[str, Any]:
         "emitters": [
             {
                 "emitterId": 10,
-                "space": "local",
-                "maxParticles": 16,
+                "space": "world",
+                "maxParticles": 24,
                 "bursts": [
-                    {"time": 0, "count": 8},
+                    {"time": 0, "count": 12},
                 ],
-                "lifetime": 0.6,
+                "lifetime": 0.55,
                 "size": [12, 12],
-                "angularVelocity": 2.0,
+                "velocity": [0, -64],
+                "angularVelocity": 2.5,
                 "alpha": [
                     [0, 0],
-                    [0.25, 1],
+                    [0.2, 1],
                     [1, 0],
                 ],
                 "outputs": [
@@ -475,7 +706,32 @@ def _render_schema2_vfx_effect() -> dict[str, Any]:
                         "texture": "ab00000000000201",
                     }
                 ],
-            }
+            },
+            {
+                "emitterId": 20,
+                "space": "world",
+                "maxParticles": 32,
+                "onDeath": {
+                    "source": 10,
+                    "count": 2,
+                },
+                "lifetime": 0.75,
+                "size": [18, 18],
+                "velocity": [0, -24],
+                "alpha": [
+                    [0, 0],
+                    [0.25, 0.7],
+                    [1, 0],
+                ],
+                "outputs": [
+                    {
+                        "kind": "quad",
+                        "order": 1,
+                        "material": "ab00000000000102",
+                        "texture": "ab00000000000202",
+                    }
+                ],
+            },
         ],
     }
 
@@ -489,10 +745,10 @@ External NovaEngine 2D game project scaffolded with template `{template}` (outsi
 ## Project Layout
 
 - `nova.project.json` - Project manifest (`runtime.workerThreads`, `ui.defaultTheme`, `locales`, `runtime2d`)
-- `scripts/main.das` - Starter daScript gameplay rules (`on_reset`, `on_step`)
-- `ui/hud.rml` / `ui/hud.rcss` - Starter RmlUi HUD layout and theme-tokenized stylesheet
+- `scripts/main.das` - Starter daScript gameplay rules (`@nova.field` directives, `on_reset`, `on_step`, theme toggle, burst trigger)
+- `ui/hud.rml` / `ui/hud.rcss` / `ui/theme_tokens.rcss` / `ui/themes.json` - Starter RmlUi HUD layout, CSS variables, and multi-theme token registry (`default`, `dark`, `nova-dark`, `high_contrast`)
 - `locales/en.csv` / `locales/zh-CN.csv` / `locales/locale_graph.json` - Multi-language string tables and fallback graph
-- `vfx/spark_burst.effect.json` - Starter Schema-2 VFX effect definition
+- `vfx/spark_burst.effect.json` - Starter Schema-2 VFX effect definition (multi-node burst + smoke sub-emitter in `starter-2d`)
 
 ## Developer Workflow Commands
 
@@ -588,6 +844,7 @@ def scaffold_project(
     if is_starter:
         required_files.extend([
             "ui/theme_tokens.rcss",
+            "ui/themes.json",
             "assets/player.png",
             "assets/atlas.json",
             "data/stage_01.json",
@@ -633,12 +890,13 @@ def scaffold_project(
         "locales/en.csv": _render_en_csv(project_name),
         "locales/zh-CN.csv": _render_zh_cn_csv(project_name),
         "locales/locale_graph.json": json.dumps(_render_locale_graph(), indent=2, ensure_ascii=False) + "\n",
-        "vfx/spark_burst.effect.json": json.dumps(_render_schema2_vfx_effect(), indent=2) + "\n",
+        "vfx/spark_burst.effect.json": json.dumps(_render_schema2_vfx_effect(multi_node=is_starter), indent=2) + "\n",
         "README.md": _render_readme(valid_game_id, project_name, template, engine_root),
     }
     binary_files: dict[str, bytes] = {}
     if is_starter:
         text_files["ui/theme_tokens.rcss"] = _render_theme_tokens_rcss()
+        text_files["ui/themes.json"] = json.dumps(_render_themes_json(), indent=2, ensure_ascii=False) + "\n"
         binary_files["assets/player.png"] = _make_starter_sprite_png(16, 16)
         atlas_obj = {
             "schemaVersion": 1,

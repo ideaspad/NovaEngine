@@ -2015,10 +2015,63 @@ def _cook_runtime2d_assets(
 
     extra_data_payloads: list[tuple[str, str, bytes]] = []
     extra_ui_bytes = 0
+    ui_themes_rel: str | None = None
+    ui_cfg_raw = project_cfg.get("ui")
+    configured_default_theme = (
+        ui_cfg_raw.get("defaultTheme")
+        if isinstance(ui_cfg_raw, dict) and isinstance(ui_cfg_raw.get("defaultTheme"), str)
+        else None
+    )
+    if isinstance(ui_cfg_raw, dict) and isinstance(ui_cfg_raw.get("themesJson"), str):
+        ui_themes_rel = ui_cfg_raw["themesJson"]
+        if ui_themes_rel not in deps:
+            raise PipelineError(
+                "04_cook_assets",
+                "invalid_ui_themes",
+                f"ui.themesJson '{ui_themes_rel}' must be listed in requiredProjectFiles",
+            )
+    elif "ui/themes.json" in deps:
+        ui_themes_rel = "ui/themes.json"
+
+    if ui_themes_rel is not None:
+        theme_diags = _check_ui_themes_json(
+            ui_themes_rel,
+            read_dep_bytes(ui_themes_rel),
+            configured_default_theme=configured_default_theme,
+        )
+        theme_errs = [d for d in theme_diags if d["severity"] == "error"]
+        if theme_errs:
+            raise PipelineError(
+                "04_cook_assets",
+                "invalid_ui_themes",
+                f"Invalid UI themes registry '{ui_themes_rel}': {theme_errs[0]['message']}",
+                {"file": ui_themes_rel, "code": theme_errs[0]["code"]},
+            )
+
+    pres_catalog_effects: set[str] = set()
+    pres_cat_raw = project_cfg.get("presentationCatalog")
+    if isinstance(pres_cat_raw, dict) and isinstance(pres_cat_raw.get("assets"), list):
+        for item in pres_cat_raw["assets"]:
+            if isinstance(item, dict) and item.get("kind") == "Effect" and isinstance(item.get("path"), str):
+                pres_catalog_effects.add(item["path"])
+    standalone_vfx_effects: list[str] = []
+
     for dep_name in sorted(deps):
         low_dep = dep_name.lower()
         if low_dep.endswith(".json"):
-            extra_data_payloads.append((f"json:{dep_name}", f"content/{dep_name}", read_dep_bytes(dep_name)))
+            dep_bytes = read_dep_bytes(dep_name)
+            if low_dep.endswith(".effect.json") and dep_name not in pres_catalog_effects:
+                eff_diags = _check_vfx_schema2_effect(dep_name, dep_bytes)
+                eff_errs = [d for d in eff_diags if d["severity"] == "error"]
+                if eff_errs:
+                    raise PipelineError(
+                        "04_cook_assets",
+                        "invalid_runtime2d_assets",
+                        f"Invalid Schema-2 VFX effect '{dep_name}': {eff_errs[0]['message']}",
+                        {"file": dep_name, "code": eff_errs[0]["code"]},
+                    )
+                standalone_vfx_effects.append(dep_name)
+            extra_data_payloads.append((f"json:{dep_name}", f"content/{dep_name}", dep_bytes))
         elif low_dep.endswith((".rml", ".rcss")) and dep_name not in (rml_rel, rcss_rel):
             # UI VFS keys are exact, case-sensitive paths, bounded by UiFixedText<128>.
             if (not _web_project_path(dep_name) or not dep_name.endswith((".rml", ".rcss"))
@@ -2073,6 +2126,10 @@ def _cook_runtime2d_assets(
     }
     if atlas_rel is not None:
         r2d_meta["atlasManifestJson"] = atlas_rel
+    if ui_themes_rel is not None:
+        r2d_meta["uiThemesJson"] = ui_themes_rel
+    if standalone_vfx_effects:
+        r2d_meta["vfxEffects"] = standalone_vfx_effects
     if map_rel is not None:
         r2d_meta.update(actionMapJson=map_rel, actionMapSha256=hashes[map_rel])
     if web_script_profile == "nano-aot" and script_bytes is not None and script_rel is not None:
@@ -4005,8 +4062,254 @@ def _check_locale_csv_diagnostics(rel: str, payload: bytes) -> tuple[list[dict[s
     return diags, keys
 
 
+_BUILTIN_UI_THEMES = frozenset({"default", "dark", "nova-dark", "high_contrast"})
+_UI_THEME_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_HEX_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
+_UI_THEME_TOKEN_KINDS = frozenset({"color", "spacing", "spacingPx", "fontScale", "font_scale"})
+
+
 def _is_number(val: Any) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+def _check_ui_themes_json(
+    rel: str,
+    raw_bytes: bytes,
+    *,
+    configured_default_theme: str | None = None,
+) -> list[dict[str, Any]]:
+    """Validate a project multi-theme token file (ui/themes.json) matching runtime_app_ui_assets.cpp."""
+    diags: list[dict[str, Any]] = []
+    if not raw_bytes or len(raw_bytes) > 512 * 1024:
+        diags.append(_make_diagnostic(
+            severity="error",
+            category="manifest",
+            code="invalid_ui_themes_size",
+            file=rel,
+            line=1,
+            message=f"UI themes JSON '{rel}' must be non-empty and at most 512 KiB",
+        ))
+        return diags
+    try:
+        raw_text = raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        diags.append(_make_diagnostic(
+            severity="error",
+            category="manifest",
+            code="invalid_ui_themes_utf8",
+            file=rel,
+            line=1,
+            message=f"UI themes JSON '{rel}' is not valid UTF-8: {exc}",
+        ))
+        return diags
+    try:
+        obj = json.loads(
+            raw_text,
+            parse_constant=_reject_json_constant,
+            object_pairs_hook=_reject_duplicate_json_keys,
+        )
+    except json.JSONDecodeError as exc:
+        diags.append(_make_diagnostic(
+            severity="error",
+            category="manifest",
+            code="malformed_ui_themes_json",
+            file=rel,
+            line=exc.lineno,
+            column=exc.colno,
+            message=f"Malformed UI themes JSON: {exc.msg}",
+        ))
+        return diags
+    except ValueError as exc:
+        diags.append(_make_diagnostic(
+            severity="error",
+            category="manifest",
+            code="malformed_ui_themes_json",
+            file=rel,
+            line=1,
+            message=f"Invalid UI themes JSON: {exc}",
+        ))
+        return diags
+
+    if not isinstance(obj, dict):
+        diags.append(_make_diagnostic(
+            severity="error",
+            category="manifest",
+            code="invalid_ui_themes",
+            file=rel,
+            line=1,
+            message="UI themes JSON root must be an object",
+        ))
+        return diags
+
+    themes = obj.get("themes")
+    if not isinstance(themes, list) or not themes:
+        diags.append(_make_diagnostic(
+            severity="error",
+            category="manifest",
+            code="invalid_ui_themes_list",
+            file=rel,
+            line=_find_json_key_line(raw_text, "themes") or 1,
+            message="UI themes JSON must define a non-empty 'themes' array",
+        ))
+        return diags
+
+    declared_ids: set[str] = set()
+    for idx, entry in enumerate(themes):
+        if not isinstance(entry, dict):
+            diags.append(_make_diagnostic(
+                severity="error",
+                category="manifest",
+                code="invalid_ui_theme_entry",
+                file=rel,
+                line=_find_json_key_line(raw_text, "themes") or 1,
+                message=f"themes[{idx}] must be a JSON object",
+            ))
+            continue
+        tid = entry.get("id") if "id" in entry else entry.get("themeId")
+        if not isinstance(tid, str) or not _UI_THEME_ID_RE.fullmatch(tid) or ".." in tid:
+            diags.append(_make_diagnostic(
+                severity="error",
+                category="manifest",
+                code="invalid_ui_theme_id",
+                file=rel,
+                line=_find_json_key_line(raw_text, "id") or 1,
+                message=f"themes[{idx}].id must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,63}}$ without '..', got {tid!r}",
+            ))
+            continue
+        if tid in declared_ids:
+            diags.append(_make_diagnostic(
+                severity="error",
+                category="manifest",
+                code="duplicate_ui_theme_id",
+                file=rel,
+                line=_find_json_string_line(raw_text, tid) or 1,
+                message=f"Duplicate theme id '{tid}' in '{rel}'",
+            ))
+            continue
+        declared_ids.add(tid)
+
+        tokens = entry.get("tokens")
+        if tokens is not None:
+            if not isinstance(tokens, list):
+                diags.append(_make_diagnostic(
+                    severity="error",
+                    category="manifest",
+                    code="invalid_ui_theme_tokens",
+                    file=rel,
+                    line=_find_json_key_line(raw_text, "tokens") or 1,
+                    message=f"themes[{idx}].tokens must be an array",
+                ))
+                continue
+            for tidx, tok in enumerate(tokens):
+                if not isinstance(tok, dict):
+                    diags.append(_make_diagnostic(
+                        severity="error",
+                        category="manifest",
+                        code="invalid_ui_theme_token",
+                        file=rel,
+                        line=1,
+                        message=f"themes[{idx}].tokens[{tidx}] must be an object",
+                    ))
+                    continue
+                tname = tok.get("name")
+                if not isinstance(tname, str) or not tname or len(tname.encode("utf-8")) >= 64:
+                    diags.append(_make_diagnostic(
+                        severity="error",
+                        category="manifest",
+                        code="invalid_ui_theme_token_name",
+                        file=rel,
+                        line=1,
+                        message=f"themes[{idx}].tokens[{tidx}].name must be a non-empty string (<64 UTF-8 bytes)",
+                    ))
+                    continue
+                tkind = tok.get("kind") or tok.get("type")
+                if tkind is None:
+                    tkind = "color" if (isinstance(tok.get("value"), str) or "r" in tok) else "spacing"
+                if tkind not in _UI_THEME_TOKEN_KINDS:
+                    diags.append(_make_diagnostic(
+                        severity="error",
+                        category="manifest",
+                        code="invalid_ui_theme_token_kind",
+                        file=rel,
+                        line=_find_json_string_line(raw_text, tname) or 1,
+                        message=f"themes[{idx}].tokens[{tidx}] ({tname}) has unsupported kind {tkind!r}",
+                    ))
+                    continue
+                if tkind == "color":
+                    val = tok.get("value")
+                    if isinstance(val, str):
+                        if not _HEX_COLOR_RE.fullmatch(val):
+                            diags.append(_make_diagnostic(
+                                severity="error",
+                                category="manifest",
+                                code="invalid_ui_theme_color",
+                                file=rel,
+                                line=_find_json_string_line(raw_text, tname) or 1,
+                                message=f"themes[{idx}].tokens[{tidx}] ({tname}) color must be #RRGGBB or #RRGGBBAA, got {val!r}",
+                            ))
+                    elif all(_is_number(tok.get(c)) and 0.0 <= float(tok[c]) <= 255.0 for c in ("r", "g", "b")):
+                        if "a" in tok and not (_is_number(tok["a"]) and 0.0 <= float(tok["a"]) <= 255.0):
+                            diags.append(_make_diagnostic(
+                                severity="error",
+                                category="manifest",
+                                code="invalid_ui_theme_color",
+                                file=rel,
+                                line=_find_json_string_line(raw_text, tname) or 1,
+                                message=f"themes[{idx}].tokens[{tidx}] ({tname}) alpha channel must be in 0..255",
+                            ))
+                    else:
+                        diags.append(_make_diagnostic(
+                            severity="error",
+                            category="manifest",
+                            code="invalid_ui_theme_color",
+                            file=rel,
+                            line=_find_json_string_line(raw_text, tname) or 1,
+                            message=f"themes[{idx}].tokens[{tidx}] ({tname}) requires hex 'value' or numeric r/g/b in 0..255",
+                        ))
+                else:
+                    val = tok.get("value")
+                    if not _is_number(val):
+                        diags.append(_make_diagnostic(
+                            severity="error",
+                            category="manifest",
+                            code="invalid_ui_theme_token_value",
+                            file=rel,
+                            line=_find_json_string_line(raw_text, tname) or 1,
+                            message=f"themes[{idx}].tokens[{tidx}] ({tname}) requires a numeric 'value'",
+                        ))
+
+    known_themes = declared_ids | _BUILTIN_UI_THEMES
+    file_default = obj.get("defaultTheme")
+    if file_default is not None:
+        if not isinstance(file_default, str) or not _UI_THEME_ID_RE.fullmatch(file_default) or ".." in file_default:
+            diags.append(_make_diagnostic(
+                severity="error",
+                category="manifest",
+                code="invalid_ui_theme",
+                file=rel,
+                line=_find_json_key_line(raw_text, "defaultTheme") or 1,
+                message=f"defaultTheme in '{rel}' is invalid: {file_default!r}",
+            ))
+        elif declared_ids and file_default not in known_themes:
+            diags.append(_make_diagnostic(
+                severity="error",
+                category="manifest",
+                code="unknown_ui_default_theme",
+                file=rel,
+                line=_find_json_key_line(raw_text, "defaultTheme") or 1,
+                message=f"defaultTheme '{file_default}' is not declared in '{rel}' or built-in themes",
+            ))
+
+    if configured_default_theme and declared_ids and configured_default_theme not in known_themes:
+        diags.append(_make_diagnostic(
+            severity="error",
+            category="manifest",
+            code="unknown_ui_default_theme",
+            file=rel,
+            line=1,
+            message=f"Project ui.defaultTheme '{configured_default_theme}' is not declared in '{rel}' or built-in themes",
+        ))
+    return diags
 
 
 def _check_vfx_schema2_effect(rel: str, raw_bytes: bytes) -> list[dict[str, Any]]:
@@ -4147,6 +4450,7 @@ def _check_vfx_schema2_effect(rel: str, raw_bytes: bytes) -> list[dict[str, Any]
 
     seen_ids: set[int] = set()
     on_death_refs: list[tuple[int, int]] = []
+    parent_of: dict[int, int] = {}
     for idx, em in enumerate(emitters):
         if not isinstance(em, dict):
             diags.append(_make_diagnostic(
@@ -4223,7 +4527,10 @@ def _check_vfx_schema2_effect(rel: str, raw_bytes: bytes) -> list[dict[str, Any]
                     message=f"emitters[{idx}].onDeath must specify an integer 'source' emitterId",
                 ))
             else:
-                on_death_refs.append((idx, od["source"]))
+                src_id = od["source"]
+                on_death_refs.append((idx, src_id))
+                if type(eid) is int and eid > 0:
+                    parent_of[eid] = src_id
         outputs = em.get("outputs")
         if not isinstance(outputs, list) or not outputs:
             diags.append(_make_diagnostic(
@@ -4278,6 +4585,60 @@ def _check_vfx_schema2_effect(rel: str, raw_bytes: bytes) -> list[dict[str, Any]
                 line=_find_json_key_line(raw_text, "onDeath") or 1,
                 message=f"emitters[{idx}].onDeath.source={src_id} does not match any emitterId in this effect",
             ))
+
+    # Multi-node dependency graph checks: self-reference, cycles, and max cascade depth <= 2.
+    reported_cycles: set[tuple[int, ...]] = set()
+    for eid in sorted(parent_of):
+        src_id = parent_of[eid]
+        if src_id == eid:
+            diags.append(_make_diagnostic(
+                severity="error",
+                category="vfx",
+                code="self_reference",
+                file=rel,
+                line=_find_json_key_line(raw_text, "onDeath") or 1,
+                message=f"emitterId {eid} cannot reference itself in onDeath.source",
+            ))
+            continue
+        if src_id not in seen_ids:
+            continue
+        chain: list[int] = [eid]
+        seen_pos: dict[int, int] = {eid: 0}
+        cur_id = eid
+        while cur_id in parent_of:
+            nxt = parent_of[cur_id]
+            if nxt == cur_id or nxt not in seen_ids:
+                break
+            if nxt in seen_pos:
+                cycle_slice = chain[seen_pos[nxt]:] + [nxt]
+                ring = cycle_slice[:-1]
+                min_i = ring.index(min(ring))
+                canon = tuple(ring[min_i:] + ring[:min_i])
+                if canon not in reported_cycles:
+                    reported_cycles.add(canon)
+                    diags.append(_make_diagnostic(
+                        severity="error",
+                        category="vfx",
+                        code="dependency_cycle",
+                        file=rel,
+                        line=_find_json_key_line(raw_text, "onDeath") or 1,
+                        message=f"onDeath dependency cycle detected: {' -> '.join(str(x) for x in cycle_slice)}",
+                    ))
+                break
+            seen_pos[nxt] = len(chain)
+            chain.append(nxt)
+            cur_id = nxt
+        else:
+            depth = len(chain) - 1
+            if depth > 2:
+                diags.append(_make_diagnostic(
+                    severity="error",
+                    category="vfx",
+                    code="cascade_depth_exceeded",
+                    file=rel,
+                    line=_find_json_key_line(raw_text, "onDeath") or 1,
+                    message=f"emitterId {eid} cascade depth {depth} exceeds NEF1 limit 2",
+                ))
     return diags
 
 
@@ -4996,6 +5357,36 @@ def run_project_check(
                 line=1,
                 message=f"UI RCSS stylesheet '{rcss_rel}' is not valid UTF-8: {exc}",
             ))
+
+    # Validate optional multi-theme token file (ui.themesJson or ui/themes.json).
+    ui_cfg_obj = project_cfg.get("ui")
+    configured_theme = (
+        ui_cfg_obj.get("defaultTheme")
+        if isinstance(ui_cfg_obj, dict) and isinstance(ui_cfg_obj.get("defaultTheme"), str)
+        else None
+    )
+    themes_rel: str | None = None
+    if isinstance(ui_cfg_obj, dict) and "themesJson" in ui_cfg_obj and ui_cfg_obj["themesJson"] is not None:
+        raw_t = ui_cfg_obj["themesJson"]
+        if not isinstance(raw_t, str) or raw_t not in validated_deps:
+            diagnostics.append(_make_diagnostic(
+                severity="error",
+                category="manifest",
+                code="missing_ui_themes",
+                file="nova.project.json",
+                line=_find_json_key_line(raw_cfg_text, "themesJson") or 1,
+                message=f"ui.themesJson '{raw_t}' must be listed in requiredProjectFiles and exist on disk",
+            ))
+        else:
+            themes_rel = raw_t
+    elif "ui/themes.json" in validated_deps:
+        themes_rel = "ui/themes.json"
+    if themes_rel is not None:
+        diagnostics.extend(_check_ui_themes_json(
+            themes_rel,
+            validated_deps[themes_rel].read_bytes(),
+            configured_default_theme=configured_theme,
+        ))
 
     # ---- 3. Script Syntax & Entry Check ----
     try:
