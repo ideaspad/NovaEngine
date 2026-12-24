@@ -2,31 +2,69 @@
 // use this ABI. This experiment is not a sandbox for untrusted remote code.
 #include "../restore/restore_host_module.hpp"
 #include "nova_embedded_builtin_das.h"
+#include <limits.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
 namespace {
 using namespace nova::restore_probe;
 using namespace nova::restore_probe::detail;
+
+constexpr size_t kMaxSourceBytes = 16384u;
+
 struct World {
     das::ModuleGroup modules;
     das::ProgramPtr program;
     das::Context* context = nullptr;
     das::SimFunction* entry = nullptr;
     HostState state{};
-    char source[16385]{};
-    ~World() { delete context; }
+    char source[kMaxSourceBytes + 1u]{};
+
+    World() = default;
+    World(const World&) = delete;
+    World& operator=(const World&) = delete;
+    World(World&&) = delete;
+    World& operator=(World&&) = delete;
+
+    ~World() {
+        delete context;
+        context = nullptr;
+        entry = nullptr;
+    }
 
     bool Compile(const char* text) {
-        const size_t len = strlen(text);
-        if (!len || len >= sizeof(source)) {
+        if (!text || kNovaBuiltinDasLen == 0u) {
             return false;
         }
-        memcpy(source, text, len + 1);
+        const size_t len = strnlen(text, kMaxSourceBytes + 1u);
+        if (len == 0u || len > kMaxSourceBytes || len > size_t(UINT32_MAX)) {
+            return false;
+        }
+        if (context) {
+            delete context;
+            context = nullptr;
+        }
+        entry = nullptr;
+        program = nullptr;
+        memcpy(source, text, len);
+        source[len] = '\0';
+
         auto files = das::make_smart<das::FsFileAccess>();
-        files->setFileInfo("./daslib/builtin.das", das::FileInfoPtr(new das::TextFileInfo(
-            reinterpret_cast<const char*>(kNovaBuiltinDasBytes), kNovaBuiltinDasLen, false)));
-        files->setFileInfo("play.das", das::FileInfoPtr(new das::TextFileInfo(source, uint32_t(len), false)));
+        if (!files) {
+            return false;
+        }
+        files->setFileInfo(
+            "./daslib/builtin.das",
+            das::FileInfoPtr(new das::TextFileInfo(
+                reinterpret_cast<const char*>(kNovaBuiltinDasBytes),
+                kNovaBuiltinDasLen,
+                false)));
+        files->setFileInfo(
+            "play.das",
+            das::FileInfoPtr(new das::TextFileInfo(source, uint32_t(len), false)));
+
         das::CodeOfPolicies policy;
         policy.no_unsafe = true;
         policy.no_global_variables = true;
@@ -35,6 +73,7 @@ struct World {
         policy.max_heap_allocated = 4194304;
         policy.max_string_heap_allocated = 524288;
         policy.version_2_syntax = true;
+
         das::TextWriter log;
         program = das::compileDaScript("play.das", files, log, modules, policy);
         if (!program || program->failed()) {
@@ -43,46 +82,68 @@ struct World {
                     fprintf(stderr, "compile: %s\n", e.what.c_str());
                 }
             }
+            program = nullptr;
             return false;
         }
         context = new das::Context(program->getContextStackSize());
         if (!das::simulateProgram(program, *context, log)) {
+            delete context;
+            context = nullptr;
+            program = nullptr;
             return false;
         }
         entry = context->findFunction("step_host_a");
-        return entry != nullptr;
+        if (!entry) {
+            delete context;
+            context = nullptr;
+            program = nullptr;
+            return false;
+        }
+        return true;
     }
 };
-World* world;
-bool initialized;
+
+World* world = nullptr;
+bool initialized = false;
 } // namespace
 
 extern "C" int source_load(const char* text) {
+    if (!text) {
+        return nova::script_probe::kScriptCompileFailed;
+    }
     World* candidate = nullptr;
-    const auto events = g_events;
+    const auto prevEvents = g_events;
+    const auto prevBindings = g_bindings;
     try {
         if (!initialized) {
             g_bindings = {&DefaultScoreEventSink, &g_events};
+            if (ValidateBindings(g_bindings) != kOk) {
+                g_bindings = prevBindings;
+                return kMissingBinding;
+            }
             das::setDasRoot(".");
             NEED_MODULE(Module_BuiltIn);
             NEED_FUSION;
             NEED_MODULE(Module_NovaHost);
             das::Module::Initialize();
             initialized = true;
+        } else {
+            g_bindings = {&DefaultScoreEventSink, &g_events};
         }
         candidate = new World;
         if (candidate->Compile(text)) {
             delete world;
             world = candidate;
             g_events = {};
-            return 0;
+            return kOk;
         }
     } catch (...) {
         fprintf(stderr, "source load failed\n");
     }
     delete candidate;
-    g_events = events;
-    return -11;
+    g_events = prevEvents;
+    g_bindings = prevBindings;
+    return nova::script_probe::kScriptCompileFailed;
 }
 
 extern "C" int nova_reset() {
@@ -91,7 +152,7 @@ extern "C" int nova_reset() {
     }
     world->state = {};
     g_events = {};
-    return 0;
+    return kOk;
 }
 
 extern "C" int nova_read(int field) {
@@ -99,38 +160,50 @@ extern "C" int nova_read(int field) {
         return kNotReady;
     }
     const auto& s = world->state;
-    const int fields[] = {s.tick, s.score, s.x, s.y, s.actionSeq, s.events, s.reserved};
-    return field >= 0 && field <= 6 ? fields[field] : kUnknownField;
+    const int32_t fields[] = {s.tick, s.score, s.x, s.y, s.actionSeq, s.events, s.reserved};
+    constexpr int kFieldCount = int(sizeof(fields) / sizeof(fields[0]));
+    return (field >= 0 && field < kFieldCount) ? int(fields[field]) : kUnknownField;
 }
 
 extern "C" int nova_step(int tick, int clicks) {
-    if (!world) {
+    if (!world || !world->context || !world->entry) {
         return kNotReady;
     }
-    if (tick != world->state.tick + 1) {
+    if (world->state.tick < 0 || world->state.tick == INT32_MAX || tick != world->state.tick + 1) {
         return kBadTick;
     }
-    if (tick > 3600 || clicks < 0 || clicks > 32) {
+    if (tick > nova::script_probe::kMaxTicks || clicks < 0 || clicks > nova::script_probe::kMaxClicksPerTick) {
         return kLimit;
     }
     auto next = world->state;
     const auto prev = g_events;
     try {
-        vec4f args[] = {das::cast<HostState*>::from(&next), das::cast<int>::from(tick), das::cast<int>::from(clicks)};
+        vec4f args[] = {
+            das::cast<HostState*>::from(&next),
+            das::cast<int>::from(tick),
+            das::cast<int>::from(clicks),
+        };
         const int rc = das::cast<int>::to(world->context->evalWithCatch(world->entry, args));
-        if (!world->context->getException() && !rc && next.tick == tick && next.events == g_events.count - prev.count) {
+        const int64_t eventDelta = int64_t(g_events.count) - int64_t(prev.count);
+        if (!world->context->getException() && rc == 0 && next.tick == tick &&
+            g_events.count >= prev.count && eventDelta == int64_t(next.events)) {
             world->state = next;
-            return 0;
+            return kOk;
         }
     } catch (...) {
         fprintf(stderr, "tick failed\n");
     }
-    world->context->restart();
+    try {
+        world->context->restart();
+    } catch (...) {
+        fprintf(stderr, "context restart failed\n");
+    }
     g_events = prev;
     return kScriptPanic;
 }
 
-extern "C" int nova_event_count() { return g_events.count; }
+extern "C" int nova_event_count() { return int(g_events.count); }
+
 extern "C" int nova_shutdown() {
     delete world;
     world = nullptr;
@@ -138,5 +211,7 @@ extern "C" int nova_shutdown() {
         das::Module::Shutdown();
         initialized = false;
     }
-    return 0;
+    g_events = {};
+    g_bindings = {};
+    return kOk;
 }
