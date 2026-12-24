@@ -8,6 +8,13 @@ Error FailDisplay(ErrorCode code, StringView message) noexcept {
     return {code, "PAL.DisplayMetrics", message};
 }
 
+constexpr bool IsValidDisplayOrientation(DisplayOrientation orientation) noexcept {
+    return orientation == DisplayOrientation::Unknown || orientation == DisplayOrientation::Portrait ||
+           orientation == DisplayOrientation::PortraitUpsideDown ||
+           orientation == DisplayOrientation::LandscapeLeft ||
+           orientation == DisplayOrientation::LandscapeRight;
+}
+
 float NormalizeZero(float value) noexcept {
     return value == 0.0f ? 0.0f : value;
 }
@@ -20,6 +27,9 @@ Result<DisplayMetricsSnapshot> ValidateDisplayMetrics(const DisplayMetricsSnapsh
     }
     if (!isfinite(candidate.dpiScale) || candidate.dpiScale <= 0.0f) {
         return FailDisplay(ErrorCode::InvalidArgument, "dpiScale must be finite and positive");
+    }
+    if (!IsValidDisplayOrientation(candidate.orientation)) {
+        return FailDisplay(ErrorCode::InvalidArgument, "invalid display orientation");
     }
 
     const float top = candidate.safeArea.top;
@@ -60,6 +70,12 @@ Result<DisplayMetricsSnapshot> ValidateDisplayMetrics(const DisplayMetricsSnapsh
     sanitized.safeArea.left = NormalizeZero(left);
     sanitized.safeArea.right = NormalizeZero(right);
     sanitized.metricsGeneration = 0u;
+
+    const float safeW = sanitized.SafeViewportWidth();
+    const float safeH = sanitized.SafeViewportHeight();
+    if (!isfinite(safeW) || !isfinite(safeH) || safeW <= 0.0f || safeH <= 0.0f) {
+        return FailDisplay(ErrorCode::InvalidArgument, "safe-area insets leave non-positive safe viewport");
+    }
 
     if (!hasPhysW && !hasPhysH) {
         const double roundedW = floor(scaledW + 0.5);
