@@ -816,20 +816,25 @@ Result<SpineEventVfxDispatchSummary> DispatchSpineEventSamplesToVfx(
         stagedTargetCount = 0u;
     };
 
-    auto findTarget = [&](uint64_t vfxInstanceId) noexcept -> LiveVfxMultiNodeInstance* {
+    auto findTarget = [&](uint64_t vfxInstanceId, uint32_t expectedPlayGeneration,
+                          bool& outStaleGeneration) noexcept -> LiveVfxMultiNodeInstance* {
+        outStaleGeneration = false;
         for (size_t i = 0u; i < vfxTargets.Size(); ++i) {
             LiveVfxMultiNodeInstance* cand = vfxTargets[i];
-            if (cand != nullptr && cand->IsInitialized() && cand->InstanceId() == vfxInstanceId) {
-                return cand;
+            if (cand == nullptr || !cand->IsInitialized() || cand->InstanceId() != vfxInstanceId) {
+                continue;
             }
+            if (expectedPlayGeneration != 0u && cand->PlayGeneration() != expectedPlayGeneration) {
+                outStaleGeneration = true;
+                continue;
+            }
+            outStaleGeneration = false;
+            return cand;
         }
         return nullptr;
     };
 
     const Span<const SpineEventVfxTriggerRule> rules = table.Rules();
-    FixedArray<bool, kMaxSpineVfxDedupEntries> eventProcessed{};
-    const size_t trackableEvents =
-        events.Size() < kMaxSpineVfxDedupEntries ? events.Size() : static_cast<size_t>(kMaxSpineVfxDedupEntries);
 
     // Phase 1: Validate & stage all burst + tint overrides transactionally (all-or-nothing).
     for (size_t ei = 0u; ei < events.Size(); ++ei) {
@@ -837,11 +842,28 @@ Result<SpineEventVfxDispatchSummary> DispatchSpineEventSamplesToVfx(
         if (ev.eventName.IsEmpty()) {
             continue;
         }
-        if (ev.advanceSeq != 0u &&
-            table.WasEventDispatched(ev.spineInstanceId, ev.advanceSeq, ev.playbackId, ev.trackIndex, ev.loopIndex,
-                                     ev.sourceOrder)) {
-            ++summary.duplicateEventsSkipped;
-            continue;
+        if (ev.advanceSeq != 0u) {
+            bool isDuplicate =
+                table.WasEventDispatched(ev.spineInstanceId, ev.advanceSeq, ev.playbackId, ev.trackIndex, ev.loopIndex,
+                                         ev.sourceOrder);
+            if (!isDuplicate) {
+                for (size_t prev = 0u; prev < ei; ++prev) {
+                    const SpineEventVfxSample& pev = events[prev];
+                    if (pev.eventName.IsEmpty()) {
+                        continue;
+                    }
+                    if (pev.spineInstanceId == ev.spineInstanceId && pev.advanceSeq == ev.advanceSeq &&
+                        pev.playbackId == ev.playbackId && pev.trackIndex == ev.trackIndex &&
+                        pev.loopIndex == ev.loopIndex && pev.sourceOrder == ev.sourceOrder) {
+                        isDuplicate = true;
+                        break;
+                    }
+                }
+            }
+            if (isDuplicate) {
+                ++summary.duplicateEventsSkipped;
+                continue;
+            }
         }
 
         uint32_t matchedForEvent = 0u;
@@ -853,9 +875,15 @@ Result<SpineEventVfxDispatchSummary> DispatchSpineEventSamplesToVfx(
             ++matchedForEvent;
             ++summary.matchedRules;
 
-            LiveVfxMultiNodeInstance* target = findTarget(rule.vfxInstanceId);
+            bool staleGeneration = false;
+            LiveVfxMultiNodeInstance* target =
+                findTarget(rule.vfxInstanceId, rule.expectedPlayGeneration, staleGeneration);
             if (target == nullptr) {
-                ++summary.inactiveTargetsSkipped;
+                if (staleGeneration) {
+                    ++summary.staleGenerationSkipped;
+                } else {
+                    ++summary.inactiveTargetsSkipped;
+                }
                 continue;
             }
             if (rule.emitterIndex != UINT32_MAX && rule.emitterIndex >= target->NodeCount()) {
@@ -894,9 +922,6 @@ Result<SpineEventVfxDispatchSummary> DispatchSpineEventSamplesToVfx(
         if (matchedForEvent == 0u) {
             ++summary.unmatchedEvents;
         }
-        if (ei < trackableEvents) {
-            eventProcessed[ei] = true;
-        }
     }
 
     // Phase 2: Commit staged overrides on all touched VFX targets.
@@ -911,11 +936,11 @@ Result<SpineEventVfxDispatchSummary> DispatchSpineEventSamplesToVfx(
     }
 
     // Phase 3: Record dispatched event keys so redraw/replay of identical step events emits 0 duplicate bursts.
-    for (size_t ei = 0u; ei < trackableEvents; ++ei) {
-        if (!eventProcessed[ei]) {
+    for (size_t ei = 0u; ei < events.Size(); ++ei) {
+        const SpineEventVfxSample& ev = events[ei];
+        if (ev.eventName.IsEmpty() || ev.advanceSeq == 0u) {
             continue;
         }
-        const SpineEventVfxSample& ev = events[ei];
         table.RecordEventDispatched(ev.spineInstanceId, ev.advanceSeq, ev.playbackId, ev.trackIndex, ev.loopIndex,
                                     ev.sourceOrder);
     }

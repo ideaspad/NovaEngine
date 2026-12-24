@@ -516,6 +516,7 @@ void VfxSystem::SetActiveWorld(uint64_t worldKey, bool destroyPreviousWorldEffec
                 for (size_t e = 0u; e < slot.emitters.Size(); ++e) {
                     slot.emitters.Data()[e].ribbon.Clear();
                     slot.emitters.Data()[e].buffer.ClearParticles();
+                    slot.emitters.Data()[e].burstStyles.Clear();
                     slot.emitters.Data()[e].cachedBounds = EmitterBounds2D{};
                 }
                 if (destroyPreviousWorldEffects) {
@@ -1097,6 +1098,7 @@ uint32_t VfxSystem::ReconcileReplayInstances(uint64_t worldKey, Span<const uint6
             if (clearDisappearedParticlesAndTrails) {
                 for (size_t e = 0u; e < slot.emitters.Size(); ++e) {
                     slot.emitters.Data()[e].buffer.ClearParticles();
+                    slot.emitters.Data()[e].burstStyles.Clear();
                     slot.emitters.Data()[e].ribbon.Clear();
                     slot.emitters.Data()[e].cachedBounds = EmitterBounds2D{};
                 }
@@ -1362,6 +1364,7 @@ Result<void> VfxSystem::StopEffect(EffectInstanceHandle handle, bool clearPartic
     if (clearParticlesAndTrails) {
         for (size_t e = 0u; e < slot->emitters.Size(); ++e) {
             slot->emitters.Data()[e].buffer.ClearParticles();
+            slot->emitters.Data()[e].burstStyles.Clear();
             slot->emitters.Data()[e].ribbon.Clear();
             slot->emitters.Data()[e].cachedBounds = EmitterBounds2D{};
         }
@@ -1524,10 +1527,11 @@ void VfxSystem::StepRibbonTrail(const EffectInstanceSlot& slot, EmitterRuntime& 
     bool shouldAppend = trail.points.IsEmpty();
     if (!shouldAppend) {
         const RibbonTrailPoint& newest = trail.points.Data()[trail.points.Size() - 1u];
-        const float dx = anchor.x - newest.position.x;
-        const float dy = anchor.y - newest.position.y;
-        const float distSq = dx * dx + dy * dy;
-        const float minDistSq = cfg.minVertexDistance * cfg.minVertexDistance;
+        const double dx = static_cast<double>(anchor.x) - static_cast<double>(newest.position.x);
+        const double dy = static_cast<double>(anchor.y) - static_cast<double>(newest.position.y);
+        const double distSq = dx * dx + dy * dy;
+        const double minDistSq =
+            static_cast<double>(cfg.minVertexDistance) * static_cast<double>(cfg.minVertexDistance);
         shouldAppend = (distSq >= minDistSq);
     }
     if (shouldAppend) {
@@ -1749,6 +1753,27 @@ Result<void> VfxSystem::ValidateStepPreconditions(uint32_t remainingSteps, float
             }
 
             const EmitterDesc& d = rt.compiled.desc;
+            if (!IsFiniteFloat(d.gravity.x * dt) || !IsFiniteFloat(d.gravity.y * dt) ||
+                !IsFiniteFloat(d.gravity.z * dt) || (d.drag > 0.0f && !IsFiniteFloat(d.drag * dt))) {
+                return Result<void>::Failure(
+                    MakeSystemError(ErrorCode::Overflow, "VFX.System", "emitter gravity or drag step overflow",
+                                    static_cast<uint32_t>(i)));
+            }
+            if (d.ribbon.enabled) {
+                if (!IsFiniteFloat(d.ribbon.widthStart * slot.overrides.uniformScale) ||
+                    !IsFiniteFloat(d.ribbon.widthEnd * slot.overrides.uniformScale)) {
+                    return Result<void>::Failure(
+                        MakeSystemError(ErrorCode::Overflow, "VFX.System", "ribbon trail width overflow",
+                                        static_cast<uint32_t>(i)));
+                }
+                for (size_t rp = 0u; rp < rt.ribbon.points.Size(); ++rp) {
+                    if (!IsFiniteFloat(rt.ribbon.points.Data()[rp].age + dt)) {
+                        return Result<void>::Failure(
+                            MakeSystemError(ErrorCode::Overflow, "VFX.System", "ribbon trail point age overflow",
+                                            static_cast<uint32_t>(rp)));
+                    }
+                }
+            }
             const ParticleBufferSoA& buf = rt.buffer;
             uint32_t dyingCount = 0u;
             if (buf.HasAttr(Attr_Age) && buf.HasAttr(Attr_Lifetime)) {
@@ -2605,9 +2630,14 @@ Result<void> VfxSystem::ApplyFixedStepBurst(const FixedStepBurst& burst) noexcep
         return MakeSystemError(ErrorCode::Overflow, "VFX.System", "burst counter overflow");
     }
     // Each authored size key must remain representable for the entire lifetime.
+    const float combinedBurstScale = slot->overrides.uniformScale * burst.scale;
+    if (!IsFiniteFloat(combinedBurstScale)) {
+        return MakeSystemError(ErrorCode::Overflow, "VFX.System", "combined burst scale overflow");
+    }
     for (uint32_t i = 0; i < desc.sizeOverLife.keyCount; ++i) {
         const auto size = desc.sizeOverLife.keys[i].size;
-        if (!IsFiniteFloat(size.x * burst.scale) || !IsFiniteFloat(size.y * burst.scale)) {
+        if (!IsFiniteFloat(size.x * burst.scale) || !IsFiniteFloat(size.y * burst.scale) ||
+            !IsFiniteFloat(size.x * combinedBurstScale) || !IsFiniteFloat(size.y * combinedBurstScale)) {
             return MakeSystemError(ErrorCode::Overflow, "VFX.System", "burst curve overflow");
         }
     }
@@ -2784,6 +2814,7 @@ Result<void> VfxSystem::PrepareFixedStepWithBursts(uint64_t targetTick, float fi
     if (step.IsOk() && !bursts.IsEmpty()) CollectActivePoolBytes(m_lastStepCost);
     SwapLiveAndStaged();
     if (step.IsErr()) {
+        DiscardPreparedStep();
         return reject(step.GetError());
     }
 

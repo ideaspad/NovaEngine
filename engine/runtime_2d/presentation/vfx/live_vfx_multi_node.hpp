@@ -573,13 +573,14 @@ public:
             return Error{ErrorCode::InvalidArgument, StringView("LiveVfx.MultiNode"),
                          StringView("invalid explicit burst request"), 0u};
         }
-        EnsureStagedInitialized();
         const uint32_t resolvedNode = targetNodeRow < m_nodeCount ? targetNodeRow : 0u;
-        if (burstCount > UINT32_MAX - m_stagedOverrides.pendingBurstCount ||
-            burstCount > UINT32_MAX - m_stagedOverrides.perNodePendingBurstCount[resolvedNode]) {
+        const OverrideBundle& base = m_hasStagedOverrides ? m_stagedOverrides : m_committedOverrides;
+        if (burstCount > UINT32_MAX - base.pendingBurstCount ||
+            burstCount > UINT32_MAX - base.perNodePendingBurstCount[resolvedNode]) {
             return Error{ErrorCode::Overflow, StringView("LiveVfx.MultiNode"),
                          StringView("explicit burst count overflow"), 0u};
         }
+        EnsureStagedInitialized();
         m_stagedOverrides.pendingBurstCount += burstCount;
         m_stagedOverrides.perNodePendingBurstCount[resolvedNode] += burstCount;
         m_stagedOverrides.burstNodeRow = targetNodeRow;
@@ -860,6 +861,10 @@ public:
         if (steps == 0u) {
             // Strict zero-step no-op: preserves prepared frame, bursts, RNG, and GPU step.
             return Result<void>::Success();
+        }
+        if (static_cast<uint64_t>(steps) > UINT64_MAX - m_committedStep) {
+            return Error{ErrorCode::Overflow, StringView("LiveVfx.MultiNode"),
+                         StringView("committedStep overflow"), 0u};
         }
         const float dtStep = 1.0f / static_cast<float>(m_clock.stepHz > 0u ? m_clock.stepHz : 60u);
 
@@ -1876,26 +1881,55 @@ private:
             ++i;
         }
 
+        auto spawnBatchBounded = [&](uint32_t nr, uint64_t requested) noexcept {
+            const uint32_t avail = m_dynamicCapacity > static_cast<uint32_t>(m_dynamicParticles.Size())
+                                       ? (m_dynamicCapacity - static_cast<uint32_t>(m_dynamicParticles.Size()))
+                                       : 0u;
+            const uint32_t toSpawn =
+                requested < static_cast<uint64_t>(avail) ? static_cast<uint32_t>(requested) : avail;
+            const uint64_t excess = requested - static_cast<uint64_t>(toSpawn);
+            for (uint32_t k = 0u; k < toSpawn; ++k) {
+                SpawnDynamicParticle(nr);
+            }
+            if (excess > 0u) {
+                m_dynamicDroppedSpawns =
+                    (excess > UINT64_MAX - m_dynamicDroppedSpawns) ? UINT64_MAX : (m_dynamicDroppedSpawns + excess);
+            }
+        };
+
         // 2. Continuous rate emission scaled by committed emissionRateScale.
         if (m_emitting && m_committedOverrides.emissionRateScale > 0.0f) {
             for (uint32_t nr = 0u; nr < m_nodeCount; ++nr) {
                 const float rate = m_nodeConfigs[nr].extraSpawnRatePerSec;
                 if (!(rate > 0.0f)) continue;
-                m_nodeRateAccum[nr] +=
-                    static_cast<double>(rate) * static_cast<double>(m_committedOverrides.emissionRateScale) *
-                    static_cast<double>(dtStep);
-                const uint32_t emitCount = static_cast<uint32_t>(floor(m_nodeRateAccum[nr] + 1e-9));
+                const double inc = static_cast<double>(rate) *
+                                   static_cast<double>(m_committedOverrides.emissionRateScale) *
+                                   static_cast<double>(dtStep);
+                if (!isfinite(inc) || !(inc > 0.0)) continue;
+                const double acc = m_nodeRateAccum[nr] + inc;
+                if (!isfinite(acc)) {
+                    m_nodeRateAccum[nr] = 0.0;
+                    spawnBatchBounded(nr, UINT64_MAX);
+                    continue;
+                }
+                constexpr double kMaxExactU64 = 18446744073709551616.0;
+                const double floored = floor(acc + 1e-9);
+                uint64_t emitCount = 0u;
+                if (!isfinite(floored) || floored >= kMaxExactU64) {
+                    emitCount = UINT64_MAX;
+                    m_nodeRateAccum[nr] = 0.0;
+                } else {
+                    emitCount = static_cast<uint64_t>(floored);
+                    const double rem = acc - floored;
+                    m_nodeRateAccum[nr] = (rem > 0.0 && rem < 1.0) ? rem : 0.0;
+                }
                 if (emitCount > 0u) {
-                    m_nodeRateAccum[nr] -= static_cast<double>(emitCount);
-                    if (m_nodeRateAccum[nr] < 0.0) m_nodeRateAccum[nr] = 0.0;
-                    for (uint32_t k = 0u; k < emitCount; ++k) {
-                        SpawnDynamicParticle(nr);
-                    }
+                    spawnBatchBounded(nr, emitCount);
                 }
             }
         }
 
-        // 3. Explicit committed burst trigger (consumed once per step).
+        // 3. Explicit committed burst trigger (consumed once per step; stopped instances drop without spawning).
         if (m_committedOverrides.pendingBurstCount > 0u) {
             uint32_t spawnedFromPerNode = 0u;
             for (uint32_t nr = 0u; nr < m_nodeCount && nr < vfx::kNef1MaxNodes; ++nr) {
@@ -1905,17 +1939,15 @@ private:
                 }
                 m_committedOverrides.perNodePendingBurstCount[nr] = 0u;
                 spawnedFromPerNode += count;
-                for (uint32_t k = 0u; k < count; ++k) {
-                    SpawnDynamicParticle(nr);
+                if (m_emitting) {
+                    spawnBatchBounded(nr, count);
                 }
             }
-            if (spawnedFromPerNode < m_committedOverrides.pendingBurstCount) {
+            if (m_emitting && spawnedFromPerNode < m_committedOverrides.pendingBurstCount) {
                 const uint32_t rem = m_committedOverrides.pendingBurstCount - spawnedFromPerNode;
                 const uint32_t targetNode =
                     m_committedOverrides.burstNodeRow < m_nodeCount ? m_committedOverrides.burstNodeRow : 0u;
-                for (uint32_t k = 0u; k < rem; ++k) {
-                    SpawnDynamicParticle(targetNode);
-                }
+                spawnBatchBounded(targetNode, rem);
             }
             m_committedOverrides.pendingBurstCount = 0u;
         }
@@ -1976,12 +2008,20 @@ private:
             const double dy = static_cast<double>(next.y) - prev.y;
             const double length = hypot(dx, dy);
             const double halfWidth = 0.5 * static_cast<double>(pts[i].width) * static_cast<double>(uScale);
+            if (!isfinite(halfWidth) || !isfinite(length)) {
+                return Error{ErrorCode::Overflow, StringView("LiveVfx.MultiNode"),
+                             StringView("non-finite trail geometry"), nodeRow};
+            }
             const float nx = static_cast<float>(length > 0.0 ? -dy * halfWidth / length : 0.0);
             const float ny = static_cast<float>(length > 0.0 ? dx * halfWidth / length : halfWidth);
             for (uint32_t side = 0u; side < 2u; ++side) {
                 render::Vertex2D v{};
                 v.x = cur.x + (side == 0u ? nx : -nx);
                 v.y = cur.y + (side == 0u ? ny : -ny);
+                if (!isfinite(v.x) || !isfinite(v.y)) {
+                    return Error{ErrorCode::Overflow, StringView("LiveVfx.MultiNode"),
+                                 StringView("non-finite trail vertex position"), nodeRow};
+                }
                 v.u = static_cast<float>(i) / static_cast<float>(count - 1u);
                 v.v = static_cast<float>(side);
                 v.colorRGBA = tintRgba;
@@ -2255,6 +2295,7 @@ struct SpineEventVfxTriggerRule {
     uint32_t burstCount = 0u;
     uint32_t tintOverride = 0u; // 0 => preserve existing tint; non-zero => RGBA8 tint override.
     uint32_t emitterIndex = UINT32_MAX; // UINT32_MAX => default/all emitters.
+    uint32_t expectedPlayGeneration = 0u; // 0 => match any active play generation; non-zero => require exact match.
 
     [[nodiscard]] bool SetEventName(StringView name) noexcept { return eventName.TryAssign(name); }
 
@@ -2281,6 +2322,7 @@ struct SpineEventVfxDispatchSummary {
     uint32_t duplicateEventsSkipped = 0u;
     uint32_t unmatchedEvents = 0u;
     uint32_t inactiveTargetsSkipped = 0u;
+    uint32_t staleGenerationSkipped = 0u;
     bool skippedZeroStepRedraw = false;
 };
 
@@ -2291,7 +2333,8 @@ public:
     SpineEventVfxTriggerTable() noexcept = default;
 
     [[nodiscard]] Result<void> SetRule(StringView eventName, uint64_t vfxInstanceId, uint32_t burstCount,
-                                       uint32_t tintOverride = 0u, uint32_t emitterIndex = UINT32_MAX) noexcept {
+                                       uint32_t tintOverride = 0u, uint32_t emitterIndex = UINT32_MAX,
+                                       uint32_t expectedPlayGeneration = 0u) noexcept {
         SpineVfxBoundedName bounded{};
         if (!bounded.TryAssign(eventName) || vfxInstanceId == 0u || burstCount == 0u) {
             return Error{ErrorCode::InvalidArgument, StringView("LiveVfx.SpineEvent"),
@@ -2302,6 +2345,7 @@ public:
                 m_rules[i].emitterIndex == emitterIndex) {
                 m_rules[i].burstCount = burstCount;
                 m_rules[i].tintOverride = tintOverride;
+                m_rules[i].expectedPlayGeneration = expectedPlayGeneration;
                 return Result<void>::Success();
             }
         }
@@ -2315,12 +2359,24 @@ public:
         dst.burstCount = burstCount;
         dst.tintOverride = tintOverride;
         dst.emitterIndex = emitterIndex;
+        dst.expectedPlayGeneration = expectedPlayGeneration;
         return Result<void>::Success();
+    }
+
+    [[nodiscard]] Result<void> SetRule(StringView eventName, const LiveVfxMultiNodeInstance& target,
+                                       uint32_t burstCount, uint32_t tintOverride = 0u,
+                                       uint32_t emitterIndex = UINT32_MAX) noexcept {
+        if (!target.IsInitialized() || target.PlayGeneration() == 0u) {
+            return Error{ErrorCode::InvalidArgument, StringView("LiveVfx.SpineEvent"),
+                         StringView("target LiveVfxMultiNodeInstance is uninitialized"), 0u};
+        }
+        return SetRule(eventName, target.InstanceId(), burstCount, tintOverride, emitterIndex,
+                       target.PlayGeneration());
     }
 
     [[nodiscard]] Result<void> AddRule(const SpineEventVfxTriggerRule& rule) noexcept {
         return SetRule(rule.eventName.View(), rule.vfxInstanceId, rule.burstCount, rule.tintOverride,
-                       rule.emitterIndex);
+                       rule.emitterIndex, rule.expectedPlayGeneration);
     }
 
     [[nodiscard]] bool RemoveRule(StringView eventName, uint64_t vfxInstanceId,
@@ -2341,14 +2397,15 @@ public:
         return false;
     }
 
-    uint32_t RemoveRulesForVfx(uint64_t vfxInstanceId) noexcept {
+    uint32_t RemoveRulesForVfx(uint64_t vfxInstanceId, uint32_t expectedPlayGeneration = 0u) noexcept {
         if (vfxInstanceId == 0u) {
             return 0u;
         }
         uint32_t kept = 0u;
         uint32_t removed = 0u;
         for (uint32_t i = 0u; i < m_ruleCount; ++i) {
-            if (m_rules[i].vfxInstanceId == vfxInstanceId) {
+            if (m_rules[i].vfxInstanceId == vfxInstanceId &&
+                (expectedPlayGeneration == 0u || m_rules[i].expectedPlayGeneration == expectedPlayGeneration)) {
                 ++removed;
                 continue;
             }
