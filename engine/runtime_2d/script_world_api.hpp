@@ -172,6 +172,13 @@ struct ScriptEntitySnapshot {
     int32_t hp = 100;
     int64_t custom[4]{};
     bool alive = false;
+    bool active = true;
+    uint32_t layerMask = 1u;
+    bool hasWorldAabb = false;
+    double aabbMinX = 0.0;
+    double aabbMinY = 0.0;
+    double aabbMaxX = 0.0;
+    double aabbMaxY = 0.0;
 };
 
 struct ScriptSpawnEntityDesc {
@@ -795,7 +802,7 @@ inline constexpr size_t kScriptPresentationCmdWireBytes = 104u;
         case ScriptUnifiedOpCode::PresOrderInsertAtSlot:
             if (!ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, false)) return badArg(1u);
             if (!ValidateBatchLocalRef(cmd.secondaryLocalRef, createdLocalCount, false)) return badArg(2u);
-            if (cmd.keyA == 0u || cmd.targetLocalRef == cmd.secondaryLocalRef) return badArg(3u);
+            if (cmd.keyA == 0u || cmd.keyA > UINT32_MAX || cmd.targetLocalRef == cmd.secondaryLocalRef) return badArg(3u);
             break;
         case ScriptUnifiedOpCode::PresEffectPlay:
             // All effects MUST use non-zero AssetGUID and strictly positive finite scale.
@@ -808,19 +815,60 @@ inline constexpr size_t kScriptPresentationCmdWireBytes = 104u;
             if (!ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, false)) return badArg(1u);
             if (cmd.u32A == 0u || !ValidatePositiveFinite(cmd.f2)) return badArg(2u);
             break;
-        case ScriptUnifiedOpCode::PresSpinePlayTrack:
-            if (!ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, false)) return badArg(1u);
-            if (cmd.keyB == 0u || !ValidateNonNegativeFinite(cmd.f2)) return badArg(2u);
+        case ScriptUnifiedOpCode::PresSpinePlayTrack: {
+            const bool hasExplicitUuid = (cmd.uuidHigh != 0u || cmd.uuidLow != 0u);
+            if (hasExplicitUuid ? (cmd.targetLocalRef != 0u)
+                                : !ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, false)) {
+                return badArg(1u);
+            }
+            if (cmd.keyB == 0u || cmd.keyB > UINT32_MAX || cmd.keyA != 0u || cmd.u32A >= 16u ||
+                (cmd.flags & static_cast<uint16_t>(~3u)) != 0u || !ValidateNonNegativeFinite(cmd.f2)) {
+                return badArg(2u);
+            }
             break;
-        case ScriptUnifiedOpCode::PresSpineSetSkin:
-        case ScriptUnifiedOpCode::PresSpineBindSocket:
-            if (!ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, false)) return badArg(1u);
-            if (cmd.keyA == 0u && cmd.keyB == 0u) return badArg(2u);
+        }
+        case ScriptUnifiedOpCode::PresSpineSetSkin: {
+            const bool hasExplicitUuid = (cmd.uuidHigh != 0u || cmd.uuidLow != 0u);
+            if (hasExplicitUuid ? (cmd.targetLocalRef != 0u)
+                                : !ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, false)) {
+                return badArg(1u);
+            }
+            if (cmd.flags == 0u) {
+                if (cmd.keyB == 0u || cmd.keyB > UINT32_MAX || cmd.keyA != 0u) return badArg(2u);
+            } else if (cmd.flags <= 4u) {
+                const uint32_t layers[4] = {
+                    static_cast<uint32_t>(cmd.keyB & UINT64_C(0xFFFFFFFF)),
+                    static_cast<uint32_t>((cmd.keyB >> 32u) & UINT64_C(0xFFFFFFFF)),
+                    static_cast<uint32_t>(cmd.keyA & UINT64_C(0xFFFFFFFF)),
+                    static_cast<uint32_t>((cmd.keyA >> 32u) & UINT64_C(0xFFFFFFFF)),
+                };
+                for (uint32_t l = 0u; l < 4u; ++l) {
+                    if (l < cmd.flags && layers[l] == 0u) return badArg(2u);
+                    if (l >= cmd.flags && layers[l] != 0u) return badArg(2u);
+                }
+            } else {
+                return badArg(2u);
+            }
             break;
-        case ScriptUnifiedOpCode::PresSpineSplitSlot:
-            if (!ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, false)) return badArg(1u);
-            if (cmd.keyA == 0u) return badArg(2u);
+        }
+        case ScriptUnifiedOpCode::PresSpineBindSocket: {
+            const bool hasExplicitUuid = (cmd.uuidHigh != 0u || cmd.uuidLow != 0u);
+            if (hasExplicitUuid ? (cmd.targetLocalRef != 0u)
+                                : !ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, false)) {
+                return badArg(1u);
+            }
+            if (cmd.keyA == 0u || cmd.keyA > UINT32_MAX || cmd.keyB != 0u) return badArg(2u);
             break;
+        }
+        case ScriptUnifiedOpCode::PresSpineSplitSlot: {
+            const bool hasExplicitUuid = (cmd.uuidHigh != 0u || cmd.uuidLow != 0u);
+            if (hasExplicitUuid ? (cmd.targetLocalRef != 0u)
+                                : !ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, false)) {
+                return badArg(1u);
+            }
+            if (cmd.keyA == 0u || cmd.keyA > UINT32_MAX || cmd.keyB != 0u) return badArg(2u);
+            break;
+        }
         case ScriptUnifiedOpCode::PresTimeSetRate:
             // Forbid rewriting SimulationFixed or MonotonicWall clock domains from presentation scripts.
             if (cmd.u32A <= static_cast<uint32_t>(ClockDomain::SimulationFixed) ||
@@ -987,6 +1035,84 @@ inline constexpr size_t kScriptPresentationCmdWireBytes = 104u;
             break;
         default:
             return badArg(0u);
+    }
+    return FirstError{};
+}
+
+// CORE-08: Script Spine ergonomics payloads (mix rule table, animation event VFX binding,
+// and frame animation event readback; pure Foundation, zero STL).
+struct ScriptSpineMixRuleCmd {
+    ScriptEntityUuid actorUuid{};
+    uint32_t targetLocalRef = 0u;
+    uint32_t fromAnimKey = 0u; // Both 0 => set default mix duration; both non-zero => pairwise mix rule.
+    uint32_t toAnimKey = 0u;
+    float durationSec = 0.0f;
+};
+static_assert(std::is_trivially_copyable_v<ScriptSpineMixRuleCmd>);
+static_assert(std::is_standard_layout_v<ScriptSpineMixRuleCmd>);
+
+struct ScriptSpineEventVfxRuleCmd {
+    ScriptEntityUuid actorUuid{};
+    uint32_t targetLocalRef = 0u;
+    uint32_t eventKey = 0u;
+    uint64_t vfxAssetGuid = 0u;
+    uint32_t socketKey = 0u; // 0 => actor root
+    uint32_t burstCount = 1u;
+    uint32_t tintRgba = 0xFFFFFFFFu;
+    float scale = 1.0f;
+};
+static_assert(std::is_trivially_copyable_v<ScriptSpineEventVfxRuleCmd>);
+static_assert(std::is_standard_layout_v<ScriptSpineEventVfxRuleCmd>);
+
+struct ScriptSpineAnimEventSummary {
+    ScriptEntityUuid actorUuid{};
+    uint64_t advanceSeq = 0u;
+    uint64_t playbackId = 0u;
+    uint32_t trackIndex = 0u;
+    uint32_t eventKey = 0u;
+    int32_t intValue = 0;
+    float floatValue = 0.0f;
+    float eventTimeSec = 0.0f;
+};
+static_assert(std::is_trivially_copyable_v<ScriptSpineAnimEventSummary>);
+static_assert(std::is_standard_layout_v<ScriptSpineAnimEventSummary>);
+
+[[nodiscard]] inline nova::presentation::contract::FirstError ValidateSpineMixRuleCmd(
+    const ScriptSpineMixRuleCmd& cmd, uint32_t opIndex1Based, uint32_t createdLocalCount) noexcept {
+    using namespace nova::presentation::contract;
+    auto badArg = [&](uint64_t fieldId) noexcept {
+        return FirstError::Make(ContractError::InvalidArgument, ErrorStage::SemanticValidate, opIndex1Based,
+                                UINT32_MAX, 0u, 0u, fieldId);
+    };
+    const bool hasUuid = cmd.actorUuid.IsValid();
+    if (hasUuid ? (cmd.targetLocalRef != 0u)
+                : !ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, false)) {
+        return badArg(1u);
+    }
+    if ((cmd.fromAnimKey == 0u) != (cmd.toAnimKey == 0u)) {
+        return badArg(2u);
+    }
+    if (!ValidateNonNegativeFinite(cmd.durationSec)) {
+        return badArg(3u);
+    }
+    return FirstError{};
+}
+
+[[nodiscard]] inline nova::presentation::contract::FirstError ValidateSpineEventVfxRuleCmd(
+    const ScriptSpineEventVfxRuleCmd& cmd, uint32_t opIndex1Based, uint32_t createdLocalCount) noexcept {
+    using namespace nova::presentation::contract;
+    auto badArg = [&](uint64_t fieldId) noexcept {
+        return FirstError::Make(ContractError::InvalidArgument, ErrorStage::SemanticValidate, opIndex1Based,
+                                UINT32_MAX, 0u, cmd.vfxAssetGuid, fieldId);
+    };
+    const bool hasUuid = cmd.actorUuid.IsValid();
+    if (hasUuid ? (cmd.targetLocalRef != 0u)
+                : !ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, false)) {
+        return badArg(1u);
+    }
+    if (cmd.eventKey == 0u || cmd.vfxAssetGuid == 0u || cmd.burstCount == 0u ||
+        !ValidatePositiveFinite(cmd.scale)) {
+        return badArg(2u);
     }
     return FirstError{};
 }
@@ -1418,6 +1544,22 @@ public:
         return Result<uint32_t>::Failure(Error{ErrorCode::UnsupportedPlatform, StringView("Runtime2D.Script"),
                                                StringView("presentation commands not enabled on this world context"),
                                                50u});
+    }
+    // CORE-08: Backwards-compatible default Spine mix / event-VFX / animation event readback hooks.
+    [[nodiscard]] virtual Result<void> StageSpineMixRule(const ScriptSpineMixRuleCmd& /*cmd*/) noexcept {
+        return Result<void>::Failure(Error{ErrorCode::UnsupportedPlatform, StringView("Runtime2D.Script"),
+                                           StringView("Spine mix rule staging not enabled on this world context"),
+                                           59u});
+    }
+    [[nodiscard]] virtual Result<void> StageSpineEventVfxRule(const ScriptSpineEventVfxRuleCmd& /*cmd*/) noexcept {
+        return Result<void>::Failure(Error{ErrorCode::UnsupportedPlatform, StringView("Runtime2D.Script"),
+                                           StringView("Spine event VFX binding not enabled on this world context"),
+                                           60u});
+    }
+    [[nodiscard]] virtual uint32_t SpineAnimationEventCount() const noexcept { return 0u; }
+    [[nodiscard]] virtual bool ReadSpineAnimationEventAt(uint32_t /*index*/,
+                                                         ScriptSpineAnimEventSummary& /*out*/) const noexcept {
+        return false;
     }
     // Snapshot summary of an active unacknowledged presentation receipt (used by NanoAOT host parity).
     struct PresentationReceiptSummary {

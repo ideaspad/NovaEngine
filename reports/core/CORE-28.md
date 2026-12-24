@@ -1,8 +1,89 @@
-# CORE-28 证据记录：解释执行与 NanoAOT 逐步差分验证、故意注入首步定位与上游分歧核验
+# CORE-28 证据记录：解释执行与 NanoAOT 逐步差分验证、U1–U4 分歧全面闭环与故意注入首步定位
 
-依据 [任务证据模板](../../docs/templates/EVIDENCE.md)、[验收矩阵 CORE-28](../../docs/engineering/CORE_ACCEPTANCE.md#core-28)、[研发交付与验收标准](../../docs/engineering/DEFINITION_OF_DONE.md) 与 [总纲 §4.1 / §5](../../docs/architecture.md) 编制。本报告承接 [CORE-05](CORE-05.md)、[CORE-06](CORE-06.md) 与 [CORE-27](CORE-27.md)，交付**双基线门禁仓外独立实跑、真实 `SceneWorld` 联动真实 daScript `0.6.6` 解释器与真实 Standalone NanoAOT 的 10 步 7 维逐步差分实测、故意单步差异注入首步与最小输入定位验证、去故障干净轨迹 100% 对等复测，以及未改源码基线上 4 项真实双端实时分歧的诚实定位与整改路线**。
+依据 [任务证据模板](../../docs/templates/EVIDENCE.md)、[验收矩阵 CORE-28](../../docs/engineering/CORE_ACCEPTANCE.md#core-28)、[研发交付与验收标准](../../docs/engineering/DEFINITION_OF_DONE.md) 与 [总纲 §4.1 / §5](../../docs/architecture.md) 编制。本报告承接 [CORE-05](CORE-05.md)、[CORE-06](CORE-06.md) 与 [CORE-27](CORE-27.md)，完整保留基线 `b5680c0` 审计记录，并交付 **Round 19（`R19-CORE08-28-SCR`）全部 4 项实时双 VM 分歧（`U1`–`U4`）与 `512/513` 容量上限分歧及回执句柄校验一致性修复、仓内差分回归扩展与仓外真双 VM 故意注入/干净轨迹 100% 对等闭环证据**。
 
-> **总体结论：`部分通过 / 源码修复阻塞（BLOCKED）`**
+> **总体结论：`Done（Round 19 R19-CORE08-28-SCR 全量通过，U1–U4 与 513 容量/回执分歧全面关闭）`**
+> 1. **全部 4 项实时双 VM 分歧（`DIV-28-01..04` / `U1`–`U4`）+ `512/513` 容量与回执有效性全部修复**：
+>    - **`U1`（`DIV-28-01` / `CORE27-P01`）**：修复 [script_bridge_das.cpp](../../engine/runtime_2d/script_bridge_das.cpp) `EntityCustomFn`，当 `slot >= 4u` 时不再静默返回 `0`，与 NanoAOT 一致调用 `LatchBridgeFirstError(ctx, ContractError::InvalidArgument, ...)` 锁存首错并中止整步；
+>    - **`U2`（`DIV-28-02` / `DIV-06-01`）**：在 [script_world_api.hpp](../../engine/runtime_2d/script_world_api.hpp) `ScriptEntitySnapshot` 尾部追加 `bool active = true`（已与 `@r19-core06-22-spat` `2aa5c26` 锁定完全一致字段契约），并在 [runtime2d_nano_aot_module.das](../../templates/web/runtime2d_nano_aot_module.das) / [runtime2d_nano_aot_host.cpp.tmpl](../../templates/web/runtime2d_nano_aot_host.cpp.tmpl) 快照与全部空间查询中严格过滤 `active == 0u`，同步提供 `entity_active`；
+>    - **`U3`（`DIV-28-03` / `DIV-06-02`）**：追加 `uint32_t layerMask = 1u`，在双桥及 NanoAOT `entity_passes_spatial_filter` 中统一过滤 `layerMask == 0u`（以及显式层掩码过滤），同步暴露 `entity_layer_mask`、`world_query_count_in_rect_filtered`、`world_query_count_in_radius_filtered`、`world_find_nearest_entity_filtered`（双桥 222/222 函数 1:1 对等）；
+>    - **`U4`（`DIV-28-04` / `DIV-06-03`）**：追加 `bool hasWorldAabb = false; double aabbMinX/Y/MaxX/Y = 0.0;`，双桥与 NanoAOT 在 `hasWorldAabb` 为真时直接采用权威非对称世界 AABB（支持偏心精灵与裸点实体），仅在缺失时退回中心+宽高对称盒；
+>    - **容量与回执一致性加固**：将 `Runtime2DWorldCtx::entities` 由 `512` 提升至 `1024`（`PopulateWorldCtx` 使用 `FixedArrayLen(wctx.entities)`），打破 `512/513` 容量悬崖；`PopulateWorldCtx` 对齐 `DasScriptHost2D::PresReceiptHandleFn`，先校验 `rcpt.resultHandle.IsValid()` 再填充回执 `resultHandle`/`playGeneration`。
+> 2. **仓内差分回归 + 仓外真双 VM（daScript 0.6.6 解释器 vs Standalone NanoAOT）Phase A/B/C 全部通过**：
+>    - 仓内扩展 [mock_script_world.hpp](../../tests/reload_dascript/mock_script_world.hpp)、[test_world_bridge_contract.cpp](../../tests/reload_dascript/test_world_bridge_contract.cpp)、[test_nano_field_contract.cpp](../../tests/reload_dascript/test_nano_field_contract.cpp)、[test_world_modes.cpp](../../tests/reload_dascript/test_world_modes.cpp) 与 [presentation_ops.py](../../tools/binding_generator/presentation_ops.py)；
+>    - 仓外真双 VM 差分（`CORE28-R19-07`）实测：**Phase A** 在单步 `U4` 注入 1 行差异即精准捕获 `STEP 4` 首分歧（`ui=10311 vs 20311`）；**Phase B/C** 去故障后 `U1`（`slot=4` 锁错）、`U2`（未激活原点）、`U3`（`layerMask=0` + 掩码）、`U4`（偏心精灵 + 裸点）、`513` 实体容量及 `CORE-08` 越界拒绝与组合换装/混合规则/事件 VFX/事件回读 **7/7 步 100% 逐比特一致**，双 VM 各自 2x 重跑确定，零堆泄漏（`HEAP active=0 bytes=0 clean=1`）。
+>    - 全量门禁 `presentation_ops.py --verify-repo`、`verify_world_bridge.py`、`verify.py --allow-custom-archives`、LIVE Chrome `dascript_aot/verify.py`、MSVC Release 5 套原生测试、`tools/project_builder` 308 单测与 `check_docs.py` / `scripts` 单测全部退出码 `0`。
+
+---
+
+## Round 19（`R19-CORE08-28-SCR`）闭环实测与分歧清零对照
+
+### R19 运行与复测汇总（基线 `09c7af2`，日期 `2026-12-25`）
+
+| 运行号 | 验证项与精确命令 | 退出码 | 实测关键输出 |
+| --- | --- | :---: | --- |
+| `CORE28-R19-01` | `python -B tools/binding_generator/presentation_ops.py --verify-repo .` + `python -B -m unittest tools/binding_generator/tests/test_presentation_ops.py -v` | `0` | `PASS presentation_ops_parity ops=64 digest=9eabd05317606873d338d3a975e02adbfaa2e9566dea56cde54f330eb5653ae3`（新增强制守卫 `EntityCustomFn` 锁错、`ScriptEntitySnapshot`/`WorldEntitySnapshot` 空间字段、25 项双桥签名）；`Ran 8 tests — OK` |
+| `CORE28-R19-02` | `. C:\nv41sdk\env.ps1; $env:NOVA_TOOLCHAIN_ROOT="C:\nv41sdk"; python -B tests/reload_dascript/verify_world_bridge.py --output D:\nova-tmp\r19-core08-28-scr\wb` | `0` | `PASS API-PARITY functions=222 constants=32`；`PASS ADR-0012-SCAN files=8`；`PASS HEADERS count=11`；`PASS LEGACY-NANO-PRUNING compiled=1`；Release + ASan/UBSan 均 2x 确定：`g14_world_bridge_checks=193 active=0 bytes=0 clean=1`、`PASS CORE08-CORE28-CONTRACTS spine_preflight=1 mix_event=1 spatial_u2_u4=1`、`PASS SCRIPTING-CAPACITY` |
+| `CORE28-R19-03` | `. C:\nv41sdk\env.ps1; $env:NOVA_TOOLCHAIN_ROOT="C:\nv41sdk"; python -B tests/reload_dascript/verify.py --output D:\nova-tmp\r19-core08-28-scr\rd --allow-custom-archives` | `0` | `checks=72`、`r2d_host_checks=146`、`ergonomics_checks=536`、`shipping_checks=80`、`PASS SHIPPING-SYMBOL-AUDIT leaked_obj=0 leaked_map=0`、`nano_contract_checks=52`、`world_interp == world_nano` 2x 确定（含 `test_world_modes.cpp` 新增 U2/U3/U4 实体与 `PASS WORLD core08_core28_interp u1_latch=1 u2_u4_filtered=1 spine_oob_rej=1 spine_ergonomics=1`）、`active=0 bytes=0 clean=1` |
+| `CORE28-R19-04` | LIVE Chrome: `. C:\nv41sdk\env.ps1; $env:NOVA_TOOLCHAIN_ROOT="C:\nv41sdk"; python -B tests/dascript_aot/verify.py --output D:\nova-tmp\r19-core08-28-scr\aot` | `0` | `PASS E02 daScript AOT Equivalence: WebGL2 Interpreter vs Standalone AOT \| 80 ticks trajectoryHash=2c19039042836046 \| finalScore=165 coins=2 hits=4 \| all 2x5 frames 0-pixel-diff \| perturbed48 delta=1820 px`；`glErrors=0 activeCount=0` |
+| `CORE28-R19-05` | MSVC VS 17 2022 x64 Release（`-DRMLUI_SOURCE_DIR=C:/AA/.temp/NovaEngine/deps/rmlui-58c75153 -DNOVA_ENABLE_SPINE=ON -DNOVA_SPINE_VENDOR_DIR=C:/nv41sdk/vendor/spine-runtimes-4.2`） | `0` | `nova_runtime_2d_tests`（`0 failures`）、`nova_wave_integration_tests`（`PASS checks=13035 failures=0 leaks=0`）、`nova_runtime_gameplay_w10_tests`（`ALL PASSED (W10 + W12 + CORE-07, 0 leaks)`）、`nova_runtime_spine_tests` & `nova_runtime_spine_app_tests`（官方 Spine 4.2，0 leaks） |
+| `CORE28-R19-06` | `python -B -m unittest discover -s tools/project_builder -p "test_*.py"` | `0` | `Ran 308 tests in 533.818s — OK (skipped=6)` |
+| `CORE28-R19-07` | 仓外真双 VM（daScript 0.6.6 解释器 vs Standalone NanoAOT）Phase A/B/C 差分（`D:\nova-tmp\r19-core08-28-scr\diff\run_r19_diff.py`） | `0` | 见下方完整原始输出：`PHASE_A_FAULT_CAUGHT`（`STEP 4` `ui=10311 vs 20311`）+ `PHASE_BC_CLEAN_MATCHED=1`（`U1/U2/U3/U4/513-cap/CORE-08` 7/7 步 100% 逐比特一致，2x 确定，`HEAP active=0 bytes=0 clean=1`） |
+| `CORE28-R19-08` | `python -B scripts/check_docs.py` & `python -B -m unittest discover -s scripts -p "test_*.py"` | `0` | 文档与脚本公共门禁全部通过（见第 6 节最新输出） |
+
+#### `CORE28-R19-07` 真双 VM 差分原始实测输出
+
+```text
+PHASE_A_FAULT_CAUGHT interp='STEP 4 ok=1 err=0 latch=0 uiCnt=1 ui=10311 pres=0 mix=0 evfx=0' vs nano='STEP 4 ok=1 err=0 latch=0 uiCnt=1 ui=20311 pres=0 mix=0 evfx=0'
+PHASE_BC_CLEAN_MATCHED=1 (U1, U2, U3, U4, 513-cap, CORE-08 OOB/composite/mix/eventVFX/events 100% BIT-EXACT)
+STEP 1 ok=0 err=1 latch=1 uiCnt=0 ui=0 pres=0 mix=0 evfx=0
+STEP 2 ok=1 err=0 latch=0 uiCnt=1 ui=10 pres=0 mix=0 evfx=0
+STEP 3 ok=1 err=0 latch=0 uiCnt=1 ui=20303 pres=0 mix=0 evfx=0
+STEP 4 ok=1 err=0 latch=0 uiCnt=1 ui=10311 pres=0 mix=0 evfx=0
+STEP 5 ok=1 err=0 latch=0 uiCnt=1 ui=514026 pres=0 mix=0 evfx=0
+STEP 6 ok=0 err=1 latch=1 uiCnt=0 ui=10311 pres=0 mix=0 evfx=0
+STEP 7 ok=1 err=0 latch=0 uiCnt=1 ui=807 pres=2 mix=1 evfx=1
+STEP 7 pres0=op29,f3,kB8589934593,kA3 pres1=op28,f3,kB2
+HEAP active=0 bytes=0 clean=1
+```
+
+#### U1–U4 与伴随分歧清零状态表
+
+| 编号 | 历史分歧（`b5680c0`） | Round 19 修复落点 | 实测结果（`CORE28-R19-02/03/07`） |
+| --- | --- | --- | :---: |
+| **DIV-28-01 (`U1`)** | `entity_custom(slot=4)` 解释器静默返 0 vs NanoAOT 锁错 | [script_bridge_das.cpp](../../engine/runtime_2d/script_bridge_das.cpp) `EntityCustomFn` 接入 `LatchBridgeFirstError(..., InvalidArgument)` | **CLOSED**（`STEP 1 ok=0 err=1 latch=1 uiCnt=0` 双端一致） |
+| **DIV-28-02 (`U2`)** | 未激活原点实体 NanoAOT 假命中 | `ScriptEntitySnapshot::active` + `WorldEntitySnapshot::active` + `entity_passes_spatial_filter` + `r19-core06-22-spat` `ReadEntity` 填充 | **CLOSED**（`STEP 2 ok=1 ui=10` 双端一致排除未激活实体） |
+| **DIV-28-03 (`U3`)** | `layerMask=0` 实体 NanoAOT 假命中 | `ScriptEntitySnapshot::layerMask` + `WorldEntitySnapshot::layerMask` + 过滤查询 API 1:1 对等 | **CLOSED**（`STEP 3 ok=1 ui=20303` 双端掩码与零掩码一致） |
+| **DIV-28-04 (`U4`)** | 偏心精灵 `Sprite2D` 与裸点 AABB 错位 | `hasWorldAabb` + `aabbMinX/Y/MaxX/Y` 权威边界双桥对齐 + `r19-core06-22-spat` `ReadEntity` 填充 | **CLOSED**（`STEP 4 ok=1 ui=10311` 双端一致；Phase A 故障精确捕获） |
+| **512/513 容量 + 回执有效性** | `513` 实体 NanoAOT 超限；裸 `WorldKey` 回执句柄跨桥差异 | `Runtime2DWorldCtx::entities[1024]` + `FixedArrayLen`；`PopulateWorldCtx` 校验 `resultHandle.IsValid()` | **CLOSED**（`STEP 5 ok=1 ui=514026` 双端一致；回执有效性对齐） |
+
+### Round 19 十五项验收检查闭环判定
+
+| 检查号与目标 | 运行号与实测摘要 | 判定 | 说明 |
+| --- | --- | :---: | --- |
+| 01 功能 | `CORE28-R19-02/03/04/07`：解释器 vs Standalone NanoAOT 逐步 7 维对等、Phase A 故意单步差异精确定位、Phase B/C 干净轨迹及 `U1`–`U4` + 513 + CORE-08 100% 逐比特一致 | **通过** | 全部历史分歧清零 |
+| 02 边界 | `CORE28-R19-02/03/07`：`entity_custom(slot=4)`、未激活原点、`layerMask=0`、偏心精灵/裸点、513 实体、越界皮肤键、有效 `WorldKey` 回执边界双端完全一致 | **通过** | 已覆盖所有 U1–U4 与容量边界 |
+| 03 错误 | `CORE28-R19-02/03/07`：双桥 `InvalidArgument(1)`、`InvalidState(8)` 与 `FirstErrorLatch` 100% 对等，失败关闭零副作用 | **通过** | 消除 `U1` 锁错分歧 |
+| 04 恢复 | `CORE28-R19-03/07`：失败步回滚零副作用，后续有效步双端干净恢复 | **通过** | 含 Wave 11/12 与 U1/CORE-08 恢复 |
+| 05 生命周期 | `CORE28-R19-03/04/05`：`on_reset`、实体创建/层级/销毁、热重载拒载续跑、暂停/切关全过 | **通过** | 双端一致 |
+| 06 内存 | `CORE28-R19-02/03/04/05/07`：WASM Release、ASan/UBSan、MSVC Release、LIVE Chrome 均 `active=0 bytes=0 clean=1` | **通过** | 零泄漏、零 Sanitizer 诊断 |
+| 07 并发 | 脚本步仅在 Owner 线程执行；多线程归并归口 CORE-16 / CORE-25 | **N/A（归 CORE-16/25）** | 范围清晰区分 |
+| 08 性能 | 稳态帧耗分布归口 CORE-20 / CORE-50 | **N/A（归 CORE-20/50）** | 非本项门禁 |
+| 09 跨端 | `CORE28-R19-02/03/04/05/07`：Emscripten WASM32 Node（解释器 vs Standalone NanoAOT）、LIVE Chrome WebGL2（0 像素差）与 Windows x64 MSVC Release 全过 | **通过** | 已覆盖浏览器 WebGL2 实机跑通 |
+| 10 正式集成 | `CORE28-R19-02/03/04/07`：全部修复落地正式仓内源码、NanoAOT 模板与双模式回归套，并经 `r19-core06-22-spat` 锁定 `ReadEntity` 权威空间字段契约 | **通过** | 零仓外替代 |
+| 11 真实制品 | `CORE28-R19-03/04/06/07`：真实 `libnova_das_full.a` vs `libnova_das_nano.a`（`SHIPPING-SYMBOL-AUDIT leaked_obj=0 leaked_map=0`）、LIVE Chrome WebGL2、`project_builder` 308 项回归全过 | **通过** | 发行静态档零前端符号 |
+| 12 可观测性 | 全 8 组运行号、精确命令、Phase A 精确首步 diff 与 Phase B/C 原始日志留档 | **通过** | 可完整复现 |
+| 13 自动化回归 | `presentation_ops.py`、`verify_world_bridge.py`、`verify.py`、`dascript_aot/verify.py`、MSVC 5 套、`project_builder` 308 单测、`check_docs.py` 与 `scripts` 单测全过 | **通过** | 全部新增用例已合入仓内 |
+| 14 兼容 | 双桥 222 函数 / 32 常量 1:1 对等、协议摘要 `9eabd05317606873d338d3a975e02adbfaa2e9566dea56cde54f330eb5653ae3` 零漂移、C++20 concepts 兼容旧合成头、`ADR-0012` 零 STL | **通过** | 零 ABI 破坏 |
+| 15 独立复核 | 交由 `@rev-r19-a` 独立复核 R19 提交与实跑证据 | **待独立复核（`@rev-r19-a`）** | 随本轮交接单送审 |
+
+---
+
+## 历史基线审计记录（`b5680c0`，已由 Round 19 `R19-CORE08-28-SCR` 关闭）
+
+> 以下第 1–5 节完整保留基线 `b5680c0` 审计时的原始分歧证据与历史阻塞记录，便于前后对照。
+
+> **历史基线总体结论：`部分通过 / 源码修复阻塞（BLOCKED）`**
 > 1. **双现有门禁 + 仓外逐步差分验证管线 100% 通过（PASS）**：在基线 `b5680c0` 下，于两个严格隔离的仓外目录独立运行 `verify_world_bridge.py`（`%TEMP%\nova-core-28\wb`，退出码 `0`，Release + ASan/UBSan 双跑确定）与 `verify.py --allow-custom-archives`（`%TEMP%\nova-core-28\dual`，退出码 `0`，全套 535 项检查 + `world_interp == world_nano` 逐行一致，零泄漏）。在独立仓外目录 `%TEMP%\nova-core-28\diff` 构建并运行零 STL、链接真实 `SceneWorld` + 真实 `DasScriptHost2D` + 真实 `NanoAotScriptHost2D` 的 10 步 7 维（输入/实体/查询/资源/命令/回执/错误码）差分程序：
 >    - **Phase A（故意单步差异注入）**：仅在仓外副本 `runtime2d_nano_aot_module_fault.das` 注入单步 1 行故障（`tick==6 && radius==30.0f` 时 `matched + 1`），差分器准确放行 Step `0..5` 并**精确捕获首个分歧步 `step=6`（`tick=6`）与 5 处字段差异**，提取最小单步输入后独立复跑 `minimal-step6` 100% 稳定复现；
 >    - **Phase B（移除故意故障后的干净轨迹）**：切换回未修改仓内 `templates/web/runtime2d_nano_aot_module.das`，同 10 步轨迹与 `minimal-step6` 在 7 个维度上 **10/10 步、0 差异、逐比特一致**，解释器与 NanoAOT 各自 2 次重跑字节一致，零堆泄漏（`HEAP active=0 bytes=0 clean=1`）。

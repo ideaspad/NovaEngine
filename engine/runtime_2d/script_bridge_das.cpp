@@ -1079,15 +1079,6 @@ int32_t EntityHpFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
     const ScriptEntitySnapshot* e = ResolveCachedEntity(ctx, index);
     return e != nullptr ? e->hp : 0;
 }
-int64_t EntityCustomFn(ScriptWorldBridgeCtx& ctx, uint32_t index, uint32_t slot) {
-    const ScriptEntitySnapshot* e = ResolveCachedEntity(ctx, index);
-    return (e != nullptr && slot < 4u) ? e->custom[slot] : 0;
-}
-bool EntityAliveFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
-    const ScriptEntitySnapshot* e = ResolveCachedEntity(ctx, index);
-    return e != nullptr && e->alive;
-}
-
 // Shared pre-append latch helper ensuring identical first-error indices across Interpreter & NanoAOT.
 void LatchBridgeFirstError(ScriptWorldBridgeCtx& ctx,
                            nova::presentation::contract::ContractError code,
@@ -1102,6 +1093,32 @@ void LatchBridgeFirstError(ScriptWorldBridgeCtx& ctx,
     if (ctx.world != nullptr) {
         ctx.world->LatchFirstError(fe);
     }
+}
+
+int64_t EntityCustomFn(ScriptWorldBridgeCtx& ctx, uint32_t index, uint32_t slot) {
+    const ScriptEntitySnapshot* e = ResolveCachedEntity(ctx, index);
+    if (e == nullptr) {
+        return 0;
+    }
+    if (slot >= 4u) {
+        const uint32_t nextOp = ctx.batch.totalOps + 1u;
+        LatchBridgeFirstError(ctx, nova::presentation::contract::ContractError::InvalidArgument,
+                              nova::presentation::contract::ErrorStage::SemanticValidate, nextOp, 2u);
+        return 0;
+    }
+    return e->custom[slot];
+}
+bool EntityAliveFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    const ScriptEntitySnapshot* e = ResolveCachedEntity(ctx, index);
+    return e != nullptr && e->alive;
+}
+bool EntityActiveFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    const ScriptEntitySnapshot* e = ResolveCachedEntity(ctx, index);
+    return e != nullptr && e->active;
+}
+uint32_t EntityLayerMaskFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    const ScriptEntitySnapshot* e = ResolveCachedEntity(ctx, index);
+    return e != nullptr ? e->layerMask : 0u;
 }
 
 [[nodiscard]] bool BeginBridgeCoreOp(ScriptWorldBridgeCtx& ctx,
@@ -1895,6 +1912,41 @@ bool PresSpinePlayTrackFn(ScriptWorldBridgeCtx& ctx, uint32_t targetLocalRef, ui
     c.f2 = mixDurationSec;
     return SubmitPresBool(ctx, c);
 }
+bool PresSpinePlayTrackByUuidFn(ScriptWorldBridgeCtx& ctx, uint64_t uuidHi, uint64_t uuidLo, uint32_t trackIndex,
+                                uint64_t animKey, bool loop, float mixDurationSec) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresSpinePlayTrack;
+    c.uuidHigh = uuidHi;
+    c.uuidLow = uuidLo;
+    c.u32A = trackIndex;
+    c.keyB = animKey;
+    c.flags = loop ? 1u : 0u;
+    c.f2 = mixDurationSec;
+    return SubmitPresBool(ctx, c);
+}
+bool PresSpinePlayTrackWithMixTableFn(ScriptWorldBridgeCtx& ctx, uint32_t targetLocalRef, uint32_t trackIndex,
+                                      uint64_t animKey, bool loop) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresSpinePlayTrack;
+    c.targetLocalRef = targetLocalRef;
+    c.u32A = trackIndex;
+    c.keyB = animKey;
+    c.flags = static_cast<uint16_t>((loop ? 1u : 0u) | 2u);
+    c.f2 = 0.0f;
+    return SubmitPresBool(ctx, c);
+}
+bool PresSpinePlayTrackWithMixTableByUuidFn(ScriptWorldBridgeCtx& ctx, uint64_t uuidHi, uint64_t uuidLo,
+                                            uint32_t trackIndex, uint64_t animKey, bool loop) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresSpinePlayTrack;
+    c.uuidHigh = uuidHi;
+    c.uuidLow = uuidLo;
+    c.u32A = trackIndex;
+    c.keyB = animKey;
+    c.flags = static_cast<uint16_t>((loop ? 1u : 0u) | 2u);
+    c.f2 = 0.0f;
+    return SubmitPresBool(ctx, c);
+}
 bool PresSpineSetSkinFn(ScriptWorldBridgeCtx& ctx, uint32_t targetLocalRef, uint64_t skinKey) {
     ScriptPresentationCmd c{};
     c.opcode = ScriptUnifiedOpCode::PresSpineSetSkin;
@@ -1902,10 +1954,58 @@ bool PresSpineSetSkinFn(ScriptWorldBridgeCtx& ctx, uint32_t targetLocalRef, uint
     c.keyB = skinKey;
     return SubmitPresBool(ctx, c);
 }
+bool PresSpineSetSkinByUuidFn(ScriptWorldBridgeCtx& ctx, uint64_t uuidHi, uint64_t uuidLo, uint64_t skinKey) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresSpineSetSkin;
+    c.uuidHigh = uuidHi;
+    c.uuidLow = uuidLo;
+    c.keyB = skinKey;
+    return SubmitPresBool(ctx, c);
+}
+bool SubmitSpineCompositeSkin(ScriptWorldBridgeCtx& ctx, uint32_t targetLocalRef, uint64_t uuidHi, uint64_t uuidLo,
+                              uint64_t skinKey0, uint64_t skinKey1, uint64_t skinKey2, uint64_t skinKey3) noexcept {
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
+        return false;
+    }
+    const uint32_t nextOp = ctx.batch.totalOps + 1u;
+    if (skinKey0 == 0u || skinKey0 > UINT32_MAX || skinKey1 == 0u || skinKey1 > UINT32_MAX ||
+        skinKey2 > UINT32_MAX || skinKey3 > UINT32_MAX || (skinKey2 == 0u && skinKey3 != 0u)) {
+        LatchBridgeFirstError(ctx, nova::presentation::contract::ContractError::InvalidArgument,
+                              nova::presentation::contract::ErrorStage::SemanticValidate, nextOp, 2u);
+        return false;
+    }
+    const uint16_t layerCount = (skinKey3 != 0u) ? 4u : ((skinKey2 != 0u) ? 3u : 2u);
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresSpineSetSkin;
+    c.targetLocalRef = targetLocalRef;
+    c.uuidHigh = uuidHi;
+    c.uuidLow = uuidLo;
+    c.flags = layerCount;
+    c.keyB = (skinKey0 & UINT64_C(0xFFFFFFFF)) | ((skinKey1 & UINT64_C(0xFFFFFFFF)) << 32u);
+    c.keyA = (skinKey2 & UINT64_C(0xFFFFFFFF)) | ((skinKey3 & UINT64_C(0xFFFFFFFF)) << 32u);
+    return SubmitPresBool(ctx, c);
+}
+bool PresSpineSetCompositeSkinFn(ScriptWorldBridgeCtx& ctx, uint32_t targetLocalRef, uint64_t skinKey0,
+                                 uint64_t skinKey1, uint64_t skinKey2, uint64_t skinKey3) {
+    return SubmitSpineCompositeSkin(ctx, targetLocalRef, 0u, 0u, skinKey0, skinKey1, skinKey2, skinKey3);
+}
+bool PresSpineSetCompositeSkinByUuidFn(ScriptWorldBridgeCtx& ctx, uint64_t uuidHi, uint64_t uuidLo, uint64_t skinKey0,
+                                       uint64_t skinKey1, uint64_t skinKey2, uint64_t skinKey3) {
+    return SubmitSpineCompositeSkin(ctx, 0u, uuidHi, uuidLo, skinKey0, skinKey1, skinKey2, skinKey3);
+}
 uint32_t PresSpineBindSocketFn(ScriptWorldBridgeCtx& ctx, uint32_t targetLocalRef, uint64_t socketKey) {
     ScriptPresentationCmd c{};
     c.opcode = ScriptUnifiedOpCode::PresSpineBindSocket;
     c.targetLocalRef = targetLocalRef;
+    c.keyA = socketKey;
+    bool ok = false;
+    return SubmitPresCmd(ctx, c, ok);
+}
+uint32_t PresSpineBindSocketByUuidFn(ScriptWorldBridgeCtx& ctx, uint64_t uuidHi, uint64_t uuidLo, uint64_t socketKey) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresSpineBindSocket;
+    c.uuidHigh = uuidHi;
+    c.uuidLow = uuidLo;
     c.keyA = socketKey;
     bool ok = false;
     return SubmitPresCmd(ctx, c, ok);
@@ -1917,6 +2017,147 @@ bool PresSpineSplitSlotFn(ScriptWorldBridgeCtx& ctx, uint32_t targetLocalRef, ui
     c.keyA = slotKey;
     c.i32A = splitOrder;
     return SubmitPresBool(ctx, c);
+}
+bool PresSpineSplitSlotByUuidFn(ScriptWorldBridgeCtx& ctx, uint64_t uuidHi, uint64_t uuidLo, uint64_t slotKey,
+                                int32_t splitOrder) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresSpineSplitSlot;
+    c.uuidHigh = uuidHi;
+    c.uuidLow = uuidLo;
+    c.keyA = slotKey;
+    c.i32A = splitOrder;
+    return SubmitPresBool(ctx, c);
+}
+bool SubmitSpineMixRule(ScriptWorldBridgeCtx& ctx, uint32_t targetLocalRef, uint64_t uuidHi, uint64_t uuidLo,
+                        uint64_t fromAnimKey, uint64_t toAnimKey, float durationSec) noexcept {
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
+        return false;
+    }
+    const uint32_t nextOp = ctx.batch.totalOps + 1u;
+    if (fromAnimKey > UINT32_MAX || toAnimKey > UINT32_MAX) {
+        LatchBridgeFirstError(ctx, nova::presentation::contract::ContractError::InvalidArgument,
+                              nova::presentation::contract::ErrorStage::SemanticValidate, nextOp, 2u);
+        return false;
+    }
+    ScriptSpineMixRuleCmd rule{};
+    rule.actorUuid = ScriptEntityUuid{uuidHi, uuidLo};
+    rule.targetLocalRef = targetLocalRef;
+    rule.fromAnimKey = static_cast<uint32_t>(fromAnimKey);
+    rule.toAnimKey = static_cast<uint32_t>(toAnimKey);
+    rule.durationSec = durationSec;
+    const auto valErr = ValidateSpineMixRuleCmd(rule, nextOp, ctx.batch.createdLocalRefs);
+    if (valErr.HasError()) {
+        ctx.batch.LatchExternalError(valErr);
+        ctx.world->LatchFirstError(valErr);
+        return false;
+    }
+    uint32_t opIdx = 0u;
+    if (!BeginBridgeCoreOp(ctx, ScriptUnifiedOpCode::PresSpinePlayTrack,
+                           static_cast<uint32_t>(kScriptPresentationCmdWireBytes), opIdx)) {
+        return false;
+    }
+    return FinishBridgeCoreOp(ctx, opIdx, ctx.world->StageSpineMixRule(rule));
+}
+bool PresSpineSetMixRuleFn(ScriptWorldBridgeCtx& ctx, uint32_t targetLocalRef, uint64_t fromAnimKey,
+                           uint64_t toAnimKey, float durationSec) {
+    return SubmitSpineMixRule(ctx, targetLocalRef, 0u, 0u, fromAnimKey, toAnimKey, durationSec);
+}
+bool PresSpineSetMixRuleByUuidFn(ScriptWorldBridgeCtx& ctx, uint64_t uuidHi, uint64_t uuidLo, uint64_t fromAnimKey,
+                                 uint64_t toAnimKey, float durationSec) {
+    return SubmitSpineMixRule(ctx, 0u, uuidHi, uuidLo, fromAnimKey, toAnimKey, durationSec);
+}
+bool SubmitSpineEventVfx(ScriptWorldBridgeCtx& ctx, uint32_t targetLocalRef, uint64_t uuidHi, uint64_t uuidLo,
+                         uint64_t eventKey, uint64_t vfxAssetGuid, uint64_t socketKey, uint32_t burstCount,
+                         uint32_t tintRgba, float scale) noexcept {
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
+        return false;
+    }
+    const uint32_t nextOp = ctx.batch.totalOps + 1u;
+    if (eventKey == 0u || eventKey > UINT32_MAX || socketKey > UINT32_MAX) {
+        LatchBridgeFirstError(ctx, nova::presentation::contract::ContractError::InvalidArgument,
+                              nova::presentation::contract::ErrorStage::SemanticValidate, nextOp, 2u);
+        return false;
+    }
+    ScriptSpineEventVfxRuleCmd rule{};
+    rule.actorUuid = ScriptEntityUuid{uuidHi, uuidLo};
+    rule.targetLocalRef = targetLocalRef;
+    rule.eventKey = static_cast<uint32_t>(eventKey);
+    rule.vfxAssetGuid = vfxAssetGuid;
+    rule.socketKey = static_cast<uint32_t>(socketKey);
+    rule.burstCount = burstCount;
+    rule.tintRgba = tintRgba;
+    rule.scale = scale;
+    const auto valErr = ValidateSpineEventVfxRuleCmd(rule, nextOp, ctx.batch.createdLocalRefs);
+    if (valErr.HasError()) {
+        ctx.batch.LatchExternalError(valErr);
+        ctx.world->LatchFirstError(valErr);
+        return false;
+    }
+    uint32_t opIdx = 0u;
+    if (!BeginBridgeCoreOp(ctx, ScriptUnifiedOpCode::PresEffectBurst,
+                           static_cast<uint32_t>(kScriptPresentationCmdWireBytes), opIdx)) {
+        return false;
+    }
+    return FinishBridgeCoreOp(ctx, opIdx, ctx.world->StageSpineEventVfxRule(rule));
+}
+bool PresSpineBindEventVfxFn(ScriptWorldBridgeCtx& ctx, uint32_t targetLocalRef, uint64_t eventKey,
+                             uint64_t vfxAssetGuid, uint64_t socketKey, uint32_t burstCount, uint32_t tintRgba,
+                             float scale) {
+    return SubmitSpineEventVfx(ctx, targetLocalRef, 0u, 0u, eventKey, vfxAssetGuid, socketKey, burstCount, tintRgba,
+                               scale);
+}
+bool PresSpineBindEventVfxByUuidFn(ScriptWorldBridgeCtx& ctx, uint64_t uuidHi, uint64_t uuidLo, uint64_t eventKey,
+                                   uint64_t vfxAssetGuid, uint64_t socketKey, uint32_t burstCount, uint32_t tintRgba,
+                                   float scale) {
+    return SubmitSpineEventVfx(ctx, 0u, uuidHi, uuidLo, eventKey, vfxAssetGuid, socketKey, burstCount, tintRgba, scale);
+}
+uint32_t SpineAnimEventCountFn(const ScriptWorldBridgeCtx& ctx) {
+    if (ctx.world == nullptr) {
+        return 0u;
+    }
+    const uint32_t n = ctx.world->SpineAnimationEventCount();
+    return n < 64u ? n : 64u;
+}
+bool ResolveSpineAnimEvent(ScriptWorldBridgeCtx& ctx, uint32_t index, ScriptSpineAnimEventSummary& out) noexcept {
+    out = ScriptSpineAnimEventSummary{};
+    if (ctx.world == nullptr) {
+        return false;
+    }
+    if (index >= 64u || !ctx.world->ReadSpineAnimationEventAt(index, out)) {
+        const uint32_t nextOp = ctx.batch.totalOps + 1u;
+        LatchBridgeFirstError(ctx, nova::presentation::contract::ContractError::InvalidArgument,
+                              nova::presentation::contract::ErrorStage::SemanticValidate, nextOp, 60u);
+        return false;
+    }
+    return true;
+}
+uint64_t SpineAnimEventActorUuidHiFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    ScriptSpineAnimEventSummary ev{};
+    return ResolveSpineAnimEvent(ctx, index, ev) ? ev.actorUuid.high : 0u;
+}
+uint64_t SpineAnimEventActorUuidLoFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    ScriptSpineAnimEventSummary ev{};
+    return ResolveSpineAnimEvent(ctx, index, ev) ? ev.actorUuid.low : 0u;
+}
+uint32_t SpineAnimEventKeyFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    ScriptSpineAnimEventSummary ev{};
+    return ResolveSpineAnimEvent(ctx, index, ev) ? ev.eventKey : 0u;
+}
+uint32_t SpineAnimEventTrackFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    ScriptSpineAnimEventSummary ev{};
+    return ResolveSpineAnimEvent(ctx, index, ev) ? ev.trackIndex : 0u;
+}
+int32_t SpineAnimEventIntValueFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    ScriptSpineAnimEventSummary ev{};
+    return ResolveSpineAnimEvent(ctx, index, ev) ? ev.intValue : 0;
+}
+float SpineAnimEventFloatValueFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    ScriptSpineAnimEventSummary ev{};
+    return ResolveSpineAnimEvent(ctx, index, ev) ? ev.floatValue : 0.0f;
+}
+float SpineAnimEventTimeSecFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    ScriptSpineAnimEventSummary ev{};
+    return ResolveSpineAnimEvent(ctx, index, ev) ? ev.eventTimeSec : 0.0f;
 }
 bool PresTimeSetRateFn(ScriptWorldBridgeCtx& ctx, uint32_t targetLocalRef, uint32_t timeDomain, float rate) {
     ScriptPresentationCmd c{};
@@ -2381,6 +2622,97 @@ int32_t WorldNearestEntityIndexFn(const ScriptWorldBridgeCtx& ctx) {
     return ctx.nearestEntity.hit ? ctx.nearestEntity.entityIndex : -1;
 }
 
+uint32_t WorldQueryCountInRectFilteredFn(ScriptWorldBridgeCtx& ctx, float minX, float minY, float maxX, float maxY,
+                                         uint32_t layerMask, bool activeOnly, uint32_t boundsMode) {
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
+        return 0u;
+    }
+    const uint32_t nextOp = ctx.batch.totalOps + 1u;
+    const float w = maxX - minX;
+    const float h = maxY - minY;
+    const Rect2 rect(Vec2(minX, minY), Vec2(w, h));
+    if (!isfinite(minX) || !isfinite(minY) || !isfinite(maxX) || !isfinite(maxY) || maxX < minX || maxY < minY ||
+        !rect.IsFinite() || boundsMode > static_cast<uint32_t>(ScriptSpatialBoundsMode::EntityBounds)) {
+        LatchBridgeFirstError(ctx, nova::presentation::contract::ContractError::InvalidArgument,
+                              nova::presentation::contract::ErrorStage::SemanticValidate, nextOp, 55u);
+        return 0u;
+    }
+    ScriptSpatialQueryFilter filter{};
+    filter.layerMask = layerMask;
+    filter.activeOnly = activeOnly;
+    filter.boundsMode = static_cast<ScriptSpatialBoundsMode>(boundsMode);
+    const Result<ScriptSpatialQueryResult> res =
+        ctx.world->QueryEntitiesInRect(rect, Span<ScriptEntityRef>{}, filter);
+    if (res.IsErr()) {
+        LatchBridgeFirstError(ctx, ErrorCodeToContractError(res.Code()),
+                              nova::presentation::contract::ErrorStage::FixedStepPreflight, nextOp, 55u);
+        return 0u;
+    }
+    return res.Value().totalMatched;
+}
+
+uint32_t WorldQueryCountInRadiusFilteredFn(ScriptWorldBridgeCtx& ctx, float cx, float cy, float radius,
+                                           uint32_t layerMask, bool activeOnly, uint32_t boundsMode) {
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
+        return 0u;
+    }
+    const uint32_t nextOp = ctx.batch.totalOps + 1u;
+    if (!isfinite(cx) || !isfinite(cy) || !ValidateNonNegativeFinite(radius) ||
+        boundsMode > static_cast<uint32_t>(ScriptSpatialBoundsMode::EntityBounds)) {
+        LatchBridgeFirstError(ctx, nova::presentation::contract::ContractError::InvalidArgument,
+                              nova::presentation::contract::ErrorStage::SemanticValidate, nextOp, 55u);
+        return 0u;
+    }
+    ScriptSpatialQueryFilter filter{};
+    filter.layerMask = layerMask;
+    filter.activeOnly = activeOnly;
+    filter.boundsMode = static_cast<ScriptSpatialBoundsMode>(boundsMode);
+    const Result<ScriptSpatialQueryResult> res =
+        ctx.world->QueryEntitiesInRadius(Vec2(cx, cy), radius, Span<ScriptEntityRef>{}, filter);
+    if (res.IsErr()) {
+        LatchBridgeFirstError(ctx, ErrorCodeToContractError(res.Code()),
+                              nova::presentation::contract::ErrorStage::FixedStepPreflight, nextOp, 55u);
+        return 0u;
+    }
+    return res.Value().totalMatched;
+}
+
+bool WorldFindNearestEntityFilteredFn(ScriptWorldBridgeCtx& ctx, float cx, float cy, float maxRadius,
+                                      uint32_t layerMask, bool activeOnly, uint32_t boundsMode) {
+    ctx.nearestEntity.Reset();
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
+        return false;
+    }
+    const uint32_t nextOp = ctx.batch.totalOps + 1u;
+    if (!isfinite(cx) || !isfinite(cy) || !ValidateNonNegativeFinite(maxRadius) ||
+        boundsMode > static_cast<uint32_t>(ScriptSpatialBoundsMode::EntityBounds)) {
+        LatchBridgeFirstError(ctx, nova::presentation::contract::ContractError::InvalidArgument,
+                              nova::presentation::contract::ErrorStage::SemanticValidate, nextOp, 55u);
+        return false;
+    }
+    ScriptSpatialQueryFilter filter{};
+    filter.layerMask = layerMask;
+    filter.activeOnly = activeOnly;
+    filter.boundsMode = static_cast<ScriptSpatialBoundsMode>(boundsMode);
+    const Result<Optional<ScriptNearestEntityMatch>> res =
+        ctx.world->FindNearestEntity(Vec2(cx, cy), maxRadius, filter);
+    if (res.IsErr()) {
+        LatchBridgeFirstError(ctx, ErrorCodeToContractError(res.Code()),
+                              nova::presentation::contract::ErrorStage::FixedStepPreflight, nextOp, 55u);
+        return false;
+    }
+    if (!res.Value().HasValue()) {
+        return false;
+    }
+    const ScriptNearestEntityMatch& match = res.Value().Value();
+    ctx.nearestEntity.hit = true;
+    ctx.nearestEntity.worldKey = match.ref.worldKey != 0u ? match.ref.worldKey : ctx.stepInfo.worldKey;
+    ctx.nearestEntity.uuid = match.uuid;
+    ctx.nearestEntity.entityIndex = ResolveNearestEntitySnapshotIndex(ctx, match.uuid);
+    ctx.nearestEntity.distanceSquared = match.distanceSquared;
+    return true;
+}
+
 float WorldNearestEntityDistSqFn(const ScriptWorldBridgeCtx& ctx) {
     return ctx.nearestEntity.hit ? ctx.nearestEntity.distanceSquared : 0.0f;
 }
@@ -2656,6 +2988,8 @@ public:
         das::addExtern<DAS_BIND_FUN(EntityHpFn)>(*this, lib, "entity_hp", rd, "EntityHpFn");
         das::addExtern<DAS_BIND_FUN(EntityCustomFn)>(*this, lib, "entity_custom", rd, "EntityCustomFn");
         das::addExtern<DAS_BIND_FUN(EntityAliveFn)>(*this, lib, "entity_alive", rd, "EntityAliveFn");
+        das::addExtern<DAS_BIND_FUN(EntityActiveFn)>(*this, lib, "entity_active", rd, "EntityActiveFn");
+        das::addExtern<DAS_BIND_FUN(EntityLayerMaskFn)>(*this, lib, "entity_layer_mask", rd, "EntityLayerMaskFn");
 
         das::addExtern<DAS_BIND_FUN(QueueSpawnEntityFn)>(*this, lib, "queue_spawn_entity", mod, "QueueSpawnEntityFn");
         das::addExtern<DAS_BIND_FUN(QueueDestroyEntityByUuidFn)>(*this, lib, "queue_destroy_entity_by_uuid", mod, "QueueDestroyEntityByUuidFn");
@@ -2722,9 +3056,29 @@ public:
         das::addExtern<DAS_BIND_FUN(PresEffectPlayFn)>(*this, lib, "pres_effect_play", mod, "PresEffectPlayFn");
         das::addExtern<DAS_BIND_FUN(PresEffectBurstFn)>(*this, lib, "pres_effect_burst", mod, "PresEffectBurstFn");
         das::addExtern<DAS_BIND_FUN(PresSpinePlayTrackFn)>(*this, lib, "pres_spine_play_track", mod, "PresSpinePlayTrackFn");
+        das::addExtern<DAS_BIND_FUN(PresSpinePlayTrackByUuidFn)>(*this, lib, "pres_spine_play_track_by_uuid", mod, "PresSpinePlayTrackByUuidFn");
+        das::addExtern<DAS_BIND_FUN(PresSpinePlayTrackWithMixTableFn)>(*this, lib, "pres_spine_play_track_with_mix_table", mod, "PresSpinePlayTrackWithMixTableFn");
+        das::addExtern<DAS_BIND_FUN(PresSpinePlayTrackWithMixTableByUuidFn)>(*this, lib, "pres_spine_play_track_with_mix_table_by_uuid", mod, "PresSpinePlayTrackWithMixTableByUuidFn");
         das::addExtern<DAS_BIND_FUN(PresSpineSetSkinFn)>(*this, lib, "pres_spine_set_skin", mod, "PresSpineSetSkinFn");
+        das::addExtern<DAS_BIND_FUN(PresSpineSetSkinByUuidFn)>(*this, lib, "pres_spine_set_skin_by_uuid", mod, "PresSpineSetSkinByUuidFn");
+        das::addExtern<DAS_BIND_FUN(PresSpineSetCompositeSkinFn)>(*this, lib, "pres_spine_set_composite_skin", mod, "PresSpineSetCompositeSkinFn");
+        das::addExtern<DAS_BIND_FUN(PresSpineSetCompositeSkinByUuidFn)>(*this, lib, "pres_spine_set_composite_skin_by_uuid", mod, "PresSpineSetCompositeSkinByUuidFn");
         das::addExtern<DAS_BIND_FUN(PresSpineBindSocketFn)>(*this, lib, "pres_spine_bind_socket", mod, "PresSpineBindSocketFn");
+        das::addExtern<DAS_BIND_FUN(PresSpineBindSocketByUuidFn)>(*this, lib, "pres_spine_bind_socket_by_uuid", mod, "PresSpineBindSocketByUuidFn");
         das::addExtern<DAS_BIND_FUN(PresSpineSplitSlotFn)>(*this, lib, "pres_spine_split_slot", mod, "PresSpineSplitSlotFn");
+        das::addExtern<DAS_BIND_FUN(PresSpineSplitSlotByUuidFn)>(*this, lib, "pres_spine_split_slot_by_uuid", mod, "PresSpineSplitSlotByUuidFn");
+        das::addExtern<DAS_BIND_FUN(PresSpineSetMixRuleFn)>(*this, lib, "pres_spine_set_mix_rule", mod, "PresSpineSetMixRuleFn");
+        das::addExtern<DAS_BIND_FUN(PresSpineSetMixRuleByUuidFn)>(*this, lib, "pres_spine_set_mix_rule_by_uuid", mod, "PresSpineSetMixRuleByUuidFn");
+        das::addExtern<DAS_BIND_FUN(PresSpineBindEventVfxFn)>(*this, lib, "pres_spine_bind_event_vfx", mod, "PresSpineBindEventVfxFn");
+        das::addExtern<DAS_BIND_FUN(PresSpineBindEventVfxByUuidFn)>(*this, lib, "pres_spine_bind_event_vfx_by_uuid", mod, "PresSpineBindEventVfxByUuidFn");
+        das::addExtern<DAS_BIND_FUN(SpineAnimEventCountFn)>(*this, lib, "spine_anim_event_count", rd, "SpineAnimEventCountFn");
+        das::addExtern<DAS_BIND_FUN(SpineAnimEventActorUuidHiFn)>(*this, lib, "spine_anim_event_actor_uuid_hi", rd, "SpineAnimEventActorUuidHiFn");
+        das::addExtern<DAS_BIND_FUN(SpineAnimEventActorUuidLoFn)>(*this, lib, "spine_anim_event_actor_uuid_lo", rd, "SpineAnimEventActorUuidLoFn");
+        das::addExtern<DAS_BIND_FUN(SpineAnimEventKeyFn)>(*this, lib, "spine_anim_event_key", rd, "SpineAnimEventKeyFn");
+        das::addExtern<DAS_BIND_FUN(SpineAnimEventTrackFn)>(*this, lib, "spine_anim_event_track", rd, "SpineAnimEventTrackFn");
+        das::addExtern<DAS_BIND_FUN(SpineAnimEventIntValueFn)>(*this, lib, "spine_anim_event_int_value", rd, "SpineAnimEventIntValueFn");
+        das::addExtern<DAS_BIND_FUN(SpineAnimEventFloatValueFn)>(*this, lib, "spine_anim_event_float_value", rd, "SpineAnimEventFloatValueFn");
+        das::addExtern<DAS_BIND_FUN(SpineAnimEventTimeSecFn)>(*this, lib, "spine_anim_event_time_sec", rd, "SpineAnimEventTimeSecFn");
         das::addExtern<DAS_BIND_FUN(PresTimeSetRateFn)>(*this, lib, "pres_time_set_rate", mod, "PresTimeSetRateFn");
         das::addExtern<DAS_BIND_FUN(PresTimePauseFn)>(*this, lib, "pres_time_pause", mod, "PresTimePauseFn");
         das::addExtern<DAS_BIND_FUN(PresTimeRestartFn)>(*this, lib, "pres_time_restart", mod, "PresTimeRestartFn");
@@ -2775,8 +3129,11 @@ public:
         // Wave 11: Spatial 2D Queries & Camera2D Feel Controls (1:1 with Wave 10 IScriptWorldContext).
         das::addExtern<DAS_BIND_FUN(WorldQueryCountInRectFn)>(*this, lib, "world_query_count_in_rect", mod, "WorldQueryCountInRectFn");
         das::addExtern<DAS_BIND_FUN(WorldQueryCountInRadiusFn)>(*this, lib, "world_query_count_in_radius", mod, "WorldQueryCountInRadiusFn");
+        das::addExtern<DAS_BIND_FUN(WorldQueryCountInRectFilteredFn)>(*this, lib, "world_query_count_in_rect_filtered", mod, "WorldQueryCountInRectFilteredFn");
+        das::addExtern<DAS_BIND_FUN(WorldQueryCountInRadiusFilteredFn)>(*this, lib, "world_query_count_in_radius_filtered", mod, "WorldQueryCountInRadiusFilteredFn");
         das::addExtern<DAS_BIND_FUN(WorldFindNearestEntityFn)>(*this, lib, "world_find_nearest_entity", mod, "WorldFindNearestEntityFn");
         das::addExtern<DAS_BIND_FUN(WorldFindNearestEntityUuidFn)>(*this, lib, "world_find_nearest_entity_uuid", mod, "WorldFindNearestEntityUuidFn");
+        das::addExtern<DAS_BIND_FUN(WorldFindNearestEntityFilteredFn)>(*this, lib, "world_find_nearest_entity_filtered", mod, "WorldFindNearestEntityFilteredFn");
         das::addExtern<DAS_BIND_FUN(WorldNearestEntityHitFn)>(*this, lib, "world_nearest_entity_hit", rd, "WorldNearestEntityHitFn");
         das::addExtern<DAS_BIND_FUN(WorldNearestEntityUuidHiFn)>(*this, lib, "world_nearest_entity_uuid_hi", rd, "WorldNearestEntityUuidHiFn");
         das::addExtern<DAS_BIND_FUN(WorldNearestEntityUuidLoFn)>(*this, lib, "world_nearest_entity_uuid_lo", rd, "WorldNearestEntityUuidLoFn");

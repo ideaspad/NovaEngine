@@ -1,6 +1,63 @@
-# CORE-08 任务证据记录：Spine 正式入口审计与官方 Spine 4.2 实测
+# CORE-08 任务证据记录：Spine 正式入口闭环（Wave A Runtime + Wave B 双脚本/NanoAOT）与官方 Spine 4.2 实测
 
-**结论摘要：`失败（源码修复阻塞于历史 Review 锁）`。**
+**结论摘要：`Done（Round 19 Wave A cc5522d + Wave B R19-CORE08-28-SCR 全链路通过）`。**
+在基线 `09c7af2`（已含 Wave A `cc5522d` 在 `runtime_presentation_commands.cpp` / `runtime_spine.{hpp,cpp}` 落地的 10 项 `Runtime2DApp` Spine 正式入口、跨步 UUID 寻址、双/多层组合换装、混合规则表与预检逻辑；以及同批 `r19-core09-haptics` 接入的 `Runtime2DPlugin` 常规帧 `RuntimeSpine::SetStepEventObserver` -> `LiveVfxSlot` 事务爆发闭环）之上，本轮 **`R19-CORE08-28-SCR`** 完整关闭 `CORE-08` 的脚本与 NanoAOT 正式入口闭环：
+1. **三端同步预检硬化**：在 [script_world_api.hpp](../../engine/runtime_2d/script_world_api.hpp) 拆分 `ValidatePresentationCommand` 分支，并与 [script_bridge_das.cpp](../../engine/runtime_2d/script_bridge_das.cpp)、[runtime2d_nano_aot_module.das](../../templates/web/runtime2d_nano_aot_module.das)、[runtime2d_nano_aot_host.cpp.tmpl](../../templates/web/runtime2d_nano_aot_host.cpp.tmpl) 同步强制校验 `PresOrderInsertAtSlot` / `PresSpinePlayTrack` / `PresSpineSetSkin` / `PresSpineBindSocket` / `PresSpineSplitSlot` 的 `> UINT32_MAX` 越界键、错位零键、轨道越界（`trackIndex >= 16`）、未用保留标志位及同批 `targetLocalRef` XOR 跨步 `uuidHigh/uuidLow` 互斥约束，确保越界皮肤键在 `StagePresentationCommand` 固定步提交前即触发 `FirstErrorLatch` 回滚且零残留回执。
+2. **双脚本/NanoAOT 正式 Spine 入口（20 个新函数，双桥 222/222 1:1 对等，保持协议摘要 `9eabd05317606873d338d3a975e02adbfaa2e9566dea56cde54f330eb5653ae3` 零漂移）**：新增 `pres_spine_play_track_by_uuid`、`pres_spine_play_track_with_mix_table[_by_uuid]`、`pres_spine_set_skin_by_uuid`、`pres_spine_set_composite_skin[_by_uuid]`（2–4 层打包 `keyB/keyA`）、`pres_spine_bind_socket_by_uuid`、`pres_spine_split_slot_by_uuid`、`pres_spine_set_mix_rule[_by_uuid]`、`pres_spine_bind_event_vfx[_by_uuid]` 与 8 个 `spine_anim_event_*` 动画事件只读回读接口；`IScriptWorldContext` 新增向后兼容默认虚方法 `StageSpineMixRule` / `StageSpineEventVfxRule` / `SpineAnimationEventCount` / `ReadSpineAnimationEventAt`，NanoAOT 通过 `WorldPresentationCmd::auxKind`（`1`/`2`）严格按原调用序失败关闭回放，保持 V17 批容量预算与零 STL 隔离。
+3. **全套实测通过（零泄漏）**：`presentation_ops.py --verify-repo`（`ops=64` + 20 项 Spine 双桥守卫）、`tests/reload_dascript/verify_world_bridge.py`（222 函数 / 32 常量对等、Release + ASan/UBSan 双跑确定、`g14_world_bridge_checks=193`、`CORE08-CORE28-CONTRACTS` PASS）、`tests/reload_dascript/verify.py --allow-custom-archives`（`ergonomics_checks=536`、`shipping_checks=80`、`nano_contract_checks=52`、`world_interp == world_nano`、`core08_core28_interp` PASS）、LIVE Chrome `tests/dascript_aot/verify.py`（WebGL2 0 像素差）、MSVC x64 Release 5 套原生测试含官方 Spine 4.2（`nova_runtime_spine_tests`、`nova_runtime_spine_app_tests`、`nova_runtime_2d_tests`、`nova_wave_integration_tests`、`nova_runtime_gameplay_w10_tests`）、`tools/project_builder` 308 项单测与仓外真双 VM（daScript 0.6.6 解释器 vs Standalone NanoAOT）逐比特差分（含越界拒绝、3 层组合换装、混合规则、事件 VFX 绑定与事件回读）全部 0 失败、0 堆泄漏。
+
+> **历史基线记录留存（`bc8b5af`）**：下方“历史基线审计记录（`bc8b5af`）”完整保留首轮只读审计与反例实证，用于追溯 Wave A + Wave B 逐项关闭前后的对照。
+
+---
+
+## Round 19（`R19-CORE08-28-SCR`）闭环实测与验收汇总
+
+| 项目 | 实测记录 |
+| --- | --- |
+| 身份与基线 | 日期：`2026-12-25`；运行号：`CORE08-R19-RUN-01..07`；执行者：`r19-core08-28-scr`（owner `7ec40b9c-a2ca-406b-9d93-fde2418fe34c`）；基线：`09c7af2`（含 Wave A `cc5522d`） |
+| 改动范围（严格白名单内） | [script_world_api.hpp](../../engine/runtime_2d/script_world_api.hpp)、[script_bridge_das.cpp](../../engine/runtime_2d/script_bridge_das.cpp)、[runtime2d_nano_aot_module.das](../../templates/web/runtime2d_nano_aot_module.das)、[runtime2d_nano_aot_host.cpp.tmpl](../../templates/web/runtime2d_nano_aot_host.cpp.tmpl)、[presentation_ops.py](../../tools/binding_generator/presentation_ops.py)、[mock_script_world.hpp](../../tests/reload_dascript/mock_script_world.hpp)、[test_world_bridge_contract.cpp](../../tests/reload_dascript/test_world_bridge_contract.cpp)、[test_nano_field_contract.cpp](../../tests/reload_dascript/test_nano_field_contract.cpp)、[test_world_modes.cpp](../../tests/reload_dascript/test_world_modes.cpp)、[CORE-08.md](CORE-08.md)、[CORE-28.md](CORE-28.md) |
+| 环境与工具链 | Windows 10 x64；MSVC VS 17 2022（`19.44.35229.0`）；官方 `spine-cpp 4.2`（`C:\nv41sdk\vendor\spine-runtimes-4.2`，`0cc0803ea700`）；RmlUi 6.1（`C:/AA/.temp/NovaEngine/deps/rmlui-58c75153`）；`C:\nv41sdk\env.ps1`（Emscripten `3.1.41-git`、daScript `0.6.6`、Node `v26.13.0`、Headless Chrome）；Python `3.14.6`；所有临时构建隔离于 `D:\nova-tmp\r19-core08-28-scr` 且交付前完整清理 |
+
+### R19 精确命令与实测结果
+
+| 运行号 | 验证项与精确命令 | 退出码 | 实测关键输出 |
+| --- | --- | :---: | --- |
+| `CORE08-R19-01` | `python -B tools/binding_generator/presentation_ops.py --verify-repo .` + `python -B -m unittest tools/binding_generator/tests/test_presentation_ops.py -v` | `0` | `PASS presentation_ops_parity ops=64 digest=9eabd05317606873d338d3a975e02adbfaa2e9566dea56cde54f330eb5653ae3`；`Ran 8 tests — OK` |
+| `CORE08-R19-02` | `. C:\nv41sdk\env.ps1; $env:NOVA_TOOLCHAIN_ROOT="C:\nv41sdk"; python -B tests/reload_dascript/verify_world_bridge.py --output D:\nova-tmp\r19-core08-28-scr\wb` | `0` | `PASS API-PARITY functions=222 constants=32`；`PASS ADR-0012-SCAN files=8`；`PASS HEADERS count=11`；`PASS LEGACY-NANO-PRUNING compiled=1`；Release + ASan/UBSan 均 2x 确定：`g14_world_bridge_checks=193 active=0 bytes=0 clean=1`；`PASS CORE08-CORE28-CONTRACTS spine_preflight=1 mix_event=1 spatial_u2_u4=1`；`PASS SCRIPTING-CAPACITY` |
+| `CORE08-R19-03` | `. C:\nv41sdk\env.ps1; $env:NOVA_TOOLCHAIN_ROOT="C:\nv41sdk"; python -B tests/reload_dascript/verify.py --output D:\nova-tmp\r19-core08-28-scr\rd --allow-custom-archives` | `0` | `checks=72`、`r2d_host_checks=146`、`ergonomics_checks=536`、`shipping_checks=80`、`PASS SHIPPING-SYMBOL-AUDIT leaked_obj=0 leaked_map=0`、`nano_contract_checks=52`、`world_interp == world_nano` 2x 确定、`PASS WORLD core08_core28_interp u1_latch=1 u2_u4_filtered=1 spine_oob_rej=1 spine_ergonomics=1`、`active=0 bytes=0 clean=1` |
+| `CORE08-R19-04` | LIVE Chrome: `. C:\nv41sdk\env.ps1; $env:NOVA_TOOLCHAIN_ROOT="C:\nv41sdk"; python -B tests/dascript_aot/verify.py --output D:\nova-tmp\r19-core08-28-scr\aot` | `0` | `PASS E02 daScript AOT Equivalence: WebGL2 Interpreter vs Standalone AOT \| 80 ticks trajectoryHash=2c19039042836046 \| finalScore=165 coins=2 hits=4 \| all 2x5 frames 0-pixel-diff \| perturbed48 delta=1820 px`；`glErrors=0 activeCount=0` |
+| `CORE08-R19-05` | MSVC VS 17 2022 x64 Release（`-DNOVA_ENABLE_SPINE=ON -DNOVA_SPINE_VENDOR_DIR=C:/nv41sdk/vendor/spine-runtimes-4.2 -DRMLUI_SOURCE_DIR=C:/AA/.temp/NovaEngine/deps/rmlui-58c75153`）构建并直跑 5 套测试 | `0` | `nova_runtime_2d_tests`（`0 failures`）；`nova_wave_integration_tests`（`PASS checks=13035 failures=0 leaks=0`）；`nova_runtime_gameplay_w10_tests`（`ALL PASSED (W10 + W12 + CORE-07, 0 leaks)`）；`nova_runtime_spine_tests`（官方 Spine 4.2 含 `PASS CORE-08 formal Runtime2DApp Spine entrypoints, preflight rejection & composite skin`，0 leaks）；`nova_runtime_spine_app_tests`（官方 Spine 4.2，0 leaks） |
+| `CORE08-R19-06` | `python -B -m unittest discover -s tools/project_builder -p "test_*.py"` | `0` | `Ran 308 tests in 533.818s — OK (skipped=6)` |
+| `CORE08-R19-07` | 仓外真实双 VM 差分（`D:\nova-tmp\r19-core08-28-scr\diff\run_r19_diff.py`，daScript 0.6.6 解释器 vs Standalone NanoAOT） | `0` | `STEP 6 ok=0 err=1 latch=1`（`skinKey > UINT32_MAX` 预检双端一致拒绝）、`STEP 7 ok=1 pres=2 mix=1 evfx=1 pres0=op29,f3,kB8589934593,kA3 pres1=op28,f3,kB2`（3 层组合换装 + 混合规则 + 规则表播放 + 事件 VFX 绑定 + 动画事件回读双端逐比特一致）、`HEAP active=0 bytes=0 clean=1` |
+| `CORE08-R19-08` | `python -B scripts/check_docs.py` & `python -B -m unittest discover -s scripts -p "test_*.py"` | `0` | 文档与脚本公共门禁全部通过（见文末实测输出） |
+
+### R19 十五项验收检查闭环判定
+
+| 检查号与目标 | 运行号与实测摘要 | 判定 | 说明 |
+| --- | --- | :---: | --- |
+| 01 功能 | `CORE08-R19-02/03/05/07`：Wave A 正式 Runtime 入口 + Wave B 20 个双脚本/NanoAOT 正式 Spine 函数（组合换装、混合规则、跨步 UUID、事件 VFX 绑定、事件回读）+ `r19-core09-haptics` 常规帧事件观察器闭环全过 | **通过** | 全部 5 项历史缺口关闭 |
+| 02 边界 | `CORE08-R19-02/03/07`：`skinKey > UINT32_MAX`、错位 `keyA`/`keyB`、`trackIndex >= 16`、`flags` 保留位、零层/未用层非零、`targetLocalRef` XOR `uuid` 全部在预检阶段拒绝 | **通过** | 三端预检与单元测试全覆盖 |
+| 03 错误 | `CORE08-R19-02/03/05/07`：首错锁存 `InvalidArgument(1)`，坏末层/越界键回滚固定步且零残留回执 | **通过** | 解释器与 NanoAOT 错码一致 |
+| 04 恢复 | `CORE08-R19-03/05/07`：越界/坏皮肤拒绝后下一有效步双端干净恢复并保持原姿态 | **通过** | 已覆盖单层与多层组合换装 |
+| 05 生命周期 | `CORE08-R19-05`：官方 Spine 4.2 `Restart`、设备丢失重建、文档关闭释放全过 | **通过** | 零残留句柄 |
+| 06 内存 | `CORE08-R19-02/03/04/05/07`：MSVC Release、WASM Release、ASan/UBSan、LIVE Chrome 全部 `active=0 bytes=0 clean=1` | **通过** | 零堆泄漏、零 Sanitizer 诊断 |
+| 07 并发 | 单线程脚本 Owner 线程语义；多线程 Spine 姿态求值归口 CORE-37 / V15 | **N/A（归 CORE-37）** | 范围清晰区分 |
+| 08 性能 | 稳态帧耗与压测归口 CORE-50 / P25 | **N/A（归 CORE-50）** | 零新增堆分配路径 |
+| 09 跨端 | `CORE08-R19-02/03/04/05/07`：Windows x64 MSVC Release + Emscripten WASM32（daScript 0.6.6 解释器 + Standalone NanoAOT）+ LIVE Chrome WebGL2 全过 | **通过** | Android/iOS 真机属跨平台发布门禁范围 |
+| 10 正式集成 | `CORE08-R19-02/03/05/07`：全链路经 `IScriptWorldContext` / 双脚本桥 / NanoAOT / `Runtime2DApp` 正式入口驱动，禁止测试手调助手代替常规帧 | **通过** | 达到正式消费者闭环 |
+| 11 真实制品 | `CORE08-R19-04/05/06`：官方 `spine-cpp 4.2@0cc0803ea700`、真实 Standalone NanoAOT WASM + LIVE Chrome WebGL2、`tools/project_builder` 308 项导出/构建回归全过 | **通过** | 制品与依赖锁完整 |
+| 12 可观测性 | 全 8 组运行号、精确命令、退出码与关键断言输出留档 | **通过** | 可直接按表复现 |
+| 13 自动化回归 | `presentation_ops.py`、`verify_world_bridge.py`、`verify.py`、`dascript_aot/verify.py`、MSVC 5 套件、`project_builder` 308 单测、`check_docs.py` 全通过 | **通过** | 新增合同与双 VM 用例均已入库 |
+| 14 兼容 | 协议摘要 `9eabd05317606873d338d3a975e02adbfaa2e9566dea56cde54f330eb5653ae3` 零漂移；`IScriptWorldContext` 新增方法带默认实现向后兼容；严格 ADR-0012 零 STL | **通过** | `ADR-0012-SCAN`、`HEADERS=11`、`SHIPPING-SYMBOL-AUDIT` 全过 |
+| 15 独立复核 | 交由 `@rev-r19-a` 独立复核 R19 提交与实跑证据 | **待独立复核（`@rev-r19-a`）** | 随本轮交接单送审 |
+
+---
+
+## 历史基线审计记录（`bc8b5af`，已由 Round 19 Wave A + Wave B 关闭）
+
+> 以下章节保留基线 `bc8b5af` 只读审计时的原始证据与反例记录，便于对照审计追踪。
+
+**历史基线结论摘要：`失败（源码修复阻塞于历史 Review 锁）`。**
 在基线 `bc8b5af` 下使用已准入官方 Esoteric `spine-cpp 4.2`（`0cc0803ea7003a51a1939b87262c8bedb4986494`）仓外构建并运行现有测试，`nova_runtime_spine_tests` 与 `nova_runtime_spine_app_tests` **2/2 通过**（零堆泄漏）。但对真实正式调用链（`IScriptWorldContext` / daScript 解释桥 / NanoAOT -> `runtime_presentation_commands.cpp` -> `Runtime2DApp::StepFixedTicks` / `AdvanceFrame` / `RenderFrame` -> `runtime_spine.cpp` & `runtime_vfx_transaction.cpp`）的源码审计与仓外独立复现程序（`%TEMP%\nova-core-08\repro_core08.exe`）实证表明：**CORE-08 的正式入口验收当前失败**——存在 5 项明确缺口（含皮肤键越界未在预检拒绝、双层组合换装与混合规则表仅测试助手、跨步操作既有 Spine 实体受阻、Wave 12 骨骼挂点全变换同步与 Spine 动画事件驱动 VFX 爆发均 100% 仅测试助手且未接入 `Runtime2DApp` 常规帧推进）。目标源码文件均处于 `high20-lead` 2026-12-21 历史 `Review` 占用下，本轮严守只读源码约束，仅交付本证据报告与可执行接线方案。
 
 ## 任务与预登记

@@ -18,6 +18,7 @@
 #include "runtime2d_nano_aot_host.hpp"
 
 #include <math.h>
+#include <new>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -462,12 +463,172 @@ bool TestNanoAotWorldBridgeContract(AllocatorContext allocator) {
     return true;
 }
 
+bool TestCore08SpineAndCore28SpatialContracts(AllocatorContext allocator) {
+    using namespace nova::presentation::contract;
+
+    // 1. CORE-08 stage-time >UINT32_MAX, misplaced-lane, mixed localRef+UUID, and composite-skin validation.
+    ScriptPresentationCmd oobSkin{};
+    oobSkin.opcode = ScriptUnifiedOpCode::PresSpineSetSkin;
+    oobSkin.targetLocalRef = 1u;
+    oobSkin.keyB = UINT64_C(0x100000001);
+    CHECK(ValidatePresentationCommand(oobSkin, 1u, 1u).code == ContractError::InvalidArgument);
+
+    ScriptPresentationCmd misplacedSkin{};
+    misplacedSkin.opcode = ScriptUnifiedOpCode::PresSpineSetSkin;
+    misplacedSkin.targetLocalRef = 1u;
+    misplacedSkin.keyA = 1u;
+    misplacedSkin.keyB = 0u;
+    CHECK(ValidatePresentationCommand(misplacedSkin, 1u, 1u).code == ContractError::InvalidArgument);
+
+    ScriptPresentationCmd mixedSkin{};
+    mixedSkin.opcode = ScriptUnifiedOpCode::PresSpineSetSkin;
+    mixedSkin.targetLocalRef = 1u;
+    mixedSkin.uuidLow = 100u;
+    mixedSkin.keyB = 2u;
+    CHECK(ValidatePresentationCommand(mixedSkin, 1u, 1u).code == ContractError::InvalidArgument);
+
+    ScriptPresentationCmd uuidCompositeSkin{};
+    uuidCompositeSkin.opcode = ScriptUnifiedOpCode::PresSpineSetSkin;
+    uuidCompositeSkin.uuidHigh = 1u;
+    uuidCompositeSkin.uuidLow = 100u;
+    uuidCompositeSkin.flags = 2u;
+    uuidCompositeSkin.keyB = UINT64_C(1) | (UINT64_C(2) << 32u);
+    CHECK(!ValidatePresentationCommand(uuidCompositeSkin, 1u, 0u).HasError());
+
+    ScriptPresentationCmd badCompositeUnused{};
+    badCompositeUnused = uuidCompositeSkin;
+    badCompositeUnused.keyA = 9u; // unused lane 2 non-zero when flags==2
+    CHECK(ValidatePresentationCommand(badCompositeUnused, 1u, 0u).code == ContractError::InvalidArgument);
+
+    ScriptPresentationCmd badCompositeCount{};
+    badCompositeCount = uuidCompositeSkin;
+    badCompositeCount.flags = 5u;
+    CHECK(ValidatePresentationCommand(badCompositeCount, 1u, 0u).code == ContractError::InvalidArgument);
+
+    ScriptPresentationCmd oobPlay{};
+    oobPlay.opcode = ScriptUnifiedOpCode::PresSpinePlayTrack;
+    oobPlay.targetLocalRef = 1u;
+    oobPlay.keyB = UINT64_C(0x100000001);
+    CHECK(ValidatePresentationCommand(oobPlay, 1u, 1u).code == ContractError::InvalidArgument);
+
+    ScriptPresentationCmd badTrackPlay{};
+    badTrackPlay.opcode = ScriptUnifiedOpCode::PresSpinePlayTrack;
+    badTrackPlay.targetLocalRef = 1u;
+    badTrackPlay.u32A = 16u;
+    badTrackPlay.keyB = 1u;
+    CHECK(ValidatePresentationCommand(badTrackPlay, 1u, 1u).code == ContractError::InvalidArgument);
+
+    ScriptPresentationCmd uuidMixPlay{};
+    uuidMixPlay.opcode = ScriptUnifiedOpCode::PresSpinePlayTrack;
+    uuidMixPlay.uuidHigh = 1u;
+    uuidMixPlay.uuidLow = 100u;
+    uuidMixPlay.u32A = 0u;
+    uuidMixPlay.keyB = 3u;
+    uuidMixPlay.flags = 3u; // loop | useMixRuleTable
+    CHECK(!ValidatePresentationCommand(uuidMixPlay, 1u, 0u).HasError());
+
+    ScriptPresentationCmd oobSocket{};
+    oobSocket.opcode = ScriptUnifiedOpCode::PresSpineBindSocket;
+    oobSocket.targetLocalRef = 1u;
+    oobSocket.keyA = UINT64_C(0x100000001);
+    CHECK(ValidatePresentationCommand(oobSocket, 1u, 1u).code == ContractError::InvalidArgument);
+
+    ScriptPresentationCmd misplacedSocket{};
+    misplacedSocket.opcode = ScriptUnifiedOpCode::PresSpineBindSocket;
+    misplacedSocket.targetLocalRef = 1u;
+    misplacedSocket.keyA = 2u;
+    misplacedSocket.keyB = 1u;
+    CHECK(ValidatePresentationCommand(misplacedSocket, 1u, 1u).code == ContractError::InvalidArgument);
+
+    ScriptPresentationCmd oobSplit{};
+    oobSplit.opcode = ScriptUnifiedOpCode::PresSpineSplitSlot;
+    oobSplit.targetLocalRef = 1u;
+    oobSplit.keyA = UINT64_C(0x100000001);
+    CHECK(ValidatePresentationCommand(oobSplit, 1u, 1u).code == ContractError::InvalidArgument);
+
+    ScriptPresentationCmd oobOrder{};
+    oobOrder.opcode = ScriptUnifiedOpCode::PresOrderInsertAtSlot;
+    oobOrder.targetLocalRef = 2u;
+    oobOrder.secondaryLocalRef = 1u;
+    oobOrder.keyA = UINT64_C(0x100000001);
+    CHECK(ValidatePresentationCommand(oobOrder, 1u, 2u).code == ContractError::InvalidArgument);
+
+    // 2. CORE-08 ValidateSpineMixRuleCmd & ValidateSpineEventVfxRuleCmd contracts.
+    ScriptSpineMixRuleCmd defaultMix{ScriptEntityUuid{1u, 100u}, 0u, 0u, 0u, 0.25f};
+    CHECK(!ValidateSpineMixRuleCmd(defaultMix, 1u, 0u).HasError());
+    ScriptSpineMixRuleCmd pairMix{ScriptEntityUuid{}, 1u, 1u, 2u, 0.15f};
+    CHECK(!ValidateSpineMixRuleCmd(pairMix, 1u, 1u).HasError());
+    ScriptSpineMixRuleCmd badHalfMix{ScriptEntityUuid{1u, 100u}, 0u, 1u, 0u, 0.15f};
+    CHECK(ValidateSpineMixRuleCmd(badHalfMix, 1u, 0u).code == ContractError::InvalidArgument);
+    ScriptSpineMixRuleCmd badMixedTargetMix{ScriptEntityUuid{1u, 100u}, 1u, 1u, 2u, 0.15f};
+    CHECK(ValidateSpineMixRuleCmd(badMixedTargetMix, 1u, 1u).code == ContractError::InvalidArgument);
+    ScriptSpineMixRuleCmd badNegMix{ScriptEntityUuid{1u, 100u}, 0u, 1u, 2u, -0.1f};
+    CHECK(ValidateSpineMixRuleCmd(badNegMix, 1u, 0u).code == ContractError::InvalidArgument);
+
+    ScriptSpineEventVfxRuleCmd goodEvt{ScriptEntityUuid{1u, 100u}, 0u, 7u, 0xE001u, 3u, 4u, 0xFFFFFFFFu, 1.0f};
+    CHECK(!ValidateSpineEventVfxRuleCmd(goodEvt, 1u, 0u).HasError());
+    ScriptSpineEventVfxRuleCmd badEvtZero{ScriptEntityUuid{1u, 100u}, 0u, 0u, 0xE001u, 3u, 4u, 0xFFFFFFFFu, 1.0f};
+    CHECK(ValidateSpineEventVfxRuleCmd(badEvtZero, 1u, 0u).code == ContractError::InvalidArgument);
+    ScriptSpineEventVfxRuleCmd badEvtScale{ScriptEntityUuid{1u, 100u}, 0u, 7u, 0xE001u, 3u, 4u, 0xFFFFFFFFu, 0.0f};
+    CHECK(ValidateSpineEventVfxRuleCmd(badEvtScale, 1u, 0u).code == ContractError::InvalidArgument);
+
+    // 3. CORE-28 U2-U4 spatial filter parity on ScriptEntitySnapshot (active, layerMask, hasWorldAabb).
+    void* worldMem = allocator.allocate(allocator.state, sizeof(MockScriptWorldContext), alignof(MockScriptWorldContext));
+    CHECK(worldMem != nullptr);
+    auto* worldPtr = new (worldMem) MockScriptWorldContext();
+    auto destroyWorld = [&]() noexcept {
+        worldPtr->~MockScriptWorldContext();
+        allocator.deallocate(allocator.state, worldMem, sizeof(MockScriptWorldContext), alignof(MockScriptWorldContext));
+    };
+    MockScriptWorldContext& world = *worldPtr;
+    world.entityCount = 3u;
+    world.entities[0].uuid = ScriptEntityUuid{1u, 10u};
+    world.entities[0].alive = true;
+    world.entities[0].active = false; // U2: inactive at origin
+    world.entities[0].layerMask = 1u;
+
+    world.entities[1].uuid = ScriptEntityUuid{1u, 20u};
+    world.entities[1].alive = true;
+    world.entities[1].active = true;
+    world.entities[1].layerMask = 0u; // U3: zero layerMask at origin
+
+    world.entities[2].uuid = ScriptEntityUuid{1u, 30u};
+    world.entities[2].alive = true;
+    world.entities[2].active = true;
+    world.entities[2].layerMask = 2u;
+    world.entities[2].world = ScriptTransform2D{0.0f, 0.0f, 0.0f, 1.0f, 1.0f};
+    world.entities[2].width = 40.0f;
+    world.entities[2].height = 20.0f;
+    world.entities[2].hasWorldAabb = true; // U4: off-center [0, 40] x [-10, 10]
+    world.entities[2].aabbMinX = 0.0;
+    world.entities[2].aabbMinY = -10.0;
+    world.entities[2].aabbMaxX = 40.0;
+    world.entities[2].aabbMaxY = 10.0;
+
+    // Right wing [25, -5]..[35, 5] hits entity 2; left wing [-15, -5]..[-5, 5] misses entity 2!
+    const bool rRightOk = world.QueryEntitiesInRect(Rect2(Vec2(25.0f, -5.0f), Vec2(10.0f, 10.0f)), {}).Value().totalMatched == 1u;
+    const bool rLeftOk = world.QueryEntitiesInRect(Rect2(Vec2(-15.0f, -5.0f), Vec2(10.0f, 10.0f)), {}).Value().totalMatched == 0u;
+    ScriptSpatialQueryFilter mask0{};
+    mask0.layerMask = 0u;
+    const bool rMask0Ok = world.QueryEntitiesInRect(Rect2(Vec2(-100.0f, -100.0f), Vec2(200.0f, 200.0f)), {}, mask0).Value().totalMatched == 0u;
+    ScriptSpatialQueryFilter includeInactive{};
+    includeInactive.activeOnly = false;
+    includeInactive.layerMask = 1u;
+    const bool rInactiveOk = world.QueryEntitiesInRadius(Vec2(0.0f, 0.0f), 1.0f, {}, includeInactive).Value().totalMatched == 1u;
+    destroyWorld();
+    CHECK(rRightOk && rLeftOk && rMask0Ok && rInactiveOk);
+
+    printf("PASS CORE08-CORE28-CONTRACTS spine_preflight=1 mix_event=1 spatial_u2_u4=1\n");
+    return true;
+}
+
 } // namespace
 
 int main() {
     HeapAllocator heap;
     const bool ok = TestDasRuntimeLeaseRefcounting() &&
-                    TestNanoAotWorldBridgeContract(heap.Context());
+                    TestNanoAotWorldBridgeContract(heap.Context()) &&
+                    TestCore08SpineAndCore28SpatialContracts(heap.Context());
     const bool clean = heap.ActiveCount() == 0u && heap.ActiveBytes() == 0u &&
                        heap.InvalidDeallocationCount() == 0u && heap.CrossContextDeallocationCount() == 0u;
     printf("g14_world_bridge_checks=%u active=%llu bytes=%llu clean=%d\n", g_checks,

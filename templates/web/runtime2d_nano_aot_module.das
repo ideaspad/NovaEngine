@@ -242,6 +242,13 @@ struct WorldEntitySnapshot {
     custom3 : int64
     aabbHalfX : float
     aabbHalfY : float
+    active : int
+    layerMask : uint
+    hasWorldAabb : int
+    aabbMinX : double
+    aabbMinY : double
+    aabbMaxX : double
+    aabbMaxY : double
 }
 
 struct WorldSpawnCmd {
@@ -299,6 +306,13 @@ struct WorldPropsCmd {
     custom3 : int64
     aabbHalfX : float
     aabbHalfY : float
+    active : int
+    layerMask : uint
+    hasWorldAabb : int
+    aabbMinX : double
+    aabbMinY : double
+    aabbMaxX : double
+    aabbMaxY : double
 }
 
 struct WorldSpriteCmd {
@@ -409,6 +423,19 @@ struct WorldPresentationCmd {
     f2 : float
     f3 : float
     f4 : float
+    auxKind : uint
+}
+
+struct WorldSpineAnimEvent {
+    actorUuidHigh : uint64
+    actorUuidLow : uint64
+    advanceSeq : uint64
+    playbackId : uint64
+    trackIndex : uint
+    eventKey : uint
+    intValue : int
+    floatValue : float
+    eventTimeSec : float
 }
 
 struct Runtime2DWorldCtx {
@@ -441,8 +468,8 @@ struct Runtime2DWorldCtx {
     uiEvents : WorldUiActionEvent[32]
     uiEventCount : uint
 
-    // Group 2: Entity snapshots (step-start, up to 512 entities)
-    entities : WorldEntitySnapshot[512]
+    // Group 2: Entity snapshots (step-start, up to 1024 entities)
+    entities : WorldEntitySnapshot[1024]
     entityCount : uint
     entityCapacity : uint
 
@@ -550,6 +577,10 @@ struct Runtime2DWorldCtx {
     nearestUuidLow : uint64
     nearestEntityIndex : int
     nearestDistSq : float
+
+    // CORE-08: Frame Spine animation event snapshot
+    spineEvents : WorldSpineAnimEvent[64]
+    spineEventCount : uint
 }
 
 def private is_finite_f32(v : float) : bool {
@@ -867,7 +898,7 @@ def public find_entity_index_by_uuid(var world : Runtime2DWorldCtx; uuidHi : uin
         latch_world_fault(world, 1u, "zero entity uuid")
         return -1
     }
-    let n = world.entityCount < 512u ? int(world.entityCount) : 512
+    let n = world.entityCount < 1024u ? int(world.entityCount) : 1024
     for (i in range(n)) {
         if (world.entities[i].uuidHigh == uuidHi && world.entities[i].uuidLow == uuidLo) {
             return i
@@ -877,7 +908,7 @@ def public find_entity_index_by_uuid(var world : Runtime2DWorldCtx; uuidHi : uin
 }
 
 def private check_entity_index(var world : Runtime2DWorldCtx; index : uint) : bool {
-    if (index < world.entityCount && index < 512u) {
+    if (index < world.entityCount && index < 1024u) {
         return true
     }
     latch_world_fault(world, 2u, "entity index out of range")
@@ -955,6 +986,12 @@ def public entity_custom(var world : Runtime2DWorldCtx; index : uint; slot : uin
 }
 def public entity_alive(var world : Runtime2DWorldCtx; index : uint) : bool {
     return check_entity_index(world, index) && world.entities[int(index)].alive != 0
+}
+def public entity_active(var world : Runtime2DWorldCtx; index : uint) : bool {
+    return check_entity_index(world, index) && world.entities[int(index)].active != 0
+}
+def public entity_layer_mask(var world : Runtime2DWorldCtx; index : uint) : uint {
+    return check_entity_index(world, index) ? world.entities[int(index)].layerMask : 0u
 }
 
 def public queue_spawn_entity(var world : Runtime2DWorldCtx; uuidHi : uint64; uuidLo : uint64;
@@ -2136,7 +2173,7 @@ def public pres_order_set_group(var world : Runtime2DWorldCtx; targetLocalRef : 
 def public pres_order_insert_at_slot(var world : Runtime2DWorldCtx; targetLocalRef : uint; hostLocalRef : uint; slotKey : uint64) : bool {
     if (world.errorLatched != 0) { return false }
     if (!valid_local_ref(world, targetLocalRef, false) || !valid_local_ref(world, hostLocalRef, false) ||
-        slotKey == 0ul || targetLocalRef == hostLocalRef) {
+        slotKey == 0ul || slotKey > 4294967295ul || targetLocalRef == hostLocalRef) {
         latch_first_error(world, 1u, 5u, world.opCount + 1u, 25u, 1ul, 0u, 0u, "invalid order insert at slot")
         return false
     }
@@ -2188,7 +2225,8 @@ def public pres_effect_burst(var world : Runtime2DWorldCtx; instLocalRef : uint;
 def public pres_spine_play_track(var world : Runtime2DWorldCtx; targetLocalRef : uint; trackIndex : uint;
                                  animKey : uint64; loop : bool; mixDurationSec : float) : bool {
     if (world.errorLatched != 0) { return false }
-    if (!valid_local_ref(world, targetLocalRef, false) || animKey == 0ul || !is_nonneg_finite(mixDurationSec)) {
+    if (!valid_local_ref(world, targetLocalRef, false) || trackIndex >= 16u ||
+        animKey == 0ul || animKey > 4294967295ul || !is_nonneg_finite(mixDurationSec)) {
         latch_first_error(world, 1u, 5u, world.opCount + 1u, 28u, 1ul, 0u, 0u, "invalid spine play track")
         return false
     }
@@ -2202,9 +2240,65 @@ def public pres_spine_play_track(var world : Runtime2DWorldCtx; targetLocalRef :
     return append_pres_cmd(world, c, false) != 0u
 }
 
+def public pres_spine_play_track_by_uuid(var world : Runtime2DWorldCtx; uuidHi : uint64; uuidLo : uint64;
+                                         trackIndex : uint; animKey : uint64; loop : bool; mixDurationSec : float) : bool {
+    if (world.errorLatched != 0) { return false }
+    if ((uuidHi == 0ul && uuidLo == 0ul) || trackIndex >= 16u ||
+        animKey == 0ul || animKey > 4294967295ul || !is_nonneg_finite(mixDurationSec)) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 28u, 1ul, 0u, 0u, "invalid spine play track uuid")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 28u
+    c.uuidHigh = uuidHi
+    c.uuidLow = uuidLo
+    c.u32A = trackIndex
+    c.keyB = animKey
+    c.flags = loop ? 1u : 0u
+    c.f2 = mixDurationSec
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_spine_play_track_with_mix_table(var world : Runtime2DWorldCtx; targetLocalRef : uint; trackIndex : uint;
+                                                animKey : uint64; loop : bool) : bool {
+    if (world.errorLatched != 0) { return false }
+    if (!valid_local_ref(world, targetLocalRef, false) || trackIndex >= 16u ||
+        animKey == 0ul || animKey > 4294967295ul) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 28u, 1ul, 0u, 0u, "invalid spine play mix table")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 28u
+    c.targetLocalRef = targetLocalRef
+    c.u32A = trackIndex
+    c.keyB = animKey
+    c.flags = (loop ? 1u : 0u) | 2u
+    c.f2 = 0.0f
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_spine_play_track_with_mix_table_by_uuid(var world : Runtime2DWorldCtx; uuidHi : uint64; uuidLo : uint64;
+                                                        trackIndex : uint; animKey : uint64; loop : bool) : bool {
+    if (world.errorLatched != 0) { return false }
+    if ((uuidHi == 0ul && uuidLo == 0ul) || trackIndex >= 16u ||
+        animKey == 0ul || animKey > 4294967295ul) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 28u, 1ul, 0u, 0u, "invalid spine play mix table uuid")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 28u
+    c.uuidHigh = uuidHi
+    c.uuidLow = uuidLo
+    c.u32A = trackIndex
+    c.keyB = animKey
+    c.flags = (loop ? 1u : 0u) | 2u
+    c.f2 = 0.0f
+    return append_pres_cmd(world, c, false) != 0u
+}
+
 def public pres_spine_set_skin(var world : Runtime2DWorldCtx; targetLocalRef : uint; skinKey : uint64) : bool {
     if (world.errorLatched != 0) { return false }
-    if (!valid_local_ref(world, targetLocalRef, false) || skinKey == 0ul) {
+    if (!valid_local_ref(world, targetLocalRef, false) || skinKey == 0ul || skinKey > 4294967295ul) {
         latch_first_error(world, 1u, 5u, world.opCount + 1u, 29u, 1ul, 0u, 0u, "invalid spine set skin")
         return false
     }
@@ -2215,9 +2309,66 @@ def public pres_spine_set_skin(var world : Runtime2DWorldCtx; targetLocalRef : u
     return append_pres_cmd(world, c, false) != 0u
 }
 
+def public pres_spine_set_skin_by_uuid(var world : Runtime2DWorldCtx; uuidHi : uint64; uuidLo : uint64;
+                                       skinKey : uint64) : bool {
+    if (world.errorLatched != 0) { return false }
+    if ((uuidHi == 0ul && uuidLo == 0ul) || skinKey == 0ul || skinKey > 4294967295ul) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 29u, 1ul, 0u, 0u, "invalid spine set skin uuid")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 29u
+    c.uuidHigh = uuidHi
+    c.uuidLow = uuidLo
+    c.keyB = skinKey
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def private submit_spine_composite_skin(var world : Runtime2DWorldCtx; targetLocalRef : uint; uuidHi : uint64;
+                                        uuidLo : uint64; skinKey0 : uint64; skinKey1 : uint64;
+                                        skinKey2 : uint64; skinKey3 : uint64) : bool {
+    if (world.errorLatched != 0) { return false }
+    let hasUuid = (uuidHi != 0ul || uuidLo != 0ul)
+    if (hasUuid ? (targetLocalRef != 0u) : !valid_local_ref(world, targetLocalRef, false)) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 29u, 1ul, 0u, 0u, "invalid spine composite target")
+        return false
+    }
+    if (skinKey0 == 0ul || skinKey0 > 4294967295ul || skinKey1 == 0ul || skinKey1 > 4294967295ul ||
+        skinKey2 > 4294967295ul || skinKey3 > 4294967295ul || (skinKey2 == 0ul && skinKey3 != 0ul)) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 29u, 2ul, 0u, 0u, "invalid spine composite skin keys")
+        return false
+    }
+    var layerCount = 2u
+    if (skinKey3 != 0ul) {
+        layerCount = 4u
+    } elif (skinKey2 != 0ul) {
+        layerCount = 3u
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 29u
+    c.flags = layerCount
+    c.targetLocalRef = targetLocalRef
+    c.uuidHigh = uuidHi
+    c.uuidLow = uuidLo
+    c.keyB = (skinKey0 & 4294967295ul) | ((skinKey1 & 4294967295ul) << 32ul)
+    c.keyA = (skinKey2 & 4294967295ul) | ((skinKey3 & 4294967295ul) << 32ul)
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_spine_set_composite_skin(var world : Runtime2DWorldCtx; targetLocalRef : uint; skinKey0 : uint64;
+                                         skinKey1 : uint64; skinKey2 : uint64; skinKey3 : uint64) : bool {
+    return submit_spine_composite_skin(world, targetLocalRef, 0ul, 0ul, skinKey0, skinKey1, skinKey2, skinKey3)
+}
+
+def public pres_spine_set_composite_skin_by_uuid(var world : Runtime2DWorldCtx; uuidHi : uint64; uuidLo : uint64;
+                                                 skinKey0 : uint64; skinKey1 : uint64; skinKey2 : uint64;
+                                                 skinKey3 : uint64) : bool {
+    return submit_spine_composite_skin(world, 0u, uuidHi, uuidLo, skinKey0, skinKey1, skinKey2, skinKey3)
+}
+
 def public pres_spine_bind_socket(var world : Runtime2DWorldCtx; targetLocalRef : uint; socketKey : uint64) : uint {
     if (world.errorLatched != 0) { return 0u }
-    if (!valid_local_ref(world, targetLocalRef, false) || socketKey == 0ul) {
+    if (!valid_local_ref(world, targetLocalRef, false) || socketKey == 0ul || socketKey > 4294967295ul) {
         latch_first_error(world, 1u, 5u, world.opCount + 1u, 30u, 1ul, 0u, 0u, "invalid spine bind socket")
         return 0u
     }
@@ -2228,9 +2379,24 @@ def public pres_spine_bind_socket(var world : Runtime2DWorldCtx; targetLocalRef 
     return append_pres_cmd(world, c, true)
 }
 
+def public pres_spine_bind_socket_by_uuid(var world : Runtime2DWorldCtx; uuidHi : uint64; uuidLo : uint64;
+                                          socketKey : uint64) : uint {
+    if (world.errorLatched != 0) { return 0u }
+    if ((uuidHi == 0ul && uuidLo == 0ul) || socketKey == 0ul || socketKey > 4294967295ul) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 30u, 1ul, 0u, 0u, "invalid spine bind socket uuid")
+        return 0u
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 30u
+    c.uuidHigh = uuidHi
+    c.uuidLow = uuidLo
+    c.keyA = socketKey
+    return append_pres_cmd(world, c, true)
+}
+
 def public pres_spine_split_slot(var world : Runtime2DWorldCtx; targetLocalRef : uint; slotKey : uint64; splitOrder : int) : bool {
     if (world.errorLatched != 0) { return false }
-    if (!valid_local_ref(world, targetLocalRef, false) || slotKey == 0ul) {
+    if (!valid_local_ref(world, targetLocalRef, false) || slotKey == 0ul || slotKey > 4294967295ul) {
         latch_first_error(world, 1u, 5u, world.opCount + 1u, 31u, 1ul, 0u, 0u, "invalid spine split slot")
         return false
     }
@@ -2240,6 +2406,134 @@ def public pres_spine_split_slot(var world : Runtime2DWorldCtx; targetLocalRef :
     c.keyA = slotKey
     c.i32A = splitOrder
     return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_spine_split_slot_by_uuid(var world : Runtime2DWorldCtx; uuidHi : uint64; uuidLo : uint64;
+                                         slotKey : uint64; splitOrder : int) : bool {
+    if (world.errorLatched != 0) { return false }
+    if ((uuidHi == 0ul && uuidLo == 0ul) || slotKey == 0ul || slotKey > 4294967295ul) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 31u, 1ul, 0u, 0u, "invalid spine split slot uuid")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 31u
+    c.uuidHigh = uuidHi
+    c.uuidLow = uuidLo
+    c.keyA = slotKey
+    c.i32A = splitOrder
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def private submit_spine_mix_rule(var world : Runtime2DWorldCtx; targetLocalRef : uint; uuidHi : uint64;
+                                  uuidLo : uint64; fromAnimKey : uint64; toAnimKey : uint64;
+                                  durationSec : float) : bool {
+    if (world.errorLatched != 0) { return false }
+    let hasUuid = (uuidHi != 0ul || uuidLo != 0ul)
+    if (hasUuid ? (targetLocalRef != 0u) : !valid_local_ref(world, targetLocalRef, false)) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 28u, 1ul, 0u, 0u, "invalid spine mix rule target")
+        return false
+    }
+    if (fromAnimKey > 4294967295ul || toAnimKey > 4294967295ul ||
+        ((fromAnimKey == 0ul) != (toAnimKey == 0ul)) || !is_nonneg_finite(durationSec)) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 28u, 2ul, 0u, 0u, "invalid spine mix rule")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 28u
+    c.auxKind = 1u
+    c.targetLocalRef = targetLocalRef
+    c.uuidHigh = uuidHi
+    c.uuidLow = uuidLo
+    c.keyA = fromAnimKey
+    c.keyB = toAnimKey
+    c.f2 = durationSec
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_spine_set_mix_rule(var world : Runtime2DWorldCtx; targetLocalRef : uint; fromAnimKey : uint64;
+                                   toAnimKey : uint64; durationSec : float) : bool {
+    return submit_spine_mix_rule(world, targetLocalRef, 0ul, 0ul, fromAnimKey, toAnimKey, durationSec)
+}
+
+def public pres_spine_set_mix_rule_by_uuid(var world : Runtime2DWorldCtx; uuidHi : uint64; uuidLo : uint64;
+                                           fromAnimKey : uint64; toAnimKey : uint64; durationSec : float) : bool {
+    return submit_spine_mix_rule(world, 0u, uuidHi, uuidLo, fromAnimKey, toAnimKey, durationSec)
+}
+
+def private submit_spine_event_vfx(var world : Runtime2DWorldCtx; targetLocalRef : uint; uuidHi : uint64;
+                                   uuidLo : uint64; eventKey : uint64; vfxAssetGuid : uint64; socketKey : uint64;
+                                   burstCount : uint; tintRgba : uint; scale : float) : bool {
+    if (world.errorLatched != 0) { return false }
+    let hasUuid = (uuidHi != 0ul || uuidLo != 0ul)
+    if (hasUuid ? (targetLocalRef != 0u) : !valid_local_ref(world, targetLocalRef, false)) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 27u, 1ul, 0u, 0u, "invalid spine event vfx target")
+        return false
+    }
+    if (eventKey == 0ul || eventKey > 4294967295ul || vfxAssetGuid == 0ul || socketKey > 4294967295ul ||
+        burstCount == 0u || !is_pos_finite(scale)) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 27u, 2ul, 0u, 0u, "invalid spine event vfx rule")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 27u
+    c.auxKind = 2u
+    c.targetLocalRef = targetLocalRef
+    c.uuidHigh = uuidHi
+    c.uuidLow = uuidLo
+    c.assetGuid = vfxAssetGuid
+    c.keyA = eventKey
+    c.keyB = socketKey
+    c.u32B = burstCount
+    c.u32C = tintRgba
+    c.f2 = scale
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_spine_bind_event_vfx(var world : Runtime2DWorldCtx; targetLocalRef : uint; eventKey : uint64;
+                                     vfxAssetGuid : uint64; socketKey : uint64; burstCount : uint; tintRgba : uint;
+                                     scale : float) : bool {
+    return submit_spine_event_vfx(world, targetLocalRef, 0ul, 0ul, eventKey, vfxAssetGuid, socketKey, burstCount,
+                                  tintRgba, scale)
+}
+
+def public pres_spine_bind_event_vfx_by_uuid(var world : Runtime2DWorldCtx; uuidHi : uint64; uuidLo : uint64;
+                                             eventKey : uint64; vfxAssetGuid : uint64; socketKey : uint64;
+                                             burstCount : uint; tintRgba : uint; scale : float) : bool {
+    return submit_spine_event_vfx(world, 0u, uuidHi, uuidLo, eventKey, vfxAssetGuid, socketKey, burstCount, tintRgba,
+                                  scale)
+}
+
+def private check_spine_event_index(var world : Runtime2DWorldCtx; index : uint) : bool {
+    if (index < world.spineEventCount && index < 64u) {
+        return true
+    }
+    latch_world_fault(world, 2u, "spine animation event index out of range")
+    return false
+}
+
+def public spine_anim_event_count(world : Runtime2DWorldCtx) : uint {
+    return world.spineEventCount < 64u ? world.spineEventCount : 64u
+}
+def public spine_anim_event_actor_uuid_hi(var world : Runtime2DWorldCtx; index : uint) : uint64 {
+    return check_spine_event_index(world, index) ? world.spineEvents[int(index)].actorUuidHigh : 0ul
+}
+def public spine_anim_event_actor_uuid_lo(var world : Runtime2DWorldCtx; index : uint) : uint64 {
+    return check_spine_event_index(world, index) ? world.spineEvents[int(index)].actorUuidLow : 0ul
+}
+def public spine_anim_event_key(var world : Runtime2DWorldCtx; index : uint) : uint {
+    return check_spine_event_index(world, index) ? world.spineEvents[int(index)].eventKey : 0u
+}
+def public spine_anim_event_track(var world : Runtime2DWorldCtx; index : uint) : uint {
+    return check_spine_event_index(world, index) ? world.spineEvents[int(index)].trackIndex : 0u
+}
+def public spine_anim_event_int_value(var world : Runtime2DWorldCtx; index : uint) : int {
+    return check_spine_event_index(world, index) ? world.spineEvents[int(index)].intValue : 0
+}
+def public spine_anim_event_float_value(var world : Runtime2DWorldCtx; index : uint) : float {
+    return check_spine_event_index(world, index) ? world.spineEvents[int(index)].floatValue : 0.0f
+}
+def public spine_anim_event_time_sec(var world : Runtime2DWorldCtx; index : uint) : float {
+    return check_spine_event_index(world, index) ? world.spineEvents[int(index)].eventTimeSec : 0.0f
 }
 
 def public pres_time_set_rate(var world : Runtime2DWorldCtx; targetLocalRef : uint; timeDomain : uint; rate : float) : bool {
@@ -2807,34 +3101,66 @@ def public pres_scope_retire(var world : Runtime2DWorldCtx; scopeId : uint64; sc
 // Wave 11: Spatial 2D Queries & Camera2D Feel Controls (1:1 Interpreter Parity)
 // ============================================================================
 
-def public world_query_count_in_rect(var world : Runtime2DWorldCtx; minX : float; minY : float; maxX : float; maxY : float) : uint {
+def private entity_passes_spatial_filter(e : WorldEntitySnapshot; layerMask : uint; activeOnly : bool) : bool {
+    if (e.alive == 0 || layerMask == 0u) {
+        return false
+    }
+    if (activeOnly && e.active == 0) {
+        return false
+    }
+    if ((e.layerMask & layerMask) == 0u) {
+        return false
+    }
+    return true
+}
+
+def public world_query_count_in_rect_filtered(var world : Runtime2DWorldCtx; minX : float; minY : float; maxX : float;
+                                              maxY : float; layerMask : uint; activeOnly : bool;
+                                              boundsMode : uint) : uint {
     if (world.errorLatched != 0) {
         return 0u
     }
     if (!is_finite_f32(minX) || !is_finite_f32(minY) || !is_finite_f32(maxX) || !is_finite_f32(maxY) ||
         maxX < minX || maxY < minY || !is_finite_f32(maxX - minX) || !is_finite_f32(maxY - minY) ||
-        !is_finite_f32(minX + (maxX - minX)) || !is_finite_f32(minY + (maxY - minY))) {
+        !is_finite_f32(minX + (maxX - minX)) || !is_finite_f32(minY + (maxY - minY)) || boundsMode > 2u) {
         latch_first_error(world, 1u, 5u, world.opCount + 1u, 0u, 55ul, 0u, 0u, "invalid spatial query rect")
+        return 0u
+    }
+    if (layerMask == 0u) {
         return 0u
     }
     let rectMinX = double(minX)
     let rectMinY = double(minY)
     let rectMaxX = rectMinX + double(maxX - minX)
     let rectMaxY = rectMinY + double(maxY - minY)
-    let n = world.entityCount < 512u ? int(world.entityCount) : 512
+    let useBounds = (boundsMode != 1u)
+    let n = world.entityCount < 1024u ? int(world.entityCount) : 1024
     var matched = 0u
     for (i in range(n)) {
-        if (world.entities[i].alive == 0) {
+        if (!entity_passes_spatial_filter(world.entities[i], layerMask, activeOnly)) {
             continue
         }
         let wx = double(world.entities[i].worldX)
         let wy = double(world.entities[i].worldY)
-        let hx = double(world.entities[i].aabbHalfX)
-        let hy = double(world.entities[i].aabbHalfY)
-        let boxMinX = wx - hx
-        let boxMaxX = wx + hx
-        let boxMinY = wy - hy
-        let boxMaxY = wy + hy
+        var boxMinX = wx
+        var boxMaxX = wx
+        var boxMinY = wy
+        var boxMaxY = wy
+        if (useBounds) {
+            if (world.entities[i].hasWorldAabb != 0) {
+                boxMinX = world.entities[i].aabbMinX
+                boxMinY = world.entities[i].aabbMinY
+                boxMaxX = world.entities[i].aabbMaxX
+                boxMaxY = world.entities[i].aabbMaxY
+            } else {
+                let hx = double(world.entities[i].aabbHalfX)
+                let hy = double(world.entities[i].aabbHalfY)
+                boxMinX = wx - hx
+                boxMaxX = wx + hx
+                boxMinY = wy - hy
+                boxMaxY = wy + hy
+            }
+        }
         if (boxMinX <= rectMaxX && boxMaxX >= rectMinX && boxMinY <= rectMaxY && boxMaxY >= rectMinY) {
             matched = matched + 1u
         }
@@ -2842,32 +3168,54 @@ def public world_query_count_in_rect(var world : Runtime2DWorldCtx; minX : float
     return matched
 }
 
-def public world_query_count_in_radius(var world : Runtime2DWorldCtx; cx : float; cy : float; radius : float) : uint {
+def public world_query_count_in_rect(var world : Runtime2DWorldCtx; minX : float; minY : float; maxX : float; maxY : float) : uint {
+    return world_query_count_in_rect_filtered(world, minX, minY, maxX, maxY, 0xFFFFFFFFu, true, 0u)
+}
+
+def public world_query_count_in_radius_filtered(var world : Runtime2DWorldCtx; cx : float; cy : float; radius : float;
+                                                layerMask : uint; activeOnly : bool; boundsMode : uint) : uint {
     if (world.errorLatched != 0) {
         return 0u
     }
-    if (!is_finite_f32(cx) || !is_finite_f32(cy) || !is_nonneg_finite(radius)) {
+    if (!is_finite_f32(cx) || !is_finite_f32(cy) || !is_nonneg_finite(radius) || boundsMode > 2u) {
         latch_first_error(world, 1u, 5u, world.opCount + 1u, 0u, 55ul, 0u, 0u, "invalid spatial query radius")
+        return 0u
+    }
+    if (layerMask == 0u) {
         return 0u
     }
     let centerX = double(cx)
     let centerY = double(cy)
     let radiusD = double(radius)
     let radiusSq = radiusD * radiusD
-    let n = world.entityCount < 512u ? int(world.entityCount) : 512
+    let useBounds = (boundsMode != 1u)
+    let n = world.entityCount < 1024u ? int(world.entityCount) : 1024
     var matched = 0u
     for (i in range(n)) {
-        if (world.entities[i].alive == 0) {
+        if (!entity_passes_spatial_filter(world.entities[i], layerMask, activeOnly)) {
             continue
         }
         let wx = double(world.entities[i].worldX)
         let wy = double(world.entities[i].worldY)
-        let hx = double(world.entities[i].aabbHalfX)
-        let hy = double(world.entities[i].aabbHalfY)
-        let boxMinX = wx - hx
-        let boxMaxX = wx + hx
-        let boxMinY = wy - hy
-        let boxMaxY = wy + hy
+        var boxMinX = wx
+        var boxMaxX = wx
+        var boxMinY = wy
+        var boxMaxY = wy
+        if (useBounds) {
+            if (world.entities[i].hasWorldAabb != 0) {
+                boxMinX = world.entities[i].aabbMinX
+                boxMinY = world.entities[i].aabbMinY
+                boxMaxX = world.entities[i].aabbMaxX
+                boxMaxY = world.entities[i].aabbMaxY
+            } else {
+                let hx = double(world.entities[i].aabbHalfX)
+                let hy = double(world.entities[i].aabbHalfY)
+                boxMinX = wx - hx
+                boxMaxX = wx + hx
+                boxMinY = wy - hy
+                boxMaxY = wy + hy
+            }
+        }
         let clampedX = centerX < boxMinX ? boxMinX : (centerX > boxMaxX ? boxMaxX : centerX)
         let clampedY = centerY < boxMinY ? boxMinY : (centerY > boxMaxY ? boxMaxY : centerY)
         let dx = centerX - clampedX
@@ -2879,6 +3227,10 @@ def public world_query_count_in_radius(var world : Runtime2DWorldCtx; cx : float
     return matched
 }
 
+def public world_query_count_in_radius(var world : Runtime2DWorldCtx; cx : float; cy : float; radius : float) : uint {
+    return world_query_count_in_radius_filtered(world, cx, cy, radius, 0xFFFFFFFFu, true, 0u)
+}
+
 def private clear_nearest_entity_result(var world : Runtime2DWorldCtx) {
     world.nearestHit = 0
     world.nearestWorldKey = 0ul
@@ -2888,32 +3240,65 @@ def private clear_nearest_entity_result(var world : Runtime2DWorldCtx) {
     world.nearestDistSq = 0.0f
 }
 
-def public world_find_nearest_entity_uuid(var world : Runtime2DWorldCtx; cx : float; cy : float; maxRadius : float) : bool {
+def public world_find_nearest_entity_filtered(var world : Runtime2DWorldCtx; cx : float; cy : float; maxRadius : float;
+                                              layerMask : uint; activeOnly : bool; boundsMode : uint) : bool {
     clear_nearest_entity_result(world)
     if (world.errorLatched != 0) {
         return false
     }
-    if (!is_finite_f32(cx) || !is_finite_f32(cy) || !is_nonneg_finite(maxRadius)) {
+    if (!is_finite_f32(cx) || !is_finite_f32(cy) || !is_nonneg_finite(maxRadius) || boundsMode > 2u) {
         latch_first_error(world, 1u, 5u, world.opCount + 1u, 0u, 55ul, 0u, 0u, "invalid nearest entity query")
+        return false
+    }
+    if (layerMask == 0u) {
         return false
     }
     let ox = double(cx)
     let oy = double(cy)
     let maxRadiusD = double(maxRadius)
     let maxRadiusSq = maxRadiusD * maxRadiusD
-    let n = world.entityCount < 512u ? int(world.entityCount) : 512
+    let useBounds = (boundsMode == 2u)
+    let n = world.entityCount < 1024u ? int(world.entityCount) : 1024
     var hasBest = false
     var bestDistSq = 0.0lf
     var bestHi = 0ul
     var bestLo = 0ul
     var bestIdx = -1
     for (i in range(n)) {
-        if (world.entities[i].alive == 0) {
+        if (!entity_passes_spatial_filter(world.entities[i], layerMask, activeOnly)) {
             continue
         }
-        let dx = double(world.entities[i].worldX) - ox
-        let dy = double(world.entities[i].worldY) - oy
-        let distSq = dx * dx + dy * dy
+        var distSq = 0.0lf
+        if (useBounds) {
+            var boxMinX = 0.0lf
+            var boxMinY = 0.0lf
+            var boxMaxX = 0.0lf
+            var boxMaxY = 0.0lf
+            if (world.entities[i].hasWorldAabb != 0) {
+                boxMinX = world.entities[i].aabbMinX
+                boxMinY = world.entities[i].aabbMinY
+                boxMaxX = world.entities[i].aabbMaxX
+                boxMaxY = world.entities[i].aabbMaxY
+            } else {
+                let wx = double(world.entities[i].worldX)
+                let wy = double(world.entities[i].worldY)
+                let hx = double(world.entities[i].aabbHalfX)
+                let hy = double(world.entities[i].aabbHalfY)
+                boxMinX = wx - hx
+                boxMaxX = wx + hx
+                boxMinY = wy - hy
+                boxMaxY = wy + hy
+            }
+            let clampedX = ox < boxMinX ? boxMinX : (ox > boxMaxX ? boxMaxX : ox)
+            let clampedY = oy < boxMinY ? boxMinY : (oy > boxMaxY ? boxMaxY : oy)
+            let dx = ox - clampedX
+            let dy = oy - clampedY
+            distSq = dx * dx + dy * dy
+        } else {
+            let dx = double(world.entities[i].worldX) - ox
+            let dy = double(world.entities[i].worldY) - oy
+            distSq = dx * dx + dy * dy
+        }
         if (!(distSq <= maxRadiusSq)) {
             continue
         }
@@ -2944,6 +3329,10 @@ def public world_find_nearest_entity_uuid(var world : Runtime2DWorldCtx; cx : fl
     world.nearestEntityIndex = bestIdx
     world.nearestDistSq = bestDistSq > maxFloat ? 3.4028234663852886e+38f : float(bestDistSq)
     return true
+}
+
+def public world_find_nearest_entity_uuid(var world : Runtime2DWorldCtx; cx : float; cy : float; maxRadius : float) : bool {
+    return world_find_nearest_entity_filtered(world, cx, cy, maxRadius, 0xFFFFFFFFu, true, 0u)
 }
 
 def public world_find_nearest_entity(var world : Runtime2DWorldCtx; cx : float; cy : float; maxRadius : float) : uint64 {

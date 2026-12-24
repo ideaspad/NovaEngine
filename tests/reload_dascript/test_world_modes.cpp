@@ -188,8 +188,8 @@ bool ExerciseWorld(AllocatorContext alloc) {
     REQUIRE(host.ExportState(Span<ScriptFieldKV>(exported, kMaxScriptFields), count).IsOk());
     REQUIRE(count == 1u && exported[0].fieldId == 1u && exported[0].value == 99);
 
-    // Wave 11: Spatial queries & Camera2D feel controls parity + fail-closed rejection.
-    world.entityCount = 5u;
+    // Wave 11 + CORE-28 U2/U3/U4: Spatial queries & Camera2D feel controls parity + fail-closed rejection.
+    world.entityCount = 8u;
     // Entity 0: at (0, 0), 20x20, uuid (1, 100) — inside rect [-10, -10, 35, 35] & radius 25
     world.entities[0] = ScriptEntitySnapshot{};
     world.entities[0].uuid = ScriptEntityUuid{1u, 100u};
@@ -232,6 +232,42 @@ bool ExerciseWorld(AllocatorContext alloc) {
     world.entities[4].width = 10.0f;
     world.entities[4].height = 10.0f;
     world.entities[4].alive = false;
+    // Entity 5 (CORE-28 U2): live but INACTIVE entity at origin (0, 0), uuid (1, 55) — both VMs must skip!
+    world.entities[5] = ScriptEntitySnapshot{};
+    world.entities[5].uuid = ScriptEntityUuid{1u, 55u};
+    world.entities[5].world = ScriptTransform2D{0.0f, 0.0f, 0.0f, 1.0f, 1.0f};
+    world.entities[5].local = world.entities[5].world;
+    world.entities[5].width = 20.0f;
+    world.entities[5].height = 20.0f;
+    world.entities[5].alive = true;
+    world.entities[5].active = false;
+    world.entities[5].layerMask = 1u;
+    // Entity 6 (CORE-28 U3): live & active entity at origin with layerMask=0, uuid (1, 66) — both VMs must skip!
+    world.entities[6] = ScriptEntitySnapshot{};
+    world.entities[6].uuid = ScriptEntityUuid{1u, 66u};
+    world.entities[6].world = ScriptTransform2D{0.0f, 0.0f, 0.0f, 1.0f, 1.0f};
+    world.entities[6].local = world.entities[6].world;
+    world.entities[6].width = 20.0f;
+    world.entities[6].height = 20.0f;
+    world.entities[6].alive = true;
+    world.entities[6].active = true;
+    world.entities[6].layerMask = 0u;
+    // Entity 7 (CORE-28 U4): live & active off-center sprite at (36, 0), 40x20 pivot=(0,0.5) => AABB [36,76]x[-10,10].
+    // Symmetric fallback [16,56] would falsely hit rect [-10,-10,35,35] and radius 25; authoritative AABB misses both!
+    world.entities[7] = ScriptEntitySnapshot{};
+    world.entities[7].uuid = ScriptEntityUuid{1u, 77u};
+    world.entities[7].world = ScriptTransform2D{36.0f, 0.0f, 0.0f, 1.0f, 1.0f};
+    world.entities[7].local = world.entities[7].world;
+    world.entities[7].width = 40.0f;
+    world.entities[7].height = 20.0f;
+    world.entities[7].alive = true;
+    world.entities[7].active = true;
+    world.entities[7].layerMask = 1u;
+    world.entities[7].hasWorldAabb = true;
+    world.entities[7].aabbMinX = 36.0;
+    world.entities[7].aabbMinY = -10.0;
+    world.entities[7].aabbMaxX = 76.0;
+    world.entities[7].aabbMaxY = 10.0;
 
     world.actionCount = 1u;
     world.actions[0] = ScriptActionState{1u, 0.0f, 0.0f, false, false, false, false};
@@ -370,6 +406,115 @@ bool ExerciseWorld(AllocatorContext alloc) {
     REQUIRE(!world.latch.hasError && world.hitstopCount == 1u && world.timeScaleCount == 1u &&
             world.hapticsPulseCount == 1u && world.lastUiBindI32 == 215);
     printf("PASS WORLD w12_feel_input_parity rejected=13 recovered=1\n");
+
+#if !NOVA_TEST_NANO
+    // CORE-08 + CORE-28 U1-U4 direct daScript interpreter verification of new Spine & spatial entrypoints.
+    {
+        static constexpr char kCore08And28Script[] = R"das(options gen2
+require nova_runtime2d
+
+[export]
+def on_step(var world : Runtime2DWorldCtx) {
+    let t = world_sim_tick(world)
+    if (t == 1ul) {
+        // U1: entity_custom(slot=4) MUST latch InvalidArgument and block subsequent ops.
+        let bad = entity_custom(world, 0u, 4u)
+        stage_ui_bind_i32(world, "hud", "score_text", int(bad) + 1001)
+        return
+    }
+    if (t == 2ul) {
+        // U2-U4: entity_active, entity_layer_mask, filtered rect/radius/nearest parity.
+        let a5 = entity_active(world, 5u) ? 1 : 0
+        let m6 = entity_layer_mask(world, 6u)
+        let rMask0 = world_query_count_in_rect_filtered(world, -100.0f, -100.0f, 100.0f, 100.0f, 0u, true, 0u)
+        let rIncInactive = world_query_count_in_radius_filtered(world, 0.0f, 0.0f, 1.0f, 1u, false, 0u)
+        let rRight = world_query_count_in_rect_filtered(world, 52.0f, -5.0f, 60.0f, 5.0f, 1u, true, 0u)
+        let nearHit = world_find_nearest_entity_filtered(world, 55.0f, 0.0f, 1.0f, 1u, true, 2u)
+        if (a5 != 0 || m6 != 0u || rMask0 != 0u || rIncInactive != 1u || rRight != 1u || !nearHit ||
+            world_nearest_entity_uuid_lo(world) != 77ul) {
+            panic("core28 filtered spatial mismatch")
+        }
+        stage_ui_bind_i32(world, "hud", "score_text", 2802)
+        return
+    }
+    if (t == 3ul) {
+        // CORE-08: stage-time >UINT32_MAX rejection on pres_spine_set_skin must latch InvalidArgument.
+        let ok = pres_spine_set_skin_by_uuid(world, 1ul, 100ul, 4294967297ul)
+        if (ok) {
+            panic("oob skin key accepted")
+        }
+        stage_ui_bind_i32(world, "hud", "score_text", 999)
+        return
+    }
+    if (t == 4ul) {
+        // CORE-08: cross-step UUID composite skin, mix rule, mix-table play, event VFX bind & event readback.
+        if (!pres_spine_set_composite_skin_by_uuid(world, 1ul, 100ul, 1ul, 2ul, 0ul, 0ul) ||
+            !pres_spine_set_mix_rule_by_uuid(world, 1ul, 100ul, 1ul, 2ul, 0.25f) ||
+            !pres_spine_play_track_with_mix_table_by_uuid(world, 1ul, 100ul, 0u, 2ul, true) ||
+            !pres_spine_bind_event_vfx_by_uuid(world, 1ul, 100ul, 9ul, uint64(0xE001u), 3ul, 4u, 0xFFFFFFFFu, 1.0f)) {
+            panic("core08 spine entrypoints rejected")
+        }
+        if (spine_anim_event_count(world) != 1u || spine_anim_event_key(world, 0u) != 9u ||
+            spine_anim_event_actor_uuid_lo(world, 0u) != 100ul || spine_anim_event_int_value(world, 0u) != 7) {
+            panic("core08 spine anim event readback mismatch")
+        }
+        stage_ui_bind_i32(world, "hud", "score_text", 804)
+        return
+    }
+}
+)das";
+        DasScriptHost2D coreHost;
+        REQUIRE(coreHost.Initialize(alloc).IsOk());
+        const auto loadCore = coreHost.LoadSource(
+            StringView("core08_28.das"), StringView(kCore08And28Script, sizeof(kCore08And28Script) - 1u));
+        if (loadCore.IsErr()) {
+            const auto d = coreHost.LastDiagnostic();
+            fprintf(stderr, "core08_28 LoadSource failed: %.*s\n", static_cast<int>(d.Size()), d.Data());
+        }
+        REQUIRE(loadCore.IsOk());
+
+        // Tick 1: U1 entity_custom(slot=4) latches InvalidArgument & blocks subsequent UI bind.
+        world.ResetStepTelemetry();
+        world.stepInfo.simTick = 1u;
+        const Result<void> u1Res = coreHost.StepWorld(world);
+        REQUIRE(u1Res.IsErr() && u1Res.Code() == ErrorCode::InvalidArgument);
+        REQUIRE(world.latch.hasError && world.uiBindI32Count == 0u);
+
+        // Tick 2: U2-U4 filtered spatial queries.
+        world.ResetStepTelemetry();
+        world.stepInfo.simTick = 2u;
+        REQUIRE(coreHost.StepWorld(world).IsOk());
+        REQUIRE(!world.latch.hasError && world.lastUiBindI32 == 2802);
+
+        // Tick 3: CORE-08 >UINT32_MAX skin key rejected at stage time.
+        world.ResetStepTelemetry();
+        world.stepInfo.simTick = 3u;
+        const Result<void> oobRes = coreHost.StepWorld(world);
+        REQUIRE(oobRes.IsErr() && oobRes.Code() == ErrorCode::InvalidArgument);
+        REQUIRE(world.latch.hasError && world.stagedPresCmdCount == 0u && world.uiBindI32Count == 0u);
+
+        // Tick 4: CORE-08 composite skin, mix rule, mix-table play, event VFX bind & animation event readback.
+        world.ResetStepTelemetry();
+        world.spineAnimEventCount = 1u;
+        world.spineAnimEvents[0] = ScriptSpineAnimEventSummary{
+            ScriptEntityUuid{1u, 100u}, 10u, 1u, 0u, 9u, 7, 0.5f, 0.1f};
+        world.stepInfo.simTick = 4u;
+        REQUIRE(coreHost.StepWorld(world).IsOk());
+        REQUIRE(!world.latch.hasError && world.lastUiBindI32 == 804);
+        REQUIRE(world.stagedPresCmdCount == 2u &&
+                world.stagedPresCmds[0].opcode == ScriptUnifiedOpCode::PresSpineSetSkin &&
+                world.stagedPresCmds[0].flags == 2u &&
+                world.stagedPresCmds[0].keyB == (UINT64_C(1) | (UINT64_C(2) << 32u)) &&
+                world.stagedPresCmds[1].opcode == ScriptUnifiedOpCode::PresSpinePlayTrack &&
+                world.stagedPresCmds[1].flags == 3u);
+        REQUIRE(world.stagedSpineMixRuleCount == 1u && world.stagedSpineMixRules[0].fromAnimKey == 1u &&
+                world.stagedSpineMixRules[0].toAnimKey == 2u);
+        REQUIRE(world.stagedSpineEventVfxRuleCount == 1u && world.stagedSpineEventVfxRules[0].eventKey == 9u &&
+                world.stagedSpineEventVfxRules[0].vfxAssetGuid == 0xE001u);
+        coreHost.Shutdown();
+        printf("PASS WORLD core08_core28_interp u1_latch=1 u2_u4_filtered=1 spine_oob_rej=1 spine_ergonomics=1\n");
+    }
+#endif
     return true;
 }
 } // namespace

@@ -52,6 +52,11 @@ public:
                 receipt.requestId = requestId;
                 receipt.status = static_cast<ReceiptStatus>(activeReceipts[i].status);
                 receipt.errorCode = static_cast<ContractError>(activeReceipts[i].errorCode);
+                if (activeReceipts[i].resultHandle != 0u) {
+                    receipt.resultHandle = PresentationHandle{
+                        1u, WorldKey::Pack(1u, 1u), static_cast<uint32_t>(activeReceipts[i].resultHandle),
+                        1u, activeReceipts[i].playGeneration, ObjectKind::Entity, 0u};
+                }
                 return Result<CommandReceipt>::Success(receipt);
             }
         }
@@ -87,6 +92,83 @@ public:
 
     ScriptEntitySnapshot entities[300]{};
     uint32_t entityCount = 0u;
+
+    // CORE-08: Staged presentation commands, Spine mix rules, event VFX rules & frame animation events.
+    ScriptPresentationCmd stagedPresCmds[64]{};
+    uint32_t stagedPresCmdCount = 0u;
+    uint32_t presCreatedLocalRefs = 0u;
+    ScriptSpineMixRuleCmd stagedSpineMixRules[16]{};
+    uint32_t stagedSpineMixRuleCount = 0u;
+    ScriptSpineEventVfxRuleCmd stagedSpineEventVfxRules[16]{};
+    uint32_t stagedSpineEventVfxRuleCount = 0u;
+    ScriptSpineAnimEventSummary spineAnimEvents[16]{};
+    uint32_t spineAnimEventCount = 0u;
+
+    Result<uint32_t> StagePresentationCommand(const ScriptPresentationCmd& cmd) noexcept override {
+        using namespace nova::presentation::contract;
+        const uint32_t nextOp = stagedPresCmdCount + 1u;
+        const FirstError valErr = ValidatePresentationCommand(cmd, nextOp, presCreatedLocalRefs);
+        if (valErr.HasError()) {
+            LatchFirstError(valErr);
+            return Result<uint32_t>::Failure(
+                Error{ContractErrorToErrorCode(valErr.code), StringView("MockWorld"), StringView("invalid pres cmd"),
+                      valErr.opIndex});
+        }
+        if (stagedPresCmdCount >= 64u) {
+            const Error e{ErrorCode::OutOfCapacity, StringView("MockWorld"), StringView("pres cmd cap"), nextOp};
+            LatchScriptFault(e);
+            return Result<uint32_t>::Failure(e);
+        }
+        stagedPresCmds[stagedPresCmdCount++] = cmd;
+        if (UnifiedOpCreatesLocalRef(cmd.opcode)) {
+            ++presCreatedLocalRefs;
+            return Result<uint32_t>::Success(presCreatedLocalRefs);
+        }
+        return Result<uint32_t>::Success(0u);
+    }
+    Result<void> StageSpineMixRule(const ScriptSpineMixRuleCmd& cmd) noexcept override {
+        const uint32_t nextOp = stagedSpineMixRuleCount + 1u;
+        const auto valErr = ValidateSpineMixRuleCmd(cmd, nextOp, presCreatedLocalRefs);
+        if (valErr.HasError()) {
+            LatchFirstError(valErr);
+            return Result<void>::Failure(
+                Error{ContractErrorToErrorCode(valErr.code), StringView("MockWorld"), StringView("invalid mix rule"),
+                      valErr.opIndex});
+        }
+        if (stagedSpineMixRuleCount >= 16u) {
+            const Error e{ErrorCode::OutOfCapacity, StringView("MockWorld"), StringView("mix rule cap"), nextOp};
+            LatchScriptFault(e);
+            return Result<void>::Failure(e);
+        }
+        stagedSpineMixRules[stagedSpineMixRuleCount++] = cmd;
+        return Result<void>::Success();
+    }
+    Result<void> StageSpineEventVfxRule(const ScriptSpineEventVfxRuleCmd& cmd) noexcept override {
+        const uint32_t nextOp = stagedSpineEventVfxRuleCount + 1u;
+        const auto valErr = ValidateSpineEventVfxRuleCmd(cmd, nextOp, presCreatedLocalRefs);
+        if (valErr.HasError()) {
+            LatchFirstError(valErr);
+            return Result<void>::Failure(
+                Error{ContractErrorToErrorCode(valErr.code), StringView("MockWorld"),
+                      StringView("invalid spine event vfx rule"), valErr.opIndex});
+        }
+        if (stagedSpineEventVfxRuleCount >= 16u) {
+            const Error e{ErrorCode::OutOfCapacity, StringView("MockWorld"), StringView("event vfx cap"), nextOp};
+            LatchScriptFault(e);
+            return Result<void>::Failure(e);
+        }
+        stagedSpineEventVfxRules[stagedSpineEventVfxRuleCount++] = cmd;
+        return Result<void>::Success();
+    }
+    uint32_t SpineAnimationEventCount() const noexcept override { return spineAnimEventCount; }
+    bool ReadSpineAnimationEventAt(uint32_t index, ScriptSpineAnimEventSummary& out) const noexcept override {
+        out = ScriptSpineAnimEventSummary{};
+        if (index >= spineAnimEventCount || index >= 16u) {
+            return false;
+        }
+        out = spineAnimEvents[index];
+        return true;
+    }
 
     uint64_t typeGuid = 0xC0FFEE01ULL;
     MockWorldField fields[kMaxScriptFields]{};
@@ -225,6 +307,10 @@ public:
         lastHapticsDurationMs = 0u;
         consumedBufferedCount = 0u;
         lastConsumedBufferedActionId = 0u;
+        stagedPresCmdCount = 0u;
+        presCreatedLocalRefs = 0u;
+        stagedSpineMixRuleCount = 0u;
+        stagedSpineEventVfxRuleCount = 0u;
     }
 
     ScriptStepInfo StepInfo() const noexcept override { return stepInfo; }
@@ -563,6 +649,13 @@ public:
 private:
     static void ComputeEntityAabb(const ScriptEntitySnapshot& e, bool useBounds,
                                   double& outMinX, double& outMinY, double& outMaxX, double& outMaxY) noexcept {
+        if (useBounds && e.hasWorldAabb) {
+            outMinX = e.aabbMinX;
+            outMinY = e.aabbMinY;
+            outMaxX = e.aabbMaxX;
+            outMaxY = e.aabbMaxY;
+            return;
+        }
         const double wx = static_cast<double>(e.world.x);
         const double wy = static_cast<double>(e.world.y);
         double hx = 0.0;
@@ -585,10 +678,13 @@ private:
     }
 
     static bool PassesMockFilter(const ScriptEntitySnapshot& e, const ScriptSpatialQueryFilter& filter) noexcept {
-        if (filter.layerMask == 0u) {
+        if (!e.alive || filter.layerMask == 0u) {
             return false;
         }
-        if (filter.activeOnly && !e.alive) {
+        if (filter.activeOnly && !e.active) {
+            return false;
+        }
+        if ((e.layerMask & filter.layerMask) == 0u) {
             return false;
         }
         if (filter.filterKind && e.kind != filter.requiredKind) {

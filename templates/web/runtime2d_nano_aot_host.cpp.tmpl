@@ -79,6 +79,32 @@ concept HasEntityAabbHalfFields = requires(TEntity& e) {
     e.aabbHalfY;
 };
 
+template <typename TEntity>
+concept HasEntitySpatialFilterFields = requires(TEntity& e) {
+    e.active;
+    e.layerMask;
+};
+
+template <typename TEntity>
+concept HasEntityWorldAabbFields = requires(TEntity& e) {
+    e.hasWorldAabb;
+    e.aabbMinX;
+    e.aabbMinY;
+    e.aabbMaxX;
+    e.aabbMaxY;
+};
+
+template <typename TPresCmd>
+concept HasPresentationAuxKind = requires(const TPresCmd& c) {
+    c.auxKind;
+};
+
+template <typename TWorldCtx>
+concept HasSpineAnimEventFields = requires(TWorldCtx& w) {
+    w.spineEvents;
+    w.spineEventCount;
+};
+
 template <typename TCameraCmd>
 concept HasCameraFeelKind = requires(const TCameraCmd& c) {
     c.feelKind;
@@ -575,8 +601,16 @@ struct NanoAotScriptHostImpl {
                 wctx.receiptStatuses[outIdx] = summary.status;
                 if constexpr (HasP21ExtendedReceiptFields<TWorldCtx>) {
                     wctx.receiptErrorCodes[outIdx] = summary.errorCode;
-                    wctx.receiptResultHandles[outIdx] = summary.resultHandle;
-                    wctx.receiptPlayGens[outIdx] = summary.playGeneration;
+                    uint64_t handleVal = summary.resultHandle;
+                    uint32_t playGenVal = summary.playGeneration;
+                    const auto queried = world.QueryPresentationReceipt(summary.requestId);
+                    if (queried.IsOk()) {
+                        const auto& rcpt = queried.Value();
+                        handleVal = rcpt.resultHandle.IsValid() ? static_cast<uint64_t>(rcpt.resultHandle.slot) : 0u;
+                        playGenVal = rcpt.resultHandle.IsValid() ? rcpt.resultHandle.playGeneration : 0u;
+                    }
+                    wctx.receiptResultHandles[outIdx] = handleVal;
+                    wctx.receiptPlayGens[outIdx] = playGenVal;
                 }
                 ++outIdx;
             }
@@ -682,10 +716,11 @@ struct NanoAotScriptHostImpl {
         }
         wctx.uiEventCount = evOut;
 
-        // Snapshot step-start entities (up to 512 — breaks historic 64-actor / Web actorCount=0 lock!).
+        // Snapshot step-start entities (up to FixedArrayLen(wctx.entities): 1024 in NanoAOT, 512 in synthetic).
         const uint32_t eCount = world.EntityCount();
-        if (eCount > 512u) {
-            CopyBoundedUtf8(lastDiag, sizeof(lastDiag), "world entity count exceeds NanoAOT 512 snapshot capacity");
+        const uint32_t eCap = FixedArrayLen(wctx.entities);
+        if (eCount > eCap) {
+            CopyBoundedUtf8(lastDiag, sizeof(lastDiag), "world entity count exceeds NanoAOT snapshot capacity");
             const Error err = MakeAotScriptError(ErrorCode::OutOfCapacity, "NanoAOT entity snapshot overflow", 40u);
             world.LatchScriptFault(err);
             return Result<void>::Failure(err);
@@ -723,11 +758,27 @@ struct NanoAotScriptHostImpl {
                 wctx.entities[eOut].custom1 = e.custom[1];
                 wctx.entities[eOut].custom2 = e.custom[2];
                 wctx.entities[eOut].custom3 = e.custom[3];
+                if constexpr (HasEntitySpatialFilterFields<decltype(wctx.entities[eOut])>) {
+                    wctx.entities[eOut].active = e.active ? 1 : 0;
+                    wctx.entities[eOut].layerMask = e.layerMask;
+                }
+                if constexpr (HasEntityWorldAabbFields<decltype(wctx.entities[eOut])>) {
+                    wctx.entities[eOut].hasWorldAabb = e.hasWorldAabb ? 1 : 0;
+                    wctx.entities[eOut].aabbMinX = e.aabbMinX;
+                    wctx.entities[eOut].aabbMinY = e.aabbMinY;
+                    wctx.entities[eOut].aabbMaxX = e.aabbMaxX;
+                    wctx.entities[eOut].aabbMaxY = e.aabbMaxY;
+                }
                 if constexpr (HasEntityAabbHalfFields<decltype(wctx.entities[eOut])>) {
                     float hx = 0.0f;
                     float hy = 0.0f;
-                    if (isfinite(e.width) && isfinite(e.height) && e.width > 0.0f && e.height > 0.0f &&
-                        isfinite(e.world.rotation) && isfinite(e.world.scaleX) && isfinite(e.world.scaleY)) {
+                    if (e.hasWorldAabb && isfinite(e.aabbMinX) && isfinite(e.aabbMinY) &&
+                        isfinite(e.aabbMaxX) && isfinite(e.aabbMaxY) &&
+                        e.aabbMaxX >= e.aabbMinX && e.aabbMaxY >= e.aabbMinY) {
+                        hx = static_cast<float>(0.5 * (e.aabbMaxX - e.aabbMinX));
+                        hy = static_cast<float>(0.5 * (e.aabbMaxY - e.aabbMinY));
+                    } else if (isfinite(e.width) && isfinite(e.height) && e.width > 0.0f && e.height > 0.0f &&
+                               isfinite(e.world.rotation) && isfinite(e.world.scaleX) && isfinite(e.world.scaleY)) {
                         const double lx = 0.5 * static_cast<double>(e.width);
                         const double ly = 0.5 * static_cast<double>(e.height);
                         const double c = cos(static_cast<double>(e.world.rotation));
@@ -744,6 +795,28 @@ struct NanoAotScriptHostImpl {
             }
         }
         wctx.entityCount = eOut;
+        if constexpr (HasSpineAnimEventFields<TWorldCtx>) {
+            const uint32_t seCap = FixedArrayLen(wctx.spineEvents);
+            const uint32_t seCount = world.SpineAnimationEventCount();
+            uint32_t seOut = 0u;
+            for (uint32_t i = 0u; i < seCount && seOut < seCap; ++i) {
+                ScriptSpineAnimEventSummary ev{};
+                if (!world.ReadSpineAnimationEventAt(i, ev)) {
+                    continue;
+                }
+                wctx.spineEvents[seOut].actorUuidHigh = ev.actorUuid.high;
+                wctx.spineEvents[seOut].actorUuidLow = ev.actorUuid.low;
+                wctx.spineEvents[seOut].advanceSeq = ev.advanceSeq;
+                wctx.spineEvents[seOut].playbackId = ev.playbackId;
+                wctx.spineEvents[seOut].trackIndex = ev.trackIndex;
+                wctx.spineEvents[seOut].eventKey = ev.eventKey;
+                wctx.spineEvents[seOut].intValue = ev.intValue;
+                wctx.spineEvents[seOut].floatValue = ev.floatValue;
+                wctx.spineEvents[seOut].eventTimeSec = ev.eventTimeSec;
+                ++seOut;
+            }
+            wctx.spineEventCount = seOut;
+        }
 
         // Snapshot persistent instance field mirror & active locale tag.
         wctx.scriptTypeGuid = world.ScriptTypeGuid();
@@ -1293,6 +1366,73 @@ struct NanoAotScriptHostImpl {
                             res = Result<void>::Failure(
                                 MakeAotScriptError(ErrorCode::InvalidArgument, "presentation opcode mismatch", opOrdinal));
                             break;
+                        }
+                        if constexpr (HasPresentationAuxKind<decltype(raw)>) {
+                            if (raw.auxKind == 1u) {
+                                if (raw.opcode != 28u || raw.keyA > UINT32_MAX || raw.keyB > UINT32_MAX) {
+                                    const FirstError badFe = FirstError::Make(
+                                        ContractError::InvalidArgument, ErrorStage::SemanticValidate, opOrdinal);
+                                    world.LatchFirstError(badFe);
+                                    res = Result<void>::Failure(MakeAotScriptError(
+                                        ErrorCode::InvalidArgument, "invalid Spine mix rule payload", opOrdinal));
+                                    break;
+                                }
+                                ScriptSpineMixRuleCmd rule{};
+                                rule.actorUuid = ScriptEntityUuid{raw.uuidHigh, raw.uuidLow};
+                                rule.targetLocalRef = raw.targetLocalRef;
+                                rule.fromAnimKey = static_cast<uint32_t>(raw.keyA);
+                                rule.toAnimKey = static_cast<uint32_t>(raw.keyB);
+                                rule.durationSec = raw.f2;
+                                const FirstError valErr =
+                                    ValidateSpineMixRuleCmd(rule, opOrdinal, budget.createdLocalRefs);
+                                if (valErr.HasError()) {
+                                    world.LatchFirstError(valErr);
+                                    res = Result<void>::Failure(MakeAotScriptError(
+                                        ContractErrorToErrorCode(valErr.code), "invalid Spine mix rule", opOrdinal));
+                                    break;
+                                }
+                                res = world.StageSpineMixRule(rule);
+                                break;
+                            }
+                            if (raw.auxKind == 2u) {
+                                if (raw.opcode != 27u || raw.keyA == 0u || raw.keyA > UINT32_MAX ||
+                                    raw.keyB > UINT32_MAX) {
+                                    const FirstError badFe = FirstError::Make(
+                                        ContractError::InvalidArgument, ErrorStage::SemanticValidate, opOrdinal);
+                                    world.LatchFirstError(badFe);
+                                    res = Result<void>::Failure(MakeAotScriptError(
+                                        ErrorCode::InvalidArgument, "invalid Spine event VFX payload", opOrdinal));
+                                    break;
+                                }
+                                ScriptSpineEventVfxRuleCmd rule{};
+                                rule.actorUuid = ScriptEntityUuid{raw.uuidHigh, raw.uuidLow};
+                                rule.targetLocalRef = raw.targetLocalRef;
+                                rule.eventKey = static_cast<uint32_t>(raw.keyA);
+                                rule.vfxAssetGuid = raw.assetGuid;
+                                rule.socketKey = static_cast<uint32_t>(raw.keyB);
+                                rule.burstCount = raw.u32B;
+                                rule.tintRgba = raw.u32C;
+                                rule.scale = raw.f2;
+                                const FirstError valErr =
+                                    ValidateSpineEventVfxRuleCmd(rule, opOrdinal, budget.createdLocalRefs);
+                                if (valErr.HasError()) {
+                                    world.LatchFirstError(valErr);
+                                    res = Result<void>::Failure(MakeAotScriptError(
+                                        ContractErrorToErrorCode(valErr.code), "invalid Spine event VFX rule",
+                                        opOrdinal));
+                                    break;
+                                }
+                                res = world.StageSpineEventVfxRule(rule);
+                                break;
+                            }
+                            if (raw.auxKind != 0u) {
+                                const FirstError badFe = FirstError::Make(
+                                    ContractError::InvalidArgument, ErrorStage::WireDecode, opOrdinal);
+                                world.LatchFirstError(badFe);
+                                res = Result<void>::Failure(MakeAotScriptError(
+                                    ErrorCode::InvalidArgument, "unknown presentation auxKind", opOrdinal));
+                                break;
+                            }
                         }
                         ScriptPresentationCmd cmd{};
                         cmd.opcode = opCode;

@@ -1,6 +1,7 @@
 // C20-01 Static Nano AOT 16-field contract verification consumer (zero daScript, zero STL, zero exceptions).
 
 #include "nano_contract_bridge.hpp"
+#include "script_world_api.hpp"
 
 #include <stdio.h>
 #include <string.h>
@@ -126,6 +127,30 @@ bool Run(AllocatorContext alloc) noexcept {
     CHECK(count == 1u && FindField(exported, count, 1u, val) && val == 42);
 
     host.Shutdown();
+
+    // 10. CORE-08 wire codec round-trip & stage-time >UINT32_MAX rejection check (zero heap).
+    {
+        ScriptPresentationCmd comp{};
+        comp.opcode = ScriptUnifiedOpCode::PresSpineSetSkin;
+        comp.uuidHigh = 1u;
+        comp.uuidLow = 42u;
+        comp.flags = 2u;
+        comp.keyB = UINT64_C(11) | (UINT64_C(22) << 32u);
+        CHECK(!ValidatePresentationCommand(comp, 1u, 0u).HasError());
+        uint8_t wire[kScriptPresentationCmdWireBytes]{};
+        CHECK(EncodePresentationCmdLe(comp, wire, sizeof(wire), 0u));
+        ScriptPresentationCmd decoded{};
+        CHECK(DecodePresentationCmdLe(wire, sizeof(wire), 0u, decoded));
+        CHECK(decoded.opcode == comp.opcode && decoded.flags == 2u &&
+              decoded.uuidHigh == 1u && decoded.uuidLow == 42u && decoded.keyB == comp.keyB);
+
+        ScriptPresentationCmd oob{};
+        oob.opcode = ScriptUnifiedOpCode::PresSpineSetSkin;
+        oob.targetLocalRef = 1u;
+        oob.keyB = UINT64_C(0x100000001);
+        CHECK(ValidatePresentationCommand(oob, 1u, 1u).HasError());
+    }
+
     printf("PASS NANO-CONTRACT fill16=1 overwrite16=1 sentinel17_intercepted=1 import17_dup_rejected=1 export15_fail=1 reset_ov_rec02=1 reload_unsupported_continue=1\n");
     return true;
 }

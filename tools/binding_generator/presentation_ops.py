@@ -1596,6 +1596,70 @@ def verify_repo_parity(repo_root: Path, *, strict_widths: bool = False) -> list[
     if "WorldUiActionEvent[32]" not in nano_das_txt:
         errors.append("runtime2d_nano_aot_module.das missing WorldUiActionEvent[32] (TD-017)")
 
+    # CORE-08 dual-bridge Spine stage-time >UINT32_MAX, composite skin, cross-step UUID, mix & event parity.
+    val_m = re.search(r"ValidatePresentationCommand\b[\s\S]*", api_txt)
+    val_txt = val_m.group(0) if val_m else ""
+    if re.search(r"case\s+ScriptUnifiedOpCode::PresSpineSetSkin:\s*case\s+ScriptUnifiedOpCode::PresSpineBindSocket:", val_txt):
+        errors.append("CORE-08: ValidatePresentationCommand must separate PresSpineSetSkin and PresSpineBindSocket")
+    for spine_op in (
+        "PresOrderInsertAtSlot",
+        "PresSpinePlayTrack",
+        "PresSpineSetSkin",
+        "PresSpineBindSocket",
+        "PresSpineSplitSlot",
+    ):
+        if not re.search(rf"case\s+ScriptUnifiedOpCode::{spine_op}:[\s\S]{{0,700}}UINT32_MAX", val_txt):
+            errors.append(f"CORE-08: ValidatePresentationCommand missing >UINT32_MAX preflight for {spine_op}")
+    core08_spine_fns = (
+        "pres_spine_play_track_by_uuid",
+        "pres_spine_play_track_with_mix_table",
+        "pres_spine_play_track_with_mix_table_by_uuid",
+        "pres_spine_set_skin_by_uuid",
+        "pres_spine_set_composite_skin",
+        "pres_spine_set_composite_skin_by_uuid",
+        "pres_spine_bind_socket_by_uuid",
+        "pres_spine_split_slot_by_uuid",
+        "pres_spine_set_mix_rule",
+        "pres_spine_set_mix_rule_by_uuid",
+        "pres_spine_bind_event_vfx",
+        "pres_spine_bind_event_vfx_by_uuid",
+        "spine_anim_event_count",
+        "spine_anim_event_actor_uuid_hi",
+        "spine_anim_event_actor_uuid_lo",
+        "spine_anim_event_key",
+        "spine_anim_event_track",
+        "spine_anim_event_int_value",
+        "spine_anim_event_float_value",
+        "spine_anim_event_time_sec",
+    )
+    for fn_name in core08_spine_fns:
+        if fn_name not in interp_fns:
+            errors.append(f"CORE-08: '{fn_name}' missing in script_bridge_das.cpp")
+        if fn_name not in nano_fns:
+            errors.append(f"CORE-08: '{fn_name}' missing in runtime2d_nano_aot_module.das")
+
+    # CORE-28 U1-U4 dual-VM behavioral parity checks (entity_custom fault latch, active/layerMask/AABB snapshot).
+    ec_m = re.search(r"EntityCustomFn\s*\([^)]*\)\s*\{([\s\S]*?)\n\}", bridge_txt)
+    if ec_m is None or "LatchBridgeFirstError" not in ec_m.group(1):
+        errors.append("CORE-28 U1: EntityCustomFn in script_bridge_das.cpp must latch InvalidArgument on slot >= 4")
+    for field_tok in ("active", "layerMask", "hasWorldAabb", "aabbMinX", "aabbMinY", "aabbMaxX", "aabbMaxY"):
+        if not re.search(rf"struct\s+ScriptEntitySnapshot\s*\{{[\s\S]*?\b{field_tok}\b[\s\S]*?\}};", api_txt):
+            errors.append(f"CORE-28 U2-U4: ScriptEntitySnapshot missing field '{field_tok}'")
+        if not re.search(rf"struct\s+WorldEntitySnapshot\s*\{{[\s\S]*?\b{field_tok}\b[\s\S]*?\}}", nano_das_txt):
+            errors.append(f"CORE-28 U2-U4: WorldEntitySnapshot missing field '{field_tok}'")
+    core28_spatial_fns = (
+        "entity_active",
+        "entity_layer_mask",
+        "world_query_count_in_rect_filtered",
+        "world_query_count_in_radius_filtered",
+        "world_find_nearest_entity_filtered",
+    )
+    for fn_name in core28_spatial_fns:
+        if fn_name not in interp_fns:
+            errors.append(f"CORE-28: '{fn_name}' missing in script_bridge_das.cpp")
+        if fn_name not in nano_fns:
+            errors.append(f"CORE-28: '{fn_name}' missing in runtime2d_nano_aot_module.das")
+
     if strict_widths:
         errors.extend(audit_bridge_width_truncations(repo_root))
 
