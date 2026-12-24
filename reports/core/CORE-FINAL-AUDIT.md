@@ -2,7 +2,7 @@
 
 - **汇总日期**：2026-12-24
 - **起始基线**：`bc8b5af`（合并自 `ad91a17`）
-- **本轮收口提交**：`874b7af`（含 50 份独立复核证据报告 `reports/core/CORE-01.md`～`CORE-50.md`、6 组未占用源码真实缺陷修复、5 组新增/强化回归套件）
+- **本轮收口提交**：`e1d0bcd`（Round 1–5 累计 50 份独立复核证据报告 `reports/core/CORE-01.md`～`CORE-50.md`、22 组未占用源码深度修复与安全/边界加固、7 组强化回归套件；**18 Done / 32 Blocked**）
 - **协作登记负责人**：`7ec40b9c-a2ca-406b-9d93-fde2418fe34c`（严格遵守 [AGENTS.md](../../AGENTS.md) 与 [COLLABORATION.md](../../docs/engineering/COLLABORATION.md)，未冒用 2026-12-21 `high20-*` 持有人解锁、未改写任何历史受占文件）
 - **诚实成熟度边界**：25 个核心领域正式评级保持 **25/25 L3（0 L4 / 0 L5）**，**`product_release_gate = BLOCKED`**，复杂文本保持 **`certified = false` / `certifiedShaping = false`**；macOS / Xcode 27 / iOS Metal & Safari、物理 Android NDK/Mali/Immortalis、移动端浏览器实测、第 2 款外部游戏、盲测与商业签名发布均维持未测/阻塞，不外推。
 
@@ -13,11 +13,11 @@
 | 指标 | 数量 | 说明 |
 | --- | --- | --- |
 | 总任务 | 50 | `CORE-01`～`CORE-50` 全覆盖 |
-| 已完成（`Done`） | **17** | 全部经独立复核人复跑确认（`CORE-10, 11, 12, 14, 17, 18, 19, 21, 23, 24, 26, 29, 31, 32, 33, 34, 45`） |
-| 正在开发（`Active`） | 0 | 全部 4 轮子代理已收口，本会话写权全部规范释放 |
-| 等待复核（`Review`） | 0 | 50/50 均由独立复核人完成复跑与逐锚点核对 |
+| 已完成（`Done`） | **18** | 全部经独立复核人复跑确认（`CORE-10, 11, 12, 13, 14, 17, 18, 19, 21, 23, 24, 26, 29, 31, 32, 33, 34, 45`；Round 5 修复 `CORE-13` 全部 4 项缺陷转 Done） |
+| 正在开发（`Active`） | 0 | 全部 5 轮子代理已收口并进入 Round 6 持续推进 |
+| 等待复核（`Review`） | 0 | 全部提交均经独立复核人复跑确认 |
 | 未开始（`Planned` / `Ready`） | 0 | 无遗漏项 |
-| 阻塞（`Blocked`） | **33** | 全部完成实跑验证并留存仓外最小可复现反例；**唯一共性阻塞源为 2026-12-21 基线 `d7763f4` 遗留的 `high20-*` `Review` 锁（207 条）占用需修源码/测试路径**（部分叠加真实硬件 GPU 后端缺测） |
+| 阻塞（`Blocked`） | **32** | 全部完成实跑验证并留存仓外最小可复现反例；**唯一共性阻塞源为 2026-12-21 基线 `d7763f4` 遗留的 `high20-*` `Review` 锁（207 条）占用需修源码/测试路径**（Round 5 已先行修复 `CORE-35` DEF-35-02、`CORE-47` G-02/G-04、`CORE-27` 生成器门禁、`CORE-34` G-03 等未占用部分） |
 
 ---
 
@@ -59,8 +59,7 @@
 | P0 优先 | CORE-06 | 实测 `SceneWorld` vs daScript/NanoAOT 存在 6 处分歧（未激活实体、`layerMask=0`、偏心/旋转/剪切精灵、513 上限、溢出不对称） | [CORE-06](CORE-06.md) (`rev-r2-core`) | `high20-lead` |
 | P0 优先 | CORE-07 | `PostUpdate` 回滚未撤销 `KernelTimeScaleController` 的 `timeScale=0.5`/`hitstop=100ms` 泄漏（已暂存修复 `wave13/rt-telemetry-feel` `e420c34`） | [CORE-07](CORE-07.md) (`rev-core-p0`) | `high20-lead`, `high20-scene` |
 | P0 优先 | CORE-08 | Spine 4.2 组合换装/混合表/跨步目标/骨骼挂点与事件→VFX 均为测试助手，未接入 `Runtime2DApp::AdvanceFrame` 与双脚本正式入口 | [CORE-08](CORE-08.md) (`rev-core-p0`) | `high20-lead` |
-| P0 优先 | CORE-09 | PAL 已修 2 缺陷并通过，但脚本 `TriggerHapticsPulse` 落空至未读计数且 Windows/Web 宿主未接入 `AttachHapticsSink`/`DisplayMetrics` | [CORE-09](CORE-09.md) (`rev-r2-core`) | `high20-lead` |
-| 基础设施 | CORE-13 | 核心记账通过；`memory_residency.hpp` 复现 4 缺陷（非法域 `trusted=1`、未过滤未信零值、并发撕裂 88.3%、峰值误取现值） | [CORE-13](CORE-13.md) (`rev-r2-core`) | `high20-memory` |
+| P0 优先 | CORE-09 | PAL 已修 2 缺陷并通过，Windows `windows_display_haptics` 适配器已加固（`e1d0bcd`），但脚本 `TriggerHapticsPulse` 落空与宿主调用点仍被 `high20-lead` 占 | [CORE-09](CORE-09.md) (`rev-r5-c`) | `high20-lead` |
 | 基础设施 | CORE-15 | 核心 JobSystem 取消/排空通过；`tests/job_stress` 存在 2 处测试套缺陷（`verify.py` 误报 `<windows.h>` 与 `LNK1120` 缺 `nova_extension`） | [CORE-15](CORE-15.md) (`rev-core-infra`) | `high20-lead` |
 | 基础设施 | CORE-16 | 核心多线程确定性归并通过；无栅栏多错批首错按线程数分歧（F1）且 `check04_job_gameplay` 仍残留历史 ADR-0021 禁 MSVC（F2） | [CORE-16](CORE-16.md) (`rev-r2-core`) | `high20-lead` |
 | 基础设施 | CORE-20 | 引擎稳态 0 分配通过（2,830 项）；`bud02_memory_attribution/verify.py` 白名单缺本机 Chrome `159.0.8154.113` | [CORE-20](CORE-20.md) (`rev-r3-sim`) | `high20-assets` |
