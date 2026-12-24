@@ -39,6 +39,11 @@ namespace {
 using namespace nova;
 using namespace nova::vfx;
 
+static_assert(sizeof(EntityHandle) == 8u);
+static_assert(std::is_trivially_copyable_v<EntityHandle>);
+static_assert(std::is_nothrow_move_constructible_v<Array<uint32_t>>);
+static_assert(std::is_nothrow_destructible_v<HeapAllocator>);
+
 #if defined(_MSC_VER)
 #define NOVA_NOINLINE __declspec(noinline)
 #elif defined(__GNUC__) || defined(__clang__)
@@ -151,15 +156,18 @@ struct HandlePayload {
 #if defined(_WIN32)
     LARGE_INTEGER freq{};
     LARGE_INTEGER counter{};
-    QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&counter);
-    if (freq.QuadPart == 0) {
+    if (!QueryPerformanceFrequency(&freq) || !QueryPerformanceCounter(&counter) || freq.QuadPart <= 0) {
         return 0.0;
     }
     return (static_cast<double>(counter.QuadPart) * 1000000.0) / static_cast<double>(freq.QuadPart);
 #else
     return 0.0;
 #endif
+}
+
+[[nodiscard]] double ElapsedMicroseconds(double startUs) noexcept {
+    const double delta = NowMicroseconds() - startUs;
+    return (isfinite(delta) && delta >= 0.0) ? delta : 0.0;
 }
 
 [[nodiscard]] EmitterDesc MakeValidEmitter(uint64_t emitterId, uint64_t seed) noexcept {
@@ -386,13 +394,29 @@ void RunFailureDimension(DimReport& rep, HeapAllocator& heap) noexcept {
         HeapAllocator otherHeap;
         void* blk = ctx.AllocateRaw(64u, 16u);
         PROBE_CHECK(rep, blk != nullptr);
+        const uint64_t invalidBefore = heap.InvalidDeallocationCount();
         PROBE_CHECK(rep, !otherHeap.Deallocate(blk, 64u, 16u));
         PROBE_CHECK(rep, otherHeap.CrossContextDeallocationCount() == 1u);
         PROBE_CHECK(rep, !ctx.DeallocateRaw(blk, 32u, 16u));
         PROBE_CHECK(rep, !ctx.DeallocateRaw(blk, 64u, 32u));
+        PROBE_CHECK(rep, heap.InvalidDeallocationCount() >= invalidBefore + 2u);
         PROBE_CHECK(rep, heap.ActiveCount() == 1u);
         PROBE_CHECK(rep, ctx.DeallocateRaw(blk, 64u, 16u));
         PROBE_CHECK(rep, heap.ActiveCount() == 0u);
+
+        // TrackedMemorySession deterministic rejection of invalid domain / null / bad alignment
+        MemoryAccounting failLedger;
+        const MemoryDomainId validDom = failLedger.CreateDomain("fail_dom");
+        PROBE_CHECK(rep, validDom != kInvalidMemoryDomain);
+        TrackedMemorySession failSession(failLedger, ctx);
+        PROBE_CHECK(rep, failSession.Allocate(kInvalidMemoryDomain, 64u, 16u, UINT64_C(10)) == nullptr);
+        PROBE_CHECK(rep, failSession.Allocate(validDom, 64u, 3u, UINT64_C(20)) == nullptr);
+        PROBE_CHECK(rep, failSession.Release(validDom, nullptr, 64u, 16u, UINT64_C(30)) == TrackedRelease::Rejected);
+        PROBE_CHECK(rep, failSession.Release(kInvalidMemoryDomain, nullptr, 64u, 16u, UINT64_C(40)) ==
+                             TrackedRelease::Rejected);
+        TrackedMemorySnapshot failSnap{};
+        failSession.CopySnapshot(failSnap);
+        PROBE_CHECK(rep, failSnap.global.activeBytes == 0u && failSnap.trust.GlobalTrusted());
 
         // SlabAllocator wrong-size & double-free rejection
         SlabAllocator slab(ctx);
@@ -413,18 +437,23 @@ void RunFailureDimension(DimReport& rep, HeapAllocator& heap) noexcept {
         PROBE_CHECK(rep, poolA.Release(tkA));
         PROBE_CHECK(rep, poolA.Resolve(tkA) == nullptr && !poolA.Release(tkA));
 
-        // Stale EntityHandle & cross-world rejection
+        // Stale EntityHandle, invalid parent cycles & cross-world rejection
         const WorldKey keyA = PackWorld(3u, 1u);
         const WorldKey keyB = PackWorld(4u, 1u);
         SceneWorld worldA(keyA, ctx, 16u);
         SceneWorld worldB(keyB, ctx, 16u);
         PROBE_CHECK(rep, worldA.Initialize().IsOk() && worldB.Initialize().IsOk());
         const auto ent = worldA.Spawn(EntityUUID{UINT64_C(3), UINT64_C(1)}, Attributes{55, {}});
-        PROBE_CHECK(rep, ent.IsOk());
+        const auto entChild = worldA.Spawn(EntityUUID{UINT64_C(3), UINT64_C(2)}, Attributes{66, {}});
+        PROBE_CHECK(rep, ent.IsOk() && entChild.IsOk());
+        PROBE_CHECK(rep, !worldA.SetParent(ent.Value(), ent.Value()).IsOk());
+        PROBE_CHECK(rep, worldA.SetParent(entChild.Value(), ent.Value()).IsOk());
+        PROBE_CHECK(rep, !worldA.SetParent(ent.Value(), entChild.Value()).IsOk());
         PROBE_CHECK(rep, !worldB.Destroy(EntityRef{keyA, ent.Value()}).IsOk());
         PROBE_CHECK(rep, worldA.Destroy(EntityRef{keyA, ent.Value()}).IsOk());
         PROBE_CHECK(rep, worldA.Commit().IsOk());
         PROBE_CHECK(rep, !worldA.Entities().IsAlive(ent.Value()) && worldA.Data(ent.Value()) == nullptr);
+        PROBE_CHECK(rep, !worldA.Entities().IsAlive(entChild.Value()));
 
         // Invalid VFX EmitterDesc rejection (zero/negative/NaN lifetime, zero maxParticles)
         EmitterDesc badMax = MakeValidEmitter(301u, 1u);
@@ -454,15 +483,23 @@ void RunRecoveryDimension(DimReport& rep, HeapAllocator& heap) noexcept {
         FaultInjectAllocator faultAlloc(heap);
         AllocatorContext fctx = faultAlloc.Context();
 
-        // 4A. Container OOM injection -> preserve existing content -> lift fault -> resume growth
+        // 4A. Container OOM injection + exact budget exhaustion -> preserve content -> lift fault -> resume growth
         Array<uint32_t> arr(fctx);
         PROBE_CHECK(rep, arr.Reserve(4u));
         for (uint32_t i = 0u; i < 4u; ++i) {
             PROBE_CHECK(rep, arr.TryPushBack(i + 10u));
         }
+        const uint64_t oomBefore = faultAlloc.InjectedOomCount();
         faultAlloc.SetFailAll(true);
         PROBE_CHECK(rep, !arr.Reserve(32u));
+        PROBE_CHECK(rep, faultAlloc.InjectedOomCount() == oomBefore + 1u);
         PROBE_CHECK(rep, arr.Size() == 4u && arr[0] == 10u && arr[3] == 13u);
+        faultAlloc.ClearFaults();
+        faultAlloc.SetBudget(1u);
+        void* b0 = fctx.AllocateRaw(64u, 16u);
+        void* b1 = fctx.AllocateRaw(64u, 16u);
+        PROBE_CHECK(rep, b0 != nullptr && b1 == nullptr && faultAlloc.InjectedOomCount() == oomBefore + 2u);
+        PROBE_CHECK(rep, fctx.DeallocateRaw(b0, 64u, 16u));
         faultAlloc.ClearFaults();
         PROBE_CHECK(rep, arr.Reserve(32u));
         for (uint32_t i = 4u; i < 16u; ++i) {
@@ -548,7 +585,7 @@ void RunPerfDimension(DimReport& rep, HeapAllocator& heap, PerfMetrics& out) noe
                 PROBE_CHECK(rep, pool.Release(tk));
             }
         }
-        out.allocUs = NowMicroseconds() - t0;
+        out.allocUs = ElapsedMicroseconds(t0);
 
         // 5B. SceneWorld spawn + transform + refresh + destroy + commit churn
         constexpr uint32_t kSceneCycles = 128u;
@@ -579,7 +616,7 @@ void RunPerfDimension(DimReport& rep, HeapAllocator& heap, PerfMetrics& out) noe
                 out.checksum *= kFnvPrime64;
             }
         }
-        out.sceneUs = NowMicroseconds() - t1;
+        out.sceneUs = ElapsedMicroseconds(t1);
 
         // 5C. VFX fixed-step simulation churn
         constexpr uint32_t kVfxSteps = 240u;
@@ -603,9 +640,9 @@ void RunPerfDimension(DimReport& rep, HeapAllocator& heap, PerfMetrics& out) noe
             out.checksum *= kFnvPrime64;
             vfx.Shutdown();
         }
-        out.vfxUs = NowMicroseconds() - t2;
+        out.vfxUs = ElapsedMicroseconds(t2);
     }
-    out.totalUs = NowMicroseconds() - tAll0;
+    out.totalUs = ElapsedMicroseconds(tAll0);
     PROBE_CHECK(rep, out.totalUs >= 0.0);
     PROBE_CHECK(rep, heap.ActiveCount() == 0u && heap.ActiveBytes() == 0u);
     rep.hash.FeedU64(out.checksum);
@@ -639,7 +676,17 @@ volatile void* g_rawLeakSink = nullptr;
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 2) {
+        fprintf(stderr, "NOVA_NATIVE_SAN_PROBE unexpected_args argc=%d\n", argc);
+        fflush(stderr);
+        return 1;
+    }
     const char* mode = (argc > 1 && argv[1] != nullptr) ? argv[1] : "clean";
+    if (mode[0] == '\0') {
+        fprintf(stderr, "NOVA_NATIVE_SAN_PROBE unknown_mode=<empty>\n");
+        fflush(stderr);
+        return 1;
+    }
 
     if (strcmp(mode, "clean") == 0) {
 #if defined(_MSC_VER) && defined(_DEBUG)
@@ -709,6 +756,7 @@ int main(int argc, char** argv) {
                " leaks=%" PRIu64 " crt_leaks=%d overall_hash=%016" PRIx64 "\n",
                ok ? "NATIVE_SAN_PROBE_PASS" : "NATIVE_SAN_PROBE_FAIL",
                totalChecks, totalFailures, heap.ActiveCount(), crtLeaks, overall.state);
+        fflush(stdout);
         return ok ? 0 : 1;
     }
 
@@ -718,16 +766,22 @@ int main(int argc, char** argv) {
             return 2;
         }
         const size_t oobIndex = static_cast<size_t>(argc) + 30u; // >= 32 at runtime
+        fflush(stdout);
+        fflush(stderr);
         const uint8_t val = TriggerHeapOobWrite(buf, oobIndex);
         printf("NOVA_DEFECT_NOT_CAUGHT mode=oob_heap val=%u\n", static_cast<unsigned>(val));
+        fflush(stdout);
         ReleaseRawHeap(const_cast<uint8_t*>(buf));
         return 0;
     }
 
     if (strcmp(mode, "oob_stack") == 0) {
         const size_t oobIndex = static_cast<size_t>(argc) + 30u; // >= 32 at runtime
+        fflush(stdout);
+        fflush(stderr);
         const uint8_t val = TriggerStackOobWrite(oobIndex);
         printf("NOVA_DEFECT_NOT_CAUGHT mode=oob_stack val=%u\n", static_cast<unsigned>(val));
+        fflush(stdout);
         return 0;
     }
 
@@ -738,8 +792,11 @@ int main(int argc, char** argv) {
         }
         buf[0] = 0x33u;
         ReleaseRawHeap(const_cast<uint8_t*>(buf));
+        fflush(stdout);
+        fflush(stderr);
         const uint8_t val = TriggerUafWrite(buf);
         printf("NOVA_DEFECT_NOT_CAUGHT mode=uaf_heap val=%u\n", static_cast<unsigned>(val));
+        fflush(stdout);
         return 0;
     }
 
@@ -754,8 +811,11 @@ int main(int argc, char** argv) {
         if (!heap.Deallocate(raw, 64u, 16u)) {
             return 3;
         }
+        fflush(stdout);
+        fflush(stderr);
         const uint8_t val = TriggerUafWrite(bytes);
         printf("NOVA_DEFECT_NOT_CAUGHT mode=uaf_nova val=%u\n", static_cast<unsigned>(val));
+        fflush(stdout);
         return 0;
     }
 
@@ -805,9 +865,11 @@ int main(int argc, char** argv) {
         }
         if (rejected == 4u && heap.ActiveCount() == 0u) {
             printf("NOVA_NATIVE_INVALID_HANDLE_REJECTED rejected=%u/4 leaks=0\n", rejected);
+            fflush(stdout);
             return 87;
         }
         printf("NOVA_DEFECT_NOT_CAUGHT mode=invalid_handle rejected=%u/4\n", rejected);
+        fflush(stdout);
         return 0;
     }
 
@@ -825,9 +887,11 @@ int main(int argc, char** argv) {
             printf("NOVA_NATIVE_LEAK_DETECTED kind=nova_heap active_count=%" PRIu64
                    " active_bytes=%" PRIu64 "\n",
                    activeCount, activeBytes);
+            fflush(stdout);
             return 88;
         }
         printf("NOVA_DEFECT_NOT_CAUGHT mode=leak_nova\n");
+        fflush(stdout);
         return 0;
     }
 
@@ -854,9 +918,11 @@ int main(int argc, char** argv) {
         }
 #endif
         printf("NOVA_NATIVE_RAW_LEAK_PROBE allocated=128 crt_diff_detected=%d\n", crtDiffDetected);
+        fflush(stdout);
         return crtDiffDetected ? 89 : 0;
     }
 
     fprintf(stderr, "NOVA_NATIVE_SAN_PROBE unknown_mode=%s\n", mode);
+    fflush(stderr);
     return 1;
 }
