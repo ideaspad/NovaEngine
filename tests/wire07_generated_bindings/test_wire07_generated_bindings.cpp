@@ -1,3 +1,4 @@
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -499,6 +500,224 @@ void RunWire07MainSuite(const DasScriptFile& hudLogic, const DasScriptFile& drop
         CHECK("WIRE07-04", nova_player_hud_state_get_score(cSelf, &finalScore) == 0 && finalScore == 338);
         CHECK("WIRE07-04", nova_player_hud_state_get_combo(cSelf, &finalCombo) == 0 && finalCombo == 10);
 
+        printf("PASS WIRE07-04 rounds=6 final_score=%lld final_combo=%lld\n",
+               static_cast<long long>(finalScore), static_cast<long long>(finalCombo));
+
+        // ---- WIRE07-05: Generated C99 (engine_c_api.h) vs C++20 (das_bindings.hpp) ABI Layout & Metadata Parity ----
+        static_assert(sizeof(NovaVec2) == sizeof(gen::Vec2) && alignof(NovaVec2) == alignof(gen::Vec2) &&
+                          sizeof(NovaVec2) == 8u && offsetof(NovaVec2, x) == offsetof(gen::Vec2, x) &&
+                          offsetof(NovaVec2, y) == offsetof(gen::Vec2, y),
+                      "NovaVec2/gen::Vec2 ABI parity");
+        static_assert(sizeof(NovaVec3) == sizeof(gen::Vec3) && alignof(NovaVec3) == alignof(gen::Vec3) &&
+                          sizeof(NovaVec3) == 12u && offsetof(NovaVec3, z) == offsetof(gen::Vec3, z),
+                      "NovaVec3/gen::Vec3 ABI parity");
+        static_assert(sizeof(NovaVec4) == sizeof(gen::Vec4) && alignof(NovaVec4) == alignof(gen::Vec4) &&
+                          sizeof(NovaVec4) == 16u && offsetof(NovaVec4, w) == offsetof(gen::Vec4, w),
+                      "NovaVec4/gen::Vec4 ABI parity");
+        static_assert(sizeof(NovaQuat) == sizeof(gen::Quat) && alignof(NovaQuat) == alignof(gen::Quat) &&
+                          sizeof(NovaQuat) == 16u && offsetof(NovaQuat, w) == offsetof(gen::Quat, w),
+                      "NovaQuat/gen::Quat ABI parity");
+        static_assert(sizeof(NovaColor) == sizeof(gen::Color) && alignof(NovaColor) == alignof(gen::Color) &&
+                          sizeof(NovaColor) == 16u && offsetof(NovaColor, a) == offsetof(gen::Color, a),
+                      "NovaColor/gen::Color ABI parity");
+        static_assert(sizeof(NovaRect2) == sizeof(gen::Rect2) && alignof(NovaRect2) == alignof(gen::Rect2) &&
+                          sizeof(NovaRect2) == 16u && offsetof(NovaRect2, size) == offsetof(gen::Rect2, size),
+                      "NovaRect2/gen::Rect2 ABI parity");
+        static_assert(sizeof(NovaEntityHandle) == sizeof(gen::EntityHandle) &&
+                          alignof(NovaEntityHandle) == alignof(gen::EntityHandle) && sizeof(NovaEntityHandle) == 8u &&
+                          offsetof(NovaEntityHandle, generation) == offsetof(gen::EntityHandle, generation),
+                      "NovaEntityHandle/gen::EntityHandle ABI parity");
+        static_assert(sizeof(NovaEntityRef) == sizeof(gen::EntityRef) &&
+                          alignof(NovaEntityRef) == alignof(gen::EntityRef) && sizeof(NovaEntityRef) == 16u &&
+                          offsetof(NovaEntityRef, world_key) == offsetof(gen::EntityRef, worldKey) &&
+                          offsetof(NovaEntityRef, handle) == offsetof(gen::EntityRef, handle),
+                      "NovaEntityRef/gen::EntityRef ABI parity");
+        static_assert(sizeof(NovaAssetHandle) == sizeof(gen::AssetHandle) &&
+                          alignof(NovaAssetHandle) == alignof(gen::AssetHandle) && sizeof(NovaAssetHandle) == 8u &&
+                          offsetof(NovaAssetHandle, guid) == offsetof(gen::AssetHandle, guid),
+                      "NovaAssetHandle/gen::AssetHandle ABI parity");
+        static_assert(sizeof(NovaStringName) == sizeof(gen::StringName) &&
+                          alignof(NovaStringName) == alignof(gen::StringName) && sizeof(NovaStringName) == 16u &&
+                          offsetof(NovaStringName, table_instance_id) == offsetof(gen::StringName, tableInstanceId) &&
+                          offsetof(NovaStringName, index) == offsetof(gen::StringName, index) &&
+                          offsetof(NovaStringName, reserved) == offsetof(gen::StringName, reserved),
+                      "NovaStringName/gen::StringName ABI parity");
+        static_assert(sizeof(NovaStringView) == sizeof(gen::StringView) &&
+                          alignof(NovaStringView) == alignof(gen::StringView) &&
+                          sizeof(NovaStringView) == (sizeof(const char*) == 4u ? 12u : 16u) &&
+                          offsetof(NovaStringView, data) == offsetof(gen::StringView, data) &&
+                          offsetof(NovaStringView, length) == offsetof(gen::StringView, length) &&
+                          offsetof(NovaStringView, reserved) == offsetof(gen::StringView, reserved),
+                      "NovaStringView/gen::StringView ABI parity");
+        static_assert(sizeof(NovaCallableRef) == sizeof(gen::CallableRef) &&
+                          alignof(NovaCallableRef) == alignof(gen::CallableRef) && sizeof(NovaCallableRef) == 24u &&
+                          offsetof(NovaCallableRef, target) == offsetof(gen::CallableRef, target) &&
+                          offsetof(NovaCallableRef, method_id) == offsetof(gen::CallableRef, methodId) &&
+                          offsetof(NovaCallableRef, script_slot) == offsetof(gen::CallableRef, scriptSlot),
+                      "NovaCallableRef/gen::CallableRef ABI parity");
+        static_assert(sizeof(NovaEnumActionMode) == sizeof(gen::ActionMode) && sizeof(NovaEnumActionMode) == 8u,
+                      "ActionMode C/C++ enum width parity");
+
+        CHECK("WIRE07-05", NOVA_GEN_API_MAJOR == gen::kApiMajor && NOVA_GEN_API_MINOR == gen::kApiMinor &&
+                               NOVA_GEN_SCHEMA_VERSION == gen::kSchemaVersion);
+        CHECK("WIRE07-05", NOVA_ENUM_ACTION_MODE_NORMAL == static_cast<int64_t>(gen::ActionMode::Normal) &&
+                               NOVA_ENUM_ACTION_MODE_BOOST == static_cast<int64_t>(gen::ActionMode::Boost) &&
+                               NOVA_ENUM_ACTION_MODE_PENALTY == static_cast<int64_t>(gen::ActionMode::Penalty));
+        CHECK("WIRE07-05", gen::kEnumCount == 1u && gen::kEnums[0].value_count == 3u &&
+                               StringView(gen::kEnums[0].name) == StringView("ActionMode"));
+        CHECK("WIRE07-05", StringView(gen::kEnums[0].values[0].name) == StringView("Penalty") &&
+                               gen::kEnums[0].values[0].value == NOVA_ENUM_ACTION_MODE_PENALTY &&
+                               StringView(gen::kEnums[0].values[1].name) == StringView("Normal") &&
+                               gen::kEnums[0].values[1].value == NOVA_ENUM_ACTION_MODE_NORMAL &&
+                               StringView(gen::kEnums[0].values[2].name) == StringView("Boost") &&
+                               gen::kEnums[0].values[2].value == NOVA_ENUM_ACTION_MODE_BOOST);
+
+        const gen::TypeBinding& gType = gen::kTypes[0];
+        CHECK("WIRE07-05", gType.size > 0u && gType.alignment > 0u &&
+                               (gType.alignment & (gType.alignment - 1u)) == 0u &&
+                               (gType.size % gType.alignment) == 0u);
+        CHECK("WIRE07-05", (gen::PlayerHudStateFieldIds::kBonus >> 32u) == UINT64_C(1) &&
+                               (gen::PlayerHudStateFieldIds::kBonus & UINT64_C(0xFFFFFFFF)) == UINT64_C(7));
+        for (uint32_t i = 0u; i < gType.property_count; ++i) {
+            const gen::PropertyBinding& p = gType.properties[i];
+            CHECK("WIRE07-05", p.name != nullptr && p.name[0] != '\0' && p.c_getter != nullptr &&
+                                   p.c_getter[0] != '\0' && p.c_setter != nullptr && p.c_setter[0] != '\0' &&
+                                   p.stable_field_id != 0u && p.type_name != nullptr && p.default_repr != nullptr);
+            for (uint32_t j = i + 1u; j < gType.property_count; ++j) {
+                CHECK("WIRE07-05", p.stable_field_id != gType.properties[j].stable_field_id &&
+                                       StringView(p.name) != StringView(gType.properties[j].name));
+            }
+            for (uint32_t t = 0u; t < gType.tombstone_count; ++t) {
+                CHECK("WIRE07-05", p.stable_field_id != gType.tombstone_field_ids[t]);
+            }
+            MixU64(p.stable_field_id);
+            MixText(StringView(p.c_getter));
+        }
+
+        CHECK("WIRE07-05", gType.method_count == 2u && gType.methods != nullptr);
+        bool sawApplyMeta = false;
+        bool sawRatingMeta = false;
+        for (uint32_t i = 0u; i < gType.method_count; ++i) {
+            const gen::MethodBinding* m = gType.methods[i];
+            CHECK("WIRE07-05", m != nullptr && m->name != nullptr && m->c_symbol != nullptr &&
+                                   m->return_type != nullptr && m->type_guid == gType.type_guid &&
+                                   m->required_params <= m->param_count);
+            if (m != nullptr && StringView(m->name) == StringView("ApplyAction")) {
+                sawApplyMeta = true;
+                CHECK("WIRE07-05", m->has_side_effects && m->param_count == 2u && m->required_params == 1u &&
+                                       m->parameters != nullptr &&
+                                       StringView(m->parameters[0].enum_name) == StringView("ActionMode") &&
+                                       m->parameters[0].enum_type_guid == gen::kEnums[0].enum_guid &&
+                                       m->parameters[1].default_repr != nullptr &&
+                                       StringView(m->parameters[1].default_repr) == StringView("1") &&
+                                       StringView(m->c_symbol) == StringView("nova_player_hud_state_apply_action"));
+            } else if (m != nullptr && StringView(m->name) == StringView("ComputeRating")) {
+                sawRatingMeta = true;
+                CHECK("WIRE07-05", !m->has_side_effects && m->param_count == 1u && m->required_params == 0u &&
+                                       m->parameters != nullptr && m->parameters[0].default_repr != nullptr &&
+                                       StringView(m->parameters[0].default_repr) == StringView("2") &&
+                                       StringView(m->c_symbol) == StringView("nova_player_hud_state_compute_rating"));
+            }
+        }
+        CHECK("WIRE07-05", sawApplyMeta && sawRatingMeta);
+        printf("PASS WIRE07-05 abi_structs=12 ptr_bytes=%u sv_bytes=%u type_size=%u type_align=%u\n",
+               static_cast<unsigned>(sizeof(const char*)), static_cast<unsigned>(sizeof(NovaStringView)), gType.size,
+               gType.alignment);
+
+        // ---- WIRE07-06: C99 Negative Guards, 64-bit Truncation Rejection & PtrCall/VariantCall/C-ABI Parity ----
+        // 1. Null-handle and null-out-pointer guards across all 6 getters, 6 setters, and 2 methods.
+        int64_t sentinelI64 = INT64_C(-777777);
+        uint8_t sentinelU8 = 0xAAu;
+        CHECK("WIRE07-06", nova_player_hud_state_get_score(nullptr, &sentinelI64) == -1 &&
+                               nova_player_hud_state_get_score(cSelf, nullptr) == -1 &&
+                               nova_player_hud_state_set_score(nullptr, 1) == -1);
+        CHECK("WIRE07-06", nova_player_hud_state_get_hp(nullptr, &sentinelI64) == -1 &&
+                               nova_player_hud_state_get_hp(cSelf, nullptr) == -1 &&
+                               nova_player_hud_state_set_hp(nullptr, 1) == -1);
+        CHECK("WIRE07-06", nova_player_hud_state_get_combo(nullptr, &sentinelI64) == -1 &&
+                               nova_player_hud_state_get_combo(cSelf, nullptr) == -1 &&
+                               nova_player_hud_state_set_combo(nullptr, 1) == -1);
+        CHECK("WIRE07-06", nova_player_hud_state_get_bonus(nullptr, &sentinelI64) == -1 &&
+                               nova_player_hud_state_get_bonus(cSelf, nullptr) == -1 &&
+                               nova_player_hud_state_set_bonus(nullptr, 1) == -1);
+        CHECK("WIRE07-06", nova_player_hud_state_get_alive(nullptr, &sentinelU8) == -1 &&
+                               nova_player_hud_state_get_alive(cSelf, nullptr) == -1 &&
+                               nova_player_hud_state_set_alive(nullptr, 1u) == -1);
+        CHECK("WIRE07-06", nova_player_hud_state_get_shield(nullptr, &sentinelU8) == -1 &&
+                               nova_player_hud_state_get_shield(cSelf, nullptr) == -1 &&
+                               nova_player_hud_state_set_shield(nullptr, 1u) == -1);
+        CHECK("WIRE07-06", nova_player_hud_state_apply_action(nullptr, NOVA_ENUM_ACTION_MODE_NORMAL, 1, &sentinelI64) == -1 &&
+                               nova_player_hud_state_apply_action(cSelf, NOVA_ENUM_ACTION_MODE_NORMAL, 1, nullptr) == -1);
+        CHECK("WIRE07-06", nova_player_hud_state_compute_rating(nullptr, 2, &sentinelI64) == -1 &&
+                               nova_player_hud_state_compute_rating(cSelf, 2, nullptr) == -1);
+        CHECK("WIRE07-06", sentinelI64 == INT64_C(-777777) && sentinelU8 == 0xAAu);
+
+        // 2. Negative / overflow / 64->32-bit truncation trap values rejected without mutating live state.
+        const int64_t truncScoreTrap = (INT64_C(1) << 32) + 42; // low 32 bits == 42 (valid if silently narrowed!)
+        const int64_t truncEnumTrap = (INT64_C(1) << 32) | NOVA_ENUM_ACTION_MODE_NORMAL;
+        CHECK("WIRE07-06", nova_player_hud_state_set_score(cSelf, -1) != 0 &&
+                               nova_player_hud_state_set_score(cSelf, 9999) != 0 &&
+                               nova_player_hud_state_set_score(cSelf, truncScoreTrap) != 0);
+        CHECK("WIRE07-06", nova_player_hud_state_set_hp(cSelf, -5) != 0 &&
+                               nova_player_hud_state_set_hp(cSelf, truncScoreTrap) != 0);
+        CHECK("WIRE07-06", nova_player_hud_state_set_combo(cSelf, -1) != 0 &&
+                               nova_player_hud_state_set_combo(cSelf, truncScoreTrap) != 0);
+        CHECK("WIRE07-06", nova_player_hud_state_set_bonus(cSelf, -1) != 0 &&
+                               nova_player_hud_state_set_bonus(cSelf, truncScoreTrap) != 0);
+        CHECK("WIRE07-06", nova_player_hud_state_apply_action(cSelf, 0, 1, &sentinelI64) != 0 &&
+                               nova_player_hud_state_apply_action(cSelf, -2, 1, &sentinelI64) != 0 &&
+                               nova_player_hud_state_apply_action(cSelf, 3, 1, &sentinelI64) != 0 &&
+                               nova_player_hud_state_apply_action(cSelf, truncEnumTrap, 1, &sentinelI64) != 0 &&
+                               sentinelI64 == INT64_C(-777777));
+
+        // 3. Field-ID lookup guards: 32-bit truncated bonus ID (7 != 4294967303), tombstone ID (1099),
+        //    and Int64/Bool cross-type reads must fail cleanly with exact ErrorCodes.
+        const Result<int64_t> truncBonusRead = host.ReadInt64ByFieldId(UINT64_C(7));
+        const Result<int64_t> tombRead = host.ReadInt64ByFieldId(UINT64_C(1099));
+        const Result<int64_t> boolAsInt = host.ReadInt64ByFieldId(gen::PlayerHudStateFieldIds::kAlive);
+        const Result<bool> intAsBool = host.ReadBoolByFieldId(gen::PlayerHudStateFieldIds::kScore);
+        CHECK("WIRE07-06", truncBonusRead.IsErr() && truncBonusRead.Code() == ErrorCode::NotFound);
+        CHECK("WIRE07-06", tombRead.IsErr() && tombRead.Code() == ErrorCode::NotFound);
+        CHECK("WIRE07-06", boolAsInt.IsErr() && boolAsInt.Code() == ErrorCode::IncompatibleContent);
+        CHECK("WIRE07-06", intAsBool.IsErr() && intAsBool.Code() == ErrorCode::IncompatibleContent);
+
+        // Live state must remain completely untouched after every negative check!
+        int64_t checkScoreAfterNeg = 0;
+        int64_t checkComboAfterNeg = 0;
+        CHECK("WIRE07-06", nova_player_hud_state_get_score(cSelf, &checkScoreAfterNeg) == 0 &&
+                               checkScoreAfterNeg == finalScore);
+        CHECK("WIRE07-06", nova_player_hud_state_get_combo(cSelf, &checkComboAfterNeg) == 0 &&
+                               checkComboAfterNeg == finalCombo);
+
+        // 4. 3-way invocation parity: C99 API == ClassDB PtrCall == ClassDB VariantCall across signed weights.
+        const int64_t testWeights[5] = {-3, 0, 1, 2, 5};
+        for (size_t wi = 0u; wi < 5u; ++wi) {
+            const int64_t w = testWeights[wi];
+            int64_t cRating = 0;
+            const int32_t cRc = nova_player_hud_state_compute_rating(cSelf, w, &cRating);
+            const Result<int64_t> ptrRes = host.InvokeComputeRating(w, true, false, diag);
+            const Result<int64_t> varRes = host.InvokeComputeRating(w, false, false, diag);
+            const int64_t expectedRating = finalScore * w + finalCombo * 10 + 12;
+            CHECK("WIRE07-06", cRc == 0 && ptrRes.IsOk() && varRes.IsOk() && cRating == expectedRating &&
+                                   ptrRes.Value() == expectedRating && varRes.Value() == expectedRating);
+            MixI64(cRating);
+        }
+
+        // 5. Bool C99 ABI setter normalization (0 -> 0, non-zero 42 -> 1) and round-trip parity with ClassDB.
+        uint8_t origShield = 0u;
+        CHECK("WIRE07-06", nova_player_hud_state_get_shield(cSelf, &origShield) == 0);
+        uint8_t readShield = 0u;
+        CHECK("WIRE07-06", nova_player_hud_state_set_shield(cSelf, 0u) == 0 &&
+                               nova_player_hud_state_get_shield(cSelf, &readShield) == 0 && readShield == 0u);
+        const Result<bool> dbShield0 = host.ReadBoolByFieldId(gen::PlayerHudStateFieldIds::kShield);
+        CHECK("WIRE07-06", dbShield0.IsOk() && !dbShield0.Value());
+        CHECK("WIRE07-06", nova_player_hud_state_set_shield(cSelf, 42u) == 0 &&
+                               nova_player_hud_state_get_shield(cSelf, &readShield) == 0 && readShield == 1u);
+        const Result<bool> dbShield1 = host.ReadBoolByFieldId(gen::PlayerHudStateFieldIds::kShield);
+        CHECK("WIRE07-06", dbShield1.IsOk() && dbShield1.Value());
+        CHECK("WIRE07-06", nova_player_hud_state_set_shield(cSelf, origShield) == 0);
+        printf("PASS WIRE07-06 null_guards=16 trunc_traps=10 field_guards=4 parity_weights=5 bool_norm=1\n");
+
         CHECK("WIRE07-04", ui.CloseDocument(ctx, doc).IsOk());
         rhi::SubmissionToken doneTok{};
         doneTok.value = token;
@@ -506,9 +725,6 @@ void RunWire07MainSuite(const DasScriptFile& hudLogic, const DasScriptFile& drop
         CHECK("WIRE07-04", ui.DestroyContext(ctx).IsOk());
         ui.Shutdown();
         host.Shutdown();
-
-        printf("PASS WIRE07-04 rounds=6 final_score=%lld final_combo=%lld\n",
-               static_cast<long long>(finalScore), static_cast<long long>(finalCombo));
     }
 
     const uint64_t activeCount = heap.ActiveCount();
