@@ -147,6 +147,21 @@
 
 ---
 
+### Round 5 补充核验与图编译边界加固（2026-12-24 · 基线 `670cb16` · `r5-core16-graph`）
+
+- **F1（`D-C16-01`）源码定位复核与权属边界**：
+  - 核查 [engine/kernel/jobs/graph.hpp](../../engine/kernel/jobs/graph.hpp)（52 行）与 [engine/kernel/jobs/graph.cpp](../../engine/kernel/jobs/graph.cpp)（229 行）确认：`graph.{hpp,cpp}` 仅负责编译期静态 DAG 校验、拓扑排序与 `Plan` 只读查询，不含任何运行时任务队列、取消或错误收集状态，且 `ParallelForRange`（[jobs.cpp:728-740](../../engine/kernel/jobs/jobs.cpp)）与 `Batch::SubmitWave`（[jobs.cpp:830-849](../../engine/kernel/jobs/jobs.cpp)）均直接构造 `Plan` 而不调用 `Compile()`。
+  - F1（`D-C16-01`）的运行时分歧严格位于仍受历史 `high20-lead: C03-1220-jobs`（`Review`）认领占用的 [engine/kernel/jobs/jobs.cpp](../../engine/kernel/jobs/jobs.cpp)：`JobSystem::Claim()`（`L428-L445`，`L442` 内联 FIFO vs 工作线程 0 LIFO）、`JobSystem::Execute()`（`L446-L463`，`L456` 置 `m_failed = true`）、`JobSystem::Complete()`（`L464-L488`，`L473` 短路后继）、`JobSystem::Worker()`（`L491-L505`，`L494` 停止新领取）与 `JobSystem::Wait()`（`L590-L598` 仅扫描已执行节点 `m_errors[0..count-1]`）。本次严格遵守认领隔离，未修改 `jobs.{hpp,cpp}` 或 `tests/check04_job_gameplay/`，F1 与 F2 均保持诚实挂账，待 `C03-1220-jobs` 解锁后闭环。
+- **`graph.{hpp,cpp}` 边界加固（ADR-0012 零 STL / 零堆分配 / ABI 布局不变）**：
+  1. **非法 `System::after` 依赖校验**（[graph.cpp:8-10,152-157](../../engine/kernel/jobs/graph.cpp)）：在名称查找前统一用 `IsValidNodeName()` 校验每个 `after[d]`（非空、合法 UTF-8、无内嵌 NUL），拒载返回 `ErrorCode::InvalidArgument`（`"dependency"`）且绝不将畸形 `StringView` 泄漏至 `diagnostic.names[1]`；同时以 `Stage::Last` 取代魔数 `6`。
+  2. **环诊断尾槽清零与输入置换不变性**（[graph.cpp:11-67,193-216](../../engine/kernel/jobs/graph.cpp)）：`Trace()` 增加 `begin < chain.size` 与 `chain.size < kMaxNodes` 边界保护，回溯与截断后清空 `diagnostic.names[size..kMaxNodes]` 全部残留借用槽，并修复 `graph.count == 32` 时的无 UB 候选位掩码；CPU 图（`modules == false`）按 `stableId` 升序遍历环起点与依赖边，确保任意输入排列下环诊断链逐位一致，模块图（`modules == true`）保持登记序。
+  3. **只读 `Plan` 查询与确定性首错归约辅助**（[graph.hpp:36-47](../../engine/kernel/jobs/graph.hpp)、[graph.cpp:87-122](../../engine/kernel/jobs/graph.cpp)）：新增无虚表非布局变更成员函数 `Plan::DependsOn()`、`Plan::OrderPosition()` 与 `Plan::SelectFirstError(nodeErrors, canonicalOrder)`（越界/坏 `Plan`/过短切片 fail-closed；按节点升序或规范拓扑序选择首错并保留非零 `error.position`，供后续 `jobs.cpp` 解锁后直接复用）。
+- **仓外复测证据（`%TEMP%\nova-r5-core16`，基线 `670cb16`）**：
+  - `RUN-C16-R5-01`（Native MSVC x64 Release CTest）：`native_job_stress`（1.54 s，6 套件，`SUITE6 hash=adf88b67c8afbebc`，`leaks=0`）与 `native_runtime2d_mt_parity`（0.75 s，12 档矩阵，`world=5ab963aa95c1c19b`、`tr=f9a7bac84a1b1e92`、`vis=9ee229f33f7541da`，`leaks=0`）`2/2` 全通过。
+  - `RUN-C16-R5-02`（零 STL `graph.{hpp,cpp}` 边界探针 + 单头编译，Native MSVC x64 Release `/W4 /WX` 与 Emscripten WASM32 UBSan `-Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=all`）：覆盖空图/单节点/32 满节点/33 越界拒载、自环/死枝+多跳环/32 节点满环、菱形 DAG 全部 24 种输入排列 + 重复显式边、空/内嵌 NUL/非法 UTF-8 依赖与越界 `Stage`、畸形 `Plan` 拒载与 `SelectFirstError`，两端均通过：`nova_standalone_graph` 退出码 `0`、`nova_probe_graph` 输出 `GRAPH_PROBE_PASS checks=358 leaks=0 allocs=0`（0 UBSan 违规、0 STL 命中）。
+
+---
+
 ## 交接摘要
 
 ```text

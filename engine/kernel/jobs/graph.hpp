@@ -38,6 +38,12 @@ struct Plan {
     FixedArray<uint32_t, kMaxNodes> requiresMask;
     FixedArray<unsigned, kMaxNodes> order;
     [[nodiscard]] bool Valid() const;
+    [[nodiscard]] bool DependsOn(unsigned node, unsigned prerequisite) const;
+    [[nodiscard]] unsigned OrderPosition(unsigned node) const;
+    // Deterministically selects the first failing node error in ascending node index order
+    // (or canonical topological order[0..count-1] when canonicalOrder is true). Preserves
+    // non-zero error.position; fills node index otherwise. Fails closed on invalid plan/span.
+    [[nodiscard]] Error SelectFirstError(Span<const Error> nodeErrors, bool canonicalOrder = false) const;
 };
 // Module graphs use registration order for ties. CPU plans use stable system identity.
 // A dispatch covers exactly one phase. Callers publish only successful plans.
