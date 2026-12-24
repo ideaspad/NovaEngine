@@ -8,6 +8,7 @@
 #include "windows_frame_timing.hpp"
 #endif
 #include "windows_device.hpp"
+#include "windows_display_haptics.hpp"
 #include "windows_manifest_wiring.hpp"
 #include "windows_startup.hpp"
 #include "windows_vfx.hpp"
@@ -79,6 +80,9 @@ struct Host {
     FrameTiming frameTiming{};
 #endif
     WindowsColdStartState coldStart{};
+    Win32XInputHapticsSink hapticsSink{};
+    WindowsDisplayHapticsBridge displayHaptics{};
+    uint32_t pendingDpi = 0u;
     ui::Win32GlyphRasterizer glyphs;
     wchar_t composition[1024]{};
     char utf8[3072]{};
@@ -266,7 +270,13 @@ struct Host {
         }
     }
 
+    void SyncDisplayHapticsDiagnostics() noexcept {
+        RecordWindowsDisplayHapticsDiagnostics(coldStart, displayHaptics);
+    }
+
     void Focus(bool active) noexcept {
+        displayHaptics.OnFocusLost(!active);
+        SyncDisplayHapticsDiagnostics();
         if (focused == active) {
             return;
         }
@@ -359,15 +369,46 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM w, LPARAM l) {
     auto* host = reinterpret_cast<Host*>(GetWindowLongPtrW(window, GWLP_USERDATA));
     if (host) {
         switch (message) {
-            case WM_CLOSE: host->quit = true; return 0;
-            case WM_DESTROY: host->quit = true; return 0;
+            case WM_CLOSE:
+                host->quit = true;
+                host->displayHaptics.Shutdown();
+                host->SyncDisplayHapticsDiagnostics();
+                return 0;
+            case WM_DESTROY:
+                host->quit = true;
+                host->displayHaptics.Shutdown();
+                host->SyncDisplayHapticsDiagnostics();
+                return 0;
             case WM_SIZE:
-            case WM_SHOWWINDOW: host->dirty = true; break;
-            case WM_DPICHANGED: {
-                const auto* bounds = reinterpret_cast<const RECT*>(l);
                 host->dirty = true;
-                SetWindowPos(window, nullptr, bounds->left, bounds->top, bounds->right - bounds->left,
-                             bounds->bottom - bounds->top, SWP_NOZORDER | SWP_NOACTIVATE);
+                host->displayHaptics.OnWin32Size(static_cast<uint32_t>(w),
+                                                 static_cast<uint32_t>(LOWORD(l)),
+                                                 static_cast<uint32_t>(HIWORD(l)));
+                host->SyncDisplayHapticsDiagnostics();
+                break;
+            case WM_SHOWWINDOW:
+                host->dirty = true;
+                if (w == FALSE) {
+                    host->displayHaptics.OnOccluded(true);
+                    host->SyncDisplayHapticsDiagnostics();
+                }
+                break;
+            case WM_ACTIVATE:
+                host->displayHaptics.OnWin32Activate(static_cast<uint16_t>(LOWORD(w)), HIWORD(w) != 0);
+                host->SyncDisplayHapticsDiagnostics();
+                break;
+            case WM_DPICHANGED: {
+                const uint32_t dpiX = static_cast<uint32_t>(LOWORD(w));
+                const uint32_t dpiY = static_cast<uint32_t>(HIWORD(w));
+                const auto* bounds = reinterpret_cast<const RECT*>(l);
+                if (dpiX > 0u && dpiY > 0u) {
+                    host->pendingDpi = dpiX;
+                }
+                host->dirty = true;
+                if (bounds) {
+                    SetWindowPos(window, nullptr, bounds->left, bounds->top, bounds->right - bounds->left,
+                                 bounds->bottom - bounds->top, SWP_NOZORDER | SWP_NOACTIVATE);
+                }
                 return 0;
             }
             case WM_SETFOCUS: host->Focus(true); break;
@@ -471,6 +512,8 @@ void Report(const char* stage, const Error& error) noexcept {
 [[nodiscard]] bool RecoverDevice(Host& host, Graphics& graphics) noexcept {
     host.redraw = true;
     host.retry = false;
+    host.displayHaptics.CancelAllHaptics();
+    host.SyncDisplayHapticsDiagnostics();
     host.UnbindVfx();
     host.app.OnDeviceLost();
     const auto& log = graphics.Diagnostics();
@@ -518,6 +561,12 @@ void Report(const char* stage, const Error& error) noexcept {
         return acquired.GetError();
     }
     const uint64_t now = host.clock.Now();
+    host.displayHaptics.OnPaused(host.app.IsManualPaused());
+    host.displayHaptics.ReconcileSinkDisconnects(host.hapticsSink);
+    if (host.previousUs != 0u && now >= host.previousUs) {
+        (void)host.displayHaptics.TickHaptics(static_cast<double>(now - host.previousUs) * 1e-6);
+    }
+    host.SyncDisplayHapticsDiagnostics();
     const bool replay = host.retry || host.redraw;
     const auto committed = host.app.LastFrameResult();
     host.app.SetOverrideColorView(acquired.Value());
@@ -599,7 +648,9 @@ void Report(const char* stage, const Error& error) noexcept {
                "\"computeRoutedEffects\":%u,\"extractedComputeVfxImages\":%u,"
                "\"activeTweenRoots\":%u,\"tweenStepsExecuted\":%llu,"
                "\"presentationSceneNodeCount\":%u,\"activeReceipts\":%u,\"committedPresentationOps\":%llu,"
-               "\"rolledBackPresentationBatches\":%llu,\"worldVisualAdvances\":%llu}\n",
+               "\"rolledBackPresentationBatches\":%llu,\"worldVisualAdvances\":%llu,"
+               "\"dpiScale\":%.4f,\"metricsGen\":%llu,\"hapticsMuted\":%d,\"hapticsMuteMask\":%u,"
+               "\"hapticsActive\":%u}\n",
                stats.presents, token.value, token.epoch, frame.lastRenderStats.drawCalls, frame.simTick,
                committed.simTick, replay, host.app.SurfaceVersion(), host.width, host.height, host.dpi, host.observedKey,
                input && input->IsKeyCurrentlyHeld(host.observedKey), host.buttonDowns, host.buttonUps, host.wheelEvents,
@@ -622,7 +673,12 @@ void Report(const char* stage, const Error& error) noexcept {
                presTel.computeRoutedEffects, presTel.extractedComputeVfxImages,
                presTel.activeTweenRoots, presTel.tweenStepsExecuted, presTel.presentationSceneNodeCount,
                presTel.activeReceipts, presTel.committedPresentationOps, presTel.rolledBackPresentationBatches,
-               presTel.worldVisualAdvances);
+               presTel.worldVisualAdvances,
+               static_cast<double>(host.coldStart.dpiScale),
+               static_cast<unsigned long long>(host.coldStart.displayMetricsGeneration),
+               host.coldStart.hapticsMuted ? 1 : 0,
+               static_cast<unsigned>(host.coldStart.hapticsMuteReasons),
+               static_cast<unsigned>(host.coldStart.hapticsActiveRumbles));
         fflush(stdout);
 #endif
     }
@@ -635,9 +691,11 @@ void Report(const char* stage, const Error& error) noexcept {
         return Error{ErrorCode::InvalidState, "Win32", "client rectangle unavailable"};
     }
     const bool hidden = !IsWindowVisible(window) || IsIconic(window) || rect.right <= 0 || rect.bottom <= 0;
+    host.displayHaptics.OnOccluded(hidden);
     if (host.hidden != hidden) {
         const auto changed = host.app.SetSuspendReason(runtime2d::HostSuspendReason::Hidden, hidden, host.clock.Now());
         if (!changed && !host.app.CanDeferInputRelease(hidden, changed)) {
+            host.SyncDisplayHapticsDiagnostics();
             return changed;
         }
         if (hidden) {
@@ -655,22 +713,45 @@ void Report(const char* stage, const Error& error) noexcept {
     if (!hidden) {
         const auto width = static_cast<uint32_t>(rect.right);
         const auto height = static_cast<uint32_t>(rect.bottom);
-        const float dpr = static_cast<float>(GetDpiForWindow(window)) / 96.0f;
-#if defined(NOVA_WIN32_HOST_TRACE)
-        host.width = width;
-        host.height = height;
-        host.dpi = GetDpiForWindow(window);
-#endif
-        const auto resized = graphics.Resize(width, height);
+        const uint32_t windowDpi = static_cast<uint32_t>(GetDpiForWindow(window));
+        const uint32_t effectiveDpi = windowDpi > 0u ? windowDpi : host.pendingDpi;
+        host.pendingDpi = 0u;
+        const pal::DisplaySafeAreaInsets activeSafeArea = host.displayHaptics.ActiveSafeArea();
+        const auto staged = host.displayHaptics.StageWin32DpiMetrics(
+            width, height, effectiveDpi, effectiveDpi, activeSafeArea);
+        if (!staged) {
+            host.SyncDisplayHapticsDiagnostics();
+            return staged.GetError();
+        }
+        const pal::DisplayMetricsSnapshot* pending = host.displayHaptics.PendingDisplayMetrics();
+        const auto resized = graphics.Resize(pending->physicalWidth, pending->physicalHeight);
         if (!resized) {
+            (void)host.displayHaptics.RollbackDisplayMetrics();
+            host.SyncDisplayHapticsDiagnostics();
             return resized;
         }
-        host.frameWait.SetExtent(width, height);
-        const auto updated = host.app.UpdateSurface(width, height, dpr, {});
+        host.frameWait.SetExtent(pending->physicalWidth, pending->physicalHeight);
+        const camera::SafeAreaInsets camSafeArea{
+            pending->safeArea.top, pending->safeArea.bottom, pending->safeArea.left, pending->safeArea.right};
+        const auto updated = host.app.UpdateSurface(
+            pending->physicalWidth, pending->physicalHeight, pending->dpiScale, camSafeArea);
         if (!updated) {
+            (void)host.displayHaptics.RollbackDisplayMetrics();
+            host.SyncDisplayHapticsDiagnostics();
             return updated;
         }
+        const auto committed = host.displayHaptics.CommitDisplayMetrics();
+        if (!committed) {
+            host.SyncDisplayHapticsDiagnostics();
+            return committed.GetError();
+        }
+#if defined(NOVA_WIN32_HOST_TRACE)
+        host.width = committed.Value().physicalWidth;
+        host.height = committed.Value().physicalHeight;
+        host.dpi = effectiveDpi;
+#endif
     }
+    host.SyncDisplayHapticsDiagnostics();
     host.dirty = false;
     return Result<void>::Success();
 }
@@ -782,16 +863,27 @@ int Start(HWND window, Host& host, Graphics& graphics, const GamePackage& packag
     if (!GetClientRect(window, &area) || !host.glyphs.Open()) {
         return 12;
     }
+    (void)host.hapticsSink.Initialize();
+    host.displayHaptics.SetHapticsSink(&host.hapticsSink);
+    const uint32_t initialDpi = static_cast<uint32_t>(GetDpiForWindow(window));
+    const auto stagedInitial = host.displayHaptics.StageWin32DpiMetrics(
+        static_cast<uint32_t>(area.right), static_cast<uint32_t>(area.bottom), initialDpi, initialDpi, {});
+    if (!stagedInitial) {
+        Report("display_metrics", stagedInitial.GetError());
+        return 12;
+    }
+    const pal::DisplayMetricsSnapshot* pendingInitial = host.displayHaptics.PendingDisplayMetrics();
     auto config = MakeUnique<runtime2d::ProjectConfig>(allocator);
     if (!config) {
+        (void)host.displayHaptics.RollbackDisplayMetrics();
         return 13;
     }
     config->allocator = allocator;
     config->device = graphics.Device();
     config->glyphRasterizer = static_cast<ui::IGlyphRasterizer*>(&host.glyphs);
-    config->width = static_cast<uint32_t>(area.right);
-    config->height = static_cast<uint32_t>(area.bottom);
-    config->dpr = static_cast<float>(GetDpiForWindow(window)) / 96.0f;
+    config->width = pendingInitial->physicalWidth;
+    config->height = pendingInitial->physicalHeight;
+    config->dpr = pendingInitial->dpiScale;
     config->colorFormat = rhi::Format::RGBA8Unorm;
     config->createOffscreenTarget = false;
     config->sessionId = host.clock.Now() | 1u;
@@ -800,32 +892,47 @@ int Start(HWND window, Host& host, Graphics& graphics, const GamePackage& packag
     };
     config->monotonicClockContext = &host.clock;
     if (!package.prepare(*config)) {
+        (void)host.displayHaptics.RollbackDisplayMetrics();
         Report("prepare", package.error());
         return 14;
     }
     const auto startup = InitializeWindowsPackage(host.app, *config, package, host.coldStart,
         [&](Runtime2DApp&) noexcept { return host.BindVfx(graphics); });
     if (startup.exitCode) {
+        (void)host.displayHaptics.RollbackDisplayMetrics();
         Report(startup.stage, startup.error);
         return startup.exitCode;
     }
+    const auto committedInitial = host.displayHaptics.CommitDisplayMetrics();
+    if (!committedInitial) {
+        Report("display_metrics_commit", committedInitial.GetError());
+        return 15;
+    }
+    ShowWindow(window, SW_SHOW);
+    const bool initialFocused = GetFocus() == window;
+    const bool initialHidden = !IsWindowVisible(window) || IsIconic(window);
+    host.displayHaptics.SyncLifecycle(initialFocused, initialHidden, host.app.IsManualPaused(), false);
+    host.SyncDisplayHapticsDiagnostics();
     {
         char workerDiag[160]{};
+        char displayHapticsDiag[256]{};
+        (void)FormatDisplayHapticsDiagnostics(displayHapticsDiag, sizeof(displayHapticsDiag),
+                                              host.displayHaptics.SnapshotDiagnostics());
         if (FormatWorkerStartupDiagnostics(workerDiag, sizeof(workerDiag), host.coldStart.requestedWorkerPolicy,
                                            host.coldStart.resolvedWorkerThreads, host.coldStart.hardwareConcurrency,
                                            host.coldStart.workerConfigFromManifest,
                                            host.coldStart.workerClampedForPlatform) > 0u) {
             fprintf(stderr,
-                    "windows/D3D12 startup %s uiTheme=%s uiThemeMounted=%d pluginsLoaded=%u pluginStatus=%d\n",
+                    "windows/D3D12 startup %s uiTheme=%s uiThemeMounted=%d pluginsLoaded=%u pluginStatus=%d %s\n",
                     workerDiag,
                     host.coldStart.activeUiTheme[0] != '\0' ? host.coldStart.activeUiTheme : "none",
                     host.coldStart.uiThemeMounted ? 1 : 0,
                     static_cast<unsigned>(host.coldStart.loadedPluginCount),
-                    static_cast<int>(host.coldStart.pluginLastStatus));
+                    static_cast<int>(host.coldStart.pluginLastStatus),
+                    displayHapticsDiag);
         }
     }
-    ShowWindow(window, SW_SHOW);
-    host.Focus(GetFocus() == window);
+    host.Focus(initialFocused);
     return Pump(window, host, graphics);
 }
 
@@ -869,6 +976,9 @@ int RunWindowsGame(const GamePackage& package, bool validation) noexcept {
             {
                 Graphics graphics(window, allocator.Context(), profile, validation);
                 status = Start(window, *host, graphics, package, allocator.Context());
+                host->displayHaptics.Shutdown();
+                host->hapticsSink.Shutdown();
+                host->SyncDisplayHapticsDiagnostics();
                 host->UnbindVfx();
                 if (!status && host->hostError) {
                     status = 21;

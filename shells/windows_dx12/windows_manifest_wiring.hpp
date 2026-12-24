@@ -83,6 +83,25 @@ struct WindowsColdStartState {
     char pluginDiagnostic[kMaxPluginDiagnosticBytes]{};
     AllocatorContext pluginAllocator{};
     WindowsPluginSession* pluginSession = nullptr;
+    // Wave 12: PAL DisplayMetricsTransaction (DPI/Safe-Area) & Auto-Mute Haptics diagnostics.
+    float dpiScale = 1.0f;
+    uint64_t displayMetricsGeneration = 0u;
+    uint32_t displayLogicalWidth = 0u;
+    uint32_t displayLogicalHeight = 0u;
+    uint32_t displayPhysicalWidth = 0u;
+    uint32_t displayPhysicalHeight = 0u;
+    float safeAreaTop = 0.0f;
+    float safeAreaBottom = 0.0f;
+    float safeAreaLeft = 0.0f;
+    float safeAreaRight = 0.0f;
+    bool hapticsMuted = false;
+    uint32_t hapticsMuteReasons = 0u;
+    uint32_t hapticsConnectedGamepads = 0u;
+    uint32_t hapticsActiveRumbles = 0u;
+    uint64_t hapticsPulsesAccepted = 0u;
+    uint64_t hapticsPulsesClamped = 0u;
+    uint64_t hapticsPulsesCanceledByMute = 0u;
+    uint64_t hapticsPulsesCanceledByDisconnect = 0u;
 
     char resolvedPackageDir[512]{};
     WindowsColdStartMaterialRecord materials[runtime2d::presentation::kDefaultMaterialPipelineSlots]{};
@@ -133,6 +152,24 @@ struct WindowsColdStartState {
         unloadedPluginCount = 0u;
         pluginLastStatus = NOVA_EXT_OK;
         pluginDiagnostic[0] = '\0';
+        dpiScale = 1.0f;
+        displayMetricsGeneration = 0u;
+        displayLogicalWidth = 0u;
+        displayLogicalHeight = 0u;
+        displayPhysicalWidth = 0u;
+        displayPhysicalHeight = 0u;
+        safeAreaTop = 0.0f;
+        safeAreaBottom = 0.0f;
+        safeAreaLeft = 0.0f;
+        safeAreaRight = 0.0f;
+        hapticsMuted = false;
+        hapticsMuteReasons = 0u;
+        hapticsConnectedGamepads = 0u;
+        hapticsActiveRumbles = 0u;
+        hapticsPulsesAccepted = 0u;
+        hapticsPulsesClamped = 0u;
+        hapticsPulsesCanceledByMute = 0u;
+        hapticsPulsesCanceledByDisconnect = 0u;
         resolvedPackageDir[0] = '\0';
         for (size_t i = 0u; i < runtime2d::presentation::kDefaultMaterialPipelineSlots; ++i) {
             materials[i] = WindowsColdStartMaterialRecord{};

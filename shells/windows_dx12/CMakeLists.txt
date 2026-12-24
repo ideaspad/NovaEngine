@@ -6,7 +6,8 @@ if(NOT TARGET nova_rhi_d3d12)
     message(FATAL_ERROR "The Win32 shell requires nova_rhi_d3d12")
 endif()
 
-add_library(nova_windows_dx12_shell STATIC windows_device.cpp)
+add_library(nova_windows_dx12_shell STATIC windows_device.cpp windows_display_haptics.cpp windows_display_haptics.hpp)
+target_link_libraries(nova_windows_dx12_shell PUBLIC nova_platform_core)
 target_link_libraries(nova_windows_dx12_shell PRIVATE nova_rhi_d3d12 nova_rhi user32)
 target_include_directories(nova_windows_dx12_shell PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/../../engine/rendering/rhi/backends/d3d12")
@@ -64,6 +65,13 @@ if(TARGET nova_runtime_2d AND TARGET nova_ui)
         nova_apply_own_target_options(nova_win32_manifest_wiring_tests)
         add_test(NAME win32_manifest_wiring_wave4 COMMAND nova_win32_manifest_wiring_tests)
         set_tests_properties(win32_manifest_wiring_wave4 PROPERTIES ENVIRONMENT "NOVA_WINDOWS_PACKAGE_DIR=")
+
+        add_executable(nova_win32_display_haptics_tests tests/test_windows_display_haptics.cpp)
+        target_link_libraries(nova_win32_display_haptics_tests PRIVATE
+            nova_windows_dx12_shell nova_platform_core nova_runtime_2d nova_rhi nova_extension)
+        nova_apply_own_target_options(nova_win32_display_haptics_tests)
+        add_test(NAME win32_display_haptics COMMAND nova_win32_display_haptics_tests)
+        set_tests_properties(win32_display_haptics PROPERTIES ENVIRONMENT "NOVA_WINDOWS_PACKAGE_DIR=")
     endif()
 endif()
 if(TARGET nova_native_package)
@@ -96,14 +104,15 @@ if(NOVA_WINDOWS_VALIDATION_PACKAGE_DIR)
     add_subdirectory(../../templates/native validation_package EXCLUDE_FROM_ALL)
     set(_backend "${CMAKE_CURRENT_LIST_DIR}/../../engine/rendering/rhi/backends/d3d12")
     add_executable(nova_windows_dx12_validation EXCLUDE_FROM_ALL
-        tests/probe_main.cpp windows_host.cpp windows_device.cpp windows_manifest_wiring.cpp windows_vfx.cpp
+        tests/probe_main.cpp windows_host.cpp windows_device.cpp windows_display_haptics.cpp
+        windows_manifest_wiring.cpp windows_vfx.cpp
         windows_frame_timing.hpp
         ../../engine/ui/win32_glyph.cpp "${_backend}/d3d12_device.cpp")
     target_compile_definitions(nova_windows_dx12_validation PRIVATE
         NOVA_WIN32_HOST_TRACE=1 NOVA_D3D12_LOCAL_RECOVERY_TEST=1)
     target_include_directories(nova_windows_dx12_validation PRIVATE "${_backend}")
     nova_add_live_vfx_shaders(nova_windows_dx12_validation)
-    target_link_libraries(nova_windows_dx12_validation PRIVATE nova_native_package nova_runtime_2d
+    target_link_libraries(nova_windows_dx12_validation PRIVATE nova_native_package nova_platform_core nova_runtime_2d
         nova_ui nova_input nova_rhi nova_extension d3d12 dxgi user32 imm32 dwrite)
     if(CMAKE_GENERATOR MATCHES "Ninja")
         foreach(part IN ITEMS commands compute core pipeline surface timestamps)
