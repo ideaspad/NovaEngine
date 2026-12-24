@@ -626,6 +626,130 @@ def _render_zh_cn_csv(project_name: str) -> str:
     )
 
 
+def _render_actions_json() -> dict[str, Any]:
+    """Schema-1 project input action map with Wave 9/10 profiles, analogCalibration, and combos."""
+    return {
+        "schemaVersion": 1,
+        "contexts": [
+            {
+                "name": "gameplay",
+                "actions": [
+                    {
+                        "actionId": 1,
+                        "name": "move",
+                        "valueType": "Axis2D",
+                        "keys": {
+                            "posX": ["KeyD", "ArrowRight"],
+                            "negX": ["KeyA", "ArrowLeft"],
+                            "negY": ["KeyW", "ArrowUp"],
+                            "posY": ["KeyS", "ArrowDown"],
+                        },
+                        "analogCalibration": {
+                            "innerDeadzone": 0.12,
+                            "outerThreshold": 0.94,
+                            "responseGamma": 1.5,
+                            "axialSnap": False,
+                        },
+                    },
+                    {
+                        "actionId": 2,
+                        "name": "dash",
+                        "valueType": "Button",
+                        "keys": ["ShiftLeft", "Space"],
+                        "bufferTicks": 4,
+                    },
+                    {
+                        "actionId": 3,
+                        "name": "strike",
+                        "valueType": "Button",
+                        "keys": ["KeyJ"],
+                        "mouseButtons": ["MouseLeft"],
+                        "bufferTicks": 4,
+                    },
+                    {
+                        "actionId": 4,
+                        "name": "aim",
+                        "valueType": "Pointer",
+                        "mouse": "HoverAndButtons",
+                    },
+                ],
+            },
+            {
+                "name": "ui_modal",
+                "actions": [
+                    {
+                        "actionId": 101,
+                        "name": "confirm",
+                        "valueType": "Button",
+                        "keys": ["Space", "Enter"],
+                        "bufferTicks": 2,
+                    },
+                    {
+                        "actionId": 102,
+                        "name": "cancel",
+                        "valueType": "Button",
+                        "keys": ["Escape"],
+                        "bufferTicks": 2,
+                    },
+                ],
+            },
+        ],
+        "analogCalibration": {
+            "innerDeadzone": 0.15,
+            "outerThreshold": 0.95,
+            "axialDeadzone": 0.08,
+            "responseGamma": 1.6,
+            "axialSnap": True,
+            "clampToUnitCircle": True,
+        },
+        "profiles": [
+            {
+                "name": "default",
+                "overrides": [
+                    {
+                        "actionId": 2,
+                        "keys": ["ShiftLeft", "Space"],
+                    },
+                    {
+                        "actionId": 3,
+                        "keys": ["KeyJ"],
+                        "mouseButtons": ["MouseLeft"],
+                    },
+                ],
+            },
+            {
+                "name": "gamepad",
+                "overrides": [
+                    {
+                        "actionId": 2,
+                        "keys": ["KeyK", "ShiftRight"],
+                    },
+                    {
+                        "actionId": 3,
+                        "keys": ["KeyL", "Numpad0"],
+                        "mouseButtons": ["MouseRight"],
+                    },
+                    {
+                        "actionId": 101,
+                        "keys": ["Enter", "NumpadEnter"],
+                    },
+                ],
+            },
+        ],
+        "combos": [
+            {
+                "name": "dash_strike",
+                "kind": "chord",
+                "steps": [2, 3],
+                "maxStepGapMs": 120,
+                "maxTotalWindowMs": 180,
+                "consumeOnTrigger": True,
+                "priority": 10,
+            },
+        ],
+    }
+
+
 def _render_locale_graph() -> dict[str, Any]:
     return {
         "schemaVersion": 1,
@@ -752,6 +876,8 @@ External NovaEngine 2D game project scaffolded with template `{template}` (outsi
 - `scripts/main.das` - Starter daScript gameplay rules (`@nova.field` directives, `on_reset`, `on_step`, theme toggle, burst trigger)
 - `ui/hud.rml` / `ui/hud.rcss` / `ui/theme_tokens.rcss` / `ui/themes.json` - Starter RmlUi HUD layout, CSS variables, and multi-theme token registry (`default`, `dark`, `nova-dark`, `high_contrast`)
 - `locales/en.csv` / `locales/zh-CN.csv` / `locales/locale_graph.json` - Multi-language string tables and fallback graph
+- `input/actions.json` - Multi-profile input action map (`default`, `gamepad`), `analogCalibration`, and `dash_strike` chord combo (`starter-2d`)
+- `assets/atlas.json` / `assets/player.png` - Sprite atlas with animated `flipbook` and 9-slice HUD panel (`nineSlice`) tile metadata (`starter-2d`)
 - `vfx/spark_burst.effect.json` - Starter Schema-2 VFX effect definition (multi-node burst + smoke sub-emitter in `starter-2d`)
 
 ## Developer Workflow Commands
@@ -849,11 +975,13 @@ def scaffold_project(
         required_files.extend([
             "ui/theme_tokens.rcss",
             "ui/themes.json",
+            "input/actions.json",
             "assets/player.png",
             "assets/atlas.json",
             "data/stage_01.json",
         ])
         runtime2d_cfg["atlasManifestJson"] = "assets/atlas.json"
+        runtime2d_cfg["actionMapJson"] = "input/actions.json"
 
     project_manifest: dict[str, Any] = {
         "projectName": project_name,
@@ -901,18 +1029,40 @@ def scaffold_project(
     if is_starter:
         text_files["ui/theme_tokens.rcss"] = _render_theme_tokens_rcss()
         text_files["ui/themes.json"] = json.dumps(_render_themes_json(), indent=2, ensure_ascii=False) + "\n"
-        binary_files["assets/player.png"] = _make_starter_sprite_png(16, 16)
+        text_files["input/actions.json"] = json.dumps(_render_actions_json(), indent=2) + "\n"
+        binary_files["assets/player.png"] = _make_starter_sprite_png(32, 16)
         atlas_obj = {
             "schemaVersion": 1,
             "textures": [
                 {
                     "textureAssetId": 1001,
                     "path": "assets/player.png",
-                    "width": 16,
+                    "width": 32,
                     "height": 16,
                     "premultiplied": False,
                     "tiles": [
-                        {"index": 0, "x": 0, "y": 0, "w": 16, "h": 16},
+                        {
+                            "index": 0,
+                            "x": 0,
+                            "y": 0,
+                            "w": 16,
+                            "h": 16,
+                            "flipbook": {
+                                "cols": 2,
+                                "rows": 2,
+                                "frameCount": 4,
+                                "fps": 8,
+                                "loop": True,
+                            },
+                        },
+                        {
+                            "index": 1,
+                            "x": 16,
+                            "y": 0,
+                            "w": 16,
+                            "h": 16,
+                            "nineSlice": [4, 4, 4, 4],
+                        },
                     ],
                 }
             ],

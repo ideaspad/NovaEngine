@@ -1,9 +1,9 @@
-"""Wave 3-8 End-to-End Developer Journey Harness for external `starter-2d` & plugin projects.
+"""Wave 3-11 End-to-End Developer Journey Harness for external `starter-2d` & plugin projects.
 
 Exercises the complete NovaEngine developer workflow strictly outside the repo (ADR-0022):
   1. `nova_build.py init <tmp>/my_game --name my_game --template starter-2d --json`
   2. `nova_build.py doctor --json`
-  3. `nova_build.py check --project <tmp>/my_game --json`
+  3. `nova_build.py check --project <tmp>/my_game --json` (including Wave 10 actionMap profiles/combos & 9-slice/flipbook atlas)
   4. `nova_build.py vfx-preflight --project <tmp>/my_game --json`
   5. `nova_build.py dev --project <tmp>/my_game --once --json` + incremental watch mutations
   6. `nova_build.py export --project <tmp>/my_game --target web --profile release-2d-web-source --out <tmp>/dist_web`
@@ -11,9 +11,10 @@ Exercises the complete NovaEngine developer workflow strictly outside the repo (
   7. `nova_build.py sdk pack --out <tmp>/sdk` -> `sdk verify` -> `sdk upgrade-check --project <tmp>/my_game`
   8. Wave 4-5: `nova_build.py vfx-init` (all 4 Schema-2 presets) -> `vfx-preflight` -> `check` -> `export --target web`
      + `nova_build.py plugin-init` (external C99 native plugin manifest & symbol check + ADR-0022 guard)
-  9. Wave 6-8: Full Waves 1-7 integration pipeline adding `i18n audit/pseudo/export-pack/import-pack`,
-     `nova_qa.py preflight` (`localeAudit` + `vfxPreflight` + `projectCheck`), and incremental `ui/themes.json`
-     + VFX watch validation on one external game.
+  9. Wave 6-11: Full Waves 1-10 integration pipeline adding `i18n audit/pseudo/export-pack/import-pack`,
+     `nova_qa.py preflight` (`localeAudit` + `vfxPreflight` + `projectCheck`), incremental `ui/themes.json`
+     + VFX watch validation, multi-profile input combos (`input/actions.json`), and 9-slice/flipbook atlas
+     (`assets/atlas.json`) with fail-closed negative tests.
 """
 from __future__ import annotations
 
@@ -37,6 +38,8 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import nova_build
+from nova_builder.action_map import validate_project_map
+from nova_builder.atlas_tiles import normalize_atlas_entry, parse_atlas_tiles
 from nova_builder.crypto import sha256_hex
 from nova_builder.dev_watch import DevWatchSession
 from nova_builder.locale_graph import extract_placeholders, parse_locale_csv
@@ -88,7 +91,30 @@ class E2EScaffoldGameJourneyTests(unittest.TestCase):
             self.assertEqual(cfg["runtime"], {"workerThreads": "auto"})
             self.assertEqual(cfg["ui"], {"defaultTheme": "nova-dark"})
             self.assertIn("ui/themes.json", cfg["requiredProjectFiles"])
+            self.assertIn("input/actions.json", cfg["requiredProjectFiles"])
+            self.assertIn("assets/atlas.json", cfg["requiredProjectFiles"])
             self.assertIn("vfx/spark_burst.effect.json", cfg["requiredProjectFiles"])
+            self.assertEqual(cfg["runtime2d"]["actionMapJson"], "input/actions.json")
+            self.assertEqual(cfg["runtime2d"]["atlasManifestJson"], "assets/atlas.json")
+
+            # Verify Wave 9/10 input/actions.json (default & gamepad profiles, analogCalibration, dash_strike combo).
+            actions_doc = json.loads((game_dir / "input/actions.json").read_text(encoding="utf-8"))
+            validated_map = validate_project_map(actions_doc)
+            self.assertEqual([p["name"] for p in validated_map["profiles"]], ["default", "gamepad"])
+            self.assertIsNotNone(validated_map["analogCalibration"])
+            self.assertEqual(len(validated_map["combos"]), 1)
+            self.assertEqual(validated_map["combos"][0]["name"], "dash_strike")
+            self.assertEqual(validated_map["combos"][0]["kind"], "chord")
+
+            # Verify Wave 9/10 sprite atlas metadata (flipbook animated sprite & 9-slice HUD panel).
+            atlas_doc = json.loads((game_dir / "assets/atlas.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(atlas_doc["textures"]), 1)
+            norm_tex = normalize_atlas_entry(atlas_doc["textures"][0])
+            self.assertEqual(len(parse_atlas_tiles(atlas_doc["textures"][0])), 2)
+            self.assertEqual(norm_tex["tiles"][0]["flipbook"]["cols"], 2)
+            self.assertEqual(norm_tex["tiles"][0]["flipbook"]["rows"], 2)
+            self.assertEqual(norm_tex["tiles"][0]["flipbook"]["frameCount"], 4)
+            self.assertEqual(norm_tex["tiles"][1]["nineSlice"], [4, 4, 4, 4])
 
             # Verify multi-theme token file (default, dark, nova-dark, high_contrast).
             themes_doc = json.loads((game_dir / "ui/themes.json").read_text(encoding="utf-8"))
@@ -278,17 +304,31 @@ class E2EScaffoldGameJourneyTests(unittest.TestCase):
             for digest_key in ("shellDigest", "logicContentDigest", "derivedDigest"):
                 self.assertRegex(manifest[digest_key], _HEX64_RE)
 
-            # Verify ui/themes.json and multi-node VFX asset are cooked & digest-verified in export output.
+            # Verify ui/themes.json, input/actions.json, assets/atlas.json, and multi-node VFX asset are cooked & digest-verified in export output.
             cooked_themes = dist_web / "content/ui/themes.json"
+            cooked_actions = dist_web / "content/input/actions.json"
+            cooked_atlas = dist_web / "content/assets/atlas.json"
             cooked_vfx = dist_web / "content/vfx/spark_burst.effect.json"
             self.assertTrue(cooked_themes.is_file())
+            self.assertTrue(cooked_actions.is_file())
+            self.assertTrue(cooked_atlas.is_file())
             self.assertTrue(cooked_vfx.is_file())
             by_art_path = {a["path"]: a for a in manifest["artifacts"]}
             self.assertIn("content/ui/themes.json", by_art_path)
+            self.assertIn("content/input/actions.json", by_art_path)
+            self.assertIn("content/assets/atlas.json", by_art_path)
             self.assertIn("content/vfx/spark_burst.effect.json", by_art_path)
             self.assertEqual(
                 by_art_path["content/ui/themes.json"]["sha256"],
                 sha256_hex((game_dir / "ui/themes.json").read_bytes()),
+            )
+            self.assertEqual(
+                by_art_path["content/input/actions.json"]["sha256"],
+                sha256_hex((game_dir / "input/actions.json").read_bytes()),
+            )
+            self.assertEqual(
+                by_art_path["content/assets/atlas.json"]["sha256"],
+                sha256_hex((game_dir / "assets/atlas.json").read_bytes()),
             )
             self.assertEqual(
                 by_art_path["content/vfx/spark_burst.effect.json"]["sha256"],
@@ -296,6 +336,12 @@ class E2EScaffoldGameJourneyTests(unittest.TestCase):
             )
             bootstrap = json.loads((dist_web / "content/bootstrap.pak").read_text(encoding="utf-8"))
             self.assertEqual(bootstrap["runtime2d"]["uiThemesJson"], "ui/themes.json")
+            self.assertEqual(bootstrap["runtime2d"]["actionMapJson"], "input/actions.json")
+            self.assertEqual(
+                bootstrap["runtime2d"]["actionMapSha256"],
+                sha256_hex((game_dir / "input/actions.json").read_bytes()),
+            )
+            self.assertEqual(bootstrap["runtime2d"]["atlasManifestJson"], "assets/atlas.json")
             self.assertIn("vfx/spark_burst.effect.json", bootstrap["runtime2d"]["vfxEffects"])
 
             # ---- Step 7: sdk pack -> sdk verify -> sdk upgrade-check ----
@@ -1001,12 +1047,14 @@ class E2EScaffoldGameJourneyTests(unittest.TestCase):
             self.assertEqual(rc_val, 0, f"validate failed: {out_val}\n{err_val}")
             self.assertTrue(json.loads(out_val)["ok"])
 
-            # Verify round-tripped zh-CN CSV, ui/themes.json, and both VFX effects landed in Web export.
+            # Verify round-tripped zh-CN CSV, ui/themes.json, input/actions.json, assets/atlas.json, and both VFX effects landed in Web export.
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             by_art_path = {a["path"]: a for a in manifest["artifacts"]}
             for rel_asset in (
                 "locales/zh-CN.csv",
                 "ui/themes.json",
+                "input/actions.json",
+                "assets/atlas.json",
                 "vfx/spark_burst.effect.json",
                 preset_rel,
             ):
@@ -1018,6 +1066,13 @@ class E2EScaffoldGameJourneyTests(unittest.TestCase):
                     by_art_path[art_key]["sha256"],
                     sha256_hex((game_dir / rel_asset).read_bytes()),
                 )
+            bootstrap = json.loads((dist_web / "content/bootstrap.pak").read_text(encoding="utf-8"))
+            self.assertEqual(bootstrap["runtime2d"]["actionMapJson"], "input/actions.json")
+            self.assertEqual(
+                bootstrap["runtime2d"]["actionMapSha256"],
+                sha256_hex((game_dir / "input/actions.json").read_bytes()),
+            )
+            self.assertEqual(bootstrap["runtime2d"]["atlasManifestJson"], "assets/atlas.json")
             exported_zh = parse_locale_csv(dist_web / "content/locales/zh-CN.csv")
             for k, expected_val in updated_targets.items():
                 self.assertEqual(exported_zh[k]["text"], expected_val)
@@ -1049,6 +1104,158 @@ class E2EScaffoldGameJourneyTests(unittest.TestCase):
             self.assertEqual(rc_up, 0, f"sdk upgrade-check failed: {out_up}\n{err_up}")
             up_res = json.loads(out_up)
             self.assertEqual(up_res["classification"], "Compatible")
+
+    def test_wave11_invalid_input_combos_and_nineslice_fail_closed_in_check_dev_and_export(self) -> None:
+        """Wave 11 fail-closed verification: invalid input profiles/combos & out-of-bounds 9-slice/flipbook atlas."""
+        with tempfile.TemporaryDirectory(prefix="nova-e2e-w11-neg-") as tmp:
+            tmp_root = Path(tmp).resolve()
+            self.assertFalse(
+                tmp_root.is_relative_to(REPO_ROOT.resolve()),
+                "Temp workspace must stay strictly outside NovaEngine repo (ADR-0022)",
+            )
+            game_dir = tmp_root / "wave11_guard_game"
+            rc, out, err = _run_cli([
+                "init", str(game_dir), "--name", "wave11_guard_game", "--template", "starter-2d", "--json",
+            ])
+            self.assertEqual(rc, 0, f"init failed: {err}")
+            self.assertTrue(json.loads(out)["ok"])
+
+            actions_path = game_dir / "input/actions.json"
+            atlas_path = game_dir / "assets/atlas.json"
+            orig_actions = actions_path.read_text(encoding="utf-8")
+            orig_atlas = atlas_path.read_text(encoding="utf-8")
+
+            # ---- 1. Injected invalid input combo (unknown actionId) fails closed in check, dev, and export ----
+            bad_combo_doc = json.loads(orig_actions)
+            bad_combo_doc["combos"][0]["steps"] = [2, 999]
+            actions_path.write_text(json.dumps(bad_combo_doc, indent=2) + "\n", encoding="utf-8", newline="\n")
+
+            rc_chk, out_chk, _ = _run_cli(["check", "--project", str(game_dir), "--json"])
+            self.assertEqual(rc_chk, 1)
+            chk_res = json.loads(out_chk)
+            self.assertFalse(chk_res["ok"])
+            self.assertFalse(chk_res["checks"]["paths"]["ok"])
+            combo_diags = [
+                d for d in chk_res["diagnostics"]
+                if d["code"] == "invalid_action_map" and d["file"] == "input/actions.json"
+            ]
+            self.assertEqual(len(combo_diags), 1, chk_res["diagnostics"])
+            self.assertIn("unknown actionId 999", combo_diags[0]["message"])
+            self.assertGreater(combo_diags[0]["line"], 1)
+
+            rc_exp, _, err_exp = _run_cli([
+                "export", "--project", str(game_dir), "--target", "web",
+                "--profile", "release-2d-web-source", "--out", str(tmp_root / "dist_bad_combo"),
+            ])
+            self.assertEqual(rc_exp, 2)
+            exp_err = json.loads(err_exp)
+            self.assertEqual(exp_err["code"], "invalid_runtime2d_assets")
+            self.assertIn("unknown actionId 999", exp_err["message"])
+
+            # Injected conflicting profile binding also fails closed during check.
+            bad_prof_doc = json.loads(orig_actions)
+            bad_prof_doc["profiles"][1]["overrides"][0]["keys"] = ["KeyA"]  # conflicts with gameplay move.negX
+            actions_path.write_text(json.dumps(bad_prof_doc, indent=2) + "\n", encoding="utf-8", newline="\n")
+            rc_chk_p, out_chk_p, _ = _run_cli(["check", "--project", str(game_dir), "--json"])
+            self.assertEqual(rc_chk_p, 1)
+            chk_p = json.loads(out_chk_p)
+            self.assertTrue(
+                any(
+                    d["code"] == "invalid_action_map" and "conflicting control KeyA" in d["message"]
+                    for d in chk_p["diagnostics"]
+                ),
+                chk_p["diagnostics"],
+            )
+
+            # Restore valid actions.json.
+            actions_path.write_text(orig_actions, encoding="utf-8", newline="\n")
+
+            # ---- 2. Injected out-of-bounds 9-slice atlas margins fail closed in check and export ----
+            bad_slice_atlas = json.loads(orig_atlas)
+            bad_slice_atlas["textures"][0]["tiles"][1]["nineSlice"] = [12, 4, 12, 4]  # 12+12=24 > tile width 16
+            atlas_path.write_text(json.dumps(bad_slice_atlas, indent=2) + "\n", encoding="utf-8", newline="\n")
+
+            rc_chk_s, out_chk_s, _ = _run_cli(["check", "--project", str(game_dir), "--json"])
+            self.assertEqual(rc_chk_s, 1)
+            chk_s = json.loads(out_chk_s)
+            self.assertFalse(chk_s["ok"])
+            self.assertFalse(chk_s["checks"]["paths"]["ok"])
+            slice_diags = [
+                d for d in chk_s["diagnostics"]
+                if d["code"] == "invalid_atlas_manifest" and d["file"] == "assets/atlas.json"
+            ]
+            self.assertEqual(len(slice_diags), 1, chk_s["diagnostics"])
+            self.assertIn("nineSlice", slice_diags[0]["message"])
+            self.assertIn("exceed tile width (16)", slice_diags[0]["message"])
+            self.assertGreater(slice_diags[0]["line"], 1)
+
+            rc_exp_s, _, err_exp_s = _run_cli([
+                "export", "--project", str(game_dir), "--target", "web",
+                "--profile", "release-2d-web-source", "--out", str(tmp_root / "dist_bad_nineslice"),
+            ])
+            self.assertEqual(rc_exp_s, 2)
+            exp_s_err = json.loads(err_exp_s)
+            self.assertEqual(exp_s_err["code"], "invalid_runtime2d_assets")
+            self.assertIn("nineSlice", exp_s_err["message"])
+
+            # Injected invalid flipbook frameCount (> cols*rows) also fails closed in check.
+            bad_fb_atlas = json.loads(orig_atlas)
+            bad_fb_atlas["textures"][0]["tiles"][0]["flipbook"]["frameCount"] = 9  # cols*rows = 4
+            atlas_path.write_text(json.dumps(bad_fb_atlas, indent=2) + "\n", encoding="utf-8", newline="\n")
+
+            rc_chk_fb, out_chk_fb, _ = _run_cli(["check", "--project", str(game_dir), "--json"])
+            self.assertEqual(rc_chk_fb, 1)
+            chk_fb = json.loads(out_chk_fb)
+            self.assertTrue(
+                any(
+                    d["code"] == "invalid_atlas_manifest" and "flipbook.frameCount" in d["message"]
+                    for d in chk_fb["diagnostics"]
+                ),
+                chk_fb["diagnostics"],
+            )
+
+            # Restore valid atlas.json -> watch session sees clean recovery on both input & atlas mutations.
+            atlas_path.write_text(orig_atlas, encoding="utf-8", newline="\n")
+
+            with patch("nova_builder.dev_watch._resolve_optional_effect_compiler", return_value=None):
+                session = DevWatchSession(game_dir)
+                ev0 = session.step()
+                assert ev0 is not None
+                self.assertTrue(ev0["ok"], ev0["diagnostics"])
+
+                # Mutate input/actions.json with invalid combo -> caught incrementally in watch loop.
+                actions_path.write_text(json.dumps(bad_combo_doc, indent=2) + "\n", encoding="utf-8", newline="\n")
+                ev_bad_in = session.step()
+                assert ev_bad_in is not None
+                self.assertFalse(ev_bad_in["ok"])
+                self.assertTrue(ev_bad_in["incremental"])
+                self.assertIn("paths", ev_bad_in["validatedDomains"])
+                self.assertTrue(
+                    any(d["code"] == "invalid_action_map" for d in ev_bad_in["diagnostics"]),
+                    ev_bad_in["diagnostics"],
+                )
+
+                actions_path.write_text(orig_actions, encoding="utf-8", newline="\n")
+                ev_fix_in = session.step()
+                assert ev_fix_in is not None
+                self.assertTrue(ev_fix_in["ok"], ev_fix_in["diagnostics"])
+
+                # Mutate assets/atlas.json with out-of-bounds nineSlice -> caught incrementally in watch loop.
+                atlas_path.write_text(json.dumps(bad_slice_atlas, indent=2) + "\n", encoding="utf-8", newline="\n")
+                ev_bad_atlas = session.step()
+                assert ev_bad_atlas is not None
+                self.assertFalse(ev_bad_atlas["ok"])
+                self.assertTrue(ev_bad_atlas["incremental"])
+                self.assertIn("paths", ev_bad_atlas["validatedDomains"])
+                self.assertTrue(
+                    any(d["code"] == "invalid_atlas_manifest" for d in ev_bad_atlas["diagnostics"]),
+                    ev_bad_atlas["diagnostics"],
+                )
+
+                atlas_path.write_text(orig_atlas, encoding="utf-8", newline="\n")
+                ev_fix_atlas = session.step()
+                assert ev_fix_atlas is not None
+                self.assertTrue(ev_fix_atlas["ok"], ev_fix_atlas["diagnostics"])
 
 
 if __name__ == "__main__":
