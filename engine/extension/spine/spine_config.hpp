@@ -18,12 +18,114 @@
 #define NOVA_SPINE_VENDOR_RUNTIME 0
 #endif
 
+#if !NOVA_ENABLE_SPINE && NOVA_SPINE_VENDOR_RUNTIME
+#error "NOVA_SPINE_VENDOR_RUNTIME=1 requires NOVA_ENABLE_SPINE=1"
+#endif
+
 namespace nova::spine {
 
 inline constexpr uint16_t kSpineLockedExportMajor = 4u;
 inline constexpr uint16_t kSpineLockedExportMinor = 2u;
 inline constexpr uint16_t kSpineReferenceExportPatch = 43u;
 inline constexpr uint16_t kSpineBridgeContractVersion = 1u;
+
+// Canonical Spine extension format & runtime capacity limits
+// (docs/architecture/presentation/spine.md §2.3, §7.2; reports/core/CORE-37.md).
+inline constexpr uint32_t kSpineMaxTotalPayloadBytes = 16u * 1024u * 1024u;
+inline constexpr uint32_t kSpineMaxPages = 16u;
+inline constexpr uint32_t kSpineMaxBones = 512u;
+inline constexpr uint32_t kSpineMaxSlots = 512u;
+inline constexpr uint32_t kSpineMaxSkinsPerInstance = 8u;
+inline constexpr uint32_t kSpineMaxAttachmentOverridesPerInstance = 16u;
+inline constexpr uint32_t kSpineMaxAttachmentVertices = 16384u;
+inline constexpr uint32_t kSpineMaxAttachmentIndices = 49152u;
+inline constexpr uint32_t kSpineMaxClipContourVertices = 256u;
+inline constexpr uint32_t kSpineMaxPoseVertices = 65535u;
+inline constexpr uint32_t kSpineMaxPoseIndices = 65535u * 3u;
+inline constexpr uint32_t kSpineDefaultMaxEventsPerStep = 64u;
+inline constexpr uint32_t kSpineMaxEventsPerLoop = 256u;
+inline constexpr uint32_t kSpineMaxEventsPerStepHardCap = kSpineMaxEventsPerLoop;
+
+// CORE-37 event overflow contract: exceeding per-step event buffer capacity MUST be reported
+// (via overflowCount / requiredEvents / BufferTooSmall) and NEVER silently truncated.
+enum class SpineEventOverflowPolicy : uint8_t {
+    ReportOverflow = 0u,
+};
+
+struct SpineEventCapacityCheck {
+    uint32_t capacity = 0u;
+    uint32_t observedCount = 0u;
+    uint32_t acceptedCount = 0u;
+    uint32_t overflowCount = 0u;
+    bool overflowed = false;
+};
+
+[[nodiscard]] constexpr SpineEventCapacityCheck EvaluateSpineEventCapacity(
+    uint32_t observedEventCount, uint32_t bufferCapacity = kSpineDefaultMaxEventsPerStep) noexcept {
+    SpineEventCapacityCheck check{};
+    check.capacity = bufferCapacity;
+    check.observedCount = observedEventCount;
+    if (observedEventCount > bufferCapacity) {
+        check.acceptedCount = bufferCapacity;
+        check.overflowCount = observedEventCount - bufferCapacity;
+        check.overflowed = true;
+    } else {
+        check.acceptedCount = observedEventCount;
+        check.overflowCount = 0u;
+        check.overflowed = false;
+    }
+    return check;
+}
+
+[[nodiscard]] constexpr bool IsSpineExportVersionCompatible(
+    uint16_t major, uint16_t minor, uint16_t lockedMajor = kSpineLockedExportMajor,
+    uint16_t lockedMinor = kSpineLockedExportMinor) noexcept {
+    return major == lockedMajor && minor == lockedMinor;
+}
+
+struct SpineExtensionLimits {
+    uint32_t maxTotalPayloadBytes = kSpineMaxTotalPayloadBytes;
+    uint32_t maxPages = kSpineMaxPages;
+    uint32_t maxBones = kSpineMaxBones;
+    uint32_t maxSlots = kSpineMaxSlots;
+    uint32_t maxSkinsPerInstance = kSpineMaxSkinsPerInstance;
+    uint32_t maxAttachmentOverridesPerInstance = kSpineMaxAttachmentOverridesPerInstance;
+    uint32_t maxAttachmentVertices = kSpineMaxAttachmentVertices;
+    uint32_t maxAttachmentIndices = kSpineMaxAttachmentIndices;
+    uint32_t maxClipContourVertices = kSpineMaxClipContourVertices;
+    uint32_t maxPoseVertices = kSpineMaxPoseVertices;
+    uint32_t maxPoseIndices = kSpineMaxPoseIndices;
+    uint32_t maxEventsPerStep = kSpineDefaultMaxEventsPerStep;
+    uint32_t maxEventsPerLoop = kSpineMaxEventsPerLoop;
+    SpineEventOverflowPolicy eventOverflowPolicy = SpineEventOverflowPolicy::ReportOverflow;
+};
+
+[[nodiscard]] constexpr bool IsValidSpineExtensionLimits(const SpineExtensionLimits& limits) noexcept {
+    if (limits.maxTotalPayloadBytes == 0u || limits.maxPages == 0u || limits.maxBones == 0u || limits.maxSlots == 0u) {
+        return false;
+    }
+    if (limits.maxSkinsPerInstance == 0u || limits.maxAttachmentOverridesPerInstance == 0u) {
+        return false;
+    }
+    if (limits.maxPoseVertices == 0u || limits.maxPoseVertices > kSpineMaxPoseVertices ||
+        limits.maxAttachmentVertices > limits.maxPoseVertices || limits.maxAttachmentIndices > limits.maxPoseIndices) {
+        return false;
+    }
+    if (limits.maxEventsPerStep == 0u || limits.maxEventsPerLoop == 0u ||
+        limits.maxEventsPerStep > limits.maxEventsPerLoop || limits.maxEventsPerLoop > kSpineMaxEventsPerStepHardCap) {
+        return false;
+    }
+    return limits.eventOverflowPolicy == SpineEventOverflowPolicy::ReportOverflow;
+}
+
+static_assert(IsValidSpineExtensionLimits(SpineExtensionLimits{}),
+              "Default SpineExtensionLimits must satisfy all Spine capacity invariants");
+static_assert(!EvaluateSpineEventCapacity(kSpineDefaultMaxEventsPerStep, kSpineDefaultMaxEventsPerStep).overflowed,
+              "Exact per-step event capacity must not report overflow");
+static_assert(EvaluateSpineEventCapacity(kSpineDefaultMaxEventsPerStep + 2u, kSpineDefaultMaxEventsPerStep).overflowed &&
+                  EvaluateSpineEventCapacity(kSpineDefaultMaxEventsPerStep + 2u, kSpineDefaultMaxEventsPerStep)
+                          .overflowCount == 2u,
+              "CORE-37 contract: >64 events must report exact overflow count instead of silent truncation");
 
 enum class SpineRuntimeBackendKind : uint8_t {
     Disabled = 0,

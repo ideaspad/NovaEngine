@@ -79,6 +79,22 @@ inline constexpr char kCanonicalSpine42HeroJson[] =
     "}"
     "}";
 
+// Deterministic byte size of BuildCanonicalSpine42Spn1() for exact buffer sizing.
+[[nodiscard]] constexpr size_t ComputeCanonicalSpine42Spn1Size(bool prependNbl1Envelope = false,
+                                                               bool includeSecondPage = true) noexcept {
+    const size_t skelSize = sizeof(kCanonicalSpine42HeroJson) - 1u;
+    const size_t atlasSize = sizeof(kCanonicalSpine42AtlasText) - 1u;
+    const size_t pageBytes = (includeSecondPage ? 2u : 1u) * static_cast<size_t>(kSpn1PageEntryBytes);
+    const size_t bodySize = static_cast<size_t>(kSpn1HeaderBytes) + skelSize + atlasSize + pageBytes +
+                            static_cast<size_t>(kSpn1CapacityTableBytes);
+    return prependNbl1Envelope ? (bodySize + static_cast<size_t>(kNbl1EnvelopeBytes)) : bodySize;
+}
+
+static_assert(sizeof(kCanonicalSpine42HeroJson) > 1u && sizeof(kCanonicalSpine42AtlasText) > 1u,
+              "Canonical Spine 4.2 fixture JSON and Atlas must be non-empty");
+static_assert(ComputeCanonicalSpine42Spn1Size(false, true) >= kSpn1MinPayloadBytes,
+              "Canonical Spine 4.2 SPN1 payload must meet minimum valid SPN1 size");
+
 // Builds a real SPN1 v1 payload carrying the canonical Spine 4.2.43 JSON + 2-page Atlas.
 [[nodiscard]] inline Result<size_t> BuildCanonicalSpine42Spn1(
     Span<uint8_t> outBuffer,
@@ -111,9 +127,9 @@ inline constexpr char kCanonicalSpine42HeroJson[] =
     Spn1BuildSpec spec{};
     spec.format = Spn1Format::Json;
     spec.scale = 1.0f;
-    spec.exportMajor = 4u;
-    spec.exportMinor = 2u;
-    spec.exportPatch = 43u;
+    spec.exportMajor = kSpineLockedExportMajor;
+    spec.exportMinor = kSpineLockedExportMinor;
+    spec.exportPatch = kSpineReferenceExportPatch;
     spec.requiredCapabilities = requiredCapabilities;
     spec.skeletonBytes = Span<const uint8_t>(reinterpret_cast<const uint8_t*>(kCanonicalSpine42HeroJson),
                                              sizeof(kCanonicalSpine42HeroJson) - 1u);
