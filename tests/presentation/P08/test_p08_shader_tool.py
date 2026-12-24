@@ -13,6 +13,8 @@ import tempfile
 from tempfile import TemporaryDirectory
 import unittest
 
+sys.dont_write_bytecode = True
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SHADER_COMPILER_DIR = REPO_ROOT / "tools" / "shader_compiler"
 RUNTIME2D_SHADERS_DIR = REPO_ROOT / "engine" / "runtime_2d" / "shaders"
@@ -41,8 +43,14 @@ from nova_shader.fragments import (
     merge_shader_fragments,
     validate_module_fragment,
 )
-from nova_shader.metal_bundle import metal_bindings, parse_nvsh_v2, serialize_nvsh_v2
-from nova_shader.nvsh import parse_nvsh_v1
+from nova_shader.metal_bundle import metal_bindings, parse_nvsh_v2, serialize_nvsh_v2, validate_device_library
+from nova_shader.nvsh import (
+    NvshStageEntry,
+    NvshUniformRemap,
+    parse_nvsh_v1,
+    serialize_nvsh_v1,
+    validate_payload_for_target,
+)
 from nova_shader.package_v2 import (
     PackageError,
     merge_program_reflection,
@@ -56,7 +64,7 @@ from nova_shader.reflection import (
     validate_compute_graphics_shared_layout,
     validate_vertex_layout_against_inputs,
 )
-from nova_shader.request import ShaderError, canonical_v2, digest, hash_v2
+from nova_shader.request import ShaderError, canonical_v2, digest, hash_v2, parse_strict_json
 from nova_shader.samples import (
     EXPECTED_DUAL_SAMPLER_MAPPING_SHA256,
     EXPECTED_EMPTY_MAPPING_SHA256,
@@ -66,7 +74,7 @@ from nova_shader.samples import (
     _make_valid_spirv13,
     build_positive_sample_package,
 )
-from nova_shader.toolchain import Toolchain
+from nova_shader.toolchain import Toolchain, discover_toolchain
 
 _SDK_PROBE = Toolchain.probe()
 _P08_TMP_ROOT = Path(os.environ.get("NOVA_P08_TEMP") or (Path(tempfile.gettempdir()) / "nova-swarm-p08"))
@@ -1143,6 +1151,468 @@ class P08ModuleFragmentTests(unittest.TestCase):
         with self.assertRaises(PackageError) as exc:
             validate_project_config_no_legacy({"shaderVariants": [{"variantKey": "old"}]})
         self.assertEqual(exc.exception.code, "shader_schema")
+
+
+class P08Round678HardeningTests(unittest.TestCase):
+    """Covers Round 6 (NVSH v1/v2 & container v3), Round 7 (reflection/package_v2/fragments/toolchain),
+    and Round 8 (shader CLI & compile_shaders.py) fail-closed hardening."""
+
+    def setUp(self):
+        _P08_TMP_ROOT.mkdir(parents=True, exist_ok=True)
+        self.tmp = Path(self.enterContext(TemporaryDirectory(dir=_P08_TMP_ROOT)))
+
+    def test_r6_nvsh_v1_v2_and_container_v3_hardening(self):
+        # 1. build_stage_record_v3: oversized entryPoint (>127B), non-bytes payload, bad fragment orientation, ESSL entry!=main
+        empty_refl = {"layout": {"inputs": [], "resources": []}, "blocks": [], "pairs": [], "metalBindings": []}
+        base_req = _sample_v3_request("r6.stage", "quad.slang", "fragmentMain")
+        with self.assertRaises(PackageError) as exc:
+            build_stage_record_v3(
+                target="android", backend_type="Vulkan", stage="fragment",
+                entry_point="e" * 128, output_orientation="Direct",
+                bundle_path="shaders/android/Vulkan/shaders.nvsh",
+                payload=_make_valid_spirv13("r6_long_ep"), request=base_req, reflection=empty_refl,
+            )
+        self.assertEqual(exc.exception.code, "shader_stage")
+
+        with self.assertRaises(PackageError) as exc:
+            build_stage_record_v3(
+                target="android", backend_type="Vulkan", stage="fragment",
+                entry_point="fragmentMain", output_orientation="Direct",
+                bundle_path="shaders/android/Vulkan/shaders.nvsh",
+                payload="not-bytes", request=base_req, reflection=empty_refl,  # type: ignore[arg-type]
+            )
+        self.assertEqual(exc.exception.code, "shader_stage")
+
+        with self.assertRaises(PackageError) as exc:
+            build_stage_record_v3(
+                target="android", backend_type="Vulkan", stage="fragment",
+                entry_point="fragmentMain", output_orientation="OffscreenFbo",
+                bundle_path="shaders/android/Vulkan/shaders.nvsh",
+                payload=_make_valid_spirv13("r6_bad_orient"), request=base_req, reflection=empty_refl,
+            )
+        self.assertEqual(exc.exception.code, "shader_stage")
+
+        with self.assertRaises(PackageError) as exc:
+            build_stage_record_v3(
+                target="web", backend_type="WebGL2", stage="fragment",
+                entry_point="fragmentMain", output_orientation="Direct",
+                bundle_path="shaders/web/WebGL2/shaders.nvsh",
+                payload=_make_valid_essl300_fs(sampler_names=[]),
+                request=_sample_v3_request("r6.essl", "quad.slang", "fragmentMain", is_essl=True),
+                reflection=empty_refl,
+            )
+        self.assertEqual(exc.exception.code, "shader_stage")
+
+        # 2. assemble_unified_v3 & validate_unified_v3: malformed tables, conflicting duplicates, bool slotCount, non-dict bundles
+        vk = _build_synthetic_v3_package(target="android", backend_type="Vulkan", include_compute=True)
+        m = deepcopy(vk["manifest"])
+        with self.assertRaises(PackageError) as exc:
+            assemble_unified_v3(
+                target="android", backend_type="Vulkan", build_id="r6-bad-stage",
+                stages=["not-a-dict"], programs=[], pipelines=[], uses=[],  # type: ignore[list-item]
+            )
+        self.assertEqual(exc.exception.code, "shader_schema")
+
+        bad_uses = deepcopy(m["uses"])
+        bad_uses[0][5] = True  # bool is not int slotCount
+        with self.assertRaises(PackageError) as exc:
+            assemble_unified_v3(
+                target="android", backend_type="Vulkan", build_id="r6-bool-k",
+                stages=m["stages"], programs=m["programs"], pipelines=m["pipelines"],
+                uses=bad_uses, compute_pipelines=m["computePipelines"], compute_uses=m["computeUses"],
+            )
+        self.assertEqual(exc.exception.code, "shader_schema")
+
+        bad_cuses = deepcopy(m["computeUses"])
+        bad_cuses[0] = bad_cuses[0][:7]  # must be 8-tuple
+        with self.assertRaises(PackageError) as exc:
+            assemble_unified_v3(
+                target="android", backend_type="Vulkan", build_id="r6-bad-cuse",
+                stages=m["stages"], programs=m["programs"], pipelines=m["pipelines"],
+                uses=m["uses"], compute_pipelines=m["computePipelines"], compute_uses=bad_cuses,
+            )
+        self.assertEqual(exc.exception.code, "shader_schema")
+
+        with self.assertRaises(PackageError) as exc:
+            validate_unified_v3(vk["manifestRaw"], bundle_bytes_by_path=["not-a-dict"])  # type: ignore[arg-type]
+        self.assertEqual(exc.exception.code, "shader_artifact")
+
+        # 3. emit_unified_v3_container: mismatched map keys & non-directory collision at output_dir/shaders
+        bad_stages_map = {"00" * 32: m["stages"][0]}
+        with self.assertRaises(PackageError) as exc:
+            emit_unified_v3_container(
+                output_dir=None, target="android", backend_type="Vulkan", build_id="r6-map-key",
+                stages_by_key=bad_stages_map, payloads_by_key={"00" * 32: _make_valid_spirv13("x")},
+                programs_by_key={p["programKey"]: p for p in m["programs"]},
+                pipelines_by_key={p["pipelineKey"]: p for p in m["pipelines"]},
+                uses=m["uses"],
+            )
+        self.assertEqual(exc.exception.code, "shader_stage")
+
+        blocker_dir = self.tmp / "out_file_blocker"
+        blocker_dir.mkdir()
+        (blocker_dir / "shaders").write_text("file-blocking-dir", encoding="utf-8")
+        with self.assertRaises(PackageError) as exc:
+            _build_synthetic_v3_package(target="android", backend_type="Vulkan", output_dir=blocker_dir)
+        self.assertEqual(exc.exception.code, "shader_artifact")
+
+        # 4. NVSH v1 payload & container rejections (ESSL #extension/layout(binding)/NUL/SPIR-V, DXIL wrong stage/zero sig, Vulkan remaps)
+        with self.assertRaises(ShaderError):
+            validate_payload_for_target(
+                target_backend="WebGL2", payload_format="Spirv13", stage="fragment",
+                payload=_make_valid_spirv13("cross"), entry_point="main",
+            )
+        with self.assertRaises(ShaderError):
+            validate_payload_for_target(
+                target_backend="WebGL2", payload_format="GlslEs300", stage="compute",
+                payload=b"#version 300 es\nvoid main() {}\n", entry_point="main",
+            )
+        for bad_essl in (
+            b"#version 300 es\n#extension GL_EXT_shader_io_blocks : require\nvoid main(){}\n",
+            b"#version 300 es\nlayout(binding = 0) uniform sampler2D t;\nvoid main(){}\n",
+            b"#version 300 es\nvoid main(){}\x00\n",
+            _make_valid_spirv13("spirv_as_essl"),
+        ):
+            with self.assertRaises(ShaderError):
+                validate_payload_for_target(
+                    target_backend="WebGL2", payload_format="GlslEs300", stage="fragment",
+                    payload=bad_essl, entry_point="main",
+                )
+
+        # DXIL vertex stage rejected when validated as fragment; zeroed DXBC signature rejected
+        vs_dxil = _make_valid_dxil_stage("r6_dxil", "vertex")
+        with self.assertRaises(ShaderError):
+            validate_payload_for_target(
+                target_backend="D3D12", payload_format="Dxil", stage="fragment",
+                payload=vs_dxil, entry_point="fragmentMain",
+            )
+        zero_sig_dxil = bytearray(vs_dxil)
+        zero_sig_dxil[4:20] = b"\x00" * 16
+        with self.assertRaises(ShaderError):
+            validate_payload_for_target(
+                target_backend="D3D12", payload_format="Dxil", stage="vertex",
+                payload=bytes(zero_sig_dxil), entry_point="vertexMain",
+            )
+
+        # Empty D3D12 NVSH v1 bundle rejected; Vulkan NVSH v1 with ESSL uniform remap rejected
+        with self.assertRaises(ShaderError):
+            serialize_nvsh_v1("D3D12", [])
+        spv = _make_valid_spirv13("vk_remap")
+        bad_vk_entry = NvshStageEntry(
+            shader_id="r6.vk", variant_key="11" * 32, entry_point="vertexMain", stage="vertex",
+            target_backend="Vulkan", payload_format="Spirv13", surface_kind="Direct",
+            compiled=True, fixup_clipspace=False, flip_vert_y=False,
+            sampler_slot_count=0, uniform_block_count=1, vertex_attribute_count=0,
+            payload=spv, payload_sha256=digest(spv), reflection_sha256="22" * 32, layout_sha256="33" * 32,
+            uniform_blocks=(NvshUniformRemap(1, 0, 0, "NovaBlock_1_0"),),
+        )
+        with self.assertRaises(ShaderError):
+            serialize_nvsh_v1("Vulkan", [bad_vk_entry])
+
+        # 5. Metal NVSH v2: simulator platform byte (0x87 vs 0x82) and all-zero variantKey rejected
+        mtlb = bytearray(_make_valid_mtlb("nova_sim_test", "vertex"))
+        mtlb[11] = 0x87  # iOS simulator platform byte forbidden in device library
+        with self.assertRaises(ShaderError) as exc:
+            validate_device_library(bytes(mtlb), min_ios=0x000F0000, msl_version=0x00020400)
+        self.assertEqual(exc.exception.code, "shader_target")
+        with self.assertRaises(ShaderError):
+            serialize_nvsh_v2(
+                [{"variantKey": "00" * 32, "stage": "vertex", "entryPoint": "nova_z", "outputOrientation": "Direct",
+                  "payloadSha256": "11" * 32, "layoutSha256": "22" * 32, "reflectionSha256": "33" * 32,
+                  "reflection": {"metalBindings": []}}],
+                {"00" * 32: _make_valid_mtlb("nova_z", "vertex")},
+                min_ios=0x000F0000, msl_version=0x00020400,
+            )
+
+    def test_r7_reflection_package_v2_fragments_and_toolchain_hardening(self):
+        # 1. Strict JSON rejects NaN/Infinity and non-canonical formatting when required
+        for bad_json in (b'{"a": NaN}', b'{"a": Infinity}', b'{"a": -Infinity}', b'{"b":1,"a":2}'):
+            with self.assertRaises(ShaderError):
+                parse_strict_json(bad_json, require_canonical=True, error_code="shader_schema")
+
+        # 2. Reflection hardening: duplicate vertex input location, workgroup invocations > limit, bad arrayStride
+        dup_loc_refl = {
+            "stage": "vertex",
+            "request": {"source": "dup.slang"},
+            "pushConstants": [],
+            "vertexLayout": {
+                "attributes": [
+                    {"location": 0, "bufferSlot": 0, "type": "vec2", "format": "Float32x2", "offset": 0, "byteSize": 8},
+                    {"location": 0, "bufferSlot": 0, "type": "vec2", "format": "Float32x2", "offset": 8, "byteSize": 8},
+                ],
+                "buffers": [{"slot": 0, "stride": 16, "perInstance": False}],
+            },
+            "groups": [{"group": g, "entries": []} for g in range(4)],
+        }
+        with self.assertRaises(ShaderError) as exc:
+            reflect_to_unified(dup_loc_refl, target="android", backend_type="Vulkan")
+        self.assertEqual(exc.exception.code, "shader_stage")
+
+        big_wg_cs = {
+            "stage": "compute",
+            "request": {"source": "bigwg.slang"},
+            "pushConstants": [],
+            "vertexLayout": {"attributes": [], "buffers": []},
+            "workgroupSize": [1024, 2, 1],  # 2048 > MAX_WORKGROUP_INVOCATIONS (1024)
+            "sharedMemoryBytes": 0,
+            "groups": [{"group": g, "entries": []} for g in range(4)],
+        }
+        with self.assertRaises(ShaderError) as exc:
+            reflect_to_unified(big_wg_cs, target="android", backend_type="Vulkan")
+        self.assertEqual(exc.exception.code, "shader_stage")
+
+        # 3. Package v2 / v3 hardening: buildId > 63B, bad bundlePath prefix, invalid slot count
+        web = _build_synthetic_v3_package(target="web", backend_type="WebGL2")
+        m = deepcopy(web["manifest"])
+        with self.assertRaises(PackageError) as exc:
+            assemble_unified_v3(
+                target="web", backend_type="WebGL2", build_id="b" * 64,
+                stages=m["stages"], programs=m["programs"], pipelines=m["pipelines"], uses=m["uses"],
+            )
+        self.assertEqual(exc.exception.code, "shader_schema")
+
+        bad_bp = deepcopy(m)
+        bad_bp["stages"][0]["bundlePath"] = "shaders/android/Vulkan/shaders.nvsh"
+        with self.assertRaises(PackageError) as exc:
+            validate_unified_v3(canonical_v2(bad_bp))
+        self.assertEqual(exc.exception.code, "shader_target")
+
+        bad_slot = deepcopy(m["uses"])
+        bad_slot[0][5] = 3  # invalid slotCount (must be 0,1,2,4,8)
+        with self.assertRaises(PackageError) as exc:
+            assemble_unified_v3(
+                target="web", backend_type="WebGL2", build_id="r7-bad-slot",
+                stages=m["stages"], programs=m["programs"], pipelines=m["pipelines"], uses=bad_slot,
+            )
+        self.assertIn(exc.exception.code, ("shader_schema", "shader_coverage"))
+        bad_slot_manifest = deepcopy(m)
+        bad_slot_manifest["uses"][0][5] = 3
+        with self.assertRaises(PackageError) as exc:
+            validate_unified_v3(canonical_v2(bad_slot_manifest))
+        self.assertEqual(exc.exception.code, "shader_schema")
+
+        # 4. Fragment hardening: reserved moduleId, unauthorized builtin source, leading '-' compute path,
+        #    duplicate capabilities, IndirectIndexed without capability, non-FragmentInput in merge
+        base_cmp = {
+            "fragmentVersion": 1,
+            "moduleId": "r7.compute.mod",
+            "graphicsPasses": [],
+            "computePasses": [{
+                "materialId": "r7.sim",
+                "passId": "step",
+                "compute": ["r7.sim.cs", "step.slang", "computeMain"],
+                "defines": [],
+                "workgroupSize": [64, 1, 1],
+                "sharedMemoryBytes": 0,
+                "requiredCapabilities": ["Compute", "StorageBuffer"],
+                "drawMode": "DirectInstanced",
+                "pairedGraphics": None,
+                "usage": [["scene", "arena"]],
+                "targetPolicy": "compute_capable_only",
+            }],
+        }
+        for reserved_id in ("builtin", "project"):
+            bad = deepcopy(base_cmp)
+            bad["moduleId"] = reserved_id
+            with self.assertRaises(PackageError) as exc:
+                validate_module_fragment(bad, base_dir=self.tmp)
+            self.assertEqual(exc.exception.code, "shader_schema")
+
+        unauth_builtin = deepcopy(base_cmp)
+        unauth_builtin["source"] = "builtin"
+        with self.assertRaises(PackageError) as exc:
+            validate_module_fragment(unauth_builtin, base_dir=self.tmp, allow_builtin_source=False)
+        self.assertEqual(exc.exception.code, "shader_schema")
+
+        dash_path = deepcopy(base_cmp)
+        dash_path["computePasses"][0]["compute"][1] = "-evil.slang"
+        with self.assertRaises(PackageError) as exc:
+            validate_module_fragment(dash_path, base_dir=self.tmp)
+        self.assertEqual(exc.exception.code, "shader_artifact")
+
+        dup_caps = deepcopy(base_cmp)
+        dup_caps["computePasses"][0]["requiredCapabilities"] = ["Compute", "Compute"]
+        with self.assertRaises(PackageError) as exc:
+            validate_module_fragment(dup_caps, base_dir=self.tmp)
+        self.assertEqual(exc.exception.code, "shader_schema")
+
+        bad_ind = deepcopy(base_cmp)
+        bad_ind["computePasses"][0]["drawMode"] = "IndirectIndexed"
+        with self.assertRaises(PackageError) as exc:
+            validate_module_fragment(bad_ind, base_dir=self.tmp)
+        self.assertEqual(exc.exception.code, "shader_pipeline")
+
+        bad_shmem = deepcopy(base_cmp)
+        bad_shmem["computePasses"][0]["sharedMemoryBytes"] = 65537
+        with self.assertRaises(PackageError) as exc:
+            validate_module_fragment(bad_shmem, base_dir=self.tmp)
+        self.assertEqual(exc.exception.code, "shader_pipeline")
+
+        builtin_specs = json.loads(
+            (RUNTIME2D_SHADERS_DIR / "builtin_shader_passes.json").read_text(encoding="utf-8")
+        )["shaderPasses"]
+        with self.assertRaises(PackageError) as exc:
+            merge_shader_fragments(
+                builtin_specs=builtin_specs, builtin_root=RUNTIME2D_SHADERS_DIR,
+                fragments=["not-a-fragment-input"],  # type: ignore[list-item]
+            )
+        self.assertEqual(exc.exception.code, "shader_schema")
+
+        # 5. Toolchain discovery hardening: ignores relative PATH entries & control chars; honest probe structure
+        saved_env = {
+            k: os.environ.get(k)
+            for k in ("PATH", "NOVA_SHADER_SDK", "NOVA_VULKAN_SDK", "VULKAN_SDK",
+                      "NOVA_SLANGC", "SLANG_DIR", "NOVA_TOOLCHAIN_ROOT")
+        }
+        try:
+            for k in saved_env:
+                os.environ.pop(k, None)
+            os.environ["PATH"] = f".{os.pathsep}relative/bin{os.pathsep}bad\x1fdir"
+            os.environ["NOVA_SLANGC"] = "bad\x07path"
+            info = discover_toolchain(sdk="bad\x00sdk")
+            self.assertFalse(info["available"])
+            self.assertTrue(len(info["missing"]) >= 4)
+            with self.assertRaises(ShaderError) as exc:
+                Toolchain()
+            self.assertEqual(exc.exception.code, "toolchain")
+        finally:
+            for k, v in saved_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_r8_cli_compile_and_compile_shaders_hardening(self):
+        # 1. compile.py probe exits 0 and emits valid structured JSON
+        probe_res = subprocess.run(
+            [sys.executable, "-B", str(SHADER_COMPILER_DIR / "compile.py"), "probe"],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(probe_res.returncode, 0, probe_res.stderr)
+        probe_doc = json.loads(probe_res.stdout)
+        self.assertIn("available", probe_doc)
+        self.assertIn("missing", probe_doc)
+        self.assertIn("resolved", probe_doc)
+
+        # 2. compile.py export-samples writes reproducible samples out-of-tree & rejects file-as-output
+        samples_dir = self.tmp / "samples_out"
+        exp_res = subprocess.run(
+            [sys.executable, "-B", str(SHADER_COMPILER_DIR / "compile.py"),
+             "--output", str(samples_dir), "export-samples", "--build-id", "r8-cli-samples"],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(exp_res.returncode, 0, exp_res.stderr)
+        exp_doc = json.loads(exp_res.stdout)
+        self.assertEqual(exp_doc["buildId"], "r8-cli-samples")
+
+        file_blocker = self.tmp / "not_a_dir.txt"
+        file_blocker.write_text("x", encoding="utf-8")
+        bad_out_res = subprocess.run(
+            [sys.executable, "-B", str(SHADER_COMPILER_DIR / "compile.py"),
+             "--output", str(file_blocker), "export-samples"],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertNotEqual(bad_out_res.returncode, 0)
+
+        # 3. compile.py validate-unified rejects target mismatch, non-canonical JSON, and tampered NVSH
+        pkg_dir = self.tmp / "cli_v3_r8"
+        pkg = _build_synthetic_v3_package(target="android", backend_type="Vulkan", output_dir=pkg_dir)
+        manifest_file = pkg_dir / pkg["manifestPath"]
+        bundle_file = pkg_dir / pkg["bundlePath"]
+
+        wrong_target = subprocess.run(
+            [sys.executable, "-B", str(SHADER_COMPILER_DIR / "compile.py"), "validate-unified",
+             "--manifest", str(manifest_file), "--package-root", str(pkg_dir),
+             "--expected-target", "web", "--expected-backend", "WebGL2"],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertNotEqual(wrong_target.returncode, 0)
+
+        pretty_manifest = self.tmp / "pretty_v3.json"
+        pretty_manifest.write_text(json.dumps(pkg["manifest"], indent=2), encoding="utf-8")
+        non_canon = subprocess.run(
+            [sys.executable, "-B", str(SHADER_COMPILER_DIR / "compile.py"), "validate-unified",
+             "--manifest", str(pretty_manifest)],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertNotEqual(non_canon.returncode, 0)
+
+        # Tamper last byte of NVSH bundle -> validate-unified with --package-root MUST fail!
+        raw_bundle = bytearray(bundle_file.read_bytes())
+        raw_bundle[-1] ^= 0x01
+        bundle_file.write_bytes(bytes(raw_bundle))
+        tampered = subprocess.run(
+            [sys.executable, "-B", str(SHADER_COMPILER_DIR / "compile.py"), "validate-unified",
+             "--manifest", str(manifest_file), "--package-root", str(pkg_dir)],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertNotEqual(tampered.returncode, 0)
+
+        # 4. compile.py build-unified rejects bad --bundle-name before touching toolchain
+        for bad_bn in ("sub/shaders.nvsh", "shaders.bin", ".nvsh"):
+            bad_bn_res = subprocess.run(
+                [sys.executable, "-B", str(SHADER_COMPILER_DIR / "compile.py"),
+                 "--output", str(self.tmp / "bad_bn_out"),
+                 "build-unified", "--target", "web", "--backend", "WebGL2", "--build-id", "r8-bn",
+                 "--builtin-passes", str(RUNTIME2D_SHADERS_DIR / "builtin_shader_passes.json"),
+                 "--builtin-root", str(RUNTIME2D_SHADERS_DIR),
+                 "--bundle-name", bad_bn],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertNotEqual(bad_bn_res.returncode, 0)
+
+        # 5. compile_shaders.py --validate-manifests rejects hijacked fragment & sanitizes host paths
+        bad_frag = self.tmp / "hijack_frag.json"
+        bad_frag.write_text(json.dumps({
+            "fragmentVersion": 1,
+            "moduleId": "r8.hijack",
+            "graphicsPasses": [{
+                "materialId": "Runtime2D.Hijack",
+                "passId": "main",
+                "vertex": ["r8.v", "quad2d_inst.slang", "vertexMain"],
+                "fragment": ["r8.f", "quad2d_inst.slang", "fragmentMain"],
+                "defines": [],
+                "slotCounts": [1],
+                "orientations": ["Direct"],
+                "usage": [["bootstrap", ""]],
+                "state": {
+                    "vertexLayout": {"buffers": [[0, 8, False]], "attributes": [[0, 0, "Float32x2", 0]]},
+                    "primitive": ["TriangleList", "None", "CounterClockwise"],
+                    "depthStencil": ["Undefined", False, "Always", False],
+                    "colorTargets": [["RGBA8Unorm", 15, False, ["One", "Zero", "Add"], ["One", "Zero", "Add"]]],
+                    "sampleCount": 1,
+                },
+            }],
+            "computePasses": [],
+        }), encoding="utf-8")
+        hijack_res = subprocess.run(
+            [sys.executable, "-B", str(RUNTIME2D_SHADERS_DIR / "compile_shaders.py"),
+             "--validate-manifests", "--fragment", str(bad_frag)],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertNotEqual(hijack_res.returncode, 0)
+        self.assertNotIn(str(REPO_ROOT), hijack_res.stderr)
+
+        # 6. Direct R8 compile_shaders.py formatting/sanitization guards (zero __pycache__ via sys.dont_write_bytecode)
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("nova_r2d_compile_shaders_r8", RUNTIME2D_SHADERS_DIR / "compile_shaders.py")
+        self.assertIsNotNone(spec)
+        assert spec is not None and spec.loader is not None
+        cs_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cs_mod)
+        with self.assertRaises(ValueError):
+            cs_mod.format_spirv_array("123bad", b"\x00\x00\x00\x00")
+        with self.assertRaises(ValueError):
+            cs_mod.format_spirv_array("kGood", b"\x00\x00\x00")  # not 4B aligned
+        with self.assertRaises(ValueError):
+            cs_mod.format_glsl_literal("kGood", "void main() { /* )NOVA_GLSL */ }")
+        with self.assertRaises(ValueError):
+            cs_mod.sanitize_glsl_es300("#version 300 es\x00", "fragment")
+        cleaned = cs_mod.sanitize_glsl_es300(
+            "#version 300 es\nlayout(binding = 0, std140) uniform U { vec4 v; };\nvoid main(){}\n", "vertex"
+        )
+        self.assertNotIn("binding", cleaned)
+        self.assertIn("layout(std140)", cleaned)
 
 
 @unittest.skipUnless(_SDK_PROBE["available"], f"External shader SDK missing on host: {_SDK_PROBE['missing']}")

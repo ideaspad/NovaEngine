@@ -1550,6 +1550,522 @@ void TestCore39GeometryCacheAndSteadyStateAllocations() noexcept {
     }
 }
 
+// ---- R10 Test 6: Tween Zero-Duration, NaN/Inf/Negative Guards, Seek/Pause/Resume/Restart/Complete ----
+void TestTweenZeroDurationNanInfAndControlGuards(AllocatorContext alloc) noexcept {
+    const float nanF = std::numeric_limits<float>::quiet_NaN();
+    const float posInfF = std::numeric_limits<float>::infinity();
+    const float negInfF = -std::numeric_limits<float>::infinity();
+    const double nanD = std::numeric_limits<double>::quiet_NaN();
+    const double posInfD = std::numeric_limits<double>::infinity();
+    const double negInfD = -std::numeric_limits<double>::infinity();
+
+    rhi::DeviceDesc desc{};
+    desc.backend = rhi::BackendType::Null;
+    desc.uploadRingBytes = 4u * 1024u * 1024u;
+    auto devRes = rhi::NullDevice::Create(alloc, desc);
+    W10_CHECK(devRes.IsOk());
+    if (devRes.IsErr()) return;
+    auto& dev = *devRes.Value();
+
+    W10ScriptHost host{};
+    Runtime2DApp app;
+    W10_CHECK(InitApp(alloc, dev, host, app));
+
+    (void)host.SpawnSpriteEntity(110u, 100.0f, 50.0f);
+    (void)host.SpawnSpriteEntity(120u, 20.0f, 90.0f);
+    W10_CHECK(dev.WaitIdle().IsOk());
+    W10_CHECK(app.StepFixedTicks(1u).IsOk());
+    host.receiptCount = 0u;
+    W10_CHECK(dev.WaitIdle().IsOk());
+    W10_CHECK(app.StepFixedTicks(1u).IsOk());
+    W10_CHECK(host.receiptCount == 4u);
+
+    const auto k1X = ResolveRuntimePresentationPropertyKey(app, 1u, 110u, 701u, 1u);
+    const auto k1Y = ResolveRuntimePresentationPropertyKey(app, 1u, 110u, 701u, 2u);
+    const auto k2X = ResolveRuntimePresentationPropertyKey(app, 1u, 120u, 702u, 1u);
+    W10_CHECK(k1X.IsOk() && k1Y.IsOk() && k2X.IsOk());
+    // Invalid property key lookups fail closed.
+    W10_CHECK(ResolveRuntimePresentationPropertyKey(app, 1u, 110u, 0u, 1u).IsErr());
+    W10_CHECK(ResolveRuntimePresentationPropertyKey(app, 1u, 110u, 701u, 0u).IsErr());
+    W10_CHECK(ResolveRuntimePresentationPropertyKey(app, 9u, 999u, 701u, 1u).IsErr());
+
+    // 1. Zero-duration TweenSequencePlan snaps immediately on first visual step and retires cleanly!
+    {
+        tween::TweenSequencePlan zeroSeq(alloc, tween::TimeDomain::WorldVisual);
+        W10_CHECK(zeroSeq.Append(tween::TweenSegmentSpec::FromTo(
+                                     k1X.Value(), tween::PropertyValue::Scalar(100.0f),
+                                     tween::PropertyValue::Scalar(275.0f), 0))
+                      .IsOk());
+        W10_CHECK(zeroSeq.Seal().IsOk());
+        tween::SubmitOptions opts{};
+        opts.conflictPolicy = tween::ConflictPolicy::Replace;
+        const auto h = SubmitRuntimeTweenSequence(app, zeroSeq, opts);
+        W10_CHECK(h.IsOk() && h.Value().IsValid());
+        W10_CHECK(dev.WaitIdle().IsOk());
+        W10_CHECK(app.AdvanceFrame(1.0 / 60.0).IsOk());
+        PresentationSpriteSnapshot snap{};
+        W10_CHECK(app.InspectPresentationSprite(1u, 110u, 100u, snap));
+        W10_CHECK(fabsf(snap.worldTransform.m02 - 275.0f) < 0.01f);
+        W10_CHECK(QueryRuntimePresentationTelemetry(app).activeTweenRoots == 0u);
+    }
+
+    // 2. Zero-duration snap segment followed by non-zero linear segment in composed sequence.
+    {
+        tween::TweenSequencePlan chained(alloc, tween::TimeDomain::WorldVisual);
+        W10_CHECK(chained.Append(tween::TweenSegmentSpec::FromTo(
+                                     k1X.Value(), tween::PropertyValue::Scalar(275.0f),
+                                     tween::PropertyValue::Scalar(150.0f), 0))
+                      .IsOk());
+        W10_CHECK(chained.Append(tween::TweenSegmentSpec::FromTo(
+                                     k1X.Value(), tween::PropertyValue::Scalar(150.0f),
+                                     tween::PropertyValue::Scalar(250.0f), tween::MillisecondsToNs(100)))
+                      .IsOk());
+        W10_CHECK(chained.Seal().IsOk());
+        tween::SubmitOptions opts{};
+        opts.conflictPolicy = tween::ConflictPolicy::Replace;
+        const auto h = SubmitRuntimeTweenSequence(app, chained, opts);
+        W10_CHECK(h.IsOk());
+        for (uint32_t f = 0u; f < 9u; ++f) {
+            W10_CHECK(dev.WaitIdle().IsOk());
+            W10_CHECK(app.AdvanceFrame(1.0 / 60.0).IsOk());
+        }
+        PresentationSpriteSnapshot snap{};
+        W10_CHECK(app.InspectPresentationSprite(1u, 110u, 100u, snap));
+        W10_CHECK(fabsf(snap.worldTransform.m02 - 250.0f) < 0.01f);
+    }
+
+    // 3. NaN / ±Inf / negative guards on TweenSequencePlan, TweenGroup, and runtime bridge controls.
+    {
+        tween::TweenSequencePlan guardSeq(alloc, tween::TimeDomain::WorldVisual);
+        W10_CHECK(guardSeq.Append(tween::TweenSegmentSpec::FromTo(
+                                      k1X.Value(), tween::PropertyValue::Scalar(nanF),
+                                      tween::PropertyValue::Scalar(10.0f), tween::MillisecondsToNs(100)))
+                      .IsErr());
+        W10_CHECK(guardSeq.Append(tween::TweenSegmentSpec::FromTo(
+                                      k1X.Value(), tween::PropertyValue::Scalar(0.0f),
+                                      tween::PropertyValue::Scalar(posInfF), tween::MillisecondsToNs(100)))
+                      .IsErr());
+        W10_CHECK(guardSeq.Append(tween::TweenSegmentSpec::FromTo(
+                                      k1X.Value(), tween::PropertyValue::Scalar(negInfF),
+                                      tween::PropertyValue::Scalar(10.0f), tween::MillisecondsToNs(100)))
+                      .IsErr());
+        W10_CHECK(guardSeq.Append(tween::TweenSegmentSpec::FromTo(
+                                      k1X.Value(), tween::PropertyValue::Scalar(0.0f),
+                                      tween::PropertyValue::Scalar(10.0f), -1))
+                      .IsErr());
+        W10_CHECK(guardSeq.Append(tween::TweenSegmentSpec::FromTo(
+                                      k1X.Value(), tween::PropertyValue::Scalar(0.0f),
+                                      tween::PropertyValue::Scalar(10.0f), tween::MillisecondsToNs(100),
+                                      tween::EaseType::Linear, -1))
+                      .IsErr());
+        W10_CHECK(guardSeq.Append(tween::TweenSegmentSpec::FromToCubicBezier(
+                                      k1X.Value(), tween::PropertyValue::Scalar(0.0f),
+                                      tween::PropertyValue::Scalar(10.0f), tween::MillisecondsToNs(100),
+                                      tween::CubicBezierEaseParams{nanD, 0.0, 0.5, 1.0}))
+                      .IsErr());
+        W10_CHECK(guardSeq.Append(tween::TweenSegmentSpec::FromToCubicBezier(
+                                      k1X.Value(), tween::PropertyValue::Scalar(0.0f),
+                                      tween::PropertyValue::Scalar(10.0f), tween::MillisecondsToNs(100),
+                                      tween::CubicBezierEaseParams{0.5, posInfD, 0.5, 1.0}))
+                      .IsErr());
+        W10_CHECK(guardSeq.AppendInterval(-1).IsErr());
+        W10_CHECK(guardSeq.SegmentCount() == 0u);
+        // Empty sequence seals as empty plan, which SubmitRuntimeTweenSequence rejects fail-closed!
+        W10_CHECK(guardSeq.Seal().IsOk());
+        tween::SubmitOptions emptyOpts{};
+        emptyOpts.conflictPolicy = tween::ConflictPolicy::Replace;
+        W10_CHECK(SubmitRuntimeTweenSequence(app, guardSeq, emptyOpts).IsErr());
+    }
+
+    // 4. Bridge speed=NaN/±Inf/negative rejection + speed=0 freeze + Seek/Pause/Resume/Restart lifecycle.
+    {
+        tween::TweenSequencePlan ctrlSeq(alloc, tween::TimeDomain::WorldVisual);
+        W10_CHECK(ctrlSeq.Append(tween::TweenSegmentSpec::FromTo(
+                                     k2X.Value(), tween::PropertyValue::Scalar(20.0f),
+                                     tween::PropertyValue::Scalar(220.0f), tween::MillisecondsToNs(1000)))
+                      .IsOk());
+        W10_CHECK(ctrlSeq.Seal().IsOk());
+
+        for (double badSpeed : {nanD, posInfD, negInfD, -0.25}) {
+            tween::SubmitOptions badOpts{};
+            badOpts.conflictPolicy = tween::ConflictPolicy::Replace;
+            badOpts.speed = badSpeed;
+            W10_CHECK(SubmitRuntimeTweenSequence(app, ctrlSeq, badOpts).IsErr());
+        }
+
+        // Submit at speed=0.0 -> valid, freezes at start until playback rate > 0.
+        tween::SubmitOptions zeroSpeedOpts{};
+        zeroSpeedOpts.conflictPolicy = tween::ConflictPolicy::Replace;
+        zeroSpeedOpts.speed = 0.0;
+        const auto hRes = SubmitRuntimeTweenSequence(app, ctrlSeq, zeroSpeedOpts);
+        W10_CHECK(hRes.IsOk() && hRes.Value().IsValid());
+        const tween::TweenHandle h = hRes.Value();
+
+        for (uint32_t f = 0u; f < 4u; ++f) {
+            W10_CHECK(dev.WaitIdle().IsOk());
+            W10_CHECK(app.AdvanceFrame(1.0 / 60.0).IsOk());
+        }
+        PresentationSpriteSnapshot s2{};
+        W10_CHECK(app.InspectPresentationSprite(1u, 120u, 100u, s2));
+        W10_CHECK(fabsf(s2.worldTransform.m02 - 20.0f) < 0.01f);
+
+        // Invalid playback rates, negative seek, and out-of-range seek fail closed without disturbing tween.
+        W10_CHECK(SetRuntimeTweenPlaybackRate(app, h, nanD).IsErr());
+        W10_CHECK(SetRuntimeTweenPlaybackRate(app, h, posInfD).IsErr());
+        W10_CHECK(SetRuntimeTweenPlaybackRate(app, h, negInfD).IsErr());
+        W10_CHECK(SetRuntimeTweenPlaybackRate(app, h, -1.0).IsErr());
+        W10_CHECK(SeekRuntimeTween(app, h, -1).IsErr());
+        W10_CHECK(SeekRuntimeTween(app, h, tween::MillisecondsToNs(1001)).IsErr());
+
+        // Valid Seek to midpoint (500ms) -> applied on next visual step (speed=0.0 holds exact 120.0f)!
+        W10_CHECK(SeekRuntimeTween(app, h, tween::MillisecondsToNs(500)).IsOk());
+        W10_CHECK(dev.WaitIdle().IsOk());
+        W10_CHECK(app.AdvanceFrame(1.0 / 60.0).IsOk());
+        W10_CHECK(app.InspectPresentationSprite(1u, 120u, 100u, s2));
+        W10_CHECK(fabsf(s2.worldTransform.m02 - 120.0f) < 0.1f);
+
+        W10_CHECK(SetRuntimeTweenPlaybackRate(app, h, 1.0).IsOk());
+        W10_CHECK(PauseRuntimeTween(app, h).IsOk());
+        for (uint32_t f = 0u; f < 3u; ++f) {
+            W10_CHECK(dev.WaitIdle().IsOk());
+            W10_CHECK(app.AdvanceFrame(1.0 / 60.0).IsOk());
+        }
+        W10_CHECK(app.InspectPresentationSprite(1u, 120u, 100u, s2));
+        W10_CHECK(fabsf(s2.worldTransform.m02 - 120.0f) < 0.1f);
+
+        W10_CHECK(ResumeRuntimeTween(app, h).IsOk());
+        for (uint32_t f = 0u; f < 3u; ++f) {
+            W10_CHECK(dev.WaitIdle().IsOk());
+            W10_CHECK(app.AdvanceFrame(1.0 / 60.0).IsOk());
+        }
+        W10_CHECK(app.InspectPresentationSprite(1u, 120u, 100u, s2));
+        W10_CHECK(s2.worldTransform.m02 > 125.0f);
+
+        const auto restarted = RestartRuntimeTween(app, h);
+        W10_CHECK(restarted.IsOk() && restarted.Value().playGeneration == h.playGeneration + 1u);
+        W10_CHECK(PauseRuntimeTween(app, h).IsErr()); // Old playGeneration rejected!
+        W10_CHECK(StopRuntimeTween(app, restarted.Value()).IsOk());
+    }
+
+    // 5. Script PresTweenSequence & PresTweenControl:
+    //    (a) Non-finite floats rejected atomically at StagePresentationCommand preflight (zero partial mutation);
+    //    (b) Semantic negatives rejected per-receipt while valid ops & Complete commit cleanly!
+    {
+        const uint32_t kLinear = static_cast<uint32_t>(tween::EaseType::Linear);
+        const uint32_t kCubic = static_cast<uint32_t>(tween::EaseType::CubicBezier);
+
+        // 5a. Preflight atomic rollback on NaN/+Inf/-Inf floats in PresTweenSequence:
+        //     spawning entity 139 + bad non-finite tween in same tick MUST roll back the entire step!
+        auto assertPreflightRejects = [&](float f0, float f1, float f2, float f3) noexcept {
+            const uint32_t tmpRef = host.SpawnSpriteEntity(139u, 10.0f, 10.0f);
+            auto& tw = host.Push(ScriptUnifiedOpCode::PresTweenSequence, tmpRef);
+            tw.keyA = 709u;
+            tw.keyB = 1u;
+            tw.u32A = static_cast<uint32_t>(pc::ClockDomain::VisualFrame);
+            tw.u32B = kLinear;
+            tw.f0 = f0;
+            tw.f1 = f1;
+            tw.f2 = f2;
+            tw.f3 = f3;
+            W10_CHECK(dev.WaitIdle().IsOk());
+            W10_CHECK(app.StepFixedTicks(1u).IsErr());
+            host.cmdCount = 0u;
+            PresentationSpriteSnapshot ghost{};
+            W10_CHECK(!app.InspectPresentationSprite(1u, 139u, 100u, ghost));
+        };
+        assertPreflightRejects(nanF, 100.0f, 0.2f, 1.0f);
+        assertPreflightRejects(10.0f, posInfF, 0.2f, 1.0f);
+        assertPreflightRejects(10.0f, 100.0f, posInfF, 1.0f);
+        assertPreflightRejects(10.0f, 100.0f, 0.2f, nanF);
+        assertPreflightRejects(10.0f, 100.0f, 0.2f, negInfF);
+
+        // 5b. Semantic rejections (negative rate, NaN/+Inf packed cubic-bezier sentinel, Infinite+StartReversed)
+        //     fail closed per-receipt while valid sibling tween publishes cleanly!
+        const uint32_t e3Ref = host.SpawnSpriteEntity(130u, 10.0f, 10.0f);
+        auto pushTween = [&](float f0, float f1, float f2, float f3, uint16_t flags, uint32_t ease,
+                             uint64_t valBits) noexcept {
+            auto& tw = host.Push(ScriptUnifiedOpCode::PresTweenSequence, e3Ref);
+            tw.keyA = 703u;
+            tw.keyB = 1u;
+            tw.flags = flags;
+            tw.u32A = static_cast<uint32_t>(pc::ClockDomain::VisualFrame);
+            tw.u32B = ease;
+            tw.valueBits = valBits;
+            tw.f0 = f0;
+            tw.f1 = f1;
+            tw.f2 = f2;
+            tw.f3 = f3;
+        };
+        pushTween(10.0f, 100.0f, 0.2f, -1.0f, 0u, kLinear, 0u);
+        pushTween(10.0f, 100.0f, 0.2f, 1.0f, 0u, kCubic, PackRuntimeTweenCubicBezierQ3_12(nanF, 0.0f, 0.5f, 1.0f));
+        pushTween(10.0f, 100.0f, 0.2f, 1.0f, 0u, kCubic,
+                  PackRuntimeTweenCubicBezierQ3_12(0.2f, 0.0f, posInfF, 1.0f));
+        // Infinite (0x0008) + StartReversed (0x0010) must fail closed!
+        pushTween(10.0f, 100.0f, 0.2f, 1.0f, static_cast<uint16_t>(0x0008u | kTweenFlagStartReversed), kLinear, 0u);
+        // Valid tween at the end so we can test bad Seek/Rate + Complete controls on it.
+        pushTween(10.0f, 190.0f, 1.0f, 1.0f, 0u, kLinear, 0u);
+
+        host.receiptCount = 0u;
+        W10_CHECK(dev.WaitIdle().IsOk());
+        W10_CHECK(app.StepFixedTicks(1u).IsOk());
+        host.receiptCount = 0u;
+        W10_CHECK(dev.WaitIdle().IsOk());
+        W10_CHECK(app.StepFixedTicks(1u).IsOk());
+        // 2 (spawn+sprite) + 4 bad + 1 valid = 7 receipts.
+        W10_CHECK(host.receiptCount == 7u);
+        for (uint32_t i = 2u; i < 6u; ++i) {
+            W10_CHECK(host.receipts[i].status == pc::ReceiptStatus::Failed &&
+                      host.receipts[i].errorCode == pc::ContractError::InvalidArgument);
+        }
+        W10_CHECK(host.receipts[6].status == pc::ReceiptStatus::Published);
+        const pc::PresentationHandle h3 = host.receipts[6].resultHandle;
+
+        // Preflight rejects non-finite, negative Seek/Rate, and out-of-range action codes in PresTweenControl atomically.
+        auto assertBadControlPreflight = [&](uint16_t flags, uint32_t action, float f3Val) noexcept {
+            auto& c = host.Push(ScriptUnifiedOpCode::PresTweenControl);
+            c.keyA = h3.slot;
+            c.u32A = h3.playGeneration;
+            c.flags = flags;
+            c.u32B = action;
+            c.f3 = f3Val;
+            W10_CHECK(dev.WaitIdle().IsOk());
+            W10_CHECK(app.StepFixedTicks(1u).IsErr());
+            host.cmdCount = 0u;
+        };
+        assertBadControlPreflight(0u, 1u, nanF);
+        assertBadControlPreflight(0u, 1u, posInfF);
+        assertBadControlPreflight(0u, 1u, negInfF);
+        assertBadControlPreflight(0u, 1u, -0.1f);
+        assertBadControlPreflight(kTweenCtrlFlagExtended, 1u, -1.0f);
+        assertBadControlPreflight(0u, 99u, 0.0f);
+        assertBadControlPreflight(kTweenCtrlFlagExtended, 99u, 0.0f);
+
+        // Semantic bad control (flags==2) fails per-receipt while Complete snaps entity cleanly to 190.0f!
+        {
+            auto& badFlags = host.Push(ScriptUnifiedOpCode::PresTweenControl);
+            badFlags.keyA = h3.slot;
+            badFlags.u32A = h3.playGeneration;
+            badFlags.flags = 2u;
+            badFlags.u32B = 0u;
+
+            auto& comp = host.Push(ScriptUnifiedOpCode::PresTweenControl);
+            comp.keyA = h3.slot;
+            comp.u32A = h3.playGeneration;
+            comp.u32B = 3u; // Complete -> snaps to 190.0f on next visual frame
+        }
+        host.receiptCount = 0u;
+        W10_CHECK(dev.WaitIdle().IsOk());
+        W10_CHECK(app.StepFixedTicks(1u).IsOk());
+        host.receiptCount = 0u;
+        W10_CHECK(dev.WaitIdle().IsOk());
+        W10_CHECK(app.StepFixedTicks(1u).IsOk());
+        W10_CHECK(host.receiptCount == 2u);
+        W10_CHECK(host.receipts[0].status == pc::ReceiptStatus::Failed &&
+                  host.receipts[0].errorCode == pc::ContractError::InvalidArgument);
+        W10_CHECK(host.receipts[1].status == pc::ReceiptStatus::Published);
+        W10_CHECK(dev.WaitIdle().IsOk());
+        W10_CHECK(app.AdvanceFrame(1.0 / 60.0).IsOk());
+        PresentationSpriteSnapshot s3{};
+        W10_CHECK(app.InspectPresentationSprite(1u, 130u, 100u, s3));
+        W10_CHECK(fabsf(s3.worldTransform.m02 - 190.0f) < 0.01f);
+    }
+
+    W10_CHECK(dev.WaitIdle().IsOk());
+    app.Shutdown();
+    W10_CHECK(dev.WaitIdle().IsOk());
+    devRes.Value().Reset();
+}
+
+// ---- R10 Test 7: Painter2D NaN/Inf Exhaustive Guards, Multi-Shape Clipped Rasterization & 128/129 Refill ----
+void TestPainter2DNanInfClipAndCapacityBoundary(AllocatorContext alloc) noexcept {
+    const float nanF = std::numeric_limits<float>::quiet_NaN();
+    const float posInfF = std::numeric_limits<float>::infinity();
+    const float negInfF = -std::numeric_limits<float>::infinity();
+
+    // 1. Multi-shape clipped rasterization + clip stack underflow + zero-area clip culling.
+    {
+        Graphics2D gfx;
+        W10_CHECK(gfx.Initialize(alloc, 128u, 2048u, 4096u).IsOk());
+        gfx.BeginFrame();
+        gfx.SetActiveCanvas(1u, kWorldCanvasDefaultOrder, 0u, 1u);
+
+        // Clip stack underflow fails closed.
+        W10_CHECK(gfx.ClipStackDepth() == 0u);
+        W10_CHECK(gfx.PopClipRect().IsErr());
+
+        Painter2D painter;
+        W10_CHECK(painter.Initialize(alloc).IsOk());
+        FillStyle2D fill{};
+        fill.colorRGBA = PackRGBA8(255u, 200u, 100u, 255u);
+        StrokeStyle2D stroke{};
+        stroke.strip.widthStart = 6.0f;
+        stroke.strip.widthEnd = 6.0f;
+        stroke.strip.colorStartRGBA = PackRGBA8(80u, 220u, 255u, 255u);
+        stroke.strip.colorEndRGBA = PackRGBA8(80u, 220u, 255u, 255u);
+
+        GeometrySubmitMeta meta{};
+        meta.texture = rhi::TextureHandle{1u};
+        meta.sampler = rhi::SamplerHandle{1u};
+        meta.pipeline = rhi::RenderPipelineHandle{1u};
+
+        // Push outer clip [10..110) x [10..110) then inner clip [50..90) x [10..70) => [50..90) x [10..70).
+        W10_CHECK(gfx.PushClipRect(rhi::Rect2D{10, 10, 100u, 100u}).IsOk());
+        W10_CHECK(gfx.PushClipRect(rhi::Rect2D{50, 10, 40u, 60u}).IsOk());
+
+        // Draw AA rounded rect spanning [20..100) x [20..100) under inner clip [50..90) x [10..70).
+        W10_CHECK(painter.FillRoundedRectAA(Rect2(Vec2(20.0f, 20.0f), Vec2(80.0f, 80.0f)), 4.0f, fill).IsOk());
+        // Draw horizontal dashed polyline y=40 from x=20..100 (dashes [20..30],[40..50],[60..70],[80..90]).
+        const Vec2 hSeg[2] = {Vec2(20.0f, 40.0f), Vec2(100.0f, 40.0f)};
+        W10_CHECK(painter.StrokeDashedPolyline(Span<const Vec2>(hSeg, 2u), false, 10.0f, 10.0f, 0.0f, stroke).IsOk());
+        W10_CHECK(SubmitPainter2DToGraphics2D(painter, gfx, meta).IsOk());
+
+        // Inside inner clip [50..90) x [20..70): covered; outside inner clip (x=30, y=40 or x=65, y=85): clipped!
+        W10_CHECK(CountGraphics2DClippedPixelHits(gfx, 65.0, 40.0) >= 2u); // both rounded rect & dash hit
+        W10_CHECK(CountGraphics2DClippedPixelHits(gfx, 25.0, 40.0) == 0u); // clipped on left
+        W10_CHECK(CountGraphics2DClippedPixelHits(gfx, 65.0, 85.0) == 0u); // clipped on bottom
+        W10_CHECK(CountGraphics2DClippedPixelHits(gfx, 95.0, 40.0) == 0u); // clipped on right
+
+        // Pop inner clip -> outer clip [10..110) x [10..110) restored; new shape at (30, 80) is visible!
+        W10_CHECK(gfx.PopClipRect().IsOk());
+        W10_CHECK(gfx.ClipStackDepth() == 1u);
+        W10_CHECK(painter.FillAnnularSector(Vec2(30.0f, 80.0f), 4.0f, 14.0f, 0.0f, kTwoPiF, fill, 16u).IsOk());
+        W10_CHECK(SubmitPainter2DToGraphics2D(painter, gfx, meta).IsOk());
+        W10_CHECK(CountGraphics2DClippedPixelHits(gfx, 39.0, 80.0) == 1u);
+
+        // Zero-width clip becomes empty clip -> culls submission cleanly.
+        W10_CHECK(gfx.PushClipRect(rhi::Rect2D{30, 30, 0u, 20u}).IsOk());
+        W10_CHECK(gfx.CurrentClipState().empty);
+        const size_t itemsBeforeZero = gfx.Items().Size();
+        const uint32_t culledBeforeZero = gfx.CulledCount();
+        W10_CHECK(painter.FillRoundedRectAA(Rect2(Vec2(20.0f, 20.0f), Vec2(40.0f, 40.0f)), 2.0f, fill).IsOk());
+        W10_CHECK(SubmitPainter2DToGraphics2D(painter, gfx, meta).IsOk());
+        W10_CHECK(gfx.Items().Size() == itemsBeforeZero && gfx.CulledCount() == culledBeforeZero + 1u);
+
+        W10_CHECK(gfx.PopClipRect().IsOk());
+        W10_CHECK(gfx.PopClipRect().IsOk());
+        W10_CHECK(gfx.PopClipRect().IsErr());
+    }
+
+    // 2. Exhaustive NaN/Inf/degenerate guards across all 7 overlay facades + 128 -> 129 -> Clear -> Refill-128 cycle.
+    {
+        rhi::DeviceDesc desc{};
+        desc.backend = rhi::BackendType::Null;
+        desc.uploadRingBytes = 8u * 1024u * 1024u;
+        auto devRes = rhi::NullDevice::Create(alloc, desc);
+        W10_CHECK(devRes.IsOk());
+        if (devRes.IsErr()) return;
+        auto& dev = *devRes.Value();
+
+        W10ScriptHost host{};
+        Runtime2DApp app;
+        W10_CHECK(InitApp(alloc, dev, host, app));
+
+        // Exhaustive NaN/Inf/negative rejections across every overlay facade.
+        W10_CHECK(EnqueueRuntimeRoundedRectAA(app, true, Rect2(Vec2(0.0f, 0.0f), Vec2(20.0f, 20.0f)), nanF,
+                                              0xFFFFFFFFu)
+                      .IsErr());
+        W10_CHECK(EnqueueRuntimeRoundedRectAA(app, true, Rect2(Vec2(0.0f, 0.0f), Vec2(20.0f, 20.0f)), -1.0f,
+                                              0xFFFFFFFFu)
+                      .IsErr());
+        W10_CHECK(EnqueueRuntimeRoundedRectAA(app, true, Rect2(Vec2(0.0f, 0.0f), Vec2(20.0f, 20.0f)), 4.0f,
+                                              0xFFFFFFFFu, posInfF)
+                      .IsErr());
+        W10_CHECK(EnqueueRuntimeStrokeRoundedRectAA(app, true, Rect2(Vec2(0.0f, 0.0f), Vec2(20.0f, 20.0f)), 4.0f,
+                                                    nanF, 0xFFFFFFFFu)
+                      .IsErr());
+        W10_CHECK(EnqueueRuntimeStrokeRoundedRectAA(app, true, Rect2(Vec2(0.0f, 0.0f), Vec2(20.0f, 20.0f)), 4.0f,
+                                                    -2.0f, 0xFFFFFFFFu)
+                      .IsErr());
+        W10_CHECK(EnqueueRuntimeAnnularSector(app, false, Vec2(10.0f, 10.0f), 4.0f, 12.0f, nanF, 1.0f, 0xFFFFFFFFu)
+                      .IsErr());
+        W10_CHECK(EnqueueRuntimeAnnularSector(app, false, Vec2(10.0f, 10.0f), 4.0f, 12.0f, 0.0f, negInfF, 0xFFFFFFFFu)
+                      .IsErr());
+        W10_CHECK(EnqueueRuntimeAnnularSector(app, false, Vec2(10.0f, 10.0f), 4.0f, 12.0f, 0.0f, kTwoPiF, 0xFFFFFFFFu,
+                                              2u)
+                      .IsErr()); // full circle < 3 segments rejected
+        W10_CHECK(EnqueueRuntimeRadialCooldown(app, true, Vec2(10.0f, 10.0f), 4.0f, 12.0f, 0.5f, 0xFFFFFFFFu, posInfF)
+                      .IsErr());
+        W10_CHECK(EnqueueRuntimeCubicBezier(app, false, Vec2(negInfF, 0.0f), Vec2(5.0f, 5.0f), Vec2(10.0f, 5.0f),
+                                            Vec2(20.0f, 0.0f), 2.0f, 0xFFFFFFFFu)
+                      .IsErr());
+        const Vec2 nanPt[2] = {Vec2(0.0f, 0.0f), Vec2(nanF, 10.0f)};
+        const Vec2 okPt[2] = {Vec2(0.0f, 0.0f), Vec2(40.0f, 0.0f)};
+        W10_CHECK(EnqueueRuntimeDashedPolyline(app, false, Span<const Vec2>(nanPt, 2u), false, 8.0f, 4.0f, 0.0f, 2.0f,
+                                               0xFFFFFFFFu)
+                      .IsErr());
+        W10_CHECK(EnqueueRuntimeDashedPolyline(app, false, Span<const Vec2>(okPt, 2u), false, 8.0f, 4.0f, posInfF, 2.0f,
+                                               0xFFFFFFFFu)
+                      .IsErr());
+        W10_CHECK(EnqueueRuntimeDashedPolyline(app, false, Span<const Vec2>(okPt, 2u), false, 8.0f, 4.0f, 0.0f, nanF,
+                                               0xFFFFFFFFu)
+                      .IsErr());
+        NineSliceDesc badNs{};
+        badNs.targetRect = Rect2(Vec2(10.0f, 10.0f), Vec2(40.0f, 40.0f));
+        badNs.margins = NineSliceMargins{nanF, 4.0f, 4.0f, 4.0f};
+        W10_CHECK(EnqueueRuntimeNineSlice(app, true, badNs, 0u).IsErr());
+        badNs.margins = NineSliceMargins{-1.0f, 4.0f, 4.0f, 4.0f};
+        W10_CHECK(EnqueueRuntimeNineSlice(app, true, badNs, 0u).IsErr());
+        W10_CHECK(RuntimeProceduralOverlayCount(app) == 0u);
+
+        // Fill 128 -> verify 129th fails on every facade -> Clear -> Refill 128 -> verify bit-identical stats!
+        auto fill128 = [&]() noexcept {
+            for (uint32_t i = 0u; i < 128u; ++i) {
+                const float ox = 8.0f + static_cast<float>(i % 16u) * 36.0f;
+                const float oy = 8.0f + static_cast<float>(i / 16u) * 36.0f;
+                W10_CHECK(EnqueueRuntimeRoundedRectAA(app, (i & 1u) != 0u, Rect2(Vec2(ox, oy), Vec2(24.0f, 20.0f)),
+                                                      4.0f, PackRGBA8(160u, 210u, 255u, 230u))
+                              .IsOk());
+            }
+        };
+
+        fill128();
+        W10_CHECK(RuntimeProceduralOverlayCount(app) == 128u);
+        W10_CHECK(dev.WaitIdle().IsOk());
+        W10_CHECK(app.RenderFrame().IsOk());
+        const PainterStats statsPass1 = QueryRuntimeProceduralOverlayStats(app);
+        W10_CHECK(statsPass1.commandCount == 128u && statsPass1.totalVertices > 0u && statsPass1.totalIndices > 0u);
+
+        // 129th rejected across all 7 facades with OutOfCapacity.
+        W10_CHECK(EnqueueRuntimeRoundedRectAA(app, true, Rect2(Vec2(0.0f, 0.0f), Vec2(10.0f, 10.0f)), 2.0f, 0xFFFFFFFFu)
+                      .Code() == ErrorCode::OutOfCapacity);
+        W10_CHECK(EnqueueRuntimeStrokeRoundedRectAA(app, true, Rect2(Vec2(0.0f, 0.0f), Vec2(10.0f, 10.0f)), 2.0f, 1.0f,
+                                                    0xFFFFFFFFu)
+                      .Code() == ErrorCode::OutOfCapacity);
+        W10_CHECK(EnqueueRuntimeAnnularSector(app, false, Vec2(10.0f, 10.0f), 2.0f, 8.0f, 0.0f, 1.0f, 0xFFFFFFFFu)
+                      .Code() == ErrorCode::OutOfCapacity);
+        W10_CHECK(EnqueueRuntimeRadialCooldown(app, true, Vec2(10.0f, 10.0f), 2.0f, 8.0f, 0.5f, 0xFFFFFFFFu).Code() ==
+                  ErrorCode::OutOfCapacity);
+        W10_CHECK(EnqueueRuntimeCubicBezier(app, false, Vec2(0.0f, 0.0f), Vec2(4.0f, 4.0f), Vec2(8.0f, 4.0f),
+                                            Vec2(12.0f, 0.0f), 2.0f, 0xFFFFFFFFu)
+                      .Code() == ErrorCode::OutOfCapacity);
+        W10_CHECK(EnqueueRuntimeDashedPolyline(app, false, Span<const Vec2>(okPt, 2u), false, 6.0f, 4.0f, 0.0f, 2.0f,
+                                               0xFFFFFFFFu)
+                      .Code() == ErrorCode::OutOfCapacity);
+        NineSliceDesc okNs{};
+        okNs.targetRect = Rect2(Vec2(0.0f, 0.0f), Vec2(24.0f, 24.0f));
+        okNs.margins = NineSliceMargins{4.0f, 4.0f, 4.0f, 4.0f};
+        W10_CHECK(EnqueueRuntimeNineSlice(app, true, okNs, 0u).Code() == ErrorCode::OutOfCapacity);
+        W10_CHECK(RuntimeProceduralOverlayCount(app) == 128u);
+
+        // Clear and refill 128 -> deterministic stats match pass 1!
+        ClearRuntimeProceduralOverlays(app);
+        W10_CHECK(RuntimeProceduralOverlayCount(app) == 0u);
+        fill128();
+        W10_CHECK(dev.WaitIdle().IsOk());
+        W10_CHECK(app.RenderFrame().IsOk());
+        const PainterStats statsPass2 = QueryRuntimeProceduralOverlayStats(app);
+        W10_CHECK(statsPass2.commandCount == statsPass1.commandCount &&
+                  statsPass2.totalVertices == statsPass1.totalVertices &&
+                  statsPass2.totalIndices == statsPass1.totalIndices &&
+                  statsPass2.totalPayloadBytes == statsPass1.totalPayloadBytes);
+
+        W10_CHECK(dev.WaitIdle().IsOk());
+        app.Shutdown();
+        W10_CHECK(dev.WaitIdle().IsOk());
+        devRes.Value().Reset();
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1561,6 +2077,8 @@ int main() {
     TestCore39GeometryCoverageAndClipping(alloc);
     TestCore39DegenerateInputsAndOverlayCapacity(alloc);
     TestCore39GeometryCacheAndSteadyStateAllocations();
+    TestTweenZeroDurationNanInfAndControlGuards(alloc);
+    TestPainter2DNanInfClipAndCapacityBoundary(alloc);
 
     W10_CHECK(heap.ActiveCount() == 0u);
     W10_CHECK(heap.ActiveBytes() == 0u);
@@ -1572,6 +2090,6 @@ int main() {
                 static_cast<unsigned long long>(heap.ActiveBytes()));
         return 1;
     }
-    puts("PASS test_tween_painter_w10 (composed tween + cubic-bezier + yoyo/reverse + Painter2D overlays + CORE-39, 0 leaks)");
+    puts("PASS test_tween_painter_w10 (7/7 suites: composed tween + zero-duration/NaN/Inf/controls + Painter2D overlays/clip/128-129 + CORE-39, 0 leaks)");
     return 0;
 }

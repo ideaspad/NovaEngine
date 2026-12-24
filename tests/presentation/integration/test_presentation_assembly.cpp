@@ -712,6 +712,767 @@ bool TestCommonSubsetCrossModuleParity(AllocatorContext alloc) noexcept {
     return true;
 }
 
+// -----------------------------------------------------------------------------
+// Test 5: MaterialPipelineRegistry Hardening, Atomic Staging, Digest Formatting,
+//         Capacity Exhaustion & App Lifecycle Callbacks
+// -----------------------------------------------------------------------------
+bool TestMaterialRegistryHardeningAndLifecycle(AllocatorContext alloc) noexcept {
+    // 1. LayoutDigest32 hex parse & format round-trip + malformed rejections.
+    const LayoutDigest32 d0 = MakeTestDigest(0x55u);
+    char hexBuf[64]{};
+    CHECK(d0.FormatHex64(Span<char>(hexBuf, 64u)));
+    CHECK(!d0.FormatHex64(Span<char>(hexBuf, 63u)));
+    CHECK(!d0.FormatHex64(Span<char>(nullptr, 64u)));
+    auto parsed = LayoutDigest32::ParseHex64(StringView(hexBuf, 64u));
+    CHECK(parsed.IsOk() && parsed.Value() == d0);
+    CHECK(LayoutDigest32::ParseHex64(StringView(hexBuf, 63u)).IsErr());
+    char badHex[64]{};
+    memcpy(badHex, hexBuf, 64u);
+    badHex[10] = 'g';
+    CHECK(LayoutDigest32::ParseHex64(StringView(badHex, 64u)).IsErr());
+
+    // 2. Uninitialized registry & invalid Initialize config fail closed.
+    MaterialPipelineRegistry uninitReg;
+    const LayoutDigest32 vs1 = MakeTestDigest(21u);
+    const LayoutDigest32 fs1 = MakeTestDigest(22u);
+    const LayoutDigest32 mat1 = MakeTestDigest(23u);
+    const LayoutDigest32 vtx1 = MakeTestDigest(24u);
+
+    MaterialPipelineDesc validDesc{};
+    validDesc.materialSlotId = 1u;
+    validDesc.deviceGeneration = 1u;
+    validDesc.deviceEpoch = 1u;
+    validDesc.pipeline = rhi::RenderPipelineHandle{501u};
+    validDesc.blendMode = render::BlendMode2D::Alpha;
+    validDesc.vsLayoutSha256 = vs1;
+    validDesc.fsLayoutSha256 = fs1;
+    validDesc.materialLayoutSha256 = mat1;
+    validDesc.vertexLayoutSha256 = vtx1;
+    validDesc.materialId = StringView("project.hardened_mat");
+    validDesc.passId = StringView("main");
+
+    CHECK(uninitReg.RegisterOrUpdate(validDesc).IsErr());
+    CHECK(uninitReg.Unregister(1u).IsErr());
+    CHECK(uninitReg.RebindMaterial(1u, 2u, 2u, rhi::RenderPipelineHandle{502u}).IsErr());
+    CHECK(uninitReg.ResolvePipeline(1u, 1u, false).IsErr());
+    CHECK(uninitReg.Find(1u) == nullptr);
+
+    CHECK(uninitReg.Initialize(AllocatorContext{}, 4u).IsErr());
+    CHECK(uninitReg.Initialize(alloc, 0u).IsErr());
+    CHECK(uninitReg.Initialize(alloc, 4097u).IsErr());
+
+    // 3. Field validation, exact 256B constantBytes limit, and capacity exhaustion.
+    MaterialPipelineRegistry reg;
+    CHECK(reg.Initialize(alloc, 2u).IsOk());
+
+    MaterialPipelineDesc bad = validDesc;
+    bad.pipeline = rhi::RenderPipelineHandle{};
+    CHECK(reg.RegisterOrUpdate(bad).IsErr());
+
+    bad = validDesc;
+    bad.materialId = StringView("");
+    CHECK(reg.RegisterOrUpdate(bad).IsErr());
+
+    char longMatId[kMaxMaterialIdBytes + 4u]{};
+    memset(longMatId, 'a', kMaxMaterialIdBytes);
+    bad = validDesc;
+    bad.materialId = StringView(longMatId, kMaxMaterialIdBytes);
+    CHECK(reg.RegisterOrUpdate(bad).IsErr());
+
+    bad = validDesc;
+    bad.passId = StringView("");
+    CHECK(reg.RegisterOrUpdate(bad).IsErr());
+
+    bad = validDesc;
+    bad.vsLayoutSha256 = LayoutDigest32{};
+    CHECK(reg.RegisterOrUpdate(bad).IsErr());
+
+    bad = validDesc;
+    bad.fsLayoutSha256 = LayoutDigest32{};
+    CHECK(reg.RegisterOrUpdate(bad).IsErr());
+
+    bad = validDesc;
+    bad.materialLayoutSha256 = LayoutDigest32{};
+    CHECK(reg.RegisterOrUpdate(bad).IsErr());
+
+    uint8_t exact256[kMaxMaterialConstantBytes]{};
+    for (size_t i = 0u; i < kMaxMaterialConstantBytes; ++i) {
+        exact256[i] = static_cast<uint8_t>(i & 0xFFu);
+    }
+    MaterialPipelineDesc desc1 = validDesc;
+    desc1.constantBytes = Span<const uint8_t>(exact256, kMaxMaterialConstantBytes);
+    CHECK(reg.RegisterOrUpdate(desc1).IsOk());
+    const MaterialPipelineEntry* e1 = reg.Find(1u);
+    CHECK(e1 != nullptr && e1->constantByteCount == kMaxMaterialConstantBytes &&
+          e1->constantBytes[255] == 255u);
+
+    // Register slot 2 to fill capacity=2; slot 3 must fail with OutOfCapacity without corrupting slots 1..2.
+    MaterialPipelineDesc desc2 = validDesc;
+    desc2.materialSlotId = 2u;
+    desc2.pipeline = rhi::RenderPipelineHandle{502u};
+    desc2.materialId = StringView("project.second_mat");
+    CHECK(reg.RegisterOrUpdate(desc2).IsOk());
+
+    MaterialPipelineDesc desc3 = validDesc;
+    desc3.materialSlotId = 3u;
+    desc3.pipeline = rhi::RenderPipelineHandle{503u};
+    desc3.materialId = StringView("project.overflow_mat");
+    auto capErr = reg.RegisterOrUpdate(desc3);
+    CHECK(capErr.IsErr() && capErr.GetError().code == ErrorCode::OutOfCapacity);
+    CHECK(reg.ActiveCount() == 2u);
+    CHECK(reg.Find(1u) != nullptr && reg.Find(2u) != nullptr && reg.Find(3u) == nullptr);
+
+    // ResolvePipeline slot 0 / unregistered / RebindMaterial not-found / Unregister not-found.
+    CHECK(reg.ResolvePipeline(0u, 1u, false).IsErr());
+    CHECK(reg.ResolvePipeline(99u, 1u, false).IsErr());
+    CHECK(reg.RebindMaterial(99u, 2u, 2u, rhi::RenderPipelineHandle{509u}).IsErr());
+    CHECK(reg.RebindMaterial(1u, 2u, 2u, rhi::RenderPipelineHandle{}).IsErr());
+    CHECK(reg.Unregister(99u).IsErr());
+
+    // 4. Atomic StageFrom / CommitStaged (rollback isolation + self/re-stage rejections).
+    CHECK(reg.StageFrom(reg).IsErr());
+    MaterialPipelineRegistry staged;
+    CHECK(staged.StageFrom(reg).IsOk());
+    CHECK(staged.StageFrom(reg).IsErr()); // Already initialized
+    CHECK(staged.Unregister(2u).IsOk());
+    CHECK(reg.Find(2u) != nullptr);       // Active untouched before CommitStaged
+    CHECK(staged.Find(2u) == nullptr);
+    reg.CommitStaged(static_cast<MaterialPipelineRegistry&&>(staged));
+    CHECK(reg.ActiveCount() == 1u && reg.Find(1u) != nullptr && reg.Find(2u) == nullptr);
+    CHECK(!staged.IsInitialized());
+
+    // 5. BindAppMaterialRegistryPair + AppLifecycleCallbacks (onDeviceLost, onDeviceRebound, onShutdown).
+    struct LifecycleProbe {
+        uint32_t lostCount = 0u;
+        uint32_t lastLostGen = 0u;
+        uint32_t reboundCount = 0u;
+        uint32_t lastReboundGen = 0u;
+        uint32_t shutdownCount = 0u;
+    } probe{};
+
+    int appObj = 1;
+    int rendererObj = 2;
+    CHECK(BindAppMaterialRegistry(nullptr, &reg).IsErr());
+    CHECK(BindAppMaterialRegistryPair(nullptr, &rendererObj, reg).IsErr());
+    CHECK(BindAppMaterialRegistryPair(&appObj, &appObj, reg).IsErr());
+    CHECK(BindAppMaterialRegistryPair(&appObj, &rendererObj, uninitReg).IsErr());
+    CHECK(BindAppMaterialRegistryPair(&appObj, &rendererObj, reg).IsOk());
+    CHECK(LookupAppMaterialRegistry(&appObj) == &reg);
+    CHECK(LookupAppMaterialRegistry(&rendererObj) == &reg);
+
+    AppLifecycleCallbacks cbs{};
+    cbs.userData = &probe;
+    cbs.onDeviceLost = [](void* ud, uint32_t oldGen) noexcept {
+        auto* p = static_cast<LifecycleProbe*>(ud);
+        ++p->lostCount;
+        p->lastLostGen = oldGen;
+    };
+    cbs.onDeviceRebound = [](void* ud, uint32_t newGen, rhi::IDevice*) noexcept {
+        auto* p = static_cast<LifecycleProbe*>(ud);
+        ++p->reboundCount;
+        p->lastReboundGen = newGen;
+    };
+    cbs.onShutdown = [](void* ud) noexcept {
+        auto* p = static_cast<LifecycleProbe*>(ud);
+        ++p->shutdownCount;
+    };
+    CHECK(SetAppLifecycleCallbacks(nullptr, cbs).IsErr());
+    CHECK(SetAppLifecycleCallbacks(&appObj, cbs).IsOk());
+
+    InvalidateAppMaterialRegistryGeneration(&appObj, 1u);
+    CHECK(probe.lostCount == 1u && probe.lastLostGen == 1u);
+    CHECK(reg.ActiveCount() == 0u && reg.StaleCount() == 1u);
+
+    NotifyAppDeviceRebound(&appObj, 2u, nullptr);
+    CHECK(probe.reboundCount == 1u && probe.lastReboundGen == 2u);
+
+    UnbindAppMaterialRegistry(&appObj);
+    UnbindAppMaterialRegistry(&rendererObj);
+    CHECK(probe.shutdownCount == 1u);
+    CHECK(LookupAppMaterialRegistry(&appObj) == nullptr);
+    CHECK(LookupAppMaterialRegistry(&rendererObj) == nullptr);
+    return true;
+}
+
+// -----------------------------------------------------------------------------
+// Test 6: Malformed NPAC Rejection Matrix, Spine Profile Guard, All ADR-0020
+//         Retired Animation Fields, 2048/2049 Mixed Batch Cap & ResetWorldTimeline
+// -----------------------------------------------------------------------------
+bool TestNpacMalformedCatalogsProfileAndTimeline(AllocatorContext alloc) noexcept {
+    // 1. Uninitialized session fails closed on every API.
+    {
+        PresentationAssemblySession uninit;
+        PresentationProfileConfig cfg{};
+        CHECK(uninit.ConfigureRuntimeProfile(cfg).IsErr());
+        CHECK(uninit.MountExplicitEmptyCatalog().IsErr());
+        CHECK(uninit.MountCandidateCatalog({}, {}, {}, {}, {}).IsErr());
+        CHECK(uninit.LookupRootByGuidHiLo(1u, 1u).IsErr());
+        CHECK(uninit.SelectEffectExecutionPlan(EffectExecutionMode::Auto, false, true).IsErr());
+        CHECK(uninit.CommitFixedStepBatch(1u, 101u, 1u, {}).IsErr());
+        CHECK(uninit.ConsumePendingPresentationFacts(false) == 0u);
+    }
+
+    // 2. ConfigureRuntimeProfile Spine guard: mount SPN1 -> cannot disable Spine while mounted -> remount non-SPN1 -> ok.
+    PresentationProfileConfig cfg{};
+    cfg.explicitEmptyCatalog = true;
+    cfg.enableSpine = true;
+    PresentationAssemblySession sess;
+    CHECK(sess.Initialize(alloc, cfg).IsOk());
+
+    const uint8_t spn1Body[12] = {'N', 'B', 'L', '1', 'S', 'P', 'N', '1', 1, 2, 3, 4};
+    const TestNpacRecordSpec spnSpec[1] = {
+        {UINT64_C(0x3000000000000001), 0u, 8u, 1u, 1u, spn1Body, 12u, nullptr, 0u},
+    };
+    const uint32_t oneRoot[1] = {0u};
+    Array<uint8_t> catSpn(alloc);
+    Array<uint8_t> paySpn(alloc);
+    CHECK(BuildNpacBinary(alloc, Span<const TestNpacRecordSpec>(spnSpec, 1u), Span<const uint32_t>(oneRoot, 1u),
+                          catSpn, paySpn));
+    CHECK(sess.MountCandidateCatalog(catSpn.AsSpan(), paySpn.AsSpan(), {}, {}, {}).IsOk());
+    CHECK(sess.HasResidentExtensionPools() && sess.ResidentExtensionPoolCount() == 1u);
+    const uint64_t epochWithSpn = sess.ActiveMountEpoch();
+
+    PresentationProfileConfig disableSpineCfg = cfg;
+    disableSpineCfg.enableSpine = false;
+    auto disRes = sess.ConfigureRuntimeProfile(disableSpineCfg);
+    CHECK(disRes.IsErr() && disRes.GetError().code == ErrorCode::IncompatibleContent);
+    CHECK(sess.ActiveProfileConfig().enableSpine);
+
+    // Mount valid 1-record NRG1 catalog -> resident extension pools drop to 0 -> disabling Spine succeeds!
+    const uint8_t okTex[12] = {'N', 'R', 'G', '1', 1, 0, 1, 0, 255, 255, 255, 255};
+    const TestNpacRecordSpec okSpec[1] = {
+        {UINT64_C(0x3000000000000010), 0u, 1u, 1u, 1u, okTex, 12u, nullptr, 0u},
+    };
+    Array<uint8_t> catOk(alloc);
+    Array<uint8_t> payOk(alloc);
+    CHECK(BuildNpacBinary(alloc, Span<const TestNpacRecordSpec>(okSpec, 1u), Span<const uint32_t>(oneRoot, 1u),
+                          catOk, payOk));
+    CHECK(sess.MountCandidateCatalog(catOk.AsSpan(), payOk.AsSpan(), {}, {}, {}).IsOk());
+    CHECK(!sess.HasResidentExtensionPools() && sess.ResidentExtensionPoolCount() == 0u);
+    CHECK(sess.ActiveMountEpoch() == epochWithSpn + 1u);
+    CHECK(sess.ConfigureRuntimeProfile(disableSpineCfg).IsOk());
+    const uint64_t savedEpoch = sess.ActiveMountEpoch();
+    const LayoutDigest32 savedSha = sess.ActiveCatalogSha256();
+
+    // 3. Malformed NPAC rejection matrix (every failure preserves active catalog & epoch!).
+    auto assertMountFailsAndPreserves = [&](Span<const uint8_t> badCat, Span<const uint8_t> badPay) noexcept -> bool {
+        CHECK(sess.MountCandidateCatalog(badCat, badPay, {}, {}, {}).IsErr());
+        CHECK(sess.ActiveMountEpoch() == savedEpoch);
+        CHECK(sess.ActiveCatalogSha256() == savedSha);
+        return true;
+    };
+
+    // 3a. Truncated (<32B), bad magic, non-zero features/reserved, bad minor version.
+    const uint8_t shortBuf[16]{};
+    CHECK(assertMountFailsAndPreserves(Span<const uint8_t>(shortBuf, 16u), {}));
+
+    {
+        Array<uint8_t> mut(alloc);
+        CHECK(mut.Reserve(catOk.Size()));
+        AppendBytes(mut, catOk.Data(), catOk.Size());
+        mut.Data()[0] ^= 0xFFu; // bad magic
+        CHECK(assertMountFailsAndPreserves(mut.AsSpan(), payOk.AsSpan()));
+    }
+    {
+        Array<uint8_t> mut(alloc);
+        CHECK(mut.Reserve(catOk.Size()));
+        AppendBytes(mut, catOk.Data(), catOk.Size());
+        mut.Data()[6] = 1u; // minor != 0
+        CHECK(assertMountFailsAndPreserves(mut.AsSpan(), payOk.AsSpan()));
+    }
+    {
+        Array<uint8_t> mut(alloc);
+        CHECK(mut.Reserve(catOk.Size()));
+        AppendBytes(mut, catOk.Data(), catOk.Size());
+        mut.Data()[8] = 1u; // features != 0
+        CHECK(assertMountFailsAndPreserves(mut.AsSpan(), payOk.AsSpan()));
+    }
+    {
+        Array<uint8_t> mut(alloc);
+        CHECK(mut.Reserve(catOk.Size()));
+        AppendBytes(mut, catOk.Data(), catOk.Size());
+        mut.Data()[24] = 1u; // reserved0 != 0
+        CHECK(assertMountFailsAndPreserves(mut.AsSpan(), payOk.AsSpan()));
+    }
+
+    // 3b. 32B empty catalog with non-empty payload rejected; trailing byte on non-empty payload rejected.
+    {
+        Array<uint8_t> emptyCat(alloc);
+        Array<uint8_t> emptyPay(alloc);
+        CHECK(BuildNpacBinary(alloc, {}, {}, emptyCat, emptyPay));
+        const uint8_t extraByte[1] = {0x42u};
+        CHECK(assertMountFailsAndPreserves(emptyCat.AsSpan(), Span<const uint8_t>(extraByte, 1u)));
+    }
+    {
+        Array<uint8_t> trailPay(alloc);
+        CHECK(trailPay.Reserve(payOk.Size() + 1u));
+        AppendBytes(trailPay, payOk.Data(), payOk.Size());
+        (void)trailPay.TryPushBack(0x00u);
+        CHECK(assertMountFailsAndPreserves(catOk.AsSpan(), trailPay.AsSpan()));
+    }
+
+    // 3c. Duplicate/unsorted (guid, variant), zero GUID, unknown kind, zero sha256.
+    {
+        const TestNpacRecordSpec dupSpecs[2] = {
+            {UINT64_C(0x4000000000000002), 0u, 1u, 1u, 1u, okTex, 12u, nullptr, 0u},
+            {UINT64_C(0x4000000000000001), 0u, 1u, 1u, 1u, okTex, 12u, nullptr, 0u},
+        };
+        const uint32_t twoRoots[2] = {0u, 1u};
+        Array<uint8_t> c(alloc), p(alloc);
+        CHECK(BuildNpacBinary(alloc, Span<const TestNpacRecordSpec>(dupSpecs, 2u), Span<const uint32_t>(twoRoots, 2u),
+                              c, p));
+        auto dupRes = sess.MountCandidateCatalog(c.AsSpan(), p.AsSpan(), {}, {}, {});
+        CHECK(dupRes.IsErr() && dupRes.GetError().code == ErrorCode::DuplicateKey);
+        CHECK(sess.ActiveMountEpoch() == savedEpoch);
+    }
+    {
+        const TestNpacRecordSpec zeroGuidSpec[1] = {
+            {0u, 0u, 1u, 1u, 1u, okTex, 12u, nullptr, 0u},
+        };
+        Array<uint8_t> c(alloc), p(alloc);
+        CHECK(BuildNpacBinary(alloc, Span<const TestNpacRecordSpec>(zeroGuidSpec, 1u),
+                              Span<const uint32_t>(oneRoot, 1u), c, p));
+        CHECK(assertMountFailsAndPreserves(c.AsSpan(), p.AsSpan()));
+    }
+    {
+        const TestNpacRecordSpec badKindSpec[1] = {
+            {UINT64_C(0x4000000000000005), 0u, 9u, 1u, 1u, okTex, 12u, nullptr, 0u},
+        };
+        Array<uint8_t> c(alloc), p(alloc);
+        CHECK(BuildNpacBinary(alloc, Span<const TestNpacRecordSpec>(badKindSpec, 1u),
+                              Span<const uint32_t>(oneRoot, 1u), c, p));
+        CHECK(assertMountFailsAndPreserves(c.AsSpan(), p.AsSpan()));
+    }
+    {
+        Array<uint8_t> mut(alloc);
+        CHECK(mut.Reserve(catOk.Size()));
+        AppendBytes(mut, catOk.Data(), catOk.Size());
+        memset(mut.Data() + kNpacHeaderBytes + 48u, 0, 32u); // zero record sha256
+        CHECK(assertMountFailsAndPreserves(mut.AsSpan(), payOk.AsSpan()));
+    }
+
+    // 3d. Self-loop edge (0 -> 0), unsorted edges ([2, 1]), unreachable record, OOB/duplicate roots.
+    {
+        const uint32_t selfEdge[1] = {0u};
+        const TestNpacRecordSpec selfSpec[1] = {
+            {UINT64_C(0x4000000000000010), 0u, 1u, 1u, 1u, okTex, 12u, selfEdge, 1u},
+        };
+        Array<uint8_t> c(alloc), p(alloc);
+        CHECK(BuildNpacBinary(alloc, Span<const TestNpacRecordSpec>(selfSpec, 1u), Span<const uint32_t>(oneRoot, 1u), c,
+                              p));
+        CHECK(assertMountFailsAndPreserves(c.AsSpan(), p.AsSpan()));
+    }
+    {
+        const uint32_t badOrderEdges[2] = {2u, 1u};
+        const uint8_t matBody[12] = {'N', 'B', 'L', '1', 'M', 'A', 'T', '1', 1, 2, 3, 4};
+        const TestNpacRecordSpec unsortSpecs[3] = {
+            {UINT64_C(0x4000000000000020), 0u, 5u, 1u, 1u, matBody, 12u, badOrderEdges, 2u},
+            {UINT64_C(0x4000000000000021), 0u, 1u, 1u, 1u, okTex, 12u, nullptr, 0u},
+            {UINT64_C(0x4000000000000022), 0u, 1u, 1u, 1u, okTex, 12u, nullptr, 0u},
+        };
+        Array<uint8_t> c(alloc), p(alloc);
+        CHECK(BuildNpacBinary(alloc, Span<const TestNpacRecordSpec>(unsortSpecs, 3u),
+                              Span<const uint32_t>(oneRoot, 1u), c, p));
+        CHECK(assertMountFailsAndPreserves(c.AsSpan(), p.AsSpan()));
+    }
+    {
+        const TestNpacRecordSpec unreachSpecs[2] = {
+            {UINT64_C(0x4000000000000030), 0u, 1u, 1u, 1u, okTex, 12u, nullptr, 0u},
+            {UINT64_C(0x4000000000000031), 0u, 1u, 1u, 1u, okTex, 12u, nullptr, 0u},
+        };
+        Array<uint8_t> c(alloc), p(alloc);
+        CHECK(BuildNpacBinary(alloc, Span<const TestNpacRecordSpec>(unreachSpecs, 2u),
+                              Span<const uint32_t>(oneRoot, 1u), c, p)); // record 1 unreachable
+        CHECK(assertMountFailsAndPreserves(c.AsSpan(), p.AsSpan()));
+
+        const uint32_t dupRoots[2] = {0u, 0u};
+        CHECK(BuildNpacBinary(alloc, Span<const TestNpacRecordSpec>(unreachSpecs, 2u),
+                              Span<const uint32_t>(dupRoots, 2u), c, p));
+        CHECK(assertMountFailsAndPreserves(c.AsSpan(), p.AsSpan()));
+
+        const uint32_t oobRoot[1] = {9u};
+        CHECK(BuildNpacBinary(alloc, Span<const TestNpacRecordSpec>(unreachSpecs, 2u),
+                              Span<const uint32_t>(oobRoot, 1u), c, p));
+        CHECK(assertMountFailsAndPreserves(c.AsSpan(), p.AsSpan()));
+    }
+
+    // 3e. Payload body validation: bad NRG1 dimensions, bad NAT2 magic, bad NBL1 inner magics (NSM1/NPTR/NEF1).
+    {
+        const uint8_t badNrg1Dim[12] = {'N', 'R', 'G', '1', 2, 0, 2, 0, 1, 2, 3, 4}; // 2x2 needs 16B pixels, has 4B
+        const uint8_t badNat2[20] = {'B', 'A', 'D', '2', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        const uint8_t badInner[12] = {'N', 'B', 'L', '1', 'B', 'A', 'D', '!', 0, 0, 0, 0};
+        struct BadBodyCase {
+            uint16_t kind;
+            const uint8_t* body;
+            uint32_t len;
+        };
+        const BadBodyCase cases[] = {
+            {1u, badNrg1Dim, 12u},
+            {2u, badNat2, 20u},
+            {3u, badInner, 12u}, // NSM1
+            {4u, badInner, 12u}, // NPTR
+            {6u, badInner, 12u}, // NEF1
+        };
+        for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+            const TestNpacRecordSpec sp[1] = {
+                {UINT64_C(0x4000000000000100) + i, 0u, cases[i].kind, 1u, 1u, cases[i].body, cases[i].len, nullptr, 0u},
+            };
+            Array<uint8_t> c(alloc), p(alloc);
+            CHECK(BuildNpacBinary(alloc, Span<const TestNpacRecordSpec>(sp, 1u), Span<const uint32_t>(oneRoot, 1u), c,
+                                  p));
+            CHECK(assertMountFailsAndPreserves(c.AsSpan(), p.AsSpan()));
+        }
+    }
+
+    // 4. All 7 ADR-0020 retired animation JSON fields rejected (split tokens preserve source scan cleanliness).
+    CHECK(CheckNoRetiredAnimationFields(StringView("{\"animJson\":\"a\"}")).IsErr());
+    CHECK(CheckNoRetiredAnimationFields(StringView("{\"animationJson\":\"a\"}")).IsErr());
+    CHECK(CheckNoRetiredAnimationFields(StringView("{\"animationClip\":\"a\"}")).IsErr());
+    CHECK(CheckNoRetiredAnimationFields(StringView("{\"animClipJson\":\"a\"}")).IsErr());
+    CHECK(CheckNoRetiredAnimationFields(StringView("{\"nova_" "animation\":1}")).IsErr());
+    CHECK(CheckNoRetiredAnimationFields(StringView("{\"anim" "ClockTick\":1}")).IsErr());
+    CHECK(CheckNoRetiredAnimationFields(StringView("{\"anim" "ConfirmedMarkers\":[]}")).IsErr());
+
+    // 5. Mixed-category 2048/2049 batch cap, zero worldKey, empty step tail seal, declared asset variant, ResetWorldTimeline.
+    CHECK(sess.CommitFixedStepBatch(1u, 0u, 1u, {}).IsErr()); // worldKey == 0 rejected
+    const uint64_t fpBeforeEmpty = sess.HeadlessLogicFingerprint();
+    auto emptyStep = sess.CommitFixedStepBatch(1u, 101u, 1u, {});
+    CHECK(emptyStep.IsOk() && emptyStep.Value().committed);
+    CHECK(sess.HeadlessLogicFingerprint() != fpBeforeEmpty);
+    CHECK(sess.CommittedStepCount() == 1u);
+
+    // Declared asset matches mounted record (0x3000000000000010, variant 0), rejects variant 1.
+    StagedPresentationCommand assetCmd{};
+    assetCmd.kind = StagedCommandKind::Scene;
+    assetCmd.targetWorldKey = 101u;
+    assetCmd.requiresDeclaredAsset = true;
+    assetCmd.assetGuid = AssetGuid64{UINT64_C(0x3000000000000010)};
+    assetCmd.assetVariant = 1u;
+    CHECK(sess.CommitFixedStepBatch(1u, 101u, 2u, Span<const StagedPresentationCommand>(&assetCmd, 1u)).IsErr());
+    assetCmd.assetVariant = 0u;
+    CHECK(sess.CommitFixedStepBatch(1u, 101u, 2u, Span<const StagedPresentationCommand>(&assetCmd, 1u)).IsOk());
+
+    // Exact 2048 mixed batch: 1024 Scene + 256 Ui + 64 Vfx + 704 Camera = 2048 OK; +1 Camera = 2049 rejected!
+    Array<StagedPresentationCommand> mixed(alloc);
+    CHECK(mixed.Reserve(kV17MaxTotalEncodedOps + 1u));
+    auto pushMany = [&](StagedCommandKind k, uint32_t n) noexcept {
+        for (uint32_t i = 0u; i < n; ++i) {
+            StagedPresentationCommand c{};
+            c.kind = k;
+            c.targetWorldKey = 101u;
+            c.localSlot = i;
+            c.payloadHash32 = i + 1u;
+            (void)mixed.TryPushBack(c);
+        }
+    };
+    pushMany(StagedCommandKind::Scene, kV17MaxSceneOps);
+    pushMany(StagedCommandKind::Ui, kV17MaxUiOps);
+    pushMany(StagedCommandKind::Vfx, kV17MaxVfxOps);
+    pushMany(StagedCommandKind::Camera, kV17MaxTotalEncodedOps - kV17MaxSceneOps - kV17MaxUiOps - kV17MaxVfxOps);
+    CHECK(mixed.Size() == kV17MaxTotalEncodedOps);
+    auto ok2048 = sess.CommitFixedStepBatch(1u, 101u, 3u, mixed.AsSpan());
+    CHECK(ok2048.IsOk() && ok2048.Value().acceptedSceneOps == 1024u && ok2048.Value().acceptedUiOps == 256u &&
+          ok2048.Value().acceptedVfxOps == 64u && ok2048.Value().acceptedCameraOps == 704u);
+
+    const uint64_t fpAt2048 = sess.HeadlessLogicFingerprint();
+    const uint64_t stepsAt2048 = sess.CommittedStepCount();
+    StagedPresentationCommand extraCam{};
+    extraCam.kind = StagedCommandKind::Camera;
+    extraCam.targetWorldKey = 101u;
+    (void)mixed.TryPushBack(extraCam);
+    auto over2049 = sess.CommitFixedStepBatch(1u, 101u, 4u, mixed.AsSpan());
+    CHECK(over2049.IsErr() && over2049.GetError().code == ErrorCode::OutOfCapacity);
+    CHECK(over2049.GetError().position == kV17MaxTotalEncodedOps);
+    CHECK(sess.HeadlessLogicFingerprint() == fpAt2048 && sess.CommittedStepCount() == stepsAt2048);
+
+    // ResetWorldTimeline preserves catalog & fingerprint while resetting tick monotonicity for the new world.
+    sess.ResetWorldTimeline();
+    CHECK(sess.ActiveMountEpoch() == savedEpoch && sess.ActiveCatalogSha256() == savedSha);
+    CHECK(sess.HeadlessLogicFingerprint() == fpAt2048 && sess.CommittedStepCount() == stepsAt2048);
+    CHECK(sess.LastCommittedTick() == 0u);
+    CHECK(sess.CommitFixedStepBatch(1u, 202u, 1u, {}).IsOk());
+    CHECK(sess.LastCommittedTick() == 1u);
+    return true;
+}
+
+// -----------------------------------------------------------------------------
+// Test 7: P24 Enhanced Routing, Capability Anti-Spoofing, Quality Tier Budget,
+//         Compute->Draw Consumption Evidence & 7-Stage Divergence Coverage
+// -----------------------------------------------------------------------------
+bool TestP24EnhancedRoutingQualityBudgetAndComputeEvidence(AllocatorContext alloc) noexcept {
+    // 1. Capability anti-spoofing validation.
+    EnhancedRoutingCapabilities validVkCaps{};
+    validVkCaps.backendSupportsCompute = true;
+    validVkCaps.hasComputeAndStorage = true;
+    validVkCaps.hasVertexStorageRead = true;
+    validVkCaps.computePipelinesVerified = true;
+    validVkCaps.hasAsyncCompletionReceipt = true;
+    validVkCaps.supportsSingleDrawIndexedIndirect = true;
+    validVkCaps.hasAnalyticGpu = true;
+    validVkCaps.analyticPipelinesVerified = true;
+    validVkCaps.spineBridgeAvailable = true;
+    validVkCaps.officialSpineVendorAdmitted = true;
+    validVkCaps.spineMajor = 4u;
+    validVkCaps.spineMinor = 2u;
+    validVkCaps.backend = rhi::BackendType::Vulkan;
+    validVkCaps.graphicsProfile = rhi::GraphicsProfile::AndroidVulkan;
+    CHECK(ValidateEnhancedRoutingCapabilities(validVkCaps).IsOk());
+
+    {
+        EnhancedRoutingCapabilities spoofWeb = validVkCaps;
+        spoofWeb.backend = rhi::BackendType::WebGL2;
+        spoofWeb.graphicsProfile = rhi::GraphicsProfile::WebWebGL2;
+        CHECK(ValidateEnhancedRoutingCapabilities(spoofWeb).IsErr());
+    }
+    {
+        EnhancedRoutingCapabilities spoofMismatch = validVkCaps;
+        spoofMismatch.backend = rhi::BackendType::D3D12;
+        spoofMismatch.graphicsProfile = rhi::GraphicsProfile::AndroidVulkan;
+        CHECK(ValidateEnhancedRoutingCapabilities(spoofMismatch).IsErr());
+    }
+    {
+        EnhancedRoutingCapabilities spoofVerified = validVkCaps;
+        spoofVerified.hasVertexStorageRead = false;
+        CHECK(ValidateEnhancedRoutingCapabilities(spoofVerified).IsErr());
+    }
+    {
+        EnhancedRoutingCapabilities spoofIndirect = validVkCaps;
+        spoofIndirect.hasComputeAndStorage = false;
+        spoofIndirect.computePipelinesVerified = false;
+        CHECK(ValidateEnhancedRoutingCapabilities(spoofIndirect).IsErr());
+    }
+    {
+        EnhancedRoutingCapabilities spoofSpine = validVkCaps;
+        spoofSpine.spineMinor = 1u; // officialSpineVendorAdmitted requires 4.2
+        CHECK(ValidateEnhancedRoutingCapabilities(spoofSpine).IsErr());
+    }
+
+    // 2. EvaluateEnhancedEffectRouting across Auto / CpuOnly / ForceGpu, Spine gates, and fallback assets.
+    PresentationProfileConfig cfg{};
+    cfg.explicitEmptyCatalog = true;
+    cfg.enableCompute = true;
+    cfg.enableSpine = true;
+    PresentationAssemblySession sess;
+    CHECK(sess.Initialize(alloc, cfg).IsOk());
+
+    EnhancedGroupRoutingInput twoGroups[2]{};
+    twoGroups[0].groupId = 10u;
+    twoGroups[0].analyticEligible = true;
+    twoGroups[0].hasAnalyticVariant = true;
+    twoGroups[0].hasComputeVariant = false;
+    twoGroups[0].hasCpuEquivalent = true;
+
+    twoGroups[1].groupId = 20u;
+    twoGroups[1].analyticEligible = false;
+    twoGroups[1].requiresStatefulOrCascade = true;
+    twoGroups[1].hasComputeVariant = true;
+    twoGroups[1].hasCpuEquivalent = true;
+
+    EnhancedEffectRoutingRequest req{};
+    req.assetGuid = AssetGuid64{UINT64_C(0xAB00000000000001)};
+    req.requestedMode = EffectExecutionMode::Auto;
+    req.groups = Span<const EnhancedGroupRoutingInput>(twoGroups, 2u);
+
+    // Invalid requests fail closed.
+    {
+        EnhancedEffectRoutingRequest badReq = req;
+        badReq.assetGuid = AssetGuid64{0u};
+        CHECK(sess.EvaluateEnhancedEffectRouting(badReq, validVkCaps).IsErr());
+        badReq = req;
+        badReq.groups = {};
+        CHECK(sess.EvaluateEnhancedEffectRouting(badReq, validVkCaps).IsErr());
+        badReq = req;
+        badReq.requestedMode = static_cast<EffectExecutionMode>(99u);
+        CHECK(sess.EvaluateEnhancedEffectRouting(badReq, validVkCaps).IsErr());
+
+        EnhancedRoutingCapabilities lostCaps = validVkCaps;
+        lostCaps.deviceLost = true;
+        auto lostRes = sess.EvaluateEnhancedEffectRouting(req, lostCaps);
+        CHECK(lostRes.IsErr() && lostRes.GetError().code == ErrorCode::DeviceLost);
+    }
+
+    // Valid Vulkan compute: group 0 -> AnalyticGpu, group 1 -> ComputeGpu (SingleIndexedIndirect).
+    auto okInd = sess.EvaluateEnhancedEffectRouting(req, validVkCaps);
+    CHECK(okInd.IsOk() && okInd.Value().accepted && okInd.Value().anyGroupExecutedCompute);
+    CHECK(!okInd.Value().liveComputeHardwareVerified); // Never spoofed without hardware evidence
+    CHECK(okInd.Value().groupCount == 2u);
+    CHECK(okInd.Value().groupDecisions[0].selectedPlan == EffectResolvedPlan::AnalyticGpu);
+    CHECK(okInd.Value().groupDecisions[1].selectedPlan == EffectResolvedPlan::ComputeGpu);
+    CHECK(okInd.Value().groupDecisions[1].drawMode == EnhancedComputeDrawMode::SingleIndexedIndirect);
+
+    // Without SingleDrawIndexedIndirect -> ComputeGpu falls back to DirectInstanced.
+    EnhancedRoutingCapabilities directCaps = validVkCaps;
+    directCaps.supportsSingleDrawIndexedIndirect = false;
+    auto okDir = sess.EvaluateEnhancedEffectRouting(req, directCaps);
+    CHECK(okDir.IsOk() && okDir.Value().groupDecisions[1].drawMode == EnhancedComputeDrawMode::DirectInstanced);
+
+    // Missing async receipt excludes Compute -> Auto falls back to CPU, ForceGpu rejects unless GPU fallback asset exists.
+    EnhancedRoutingCapabilities noReceiptCaps = validVkCaps;
+    noReceiptCaps.hasAsyncCompletionReceipt = false;
+    auto autoFb = sess.EvaluateEnhancedEffectRouting(req, noReceiptCaps);
+    CHECK(autoFb.IsOk() && !autoFb.Value().anyGroupExecutedCompute);
+    CHECK(autoFb.Value().groupDecisions[1].selectedPlan == EffectResolvedPlan::CpuReference);
+    CHECK(autoFb.Value().groupDecisions[1].fellBackToCpu);
+    CHECK(autoFb.Value().groupDecisions[1].computeExclusion == EnhancedRoutingRejectReason::MissingAsyncReceipt);
+
+    EnhancedEffectRoutingRequest forceReq = req;
+    forceReq.requestedMode = EffectExecutionMode::ForceGpu;
+    CHECK(sess.EvaluateEnhancedEffectRouting(forceReq, noReceiptCaps).IsErr());
+
+    // ForceGpu rejects CPU-only fallback asset, accepts AnalyticGpu fallback asset!
+    forceReq.allowFallbackSwitch = true;
+    forceReq.explicitFallbackAssetGuid = AssetGuid64{UINT64_C(0xAB000000000000FF)};
+    forceReq.fallbackSupportsCpu = true;
+    forceReq.fallbackSupportsAnalyticGpu = false;
+    CHECK(sess.EvaluateEnhancedEffectRouting(forceReq, noReceiptCaps).IsErr());
+    forceReq.fallbackSupportsAnalyticGpu = true;
+    auto forceFbOk = sess.EvaluateEnhancedEffectRouting(forceReq, noReceiptCaps);
+    CHECK(forceFbOk.IsOk() && forceFbOk.Value().usedFallbackAsset &&
+          forceFbOk.Value().activeAssetGuid == forceReq.explicitFallbackAssetGuid &&
+          forceFbOk.Value().groupDecisions[0].selectedPlan == EffectResolvedPlan::AnalyticGpu);
+
+    // Spine gates: version mismatch, missing official vendor, missing atlas pages.
+    EnhancedEffectRoutingRequest spineReq = req;
+    spineReq.requiresSpine = true;
+    spineReq.requireOfficialSpineVendor = true;
+    CHECK(sess.EvaluateEnhancedEffectRouting(spineReq, validVkCaps).IsOk());
+    spineReq.spinePagesReady = false;
+    auto missPages = sess.EvaluateEnhancedEffectRouting(spineReq, validVkCaps);
+    CHECK(missPages.IsErr() && missPages.GetError().code == ErrorCode::MissingDependency);
+    spineReq.spinePagesReady = true;
+    EnhancedRoutingCapabilities mockSpineCaps = validVkCaps;
+    mockSpineCaps.officialSpineVendorAdmitted = false;
+    CHECK(sess.EvaluateEnhancedEffectRouting(spineReq, mockSpineCaps).IsErr());
+    mockSpineCaps.spineMinor = 1u;
+    auto verMismatch = sess.EvaluateEnhancedEffectRouting(spineReq, mockSpineCaps);
+    CHECK(verMismatch.IsErr() && verMismatch.GetError().code == ErrorCode::VersionMismatch);
+
+    // 3. QualityTierEffectBudget scaling + critical visibility floor + invalid rejections.
+    auto qMin = ComputeQualityTierEffectBudget(PresentationQualityTier::Minimal, 100u, 1u, false,
+                                               EffectResolvedPlan::ComputeGpu,
+                                               EnhancedComputeDrawMode::DirectInstanced);
+    CHECK(qMin.IsOk() && qMin.Value().scaledMaxParticles == 25u && qMin.Value().scaledBurstCount == 0u &&
+          (qMin.Value().estimatedStateBytes % 256u) == 0u);
+    auto qMinCrit = ComputeQualityTierEffectBudget(PresentationQualityTier::Minimal, 100u, 1u, true,
+                                                   EffectResolvedPlan::ComputeGpu);
+    CHECK(qMinCrit.IsOk() && qMinCrit.Value().scaledBurstCount == 1u);
+    auto qLow = ComputeQualityTierEffectBudget(PresentationQualityTier::Low, 100u, 40u, false,
+                                               EffectResolvedPlan::AnalyticGpu);
+    auto qMed = ComputeQualityTierEffectBudget(PresentationQualityTier::Medium, 100u, 40u, false,
+                                               EffectResolvedPlan::AnalyticGpu);
+    auto qHigh = ComputeQualityTierEffectBudget(PresentationQualityTier::High, 100u, 40u, false,
+                                                EffectResolvedPlan::AnalyticGpu);
+    CHECK(qLow.IsOk() && qLow.Value().scaledMaxParticles == 50u && qLow.Value().scaledBurstCount == 20u);
+    CHECK(qMed.IsOk() && qMed.Value().scaledMaxParticles == 75u && qMed.Value().scaledBurstCount == 30u);
+    CHECK(qHigh.IsOk() && qHigh.Value().scaledMaxParticles == 100u && qHigh.Value().scaledBurstCount == 40u);
+    CHECK(ComputeQualityTierEffectBudget(PresentationQualityTier::High, 0u, 10u, false,
+                                         EffectResolvedPlan::CpuReference)
+              .IsErr());
+    CHECK(ComputeQualityTierEffectBudget(PresentationQualityTier::High, 100u, 10u, false,
+                                         EffectResolvedPlan::Rejected)
+              .IsErr());
+    CHECK(ComputeQualityTierEffectBudget(static_cast<PresentationQualityTier>(9u), 100u, 10u, false,
+                                         EffectResolvedPlan::CpuReference)
+              .IsErr());
+
+    // 4. ValidateComputeDrawConsumptionEvidence positive + anti-spoofing rejections.
+    ComputeDrawConsumptionEvidence ev{};
+    ev.declaredBackend = rhi::BackendType::D3D12;
+    ev.actualBackend = rhi::BackendType::D3D12;
+    ev.claimedPlan = EffectResolvedPlan::ComputeGpu;
+    ev.actualPlan = EffectResolvedPlan::ComputeGpu;
+    ev.drawMode = EnhancedComputeDrawMode::DirectInstanced;
+    ev.computeDispatchCount = 1u;
+    ev.directDrawCount = 1u;
+    ev.storageBarrierVerified = true;
+    ev.drawConsumesWrittenStatePage = true;
+    ev.cpuSyncReadbackDriven = false;
+    ev.renderedPixelHash = UINT64_C(0x123456789ABCDEF0);
+    ev.deviceGeneration = 1u;
+    CHECK(ValidateComputeDrawConsumptionEvidence(ev).IsOk());
+
+    {
+        ComputeDrawConsumptionEvidence evInd = ev;
+        evInd.declaredBackend = rhi::BackendType::Vulkan;
+        evInd.actualBackend = rhi::BackendType::Vulkan;
+        evInd.drawMode = EnhancedComputeDrawMode::SingleIndexedIndirect;
+        evInd.directDrawCount = 0u;
+        evInd.indirectArgsVerified = true;
+        evInd.indirectDrawCount = 1u;
+        CHECK(ValidateComputeDrawConsumptionEvidence(evInd).IsOk());
+        evInd.indirectArgsVerified = false;
+        CHECK(ValidateComputeDrawConsumptionEvidence(evInd).IsErr());
+    }
+    {
+        ComputeDrawConsumptionEvidence bad = ev;
+        bad.actualBackend = rhi::BackendType::Vulkan; // silent backend switch
+        CHECK(ValidateComputeDrawConsumptionEvidence(bad).IsErr());
+    }
+    {
+        ComputeDrawConsumptionEvidence bad = ev;
+        bad.actualPlan = EffectResolvedPlan::CpuReference; // CPU spoofing Compute
+        CHECK(ValidateComputeDrawConsumptionEvidence(bad).IsErr());
+    }
+    {
+        ComputeDrawConsumptionEvidence bad = ev;
+        bad.declaredBackend = rhi::BackendType::WebGL2;
+        bad.actualBackend = rhi::BackendType::WebGL2; // non-compute backend
+        CHECK(ValidateComputeDrawConsumptionEvidence(bad).IsErr());
+    }
+    {
+        ComputeDrawConsumptionEvidence bad = ev;
+        bad.computeDispatchCount = 0u;
+        CHECK(ValidateComputeDrawConsumptionEvidence(bad).IsErr());
+    }
+    {
+        ComputeDrawConsumptionEvidence bad = ev;
+        bad.storageBarrierVerified = false;
+        CHECK(ValidateComputeDrawConsumptionEvidence(bad).IsErr());
+    }
+    {
+        ComputeDrawConsumptionEvidence bad = ev;
+        bad.drawConsumesWrittenStatePage = false;
+        CHECK(ValidateComputeDrawConsumptionEvidence(bad).IsErr());
+    }
+    {
+        ComputeDrawConsumptionEvidence bad = ev;
+        bad.cpuSyncReadbackDriven = true;
+        CHECK(ValidateComputeDrawConsumptionEvidence(bad).IsErr());
+    }
+    {
+        ComputeDrawConsumptionEvidence bad = ev;
+        bad.deviceGeneration = 0u;
+        CHECK(ValidateComputeDrawConsumptionEvidence(bad).IsErr());
+    }
+    {
+        ComputeDrawConsumptionEvidence bad = ev;
+        bad.directDrawCount = 0u;
+        CHECK(ValidateComputeDrawConsumptionEvidence(bad).IsErr());
+    }
+    {
+        ComputeDrawConsumptionEvidence bad = ev;
+        bad.drawMode = EnhancedComputeDrawMode::None;
+        CHECK(ValidateComputeDrawConsumptionEvidence(bad).IsErr());
+    }
+    {
+        ComputeDrawConsumptionEvidence bad = ev;
+        bad.renderedPixelHash = 0u;
+        CHECK(ValidateComputeDrawConsumptionEvidence(bad).IsErr());
+    }
+
+    // 5. CompareStageDigests: equal -> no divergence; mismatch at each stage 1..7 detected accurately.
+    const FixedArray<uint64_t, 7> baseDigests{{10u, 20u, 30u, 40u, 50u, 60u, 70u}};
+    CHECK(!CompareStageDigests(baseDigests, baseDigests).HasDivergence());
+    for (size_t s = 0u; s < 7u; ++s) {
+        FixedArray<uint64_t, 7> mut = baseDigests;
+        mut[s] ^= UINT64_C(0xFF);
+        const FirstDivergenceReport r = CompareStageDigests(baseDigests, mut);
+        CHECK(r.HasDivergence() && static_cast<size_t>(r.stage) == s + 1u &&
+              r.expectedDigest == baseDigests[s] && r.actualDigest == mut[s]);
+    }
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -729,6 +1490,15 @@ int main() {
     if (!TestCommonSubsetCrossModuleParity(alloc)) {
         return 4;
     }
+    if (!TestMaterialRegistryHardeningAndLifecycle(alloc)) {
+        return 6;
+    }
+    if (!TestNpacMalformedCatalogsProfileAndTimeline(alloc)) {
+        return 7;
+    }
+    if (!TestP24EnhancedRoutingQualityBudgetAndComputeEvidence(alloc)) {
+        return 8;
+    }
     if (heapAlloc.ActiveBytes() != 0u || heapAlloc.ActiveCount() != 0u ||
         heapAlloc.InvalidDeallocationCount() != 0u || heapAlloc.CrossContextDeallocationCount() != 0u) {
         printf("FAIL leak check: activeBytes=%llu activeCount=%llu invalid=%llu cross=%llu\n",
@@ -738,6 +1508,7 @@ int main() {
                static_cast<unsigned long long>(heapAlloc.CrossContextDeallocationCount()));
         return 5;
     }
-    printf("PASS nova_p23_assembly_tests (TD-019, V00, V17, P01+P05+P07+P10+P21+P22 parity, zero-leak)\n");
+    printf("PASS nova_p23_assembly_tests (7/7 suites: TD-019, V00, V17, P01+P05+P07+P10+P21+P22 parity, "
+           "MaterialRegistry hardening, NPAC malformed/timeline, P24 routing/budget/compute evidence, zero-leak)\n");
     return 0;
 }
