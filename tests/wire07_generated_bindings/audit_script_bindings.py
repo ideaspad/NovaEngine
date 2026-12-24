@@ -32,7 +32,10 @@ sys.dont_write_bytecode = True
 
 import argparse
 import json
+import math
+import os
 import re
+import stat
 import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -40,6 +43,18 @@ from typing import Any
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_REPO = HERE.parents[1]
+MAX_SOURCE_BYTES = 32 * 1024 * 1024
+MAX_JSON_BYTES = 32 * 1024 * 1024
+_SEVERITY_RANK = {"P0": 0, "P1": 1, "P2": 2}
+_CATEGORY_PREFIX = {
+    "WIDTH_TRUNCATION": "W",
+    "LAYOUT_MISMATCH": "L",
+    "OPTIONAL_AMBIGUITY": "O",
+    "ERROR_CODE_GAP": "E",
+    "MISSING_API": "M",
+    "BRIDGE_PARITY_DRIFT": "P",
+    "GENERATOR_GAP": "G",
+}
 
 
 @dataclass(frozen=True)
@@ -69,6 +84,227 @@ class CoverageRow:
     notes: str
 
 
+def _has_surrogate(text: str) -> bool:
+    return any(0xD800 <= ord(ch) <= 0xDFFF for ch in text)
+
+
+def _check_json_string(text: str) -> str:
+    if "\x00" in text:
+        raise ValueError("NUL byte is not allowed in JSON string")
+    if _has_surrogate(text):
+        raise ValueError("lone UTF-16 surrogate is not allowed in JSON string")
+    return text
+
+
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        _check_json_string(key)
+        if key in out:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        out[key] = value
+    return out
+
+
+def decode_strict_json(raw: bytes, *, max_bytes: int = MAX_JSON_BYTES, what: str = "JSON") -> Any:
+    if not isinstance(raw, (bytes, bytearray)):
+        raise ValueError(f"{what}: expected raw bytes")
+    if len(raw) > max_bytes:
+        raise ValueError(f"{what}: payload exceeds {max_bytes} byte limit")
+    if b"\x00" in raw:
+        raise ValueError(f"{what}: NUL byte is not allowed")
+    try:
+        text = raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{what}: invalid UTF-8: {exc}") from exc
+    if text.startswith("\ufeff"):
+        raise ValueError(f"{what}: UTF-8 BOM is not allowed in strict JSON")
+    if "\x00" in text:
+        raise ValueError(f"{what}: NUL byte is not allowed")
+
+    def reject_constant(token: str) -> Any:
+        raise ValueError(f"{what}: non-standard JSON constant {token!r} is not allowed")
+
+    def strict_float(token: str) -> float:
+        val = float(token)
+        if not math.isfinite(val):
+            raise ValueError(f"{what}: non-finite JSON number {token!r} is not allowed")
+        return val
+
+    try:
+        parsed = json.loads(
+            text,
+            object_pairs_hook=_unique_object,
+            parse_constant=reject_constant,
+            parse_float=strict_float,
+        )
+    except (json.JSONDecodeError, RecursionError) as exc:
+        raise ValueError(f"{what}: invalid JSON: {exc}") from exc
+
+    stack: list[Any] = [parsed]
+    while stack:
+        current = stack.pop()
+        if type(current) is str:
+            _check_json_string(current)
+        elif type(current) is dict:
+            for k, v in current.items():
+                _check_json_string(k)
+                stack.append(v)
+        elif type(current) is list:
+            stack.extend(current)
+    return parsed
+
+
+def _is_reparse_point(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    if hasattr(path, "is_junction") and path.is_junction():
+        return True
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(getattr(st, "st_file_attributes", 0) & reparse_flag)
+
+
+def _validate_path_syntax(raw_path: str | Path, *, what: str) -> Path:
+    if not isinstance(raw_path, (str, Path)):
+        raise ValueError(f"{what}: expected path string or Path")
+    text = str(raw_path)
+    if not text or not text.strip():
+        raise ValueError(f"{what}: path must be non-empty")
+    if "\x00" in text:
+        raise ValueError(f"{what}: NUL byte is not allowed in path")
+    if any(ord(ch) < 32 or ord(ch) == 127 or 0xD800 <= ord(ch) <= 0xDFFF for ch in text):
+        raise ValueError(f"{what}: control or surrogate character is not allowed in path")
+    path = Path(text)
+    if ".." in path.parts:
+        raise ValueError(f"{what}: path traversal ('..') is not allowed")
+    non_drive = path.parts[1:] if path.drive else path.parts
+    if any(":" in part for part in non_drive):
+        raise ValueError(f"{what}: alternate data stream or invalid colon in path")
+    return path
+
+
+def _reject_reparse_chain(path: Path, *, what: str) -> None:
+    if _is_reparse_point(path):
+        raise ValueError(f"{what}: symlink or NTFS junction is not allowed: {path}")
+    if path.is_absolute():
+        anchor = Path(path.anchor) if path.anchor else None
+        for ancestor in path.parents:
+            if anchor is not None and ancestor == anchor:
+                break
+            if sys.platform == "darwin" and str(ancestor) in ("/var", "/tmp", "/etc"):
+                continue
+            if _is_reparse_point(ancestor):
+                raise ValueError(f"{what}: symlink or NTFS junction in ancestor path: {ancestor}")
+    else:
+        for idx in range(1, len(path.parts)):
+            prefix = Path(*path.parts[:idx])
+            if str(prefix) == ".":
+                continue
+            if _is_reparse_point(prefix):
+                raise ValueError(f"{what}: symlink or NTFS junction in ancestor path: {prefix}")
+        cwd = Path.cwd()
+        anchor = Path(cwd.anchor) if cwd.anchor else None
+        for ancestor in (cwd, *cwd.parents):
+            if anchor is not None and ancestor == anchor:
+                break
+            if sys.platform == "darwin" and str(ancestor) in ("/var", "/tmp", "/etc"):
+                continue
+            if _is_reparse_point(ancestor):
+                raise ValueError(f"{what}: symlink or NTFS junction in cwd ancestor: {ancestor}")
+
+
+def _safe_existing_dir(raw_path: str | Path, *, what: str) -> Path:
+    path = _validate_path_syntax(raw_path, what=what)
+    _reject_reparse_chain(path, what=what)
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        raise ValueError(f"{what}: cannot access directory '{path}': {exc}") from exc
+    if not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"{what}: expected a directory: {path}")
+    return path
+
+
+def _safe_existing_file(raw_path: str | Path, *, what: str) -> Path:
+    path = _validate_path_syntax(raw_path, what=what)
+    _reject_reparse_chain(path, what=what)
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        raise ValueError(f"{what}: cannot access file '{path}': {exc}") from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"{what}: expected a regular file: {path}")
+    return path
+
+
+def _safe_output_file(raw_path: str | Path, *, what: str) -> Path:
+    path = _validate_path_syntax(raw_path, what=what)
+    _reject_reparse_chain(path, what=what)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return path
+    except OSError as exc:
+        raise ValueError(f"{what}: cannot inspect output path '{path}': {exc}") from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"{what}: output path exists and is not a regular file: {path}")
+    return path
+
+
+def _read_safe_bytes(raw_path: str | Path, *, max_bytes: int, what: str) -> bytes:
+    path = _safe_existing_file(raw_path, what=what)
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ValueError(f"{what}: failed to open '{path}': {exc}") from exc
+    try:
+        stream = os.fdopen(fd, "rb")
+    except Exception:
+        os.close(fd)
+        raise
+    with stream:
+        st = os.fstat(stream.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{what}: expected a regular file: {path}")
+        if st.st_size > max_bytes:
+            raise ValueError(f"{what}: file exceeds {max_bytes} byte limit")
+        data = stream.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ValueError(f"{what}: file exceeds {max_bytes} byte limit")
+        return data
+
+
+def load_strict_json(raw_path: str | Path, *, max_bytes: int = MAX_JSON_BYTES, what: str = "JSON") -> Any:
+    raw = _read_safe_bytes(raw_path, max_bytes=max_bytes, what=what)
+    return decode_strict_json(raw, max_bytes=max_bytes, what=what)
+
+
+def _atomic_write_text(dest: Path, text: str, *, what: str) -> None:
+    safe_dest = _safe_output_file(dest, what=what)
+    parent = safe_dest.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    _reject_reparse_chain(safe_dest, what=what)
+    data = text.encode("utf-8", errors="strict")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{safe_dest.name}.tmp_", dir=str(parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+        os.replace(tmp_path, safe_dest)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def _line_of_offset(text: str, offset: int) -> int:
     return text.count("\n", 0, offset) + 1
 
@@ -79,17 +315,57 @@ def _find_line(text: str, pattern: str, flags: int = 0) -> int | None:
 
 
 def _read_text(repo: Path, rel: str) -> str:
-    p = repo / rel
-    if not p.is_file():
+    if not isinstance(rel, str) or not rel or "\x00" in rel or "\\" in rel or ":" in rel:
+        raise ValueError(f"invalid relative repo path: {rel!r}")
+    if any(ord(ch) < 32 or ord(ch) == 127 or 0xD800 <= ord(ch) <= 0xDFFF for ch in rel):
+        raise ValueError(f"control or surrogate character in relative repo path: {rel!r}")
+    rel_path = Path(rel)
+    if rel_path.is_absolute() or ".." in rel_path.parts:
+        raise ValueError(f"relative repo path escapes root: {rel!r}")
+
+    cur = repo
+    for part in rel_path.parts[:-1]:
+        cur = cur / part
+        if _is_reparse_point(cur):
+            raise ValueError(f"symlink or NTFS junction in repo subpath: {cur}")
+        if not cur.exists():
+            return ""
+        try:
+            st_dir = os.lstat(cur)
+        except OSError as exc:
+            raise ValueError(f"cannot inspect repo subpath '{cur}': {exc}") from exc
+        if not stat.S_ISDIR(st_dir.st_mode):
+            raise ValueError(f"expected directory in repo subpath: {cur}")
+
+    p = cur / rel_path.parts[-1]
+    if _is_reparse_point(p):
+        raise ValueError(f"symlink or NTFS junction not allowed for audited source: {p}")
+    try:
+        st = os.lstat(p)
+    except FileNotFoundError:
         return ""
-    return p.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        raise ValueError(f"cannot inspect audited source '{p}': {exc}") from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"audited source is not a regular file: {p}")
+
+    resolved_repo = repo.resolve()
+    resolved_target = p.resolve()
+    if not resolved_target.is_relative_to(resolved_repo):
+        raise ValueError(f"audited source escapes repository root: {p}")
+
+    raw = _read_safe_bytes(p, max_bytes=MAX_SOURCE_BYTES, what=f"source {rel}")
+    if b"\x00" in raw:
+        raise ValueError(f"NUL byte is not allowed in source file: {rel}")
+    return raw.decode("utf-8", errors="replace")
 
 
 def parse_cpp_enum_values(text: str, enum_name: str) -> list[tuple[str, int]]:
     m = re.search(rf"enum\s+class\s+{re.escape(enum_name)}\b[^{{]*\{{(.*?)\}};", text, re.S)
     if m is None:
         return []
-    body = re.sub(r"//[^\n]*", "", m.group(1))
+    body = re.sub(r"/\*.*?\*/", "", m.group(1), flags=re.S)
+    body = re.sub(r"//[^\n]*", "", body)
     out: list[tuple[str, int]] = []
     next_val = 0
     for raw in body.split(","):
@@ -99,7 +375,10 @@ def parse_cpp_enum_values(text: str, enum_name: str) -> list[tuple[str, int]]:
         if "=" in item:
             name, expr = [x.strip() for x in item.split("=", 1)]
             expr_clean = re.sub(r"[uUlL]+$", "", expr)
-            val = int(expr_clean, 0)
+            try:
+                val = int(expr_clean, 0)
+            except ValueError:
+                continue
             next_val = val + 1
             out.append((name, val))
         else:
@@ -108,13 +387,19 @@ def parse_cpp_enum_values(text: str, enum_name: str) -> list[tuple[str, int]]:
     return out
 
 
-def parse_interp_bridge(bridge_txt: str) -> tuple[dict[str, dict[str, Any]], dict[str, int]]:
+def _parse_interp_bridge_with_dups(
+    bridge_txt: str,
+) -> tuple[dict[str, dict[str, Any]], dict[str, int], list[str], list[str]]:
     externs = re.findall(
         r'das::addExtern<DAS_BIND_FUN\((\w+)\)>\(\*this,\s*lib,\s*"([a-z0-9_]+)"',
         bridge_txt,
     )
     funcs: dict[str, dict[str, Any]] = {}
+    dup_funcs: list[str] = []
     for cpp_fn, das_name in externs:
+        if das_name in funcs:
+            dup_funcs.append(das_name)
+            continue
         m = re.search(rf"([^\n;{{}}]+?)\b{re.escape(cpp_fn)}\s*\(([^)]*)\)\s*\{{", bridge_txt, re.S)
         if m is None:
             funcs[das_name] = {
@@ -141,26 +426,60 @@ def parse_interp_bridge(bridge_txt: str) -> tuple[dict[str, dict[str, Any]], dic
             "line": line,
             "body": body,
         }
-    consts = {
-        k: int(v)
-        for k, v in re.findall(
-            r'das::addConstant<int32_t>\(\*this,\s*"([A-Z0-9_]+)",\s*(-?\d+)\)',
-            bridge_txt,
-        )
-    }
+    consts: dict[str, int] = {}
+    dup_consts: list[str] = []
+    for k, v in re.findall(
+        r'das::addConstant<int32_t>\(\*this,\s*"([A-Z0-9_]+)",\s*(-?\d+)\)',
+        bridge_txt,
+    ):
+        if k in consts:
+            dup_consts.append(k)
+            continue
+        consts[k] = int(v)
+    return funcs, consts, sorted(set(dup_funcs)), sorted(set(dup_consts))
+
+
+def parse_interp_bridge(bridge_txt: str) -> tuple[dict[str, dict[str, Any]], dict[str, int]]:
+    funcs, consts, _, _ = _parse_interp_bridge_with_dups(bridge_txt)
     return funcs, consts
 
 
 def _extract_brace_block(text: str, open_brace_idx: int) -> str:
     depth = 0
-    for idx in range(open_brace_idx, len(text)):
+    idx = open_brace_idx
+    n = len(text)
+    in_str = ""
+    while idx < n:
         ch = text[idx]
+        if in_str:
+            if ch == "\\" and idx + 1 < n:
+                idx += 2
+                continue
+            if ch == in_str:
+                in_str = ""
+            idx += 1
+            continue
+        if ch == "/" and idx + 1 < n:
+            nxt = text[idx + 1]
+            if nxt == "/":
+                nl = text.find("\n", idx + 2)
+                idx = n if nl == -1 else nl + 1
+                continue
+            if nxt == "*":
+                end = text.find("*/", idx + 2)
+                idx = n if end == -1 else end + 2
+                continue
+        if ch in ('"', "'"):
+            in_str = ch
+            idx += 1
+            continue
         if ch == "{":
             depth += 1
         elif ch == "}":
             depth -= 1
             if depth == 0:
                 return text[open_brace_idx : idx + 1]
+        idx += 1
     return ""
 
 
@@ -204,14 +523,20 @@ def _parse_cpp_params_to_das(pstr: str) -> list[str]:
     return out
 
 
-def parse_nano_module(nano_txt: str) -> tuple[dict[str, dict[str, Any]], dict[str, int]]:
+def _parse_nano_module_with_dups(
+    nano_txt: str,
+) -> tuple[dict[str, dict[str, Any]], dict[str, int], list[str], list[str]]:
     funcs: dict[str, dict[str, Any]] = {}
+    dup_funcs: list[str] = []
     for m in re.finditer(
         r"^def\s+public\s+([a-z0-9_]+)\s*\(([^)]*)\)\s*(?::\s*([^\s{]+))?\s*\{",
         nano_txt,
         re.M,
     ):
         name = m.group(1)
+        if name in funcs:
+            dup_funcs.append(name)
+            continue
         params_raw = " ".join(m.group(2).strip().split())
         ret_das = (m.group(3) or "void").strip()
         line = _line_of_offset(nano_txt, m.start())
@@ -233,10 +558,18 @@ def parse_nano_module(nano_txt: str) -> tuple[dict[str, dict[str, Any]], dict[st
             "line": line,
             "body": body,
         }
-    consts = {
-        k: int(v)
-        for k, v in re.findall(r"^\s*let\s+public\s+([A-Z0-9_]+)\s*=\s*(-?\d+)\s*$", nano_txt, re.M)
-    }
+    consts: dict[str, int] = {}
+    dup_consts: list[str] = []
+    for k, v in re.findall(r"^\s*let\s+public\s+([A-Z0-9_]+)\s*=\s*(-?\d+)\s*$", nano_txt, re.M):
+        if k in consts:
+            dup_consts.append(k)
+            continue
+        consts[k] = int(v)
+    return funcs, consts, sorted(set(dup_funcs)), sorted(set(dup_consts))
+
+
+def parse_nano_module(nano_txt: str) -> tuple[dict[str, dict[str, Any]], dict[str, int]]:
+    funcs, consts, _, _ = _parse_nano_module_with_dups(nano_txt)
     return funcs, consts
 
 
@@ -280,29 +613,95 @@ def parse_iscript_world_methods(api_txt: str) -> list[dict[str, Any]]:
     return methods
 
 
+def _strict_nonneg_int(val: Any) -> int | None:
+    if type(val) is int and val >= 0:
+        return val
+    return None
+
+
+def _layout_sort_key(entry: dict[str, Any]) -> tuple[int, str, str]:
+    guid = str(entry.get("guid", ""))
+    name = str(entry.get("name", "<unknown>"))
+    return (int(guid) if guid.isdigit() else -1, guid, name)
+
+
 def check_layout_compatibility(baseline_schema: dict[str, Any], candidate_schema: dict[str, Any]) -> list[str]:
     """Pinpoint size, alignment, and triviallyRelocatable layout drift between two schemas."""
+    if type(baseline_schema) is not dict or type(candidate_schema) is not dict:
+        raise ValueError("baseline_schema and candidate_schema must be JSON objects")
+    base_types_raw = baseline_schema.get("types", [])
+    cand_types_raw = candidate_schema.get("types", [])
+    if type(base_types_raw) is not list or type(cand_types_raw) is not list:
+        raise ValueError("schema 'types' field must be a list")
+
     errors: list[str] = []
-    cand_by_guid = {str(t.get("guid")): t for t in candidate_schema.get("types", [])}
-    for bt in baseline_schema.get("types", []):
-        guid = str(bt.get("guid"))
+    cand_by_guid: dict[str, dict[str, Any]] = {}
+    for idx, ct in enumerate(cand_types_raw):
+        if type(ct) is not dict:
+            raise ValueError(f"candidate types[{idx}] must be an object")
+        guid = str(ct.get("guid", ""))
+        name = str(ct.get("name", "<unknown>"))
+        if guid in cand_by_guid:
+            errors.append(f"LAYOUT_MISMATCH candidate duplicate type guid={guid} ('{name}')")
+            continue
+        cand_by_guid[guid] = ct
+
+    seen_base: set[str] = set()
+    base_entries: list[dict[str, Any]] = []
+    for idx, bt in enumerate(base_types_raw):
+        if type(bt) is not dict:
+            raise ValueError(f"baseline types[{idx}] must be an object")
+        guid = str(bt.get("guid", ""))
+        name = str(bt.get("name", "<unknown>"))
+        if guid in seen_base:
+            errors.append(f"LAYOUT_MISMATCH baseline duplicate type guid={guid} ('{name}')")
+            continue
+        seen_base.add(guid)
+        base_entries.append(bt)
+
+    for bt in sorted(base_entries, key=_layout_sort_key):
+        guid = str(bt.get("guid", ""))
         name = str(bt.get("name", "<unknown>"))
         ct = cand_by_guid.get(guid)
         if ct is None:
             continue
-        b_size = int(bt.get("size", 0))
-        c_size = int(ct.get("size", 0))
-        b_align = int(bt.get("alignment", 0))
-        c_align = int(ct.get("alignment", 0))
-        b_reloc = bool(bt.get("triviallyRelocatable", False))
-        c_reloc = bool(ct.get("triviallyRelocatable", False))
+        b_size = _strict_nonneg_int(bt.get("size", 0))
+        c_size = _strict_nonneg_int(ct.get("size", 0))
+        b_align = _strict_nonneg_int(bt.get("alignment", 0))
+        c_align = _strict_nonneg_int(ct.get("alignment", 0))
+        b_reloc = bt.get("triviallyRelocatable", False)
+        c_reloc = ct.get("triviallyRelocatable", False)
+        if b_size is None or b_align is None or type(b_reloc) is not bool:
+            errors.append(
+                f"LAYOUT_MISMATCH baseline type '{name}' (guid={guid}): invalid layout metadata "
+                f"(size={bt.get('size')!r} alignment={bt.get('alignment')!r} "
+                f"triviallyRelocatable={b_reloc!r})"
+            )
+            continue
+        if c_size is None or c_align is None or type(c_reloc) is not bool:
+            errors.append(
+                f"LAYOUT_MISMATCH candidate type '{name}' (guid={guid}): invalid layout metadata "
+                f"(size={ct.get('size')!r} alignment={ct.get('alignment')!r} "
+                f"triviallyRelocatable={c_reloc!r})"
+            )
+            continue
+        extra_notes: list[str] = []
+        if c_align != 0 and (c_align & (c_align - 1)) != 0:
+            extra_notes.append(f"alignment={c_align} is not a power of two")
+        if c_size != 0 and c_align != 0 and (c_size % c_align) != 0:
+            extra_notes.append(f"size={c_size} is not a multiple of alignment={c_align}")
         if c_size != b_size or c_align != b_align or c_reloc != b_reloc:
+            suffix = f" ({'; '.join(extra_notes)})" if extra_notes else ""
             errors.append(
                 f"LAYOUT_MISMATCH type '{name}' (guid={guid}): "
                 f"expected size={b_size} alignment={b_align} triviallyRelocatable={b_reloc}, "
-                f"got size={c_size} alignment={c_align} triviallyRelocatable={c_reloc}"
+                f"got size={c_size} alignment={c_align} triviallyRelocatable={c_reloc}{suffix}"
             )
-    return errors
+        elif extra_notes:
+            errors.append(
+                f"LAYOUT_MISMATCH candidate type '{name}' (guid={guid}): {'; '.join(extra_notes)}"
+            )
+    return sorted(set(errors))
 
 
 # Explicit classification of IScriptWorldContext methods into functional groups and expected dual-bridge mappings.
@@ -404,7 +803,19 @@ _METHOD_META: dict[str, tuple[str, list[str], str]] = {
 }
 
 
+def _normalize_locations(locations: list[str]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for loc in locations:
+        cleaned = loc[:-2] if loc.endswith(":0") else loc
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            out.append(cleaned)
+    return sorted(out)
+
+
 def audit_repository(repo_root: Path) -> dict[str, Any]:
+    repo_root = _safe_existing_dir(repo_root, what="repo")
     api_rel = "engine/runtime_2d/script_world_api.hpp"
     bridge_rel = "engine/runtime_2d/script_bridge_das.cpp"
     nano_das_rel = "templates/web/runtime2d_nano_aot_module.das"
@@ -433,12 +844,11 @@ def audit_repository(repo_root: Path) -> dict[str, Any]:
     exp_txt = _read_text(repo_root, exp_rel)
     pops_txt = _read_text(repo_root, pops_rel)
 
-    interp_fns, interp_consts = parse_interp_bridge(bridge_txt)
-    nano_fns, nano_consts = parse_nano_module(nano_das_txt)
+    interp_fns, interp_consts, interp_dup_fns, interp_dup_consts = _parse_interp_bridge_with_dups(bridge_txt)
+    nano_fns, nano_consts, nano_dup_fns, nano_dup_consts = _parse_nano_module_with_dups(nano_das_txt)
     api_methods = parse_iscript_world_methods(api_txt)
 
-    findings: list[Finding] = []
-    f_seq = {"W": 0, "L": 0, "O": 0, "E": 0, "M": 0, "P": 0, "G": 0}
+    raw_findings: list[tuple[str, str, str, str, str, str, str, list[str], str]] = []
 
     def add_finding(
         prefix: str,
@@ -451,19 +861,67 @@ def audit_repository(repo_root: Path) -> dict[str, Any]:
         locations: list[str],
         detail: str,
     ) -> None:
-        f_seq[prefix] += 1
-        findings.append(
-            Finding(
-                findingId=f"CORE27-{prefix}{f_seq[prefix]:02d}",
-                category=category,
-                severity=severity,
-                routedCore=routed_core,
-                symbol=symbol,
-                expected=expected,
-                actual=actual,
-                locations=locations,
-                detail=detail,
+        raw_findings.append(
+            (
+                prefix,
+                category,
+                severity,
+                routed_core,
+                symbol,
+                expected,
+                actual,
+                _normalize_locations(locations),
+                detail,
             )
+        )
+
+    for dup_fn in interp_dup_fns:
+        add_finding(
+            "P",
+            "BRIDGE_PARITY_DRIFT",
+            "P0",
+            "CORE-27/CORE-28",
+            dup_fn,
+            "unique das::addExtern registration in script_bridge_das.cpp",
+            f"duplicate das::addExtern registration for '{dup_fn}'",
+            [bridge_rel],
+            f"Duplicate Interpreter registration for '{dup_fn}' can shadow or diverge bridge behavior.",
+        )
+    for dup_fn in nano_dup_fns:
+        add_finding(
+            "P",
+            "BRIDGE_PARITY_DRIFT",
+            "P0",
+            "CORE-27/CORE-28",
+            dup_fn,
+            "unique def public export in runtime2d_nano_aot_module.das",
+            f"duplicate def public definition for '{dup_fn}'",
+            [nano_das_rel],
+            f"Duplicate NanoAOT export for '{dup_fn}' can shadow or diverge bridge behavior.",
+        )
+    for dup_const in interp_dup_consts:
+        add_finding(
+            "P",
+            "BRIDGE_PARITY_DRIFT",
+            "P0",
+            "CORE-27/CORE-28",
+            dup_const,
+            "unique SCRIPT_* constant in script_bridge_das.cpp",
+            f"duplicate das::addConstant registration for '{dup_const}'",
+            [bridge_rel],
+            f"Duplicate Interpreter constant '{dup_const}' breaks deterministic constant table parity.",
+        )
+    for dup_const in nano_dup_consts:
+        add_finding(
+            "P",
+            "BRIDGE_PARITY_DRIFT",
+            "P0",
+            "CORE-27/CORE-28",
+            dup_const,
+            "unique SCRIPT_* constant in runtime2d_nano_aot_module.das",
+            f"duplicate let public definition for '{dup_const}'",
+            [nano_das_rel],
+            f"Duplicate NanoAOT constant '{dup_const}' breaks deterministic constant table parity.",
         )
 
     # ------------------------------------------------------------------
@@ -499,6 +957,19 @@ def audit_repository(repo_root: Path) -> dict[str, Any]:
             continue
         ci = interp_fns[name]
         ni = nano_fns[name]
+        if ci["returnRaw"] == "NOT_FOUND":
+            add_finding(
+                "P",
+                "BRIDGE_PARITY_DRIFT",
+                "P0",
+                "CORE-27/CORE-28",
+                name,
+                f"resolvable C++ implementation for '{ci['cppFn']}'",
+                f"das::addExtern binds '{name}' to unresolved C++ symbol '{ci['cppFn']}'",
+                [bridge_rel, f"{nano_das_rel}:{ni['line']}"],
+                f"Interpreter extern '{name}' references C++ symbol '{ci['cppFn']}' whose definition could not be parsed.",
+            )
+            continue
         if ci["returnDas"] != ni["returnDas"] or ci["paramDas"] != ni["paramDas"]:
             add_finding(
                 "P",
@@ -1050,7 +1521,7 @@ def audit_repository(repo_root: Path) -> dict[str, Any]:
             missing_api_names.append("ScriptEntitySnapshot::world.scaleX/scaleY")
 
     # Emit consolidated missing-API findings grouped by domain so each gap is crisply pinpointable
-    ui_fb_missing = [n for n in missing_api_names if "Ui" in n]
+    ui_fb_missing = sorted(set(n for n in missing_api_names if "Ui" in n))
     if ui_fb_missing:
         add_finding(
             "M",
@@ -1064,7 +1535,7 @@ def audit_repository(repo_root: Path) -> dict[str, Any]:
             "Scripts can stage UI commands via '__nova_ui' but cannot read back active theme, toast count, confirm outcome, or virtual list range.",
         )
 
-    cam_missing = [n for n in missing_api_names if "Camera" in n]
+    cam_missing = sorted(set(n for n in missing_api_names if "Camera" in n))
     if cam_missing:
         add_finding(
             "M",
@@ -1078,9 +1549,13 @@ def audit_repository(repo_root: Path) -> dict[str, Any]:
             "Scripts cannot configure shake curve/reduced-motion, deadzone/lookahead, or read published Camera2D snapshot.",
         )
 
-    input_enum_missing = [
-        n for n in missing_api_names if any(k in n for k in ("DeclaredAction", "ReadActionAt", "BufferedAction", "ActiveComboMatch"))
-    ]
+    input_enum_missing = sorted(
+        set(
+            n
+            for n in missing_api_names
+            if any(k in n for k in ("DeclaredAction", "ReadActionAt", "BufferedAction", "ActiveComboMatch"))
+        )
+    )
     if input_enum_missing:
         add_finding(
             "M",
@@ -1094,11 +1569,13 @@ def audit_repository(repo_root: Path) -> dict[str, Any]:
             "Scripts must hardcode action/combo IDs and cannot enumerate active buffered actions or combo matches.",
         )
 
-    other_missing = [
-        n
-        for n in missing_api_names
-        if n not in ui_fb_missing and n not in cam_missing and n not in input_enum_missing
-    ]
+    other_missing = sorted(
+        set(
+            n
+            for n in missing_api_names
+            if n not in ui_fb_missing and n not in cam_missing and n not in input_enum_missing
+        )
+    )
     if other_missing:
         add_finding(
             "M",
@@ -1110,6 +1587,38 @@ def audit_repository(repo_root: Path) -> dict[str, Any]:
             "Not exposed in script_bridge_das.cpp or runtime2d_nano_aot_module.das",
             [api_rel, bridge_rel, nano_das_rel],
             "Missing receipt count query, async ticket generation validation, unbounded FindNearestEntity, and world scale snapshot accessors.",
+        )
+
+    # Sort findings deterministically by (severity, category, symbol, routedCore, expected, actual)
+    # and assign stable sequential IDs per category prefix.
+    raw_findings.sort(
+        key=lambda item: (
+            _SEVERITY_RANK.get(item[2], 9),
+            item[1],
+            item[4],
+            item[3],
+            item[5],
+            item[6],
+            item[8],
+        )
+    )
+    f_seq = {"W": 0, "L": 0, "O": 0, "E": 0, "M": 0, "P": 0, "G": 0}
+    findings: list[Finding] = []
+    for prefix, category, severity, routed_core, symbol, expected, actual, locations, detail in raw_findings:
+        pfx = prefix or _CATEGORY_PREFIX.get(category, "G")
+        f_seq[pfx] = f_seq.get(pfx, 0) + 1
+        findings.append(
+            Finding(
+                findingId=f"CORE27-{pfx}{f_seq[pfx]:02d}",
+                category=category,
+                severity=severity,
+                routedCore=routed_core,
+                symbol=symbol,
+                expected=expected,
+                actual=actual,
+                locations=locations,
+                detail=detail,
+            )
         )
 
     # Summary counts
@@ -1338,11 +1847,55 @@ def run_self_test() -> int:
         err_cats = [f for f in res_err["findings"] if f["category"] == "ERROR_CODE_GAP"]
         expect(len(err_cats) >= 2, f"failed to pinpoint error-code drift and missing SCRIPT_ERR_*: {err_cats}")
 
+        # Negative 5: Strict JSON rejects NaN, Infinity, -Infinity, duplicate keys, NUL, lone surrogates
+        for label_json, bad_raw in (
+            ("NaN", b'{"a": NaN}'),
+            ("Infinity", b'{"a": Infinity}'),
+            ("-Infinity", b'{"a": -Infinity}'),
+            ("dup_key", b'{"a": 1, "a": 2}'),
+            ("nul_byte", b'{"a": "x\x00y"}'),
+            ("surrogate", b'{"a": "\\uD800"}'),
+        ):
+            rejected = False
+            try:
+                decode_strict_json(bad_raw, what=label_json)
+            except ValueError:
+                rejected = True
+            expect(rejected, f"strict JSON did not reject {label_json}")
+
+        # Negative 6: Path traversal and NUL guards reject hostile paths fail-closed
+        for label_path, bad_path in (
+            ("nul_path", str(clean_dir) + "\x00bad"),
+            ("dotdot_path", str(clean_dir / ".." / "escape")),
+        ):
+            rejected = False
+            try:
+                audit_repository(Path(bad_path))
+            except ValueError:
+                rejected = True
+            expect(rejected, f"path guard did not reject {label_path}")
+
+        # Negative 7: Duplicate layout GUID & bool-as-int layout metadata rejected deterministically
+        dup_cand = {
+            "types": [
+                {"guid": "1001", "name": "PlayerHudState", "size": 64, "alignment": 8, "triviallyRelocatable": True},
+                {"guid": "1001", "name": "PlayerHudState", "size": 64, "alignment": 8, "triviallyRelocatable": True},
+            ]
+        }
+        dup_errs = check_layout_compatibility(base_schema, dup_cand)
+        expect(len(dup_errs) == 1 and "duplicate" in dup_errs[0], f"duplicate guid not rejected: {dup_errs}")
+
+        bool_size_cand = {
+            "types": [{"guid": "1001", "name": "PlayerHudState", "size": True, "alignment": 8, "triviallyRelocatable": True}]
+        }
+        bool_errs = check_layout_compatibility(base_schema, bool_size_cand)
+        expect(len(bool_errs) == 1 and "invalid layout metadata" in bool_errs[0], f"bool size not rejected: {bool_errs}")
+
     if failures:
-        for msg in failures:
+        for msg in sorted(failures):
             print(f"FAIL: {msg}", file=sys.stderr)
         return 1
-    print("PASS audit_script_bindings --self-test (positive=1 negative_layout=1 negative_trunc=3 negative_missing=1 negative_err=2)")
+    print("PASS audit_script_bindings --self-test (positive=1 negative_layout=3 negative_trunc=3 negative_missing=1 negative_err=2 negative_strict_json=6 negative_path=2)")
     return 0
 
 
@@ -1357,10 +1910,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.self_test:
         return run_self_test()
 
-    report = audit_repository(args.repo.resolve())
-    if args.json_out is not None:
-        args.json_out.parent.mkdir(parents=True, exist_ok=True)
-        args.json_out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
+    try:
+        repo_path = _safe_existing_dir(args.repo, what="--repo")
+        json_out_path = _safe_output_file(args.json_out, what="--json-out") if args.json_out is not None else None
+        report = audit_repository(repo_path)
+        if json_out_path is not None:
+            payload = json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+            _atomic_write_text(json_out_path, payload, what="--json-out")
+    except (ValueError, OSError) as exc:
+        print(f"AUDIT_ERROR: {exc}", file=sys.stderr)
+        return 2
 
     c = report["counts"]
     print(

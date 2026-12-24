@@ -10,6 +10,7 @@
 
 struct NovaPlayerHudState {
     nova::wire07::Wire07BindingHostImpl* impl = nullptr;
+    uint64_t generation = 0u;
 };
 
 namespace nova::wire07 {
@@ -17,6 +18,9 @@ namespace nova::wire07 {
 struct Wire07BindingHostImpl {
     static constexpr reload::ProgramId kHudProgramId = 701u;
     static constexpr reload::EventId kHudActionEventId = 707u;
+    static constexpr uint64_t kHostImplMagic = UINT64_C(0x573037484F535431);
+    static constexpr int64_t kMinActionDelta = 0;
+    static constexpr int64_t kMaxActionDelta = 999;
 
     AllocatorContext allocator;
     ClassDB classDb;
@@ -30,6 +34,9 @@ struct Wire07BindingHostImpl {
     uint64_t schemaHash = 0u;
     uint32_t schemaBytes = 0u;
     uint32_t prologueBytes = 0u;
+    uint64_t magic = kHostImplMagic;
+    uint64_t generation = 0u;
+    bool initialized = false;
     bool allPropertiesMatched = false;
     bool allMethodsMatched = false;
     bool allEnumsMatched = false;
@@ -39,6 +46,7 @@ struct Wire07BindingHostImpl {
     explicit Wire07BindingHostImpl(AllocatorContext alloc) noexcept
         : allocator(alloc), classDb(alloc), session(alloc) {
         cHandle.impl = this;
+        cHandle.generation = 0u;
     }
 };
 
@@ -46,14 +54,169 @@ namespace {
 
 namespace gen = ::nova::generated::das_bindings;
 
+constexpr size_t kMaxLiveHosts = 64u;
+
+struct LiveHandleSlot {
+    const NovaPlayerHudState* handle = nullptr;
+    Wire07BindingHostImpl* impl = nullptr;
+    uint64_t generation = 0u;
+};
+
+struct LiveHandleRegistry {
+    LiveHandleSlot slots[kMaxLiveHosts]{};
+    uint64_t nextGeneration = 1u;
+};
+
+LiveHandleRegistry g_liveHandles{};
+
+[[nodiscard]] bool IsHostReady(const Wire07BindingHostImpl* impl) noexcept {
+    return impl != nullptr && impl->magic == Wire07BindingHostImpl::kHostImplMagic && impl->initialized &&
+           impl->generation != 0u && impl->cHandle.impl == impl && impl->cHandle.generation == impl->generation;
+}
+
+[[nodiscard]] bool RegisterLiveHandle(const NovaPlayerHudState* handle, Wire07BindingHostImpl* impl,
+                                      uint64_t& outGeneration) noexcept {
+    outGeneration = 0u;
+    if (handle == nullptr || impl == nullptr) {
+        return false;
+    }
+    size_t freeIdx = kMaxLiveHosts;
+    for (size_t i = 0u; i < kMaxLiveHosts; ++i) {
+        if (g_liveHandles.slots[i].handle == handle || g_liveHandles.slots[i].impl == impl) {
+            return false;
+        }
+        if (freeIdx == kMaxLiveHosts && g_liveHandles.slots[i].handle == nullptr) {
+            freeIdx = i;
+        }
+    }
+    if (freeIdx == kMaxLiveHosts) {
+        return false;
+    }
+    uint64_t genVal = g_liveHandles.nextGeneration++;
+    if (genVal == 0u) {
+        genVal = g_liveHandles.nextGeneration++;
+    }
+    g_liveHandles.slots[freeIdx] = LiveHandleSlot{handle, impl, genVal};
+    outGeneration = genVal;
+    return true;
+}
+
+void UnregisterLiveHandle(const NovaPlayerHudState* handle, const Wire07BindingHostImpl* impl) noexcept {
+    for (size_t i = 0u; i < kMaxLiveHosts; ++i) {
+        if ((handle != nullptr && g_liveHandles.slots[i].handle == handle) ||
+            (impl != nullptr && g_liveHandles.slots[i].impl == impl)) {
+            g_liveHandles.slots[i] = LiveHandleSlot{};
+        }
+    }
+}
+
+[[nodiscard]] Wire07BindingHostImpl* ResolveLiveHost(NovaPlayerHudState* handle) noexcept {
+    if (handle == nullptr) {
+        return nullptr;
+    }
+    for (size_t i = 0u; i < kMaxLiveHosts; ++i) {
+        if (g_liveHandles.slots[i].handle == handle) {
+            Wire07BindingHostImpl* impl = g_liveHandles.slots[i].impl;
+            const uint64_t expectedGen = g_liveHandles.slots[i].generation;
+            if (!IsHostReady(impl) || impl->generation != expectedGen || handle->impl != impl ||
+                handle->generation != expectedGen || impl->session.InstanceState(impl->instance) == nullptr) {
+                return nullptr;
+            }
+            return impl;
+        }
+    }
+    return nullptr;
+}
+
+[[nodiscard]] const Wire07BindingHostImpl* ResolveLiveHost(const NovaPlayerHudState* handle) noexcept {
+    if (handle == nullptr) {
+        return nullptr;
+    }
+    for (size_t i = 0u; i < kMaxLiveHosts; ++i) {
+        if (g_liveHandles.slots[i].handle == handle) {
+            const Wire07BindingHostImpl* impl = g_liveHandles.slots[i].impl;
+            const uint64_t expectedGen = g_liveHandles.slots[i].generation;
+            if (!IsHostReady(impl) || impl->generation != expectedGen || handle->impl != impl ||
+                handle->generation != expectedGen || impl->session.InstanceState(impl->instance) == nullptr) {
+                return nullptr;
+            }
+            return impl;
+        }
+    }
+    return nullptr;
+}
+
+void CopyCStringBounded(char* dst, size_t dstCap, const char* src, size_t srcCap) noexcept {
+    if (dst == nullptr || dstCap == 0u) {
+        return;
+    }
+    dst[0] = '\0';
+    if (src == nullptr || srcCap == 0u) {
+        return;
+    }
+    const size_t maxCopy = (dstCap - 1u) < srcCap ? (dstCap - 1u) : srcCap;
+    size_t len = 0u;
+    while (len < maxCopy && src[len] != '\0') {
+        dst[len] = src[len];
+        ++len;
+    }
+    dst[len] = '\0';
+}
+
+void CopyStringViewBounded(char* dst, size_t dstCap, StringView src) noexcept {
+    if (dst == nullptr || dstCap == 0u) {
+        return;
+    }
+    dst[0] = '\0';
+    if (src.Data() == nullptr || src.Size() == 0u) {
+        return;
+    }
+    const size_t n = src.Size() < (dstCap - 1u) ? src.Size() : (dstCap - 1u);
+    memcpy(dst, src.Data(), n);
+    dst[n] = '\0';
+}
+
+[[nodiscard]] bool HasEmbeddedNul(StringView sv) noexcept {
+    return sv.Data() != nullptr && sv.Size() > 0u && memchr(sv.Data(), 0, sv.Size()) != nullptr;
+}
+
+[[nodiscard]] bool CheckedAddI64(int64_t a, int64_t b, int64_t& out) noexcept {
+    if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) {
+        return false;
+    }
+    out = a + b;
+    return true;
+}
+
+[[nodiscard]] bool CheckedMulI64(int64_t a, int64_t b, int64_t& out) noexcept {
+    if (a == 0 || b == 0) {
+        out = 0;
+        return true;
+    }
+    if ((a == -1 && b == INT64_MIN) || (b == -1 && a == INT64_MIN)) {
+        return false;
+    }
+    if (a > 0) {
+        if (b > 0) {
+            if (a > INT64_MAX / b) return false;
+        } else {
+            if (b < INT64_MIN / a) return false;
+        }
+    } else {
+        if (b > 0) {
+            if (a < INT64_MIN / b) return false;
+        } else {
+            if (a < INT64_MAX / b) return false;
+        }
+    }
+    out = a * b;
+    return true;
+}
+
 void CopyError(const Error& err, Wire07Diag& out) noexcept {
     out = Wire07Diag{};
     out.code = err.code;
-    if (err.message.Data() != nullptr && err.message.Size() > 0u) {
-        const size_t n = err.message.Size() < (sizeof(out.detail) - 1u) ? err.message.Size() : (sizeof(out.detail) - 1u);
-        memcpy(out.detail, err.message.Data(), n);
-        out.detail[n] = '\0';
-    }
+    CopyStringViewBounded(out.detail, sizeof(out.detail), err.message);
 }
 
 void CopyReloadDiag(const reload::ReloadDiagnostic& src, Wire07Diag& out) noexcept {
@@ -61,9 +224,7 @@ void CopyReloadDiag(const reload::ReloadDiagnostic& src, Wire07Diag& out) noexce
     out.code = src.error.code;
     out.line = src.line;
     out.fieldId = src.fieldId;
-    const size_t n = sizeof(out.detail) - 1u;
-    memcpy(out.detail, src.detail, n);
-    out.detail[n] = '\0';
+    CopyCStringBounded(out.detail, sizeof(out.detail), src.detail, sizeof(src.detail));
 }
 
 uint32_t PropertyFlagsToMask(PropertyFlags flags) noexcept {
@@ -93,9 +254,13 @@ const char* VariantTypeNameStr(VariantType t) noexcept {
 
 Result<Variant> ReadFieldFromInstance(const void* rawSelf, uint64_t fieldId, VariantType expectedType) noexcept {
     const auto* impl = static_cast<const Wire07BindingHostImpl*>(rawSelf);
-    if (impl == nullptr) {
+    if (!IsHostReady(impl)) {
         return Result<Variant>::Failure(
-            Error{ErrorCode::InvalidState, StringView("WIRE07.Bind"), StringView("null host"), 0});
+            Error{ErrorCode::InvalidState, StringView("WIRE07.Bind"), StringView("invalid or uninitialized host"), 0});
+    }
+    if (fieldId == 0u) {
+        return Result<Variant>::Failure(
+            Error{ErrorCode::InvalidArgument, StringView("WIRE07.Bind"), StringView("zero stableFieldId"), 0});
     }
     const reload::StateInstance* state = impl->session.InstanceState(impl->instance);
     if (state == nullptr) {
@@ -116,14 +281,23 @@ Result<Variant> ReadFieldFromInstance(const void* rawSelf, uint64_t fieldId, Var
 
 Result<void> WriteIntFieldViaScript(void* rawSelf, int32_t opcodeBase, int64_t value) noexcept {
     auto* impl = static_cast<Wire07BindingHostImpl*>(rawSelf);
-    if (impl == nullptr) {
+    if (!IsHostReady(impl)) {
         return Result<void>::Failure(
-            Error{ErrorCode::InvalidState, StringView("WIRE07.Bind"), StringView("null host"), 0});
+            Error{ErrorCode::InvalidState, StringView("WIRE07.Bind"), StringView("invalid or uninitialized host"), 0});
+    }
+    if (opcodeBase < 10000 || opcodeBase > 40000 || (opcodeBase % 10000) != 0) {
+        return Result<void>::Failure(
+            Error{ErrorCode::InvalidArgument, StringView("WIRE07.Bind"), StringView("invalid setter opcode base"), 0});
     }
     if (value < 0 || value >= 9999) {
         return Result<void>::Failure(
             Error{ErrorCode::InvalidArgument, StringView("WIRE07.Bind"), StringView("setter value out of range"), 0});
     }
+    if (impl->session.InstanceState(impl->instance) == nullptr) {
+        return Result<void>::Failure(
+            Error{ErrorCode::NotFound, StringView("WIRE07.Bind"), StringView("missing script instance"), 0});
+    }
+    reload::ClearDiagnostic(impl->lastDiag);
     const int32_t encoded = opcodeBase + static_cast<int32_t>(value);
     const Result<int32_t> res =
         impl->session.Call(impl->instance, reload::kDaScriptClick, encoded, &impl->lastDiag);
@@ -135,10 +309,19 @@ Result<void> WriteIntFieldViaScript(void* rawSelf, int32_t opcodeBase, int64_t v
 
 Result<void> WriteBoolFieldViaScript(void* rawSelf, int32_t opcodeFalse, bool value) noexcept {
     auto* impl = static_cast<Wire07BindingHostImpl*>(rawSelf);
-    if (impl == nullptr) {
+    if (!IsHostReady(impl)) {
         return Result<void>::Failure(
-            Error{ErrorCode::InvalidState, StringView("WIRE07.Bind"), StringView("null host"), 0});
+            Error{ErrorCode::InvalidState, StringView("WIRE07.Bind"), StringView("invalid or uninitialized host"), 0});
     }
+    if (opcodeFalse != 50000 && opcodeFalse != 60000) {
+        return Result<void>::Failure(
+            Error{ErrorCode::InvalidArgument, StringView("WIRE07.Bind"), StringView("invalid bool setter opcode"), 0});
+    }
+    if (impl->session.InstanceState(impl->instance) == nullptr) {
+        return Result<void>::Failure(
+            Error{ErrorCode::NotFound, StringView("WIRE07.Bind"), StringView("missing script instance"), 0});
+    }
+    reload::ClearDiagnostic(impl->lastDiag);
     const int32_t encoded = opcodeFalse + (value ? 1 : 0);
     const Result<int32_t> res =
         impl->session.Call(impl->instance, reload::kDaScriptClick, encoded, &impl->lastDiag);
@@ -215,20 +398,40 @@ Result<void> SetBonus(void* s, const Variant& v) noexcept {
     return WriteIntFieldViaScript(s, 10000, x);
 }
 
-int32_t EncodeActionArg(int64_t modeRaw, int64_t deltaRaw) noexcept {
+[[nodiscard]] bool IsValidActionMode(int64_t modeRaw) noexcept {
+    return modeRaw == static_cast<int64_t>(gen::ActionMode::Penalty) ||
+           modeRaw == static_cast<int64_t>(gen::ActionMode::Normal) ||
+           modeRaw == static_cast<int64_t>(gen::ActionMode::Boost);
+}
+
+[[nodiscard]] bool TryEncodeActionArg(int64_t modeRaw, int64_t deltaRaw, int32_t& outEncoded) noexcept {
+    outEncoded = 0;
+    if (!IsValidActionMode(modeRaw)) {
+        return false;
+    }
+    if (deltaRaw < Wire07BindingHostImpl::kMinActionDelta || deltaRaw > Wire07BindingHostImpl::kMaxActionDelta) {
+        return false;
+    }
     const int32_t d = static_cast<int32_t>(deltaRaw);
     if (modeRaw == static_cast<int64_t>(gen::ActionMode::Boost)) {
-        return 2000 + d;
+        outEncoded = 2000 + d;
+        return true;
     }
     if (modeRaw == static_cast<int64_t>(gen::ActionMode::Penalty)) {
-        return -(1000 + d);
+        outEncoded = -(1000 + d);
+        return true;
     }
-    return 1000 + d;
+    outEncoded = 1000 + d;
+    return true;
 }
 
 Result<Variant> ApplyActionVariant(void* rawSelf, Span<const Variant> args) noexcept {
     auto* impl = static_cast<Wire07BindingHostImpl*>(rawSelf);
-    if (impl == nullptr || args.Size() != 2u) {
+    if (!IsHostReady(impl)) {
+        return Result<Variant>::Failure(
+            Error{ErrorCode::InvalidState, StringView("WIRE07.Bind"), StringView("invalid or uninitialized host"), 0});
+    }
+    if (args.Size() != 2u) {
         return Result<Variant>::Failure(
             Error{ErrorCode::InvalidArgument, StringView("WIRE07.Bind"), StringView("ApplyAction expects 2 args"), 0});
     }
@@ -238,7 +441,12 @@ Result<Variant> ApplyActionVariant(void* rawSelf, Span<const Variant> args) noex
         return Result<Variant>::Failure(
             Error{ErrorCode::InvalidArgument, StringView("WIRE07.Bind"), StringView("Int64 args required"), 0});
     }
-    const int32_t encoded = EncodeActionArg(modeRaw, deltaRaw);
+    int32_t encoded = 0;
+    if (!TryEncodeActionArg(modeRaw, deltaRaw, encoded)) {
+        return Result<Variant>::Failure(Error{ErrorCode::InvalidArgument, StringView("WIRE07.Bind"),
+                                              StringView("ApplyAction mode or delta out of bounds"), 0});
+    }
+    reload::ClearDiagnostic(impl->lastDiag);
     const Result<uint32_t> delivered =
         impl->session.DispatchCallback(Wire07BindingHostImpl::kHudActionEventId, encoded, &impl->lastDiag);
     if (delivered.IsErr()) {
@@ -253,41 +461,97 @@ Result<Variant> ApplyActionVariant(void* rawSelf, Span<const Variant> args) noex
 
 void ApplyActionPtr(void* rawSelf, const void* const* rawArgs, void* rawRet) noexcept {
     auto* impl = static_cast<Wire07BindingHostImpl*>(rawSelf);
-    if (impl == nullptr || rawArgs == nullptr || rawRet == nullptr) {
+    if (!IsHostReady(impl)) {
+        return;
+    }
+    if (rawArgs == nullptr || rawRet == nullptr || rawArgs[0] == nullptr || rawArgs[1] == nullptr) {
+        reload::SetDiagnostic(impl->lastDiag, ErrorCode::InvalidArgument, reload::ReloadPhase::Call,
+                              StringView("ApplyActionPtr null argument or return slot"),
+                              Wire07BindingHostImpl::kHudProgramId);
         return;
     }
     const int64_t modeRaw = *static_cast<const int64_t*>(rawArgs[0]);
     const int64_t deltaRaw = *static_cast<const int64_t*>(rawArgs[1]);
-    const int32_t encoded = EncodeActionArg(modeRaw, deltaRaw);
+    int32_t encoded = 0;
+    if (!TryEncodeActionArg(modeRaw, deltaRaw, encoded)) {
+        reload::SetDiagnostic(impl->lastDiag, ErrorCode::InvalidArgument, reload::ReloadPhase::Call,
+                              StringView("ApplyActionPtr mode or delta out of bounds"),
+                              Wire07BindingHostImpl::kHudProgramId);
+        return;
+    }
+    reload::ClearDiagnostic(impl->lastDiag);
     const Result<uint32_t> delivered =
         impl->session.DispatchCallback(Wire07BindingHostImpl::kHudActionEventId, encoded, &impl->lastDiag);
-    int64_t outScore = -1;
-    if (delivered.IsOk() && delivered.Value() == 1u) {
-        const Result<Variant> scoreRes =
-            ReadFieldFromInstance(impl, gen::PlayerHudStateFieldIds::kScore, VariantType::Int64);
-        if (scoreRes.IsOk()) {
-            (void)scoreRes.Value().TryGetInt64(outScore);
+    if (delivered.IsErr()) {
+        if (impl->lastDiag.error.code == ErrorCode::Ok) {
+            reload::SetDiagnostic(impl->lastDiag, delivered.Code(), reload::ReloadPhase::Call,
+                                  delivered.GetError().message, Wire07BindingHostImpl::kHudProgramId);
         }
+        return;
+    }
+    if (delivered.Value() != 1u) {
+        reload::SetDiagnostic(impl->lastDiag, ErrorCode::InvalidState, reload::ReloadPhase::Call,
+                              StringView("unexpected delivery count"), Wire07BindingHostImpl::kHudProgramId);
+        return;
+    }
+    const Result<Variant> scoreRes =
+        ReadFieldFromInstance(impl, gen::PlayerHudStateFieldIds::kScore, VariantType::Int64);
+    int64_t outScore = 0;
+    if (scoreRes.IsErr() || !scoreRes.Value().TryGetInt64(outScore)) {
+        reload::SetDiagnostic(impl->lastDiag,
+                              scoreRes.IsErr() ? scoreRes.Code() : ErrorCode::IncompatibleContent,
+                              reload::ReloadPhase::Call, StringView("failed to read score after ApplyAction"),
+                              Wire07BindingHostImpl::kHudProgramId);
+        return;
     }
     *static_cast<int64_t*>(rawRet) = outScore;
 }
 
-int64_t ComputeRatingCore(const Wire07BindingHostImpl* impl, int64_t weight) noexcept {
+Result<int64_t> ComputeRatingCore(const Wire07BindingHostImpl* impl, int64_t weight) noexcept {
+    if (!IsHostReady(impl)) {
+        return Result<int64_t>::Failure(
+            Error{ErrorCode::InvalidState, StringView("WIRE07.Bind"), StringView("invalid or uninitialized host"), 0});
+    }
     int64_t score = 0;
     int64_t combo = 0;
     int64_t bonus = 0;
     const Result<Variant> sRes = ReadFieldFromInstance(impl, gen::PlayerHudStateFieldIds::kScore, VariantType::Int64);
+    if (sRes.IsErr() || !sRes.Value().TryGetInt64(score)) {
+        return Result<int64_t>::Failure(sRes.IsErr() ? sRes.GetError()
+                                                     : Error{ErrorCode::IncompatibleContent, StringView("WIRE07.Bind"),
+                                                             StringView("invalid score field"), 0});
+    }
     const Result<Variant> cRes = ReadFieldFromInstance(impl, gen::PlayerHudStateFieldIds::kCombo, VariantType::Int64);
+    if (cRes.IsErr() || !cRes.Value().TryGetInt64(combo)) {
+        return Result<int64_t>::Failure(cRes.IsErr() ? cRes.GetError()
+                                                     : Error{ErrorCode::IncompatibleContent, StringView("WIRE07.Bind"),
+                                                             StringView("invalid combo field"), 0});
+    }
     const Result<Variant> bRes = ReadFieldFromInstance(impl, gen::PlayerHudStateFieldIds::kBonus, VariantType::Int64);
-    if (sRes.IsOk()) (void)sRes.Value().TryGetInt64(score);
-    if (cRes.IsOk()) (void)cRes.Value().TryGetInt64(combo);
-    if (bRes.IsOk()) (void)bRes.Value().TryGetInt64(bonus);
-    return score * weight + combo * 10 + bonus;
+    if (bRes.IsErr() || !bRes.Value().TryGetInt64(bonus)) {
+        return Result<int64_t>::Failure(bRes.IsErr() ? bRes.GetError()
+                                                     : Error{ErrorCode::IncompatibleContent, StringView("WIRE07.Bind"),
+                                                             StringView("invalid bonus field"), 0});
+    }
+    int64_t weightedScore = 0;
+    int64_t comboTerm = 0;
+    int64_t sum1 = 0;
+    int64_t total = 0;
+    if (!CheckedMulI64(score, weight, weightedScore) || !CheckedMulI64(combo, INT64_C(10), comboTerm) ||
+        !CheckedAddI64(weightedScore, comboTerm, sum1) || !CheckedAddI64(sum1, bonus, total)) {
+        return Result<int64_t>::Failure(
+            Error{ErrorCode::Overflow, StringView("WIRE07.Bind"), StringView("ComputeRating int64 overflow"), 0});
+    }
+    return Result<int64_t>::Success(total);
 }
 
 Result<Variant> ComputeRatingVariant(void* rawSelf, Span<const Variant> args) noexcept {
     const auto* impl = static_cast<const Wire07BindingHostImpl*>(rawSelf);
-    if (impl == nullptr || args.Size() != 1u) {
+    if (!IsHostReady(impl)) {
+        return Result<Variant>::Failure(
+            Error{ErrorCode::InvalidState, StringView("WIRE07.Bind"), StringView("invalid or uninitialized host"), 0});
+    }
+    if (args.Size() != 1u) {
         return Result<Variant>::Failure(
             Error{ErrorCode::InvalidArgument, StringView("WIRE07.Bind"), StringView("ComputeRating expects 1 arg"), 0});
     }
@@ -296,22 +560,41 @@ Result<Variant> ComputeRatingVariant(void* rawSelf, Span<const Variant> args) no
         return Result<Variant>::Failure(
             Error{ErrorCode::InvalidArgument, StringView("WIRE07.Bind"), StringView("Int64 weight required"), 0});
     }
-    return Result<Variant>::Success(Variant::FromInt64(ComputeRatingCore(impl, weight)));
+    const Result<int64_t> rating = ComputeRatingCore(impl, weight);
+    if (rating.IsErr()) {
+        return Result<Variant>::Failure(rating.GetError());
+    }
+    return Result<Variant>::Success(Variant::FromInt64(rating.Value()));
 }
 
 void ComputeRatingPtr(void* rawSelf, const void* const* rawArgs, void* rawRet) noexcept {
-    const auto* impl = static_cast<const Wire07BindingHostImpl*>(rawSelf);
-    if (impl == nullptr || rawArgs == nullptr || rawRet == nullptr) {
+    auto* impl = static_cast<Wire07BindingHostImpl*>(rawSelf);
+    if (!IsHostReady(impl)) {
+        return;
+    }
+    if (rawArgs == nullptr || rawRet == nullptr || rawArgs[0] == nullptr) {
+        reload::SetDiagnostic(impl->lastDiag, ErrorCode::InvalidArgument, reload::ReloadPhase::Call,
+                              StringView("ComputeRatingPtr null argument or return slot"),
+                              Wire07BindingHostImpl::kHudProgramId);
         return;
     }
     const int64_t weight = *static_cast<const int64_t*>(rawArgs[0]);
-    *static_cast<int64_t*>(rawRet) = ComputeRatingCore(impl, weight);
+    const Result<int64_t> rating = ComputeRatingCore(impl, weight);
+    if (rating.IsErr()) {
+        reload::SetDiagnostic(impl->lastDiag, rating.Code(), reload::ReloadPhase::Call, rating.GetError().message,
+                              Wire07BindingHostImpl::kHudProgramId);
+        return;
+    }
+    *static_cast<int64_t*>(rawRet) = rating.Value();
 }
 
 // Assemble daScript prologue purely from generated das_bindings.hpp tables (single source of truth).
 [[nodiscard]] bool BuildGeneratedDasSource(String& outSource, StringView logicBody, uint32_t& outPrologueBytes) noexcept {
     outSource.Clear();
     outPrologueBytes = 0u;
+    if (logicBody.Data() == nullptr || logicBody.IsEmpty() || HasEmbeddedNul(logicBody)) {
+        return false;
+    }
     if (!outSource.TryAppend(StringView("options gen2\nrequire nova_reload\n\n"))) {
         return false;
     }
@@ -321,9 +604,15 @@ void ComputeRatingPtr(void* rawSelf, const void* const* rawArgs, void* rawRet) n
         return false;
     }
     const gen::TypeBinding& hudType = gen::kTypes[0];
+    if (hudType.property_count > 0u && hudType.properties == nullptr) {
+        return false;
+    }
     char lineBuf[256]{};
     for (uint32_t i = 0u; i < hudType.property_count; ++i) {
         const gen::PropertyBinding& p = hudType.properties[i];
+        if (p.name == nullptr || p.name[0] == '\0' || p.stable_field_id == 0u) {
+            return false;
+        }
         const int n = snprintf(lineBuf, sizeof(lineBuf), "def gen_field_%s() : uint64 { return %lluul; }\n",
                                p.name, static_cast<unsigned long long>(p.stable_field_id));
         if (n <= 0 || static_cast<size_t>(n) >= sizeof(lineBuf)) {
@@ -337,8 +626,14 @@ void ComputeRatingPtr(void* rawSelf, const void* const* rawArgs, void* rawRet) n
     // Emit enum constant getters from nova::generated::das_bindings::kEnums.
     for (uint32_t e = 0u; e < gen::kEnumCount; ++e) {
         const gen::EnumBinding& eb = gen::kEnums[e];
+        if (eb.name == nullptr || eb.name[0] == '\0' || (eb.value_count > 0u && eb.values == nullptr)) {
+            return false;
+        }
         for (uint32_t v = 0u; v < eb.value_count; ++v) {
             const gen::EnumValueBinding& ev = eb.values[v];
+            if (ev.name == nullptr || ev.name[0] == '\0') {
+                return false;
+            }
             const int n = snprintf(lineBuf, sizeof(lineBuf), "def gen_enum_%s_%s() : int { return %lld; }\n",
                                    eb.name, ev.name, static_cast<long long>(ev.value));
             if (n <= 0 || static_cast<size_t>(n) >= sizeof(lineBuf)) {
@@ -353,6 +648,9 @@ void ComputeRatingPtr(void* rawSelf, const void* const* rawArgs, void* rawRet) n
     if (!outSource.TryAppend(StringView("\n"))) {
         return false;
     }
+    if (outSource.View().Size() > UINT32_MAX) {
+        return false;
+    }
     outPrologueBytes = static_cast<uint32_t>(outSource.View().Size());
     return outSource.TryAppend(logicBody);
 }
@@ -365,10 +663,7 @@ void WriteMismatchDiag(Wire07Diag* outDiag, ErrorCode code, uint64_t fieldId, co
     outDiag->code = code;
     outDiag->fieldId = fieldId;
     if (text != nullptr) {
-        const size_t len = strlen(text);
-        const size_t n = len < (sizeof(outDiag->detail) - 1u) ? len : (sizeof(outDiag->detail) - 1u);
-        memcpy(outDiag->detail, text, n);
-        outDiag->detail[n] = '\0';
+        CopyCStringBounded(outDiag->detail, sizeof(outDiag->detail), text, strlen(text));
     }
 }
 
@@ -383,14 +678,25 @@ bool AuditGeneratedTableAgainstClassDb(const ClassDB& db, TypeID typeId, bool& o
     }
     const gen::TypeBinding& gType = gen::kTypes[0];
     const TypeInfo* rType = db.FindById(typeId);
-    if (rType == nullptr || rType->typeGuid != gType.type_guid || rType->name.View() != StringView(gType.name) ||
-        rType->schemaVersion != gType.schema_version || rType->properties.Size() != gType.property_count ||
-        rType->methods.Size() != gType.method_count || rType->tombstoneFieldIds.Size() != gType.tombstone_count) {
+    if (rType == nullptr || gType.name == nullptr || rType->typeGuid != gType.type_guid ||
+        rType->name.View() != StringView(gType.name) || rType->schemaVersion != gType.schema_version ||
+        rType->properties.Size() != gType.property_count || rType->methods.Size() != gType.method_count ||
+        rType->tombstoneFieldIds.Size() != gType.tombstone_count) {
         WriteMismatchDiag(outFirstMismatch, ErrorCode::IncompatibleContent, 0u,
                           "generated TypeBinding header/counts diverged from ClassDB");
         return false;
     }
-    if (rType->size != gType.size || rType->alignment != gType.alignment ||
+    if ((gType.property_count > 0u && gType.properties == nullptr) ||
+        (gType.method_count > 0u && gType.methods == nullptr) ||
+        (gType.tombstone_count > 0u && gType.tombstone_field_ids == nullptr)) {
+        WriteMismatchDiag(outFirstMismatch, ErrorCode::IncompatibleContent, 0u,
+                          "generated TypeBinding contains null table pointer");
+        return false;
+    }
+    const bool validLayout = gType.size > 0u && gType.alignment > 0u &&
+                             (gType.alignment & (gType.alignment - 1u)) == 0u &&
+                             (gType.size % gType.alignment) == 0u;
+    if (!validLayout || rType->size != gType.size || rType->alignment != gType.alignment ||
         rType->isTriviallyRelocatable != gType.trivially_relocatable) {
         WriteMismatchDiag(outFirstMismatch, ErrorCode::IncompatibleContent, 0u,
                           "generated TypeBinding layout (size/alignment/relocatable) diverged from ClassDB");
@@ -400,6 +706,12 @@ bool AuditGeneratedTableAgainstClassDb(const ClassDB& db, TypeID typeId, bool& o
     bool propsOk = true;
     for (uint32_t i = 0u; i < gType.property_count; ++i) {
         const gen::PropertyBinding& gp = gType.properties[i];
+        if (gp.stable_field_id == 0u || gp.name == nullptr || gp.type_name == nullptr) {
+            propsOk = false;
+            WriteMismatchDiag(outFirstMismatch, ErrorCode::IncompatibleContent, gp.stable_field_id,
+                              "invalid generated property descriptor (zero fieldId or null name/type)");
+            break;
+        }
         const PropertyInfo* rp = db.FindProperty(typeId, gp.stable_field_id);
         if (rp == nullptr || rp->name.View() != StringView(gp.name) ||
             StringView(VariantTypeNameStr(rp->variantType)) != StringView(gp.type_name) ||
@@ -413,7 +725,7 @@ bool AuditGeneratedTableAgainstClassDb(const ClassDB& db, TypeID typeId, bool& o
     if (propsOk) {
         for (uint32_t i = 0u; i < gType.tombstone_count; ++i) {
             const uint64_t tbId = gType.tombstone_field_ids[i];
-            if (!db.IsTombstoneFieldId(typeId, tbId) || db.FindProperty(typeId, tbId) != nullptr) {
+            if (tbId == 0u || !db.IsTombstoneFieldId(typeId, tbId) || db.FindProperty(typeId, tbId) != nullptr) {
                 propsOk = false;
                 WriteMismatchDiag(outFirstMismatch, ErrorCode::IncompatibleContent, tbId,
                                   "tombstoneFieldId mismatch or active reuse");
@@ -426,9 +738,11 @@ bool AuditGeneratedTableAgainstClassDb(const ClassDB& db, TypeID typeId, bool& o
     bool methodsOk = true;
     for (uint32_t i = 0u; i < gType.method_count; ++i) {
         const gen::MethodBinding* gm = gType.methods[i];
-        if (gm == nullptr) {
+        if (gm == nullptr || gm->name == nullptr || gm->return_type == nullptr ||
+            (gm->param_count > 0u && gm->parameters == nullptr)) {
             methodsOk = false;
-            WriteMismatchDiag(outFirstMismatch, ErrorCode::IncompatibleContent, 0u, "null generated MethodBinding");
+            WriteMismatchDiag(outFirstMismatch, ErrorCode::IncompatibleContent, 0u,
+                              "null or malformed generated MethodBinding");
             break;
         }
         bool matched = false;
@@ -444,7 +758,8 @@ bool AuditGeneratedTableAgainstClassDb(const ClassDB& db, TypeID typeId, bool& o
             for (uint32_t p = 0u; p < gm->param_count; ++p) {
                 const ParameterInfo* rp = rm->parameters.TryGet(p);
                 const gen::ParameterBinding& gp = gm->parameters[p];
-                if (rp == nullptr || rp->name.View() != StringView(gp.name) ||
+                if (rp == nullptr || gp.name == nullptr || gp.type_name == nullptr ||
+                    rp->name.View() != StringView(gp.name) ||
                     StringView(VariantTypeNameStr(rp->variantType)) != StringView(gp.type_name) ||
                     rp->exactTypeGuid != gp.exact_type_guid || rp->enumTypeGuid != gp.enum_type_guid ||
                     rp->isMutableRef != gp.mutable_ref) {
@@ -472,13 +787,35 @@ bool AuditGeneratedTableAgainstClassDb(const ClassDB& db, TypeID typeId, bool& o
     for (uint32_t e = 0u; enumsOk && e < gen::kEnumCount; ++e) {
         const gen::EnumBinding& ge = gen::kEnums[e];
         const EnumInfo* re = db.FindEnumByGuid(ge.enum_guid);
-        if (re == nullptr || re->name.View() != StringView(ge.name) || re->values.Size() != ge.value_count) {
+        if (re == nullptr || ge.name == nullptr || re->name.View() != StringView(ge.name) ||
+            re->values.Size() != ge.value_count || (ge.value_count > 0u && ge.values == nullptr)) {
             enumsOk = false;
             if (propsOk && methodsOk) {
                 WriteMismatchDiag(outFirstMismatch, ErrorCode::IncompatibleContent, 0u,
                                   "enum descriptor mismatch between generated header and ClassDB");
             }
             break;
+        }
+        for (uint32_t v = 0u; v < ge.value_count; ++v) {
+            const gen::EnumValueBinding& gev = ge.values[v];
+            bool foundVal = false;
+            if (gev.name != nullptr) {
+                for (size_t rv = 0u; rv < re->values.Size(); ++rv) {
+                    const EnumValueInfo* rev = re->values.TryGet(rv);
+                    if (rev != nullptr && rev->name.View() == StringView(gev.name) && rev->value == gev.value) {
+                        foundVal = true;
+                        break;
+                    }
+                }
+            }
+            if (!foundVal) {
+                enumsOk = false;
+                if (propsOk && methodsOk) {
+                    WriteMismatchDiag(outFirstMismatch, ErrorCode::IncompatibleContent, 0u,
+                                      "enum member value mismatch between generated header and ClassDB");
+                }
+                break;
+            }
         }
     }
     outEnumsOk = enumsOk;
@@ -491,6 +828,12 @@ Wire07BindingHost::~Wire07BindingHost() { Shutdown(); }
 
 void Wire07BindingHost::Shutdown() noexcept {
     if (m_impl != nullptr) {
+        UnregisterLiveHandle(&m_impl->cHandle, m_impl);
+        m_impl->initialized = false;
+        m_impl->magic = 0u;
+        m_impl->generation = 0u;
+        m_impl->cHandle.impl = nullptr;
+        m_impl->cHandle.generation = 0u;
         m_impl->~Wire07BindingHostImpl();
         m_allocator.DeallocateRaw(m_impl, sizeof(Wire07BindingHostImpl), alignof(Wire07BindingHostImpl));
         m_impl = nullptr;
@@ -502,14 +845,17 @@ Result<void> Wire07BindingHost::Initialize(AllocatorContext allocator, StringVie
                                            Wire07Diag& outDiag) noexcept {
     Shutdown();
     outDiag = Wire07Diag{};
-    if (!allocator.IsValid() || logicBodySource.IsEmpty()) {
-        return Result<void>::Failure(
-            Error{ErrorCode::InvalidArgument, StringView("WIRE07.Host"), StringView("invalid init args"), 0});
+    if (!allocator.IsValid() || logicBodySource.Data() == nullptr || logicBodySource.IsEmpty() ||
+        HasEmbeddedNul(logicBodySource)) {
+        const Error err{ErrorCode::InvalidArgument, StringView("WIRE07.Host"), StringView("invalid init args"), 0};
+        CopyError(err, outDiag);
+        return Result<void>::Failure(err);
     }
     void* mem = allocator.AllocateRaw(sizeof(Wire07BindingHostImpl), alignof(Wire07BindingHostImpl));
     if (mem == nullptr) {
-        return Result<void>::Failure(
-            Error{ErrorCode::OutOfMemory, StringView("WIRE07.Host"), StringView("alloc host impl failed"), 0});
+        const Error err{ErrorCode::OutOfMemory, StringView("WIRE07.Host"), StringView("alloc host impl failed"), 0};
+        CopyError(err, outDiag);
+        return Result<void>::Failure(err);
     }
     m_allocator = allocator;
     m_impl = ::new (mem) Wire07BindingHostImpl(allocator);
@@ -543,18 +889,23 @@ Result<void> Wire07BindingHost::Initialize(AllocatorContext allocator, StringVie
     // Verify generated das_bindings.hpp matches ClassDB 1-for-1 (including exactTypeGuid, tombstones, method signatures).
     if (!AuditGeneratedTableAgainstClassDb(m_impl->classDb, m_impl->hudTypeId, m_impl->allPropertiesMatched,
                                            m_impl->allMethodsMatched, m_impl->allEnumsMatched, &outDiag)) {
+        const Error err{ErrorCode::IncompatibleContent, StringView("WIRE07.Host"),
+                        StringView("generated das_bindings.hpp diverged from ClassDB"), 0};
+        if (outDiag.code == ErrorCode::Ok) {
+            CopyError(err, outDiag);
+        }
         Shutdown();
-        return Result<void>::Failure(Error{ErrorCode::IncompatibleContent, StringView("WIRE07.Host"),
-                                           StringView("generated das_bindings.hpp diverged from ClassDB"), 0});
+        return Result<void>::Failure(err);
     }
 
     // Resolve method IDs using names from generated das_bindings.hpp!
     Result<StringName> applyName = m_impl->classDb.InternName(StringView(gen::kPlayerHudStateApplyAction.name));
     Result<StringName> rateName = m_impl->classDb.InternName(StringView(gen::kPlayerHudStateComputeRating.name));
     if (applyName.IsErr() || rateName.IsErr()) {
+        const Error err{ErrorCode::OutOfMemory, StringView("WIRE07.Host"), StringView("method name intern failed"), 0};
+        CopyError(err, outDiag);
         Shutdown();
-        return Result<void>::Failure(
-            Error{ErrorCode::OutOfMemory, StringView("WIRE07.Host"), StringView("method name intern failed"), 0});
+        return Result<void>::Failure(err);
     }
     m_impl->applyActionName = applyName.Value();
     m_impl->computeRatingName = rateName.Value();
@@ -566,19 +917,22 @@ Result<void> Wire07BindingHost::Initialize(AllocatorContext allocator, StringVie
     Result<MethodID> rateId =
         m_impl->classDb.ResolveMethod(m_impl->hudTypeId, m_impl->computeRatingName, Span<const VariantType>(rateArgs, 1u));
     if (applyId.IsErr() || rateId.IsErr()) {
+        const Error err{ErrorCode::NotFound, StringView("WIRE07.Host"),
+                        StringView("failed to resolve generated methods"), 0};
+        CopyError(err, outDiag);
         Shutdown();
-        return Result<void>::Failure(
-            Error{ErrorCode::NotFound, StringView("WIRE07.Host"), StringView("failed to resolve generated methods"), 0});
+        return Result<void>::Failure(err);
     }
     m_impl->applyActionMethodId = applyId.Value();
     m_impl->computeRatingMethodId = rateId.Value();
 
     Result<String> schemaJson = m_impl->classDb.ExportApiSchemaJson();
     Result<uint64_t> schemaHash = m_impl->classDb.ComputeSchemaHash();
-    if (schemaJson.IsErr() || schemaHash.IsErr()) {
+    if (schemaJson.IsErr() || schemaHash.IsErr() || schemaJson.Value().View().Size() > UINT32_MAX) {
+        const Error err{ErrorCode::InternalError, StringView("WIRE07.Host"), StringView("schema export failed"), 0};
+        CopyError(err, outDiag);
         Shutdown();
-        return Result<void>::Failure(
-            Error{ErrorCode::InternalError, StringView("WIRE07.Host"), StringView("schema export failed"), 0});
+        return Result<void>::Failure(err);
     }
     m_impl->schemaBytes = static_cast<uint32_t>(schemaJson.Value().View().Size());
     m_impl->schemaHash = schemaHash.Value();
@@ -586,9 +940,11 @@ Result<void> Wire07BindingHost::Initialize(AllocatorContext allocator, StringVie
     // Build daScript source by prepending the generated field-ID & enum prologue from das_bindings.hpp!
     String assembledDas(allocator);
     if (!BuildGeneratedDasSource(assembledDas, logicBodySource, m_impl->prologueBytes)) {
+        const Error err{ErrorCode::OutOfMemory, StringView("WIRE07.Host"),
+                        StringView("failed to build generated .das"), 0};
+        CopyError(err, outDiag);
         Shutdown();
-        return Result<void>::Failure(
-            Error{ErrorCode::OutOfMemory, StringView("WIRE07.Host"), StringView("failed to build generated .das"), 0});
+        return Result<void>::Failure(err);
     }
 
     reload::ReloadDiagnostic diag{};
@@ -620,12 +976,25 @@ Result<void> Wire07BindingHost::Initialize(AllocatorContext allocator, StringVie
         Shutdown();
         return Result<void>::Failure(sub.GetError());
     }
+
+    uint64_t liveGen = 0u;
+    if (!RegisterLiveHandle(&m_impl->cHandle, m_impl, liveGen)) {
+        const Error err{ErrorCode::OutOfCapacity, StringView("WIRE07.Host"),
+                        StringView("live handle registry capacity exhausted"), 0};
+        CopyError(err, outDiag);
+        Shutdown();
+        return Result<void>::Failure(err);
+    }
+    m_impl->generation = liveGen;
+    m_impl->cHandle.impl = m_impl;
+    m_impl->cHandle.generation = liveGen;
+    m_impl->initialized = true;
     return Result<void>::Success();
 }
 
 Wire07TableAudit Wire07BindingHost::GetTableAudit() const noexcept {
     Wire07TableAudit audit{};
-    if (m_impl == nullptr) {
+    if (!IsHostReady(m_impl)) {
         return audit;
     }
     audit.schemaHash = m_impl->schemaHash;
@@ -642,17 +1011,21 @@ Wire07TableAudit Wire07BindingHost::GetTableAudit() const noexcept {
 }
 
 NovaPlayerHudState* Wire07BindingHost::CAbiHandle() noexcept {
-    return m_impl != nullptr ? &m_impl->cHandle : nullptr;
+    return IsHostReady(m_impl) ? &m_impl->cHandle : nullptr;
 }
 
 const NovaPlayerHudState* Wire07BindingHost::CAbiHandle() const noexcept {
-    return m_impl != nullptr ? &m_impl->cHandle : nullptr;
+    return IsHostReady(m_impl) ? &m_impl->cHandle : nullptr;
 }
 
 Result<int64_t> Wire07BindingHost::ReadInt64ByFieldId(uint64_t stableFieldId) const noexcept {
-    if (m_impl == nullptr) {
+    if (!IsHostReady(m_impl)) {
         return Result<int64_t>::Failure(
             Error{ErrorCode::InvalidState, StringView("WIRE07.Host"), StringView("not initialized"), 0});
+    }
+    if (stableFieldId == 0u) {
+        return Result<int64_t>::Failure(
+            Error{ErrorCode::InvalidArgument, StringView("WIRE07.Host"), StringView("zero stableFieldId"), 0});
     }
     const PropertyInfo* prop = m_impl->classDb.FindProperty(m_impl->hudTypeId, stableFieldId);
     if (prop == nullptr || prop->getter == nullptr) {
@@ -672,9 +1045,13 @@ Result<int64_t> Wire07BindingHost::ReadInt64ByFieldId(uint64_t stableFieldId) co
 }
 
 Result<bool> Wire07BindingHost::ReadBoolByFieldId(uint64_t stableFieldId) const noexcept {
-    if (m_impl == nullptr) {
+    if (!IsHostReady(m_impl)) {
         return Result<bool>::Failure(
             Error{ErrorCode::InvalidState, StringView("WIRE07.Host"), StringView("not initialized"), 0});
+    }
+    if (stableFieldId == 0u) {
+        return Result<bool>::Failure(
+            Error{ErrorCode::InvalidArgument, StringView("WIRE07.Host"), StringView("zero stableFieldId"), 0});
     }
     const PropertyInfo* prop = m_impl->classDb.FindProperty(m_impl->hudTypeId, stableFieldId);
     if (prop == nullptr || prop->getter == nullptr) {
@@ -696,17 +1073,19 @@ Result<bool> Wire07BindingHost::ReadBoolByFieldId(uint64_t stableFieldId) const 
 Result<int64_t> Wire07BindingHost::InvokeApplyAction(int64_t modeRaw, int64_t delta, bool usePtrCall,
                                                      Wire07Diag& outDiag) noexcept {
     outDiag = Wire07Diag{};
-    if (m_impl == nullptr) {
-        return Result<int64_t>::Failure(
-            Error{ErrorCode::InvalidState, StringView("WIRE07.Host"), StringView("not initialized"), 0});
+    if (!IsHostReady(m_impl)) {
+        const Error err{ErrorCode::InvalidState, StringView("WIRE07.Host"), StringView("not initialized"), 0};
+        CopyError(err, outDiag);
+        return Result<int64_t>::Failure(err);
     }
     reload::ClearDiagnostic(m_impl->lastDiag);
 
     if (usePtrCall) {
         const MethodInfo* method = m_impl->classDb.FindMethod(m_impl->hudTypeId, m_impl->applyActionMethodId);
         if (method == nullptr) {
-            return Result<int64_t>::Failure(
-                Error{ErrorCode::NotFound, StringView("WIRE07.Host"), StringView("missing ApplyAction"), 0});
+            const Error err{ErrorCode::NotFound, StringView("WIRE07.Host"), StringView("missing ApplyAction"), 0};
+            CopyError(err, outDiag);
+            return Result<int64_t>::Failure(err);
         }
         int64_t outScore = -1;
         const PtrArgSlot slots[2] = {
@@ -739,8 +1118,9 @@ Result<int64_t> Wire07BindingHost::InvokeApplyAction(int64_t modeRaw, int64_t de
     }
     int64_t outScore = 0;
     if (!res.Value().TryGetInt64(outScore)) {
-        return Result<int64_t>::Failure(
-            Error{ErrorCode::IncompatibleContent, StringView("WIRE07.Host"), StringView("non-Int64 return"), 0});
+        const Error err{ErrorCode::IncompatibleContent, StringView("WIRE07.Host"), StringView("non-Int64 return"), 0};
+        CopyError(err, outDiag);
+        return Result<int64_t>::Failure(err);
     }
     return Result<int64_t>::Success(outScore);
 }
@@ -748,15 +1128,19 @@ Result<int64_t> Wire07BindingHost::InvokeApplyAction(int64_t modeRaw, int64_t de
 Result<int64_t> Wire07BindingHost::InvokeComputeRating(int64_t weight, bool usePtrCall, bool useDefaultArg,
                                                        Wire07Diag& outDiag) noexcept {
     outDiag = Wire07Diag{};
-    if (m_impl == nullptr) {
-        return Result<int64_t>::Failure(
-            Error{ErrorCode::InvalidState, StringView("WIRE07.Host"), StringView("not initialized"), 0});
+    if (!IsHostReady(m_impl)) {
+        const Error err{ErrorCode::InvalidState, StringView("WIRE07.Host"), StringView("not initialized"), 0};
+        CopyError(err, outDiag);
+        return Result<int64_t>::Failure(err);
     }
+    reload::ClearDiagnostic(m_impl->lastDiag);
+
     if (usePtrCall && !useDefaultArg) {
         const MethodInfo* method = m_impl->classDb.FindMethod(m_impl->hudTypeId, m_impl->computeRatingMethodId);
         if (method == nullptr) {
-            return Result<int64_t>::Failure(
-                Error{ErrorCode::NotFound, StringView("WIRE07.Host"), StringView("missing ComputeRating"), 0});
+            const Error err{ErrorCode::NotFound, StringView("WIRE07.Host"), StringView("missing ComputeRating"), 0};
+            CopyError(err, outDiag);
+            return Result<int64_t>::Failure(err);
         }
         int64_t outRating = 0;
         const PtrArgSlot slot{&weight, sizeof(int64_t), alignof(int64_t), VariantType::Int64};
@@ -765,6 +1149,10 @@ Result<int64_t> Wire07BindingHost::InvokeComputeRating(int64_t weight, bool useP
         if (invoked.IsErr()) {
             CopyError(invoked.GetError(), outDiag);
             return Result<int64_t>::Failure(invoked.GetError());
+        }
+        if (m_impl->lastDiag.error.code != ErrorCode::Ok) {
+            CopyReloadDiag(m_impl->lastDiag, outDiag);
+            return Result<int64_t>::Failure(m_impl->lastDiag.error);
         }
         return Result<int64_t>::Success(outRating);
     }
@@ -779,8 +1167,9 @@ Result<int64_t> Wire07BindingHost::InvokeComputeRating(int64_t weight, bool useP
     }
     int64_t outRating = 0;
     if (!res.Value().TryGetInt64(outRating)) {
-        return Result<int64_t>::Failure(
-            Error{ErrorCode::IncompatibleContent, StringView("WIRE07.Host"), StringView("non-Int64 return"), 0});
+        const Error err{ErrorCode::IncompatibleContent, StringView("WIRE07.Host"), StringView("non-Int64 return"), 0};
+        CopyError(err, outDiag);
+        return Result<int64_t>::Failure(err);
     }
     return Result<int64_t>::Success(outRating);
 }
@@ -788,9 +1177,17 @@ Result<int64_t> Wire07BindingHost::InvokeComputeRating(int64_t weight, bool useP
 Result<Wire07CompatProbeResult> Wire07BindingHost::ProbeSchemaCompatibilityRejections(
     StringView droppedHpScriptBody, Wire07Diag& outDiag) noexcept {
     outDiag = Wire07Diag{};
-    if (m_impl == nullptr) {
-        return Result<Wire07CompatProbeResult>::Failure(
-            Error{ErrorCode::InvalidState, StringView("WIRE07.Host"), StringView("not initialized"), 0});
+    if (!IsHostReady(m_impl)) {
+        const Error err{ErrorCode::InvalidState, StringView("WIRE07.Host"), StringView("not initialized"), 0};
+        CopyError(err, outDiag);
+        return Result<Wire07CompatProbeResult>::Failure(err);
+    }
+    if (!droppedHpScriptBody.IsEmpty() &&
+        (droppedHpScriptBody.Data() == nullptr || HasEmbeddedNul(droppedHpScriptBody))) {
+        const Error err{ErrorCode::InvalidArgument, StringView("WIRE07.Compat"),
+                        StringView("invalid droppedHpScriptBody"), 0};
+        CopyError(err, outDiag);
+        return Result<Wire07CompatProbeResult>::Failure(err);
     }
     Wire07CompatProbeResult out{};
 
@@ -806,12 +1203,9 @@ Result<Wire07CompatProbeResult> Wire07BindingHost::ProbeSchemaCompatibilityRejec
         const Result<void> compat = cand.CheckCompatibilityWith(m_impl->classDb);
         out.dropRequiredHpRejected = compat.IsErr() && compat.Code() == ErrorCode::IncompatibleContent;
         out.dropRequiredHpError = compat.IsErr() ? compat.Code() : ErrorCode::Ok;
-        if (compat.IsErr() && compat.GetError().message.Data() != nullptr) {
-            const size_t n = compat.GetError().message.Size() < (sizeof(out.dropRequiredHpMessage) - 1u)
-                                 ? compat.GetError().message.Size()
-                                 : (sizeof(out.dropRequiredHpMessage) - 1u);
-            memcpy(out.dropRequiredHpMessage, compat.GetError().message.Data(), n);
-            out.dropRequiredHpMessage[n] = '\0';
+        if (compat.IsErr()) {
+            CopyStringViewBounded(out.dropRequiredHpMessage, sizeof(out.dropRequiredHpMessage),
+                                  compat.GetError().message);
         }
     }
 
@@ -912,9 +1306,8 @@ Result<Wire07CompatProbeResult> Wire07BindingHost::ProbeSchemaCompatibilityRejec
             const bool auditOk = AuditGeneratedTableAgainstClassDb(candSig, regSig.Value(), pOk, mOk, eOk, &staleDiag);
             out.staleHeaderMismatchRejected = !auditOk && pOk && !mOk && staleDiag.code == ErrorCode::IncompatibleContent;
             if (staleDiag.detail[0] != '\0') {
-                const size_t n = sizeof(out.staleHeaderMismatchDetail) - 1u;
-                memcpy(out.staleHeaderMismatchDetail, staleDiag.detail, n);
-                out.staleHeaderMismatchDetail[n] = '\0';
+                CopyCStringBounded(out.staleHeaderMismatchDetail, sizeof(out.staleHeaderMismatchDetail),
+                                   staleDiag.detail, sizeof(staleDiag.detail));
             }
         }
     }
@@ -980,13 +1373,28 @@ Result<Wire07CompatProbeResult> Wire07BindingHost::ProbeSchemaCompatibilityRejec
                                                                       uint64_t version,
                                                                       reload::ReloadDiagnostic& d) noexcept {
                     auto* self = static_cast<CompatGatedFactory*>(ctx);
+                    if (self == nullptr || self->inner.prepare == nullptr) {
+                        reload::SetDiagnostic(d, ErrorCode::InvalidState, reload::ReloadPhase::Prepare,
+                                              StringView("null compat-gated factory"), pid, 0u, 0u);
+                        return Result<Unique<reload::IReloadProgram>>::Failure(d.error);
+                    }
                     Result<Unique<reload::IReloadProgram>> prog =
                         self->inner.prepare(self->inner.context, pid, version, d);
                     if (prog.IsErr()) {
                         return prog;
                     }
+                    if (prog.Value().Get() == nullptr) {
+                        reload::SetDiagnostic(d, ErrorCode::InternalError, reload::ReloadPhase::Prepare,
+                                              StringView("prepared null program"), pid, 0u, 0u);
+                        return Result<Unique<reload::IReloadProgram>>::Failure(d.error);
+                    }
                     const reload::StateSchema& candSchema = prog.Value()->Schema();
                     const gen::TypeBinding& gType = gen::kTypes[0];
+                    if (gType.property_count > 0u && gType.properties == nullptr) {
+                        reload::SetDiagnostic(d, ErrorCode::InternalError, reload::ReloadPhase::Prepare,
+                                              StringView("null generated property table"), pid, 0u, 0u);
+                        return Result<Unique<reload::IReloadProgram>>::Failure(d.error);
+                    }
                     constexpr uint32_t kSaveFlagBit = 1u << 5;
                     for (uint32_t i = 0u; i < gType.property_count; ++i) {
                         const gen::PropertyBinding& prop = gType.properties[i];
@@ -1024,11 +1432,11 @@ Result<Wire07CompatProbeResult> Wire07BindingHost::ProbeSchemaCompatibilityRejec
 }
 
 uint64_t Wire07BindingHost::ActiveProgramVersion() const noexcept {
-    return m_impl != nullptr ? m_impl->session.ProgramVersion(Wire07BindingHostImpl::kHudProgramId) : 0u;
+    return IsHostReady(m_impl) ? m_impl->session.ProgramVersion(Wire07BindingHostImpl::kHudProgramId) : 0u;
 }
 
 uint32_t Wire07BindingHost::ActiveFieldCount() const noexcept {
-    if (m_impl == nullptr) {
+    if (!IsHostReady(m_impl)) {
         return 0u;
     }
     const reload::StateInstance* st = m_impl->session.InstanceState(m_impl->instance);
@@ -1041,44 +1449,57 @@ uint32_t Wire07BindingHost::ActiveFieldCount() const noexcept {
 extern "C" {
 
 int32_t nova_player_hud_state_get_score(const NovaPlayerHudState* self, int64_t* out_value) {
-    if (self == nullptr || self->impl == nullptr || out_value == nullptr) return -1;
-    const nova::Result<nova::Variant> r = nova::wire07::GetScore(self->impl);
-    if (r.IsErr() || !r.Value().TryGetInt64(*out_value)) return -2;
+    const nova::wire07::Wire07BindingHostImpl* impl = nova::wire07::ResolveLiveHost(self);
+    if (impl == nullptr || out_value == nullptr) return -1;
+    const nova::Result<nova::Variant> r = nova::wire07::GetScore(impl);
+    int64_t tmp = 0;
+    if (r.IsErr() || !r.Value().TryGetInt64(tmp)) return -2;
+    *out_value = tmp;
     return 0;
 }
 
 int32_t nova_player_hud_state_set_score(NovaPlayerHudState* self, int64_t value) {
-    if (self == nullptr || self->impl == nullptr) return -1;
-    return nova::wire07::SetScore(self->impl, nova::Variant::FromInt64(value)).IsOk() ? 0 : -2;
+    nova::wire07::Wire07BindingHostImpl* impl = nova::wire07::ResolveLiveHost(self);
+    if (impl == nullptr) return -1;
+    return nova::wire07::SetScore(impl, nova::Variant::FromInt64(value)).IsOk() ? 0 : -2;
 }
 
 int32_t nova_player_hud_state_get_hp(const NovaPlayerHudState* self, int64_t* out_value) {
-    if (self == nullptr || self->impl == nullptr || out_value == nullptr) return -1;
-    const nova::Result<nova::Variant> r = nova::wire07::GetHp(self->impl);
-    if (r.IsErr() || !r.Value().TryGetInt64(*out_value)) return -2;
+    const nova::wire07::Wire07BindingHostImpl* impl = nova::wire07::ResolveLiveHost(self);
+    if (impl == nullptr || out_value == nullptr) return -1;
+    const nova::Result<nova::Variant> r = nova::wire07::GetHp(impl);
+    int64_t tmp = 0;
+    if (r.IsErr() || !r.Value().TryGetInt64(tmp)) return -2;
+    *out_value = tmp;
     return 0;
 }
 
 int32_t nova_player_hud_state_set_hp(NovaPlayerHudState* self, int64_t value) {
-    if (self == nullptr || self->impl == nullptr) return -1;
-    return nova::wire07::SetHp(self->impl, nova::Variant::FromInt64(value)).IsOk() ? 0 : -2;
+    nova::wire07::Wire07BindingHostImpl* impl = nova::wire07::ResolveLiveHost(self);
+    if (impl == nullptr) return -1;
+    return nova::wire07::SetHp(impl, nova::Variant::FromInt64(value)).IsOk() ? 0 : -2;
 }
 
 int32_t nova_player_hud_state_get_combo(const NovaPlayerHudState* self, int64_t* out_value) {
-    if (self == nullptr || self->impl == nullptr || out_value == nullptr) return -1;
-    const nova::Result<nova::Variant> r = nova::wire07::GetCombo(self->impl);
-    if (r.IsErr() || !r.Value().TryGetInt64(*out_value)) return -2;
+    const nova::wire07::Wire07BindingHostImpl* impl = nova::wire07::ResolveLiveHost(self);
+    if (impl == nullptr || out_value == nullptr) return -1;
+    const nova::Result<nova::Variant> r = nova::wire07::GetCombo(impl);
+    int64_t tmp = 0;
+    if (r.IsErr() || !r.Value().TryGetInt64(tmp)) return -2;
+    *out_value = tmp;
     return 0;
 }
 
 int32_t nova_player_hud_state_set_combo(NovaPlayerHudState* self, int64_t value) {
-    if (self == nullptr || self->impl == nullptr) return -1;
-    return nova::wire07::SetCombo(self->impl, nova::Variant::FromInt64(value)).IsOk() ? 0 : -2;
+    nova::wire07::Wire07BindingHostImpl* impl = nova::wire07::ResolveLiveHost(self);
+    if (impl == nullptr) return -1;
+    return nova::wire07::SetCombo(impl, nova::Variant::FromInt64(value)).IsOk() ? 0 : -2;
 }
 
 int32_t nova_player_hud_state_get_alive(const NovaPlayerHudState* self, uint8_t* out_value) {
-    if (self == nullptr || self->impl == nullptr || out_value == nullptr) return -1;
-    const nova::Result<nova::Variant> r = nova::wire07::GetAlive(self->impl);
+    const nova::wire07::Wire07BindingHostImpl* impl = nova::wire07::ResolveLiveHost(self);
+    if (impl == nullptr || out_value == nullptr) return -1;
+    const nova::Result<nova::Variant> r = nova::wire07::GetAlive(impl);
     bool b = false;
     if (r.IsErr() || !r.Value().TryGetBool(b)) return -2;
     *out_value = b ? 1u : 0u;
@@ -1086,13 +1507,15 @@ int32_t nova_player_hud_state_get_alive(const NovaPlayerHudState* self, uint8_t*
 }
 
 int32_t nova_player_hud_state_set_alive(NovaPlayerHudState* self, uint8_t value) {
-    if (self == nullptr || self->impl == nullptr) return -1;
-    return nova::wire07::SetAlive(self->impl, nova::Variant::FromBool(value != 0u)).IsOk() ? 0 : -2;
+    nova::wire07::Wire07BindingHostImpl* impl = nova::wire07::ResolveLiveHost(self);
+    if (impl == nullptr) return -1;
+    return nova::wire07::SetAlive(impl, nova::Variant::FromBool(value != 0u)).IsOk() ? 0 : -2;
 }
 
 int32_t nova_player_hud_state_get_shield(const NovaPlayerHudState* self, uint8_t* out_value) {
-    if (self == nullptr || self->impl == nullptr || out_value == nullptr) return -1;
-    const nova::Result<nova::Variant> r = nova::wire07::GetShield(self->impl);
+    const nova::wire07::Wire07BindingHostImpl* impl = nova::wire07::ResolveLiveHost(self);
+    if (impl == nullptr || out_value == nullptr) return -1;
+    const nova::Result<nova::Variant> r = nova::wire07::GetShield(impl);
     bool b = false;
     if (r.IsErr() || !r.Value().TryGetBool(b)) return -2;
     *out_value = b ? 1u : 0u;
@@ -1100,48 +1523,69 @@ int32_t nova_player_hud_state_get_shield(const NovaPlayerHudState* self, uint8_t
 }
 
 int32_t nova_player_hud_state_set_shield(NovaPlayerHudState* self, uint8_t value) {
-    if (self == nullptr || self->impl == nullptr) return -1;
-    return nova::wire07::SetShield(self->impl, nova::Variant::FromBool(value != 0u)).IsOk() ? 0 : -2;
+    nova::wire07::Wire07BindingHostImpl* impl = nova::wire07::ResolveLiveHost(self);
+    if (impl == nullptr) return -1;
+    return nova::wire07::SetShield(impl, nova::Variant::FromBool(value != 0u)).IsOk() ? 0 : -2;
 }
 
 int32_t nova_player_hud_state_get_bonus(const NovaPlayerHudState* self, int64_t* out_value) {
-    if (self == nullptr || self->impl == nullptr || out_value == nullptr) return -1;
-    const nova::Result<nova::Variant> r = nova::wire07::GetBonus(self->impl);
-    if (r.IsErr() || !r.Value().TryGetInt64(*out_value)) return -2;
+    const nova::wire07::Wire07BindingHostImpl* impl = nova::wire07::ResolveLiveHost(self);
+    if (impl == nullptr || out_value == nullptr) return -1;
+    const nova::Result<nova::Variant> r = nova::wire07::GetBonus(impl);
+    int64_t tmp = 0;
+    if (r.IsErr() || !r.Value().TryGetInt64(tmp)) return -2;
+    *out_value = tmp;
     return 0;
 }
 
 int32_t nova_player_hud_state_set_bonus(NovaPlayerHudState* self, int64_t value) {
-    if (self == nullptr || self->impl == nullptr) return -1;
-    return nova::wire07::SetBonus(self->impl, nova::Variant::FromInt64(value)).IsOk() ? 0 : -2;
+    nova::wire07::Wire07BindingHostImpl* impl = nova::wire07::ResolveLiveHost(self);
+    if (impl == nullptr) return -1;
+    return nova::wire07::SetBonus(impl, nova::Variant::FromInt64(value)).IsOk() ? 0 : -2;
 }
 
 int32_t nova_player_hud_state_apply_action(NovaPlayerHudState* self, int64_t mode, int64_t delta,
                                            int64_t* out_result) {
-    if (self == nullptr || self->impl == nullptr || out_result == nullptr) return -1;
+    nova::wire07::Wire07BindingHostImpl* impl = nova::wire07::ResolveLiveHost(self);
+    if (impl == nullptr || out_result == nullptr) return -1;
+    nova::reload::ClearDiagnostic(impl->lastDiag);
     const nova::Variant args[2] = {nova::Variant::FromInt64(mode), nova::Variant::FromInt64(delta)};
     const nova::Result<nova::Variant> res = nova::CallVariantByName(
-        self->impl->classDb, self->impl->hudTypeId, self->impl->applyActionName, self->impl,
+        impl->classDb, impl->hudTypeId, impl->applyActionName, impl,
         nova::Span<const nova::Variant>(args, 2u));
     if (res.IsErr()) {
-        return -static_cast<int32_t>(res.Code());
+        const int32_t errCode = static_cast<int32_t>(res.Code());
+        return errCode > 0 ? -errCode : -2;
     }
-    if (!res.Value().TryGetInt64(*out_result)) {
+    int64_t tmp = 0;
+    if (!res.Value().TryGetInt64(tmp)) {
         return -3;
     }
+    *out_result = tmp;
     return 0;
 }
 
 int32_t nova_player_hud_state_compute_rating(NovaPlayerHudState* self, int64_t weight, int64_t* out_result) {
-    if (self == nullptr || self->impl == nullptr || out_result == nullptr) return -1;
-    const nova::MethodInfo* method =
-        self->impl->classDb.FindMethod(self->impl->hudTypeId, self->impl->computeRatingMethodId);
+    nova::wire07::Wire07BindingHostImpl* impl = nova::wire07::ResolveLiveHost(self);
+    if (impl == nullptr || out_result == nullptr) return -1;
+    const nova::MethodInfo* method = impl->classDb.FindMethod(impl->hudTypeId, impl->computeRatingMethodId);
     if (method == nullptr) return -2;
+    nova::reload::ClearDiagnostic(impl->lastDiag);
+    int64_t tmp = 0;
     const nova::PtrArgSlot slot{&weight, sizeof(int64_t), alignof(int64_t), nova::VariantType::Int64};
-    const nova::PtrReturnSlot ret{out_result, sizeof(int64_t), alignof(int64_t)};
+    const nova::PtrReturnSlot ret{&tmp, sizeof(int64_t), alignof(int64_t)};
     const nova::Result<void> invoked =
-        nova::InvokePtrCall(*method, self->impl, nova::Span<const nova::PtrArgSlot>(&slot, 1u), ret);
-    return invoked.IsOk() ? 0 : -static_cast<int32_t>(invoked.Code());
+        nova::InvokePtrCall(*method, impl, nova::Span<const nova::PtrArgSlot>(&slot, 1u), ret);
+    if (invoked.IsErr()) {
+        const int32_t errCode = static_cast<int32_t>(invoked.Code());
+        return errCode > 0 ? -errCode : -2;
+    }
+    if (impl->lastDiag.error.code != nova::ErrorCode::Ok) {
+        const int32_t errCode = static_cast<int32_t>(impl->lastDiag.error.code);
+        return errCode > 0 ? -errCode : -2;
+    }
+    *out_result = tmp;
+    return 0;
 }
 
 } // extern "C"
