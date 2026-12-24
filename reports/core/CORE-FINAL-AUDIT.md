@@ -334,3 +334,26 @@
 - `tests/presentation/P18/CMakeLists.txt`：自 `c14f88b` 起缺少 `shells/windows_dx12` 依赖的 `engine/platform/core`（`nova_platform_core`）。
 - `tests/presentation/P24/CMakeLists.txt`：自 `ff9006f` 起漏挂 `vfx_cpu_runtime.cpp`/`vfx_plan.cpp`/`nef1_reader.cpp`；`tests/presentation/P24/verify.py` 无 `-B` 运行时在设 `dont_write_bytecode` 前即导入包。
 - `tests/android/verify.py:53`：STL 正则误伤 ADR-0012 允许的 `std::atomic`/`std::thread`；`shells/android/game/android_font.cpp:241-251,270-280` 连续 JNI 调用中 OOM 缺中间 `ExceptionCheck()` 且调用栈约 105 KB。
+
+---
+
+## 十五、Round 16 Wave 13 RenderGraph 正式整合、P18/P24 CMake 修复、全部 17 份消毒探针与 8 组 M0 参考探针闭环（`3983a3d..41e847b`，13/13 + 30/30 全过）
+
+### 15.1 Post-R15 主线 `3983a3d` 整仓与双真机/VFX/P18 联合验证（`r16-main-verify`，30/30 全部 PASS，0 失败 0 泄漏）
+- **MSVC VS 17 2022 x64 Release（11/11）**：`nova_verify_foundation_links`（36/36）、`nova_foundation_tests`（68/9,136）、`nova_runtime_2d_tests`、`ui_components`、`gameplay_w10`、`wave_integration`（12,940）、`telemetry`（96）、`purity_probe`、`headless`（18 组）、Win32 `win32_*` 5/5、`tests/authoring`（0 `LNK4044`）。
+- **真机双 GPU（RTX 3060 Ti D3D12 + Chrome ANGLE WebGL 2.0）与硬件 E2E（5/5）**：`run_d3d12_hardening.py`、`P18/verify_d3d12_hw.py`（8/229）、`vfx_e2e_gpu/run_vfx_gpu_e2e.py`（D3D12 9/1,822 + WebGL2 0 错 0 泄漏）、`webgl2/verify.py`（22/22 / 982）、`gpu_pixel_parity/run_pixel_parity.py`（12/12）。
+- **Post-R15 套件与门禁（14/14）**：`abi_compat`（680）、`sust03`（56/56）、`tests/android`（82）、`memory_domains`（4,272）、真机 Chrome `bundle`（49/49 & 268）、`vfx_stress`（29,806）、`verify_fuzz04`、`P22`（9,914/9,909）、`P24`（40/40）、`td025_auto_mount`（417）、`ci`（60/60）、`cmake`（12/12）、`scripts`（176/176）、`check_docs`（211 文档）。
+- **同期暴露锁内缺陷**：`engine/runtime_2d/runtime_app.cpp:45-49` 在 `-DNOVA_RUNTIME2D_HAS_UI=0 -Werror`（`td025 --with-wasm`）下触发 `-Wunused-const-variable`/`-Wunused-function`（位于历史锁内，已建档）。
+
+### 15.2 Round 16 13 组独立复核通过合入主线（73 文件，`+16,084 / -3,164` 行）
+- **A 组（`rev-r16-a` 5/5 PASS）**：
+  - `db7c44d`（`r16-w13-rendergraph`）：完成首个 100% 无锁 Wave 13 分支 **`wave13/rendergraph-diag`**（`cb4b327`）正式整合至 `main`（RenderGraph 执行诊断、安全区视口裁剪与设备代次重置恢复），完整保留 Rounds 5–13 加固；`rhi/verify.py` 双端一致（`render_core` 17/947，新增 `C09-06`/`C09-07` +138 项）、真机 Chrome `webgl2` 22/22、真机 D3D12 vs WebGL2 像素一致 12/12、MSVC `runtime_2d`/`wave_integration`（12,940）全过。
+  - `d2c98f2`（`r16-fix-p18-p24-cmake`）：修复 `P18/CMakeLists.txt` 缺 `nova_platform_core` 与 `P24/CMakeLists.txt` 漏挂 VFX 源文件，两套独立 CMake 直接配置构建与真机 D3D12 `verify_d3d12_hw.py`（8/229）、P24 `SPINE=ON/OFF`（146/143）全过。
+  - `cdae420` & `7c22204`：加固全仓全部 17 份 `sanitizer_probe.cpp`（`NOVA_PROBE_NOINLINE` + `volatile` 防 `-O2` 消除、宏互斥 `#error`，全部 17/17 ASan+UBSan+LSan `-O2` 实爆通过）。
+  - `45118ea`：加固 `tests/vulkan_android/run_device_4be26c9c.py` 与 `probes/new-game/verify.py`（含复核拦截修复的混合斜杠 UNC 回环拦截、NTFS 联接祖先拦截、严格 JSON 与真机诚实守门）。
+- **B 组（`rev-r16-b` 5/5 PASS）**：`73e95ff`（`probes/foundation` 4/4 MSVC+WASM+C99+ASan/UBSan）、`d963a77`（`probes/common` 20/20 + 4,185 项）、`95c422a`（`probes/cost` 14/14，零放宽预算）、`8c9ebf0`（`probes/shader` 23/23）、`f5cd895`（`probes/ui` PIMPL 零 RmlUi 头泄漏、187/187 WASM 实编 + 14/14）。
+- **C 组（`rev-r16-c` 3/3 PASS）**：`832bc70`（`probes/script` 18/18 + MSVC/ASan/UBSan）、`1d10549`（`probes/restore` 14/14 + 199/199 信封对抗探针）、`41e847b`（`probes/combined` 纯 stdlib Win32 RSS/Node Brotli + 4 `.cpp` Emscripten 实编通过）。
+
+### 15.3 Round 16 暴露的未占用回归（立即排入 Round 17 当轮清零）
+- `engine/foundation/text/utf8.hpp` vs `tests/harden_strings`：Round 13 `741c674` 修改 `ValidateUtf8` 截断前缀错误码后，`tests/harden_strings` 出现 13/40,197 处 `ValidateUtf8` 断言不匹配。
+- `tests/presentation/P18/verify_d3d12_hw.py:validate_output_dir`：未拒绝混合斜杠 UNC 前缀（`\/127.0.0.1\...`、`/\\127.0.0.1\...`）。
