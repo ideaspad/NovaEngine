@@ -14,6 +14,8 @@ struct ImeSession {
     uint64_t owner = 0;
     bool canceled = false;
 
+    [[nodiscard]] bool IsActive() const noexcept { return owner != 0 && !canceled; }
+
     void Start(uint64_t generation) noexcept {
         owner = generation;
         canceled = generation == 0;

@@ -71,6 +71,188 @@ struct Clock {
            ((GetKeyState(VK_NUMLOCK) & 1) ? input::kModNumLock : 0u);
 }
 
+// ABI-compatible XInput state mirror so windows_host.cpp never requires static xinput.lib (CORE-46 / GAP-46-01).
+struct Win32XInputGamepad {
+    uint16_t buttons = 0u;
+    uint8_t leftTrigger = 0u;
+    uint8_t rightTrigger = 0u;
+    int16_t thumbLX = 0;
+    int16_t thumbLY = 0;
+    int16_t thumbRX = 0;
+    int16_t thumbRY = 0;
+};
+
+struct Win32XInputState {
+    uint32_t packetNumber = 0u;
+    Win32XInputGamepad gamepad{};
+};
+
+using Win32XInputGetStateFn = uint32_t(__stdcall*)(uint32_t userIndex, Win32XInputState* state);
+
+// Dynamically polls connected XInput controllers for UI/navigation edges without blocking or
+// leaking keys on disconnect/focus loss.
+struct Win32GamepadPoller {
+    static constexpr uint32_t kMaxSlots = 4u;
+    static constexpr uint16_t kBitUp = 1u << 0u;
+    static constexpr uint16_t kBitDown = 1u << 1u;
+    static constexpr uint16_t kBitLeft = 1u << 2u;
+    static constexpr uint16_t kBitRight = 1u << 3u;
+    static constexpr uint16_t kBitConfirm = 1u << 4u;
+    static constexpr uint16_t kBitCancel = 1u << 5u;
+    static constexpr uint16_t kBitPrev = 1u << 6u;
+    static constexpr uint16_t kBitNext = 1u << 7u;
+
+    static constexpr uint16_t kXInputDpadUp = 0x0001u;
+    static constexpr uint16_t kXInputDpadDown = 0x0002u;
+    static constexpr uint16_t kXInputDpadLeft = 0x0004u;
+    static constexpr uint16_t kXInputDpadRight = 0x0008u;
+    static constexpr uint16_t kXInputLeftShoulder = 0x0100u;
+    static constexpr uint16_t kXInputRightShoulder = 0x0200u;
+    static constexpr uint16_t kXInputButtonA = 0x1000u;
+    static constexpr uint16_t kXInputButtonB = 0x2000u;
+    static constexpr int16_t kStickPressThreshold = 12000;
+    static constexpr int16_t kStickReleaseThreshold = 7849;
+
+    HMODULE module = nullptr;
+    Win32XInputGetStateFn getState = nullptr;
+    uint16_t heldMask = 0u;
+    uint8_t stickMask = 0u;
+    bool connected[kMaxSlots]{};
+
+    void Initialize() noexcept {
+        if (getState != nullptr) {
+            return;
+        }
+        static constexpr const wchar_t* kDlls[] = {L"xinput1_4.dll", L"xinput1_3.dll", L"xinput9_1_0.dll"};
+        for (const wchar_t* dll : kDlls) {
+            HMODULE loaded = LoadLibraryW(dll);
+            if (!loaded) {
+                continue;
+            }
+            const auto fn = reinterpret_cast<Win32XInputGetStateFn>(GetProcAddress(loaded, "XInputGetState"));
+            if (fn != nullptr) {
+                module = loaded;
+                getState = fn;
+                return;
+            }
+            FreeLibrary(loaded);
+        }
+    }
+
+    void Shutdown() noexcept {
+        heldMask = 0u;
+        stickMask = 0u;
+        for (bool& slot : connected) {
+            slot = false;
+        }
+        getState = nullptr;
+        if (module != nullptr) {
+            FreeLibrary(module);
+            module = nullptr;
+        }
+    }
+
+    void ReleaseAll(Runtime2DApp& app, uint64_t nowUs) noexcept {
+        if (heldMask == 0u) {
+            stickMask = 0u;
+            return;
+        }
+        if (app.IsInitialized() && !app.IsDeviceLost()) {
+            using input::ControlCode;
+            using input::PhysicalKey;
+            if (heldMask & kBitUp) (void)app.FeedKeyWithModifiers(ControlCode(PhysicalKey::ArrowUp), false, false, 0u, nowUs);
+            if (heldMask & kBitDown) (void)app.FeedKeyWithModifiers(ControlCode(PhysicalKey::ArrowDown), false, false, 0u, nowUs);
+            if (heldMask & kBitLeft) (void)app.FeedKeyWithModifiers(ControlCode(PhysicalKey::ArrowLeft), false, false, 0u, nowUs);
+            if (heldMask & kBitRight) (void)app.FeedKeyWithModifiers(ControlCode(PhysicalKey::ArrowRight), false, false, 0u, nowUs);
+            if (heldMask & kBitConfirm) (void)app.FeedKeyWithModifiers(ControlCode(PhysicalKey::Enter), false, false, 0u, nowUs);
+            if (heldMask & kBitPrev) (void)app.FeedKeyWithModifiers(ControlCode(PhysicalKey::Tab), false, false, input::kModShift, nowUs);
+            if (heldMask & kBitNext) (void)app.FeedKeyWithModifiers(ControlCode(PhysicalKey::Tab), false, false, 0u, nowUs);
+        }
+        heldMask = 0u;
+        stickMask = 0u;
+    }
+
+    void Poll(Runtime2DApp& app, WindowsDisplayHapticsBridge& displayHaptics, uint64_t nowUs,
+              bool allowDispatch) noexcept {
+        if (getState == nullptr) {
+            return;
+        }
+        uint16_t nextMask = 0u;
+        uint8_t nextStick = 0u;
+        bool anyConnected = false;
+        for (uint32_t slot = 0u; slot < kMaxSlots; ++slot) {
+            Win32XInputState state{};
+            const uint32_t err = getState(slot, &state);
+            const bool isConnected = (err == kWin32ErrorSuccess);
+            if (isConnected != connected[slot]) {
+                connected[slot] = isConnected;
+                if (app.IsInitialized()) {
+                    (void)app.SyncGamepadConnection(slot, isConnected, static_cast<uint64_t>(slot + 1u), true);
+                }
+                if (isConnected) {
+                    (void)displayHaptics.ConnectGamepad(slot, static_cast<uint64_t>(slot + 1u), true);
+                } else {
+                    (void)displayHaptics.DisconnectGamepad(slot);
+                }
+            }
+            if (!isConnected) {
+                continue;
+            }
+            anyConnected = true;
+            const uint16_t b = state.gamepad.buttons;
+            const bool upStick = (stickMask & kBitUp) ? (state.gamepad.thumbLY >= kStickReleaseThreshold)
+                                                      : (state.gamepad.thumbLY >= kStickPressThreshold);
+            const bool downStick = (stickMask & kBitDown) ? (state.gamepad.thumbLY <= -kStickReleaseThreshold)
+                                                          : (state.gamepad.thumbLY <= -kStickPressThreshold);
+            const bool leftStick = (stickMask & kBitLeft) ? (state.gamepad.thumbLX <= -kStickReleaseThreshold)
+                                                          : (state.gamepad.thumbLX <= -kStickPressThreshold);
+            const bool rightStick = (stickMask & kBitRight) ? (state.gamepad.thumbLX >= kStickReleaseThreshold)
+                                                            : (state.gamepad.thumbLX >= kStickPressThreshold);
+            if (upStick) nextStick |= kBitUp;
+            if (downStick) nextStick |= kBitDown;
+            if (leftStick) nextStick |= kBitLeft;
+            if (rightStick) nextStick |= kBitRight;
+
+            if ((b & kXInputDpadUp) || upStick) nextMask |= kBitUp;
+            if ((b & kXInputDpadDown) || downStick) nextMask |= kBitDown;
+            if ((b & kXInputDpadLeft) || leftStick) nextMask |= kBitLeft;
+            if ((b & kXInputDpadRight) || rightStick) nextMask |= kBitRight;
+            if (b & kXInputButtonA) nextMask |= kBitConfirm;
+            if (b & kXInputButtonB) nextMask |= kBitCancel;
+            if (b & kXInputLeftShoulder) nextMask |= kBitPrev;
+            if (b & kXInputRightShoulder) nextMask |= kBitNext;
+        }
+        stickMask = nextStick;
+        if (!allowDispatch || !anyConnected) {
+            ReleaseAll(app, nowUs);
+            return;
+        }
+        using input::ControlCode;
+        using input::PhysicalKey;
+        const uint16_t changed = static_cast<uint16_t>(heldMask ^ nextMask);
+        if (changed == 0u) {
+            return;
+        }
+        auto emitKey = [&](uint16_t bit, PhysicalKey key, uint32_t mods) noexcept {
+            if (changed & bit) {
+                const bool down = (nextMask & bit) != 0u;
+                (void)app.FeedKeyWithModifiers(ControlCode(key), down, false, mods, nowUs);
+            }
+        };
+        emitKey(kBitUp, PhysicalKey::ArrowUp, 0u);
+        emitKey(kBitDown, PhysicalKey::ArrowDown, 0u);
+        emitKey(kBitLeft, PhysicalKey::ArrowLeft, 0u);
+        emitKey(kBitRight, PhysicalKey::ArrowRight, 0u);
+        emitKey(kBitConfirm, PhysicalKey::Enter, 0u);
+        emitKey(kBitPrev, PhysicalKey::Tab, input::kModShift);
+        emitKey(kBitNext, PhysicalKey::Tab, 0u);
+        if ((changed & kBitCancel) && (nextMask & kBitCancel)) {
+            (void)app.ProcessBackAction();
+        }
+        heldMask = nextMask;
+    }
+};
+
 struct Host {
     Clock clock{};
     runtime2d::WindowsVfxBackend vfxBackend;
@@ -81,6 +263,7 @@ struct Host {
 #endif
     WindowsColdStartState coldStart{};
     Win32XInputHapticsSink hapticsSink{};
+    Win32GamepadPoller gamepadPoller{};
     WindowsDisplayHapticsBridge displayHaptics{};
     uint32_t pendingDpi = 0u;
     ui::Win32GlyphRasterizer glyphs;
@@ -167,8 +350,12 @@ struct Host {
         // ImmNotifyIME can send composition messages synchronously.
         ime.Cancel();
         caretSet = false;
-        if (app.WantsTextInput())
+        if (app.WantsTextInput()) {
             Observe(app.ImeCancelComposition());
+        } else if (app.IsInitialized()) {
+            // Clear any lingering UI preedit if focus left the editable control before cancel arrived.
+            (void)app.ImeCancelComposition();
+        }
         if (const HIMC context = ImmGetContext(window)) {
             ImmNotifyIME(context, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
             ImmReleaseContext(window, context);
@@ -254,6 +441,11 @@ struct Host {
     }
 
     void Character(wchar_t ch) noexcept {
+        // Never allow stray WM_CHAR echo to duplicate text while an IMM32 composition session is active.
+        if (ime.IsActive()) {
+            highSurrogate = 0;
+            return;
+        }
         if (ch >= 0xd800u && ch <= 0xdbffu) {
             highSurrogate = ch;
             surrogateOwner = app.TextInputGeneration();
@@ -289,6 +481,11 @@ struct Host {
 #endif
         redraw = true;
         highSurrogate = 0;
+        if (!active) {
+            surrogateOwner = 0;
+            caretSet = false;
+            gamepadPoller.ReleaseAll(app, clock.Now());
+        }
         if (app.IsInitialized()) {
             if (!active && app.WantsTextInput()) {
                 Observe(app.ImeCancelComposition());
@@ -432,7 +629,10 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM w, LPARAM l) {
             case WM_IME_ENDCOMPOSITION:
                 if (host->ime.owner && host->app.WantsTextInput())
                     host->Observe(host->app.ImeCancelComposition());
+                else if (host->ime.owner && host->app.IsInitialized())
+                    (void)host->app.ImeCancelComposition();
                 host->ime.Cancel();
+                host->caretSet = false;
                 break;
 #if defined(NOVA_WIN32_HOST_TRACE)
             case WM_APP + 0x101: {
@@ -824,9 +1024,12 @@ int Pump(HWND window, Host& host, Graphics& graphics) noexcept {
         auto result = host.dirty ? UpdateSize(window, host, graphics) : Result<void>::Success();
         if (result) {
             if (host.hidden || !host.focused) {
+                host.gamepadPoller.ReleaseAll(host.app, host.clock.Now());
                 MsgWaitForMultipleObjectsEx(0, nullptr, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
                 continue;
             }
+            host.gamepadPoller.Poll(host.app, host.displayHaptics, host.clock.Now(),
+                                    host.AcceptsInput(WM_KEYDOWN));
             result = Draw(host, graphics);
             if (result)
                 host.UpdateIme(window);
@@ -864,6 +1067,7 @@ int Start(HWND window, Host& host, Graphics& graphics, const GamePackage& packag
         return 12;
     }
     (void)host.hapticsSink.Initialize();
+    host.gamepadPoller.Initialize();
     host.displayHaptics.SetHapticsSink(&host.hapticsSink);
     const uint32_t initialDpi = static_cast<uint32_t>(GetDpiForWindow(window));
     const auto stagedInitial = host.displayHaptics.StageWin32DpiMetrics(
@@ -976,6 +1180,8 @@ int RunWindowsGame(const GamePackage& package, bool validation) noexcept {
             {
                 Graphics graphics(window, allocator.Context(), profile, validation);
                 status = Start(window, *host, graphics, package, allocator.Context());
+                host->gamepadPoller.ReleaseAll(host->app, host->clock.Now());
+                host->gamepadPoller.Shutdown();
                 host->displayHaptics.Shutdown();
                 host->hapticsSink.Shutdown();
                 host->SyncDisplayHapticsDiagnostics();

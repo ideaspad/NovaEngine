@@ -684,23 +684,20 @@ struct DedupKey {
     UiFixedText<64> sourceElementId{};
 };
 
+struct ContextSlot;
+
 // RmlUi dispatches the caret through its process-wide SystemInterface just
 // before TextInputHandler::OnActivate. Capture the triggering event first.
 struct ContextKeyboard final : Rml::TextInputHandler, Rml::EventListener {
     NovaRmlSystemInterface* system = nullptr;
+    ContextSlot* owner = nullptr;
     Rml::TextInputContext* input = nullptr;
     uint64_t generation = 0u;
     KeyboardCaret caret{};
 
     void ProcessEvent(Rml::Event&) override { system->RouteKeyboard(&caret); }
     void OnActivate(Rml::TextInputContext* active) override;
-    void OnDeactivate(Rml::TextInputContext* active) override {
-        if (active == input) {
-            input = nullptr;
-            generation = 0u;
-            caret = {};
-        }
-    }
+    void OnDeactivate(Rml::TextInputContext* active) override;
     void OnDestroy(Rml::TextInputContext* active) override { OnDeactivate(active); }
 };
 
@@ -725,7 +722,11 @@ struct ContextSlot {
     // Ignore a delayed commit from the old control until the IME starts a
     // new composition or explicitly cancels the interrupted one.
     bool imeInterrupted = false;
+    uint64_t imeCompositionGen = 0u;
     ContextKeyboard keyboard{};
+    UiInputModalityState inputModality{};
+    bool gamepadConfirmHeld = false;
+    bool gamepadCancelHeld = false;
     double lastUpdateTime = 0.0;
     bool dirty = false;
     bool retryFontLayout = false;

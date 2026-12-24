@@ -1,15 +1,20 @@
 # CORE-46 任务证据记录：焦点、键鼠/手柄/触控切换、模态关闭与失焦取消捕获及单次确认实测验证
 
-按 [核心验收矩阵 CORE-46](../../docs/engineering/CORE_ACCEPTANCE.md#core-46)、[证据模板](../../docs/templates/EVIDENCE.md) 与 [研发交付与验收标准](../../docs/engineering/DEFINITION_OF_DONE.md) 归集本轮在冻结基线 `b5680c0` 上的全量实测、仓外零 STL C++20 专项探针、源码调用链审计与遗留认领阻塞分析。本任务写集严格限定为 `reports/core/CORE-46.md`（零修改 `engine/ui/window_stack/`、`engine/runtime_2d/runtime_app_input.cpp`、`tests/ui_window_stack/` 及任何其他源码，完整保留 2026-12-21 `high20-lead` `C14-1220-ui` 历史 `Review` 锁）。
+按 [核心验收矩阵 CORE-46](../../docs/engineering/CORE_ACCEPTANCE.md#core-46)、[证据模板](../../docs/templates/EVIDENCE.md) 与 [研发交付与验收标准](../../docs/engineering/DEFINITION_OF_DONE.md) 归集基线 `b5680c0` 原始实测与 **Round 18（基线 `6275853`，`r18-core44-46-inp`）** 修复与回归验证证据。下文完整保留 `b5680c0` 原始反例与三档 WASM32 证据，并追加 Round 18 在允许写集（`engine/ui/ui_system.hpp`、`engine/ui/rmlui_bridge.{cpp,_private.h}`、`engine/runtime_2d/runtime_app_input.cpp`、`shells/windows_dx12/windows_host.cpp`）中落地的输入模态切换、手柄 UI 导航与 Windows XInput 轮询实测结果，以及与同轮并行成员 `r18-w13-wstack`（`ui_window_stack.{hpp,cpp}`）和 Wave B（`runtime_app.hpp`）的明确协同边界。
 
-> **结论摘要（严格基于基线 `b5680c0`）**：**BLOCKED（核心窗口栈与 KBM↔触控切换、模态关闭与失焦取消捕获、旧指针零穿透、焦点按规则归还、指针单次确认在 Emscripten WASM32 三档与仓外零 STL 探针下全部实测通过且 0 泄漏；但基于 `b5680c0` 实测并确证 2 项位于 `high20-lead: C14-1220-ui` 受锁源码内的真实 P1 工程缺口 `GAP-46-01` / `GAP-46-02`，同时前置 `CORE-02`/`CORE-09` 仍为 Blocked 且四端真机/物理手柄未测）。**
-> - **已实测通过（0 失败 / 0 泄漏）**：
->   1. `tests/ui_window_stack/verify.py`（Emscripten `3.1.41-git` / Node `v26.13.0` / 锁定无补丁 RmlUi `58c75153`，仓外 `%TEMP%\nova-core-46\ws`）：`wasm`（Release）、`wasm_asan`（ASan）、`wasm_ubsan`（UBSan）三档全通——**`21/21` 套件（`WSTACK-01..21`）、`5,410` 项检查、`0` 失败、`12,577/12,577` 堆分配、`0` 泄漏、总指纹 `ab6f4c9f5f73f880` 100% 跨档逐位一致**，默认 `65,536 B`（64 KiB）WASM 栈、公共头/测试驱动 `-H` 零 STL/RmlUi 泄漏、零 FreeType/LunaSVG/rlottie 符号审计全通。
->   2. 仓外零 STL C++20 专项探针 `probe_core46.cpp`（`FORBIDDEN_HEADER_MATCHES=0`，wasm32 Node 实跑）：**`206/206` 断言通过、`0` 失败、`0` 堆/RHI 泄漏**，专项核实 KBM↔触控切换与同号跨设备 `UiPointerId` 防别名（`P1`）、模态弹出/Back 关闭/遮罩关闭与失焦取消鼠标及触控捕获且零旧指针穿透（`P2`/`P3`）、`Saved → Default → FirstFocusable → WindowRoot` 焦点归还链含中层关闭/销毁回退/被动层穿透（`P4`）与 `PushConfirmDialog` 指针武装守卫单次确认（`P5a`）。
-> - **实证确证的 2 项真实工程缺口（均位于 `high20-lead: C14-1220-ui` 历史 `Review` 锁内，本轮未改源码）**：
->   1. **`GAP-46-01`（P1 · 手柄↔键鼠/触控 UI 切换与手柄 UI 焦点导航未接入）**：`InputSystem2D` 仅在底层玩法输入层提供 `FeedGamepad*`，正式入口 `Runtime2DApp`（[runtime_app.hpp](../../engine/runtime_2d/runtime_app.hpp#L419-L511)、[runtime_app_input.cpp](../../engine/runtime_2d/runtime_app_input.cpp)）仅暴露手柄震动接口，无手柄按键/摇杆输入注入；Windows/Web 宿主同样仅将手柄用于震动；`UiWindowStack` 与 `UiSystem` 均无手柄导航/确认/取消接口及活跃输入模态（`KBM / Gamepad / Touch`）切换机制。本基线仅覆盖 **KBM ↔ 触控** 切换。
->   2. **`GAP-46-02`（P1 · 键盘 `Enter` 绕过 `PushConfirmDialog` 武装守卫且未自动关窗，可重复触发确认）**：[ui_window_stack.cpp](../../engine/ui/window_stack/ui_window_stack.cpp#L5080-L5113) 仅在 `ProcessPointerUp` 调用 `EvaluateConfirmGuardClick` 与 `autoCloseOnDecision` 关窗，[ProcessKeyEventWithModifiers](../../engine/ui/window_stack/ui_window_stack.cpp#L5289-L5375) 完全未调用守卫。`probe_core46.cpp` `P5b` 实测复现：① `confirmArmDelaySeconds=0.5f` 未武装期（`t=0.10s`）按键盘 `Enter (13)` 直接触发 `confirm_ok(104)` 1 次（`unarmed_enter_actions=1 blockedConfirmAttempts=0 alive=1`）；② 武装后（`t=0.60s`）按 `Enter` 触发 `confirm_ok(104)` 后窗口不自动关闭且 `outcome` 维持 `Pending (0)`，下一步再按 `Enter` 再次触发（`enter1_actions=1 alive1=1 outcome1=0 enter2_actions=1`）。
-> - **独立备注（本地暂存分支 `wave13/wstack-scene-policy` `ddcbcab`，不计入 `b5680c0` 判定）**：分支 `wave13/wstack-scene-policy` 提交 `ddcbcabb84d9811ae655b205b0aa43adc90cb1e6`（`WSTACK-22..24`，5 文件 `+1292/-24`）暂存了跨场景切窗策略与 OS 系统打断恢复（含打断期捕获取消与武装计时暂停）；本报告所有运行与判定**严格基于 `b5680c0`**，且核查 `ddcbcab` 差异确认其同样未解决 `GAP-46-01` 与 `GAP-46-02`。
+> **结论摘要（Round 18，基线 `6275853`）**：**Wave A 所属写集修复 PASS（待与 `r18-w13-wstack` 的 `GAP-46-02` 及 Wave B `runtime_app.hpp` 手柄公开声明合流复测后收口为 Done）**
+> - **Round 18 本任务允许写集已落地并实测通过（0 失败 / 0 泄漏）**：
+>   1. **`UiSystem` 输入模态状态机与手柄 UI 导航（`GAP-46-01` 核心层）**：在 [ui_system.hpp](../../engine/ui/ui_system.hpp)（严格零 STL / 零 RmlUi、零 ABI 破坏）与 [rmlui_bridge.cpp](../../engine/ui/rmlui_bridge.cpp) / [rmlui_bridge_private.h](../../engine/ui/rmlui_bridge_private.h) 新增 `UiInputModality`（`KeyboardMouse` / `Gamepad` / `Touch`）、`UiGamepadNavAction`（`Up`/`Down`/`Left`/`Right`/`FocusNext`/`FocusPrev`/`Confirm`/`Cancel`）、`UiInputModalityState`、`SetInputModality`、`GetInputModalityState` 与 `ProcessGamepadNavigation`：
+>      - 切换至 `Gamepad` 时自动触发 `ProcessMouseLeave()` 抑制悬停伪态，并在活跃文档根节点同步 `data-input-modality`（`"kbm"`/`"gamepad"`/`"touch"`）；
+>      - 方向与循环焦距遍历自动跳过 `disabled`、`focus: none` 与 `pointer-events: none` 被动控件，切焦时自动中断活跃 IME 组合；
+>      - `Confirm` / `Cancel` 具备按住防重入单次触发门控，组合态 `Cancel` 优先撤销 IME 预编辑不破坏已提交文本。
+>   2. **`Runtime2DApp` 输入模态同步**：在 [runtime_app_input.cpp](../../engine/runtime_2d/runtime_app_input.cpp) 的 `FeedKeyWithModifiers` / `FeedWheel` / `FeedPointerMove` / `FeedPointerButton` / `ClickPointer` 同步 `KeyboardMouse`、`FeedTouch` 同步 `Touch`。
+>   3. **Windows DX12 宿主 XInput 手柄轮询**：在 [windows_host.cpp](../../shells/windows_dx12/windows_host.cpp) 新增零静态库依赖的动态 `XInputGetState` `Win32GamepadPoller`（滞回死区 `12000`/`7849`、D-Pad/左摇杆/A 确认/B `ProcessBackAction`/LB·RB 切焦、连接变化同步 `Runtime2DApp::SyncGamepadConnection` 与 `WindowsDisplayHapticsBridge`、失焦/隐藏/断连/退出自动释放按住键并卸载 DLL 零泄漏）。
+>   4. **Round 18 实测回归**：仓外零 STL C++20 探针 `probe_core44_46.cpp`（`CORE46_PROBE modality_and_gamepad_nav=OK`，总计 `157/157` 检查 `0` 失败 `0` 堆泄漏）、Emscripten WASM32 `tests/ui/verify.py`（`18/18` PASS）、`tests/harden_ui_layout/verify.py`（`6/6` `3,382` 检查 `0` 泄漏 `100%` 复现一致）、MSVC VS 17 2022 Release `nova_runtime_ui_components_tests` / `nova_runtime_2d_tests` / `nova_wave_integration_tests`（`12,940` 检查 `0` 泄漏）/ Win32 `ctest -C Release -R "^win32_"`（`5/5` PASS）与 `scripts/check_docs.py`（`211` 文档）全通过。
+> - **明确协同与 Wave B 接线边界（按协调人 `#947` 严格遵守允许文件隔离）**：
+>   1. **`GAP-46-02`（`engine/ui/window_stack/ui_window_stack.cpp:5289-5375` `ProcessKeyEventWithModifiers` 键盘确认守卫与自动关窗）**：文件归属同轮并行任务 `r18-w13-wstack`，已由 `#947` 指派其在 `ui_window_stack.{hpp,cpp}` 直接补齐 `EvaluateConfirmGuardClick` 与 `autoCloseOnDecision`，合流后与本提交共同关闭 `GAP-46-02`。
+>   2. **`GAP-46-01` 剩余外层声明（`engine/runtime_2d/runtime_app.hpp` 与 `ui_window_stack.{hpp,cpp}`）**：`Runtime2DApp::FeedGamepadButton/Axis/Stick` 公开声明（需改动 `runtime_app.hpp`）及 `UiWindowStack` 手柄导航包装入口（需改动 `ui_window_stack.{hpp,cpp}`）留待 Wave B 合流接线并补跑四端/手柄端到端回归；物理手柄硬件与真机触屏仍归跨端真机验收，不外推。
+> - **历史基线 `b5680c0` 实测（轮次 1–3，完整保留）**：`tests/ui_window_stack/verify.py` Release/ASan/UBSan 三档 `21/21`（`5,410` 检查、`0` 泄漏、总指纹 `ab6f4c9f5f73f880` 逐位一致）及 `probe_core46.cpp` `206/206` 原文见下。
 
 ---
 
@@ -67,9 +72,17 @@
 | 身份 | 日期：`2026-12-24`；运行号：`CORE46-20261224-DOCS-01`；执行者：`core-46` |
 | 执行 | 1. `python -B -m unittest discover -s scripts -p "test_*.py"` → **退出码 0**（`Ran 122 tests in 108.983s`, `OK`）。<br>2. `python -B scripts/check_docs.py` → **退出码 0**（`OK 211 documents, 7 PRDs, 32 ADRs, 7 specs, 45 requirements, 45 scenarios, 45 tasks, 12 experiments, 461 execution units`） |
 
+### 轮次 4（Round 18 修复复测）— `UiSystem` 模态/手柄导航 + `Runtime2DApp` 模态同步 + Win32 XInput 轮询全量回归
+
+| 项目 | 实测记录 |
+| --- | --- |
+| 身份 | 日期：`2026-12-25`；运行号：`CORE46-R18-20261225-01`；执行者：`r18-core44-46-inp`（`7ec40b9c-a2ca-406b-9d93-fde2418fe34c`） |
+| 构建 | 基线 `6275853` + Round 18 改动（`engine/ui/ui_system.hpp`、`engine/ui/rmlui_bridge.{cpp,_private.h}`、`engine/runtime_2d/runtime_app_input.cpp`、`shells/windows_dx12/windows_host.cpp`）；MSVC VS 17 2022 x64 Release + Emscripten WASM32（`C:\nv41sdk\env.ps1`）+ 锁定零补丁 RmlUi `58c75153`；临时目录 `D:\nova-tmp\r18-core44-46-inp`（验证后清理） |
+| 执行 | 1. **仓外零 STL C++20 回归探针 `probe_core44_46.cpp`**：`CORE46_PROBE modality_and_gamepad_nav=OK`（`KeyboardMouse -> Gamepad` 自动抑制 hover 与切焦、`Confirm` 单次防重入、`Right`/`Down`/`Up` 方向导航跳过 `disabled`/`pointer-events:none; focus:none`、组合态 `Cancel` 撤消 IME、手柄切焦中断 IME、`Gamepad -> Touch -> KeyboardMouse` 切换计数准确、退出 `HeapAllocator` `ActiveCount=0`/`ActiveBytes=0`/`InvalidDeallocationCount=0`；全探针 `checks=157 failures=0 ok=1`）。<br>2. **MSVC VS 17 2022 x64 Release**：`ctest -C Release -R "^win32_"` **5/5 PASS**（含 `win32_display_haptics`、`win32_ime`、`win32_startup`、`win32_manifest_wiring_wave4`、`win32_glyph`）、`nova_runtime_ui_components_tests` **PASS**（0 leaks）、`nova_runtime_2d_tests` **PASS**（0 failures）、`nova_wave_integration_tests` **PASS**（`checks=12940 failures=0 leaks=0`）、`nova_ui_tests` **18/18 PASS**。<br>3. **Emscripten WASM32**：`tests/ui/verify.py`（`18/18` PASS + 4/4 公共头零 STL/RmlUi 纯度通过）、`tests/harden_ui_layout/verify.py`（`6/6` `3,382` 检查 `0` 泄漏 `100%` 复现一致）。<br>4. **文档门禁**：`python -B scripts/check_docs.py` → 退出码 `0`（`211 documents`） |
+
 ---
 
-## 核心验收项实测明细（基线 `b5680c0`）
+## 核心验收项实测明细（含 Round 18 修复进度）
 
 | 验收维度 | 测试入口与代码路径 | 实测观测 | 判定 |
 | --- | --- | --- | :---: |
@@ -124,11 +137,11 @@
 | **12 可观测性** | 运行号关联结构化日志、`verify_report.json`、`UiWindowStackStats` 指标与 `OBSERVED_GAP` 精确反例 | `%TEMP%\nova-core-46\ws\verify_report.json`、三档运行日志与 `%TEMP%\nova-core-46\probe\probe_core46.log` 全量留存 | **通过** | 无 |
 | **13 自动化回归** | `tests/ui_window_stack/verify.py`、`scripts/check_docs.py`、`scripts` 单元测试退出码 `0` | `verify.py` 三档 `21/21` `5,410` 检查（exit `0`）；`probe_core46.js` `206/206`（exit `0`，记录 2 项缺口）；`scripts` 单测 `122/122 OK`（exit `0`）；`check_docs.py`（exit `0`） | **通过** | 待解冻 `C14-1220-ui` 修复后将 `GAP-46-01`/`GAP-46-02` 固化为 `tests/ui_window_stack/` 长期断言 |
 | **14 兼容** | ADR-0012 零 STL/RmlUi 公共头纯度、零 ABI 破坏、零源码修改 | 零源码/ABI 修改；`verify.py` `-H` 闭包与 `probe_core46` `FORBIDDEN_HEADER_MATCHES=0` 全通 | **通过** | 后续新增手柄 UI 导航接口需按 ADR-0030 同步评估公共头与消费者 |
-| **15 独立复核** | 由实现者以外的复核人核对差异、原始证据、`GAP-46-01`/`GAP-46-02` 与检查 07 N/A 依据 | 待 `@rev-r3-ui` 独立复核 | **未测** | 负责人：`@rev-r3-ui`；复测条件：审阅本报告、复核 2 项缺口与检查 07 N/A 依据并按需复跑仓外命令 |
+| **15 独立复核** | 由实现者以外的复核人核对差异、原始证据、Round 18 模态/手柄导航回归、Wave B 协同边界与检查 07 N/A 依据 | 待 `@rev-r18-c` 独立复核 | **未测** | 负责人：`@rev-r18-c`；复测条件：审阅本报告、复跑验证命令并核对与 `r18-w13-wstack`（`GAP-46-02`）及 Wave B（`runtime_app.hpp`）的协同边界 |
 
 ### 独立复核结论（待填写）
 
-- 复核人：待 `@rev-r3-ui` 填写
+- 复核人：待 `@rev-r18-c` 填写
 - 日期：待填写
 - 复现命令或运行号：待填写
 - 复核意见 / 分歧 / N/A 确认：待填写

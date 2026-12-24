@@ -340,6 +340,9 @@ Result<void> Runtime2DApp::FeedKeyWithModifiers(uint32_t keyCode, bool down, boo
         return Result<void>::Success();
     }
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    if (m_impl->uiEnabled && m_impl->uiCtx.IsValid()) {
+        (void)m_impl->uiSystem.SetInputModality(m_impl->uiCtx, ui::UiInputModality::KeyboardMouse);
+    }
     if (m_impl->uiWindowStack.IsInitialized() && m_impl->uiWindowStack.GetStackDepth() > 0u) {
         Result<ui::UiKeyRouteResult> uiKey =
             m_impl->uiWindowStack.ProcessKeyEventWithModifiers(keyCode, down, modifiers, ++m_impl->uiRouteSeq, repeat);
@@ -395,6 +398,9 @@ Result<void> Runtime2DApp::FeedWheel(float deltaX, float deltaY, float logicalX,
         return Result<void>::Success();
     }
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    if (m_impl->uiEnabled && m_impl->uiCtx.IsValid()) {
+        (void)m_impl->uiSystem.SetInputModality(m_impl->uiCtx, ui::UiInputModality::KeyboardMouse);
+    }
     if (m_impl->uiWindowStack.IsInitialized() && m_impl->uiWindowStack.HasActiveModalBarrier()) {
         return Result<void>::Success();
     }
@@ -426,6 +432,9 @@ Result<void> Runtime2DApp::FeedPointerMove(float logicalX, float logicalY, uint6
     const int32_t ix = mapped.IsInside() ? static_cast<int32_t>(floorf(logicalX)) : -1;
     const int32_t iy = mapped.IsInside() ? static_cast<int32_t>(floorf(logicalY)) : -1;
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    if (m_impl->uiEnabled && m_impl->uiCtx.IsValid()) {
+        (void)m_impl->uiSystem.SetInputModality(m_impl->uiCtx, ui::UiInputModality::KeyboardMouse);
+    }
     if (m_impl->uiWindowStack.IsInitialized() && m_impl->uiWindowStack.GetStackDepth() > 0u) {
         Result<ui::UiInputRouteResult> route = m_impl->uiWindowStack.ProcessPointerMove(
             UiPointer(m_impl->input.MouseDevice(), pointerId), ix, iy, ++m_impl->uiRouteSeq);
@@ -473,6 +482,9 @@ Result<void> Runtime2DApp::FeedPointerButton(uint32_t buttonCode, bool down, flo
     const int32_t ix = mapped.IsInside() ? static_cast<int32_t>(floorf(logicalX)) : -1;
     const int32_t iy = mapped.IsInside() ? static_cast<int32_t>(floorf(logicalY)) : -1;
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    if (m_impl->uiEnabled && m_impl->uiCtx.IsValid()) {
+        (void)m_impl->uiSystem.SetInputModality(m_impl->uiCtx, ui::UiInputModality::KeyboardMouse);
+    }
     if (m_impl->uiWindowStack.IsInitialized() && m_impl->uiWindowStack.GetStackDepth() > 0u) {
         const ui::UiPointerButton uiBtn = ToUiPointerButton(buttonCode);
         Result<ui::UiInputRouteResult> route =
@@ -558,6 +570,9 @@ Result<void> Runtime2DApp::FeedTouch(input::EventKind kind, float logicalX, floa
     const int32_t ix = mapped.IsInside() ? static_cast<int32_t>(floorf(logicalX)) : -1;
     const int32_t iy = mapped.IsInside() ? static_cast<int32_t>(floorf(logicalY)) : -1;
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    if (m_impl->uiEnabled && m_impl->uiCtx.IsValid()) {
+        (void)m_impl->uiSystem.SetInputModality(m_impl->uiCtx, ui::UiInputModality::Touch);
+    }
     if (m_impl->uiWindowStack.IsInitialized() && m_impl->uiWindowStack.GetStackDepth() > 0u) {
         Result<ui::UiInputRouteResult> route = Result<ui::UiInputRouteResult>::Success(ui::UiInputRouteResult{});
         if (kind == input::EventKind::Down) {
@@ -667,6 +682,9 @@ Result<bool> Runtime2DApp::ClickPointer(int32_t x, int32_t y, uint64_t sequence,
         m_impl->uiRouteSeq = clickSeq;
     }
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    if (m_impl->uiEnabled && m_impl->uiCtx.IsValid()) {
+        (void)m_impl->uiSystem.SetInputModality(m_impl->uiCtx, ui::UiInputModality::KeyboardMouse);
+    }
     if (m_impl->uiWindowStack.IsInitialized() && m_impl->uiWindowStack.GetStackDepth() > 0u) {
         Result<ui::UiInputRouteResult> route = m_impl->uiWindowStack.ProcessPointerClick(x, y, clickSeq);
         if (route.IsErr()) {

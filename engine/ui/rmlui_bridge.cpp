@@ -1682,13 +1682,252 @@ void UiSystem::NotifyExternalTextureInvalidation(rhi::TextureHandle texture,
     }
 }
 
+namespace {
+
+void InterruptImeOnFocusChange(ContextSlot& ctx, Rml::Element* next) noexcept {
+    const bool genChanged =
+        ctx.ime.composing && ctx.imeCompositionGen != 0u && ctx.imeCompositionGen != ctx.keyboard.generation;
+    if (!ctx.ime.composing || (ctx.focusedElement == next && !genChanged)) {
+        return;
+    }
+    if (ctx.focusedElement != nullptr && IsDocumentAliveInContext(ctx.rmlContext, ctx.focusedElementOwner)) {
+        ctx.focusedElement->SetAttribute("data-ime-preedit", "");
+    }
+    ctx.ime.composing = false;
+    ctx.ime.preeditText.Clear();
+    ctx.imeCompositionGen = 0u;
+    ctx.imeInterrupted = true;
+    ctx.dirty = true;
+}
+
+// Some authored documents explicitly focus a text-bearing div. Never let a
+// form control rejected by EditableFocus fall back to direct value writes.
+[[nodiscard]] bool CanUseImeTextElement(const ContextSlot& ctx) noexcept {
+    Rml::Element* el = ctx.focusedElement;
+    return el != nullptr && ctx.inputEnabled && !ctx.localeBlocked &&
+           ctx.focusedElementOwner == ctx.activeDocument && IsElementVisibleChain(el) &&
+           el->GetTagName() != "input" && el->GetTagName() != "textarea" &&
+           !el->HasAttribute("disabled") && !el->HasAttribute("readonly");
+}
+
+void SyncFocusFromRmlContext(ContextSlot& ctx) noexcept {
+    if (ctx.rmlContext == nullptr) {
+        return;
+    }
+    Rml::Element* rmlFocus = ctx.rmlContext->GetFocusElement();
+    if (rmlFocus != nullptr && !IsDocumentAliveInContext(ctx.rmlContext, rmlFocus->GetOwnerDocument())) {
+        rmlFocus = nullptr;
+    }
+    const bool genChanged =
+        ctx.ime.composing && ctx.imeCompositionGen != 0u && ctx.imeCompositionGen != ctx.keyboard.generation;
+    if (rmlFocus == ctx.focusedElement && !genChanged) {
+        return;
+    }
+    InterruptImeOnFocusChange(ctx, rmlFocus);
+    if (rmlFocus != nullptr) {
+        ctx.focusedElement = rmlFocus;
+        ctx.focusedElementOwner = rmlFocus->GetOwnerDocument();
+        const Rml::String& id = rmlFocus->GetId();
+        ctx.ime.focusedElementId.Assign(StringView(id.c_str(), id.size()));
+        ExtractElementPlainText(rmlFocus, ctx.ime.committedValue);
+        ctx.ime.caretPos = static_cast<int32_t>(ctx.ime.committedValue.length);
+    } else {
+        ctx.focusedElement = nullptr;
+        ctx.focusedElementOwner = nullptr;
+        ctx.ime.focusedElementId.Clear();
+        ctx.ime.committedValue.Clear();
+        ctx.ime.caretPos = 0;
+    }
+}
+
+[[nodiscard]] const char* ModalityAttributeValue(UiInputModality modality) noexcept {
+    switch (modality) {
+        case UiInputModality::KeyboardMouse: return "kbm";
+        case UiInputModality::Gamepad: return "gamepad";
+        case UiInputModality::Touch: return "touch";
+    }
+    return "kbm";
+}
+
+void UpdateInputModality(ContextSlot& ctx, UiInputModality next) noexcept {
+    if (ctx.inputModality.activeModality == next) {
+        return;
+    }
+    ctx.inputModality.previousModality = ctx.inputModality.activeModality;
+    ctx.inputModality.activeModality = next;
+    ++ctx.inputModality.switchCount;
+    ctx.inputModality.pointerHoverSuppressed = (next == UiInputModality::Gamepad);
+    if (next == UiInputModality::Gamepad && ctx.rmlContext != nullptr) {
+        (void)ctx.rmlContext->ProcessMouseLeave();
+    }
+    if (next != UiInputModality::Gamepad) {
+        ctx.gamepadConfirmHeld = false;
+        ctx.gamepadCancelHeld = false;
+    }
+    if (ctx.activeDocument != nullptr && IsDocumentAliveInContext(ctx.rmlContext, ctx.activeDocument)) {
+        ctx.activeDocument->SetAttribute("data-input-modality", ModalityAttributeValue(next));
+    }
+    ctx.dirty = true;
+}
+
+[[nodiscard]] uint16_t ReadBe16(const uint8_t* p) noexcept {
+    return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8u) | static_cast<uint16_t>(p[1]));
+}
+
+[[nodiscard]] uint32_t ReadBe32(const uint8_t* p) noexcept {
+    return (static_cast<uint32_t>(p[0]) << 24u) | (static_cast<uint32_t>(p[1]) << 16u) |
+           (static_cast<uint32_t>(p[2]) << 8u) | static_cast<uint32_t>(p[3]);
+}
+
+[[nodiscard]] bool IsValidFontBinaryHeader(Span<const uint8_t> bytes) noexcept {
+    if (bytes.Data() == nullptr || bytes.Size() < 12u) {
+        return false;
+    }
+    const uint8_t* d = bytes.Data();
+    const uint32_t tag = ReadBe32(d);
+    // TrueType (0x00010000 or 'true') / OpenType CFF ('OTTO') SFNT container.
+    if (tag == 0x00010000u || tag == 0x74727565u || tag == 0x4F54544Fu) {
+        const uint16_t numTables = ReadBe16(d + 4u);
+        return numTables > 0u && bytes.Size() >= 12u + static_cast<size_t>(numTables) * 16u;
+    }
+    // TrueType Collection ('ttcf').
+    if (tag == 0x74746366u) {
+        const uint32_t numFonts = ReadBe32(d + 8u);
+        return numFonts > 0u && numFonts <= 1024u && bytes.Size() >= 12u + static_cast<size_t>(numFonts) * 4u;
+    }
+    // WOFF 1.0 ('wOFF').
+    if (tag == 0x774F4646u) {
+        if (bytes.Size() < 44u) {
+            return false;
+        }
+        const uint32_t declaredLen = ReadBe32(d + 8u);
+        const uint16_t numTables = ReadBe16(d + 12u);
+        return numTables > 0u && declaredLen >= 44u && static_cast<size_t>(declaredLen) <= bytes.Size();
+    }
+    // WOFF 2.0 ('wOF2').
+    if (tag == 0x774F4632u) {
+        if (bytes.Size() < 48u) {
+            return false;
+        }
+        const uint32_t declaredLen = ReadBe32(d + 8u);
+        const uint16_t numTables = ReadBe16(d + 12u);
+        return numTables > 0u && declaredLen >= 48u && static_cast<size_t>(declaredLen) <= bytes.Size();
+    }
+    return false;
+}
+
+[[nodiscard]] bool IsGamepadInteractiveTag(const Rml::String& tag) noexcept {
+    return tag == "button" || tag == "input" || tag == "textarea" || tag == "select" || tag == "a";
+}
+
+[[nodiscard]] bool IsFocusableForGamepadNav(Rml::Element* el, const Rml::ElementDocument* doc) noexcept {
+    if (el == nullptr || el == doc || !IsElementVisibleChain(el) || el->HasAttribute("disabled")) {
+        return false;
+    }
+    const auto& computed = el->GetComputedValues();
+    if (computed.focus() == Rml::Style::Focus::None ||
+        computed.pointer_events() == Rml::Style::PointerEvents::None) {
+        return false;
+    }
+    const Rml::String& tag = el->GetTagName();
+    return IsGamepadInteractiveTag(tag) || el->HasAttribute("tabindex") || el->HasAttribute("data-event-click") ||
+           el->HasAttribute("onclick");
+}
+
+void CollectGamepadFocusables(Rml::ElementDocument* doc, AllocatorContext allocator,
+                              Array<Rml::Element*>& outFocusables) noexcept {
+    outFocusables.Clear();
+    if (doc == nullptr) {
+        return;
+    }
+    Array<Rml::Element*> stack(allocator);
+    if (!stack.Reserve(64u)) {
+        return;
+    }
+    (void)stack.TryPushBack(doc);
+    while (!stack.IsEmpty()) {
+        Rml::Element* cur = stack.Data()[stack.Size() - 1u];
+        stack.PopBack();
+        if (cur == nullptr) {
+            continue;
+        }
+        if (cur != doc && cur->GetTagName() != "#text" && IsFocusableForGamepadNav(cur, doc)) {
+            if (outFocusables.Size() >= outFocusables.Capacity()) {
+                if (!outFocusables.Reserve(outFocusables.Capacity() * 2u + 16u)) {
+                    break;
+                }
+            }
+            (void)outFocusables.TryPushBack(cur);
+        }
+        const int childCount = cur->GetNumChildren(false);
+        for (int i = childCount - 1; i >= 0; --i) {
+            Rml::Element* child = cur->GetChild(i);
+            if (child != nullptr && child->GetTagName() != "#text") {
+                if (stack.Size() >= stack.Capacity()) {
+                    if (!stack.Reserve(stack.Capacity() * 2u + 32u)) {
+                        break;
+                    }
+                }
+                (void)stack.TryPushBack(child);
+            }
+        }
+    }
+}
+
+void InvalidateContextDocumentLayouts(ContextSlot& ctx) noexcept {
+    if (ctx.rmlContext == nullptr) {
+        return;
+    }
+    const int numDocs = ctx.rmlContext->GetNumDocuments();
+    for (int d = 0; d < numDocs; ++d) {
+        if (Rml::ElementDocument* doc = ctx.rmlContext->GetDocument(d)) {
+            if (auto* tracked = rmlui_dynamic_cast<NovaTrackedDocument*>(doc)) {
+                tracked->InvalidateLayout();
+            }
+        }
+    }
+}
+
+} // namespace
+
 void detail::ContextKeyboard::OnActivate(Rml::TextInputContext* active) {
     // All RmlUi calls run on the UI thread. Keep this counter across context
     // and UiSystem teardown so a queued host callback cannot alias a new edit.
+    if (owner != nullptr && owner->alive && input != nullptr && input != active) {
+        InterruptImeOnFocusChange(*owner, nullptr);
+    }
     static uint64_t next = 1u;
     input = active;
     generation = next;
     if (next != 0u) ++next;
+    if (owner != nullptr && owner->alive && owner->rmlContext != nullptr) {
+        if (Rml::Element* el = owner->rmlContext->GetFocusElement();
+            el != nullptr && IsDocumentAliveInContext(owner->rmlContext, el->GetOwnerDocument())) {
+            InterruptImeOnFocusChange(*owner, el);
+            owner->focusedElement = el;
+            owner->focusedElementOwner = el->GetOwnerDocument();
+            const Rml::String& id = el->GetId();
+            owner->ime.focusedElementId.Assign(StringView(id.c_str(), id.size()));
+            ExtractElementPlainText(el, owner->ime.committedValue);
+            owner->ime.caretPos = static_cast<int32_t>(owner->ime.committedValue.length);
+        }
+    }
+}
+
+void detail::ContextKeyboard::OnDeactivate(Rml::TextInputContext* active) {
+    if (active != nullptr && active == input) {
+        input = nullptr;
+        generation = 0u;
+        caret = {};
+        if (owner != nullptr && owner->alive) {
+            InterruptImeOnFocusChange(*owner, nullptr);
+            owner->focusedElement = nullptr;
+            owner->focusedElementOwner = nullptr;
+            owner->ime.focusedElementId.Clear();
+            owner->ime.committedValue.Clear();
+            owner->ime.caretPos = 0;
+        }
+    }
 }
 
 Result<UiContextHandle> UiSystem::CreateContext(StringView name, int32_t width, int32_t height, float dpr) noexcept {
@@ -1715,10 +1954,13 @@ Result<UiContextHandle> UiSystem::CreateContext(StringView name, int32_t width, 
 
     ContextSlot& ctx = m_impl->contexts[freeSlot];
     ctx.keyboard.system = &m_impl->systemInterface;
+    ctx.keyboard.owner = nullptr;
     ctx.keyboard.OnDeactivate(ctx.keyboard.input);
+    ctx.keyboard.owner = &ctx;
     Rml::Context* rmlCtx = Rml::CreateContext(Rml::String(name.Data(), name.Size()), Rml::Vector2i(width, height),
                                                nullptr, &ctx.keyboard);
     if (rmlCtx == nullptr) {
+        ctx.keyboard.owner = nullptr;
         return Result<UiContextHandle>::Failure(MakeUiError(ErrorCode::InternalError, "Rml::CreateContext failed", 5));
     }
     rmlCtx->SetDensityIndependentPixelRatio(dpr);
@@ -1750,6 +1992,10 @@ Result<UiContextHandle> UiSystem::CreateContext(StringView name, int32_t width, 
     ctx.localeBlocked = false;
     ctx.lastUpdateTime = 0.0;
     ctx.imeInterrupted = false;
+    ctx.imeCompositionGen = 0u;
+    ctx.inputModality = UiInputModalityState{};
+    ctx.gamepadConfirmHeld = false;
+    ctx.gamepadCancelHeld = false;
     ctx.dirty = false;
     ctx.worldKey = 1u;
     ctx.targetTick = 0u;
@@ -1786,6 +2032,16 @@ Result<void> UiSystem::DestroyContext(UiContextHandle context) noexcept {
     if (ctx == nullptr) {
         return Result<void>::Failure(MakeUiError(ErrorCode::InvalidHandle, "context handle invalid or stale", 2));
     }
+    ctx->keyboard.owner = nullptr;
+    ctx->keyboard.OnDeactivate(ctx->keyboard.input);
+    ctx->ime = UiImeState{};
+    ctx->imeInterrupted = false;
+    ctx->imeCompositionGen = 0u;
+    ctx->focusedElement = nullptr;
+    ctx->focusedElementOwner = nullptr;
+    ctx->inputModality = UiInputModalityState{};
+    ctx->gamepadConfirmHeld = false;
+    ctx->gamepadCancelHeld = false;
     if (ctx->activeDocument != nullptr) {
         ctx->activeDocument->Close();
         ctx->activeDocument = nullptr;
@@ -2142,6 +2398,14 @@ Result<void> UiSystem::CloseDocument(UiContextHandle context, UiDocumentHandle d
         ctx->primaryDocument = nullptr;
         ctx->primaryDocumentGeneration = 0u;
     }
+    if (ctx->focusedElementOwner == targetDoc) {
+        InterruptImeOnFocusChange(*ctx, nullptr);
+        ctx->focusedElement = nullptr;
+        ctx->focusedElementOwner = nullptr;
+        ctx->ime.focusedElementId.Clear();
+        ctx->ime.committedValue.Clear();
+        ctx->ime.caretPos = 0;
+    }
     targetDoc->Close();
     Rml::ElementDocument* remainingTop = FindTopLiveDocument(ctx->rmlContext, targetDoc);
     if (remainingTop != nullptr) {
@@ -2389,6 +2653,12 @@ void UiSystem::SetRasterizer(IGlyphRasterizer* rasterizer) noexcept {
     m_impl->activeRasterizer = rasterizer;
 #endif
     m_impl->fontEngine.SetRasterizer(m_impl->activeRasterizer);
+    for (uint32_t i = 0; i < kMaxContexts; ++i) {
+        if (m_impl->contexts[i].alive) {
+            m_impl->contexts[i].dirty = true;
+            InvalidateContextDocumentLayouts(m_impl->contexts[i]);
+        }
+    }
 }
 
 #if NOVA_UI_ENABLE_DESKTOP_RASTERIZER
@@ -2405,6 +2675,10 @@ Result<void> UiSystem::LoadFontFaceFromMemory(StringView family, Span<const uint
     if (family.IsEmpty()) {
         return Result<void>::Failure(MakeUiError(ErrorCode::InvalidArgument, "font family is empty", 2));
     }
+    if (!IsValidFontBinaryHeader(fontBytes)) {
+        return Result<void>::Failure(
+            MakeUiError(ErrorCode::IncompatibleContent, "invalid or corrupt font binary header", 4));
+    }
     const bool ok = Rml::LoadFontFace(
         Rml::Span<const Rml::byte>(fontBytes.Data(), fontBytes.Size()),
         Rml::String(family.Data(), family.Size()),
@@ -2413,10 +2687,12 @@ Result<void> UiSystem::LoadFontFaceFromMemory(StringView family, Span<const uint
     if (!ok) {
         return Result<void>::Failure(MakeUiError(ErrorCode::InternalError, "Rml::LoadFontFace failed", 3));
     }
+    m_impl->fontEngine.BumpAllFaceVersions();
     m_impl->fontEngine.InvalidateLayoutCache();
     for (uint32_t i = 0; i < kMaxContexts; ++i) {
         if (m_impl->contexts[i].alive) {
             m_impl->contexts[i].dirty = true;
+            InvalidateContextDocumentLayouts(m_impl->contexts[i]);
         }
     }
     return Result<void>::Success();
@@ -2717,6 +2993,9 @@ Result<bool> UiSystem::ProcessPointerMoveWithModifiers(UiContextHandle context, 
         return Result<bool>::Failure(
             MakeUiError(ErrorCode::InvalidState, "UI input disabled until initial layout completes", 3));
     }
+    if (ctx->inputModality.activeModality == UiInputModality::Gamepad) {
+        UpdateInputModality(*ctx, UiInputModality::KeyboardMouse);
+    }
     Rml::Element* prevHover = ctx->rmlContext->GetHoverElement();
     const bool notConsumed = ctx->rmlContext->ProcessMouseMove(x, y, TranslateModifiersToRml(modifiers));
     Rml::Element* nextHover = ctx->rmlContext->GetHoverElement();
@@ -2764,6 +3043,9 @@ Result<bool> UiSystem::ProcessPointerButton(UiContextHandle context, int32_t but
         return Result<bool>::Success(false);
     }
 
+    if (ctx->inputModality.activeModality == UiInputModality::Gamepad) {
+        UpdateInputModality(*ctx, UiInputModality::KeyboardMouse);
+    }
     const bool uiHitElement = (hitEl != nullptr && hitEl != ctx->activeDocument && IsElementVisibleChain(hitEl));
     bool consumedByRml = false;
     if (uiHitElement || !pressed) {
@@ -2771,6 +3053,7 @@ Result<bool> UiSystem::ProcessPointerButton(UiContextHandle context, int32_t but
         const bool notConsumed = pressed ? ctx->rmlContext->ProcessMouseButtonDown(buttonIndex, rmlMods)
                                          : ctx->rmlContext->ProcessMouseButtonUp(buttonIndex, rmlMods);
         consumedByRml = !notConsumed;
+        SyncFocusFromRmlContext(*ctx);
         if (uiHitElement || consumedByRml) {
             ctx->dirty = true;
         }
@@ -2876,11 +3159,15 @@ Result<bool> UiSystem::ProcessPointerClick(UiContextHandle context, int32_t x, i
         }
     }
 
+    if (ctx->inputModality.activeModality == UiInputModality::Gamepad) {
+        UpdateInputModality(*ctx, UiInputModality::KeyboardMouse);
+    }
     const bool uiHitElement = (hitEl != nullptr && hitEl != ctx->activeDocument && IsElementVisibleChain(hitEl));
     if (uiHitElement) {
         ctx->rmlContext->ProcessMouseMove(x, y, 0);
         (void)ctx->rmlContext->ProcessMouseButtonDown(0, 0);
         (void)ctx->rmlContext->ProcessMouseButtonUp(0, 0);
+        SyncFocusFromRmlContext(*ctx);
         ctx->dirty = true;
     }
 
@@ -2940,6 +3227,7 @@ Result<bool> UiSystem::ProcessKeyEventWithModifiers(UiContextHandle context, uin
     if (sequence != 0u) {
         ctx->nextSourceSequence = sequence;
     }
+    UpdateInputModality(*ctx, UiInputModality::KeyboardMouse);
 
     (void)UiWindowStackBridge::DispatchFocusedKey(*this, context, keyCode, pressed, modifiers);
     const bool newGameplayEdge = ctx->keyCapture.OnKeyEvent(keyCode, pressed, ctx->modalActive);
@@ -2956,6 +3244,25 @@ bool UiWindowStackBridge::DispatchFocusedKey(UiSystem& ui, UiContextHandle conte
         const bool altOrMeta = (rmlMods & (Rml::Input::KM_ALT | Rml::Input::KM_META)) != 0;
         const bool ctrl = (rmlMods & Rml::Input::KM_CTRL) != 0;
         const bool shift = (rmlMods & Rml::Input::KM_SHIFT) != 0;
+
+        // During active IME composition, swallow editing/navigation/submit keys so they never fall
+        // through to RmlUi WidgetTextInput, mutate committed text, or split grapheme clusters (D-03).
+        if (ctx->ime.composing && (ui.WantsTextInput(context) || CanUseImeTextElement(*ctx))) {
+            const bool isImeBlockedKey =
+                rmlKey == Rml::Input::KI_BACK || rmlKey == Rml::Input::KI_DELETE ||
+                rmlKey == Rml::Input::KI_LEFT || rmlKey == Rml::Input::KI_RIGHT ||
+                rmlKey == Rml::Input::KI_UP || rmlKey == Rml::Input::KI_DOWN ||
+                rmlKey == Rml::Input::KI_HOME || rmlKey == Rml::Input::KI_END ||
+                rmlKey == Rml::Input::KI_PRIOR || rmlKey == Rml::Input::KI_NEXT ||
+                rmlKey == Rml::Input::KI_RETURN || rmlKey == Rml::Input::KI_NUMPADENTER ||
+                (ctrl && !altOrMeta &&
+                 (rmlKey == Rml::Input::KI_A || rmlKey == Rml::Input::KI_X ||
+                  rmlKey == Rml::Input::KI_V || rmlKey == Rml::Input::KI_Z ||
+                  rmlKey == Rml::Input::KI_Y));
+            if (isImeBlockedKey) {
+                return true;
+            }
+        }
 
         // Route editing & caret navigation keys on editable controls through cluster-aware handlers
         // so Backspace/Delete/Arrow keys never split UTF-8 codepoints, combining marks, or ZWJ emoji.
@@ -3070,20 +3377,204 @@ bool UiSystem::ConsumeGameplayKeyEdge(UiContextHandle context, uint32_t keyCode)
     return ctx->keyCapture.ConsumePendingEdge(keyCode);
 }
 
-namespace {
-void InterruptImeOnFocusChange(ContextSlot& ctx, Rml::Element* next) noexcept {
-    if (!ctx.ime.composing || ctx.focusedElement == next) {
-        return;
+Result<void> UiSystem::SetInputModality(UiContextHandle context, UiInputModality modality) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidState, "UiSystem not initialized", 1));
     }
-    if (ctx.focusedElement != nullptr && IsDocumentAliveInContext(ctx.rmlContext, ctx.focusedElementOwner)) {
-        ctx.focusedElement->SetAttribute("data-ime-preedit", "");
+    ContextSlot* ctx = m_impl->ResolveContext(context);
+    if (ctx == nullptr) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidHandle, "invalid context handle", 2));
     }
-    ctx.ime.composing = false;
-    ctx.ime.preeditText.Clear();
-    ctx.imeInterrupted = true;
-    ctx.dirty = true;
+    UpdateInputModality(*ctx, modality);
+    return Result<void>::Success();
 }
-} // namespace
+
+UiInputModalityState UiSystem::GetInputModalityState(UiContextHandle context) const noexcept {
+    if (!IsInitialized()) {
+        return UiInputModalityState{};
+    }
+    const ContextSlot* ctx = m_impl->ResolveContextConst(context);
+    return ctx != nullptr ? ctx->inputModality : UiInputModalityState{};
+}
+
+Result<bool> UiSystem::ProcessGamepadNavigation(UiContextHandle context, UiGamepadNavAction action, bool pressed,
+                                                uint64_t sequence) noexcept {
+    if (!IsInitialized()) {
+        return Result<bool>::Failure(MakeUiError(ErrorCode::InvalidState, "UiSystem not initialized", 1));
+    }
+    ContextSlot* ctx = m_impl->ResolveContext(context);
+    if (ctx == nullptr || ctx->activeDocument == nullptr) {
+        if (ctx != nullptr) {
+            ++ctx->stats.lateEventsIgnored;
+        } else {
+            ++m_impl->globalLateEventsIgnored;
+        }
+        return Result<bool>::Failure(MakeUiError(ErrorCode::InvalidState, "context or document closed", 2));
+    }
+    if (ctx->localeBlocked || !ctx->inputEnabled) {
+        ++ctx->stats.inputBlockedBeforeLayoutCount;
+        return Result<bool>::Failure(
+            MakeUiError(ErrorCode::InvalidState, "UI input disabled until initial layout completes", 3));
+    }
+    if (sequence != 0u) {
+        ctx->nextSourceSequence = sequence;
+    }
+
+    UpdateInputModality(*ctx, UiInputModality::Gamepad);
+
+    if (action == UiGamepadNavAction::Confirm) {
+        if (!pressed) {
+            const bool wasHeld = ctx->gamepadConfirmHeld;
+            ctx->gamepadConfirmHeld = false;
+            if (wasHeld) {
+                (void)ctx->rmlContext->ProcessKeyUp(Rml::Input::KI_RETURN, 0);
+                ctx->dirty = true;
+            }
+            return Result<bool>::Success(false);
+        }
+        if (ctx->gamepadConfirmHeld) {
+            return Result<bool>::Success(true);
+        }
+        ctx->gamepadConfirmHeld = true;
+        if (ctx->ime.composing) {
+            return Result<bool>::Success(true);
+        }
+        Rml::Element* focus = ctx->rmlContext->GetFocusElement();
+        if (focus == nullptr || focus->GetOwnerDocument() != ctx->activeDocument ||
+            !IsFocusableForGamepadNav(focus, ctx->activeDocument)) {
+            Array<Rml::Element*> focusables(m_impl->allocator);
+            CollectGamepadFocusables(ctx->activeDocument, m_impl->allocator, focusables);
+            if (!focusables.IsEmpty()) {
+                focus = focusables.Data()[0];
+                focus->Focus();
+                SyncFocusFromRmlContext(*ctx);
+            }
+        }
+        if (focus == nullptr) {
+            return Result<bool>::Success(ctx->modalActive);
+        }
+        const bool notConsumed = ctx->rmlContext->ProcessKeyDown(Rml::Input::KI_RETURN, 0);
+        if (notConsumed && focus->GetTagName() == "button") {
+            Rml::Dictionary params;
+            params["button"] = 0;
+            focus->DispatchEvent(Rml::EventId::Click, params);
+        }
+        SyncFocusFromRmlContext(*ctx);
+        ctx->dirty = true;
+        return Result<bool>::Success(true);
+    }
+
+    if (action == UiGamepadNavAction::Cancel) {
+        if (!pressed) {
+            const bool wasHeld = ctx->gamepadCancelHeld;
+            ctx->gamepadCancelHeld = false;
+            if (wasHeld) {
+                (void)ctx->rmlContext->ProcessKeyUp(Rml::Input::KI_ESCAPE, 0);
+                ctx->dirty = true;
+            }
+            return Result<bool>::Success(false);
+        }
+        if (ctx->gamepadCancelHeld) {
+            return Result<bool>::Success(true);
+        }
+        ctx->gamepadCancelHeld = true;
+        if (ctx->ime.composing) {
+            (void)ImeCancelComposition(context);
+            return Result<bool>::Success(true);
+        }
+        const bool notConsumed = ctx->rmlContext->ProcessKeyDown(Rml::Input::KI_ESCAPE, 0);
+        SyncFocusFromRmlContext(*ctx);
+        ctx->dirty = true;
+        return Result<bool>::Success(!notConsumed || ctx->modalActive);
+    }
+
+    if (!pressed) {
+        return Result<bool>::Success(ctx->modalActive);
+    }
+
+    Array<Rml::Element*> focusables(m_impl->allocator);
+    CollectGamepadFocusables(ctx->activeDocument, m_impl->allocator, focusables);
+    if (focusables.IsEmpty()) {
+        return Result<bool>::Success(ctx->modalActive);
+    }
+
+    Rml::Element* current = ctx->rmlContext->GetFocusElement();
+    int32_t currentIdx = -1;
+    for (size_t i = 0u; i < focusables.Size(); ++i) {
+        if (focusables.Data()[i] == current) {
+            currentIdx = static_cast<int32_t>(i);
+            break;
+        }
+    }
+
+    Rml::Element* target = nullptr;
+    const size_t count = focusables.Size();
+    if (currentIdx < 0) {
+        target = (action == UiGamepadNavAction::FocusPrev || action == UiGamepadNavAction::Up ||
+                  action == UiGamepadNavAction::Left)
+                     ? focusables.Data()[count - 1u]
+                     : focusables.Data()[0];
+    } else if (action == UiGamepadNavAction::FocusNext || action == UiGamepadNavAction::FocusPrev || count == 1u) {
+        const size_t nextIdx = (action == UiGamepadNavAction::FocusNext)
+                                   ? (static_cast<size_t>(currentIdx) + 1u) % count
+                                   : (static_cast<size_t>(currentIdx) + count - 1u) % count;
+        target = focusables.Data()[nextIdx];
+    } else {
+        // Directional navigation prefers the nearest focusable neighbor in the requested half-plane,
+        // falling back cleanly to cyclic DOM order when controls share coordinates or wrap around.
+        const UiRectI curRect = ReadElementBorderRect(current);
+        const float curCx = static_cast<float>(curRect.x) + 0.5f * static_cast<float>(curRect.width);
+        const float curCy = static_cast<float>(curRect.y) + 0.5f * static_cast<float>(curRect.height);
+        float bestScore = 1e30f;
+        for (size_t i = 0u; i < count; ++i) {
+            if (static_cast<int32_t>(i) == currentIdx) {
+                continue;
+            }
+            const UiRectI r = ReadElementBorderRect(focusables.Data()[i]);
+            const float cx = static_cast<float>(r.x) + 0.5f * static_cast<float>(r.width);
+            const float cy = static_cast<float>(r.y) + 0.5f * static_cast<float>(r.height);
+            const float dx = cx - curCx;
+            const float dy = cy - curCy;
+            float primary = 0.0f;
+            float secondary = 0.0f;
+            if (action == UiGamepadNavAction::Right) {
+                primary = dx;
+                secondary = fabsf(dy);
+            } else if (action == UiGamepadNavAction::Left) {
+                primary = -dx;
+                secondary = fabsf(dy);
+            } else if (action == UiGamepadNavAction::Down) {
+                primary = dy;
+                secondary = fabsf(dx);
+            } else if (action == UiGamepadNavAction::Up) {
+                primary = -dy;
+                secondary = fabsf(dx);
+            }
+            if (primary > 1.0f) {
+                const float score = primary + secondary * 2.0f;
+                if (score < bestScore) {
+                    bestScore = score;
+                    target = focusables.Data()[i];
+                }
+            }
+        }
+        if (target == nullptr) {
+            const bool forward = (action == UiGamepadNavAction::Down || action == UiGamepadNavAction::Right);
+            const size_t nextIdx = forward ? (static_cast<size_t>(currentIdx) + 1u) % count
+                                           : (static_cast<size_t>(currentIdx) + count - 1u) % count;
+            target = focusables.Data()[nextIdx];
+        }
+    }
+
+    if (target != nullptr) {
+        InterruptImeOnFocusChange(*ctx, target);
+        target->Focus();
+        SyncFocusFromRmlContext(*ctx);
+        ctx->dirty = true;
+        return Result<bool>::Success(true);
+    }
+    return Result<bool>::Success(ctx->modalActive);
+}
 
 Result<void> UiSystem::FocusElement(UiElementHandle element) noexcept {
     if (!IsInitialized()) {
@@ -3137,16 +3628,6 @@ void SyncEditableFocus(ContextSlot& ctx, Rml::Element& element) noexcept {
     ExtractElementPlainText(&element, ctx.ime.committedValue);
     ctx.ime.caretPos = static_cast<int32_t>(ctx.ime.committedValue.length);
 }
-
-// Some authored documents explicitly focus a text-bearing div. Never let a
-// form control rejected by EditableFocus fall back to direct value writes.
-bool CanUseImeTextElement(const ContextSlot& ctx) noexcept {
-    Rml::Element* el = ctx.focusedElement;
-    return el != nullptr && ctx.inputEnabled && !ctx.localeBlocked &&
-           ctx.focusedElementOwner == ctx.activeDocument && IsElementVisibleChain(el) &&
-           el->GetTagName() != "input" && el->GetTagName() != "textarea" &&
-           !el->HasAttribute("disabled") && !el->HasAttribute("readonly");
-}
 } // namespace
 
 bool UiSystem::WantsTextInput(UiContextHandle context) const noexcept {
@@ -3189,6 +3670,7 @@ Result<void> UiSystem::ImeSetComposition(UiContextHandle context, StringView pre
     }
     ctx->imeInterrupted = false;
     ctx->ime.composing = !preeditUtf8.IsEmpty();
+    ctx->imeCompositionGen = ctx->ime.composing ? ctx->keyboard.generation : 0u;
     ctx->ime.preeditText.Assign(preeditUtf8);
     ctx->focusedElement->SetAttribute("data-ime-preedit", ToRmlStringSafe(preeditUtf8));
     ctx->dirty = true;
@@ -3215,11 +3697,17 @@ Result<void> UiSystem::ImeCommitComposition(UiContextHandle context, StringView 
     if (ctx->imeInterrupted) {
         return MakeUiError(ErrorCode::StaleLease, "IME target changed during composition", 6);
     }
-    if (commitUtf8.Size() >= sizeof(ctx->ime.committedValue.data) - ctx->ime.committedValue.length) {
+    // Live form controls (<input>/<textarea>) store their text in RmlUi rather than the 256-byte
+    // diagnostic snapshot UiImeState::committedValue, so cap only the single commit payload (D-04).
+    const size_t commitLimit = editable != nullptr
+                                   ? sizeof(ctx->ime.committedValue.data)
+                                   : (sizeof(ctx->ime.committedValue.data) - ctx->ime.committedValue.length);
+    if (commitUtf8.Size() >= commitLimit) {
         return MakeUiError(ErrorCode::OutOfCapacity, "IME commit too long", 4);
     }
     ctx->ime.composing = false;
     ctx->ime.preeditText.Clear();
+    ctx->imeCompositionGen = 0u;
     if (editable != nullptr) {
         // Use the live control's selection and caret. Replacing its value from
         // the IME snapshot would discard intervening ordinary text events.
@@ -3259,7 +3747,8 @@ Result<void> UiSystem::ImeCancelComposition(UiContextHandle context) noexcept {
     ctx->imeInterrupted = false;
     ctx->ime.composing = false;
     ctx->ime.preeditText.Clear();
-    if (ctx->focusedElement != nullptr) {
+    ctx->imeCompositionGen = 0u;
+    if (ctx->focusedElement != nullptr && IsDocumentAliveInContext(ctx->rmlContext, ctx->focusedElementOwner)) {
         ctx->focusedElement->SetAttribute("data-ime-preedit", "");
     }
     if (wasComposing) {
@@ -3513,6 +4002,10 @@ Result<UiTextSelection> UiSystem::SetTextSelection(UiContextHandle context, uint
     if (ctx == nullptr || editable == nullptr) {
         return Result<UiTextSelection>::Failure(MakeUiError(ErrorCode::InvalidState, "no focused editable control", 2));
     }
+    if (ctx->ime.composing) {
+        return Result<UiTextSelection>::Failure(
+            MakeUiError(ErrorCode::InvalidState, "cannot modify selection during active IME composition", 9));
+    }
     String text(m_impl->allocator);
     if (!SyncEditSessionFromControl(*ctx, *editable, m_impl->allocator, text)) {
         return Result<UiTextSelection>::Failure(MakeUiError(ErrorCode::OutOfMemory, "editable text sync OOM", 3));
@@ -3532,6 +4025,10 @@ Result<UiTextSelection> UiSystem::SelectAllText(UiContextHandle context) noexcep
     if (ctx == nullptr || editable == nullptr) {
         return Result<UiTextSelection>::Failure(MakeUiError(ErrorCode::InvalidState, "no focused editable control", 2));
     }
+    if (ctx->ime.composing) {
+        return Result<UiTextSelection>::Failure(
+            MakeUiError(ErrorCode::InvalidState, "cannot select all during active IME composition", 9));
+    }
     String text(m_impl->allocator);
     if (!SyncEditSessionFromControl(*ctx, *editable, m_impl->allocator, text)) {
         return Result<UiTextSelection>::Failure(MakeUiError(ErrorCode::OutOfMemory, "editable text sync OOM", 3));
@@ -3550,6 +4047,10 @@ Result<UiTextSelection> UiSystem::MoveTextCaret(UiContextHandle context, UiCaret
     Rml::Element* editable = EditableFocus(ctx);
     if (ctx == nullptr || editable == nullptr) {
         return Result<UiTextSelection>::Failure(MakeUiError(ErrorCode::InvalidState, "no focused editable control", 2));
+    }
+    if (ctx->ime.composing) {
+        return Result<UiTextSelection>::Failure(
+            MakeUiError(ErrorCode::InvalidState, "cannot move caret during active IME composition", 9));
     }
     String text(m_impl->allocator);
     if (!SyncEditSessionFromControl(*ctx, *editable, m_impl->allocator, text)) {
@@ -3668,6 +4169,10 @@ Result<bool> UiSystem::DeleteTextSelection(UiContextHandle context) noexcept {
     if (ctx == nullptr || editable == nullptr) {
         return Result<bool>::Failure(MakeUiError(ErrorCode::InvalidState, "no focused editable control", 2));
     }
+    if (ctx->ime.composing) {
+        return Result<bool>::Failure(
+            MakeUiError(ErrorCode::InvalidState, "cannot delete selection during active IME composition", 9));
+    }
     String text(m_impl->allocator);
     if (!SyncEditSessionFromControl(*ctx, *editable, m_impl->allocator, text)) {
         return Result<bool>::Failure(MakeUiError(ErrorCode::OutOfMemory, "editable text sync OOM", 3));
@@ -3702,6 +4207,10 @@ Result<UiTextSelection> UiSystem::ReplaceTextSelection(UiContextHandle context, 
     Rml::Element* editable = EditableFocus(ctx);
     if (ctx == nullptr || editable == nullptr) {
         return Result<UiTextSelection>::Failure(MakeUiError(ErrorCode::InvalidState, "no focused editable control", 3));
+    }
+    if (ctx->ime.composing) {
+        return Result<UiTextSelection>::Failure(
+            MakeUiError(ErrorCode::InvalidState, "cannot replace selection during active IME composition", 9));
     }
     String text(m_impl->allocator);
     if (!SyncEditSessionFromControl(*ctx, *editable, m_impl->allocator, text)) {
@@ -3783,6 +4292,10 @@ Result<bool> UiSystem::DeleteTextBackward(UiContextHandle context, bool byWord) 
     if (ctx == nullptr || editable == nullptr) {
         return Result<bool>::Failure(MakeUiError(ErrorCode::InvalidState, "no focused editable control", 2));
     }
+    if (ctx->ime.composing) {
+        return Result<bool>::Failure(
+            MakeUiError(ErrorCode::InvalidState, "cannot delete backward during active IME composition", 9));
+    }
     String text(m_impl->allocator);
     if (!SyncEditSessionFromControl(*ctx, *editable, m_impl->allocator, text)) {
         return Result<bool>::Failure(MakeUiError(ErrorCode::OutOfMemory, "editable text sync OOM", 3));
@@ -3819,6 +4332,10 @@ Result<bool> UiSystem::DeleteTextForward(UiContextHandle context, bool byWord) n
     Rml::Element* editable = EditableFocus(ctx);
     if (ctx == nullptr || editable == nullptr) {
         return Result<bool>::Failure(MakeUiError(ErrorCode::InvalidState, "no focused editable control", 2));
+    }
+    if (ctx->ime.composing) {
+        return Result<bool>::Failure(
+            MakeUiError(ErrorCode::InvalidState, "cannot delete forward during active IME composition", 9));
     }
     String text(m_impl->allocator);
     if (!SyncEditSessionFromControl(*ctx, *editable, m_impl->allocator, text)) {

@@ -290,6 +290,33 @@ struct UiWebCanvasTextCapabilities {
     bool certifiedShaping = false;
 };
 
+// Active UI input modality across KBM, Gamepad, and Touch transitions (CORE-46 / GAP-46-01).
+enum class UiInputModality : uint8_t {
+    KeyboardMouse = 0,
+    Gamepad = 1,
+    Touch = 2,
+};
+
+// Normalized gamepad UI navigation, confirm, and cancel actions (CORE-46 / GAP-46-01).
+enum class UiGamepadNavAction : uint8_t {
+    Up = 0,
+    Down = 1,
+    Left = 2,
+    Right = 3,
+    FocusNext = 4,
+    FocusPrev = 5,
+    Confirm = 6,
+    Cancel = 7,
+};
+
+// Observable UI input modality state for focus/prompt switching without pointer crosstalk.
+struct UiInputModalityState {
+    UiInputModality activeModality = UiInputModality::KeyboardMouse;
+    UiInputModality previousModality = UiInputModality::KeyboardMouse;
+    uint64_t switchCount = 0u;
+    bool pointerHoverSuppressed = false;
+};
+
 // Engine-facing RmlUi runtime owner (UI-01..03, GEOM-01..03, FONT-01..06, MODEL-01..04, HUD-01..02).
 // Public header strictly hides all RmlUi and STL types per ADR-0012.
 class UiSystem {
@@ -455,6 +482,12 @@ public:
     [[nodiscard]] Result<bool> ProcessTextInput(UiContextHandle context, StringView utf8Text,
                                                 uint64_t sequence = 0u) noexcept;
     [[nodiscard]] bool ConsumeGameplayKeyEdge(UiContextHandle context, uint32_t keyCode) noexcept;
+
+    // Input modality tracking & gamepad UI navigation (CORE-46 / GAP-46-01).
+    [[nodiscard]] Result<void> SetInputModality(UiContextHandle context, UiInputModality modality) noexcept;
+    [[nodiscard]] UiInputModalityState GetInputModalityState(UiContextHandle context) const noexcept;
+    [[nodiscard]] Result<bool> ProcessGamepadNavigation(UiContextHandle context, UiGamepadNavAction action,
+                                                        bool pressed, uint64_t sequence = 0u) noexcept;
 
     [[nodiscard]] Result<void> FocusElement(UiElementHandle element) noexcept;
     [[nodiscard]] bool WantsTextInput(UiContextHandle context) const noexcept;
