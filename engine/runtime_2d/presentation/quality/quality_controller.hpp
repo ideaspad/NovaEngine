@@ -2,6 +2,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <type_traits>
 
 #include "presentation_telemetry.hpp"
 #include "quality_types.hpp"
@@ -10,6 +11,12 @@
 #include "sequence/span.hpp"
 
 namespace nova::presentation::quality {
+
+#if NOVA_DIAG_IS_SHIPPING
+static_assert(nova::diag::EffectiveTelemetryMode(nova::diag::TelemetryMode::DevelopmentCorrectness) ==
+                  nova::diag::TelemetryMode::Shipping,
+              "Shipping builds must strip dev telemetry modes from quality_controller.hpp");
+#endif
 
 enum class WindowInvalidReason : uint8_t {
     None = 0,
@@ -24,6 +31,40 @@ enum class WindowInvalidReason : uint8_t {
     PolicyChanged = 9,
     NonFiniteRatio = 10,
 };
+static_assert(sizeof(WindowInvalidReason) == 1u &&
+              std::is_same_v<std::underlying_type_t<WindowInvalidReason>, uint8_t>);
+
+[[nodiscard]] constexpr bool IsValidWindowInvalidReason(WindowInvalidReason reason) noexcept {
+    return static_cast<uint8_t>(reason) <= static_cast<uint8_t>(WindowInvalidReason::NonFiniteRatio);
+}
+
+[[nodiscard]] constexpr const char* WindowInvalidReasonName(WindowInvalidReason reason) noexcept {
+    switch (reason) {
+        case WindowInvalidReason::None:
+            return "None";
+        case WindowInvalidReason::MissingFrame:
+            return "MissingFrame";
+        case WindowInvalidReason::MissingCpuSample:
+            return "MissingCpuSample";
+        case WindowInvalidReason::GpuUnavailable:
+            return "GpuUnavailable";
+        case WindowInvalidReason::GpuDisjoint:
+            return "GpuDisjoint";
+        case WindowInvalidReason::DeviceLost:
+            return "DeviceLost";
+        case WindowInvalidReason::AsyncQueryTimeout:
+            return "AsyncQueryTimeout";
+        case WindowInvalidReason::FocusLostOrPaused:
+            return "FocusLostOrPaused";
+        case WindowInvalidReason::DeviceGenerationChanged:
+            return "DeviceGenerationChanged";
+        case WindowInvalidReason::PolicyChanged:
+            return "PolicyChanged";
+        case WindowInvalidReason::NonFiniteRatio:
+            return "NonFiniteRatio";
+    }
+    return "Unknown";
+}
 
 enum class SwitchAction : uint8_t {
     Hold = 0,
@@ -31,6 +72,25 @@ enum class SwitchAction : uint8_t {
     RequestUpgrade = 2,
     InvalidReset = 3,
 };
+static_assert(sizeof(SwitchAction) == 1u && std::is_same_v<std::underlying_type_t<SwitchAction>, uint8_t>);
+
+[[nodiscard]] constexpr bool IsValidSwitchAction(SwitchAction action) noexcept {
+    return static_cast<uint8_t>(action) <= static_cast<uint8_t>(SwitchAction::InvalidReset);
+}
+
+[[nodiscard]] constexpr const char* SwitchActionName(SwitchAction action) noexcept {
+    switch (action) {
+        case SwitchAction::Hold:
+            return "Hold";
+        case SwitchAction::RequestDowngrade:
+            return "RequestDowngrade";
+        case SwitchAction::RequestUpgrade:
+            return "RequestUpgrade";
+        case SwitchAction::InvalidReset:
+            return "InvalidReset";
+    }
+    return "Unknown";
+}
 
 enum class SwitchReason : uint8_t {
     None = 0,
@@ -40,6 +100,29 @@ enum class SwitchReason : uint8_t {
     SafetyFloorClamped = 4,
     ReplayInjected = 5,
 };
+static_assert(sizeof(SwitchReason) == 1u && std::is_same_v<std::underlying_type_t<SwitchReason>, uint8_t>);
+
+[[nodiscard]] constexpr bool IsValidSwitchReason(SwitchReason reason) noexcept {
+    return static_cast<uint8_t>(reason) <= static_cast<uint8_t>(SwitchReason::ReplayInjected);
+}
+
+[[nodiscard]] constexpr const char* SwitchReasonName(SwitchReason reason) noexcept {
+    switch (reason) {
+        case SwitchReason::None:
+            return "None";
+        case SwitchReason::OverBudgetDowngrade:
+            return "OverBudgetDowngrade";
+        case SwitchReason::UnderBudgetUpgrade:
+            return "UnderBudgetUpgrade";
+        case SwitchReason::ManualLock:
+            return "ManualLock";
+        case SwitchReason::SafetyFloorClamped:
+            return "SafetyFloorClamped";
+        case SwitchReason::ReplayInjected:
+            return "ReplayInjected";
+    }
+    return "Unknown";
+}
 
 struct WindowEvaluationResult {
     uint64_t windowIndex = 0u;
@@ -61,7 +144,31 @@ struct WindowEvaluationResult {
     uint32_t highStreak = 0u;
     uint32_t lowStreak = 0u;
     uint32_t cooldownRemaining = 0u;
+
+    [[nodiscard]] constexpr bool RequestsTierChange() const noexcept {
+        return action == SwitchAction::RequestDowngrade || action == SwitchAction::RequestUpgrade;
+    }
+
+    [[nodiscard]] constexpr bool HasConsistentState() const noexcept {
+        if (!IsValidWindowInvalidReason(invalidReason) || !IsValidSwitchAction(action) ||
+            !IsValidQualityTier(currentTier) || !IsValidQualityTier(targetTier)) {
+            return false;
+        }
+        if (endFrameId < startFrameId) {
+            return false;
+        }
+        if (earliestApplyFrameId != 0u && earliestApplyFrameId < settledAtFrameId) {
+            return false;
+        }
+        if (valid) {
+            return invalidReason == WindowInvalidReason::None && action != SwitchAction::InvalidReset;
+        }
+        return !RequestsTierChange();
+    }
 };
+static_assert(std::is_trivially_copyable_v<WindowEvaluationResult> &&
+              std::is_standard_layout_v<WindowEvaluationResult> &&
+              std::is_trivially_destructible_v<WindowEvaluationResult>);
 
 // Adaptive quality tier controller with exact 60-frame non-overlapping P95 windowing,
 // async readback correlation, hysteresis, cooldown, and generation/pause isolation
@@ -72,6 +179,14 @@ public:
     static constexpr size_t kMaxInFlightWindows = 3u;
 
     QualityTierController() noexcept = default;
+    QualityTierController(const QualityTierController&) = delete;
+    QualityTierController& operator=(const QualityTierController&) = delete;
+    QualityTierController(QualityTierController&&) = delete;
+    QualityTierController& operator=(QualityTierController&&) = delete;
+
+    [[nodiscard]] static constexpr bool IsValidSampleCount(uint32_t count) noexcept {
+        return count > 0u && count <= kMaxWindowFrames;
+    }
 
     [[nodiscard]] ErrorCode Configure(const QualityPolicy& policy, QualityTier initialTier,
                                       uint64_t deviceGeneration = 1u, uint64_t policyGeneration = 1u) noexcept;
@@ -115,6 +230,9 @@ public:
     void SetOldInstancesDraining(bool draining) noexcept { m_oldInstancesDraining = draining; }
 
     [[nodiscard]] bool IsConfigured() const noexcept { return m_configured; }
+    [[nodiscard]] bool MatchesGenerations(uint64_t deviceGeneration, uint64_t policyGeneration) const noexcept {
+        return m_configured && deviceGeneration == m_deviceGeneration && policyGeneration == m_policyGeneration;
+    }
     [[nodiscard]] const QualityPolicy& Policy() const noexcept { return m_policy; }
     [[nodiscard]] QualityTier CurrentTier() const noexcept { return m_currentTier; }
     [[nodiscard]] bool HasPendingSwitch() const noexcept { return m_hasPendingSwitch; }
@@ -134,6 +252,9 @@ public:
     [[nodiscard]] uint64_t FailedSwitchCount() const noexcept { return m_failedSwitchCount; }
     [[nodiscard]] ErrorCode LastFailureCode() const noexcept { return m_lastFailureCode; }
     [[nodiscard]] uint32_t ActiveInFlightWindowCount() const noexcept;
+    [[nodiscard]] bool HasInFlightWindowCapacity() const noexcept {
+        return ActiveInFlightWindowCount() < static_cast<uint32_t>(kMaxInFlightWindows);
+    }
 
 private:
     struct FrameWindowSlot {
@@ -203,13 +324,41 @@ struct QualitySwitchRecord {
     SwitchReason reason = SwitchReason::None;
     bool accepted = false;
     ErrorCode status = ErrorCode::Ok;
+
+    [[nodiscard]] constexpr bool IsValid() const noexcept {
+        return policyVersion != 0u && IsValidQualityTier(fromTier) && IsValidQualityTier(requestedTier) &&
+               IsValidQualityTier(actualTier) && IsValidSwitchReason(reason) &&
+               static_cast<uint8_t>(simBackend) <= static_cast<uint8_t>(nova::diag::VfxExecPath::ComputeIndirect) &&
+               (!accepted || status == ErrorCode::Ok);
+    }
 };
+static_assert(std::is_trivially_copyable_v<QualitySwitchRecord> &&
+              std::is_standard_layout_v<QualitySwitchRecord> &&
+              std::is_trivially_destructible_v<QualitySwitchRecord>);
 
 enum class ReplayComparisonStatus : uint8_t {
     Idle = 0,
     Comparable = 1,
     Incomparable = 2,
 };
+static_assert(sizeof(ReplayComparisonStatus) == 1u &&
+              std::is_same_v<std::underlying_type_t<ReplayComparisonStatus>, uint8_t>);
+
+[[nodiscard]] constexpr bool IsValidReplayComparisonStatus(ReplayComparisonStatus status) noexcept {
+    return static_cast<uint8_t>(status) <= static_cast<uint8_t>(ReplayComparisonStatus::Incomparable);
+}
+
+[[nodiscard]] constexpr const char* ReplayComparisonStatusName(ReplayComparisonStatus status) noexcept {
+    switch (status) {
+        case ReplayComparisonStatus::Idle:
+            return "Idle";
+        case ReplayComparisonStatus::Comparable:
+            return "Comparable";
+        case ReplayComparisonStatus::Incomparable:
+            return "Incomparable";
+    }
+    return "Unknown";
+}
 
 struct FirstReplayDifference {
     bool hasDifference = false;
@@ -222,7 +371,17 @@ struct FirstReplayDifference {
     uint64_t expectedPlanDigest = 0u;
     uint64_t actualPlanDigest = 0u;
     ErrorCode reason = ErrorCode::Ok;
+
+    [[nodiscard]] constexpr bool IsConsistent() const noexcept {
+        if (!hasDifference) {
+            return reason == ErrorCode::Ok;
+        }
+        return IsValidQualityTier(expectedTier) && IsValidQualityTier(actualTier) && reason != ErrorCode::Ok;
+    }
 };
+static_assert(std::is_trivially_copyable_v<FirstReplayDifference> &&
+              std::is_standard_layout_v<FirstReplayDifference> &&
+              std::is_trivially_destructible_v<FirstReplayDifference>);
 
 struct ReplayFrameDirective {
     bool hasSwitchDirective = false;
@@ -230,13 +389,24 @@ struct ReplayFrameDirective {
     nova::diag::VfxExecPath expectedBackend = nova::diag::VfxExecPath::Cpu;
     uint64_t expectedPlanDigest = 0u;
     uint32_t recordIndex = 0u;
+
+    [[nodiscard]] constexpr bool IsValid() const noexcept {
+        return !hasSwitchDirective || IsValidQualityTier(injectedTier);
+    }
 };
+static_assert(std::is_trivially_copyable_v<ReplayFrameDirective> &&
+              std::is_standard_layout_v<ReplayFrameDirective> &&
+              std::is_trivially_destructible_v<ReplayFrameDirective>);
 
 class PresentationQualityReplayDriver {
 public:
     static constexpr size_t kMaxSwitchRecords = 128u;
 
     PresentationQualityReplayDriver() noexcept = default;
+    PresentationQualityReplayDriver(const PresentationQualityReplayDriver&) = delete;
+    PresentationQualityReplayDriver& operator=(const PresentationQualityReplayDriver&) = delete;
+    PresentationQualityReplayDriver(PresentationQualityReplayDriver&&) = delete;
+    PresentationQualityReplayDriver& operator=(PresentationQualityReplayDriver&&) = delete;
 
     void Reset() noexcept;
     [[nodiscard]] ErrorCode RecordSwitch(const QualitySwitchRecord& record) noexcept;
@@ -245,6 +415,7 @@ public:
 
     [[nodiscard]] bool IsReplaying() const noexcept { return m_replaying; }
     [[nodiscard]] bool IsLiveAdaptiveFeedbackEnabled() const noexcept { return !m_replaying; }
+    [[nodiscard]] uint32_t ExpectedPolicyVersion() const noexcept { return m_expectedPolicyVersion; }
 
     // Queries whether the recorded trace has an accepted switch taking effect on frameId.
     [[nodiscard]] ReplayFrameDirective QueryReplayDirectiveForFrame(uint64_t frameId) const noexcept;
@@ -257,11 +428,23 @@ public:
                                                        uint64_t actualPlanDigest) noexcept;
 
     [[nodiscard]] size_t RecordedCount() const noexcept { return m_recordedCount; }
+    [[nodiscard]] size_t RemainingRecordCapacity() const noexcept {
+        return m_recordedCount <= kMaxSwitchRecords ? (kMaxSwitchRecords - m_recordedCount) : 0u;
+    }
+    [[nodiscard]] Span<const QualitySwitchRecord> RecordedSpan() const noexcept {
+        const size_t n = m_recordedCount <= kMaxSwitchRecords ? m_recordedCount : kMaxSwitchRecords;
+        return Span<const QualitySwitchRecord>(m_recorded.Data(), n);
+    }
+    [[nodiscard]] size_t ReplayTraceCount() const noexcept {
+        return m_replayTraceCount <= kMaxSwitchRecords ? m_replayTraceCount : kMaxSwitchRecords;
+    }
     [[nodiscard]] uint64_t DroppedRecordCount() const noexcept { return m_droppedRecords; }
     [[nodiscard]] const QualitySwitchRecord* RecordedAt(size_t index) const noexcept {
-        return index < m_recordedCount ? &m_recorded[index] : nullptr;
+        const size_t safeCount = m_recordedCount <= kMaxSwitchRecords ? m_recordedCount : kMaxSwitchRecords;
+        return index < safeCount ? &m_recorded[index] : nullptr;
     }
     [[nodiscard]] ReplayComparisonStatus ComparisonStatus() const noexcept { return m_comparisonStatus; }
+    [[nodiscard]] bool HasReplayDifference() const noexcept { return m_firstDiff.hasDifference; }
     [[nodiscard]] const FirstReplayDifference& FirstDifference() const noexcept { return m_firstDiff; }
     [[nodiscard]] uint32_t ReplayMatchedCount() const noexcept { return m_replayMatchedCount; }
 
@@ -278,5 +461,91 @@ private:
     FirstReplayDifference m_firstDiff{};
     uint32_t m_replayMatchedCount = 0u;
 };
+
+static_assert(QualityTierController::kMaxWindowFrames == 60u &&
+              QualityTierController::kMaxWindowFrames == QualityPolicy::kMaxWindowFrames);
+static_assert(QualityTierController::kMaxInFlightWindows == 3u);
+static_assert(PresentationQualityReplayDriver::kMaxSwitchRecords == 128u);
+static_assert(std::is_default_constructible_v<QualityTierController> &&
+              std::is_trivially_destructible_v<QualityTierController> &&
+              !std::is_copy_constructible_v<QualityTierController> &&
+              !std::is_copy_assignable_v<QualityTierController> &&
+              !std::is_move_constructible_v<QualityTierController> &&
+              !std::is_move_assignable_v<QualityTierController>);
+static_assert(std::is_default_constructible_v<PresentationQualityReplayDriver> &&
+              std::is_trivially_destructible_v<PresentationQualityReplayDriver> &&
+              !std::is_copy_constructible_v<PresentationQualityReplayDriver> &&
+              !std::is_copy_assignable_v<PresentationQualityReplayDriver> &&
+              !std::is_move_constructible_v<PresentationQualityReplayDriver> &&
+              !std::is_move_assignable_v<PresentationQualityReplayDriver>);
+
+namespace quality_controller_invariants {
+
+[[nodiscard]] constexpr bool VerifyQualityControllerInvariants() noexcept {
+    if (!IsValidWindowInvalidReason(WindowInvalidReason::None) ||
+        !IsValidWindowInvalidReason(WindowInvalidReason::NonFiniteRatio) ||
+        IsValidWindowInvalidReason(static_cast<WindowInvalidReason>(11u))) {
+        return false;
+    }
+    if (!IsValidSwitchAction(SwitchAction::Hold) || !IsValidSwitchAction(SwitchAction::InvalidReset) ||
+        IsValidSwitchAction(static_cast<SwitchAction>(4u))) {
+        return false;
+    }
+    if (!IsValidSwitchReason(SwitchReason::None) || !IsValidSwitchReason(SwitchReason::ReplayInjected) ||
+        IsValidSwitchReason(static_cast<SwitchReason>(6u))) {
+        return false;
+    }
+    if (!IsValidReplayComparisonStatus(ReplayComparisonStatus::Idle) ||
+        !IsValidReplayComparisonStatus(ReplayComparisonStatus::Incomparable) ||
+        IsValidReplayComparisonStatus(static_cast<ReplayComparisonStatus>(3u))) {
+        return false;
+    }
+    if (QualityTierController::IsValidSampleCount(0u) ||
+        !QualityTierController::IsValidSampleCount(QualityTierController::kMaxWindowFrames) ||
+        QualityTierController::IsValidSampleCount(QualityTierController::kMaxWindowFrames + 1u)) {
+        return false;
+    }
+    WindowEvaluationResult eval{};
+    if (!eval.HasConsistentState() || eval.RequestsTierChange()) {
+        return false;
+    }
+    eval.valid = false;
+    eval.action = SwitchAction::RequestDowngrade;
+    if (eval.HasConsistentState()) {
+        return false;
+    }
+    QualitySwitchRecord rec{};
+    if (!rec.IsValid()) {
+        return false;
+    }
+    rec.accepted = true;
+    rec.status = ErrorCode::QuotaExceeded;
+    if (rec.IsValid()) {
+        return false;
+    }
+    FirstReplayDifference diff{};
+    if (!diff.IsConsistent()) {
+        return false;
+    }
+    diff.hasDifference = true;
+    diff.reason = ErrorCode::Ok;
+    if (diff.IsConsistent()) {
+        return false;
+    }
+    ReplayFrameDirective dir{};
+    if (!dir.IsValid()) {
+        return false;
+    }
+    dir.hasSwitchDirective = true;
+    dir.injectedTier = QualityTier::Count;
+    if (dir.IsValid()) {
+        return false;
+    }
+    return true;
+}
+
+static_assert(VerifyQualityControllerInvariants());
+
+} // namespace quality_controller_invariants
 
 } // namespace nova::presentation::quality
