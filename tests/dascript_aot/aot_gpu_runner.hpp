@@ -22,10 +22,98 @@ inline constexpr uint32_t kCaptureTicks[4] = {1u, 24u, 48u, 80u};
 inline constexpr uint32_t kPerturbTick = 12u;
 inline constexpr uint32_t kPerturbCaptureTick = 48u;
 inline constexpr uint32_t kPanicInjectTick = 30u;
+inline constexpr uint32_t kMinVisibleColors = 8u;
+
+static_assert(kFrameWidth > 0u && kFrameHeight > 0u);
+static_assert(static_cast<uint64_t>(kFrameWidth) * static_cast<uint64_t>(kFrameHeight) * 4ull ==
+              static_cast<uint64_t>(kFrameBytes));
+static_assert(kCaptureCount == 5u);
+static_assert(kMaxSprites > 0u && sizeof(render::Instance2D) == 48u);
+static_assert(static_cast<uint64_t>(kMaxSprites) <= (UINT64_MAX / sizeof(render::Instance2D)));
+static_assert(kTotalTicks == 80u && kPerturbTick < kPerturbCaptureTick && kPerturbCaptureTick <= kTotalTicks);
 
 inline HeapAllocator g_heap;
 inline uint8_t g_capturedFrames[kCaptureCount][kFrameBytes]{};
+inline uint8_t g_parityScratchFrame[kFrameBytes]{};
 inline uint64_t g_capturedFrameHashes[kCaptureCount]{};
+inline StepDigestTrace g_primaryTrace{};
+
+[[nodiscard]] inline constexpr bool IsFiniteF32(float v) noexcept {
+    const uint32_t bits = __builtin_bit_cast(uint32_t, v);
+    return (bits & 0x7F800000u) != 0x7F800000u;
+}
+
+[[nodiscard]] inline bool ValidateRenderBatch(const RenderBatch& batch) noexcept {
+    if (batch.count <= 0 || batch.count > static_cast<int32_t>(kMaxSprites)) {
+        fprintf(stderr, "ERROR ValidateRenderBatch: out-of-range sprite count=%d (max=%u)\n",
+                batch.count, static_cast<unsigned>(kMaxSprites));
+        return false;
+    }
+    if (batch.batchChecksum == 0u) {
+        fprintf(stderr, "ERROR ValidateRenderBatch: zero batchChecksum\n");
+        return false;
+    }
+    for (int32_t i = 0; i < batch.count; ++i) {
+        const RenderSpriteCmd& cmd = batch.items[i];
+        if (!IsFiniteF32(cmd.x) || !IsFiniteF32(cmd.y) || !IsFiniteF32(cmd.w) || !IsFiniteF32(cmd.h) ||
+            !IsFiniteF32(cmd.zDepth) || !IsFiniteF32(cmd.cornerRadius) ||
+            cmd.w <= 0.0f || cmd.h <= 0.0f || cmd.cornerRadius < 0.0f ||
+            (cmd.blendMode != 0 && cmd.blendMode != 1)) {
+            fprintf(stderr, "ERROR ValidateRenderBatch: invalid sprite[%d] w=%f h=%f r=%f blend=%d\n",
+                    i, static_cast<double>(cmd.w), static_cast<double>(cmd.h),
+                    static_cast<double>(cmd.cornerRadius), cmd.blendMode);
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] inline bool ValidateGameStateInvariants(const GameState& state, int32_t expectedTick) noexcept {
+    if (state.tick != expectedTick ||
+        state.worldKey != kDefaultWorldKey ||
+        state.playerEntity != kDefaultPlayerEntity ||
+        state.stateChecksum == 0u ||
+        state.hp < 0 || state.hp > 5 ||
+        state.stamina < 0 || state.stamina > 100 ||
+        state.status < 0 || state.status > 2 ||
+        state.score < 0 || state.coinsCollected < 0 || state.enemiesHit < 0) {
+        fprintf(stderr, "ERROR ValidateGameStateInvariants: tick=%d(exp=%d) hp=%d stam=%d status=%d score=%d\n",
+                state.tick, expectedTick, state.hp, state.stamina, state.status, state.score);
+        return false;
+    }
+    return true;
+}
+
+[[nodiscard]] inline uint32_t CountDistinctColorsCapped(const uint8_t* rgba, size_t byteLen,
+                                                        uint32_t cap) noexcept {
+    if (rgba == nullptr || byteLen < 4u || (byteLen % 4u) != 0u || cap == 0u) {
+        return 0u;
+    }
+    constexpr uint32_t kMaxTracked = 16u;
+    const uint32_t limit = (cap < kMaxTracked) ? cap : kMaxTracked;
+    uint32_t palette[kMaxTracked]{};
+    uint32_t count = 0u;
+    for (size_t off = 0u; off < byteLen; off += 4u) {
+        const uint32_t px = static_cast<uint32_t>(rgba[off + 0u]) |
+                            (static_cast<uint32_t>(rgba[off + 1u]) << 8u) |
+                            (static_cast<uint32_t>(rgba[off + 2u]) << 16u) |
+                            (static_cast<uint32_t>(rgba[off + 3u]) << 24u);
+        bool seen = false;
+        for (uint32_t j = 0u; j < count; ++j) {
+            if (palette[j] == px) {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen) {
+            palette[count++] = px;
+            if (count >= limit) {
+                return count;
+            }
+        }
+    }
+    return count;
+}
 
 inline bool CheckStatus(const Error& err, const char* what) noexcept {
     if (err.code == ErrorCode::Ok) {
@@ -119,7 +207,72 @@ struct Gpu2DResources {
     rhi::RenderPipelineHandle opaquePipe{};
     rhi::RenderPipelineHandle alphaPipe{};
 
+    [[nodiscard]] bool HasLiveHandles() const noexcept {
+        return colorTex.IsValid() || colorView.IsValid() || whiteTex.IsValid() || sampler.IsValid() ||
+               instanceBuf.IsValid() || pipeLayout.IsValid() || vs.IsValid() || fs.IsValid() ||
+               opaquePipe.IsValid() || alphaPipe.IsValid();
+    }
+
     bool Create(rhi::IDevice& dev) noexcept {
+        if (HasLiveHandles()) {
+            (void)Destroy(dev);
+        }
+        if (!CreateInternal(dev)) {
+            (void)Destroy(dev);
+            return false;
+        }
+        return true;
+    }
+
+    bool Destroy(rhi::IDevice& dev) noexcept {
+        bool ok = true;
+        if (opaquePipe.IsValid()) {
+            ok = CheckResult(dev.DestroyRenderPipeline(opaquePipe), "DestroyPipeline(opaque)") && ok;
+            opaquePipe = {};
+        }
+        if (alphaPipe.IsValid()) {
+            ok = CheckResult(dev.DestroyRenderPipeline(alphaPipe), "DestroyPipeline(alpha)") && ok;
+            alphaPipe = {};
+        }
+        if (fs.IsValid()) {
+            ok = CheckResult(dev.DestroyShaderModule(fs), "DestroyShader(fs)") && ok;
+            fs = {};
+        }
+        if (vs.IsValid()) {
+            ok = CheckResult(dev.DestroyShaderModule(vs), "DestroyShader(vs)") && ok;
+            vs = {};
+        }
+        if (pipeLayout.IsValid()) {
+            ok = CheckResult(dev.DestroyPipelineLayout(pipeLayout), "DestroyPipelineLayout") && ok;
+            pipeLayout = {};
+        }
+        if (instanceBuf.IsValid()) {
+            ok = CheckResult(dev.DestroyBuffer(instanceBuf), "DestroyBuffer") && ok;
+            instanceBuf = {};
+        }
+        if (sampler.IsValid()) {
+            ok = CheckResult(dev.DestroySampler(sampler), "DestroySampler") && ok;
+            sampler = {};
+        }
+        if (whiteTex.IsValid()) {
+            ok = CheckResult(dev.DestroyTexture(whiteTex), "DestroyTexture(white)") && ok;
+            whiteTex = {};
+        }
+        if (colorView.IsValid()) {
+            ok = CheckResult(dev.DestroyTextureView(colorView), "DestroyTextureView(color)") && ok;
+            colorView = {};
+        }
+        if (colorTex.IsValid()) {
+            ok = CheckResult(dev.DestroyTexture(colorTex), "DestroyTexture(color)") && ok;
+            colorTex = {};
+        }
+        ok = CheckResult(dev.WaitIdle(), "WaitIdle(destroy)") && ok;
+        dev.Poll();
+        return ok;
+    }
+
+private:
+    bool CreateInternal(rhi::IDevice& dev) noexcept {
         rhi::TextureDesc td{};
         td.dimension = rhi::TextureDimension::Dim2D;
         td.extent = {kFrameWidth, kFrameHeight, 1u};
@@ -235,68 +388,55 @@ struct Gpu2DResources {
         return makePipe(false, opaquePipe, "CreateRenderPipeline(opaque)") &&
                makePipe(true, alphaPipe, "CreateRenderPipeline(alpha)");
     }
-
-    bool Destroy(rhi::IDevice& dev) noexcept {
-        bool ok = true;
-        if (opaquePipe.IsValid()) {
-            ok = CheckResult(dev.DestroyRenderPipeline(opaquePipe), "DestroyPipeline(opaque)") && ok;
-            opaquePipe = {};
-        }
-        if (alphaPipe.IsValid()) {
-            ok = CheckResult(dev.DestroyRenderPipeline(alphaPipe), "DestroyPipeline(alpha)") && ok;
-            alphaPipe = {};
-        }
-        if (fs.IsValid()) {
-            ok = CheckResult(dev.DestroyShaderModule(fs), "DestroyShader(fs)") && ok;
-            fs = {};
-        }
-        if (vs.IsValid()) {
-            ok = CheckResult(dev.DestroyShaderModule(vs), "DestroyShader(vs)") && ok;
-            vs = {};
-        }
-        if (pipeLayout.IsValid()) {
-            ok = CheckResult(dev.DestroyPipelineLayout(pipeLayout), "DestroyPipelineLayout") && ok;
-            pipeLayout = {};
-        }
-        if (instanceBuf.IsValid()) {
-            ok = CheckResult(dev.DestroyBuffer(instanceBuf), "DestroyBuffer") && ok;
-            instanceBuf = {};
-        }
-        if (sampler.IsValid()) {
-            ok = CheckResult(dev.DestroySampler(sampler), "DestroySampler") && ok;
-            sampler = {};
-        }
-        if (whiteTex.IsValid()) {
-            ok = CheckResult(dev.DestroyTexture(whiteTex), "DestroyTexture(white)") && ok;
-            whiteTex = {};
-        }
-        if (colorView.IsValid()) {
-            ok = CheckResult(dev.DestroyTextureView(colorView), "DestroyTextureView(color)") && ok;
-            colorView = {};
-        }
-        if (colorTex.IsValid()) {
-            ok = CheckResult(dev.DestroyTexture(colorTex), "DestroyTexture(color)") && ok;
-            colorTex = {};
-        }
-        ok = CheckResult(dev.WaitIdle(), "WaitIdle(destroy)") && ok;
-        return ok;
-    }
 };
 
 template <typename DeviceType, typename ReadFn>
 inline bool RunEquivalenceSuite(DeviceType& device, ReadFn readback, const char* backendName) noexcept {
+    if (backendName == nullptr || backendName[0] == '\0') {
+        fprintf(stderr, "ERROR RunEquivalenceSuite: empty backendName\n");
+        return false;
+    }
+
     const BridgeInfo info = QueryScriptBridgeInfo();
     const StringView src = EmbeddedGameplayDasSource();
+    if (info.modeName == nullptr || info.modeName[0] == '\0' ||
+        info.gameStateSize != sizeof(GameState) ||
+        info.renderBatchSize != sizeof(RenderBatch) ||
+        info.pointerSize != sizeof(void*) ||
+        info.runtimeCompilerPresent != (info.mode == ScriptMode::Interpreter) ||
+        src.Data() == nullptr || src.Size() == 0u) {
+        fprintf(stderr, "ERROR RunEquivalenceSuite: invalid BridgeInfo or embedded script\n");
+        return false;
+    }
+
+    memset(g_capturedFrames, 0, sizeof(g_capturedFrames));
+    memset(g_parityScratchFrame, 0, sizeof(g_parityScratchFrame));
+    memset(g_capturedFrameHashes, 0, sizeof(g_capturedFrameHashes));
+
     printf("SUITE backend=%s mode=%s ptrSize=%u stateSize=%u batchSize=%u compiler=%d scriptLen=%u\n",
            backendName, info.modeName, info.pointerSize, info.gameStateSize, info.renderBatchSize,
            info.runtimeCompilerPresent ? 1 : 0, static_cast<unsigned>(src.Size()));
+
+    if (device.PollGlError() != 0u || device.IsContextLost()) {
+        fprintf(stderr, "ERROR RunEquivalenceSuite: dirty initial GL state before suite\n");
+        return false;
+    }
 
     if (InitializeScriptBridge(src.Data(), static_cast<uint32_t>(src.Size())) != kOk) {
         fprintf(stderr, "InitializeScriptBridge failed\n");
         return false;
     }
 
-    // Negative checks: policy guard, missing worldKey/entity binding, bad tick.
+    const BridgeEdgeCaseReport edgeReport = GetLastEdgeCaseReport();
+    if (!edgeReport.passed || !edgeReport.uuid128RoundTripOk || !edgeReport.uuid128HighBitSensitiveOk ||
+        !edgeReport.nullHandleRejectedOk || !edgeReport.staleHandleRejectedOk || !edgeReport.emptyWorldStepOk ||
+        !edgeReport.unboundWorldRejectedOk || !edgeReport.errorRollbackParityOk || edgeReport.summaryDigest == 0u) {
+        fprintf(stderr, "Bridge edge-case self-checks failed\n");
+        ShutdownScriptBridge();
+        return false;
+    }
+
+    // Negative checks: policy guard, missing worldKey/entity/UUID bindings (zero state pollution).
     const int32_t policyRc = VerifyPolicyGuard();
     const int32_t expectedPolicyRc = info.runtimeCompilerPresent ? kPolicyRejected : kUnsupported;
     if (policyRc != expectedPolicyRc) {
@@ -305,9 +445,17 @@ inline bool RunEquivalenceSuite(DeviceType& device, ReadFn readback, const char*
         return false;
     }
     GameState badState{};
+    badState.score = 12345;
+    const GameState badStateSnap = badState;
     const int32_t missingRc = ResetGameplay(badState, kDefaultSeed, 0u, kDefaultPlayerEntity);
-    if (missingRc != kMissingBinding) {
-        fprintf(stderr, "ResetGameplay(worldKey=0) returned %d, expected %d\n", missingRc, kMissingBinding);
+    const int32_t missingEntityRc = ResetGameplay(badState, kDefaultSeed, kDefaultWorldKey, 0u);
+    const int32_t missingUuidHiRc = ResetGameplayUuid128(badState, kDefaultSeed, Uuid128{0u, kDefaultPlayerEntity});
+    const int32_t missingUuidLoRc = ResetGameplayUuid128(badState, kDefaultSeed, Uuid128{kDefaultWorldKey, 0u});
+    if (missingRc != kMissingBinding || missingEntityRc != kMissingBinding ||
+        missingUuidHiRc != kMissingBinding || missingUuidLoRc != kMissingBinding ||
+        !BytesEqual(&badState, &badStateSnap, sizeof(GameState))) {
+        fprintf(stderr, "ResetGameplay negative checks failed: world=%d entity=%d hi=%d lo=%d\n",
+                missingRc, missingEntityRc, missingUuidHiRc, missingUuidLoRc);
         ShutdownScriptBridge();
         return false;
     }
@@ -324,16 +472,24 @@ inline bool RunEquivalenceSuite(DeviceType& device, ReadFn readback, const char*
              CheckResult(batcher.Initialize(g_heap.Context(), 128u, 256u, 384u), "Batcher2D.Initialize");
 
         auto renderAndCapture = [&](const RenderBatch& batch, uint32_t captureSlot, uint32_t tick,
-                                    const char* tag, bool doGpuSubmit) -> bool {
+                                    const char* tag, bool doGpuSubmit, uint8_t* customDst = nullptr,
+                                    bool emitFrameLog = true) -> bool {
+            if (!ValidateRenderBatch(batch)) {
+                return false;
+            }
+            if (doGpuSubmit && customDst == nullptr && captureSlot >= kCaptureCount) {
+                fprintf(stderr, "ERROR renderAndCapture: captureSlot=%u out of range\n",
+                        static_cast<unsigned>(captureSlot));
+                return false;
+            }
+
             graphics.BeginFrame();
             graphics.SetActiveCanvas(1u, render::kWorldCanvasDefaultOrder, 0u, 1u);
             graphics.SetDefaultPipelines(gpu.opaquePipe, gpu.opaquePipe);
             graphics.SetDefaultSampler(gpu.sampler);
             graphics.SetWhiteTexture(gpu.whiteTex);
 
-            const int32_t count = (batch.count >= 0 && batch.count <= static_cast<int32_t>(kMaxSprites))
-                                      ? batch.count
-                                      : 0;
+            const int32_t count = batch.count;
             for (int32_t i = 0; i < count; ++i) {
                 const RenderSpriteCmd& cmd = batch.items[i];
                 render::DrawSubmitOptions opts{};
@@ -357,6 +513,10 @@ inline bool RunEquivalenceSuite(DeviceType& device, ReadFn readback, const char*
             if (!CheckResult(batcher.Compile(graphics, bcfg), "Batcher2D.Compile")) {
                 return false;
             }
+            if (batcher.Stats().batchCount == 0u) {
+                fprintf(stderr, "ERROR Batcher2D.Compile emitted 0 batches for %d sprites\n", count);
+                return false;
+            }
             if (!doGpuSubmit) {
                 return true;
             }
@@ -373,40 +533,94 @@ inline bool RunEquivalenceSuite(DeviceType& device, ReadFn readback, const char*
             if (!CheckResult(submitRes, "Batcher2D.SubmitToDevice")) {
                 return false;
             }
+            const uint64_t expectedUploadBytes = static_cast<uint64_t>(count) * sizeof(render::Instance2D);
+            const uint64_t maxUploadBytes = static_cast<uint64_t>(kMaxSprites) * sizeof(render::Instance2D);
+            if (submitRes.Value().drawCallsEncoded == 0u ||
+                submitRes.Value().uploadBytes != expectedUploadBytes ||
+                submitRes.Value().uploadBytes > maxUploadBytes) {
+                fprintf(stderr, "ERROR SubmitToDevice metrics mismatch draws=%u upload=%llu expected=%llu\n",
+                        static_cast<unsigned>(submitRes.Value().drawCallsEncoded),
+                        static_cast<unsigned long long>(submitRes.Value().uploadBytes),
+                        static_cast<unsigned long long>(expectedUploadBytes));
+                return false;
+            }
 
-            Span<rhi::u8> dst(g_capturedFrames[captureSlot], kFrameBytes);
+            uint8_t* dstPtr = (customDst != nullptr) ? customDst : g_capturedFrames[captureSlot];
+            memset(dstPtr, 0, kFrameBytes);
+            Span<rhi::u8> dst(dstPtr, kFrameBytes);
             if (!CheckResult(readback(device, gpu.colorTex, dst), "Readback")) {
                 return false;
             }
-            const uint64_t pixelHash = Hash64(g_capturedFrames[captureSlot], kFrameBytes, UINT64_C(0xE02A0701));
-            g_capturedFrameHashes[captureSlot] = pixelHash;
-            printf("FRAME tag=%s tick=%u sprites=%d batches=%u draws=%u uploadBytes=%llu orderHash=%016llx "
-                   "batchHash=%016llx pixelHash=%016llx\n",
-                   tag, static_cast<unsigned>(tick), count,
-                   static_cast<unsigned>(batcher.Stats().batchCount),
-                   static_cast<unsigned>(submitRes.Value().drawCallsEncoded),
-                   static_cast<unsigned long long>(submitRes.Value().uploadBytes),
-                   static_cast<unsigned long long>(batcher.LastOrderHash()),
-                   static_cast<unsigned long long>(batch.batchChecksum),
-                   static_cast<unsigned long long>(pixelHash));
+            const rhi::u32 stepGlErr = device.PollGlError();
+            if (stepGlErr != 0u || device.IsContextLost()) {
+                fprintf(stderr, "ERROR WebGL2 after capture tag=%s glErr=%u lost=%d\n",
+                        tag, stepGlErr, device.IsContextLost() ? 1 : 0);
+                return false;
+            }
+            const uint64_t pixelHash = Hash64(dstPtr, kFrameBytes, UINT64_C(0xE02A0701));
+            const uint32_t distinctColors = CountDistinctColorsCapped(dstPtr, kFrameBytes, kMinVisibleColors);
+            if (pixelHash == 0u || distinctColors < kMinVisibleColors) {
+                fprintf(stderr, "ERROR Readback content guard failed tag=%s hash=%016llx colors=%u\n",
+                        tag, static_cast<unsigned long long>(pixelHash), static_cast<unsigned>(distinctColors));
+                return false;
+            }
+            if (emitFrameLog) {
+                g_capturedFrameHashes[captureSlot] = pixelHash;
+                printf("FRAME tag=%s tick=%u sprites=%d batches=%u draws=%u uploadBytes=%llu orderHash=%016llx "
+                       "batchHash=%016llx pixelHash=%016llx\n",
+                       tag, static_cast<unsigned>(tick), count,
+                       static_cast<unsigned>(batcher.Stats().batchCount),
+                       static_cast<unsigned>(submitRes.Value().drawCallsEncoded),
+                       static_cast<unsigned long long>(submitRes.Value().uploadBytes),
+                       static_cast<unsigned long long>(batcher.LastOrderHash()),
+                       static_cast<unsigned long long>(batch.batchChecksum),
+                       static_cast<unsigned long long>(pixelHash));
+            }
             return true;
         };
 
+        // Pre-primary bad-tick and stale-handle rollback checks on an isolated state so primaryTrace stays clean.
+        if (ok) {
+            GameState badTickState{};
+            if (ResetGameplay(badTickState, kDefaultSeed, kDefaultWorldKey, kDefaultPlayerEntity) != kOk) {
+                fprintf(stderr, "ResetGameplay(badTickState) failed\n");
+                ok = false;
+            } else {
+                const GameState snap = badTickState;
+                RenderBatch dummyBatch{};
+                const int32_t badTickRc = StepGameplay(badTickState, 99, InputSample{}, dummyBatch);
+                const bool bad99Ok = (badTickRc == kBadTick) &&
+                                     BytesEqual(&badTickState, &snap, sizeof(GameState)) &&
+                                     (dummyBatch.count == 0) && (dummyBatch.batchChecksum == 0u);
+                const int32_t bad0Rc = StepGameplay(badTickState, 0, InputSample{}, dummyBatch);
+                const int32_t badNegRc = StepGameplay(badTickState, -1, InputSample{}, dummyBatch);
+                const EntityHandle staleHandle = EntityHandle::FromU64(kDefaultPlayerEntity ^ (UINT64_C(1) << 32u));
+                const int32_t staleRc =
+                    StepGameplayWithHandleCheck(badTickState, 1, InputSample{}, dummyBatch, staleHandle);
+                const int32_t nullHandleRc =
+                    StepGameplayWithHandleCheck(badTickState, 1, InputSample{}, dummyBatch, kNullEntityHandle);
+                if (!bad99Ok || bad0Rc != kBadTick || badNegRc != kBadTick ||
+                    staleRc != kStaleEntityHandle || nullHandleRc != kMissingBinding ||
+                    !BytesEqual(&badTickState, &snap, sizeof(GameState))) {
+                    fprintf(stderr, "Pre-run rollback checks failed: bad99=%d bad0=%d badNeg=%d stale=%d null=%d\n",
+                            badTickRc, bad0Rc, badNegRc, staleRc, nullHandleRc);
+                    ok = false;
+                }
+                printf("BAD_TICK_RC=%d\n", badTickRc);
+            }
+        }
+
         // Primary 80-tick deterministic run.
+        g_primaryTrace = StepDigestTrace{};
+        GameState primaryFinalState{};
+        uint64_t primaryTrajectoryHash = 0u;
+        uint64_t tick48StateChecksum = 0u;
         if (ok) {
             GameState state{};
             if (ResetGameplay(state, kDefaultSeed, kDefaultWorldKey, kDefaultPlayerEntity) != kOk) {
                 fprintf(stderr, "ResetGameplay failed\n");
                 ok = false;
             }
-            // Bad tick check before tick 1.
-            RenderBatch dummyBatch{};
-            const int32_t badTickRc = StepGameplay(state, 99, InputSample{}, dummyBatch);
-            if (badTickRc != kBadTick) {
-                fprintf(stderr, "StepGameplay(badTick=99) returned %d, expected %d\n", badTickRc, kBadTick);
-                ok = false;
-            }
-            printf("BAD_TICK_RC=%d\n", badTickRc);
 
             uint64_t trajectoryHash = UINT64_C(14695981039346656037);
             uint32_t nextCaptureIdx = 0u;
@@ -421,10 +635,28 @@ inline bool RunEquivalenceSuite(DeviceType& device, ReadFn readback, const char*
                     ok = false;
                     break;
                 }
+                if (!ValidateGameStateInvariants(state, static_cast<int32_t>(tick)) || !ValidateRenderBatch(batch)) {
+                    ok = false;
+                    break;
+                }
+                const StepDigest stepDig = GetLastStepDigest();
+                if (stepDig.tick != static_cast<int32_t>(tick) || stepDig.rc != kOk ||
+                    stepDig.scriptStateChecksum != state.stateChecksum ||
+                    stepDig.scriptBatchChecksum != batch.batchChecksum ||
+                    stepDig.canonicalStateDigest != ComputeCanonicalGameStateDigest(state) ||
+                    stepDig.canonicalBatchDigest != ComputeCanonicalRenderBatchDigest(batch)) {
+                    fprintf(stderr, "ERROR StepDigest parity mismatch at tick=%u\n", static_cast<unsigned>(tick));
+                    ok = false;
+                    break;
+                }
 
                 // Mix per-tick state & batch checksums into trajectory fingerprint.
                 const uint64_t words[2] = {state.stateChecksum, batch.batchChecksum};
                 trajectoryHash = Hash64(words, sizeof(words), trajectoryHash);
+
+                if (tick == kPerturbCaptureTick) {
+                    tick48StateChecksum = state.stateChecksum;
+                }
 
                 const bool isCapture = (nextCaptureIdx < 4u && tick == kCaptureTicks[nextCaptureIdx]);
                 const char* tag = (nextCaptureIdx == 0u)   ? "tick01"
@@ -461,7 +693,52 @@ inline bool RunEquivalenceSuite(DeviceType& device, ReadFn readback, const char*
                    static_cast<unsigned>(kTotalTicks), state.score, state.hp, state.coinsCollected,
                    state.enemiesHit, panicVerified ? 1 : 0,
                    static_cast<unsigned long long>(trajectoryHash));
-            ok = ok && panicVerified && (nextCaptureIdx == 4u);
+            g_primaryTrace = GetLastStepTrace();
+            primaryFinalState = state;
+            primaryTrajectoryHash = trajectoryHash;
+            ok = ok && panicVerified && (nextCaptureIdx == 4u) &&
+                 (g_primaryTrace.count == kTotalTicks) && (g_primaryTrace.totalRecorded == kTotalTicks);
+        }
+
+        // In-process deterministic replay parity: repeat all 80 ticks and re-render tick 80 on live WebGL2 GPU
+        // into scratch storage to verify 100% trace parity + 0-pixel-diff GPU repeatability.
+        if (ok) {
+            GameState replayState{};
+            uint64_t replayTrajectoryHash = UINT64_C(14695981039346656037);
+            if (ResetGameplay(replayState, kDefaultSeed, kDefaultWorldKey, kDefaultPlayerEntity) != kOk) {
+                fprintf(stderr, "ResetGameplay(replay) failed\n");
+                ok = false;
+            }
+            for (uint32_t tick = 1u; ok && tick <= kTotalTicks; ++tick) {
+                const InputSample in = DeterministicInputForTick(tick, false);
+                RenderBatch batch{};
+                if (StepGameplay(replayState, static_cast<int32_t>(tick), in, batch) != kOk) {
+                    ok = false;
+                    break;
+                }
+                const uint64_t words[2] = {replayState.stateChecksum, batch.batchChecksum};
+                replayTrajectoryHash = Hash64(words, sizeof(words), replayTrajectoryHash);
+                const bool submitTick80 = (tick == kTotalTicks);
+                ok = renderAndCapture(batch, 3u, tick, "replay80", submitTick80, g_parityScratchFrame, false);
+            }
+            if (ok) {
+                const StepDigestTrace& replayTrace = GetLastStepTrace();
+                const StepDivergenceReport cmp = CompareStepTraces(g_primaryTrace, replayTrace);
+                const bool stateMatch = BytesEqual(&replayState, &primaryFinalState, sizeof(GameState)) &&
+                                        (replayTrajectoryHash == primaryTrajectoryHash);
+                const bool gpuRepeatMatch = BytesEqual(g_parityScratchFrame, g_capturedFrames[3u], kFrameBytes);
+                const rhi::u32 parityGlErr = device.PollGlError();
+                if (!cmp.identical || !stateMatch || !gpuRepeatMatch || parityGlErr != 0u || device.IsContextLost()) {
+                    char summary[256]{};
+                    (void)FormatDivergenceSummary(cmp, summary, sizeof(summary));
+                    fprintf(stderr, "ERROR DETERMINISM_PARITY failed: %s stateMatch=%d gpuMatch=%d glErr=%u\n",
+                            summary, stateMatch ? 1 : 0, gpuRepeatMatch ? 1 : 0, parityGlErr);
+                    ok = false;
+                } else {
+                    printf("DETERMINISM_PARITY ticks=%u traceIdentical=1 stateMatch=1 gpuRepeatDiffBytes=0 glErr=0\n",
+                           static_cast<unsigned>(kTotalTicks));
+                }
+            }
         }
 
         // Controlled negative run: perturb input at tick 12 and render tick 48 to prove pixels react to script input.
@@ -480,6 +757,7 @@ inline bool RunEquivalenceSuite(DeviceType& device, ReadFn readback, const char*
                 const bool isCap = (tick == kPerturbCaptureTick);
                 ok = renderAndCapture(batch, 4u, tick, "perturbed48", isCap);
             }
+            const bool stateDiffers = (negState.stateChecksum != tick48StateChecksum);
             const bool pixelDiffers = (g_capturedFrameHashes[4u] != g_capturedFrameHashes[2u]);
             printf("NEGATIVE_PERTURB tick=%u stateHash=%016llx basePixelHash=%016llx negPixelHash=%016llx differs=%d\n",
                    static_cast<unsigned>(kPerturbCaptureTick),
@@ -487,15 +765,33 @@ inline bool RunEquivalenceSuite(DeviceType& device, ReadFn readback, const char*
                    static_cast<unsigned long long>(g_capturedFrameHashes[2u]),
                    static_cast<unsigned long long>(g_capturedFrameHashes[4u]),
                    pixelDiffers ? 1 : 0);
-            ok = ok && pixelDiffers;
+            ok = ok && stateDiffers && pixelDiffers;
         }
 
         const bool destroyed = gpu.Destroy(device);
         const bool devClean = DeviceCountsClean(device);
+        const rhi::u32 teardownGlErr = device.PollGlError();
+        if (teardownGlErr != 0u || device.IsContextLost()) {
+            fprintf(stderr, "ERROR WebGL2 after teardown glErr=%u lost=%d\n",
+                    teardownGlErr, device.IsContextLost() ? 1 : 0);
+            ok = false;
+        }
         ok = ok && destroyed && devClean;
     }
 
     ShutdownScriptBridge();
+    {
+        GameState postShutdown{};
+        RenderBatch postBatch{};
+        const int32_t resetAfterShutdown =
+            ResetGameplay(postShutdown, kDefaultSeed, kDefaultWorldKey, kDefaultPlayerEntity);
+        const int32_t stepAfterShutdown = StepGameplay(postShutdown, 1, InputSample{}, postBatch);
+        if (resetAfterShutdown != kNotReady || stepAfterShutdown != kNotReady) {
+            fprintf(stderr, "ERROR post-shutdown guard failed: reset=%d step=%d\n",
+                    resetAfterShutdown, stepAfterShutdown);
+            ok = false;
+        }
+    }
     return ok;
 }
 

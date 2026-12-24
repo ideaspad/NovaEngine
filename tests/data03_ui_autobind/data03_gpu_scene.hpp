@@ -25,8 +25,14 @@ inline constexpr uint32_t kHeight = 256u;
 inline constexpr uint32_t kImageBytes = kWidth * kHeight * 4u;
 inline constexpr uint32_t kFrameCount = 4u;
 
+static_assert(kWidth == 512u && kHeight == 256u);
+static_assert(static_cast<uint64_t>(kWidth) * static_cast<uint64_t>(kHeight) * 4ull ==
+              static_cast<uint64_t>(kImageBytes));
+static_assert(kFrameCount == 4u);
+
 inline HeapAllocator gHeap;
 inline uint8_t gFrames[kFrameCount][kImageBytes]{};
+inline uint8_t gParityScratchFrame[kImageBytes]{};
 
 inline bool CheckResult(Result<void> result, const char* context) noexcept {
     if (result.IsOk()) {
@@ -58,10 +64,11 @@ inline bool CheckDeviceClean(rhi::DeviceBase& device) noexcept {
 }
 
 inline bool CheckHeapClean() noexcept {
+    const uint64_t invalid = gHeap.InvalidDeallocationCount() + gHeap.CrossContextDeallocationCount();
     printf("leaks=%llu bytes=%llu invalid=%llu\n", static_cast<unsigned long long>(gHeap.ActiveCount()),
            static_cast<unsigned long long>(gHeap.ActiveBytes()),
-           static_cast<unsigned long long>(gHeap.InvalidDeallocationCount()));
-    return gHeap.ActiveCount() == 0u && gHeap.ActiveBytes() == 0u && gHeap.InvalidDeallocationCount() == 0u;
+           static_cast<unsigned long long>(invalid));
+    return gHeap.ActiveCount() == 0u && gHeap.ActiveBytes() == 0u && invalid == 0u;
 }
 
 // Self-contained zero-STL SHA-256 for RGBA8 frame digest verification.
@@ -121,12 +128,15 @@ struct Sha256 {
     }
 
     static void DigestHex(Span<const uint8_t> data, char outHex[65]) noexcept {
+        if (outHex == nullptr) {
+            return;
+        }
+        const size_t n = (data.Data() != nullptr) ? data.Size() : 0u;
         uint32_t state[8] = {
             0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
             0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
         };
         uint8_t tail[128]{};
-        const size_t n = data.Size();
         const size_t full = (n / 64u) * 64u;
         for (size_t off = 0u; off < full; off += 64u) {
             Transform(state, data.Data() + off);
@@ -152,6 +162,23 @@ struct Sha256 {
             }
         }
         outHex[64] = '\0';
+    }
+
+    // NIST FIPS 180-4 known-answer self-check for empty string and "abc".
+    [[nodiscard]] static bool SelfTest() noexcept {
+        char hexEmpty[65]{};
+        DigestHex(Span<const uint8_t>(nullptr, 0u), hexEmpty);
+        static constexpr char kExpectedEmpty[] =
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        if (strcmp(hexEmpty, kExpectedEmpty) != 0) {
+            return false;
+        }
+        const uint8_t abc[3] = {'a', 'b', 'c'};
+        char hexAbc[65]{};
+        DigestHex(Span<const uint8_t>(abc, 3u), hexAbc);
+        static constexpr char kExpectedAbc[] =
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        return strcmp(hexAbc, kExpectedAbc) == 0;
     }
 };
 
@@ -236,14 +263,22 @@ struct SubRectDiff {
 
 inline SubRectDiff DiffSubRect(const uint8_t* a, const uint8_t* b, const ui::UiRectI& rect) noexcept {
     SubRectDiff out{};
-    int32_t x0 = rect.x < 0 ? 0 : rect.x;
-    int32_t y0 = rect.y < 0 ? 0 : rect.y;
-    int32_t x1 = rect.x + rect.width;
-    int32_t y1 = rect.y + rect.height;
-    if (x1 > static_cast<int32_t>(kWidth)) x1 = static_cast<int32_t>(kWidth);
-    if (y1 > static_cast<int32_t>(kHeight)) y1 = static_cast<int32_t>(kHeight);
-    for (int32_t y = y0; y < y1; ++y) {
-        for (int32_t x = x0; x < x1; ++x) {
+    if (a == nullptr || b == nullptr || rect.width <= 0 || rect.height <= 0) {
+        return out;
+    }
+    int64_t x0 = rect.x < 0 ? 0 : static_cast<int64_t>(rect.x);
+    int64_t y0 = rect.y < 0 ? 0 : static_cast<int64_t>(rect.y);
+    int64_t x1 = static_cast<int64_t>(rect.x) + static_cast<int64_t>(rect.width);
+    int64_t y1 = static_cast<int64_t>(rect.y) + static_cast<int64_t>(rect.height);
+    if (x0 > static_cast<int64_t>(kWidth)) x0 = static_cast<int64_t>(kWidth);
+    if (y0 > static_cast<int64_t>(kHeight)) y0 = static_cast<int64_t>(kHeight);
+    if (x1 > static_cast<int64_t>(kWidth)) x1 = static_cast<int64_t>(kWidth);
+    if (y1 > static_cast<int64_t>(kHeight)) y1 = static_cast<int64_t>(kHeight);
+    if (x0 >= x1 || y0 >= y1) {
+        return out;
+    }
+    for (int64_t y = y0; y < y1; ++y) {
+        for (int64_t x = x0; x < x1; ++x) {
             const size_t idx = (static_cast<size_t>(y) * kWidth + static_cast<size_t>(x)) * 4u;
             uint32_t localMax = 0u;
             for (size_t c = 0u; c < 4u; ++c) {
@@ -263,6 +298,9 @@ inline SubRectDiff DiffSubRect(const uint8_t* a, const uint8_t* b, const ui::UiR
 
 inline SubRectDiff DiffOutsideRect(const uint8_t* a, const uint8_t* b, const ui::UiRectI& excluded) noexcept {
     SubRectDiff out{};
+    if (a == nullptr || b == nullptr) {
+        return out;
+    }
     for (int32_t y = 0; y < static_cast<int32_t>(kHeight); ++y) {
         for (int32_t x = 0; x < static_cast<int32_t>(kWidth); ++x) {
             if (excluded.Contains(x, y)) {
@@ -287,15 +325,23 @@ inline SubRectDiff DiffOutsideRect(const uint8_t* a, const uint8_t* b, const ui:
 
 inline uint32_t CountNonSolidPixels(const uint8_t* rgba, const ui::UiRectI& rect,
                                     uint8_t bgR, uint8_t bgG, uint8_t bgB) noexcept {
+    if (rgba == nullptr || rect.width <= 0 || rect.height <= 0) {
+        return 0u;
+    }
     uint32_t count = 0u;
-    int32_t x0 = rect.x < 0 ? 0 : rect.x;
-    int32_t y0 = rect.y < 0 ? 0 : rect.y;
-    int32_t x1 = rect.x + rect.width;
-    int32_t y1 = rect.y + rect.height;
-    if (x1 > static_cast<int32_t>(kWidth)) x1 = static_cast<int32_t>(kWidth);
-    if (y1 > static_cast<int32_t>(kHeight)) y1 = static_cast<int32_t>(kHeight);
-    for (int32_t y = y0; y < y1; ++y) {
-        for (int32_t x = x0; x < x1; ++x) {
+    int64_t x0 = rect.x < 0 ? 0 : static_cast<int64_t>(rect.x);
+    int64_t y0 = rect.y < 0 ? 0 : static_cast<int64_t>(rect.y);
+    int64_t x1 = static_cast<int64_t>(rect.x) + static_cast<int64_t>(rect.width);
+    int64_t y1 = static_cast<int64_t>(rect.y) + static_cast<int64_t>(rect.height);
+    if (x0 > static_cast<int64_t>(kWidth)) x0 = static_cast<int64_t>(kWidth);
+    if (y0 > static_cast<int64_t>(kHeight)) y0 = static_cast<int64_t>(kHeight);
+    if (x1 > static_cast<int64_t>(kWidth)) x1 = static_cast<int64_t>(kWidth);
+    if (y1 > static_cast<int64_t>(kHeight)) y1 = static_cast<int64_t>(kHeight);
+    if (x0 >= x1 || y0 >= y1) {
+        return 0u;
+    }
+    for (int64_t y = y0; y < y1; ++y) {
+        for (int64_t x = x0; x < x1; ++x) {
             const size_t idx = (static_cast<size_t>(y) * kWidth + static_cast<size_t>(x)) * 4u;
             const int32_t dr = static_cast<int32_t>(rgba[idx + 0u]) - static_cast<int32_t>(bgR);
             const int32_t dg = static_cast<int32_t>(rgba[idx + 1u]) - static_cast<int32_t>(bgG);
@@ -306,6 +352,15 @@ inline uint32_t CountNonSolidPixels(const uint8_t* rgba, const ui::UiRectI& rect
         }
     }
     return count;
+}
+
+[[nodiscard]] inline bool IsRectInsideViewport(const ui::UiRectI& rect) noexcept {
+    if (rect.width <= 0 || rect.height <= 0 || rect.x < 0 || rect.y < 0) {
+        return false;
+    }
+    const int64_t x1 = static_cast<int64_t>(rect.x) + static_cast<int64_t>(rect.width);
+    const int64_t y1 = static_cast<int64_t>(rect.y) + static_cast<int64_t>(rect.height);
+    return x1 <= static_cast<int64_t>(kWidth) && y1 <= static_cast<int64_t>(kHeight);
 }
 
 // Self-contained zero-STL hardware 2D mesh renderer executing real RmlUi 6.1 Graphics2D/Batcher2D
@@ -333,6 +388,8 @@ public:
         rhi::SubmissionToken token{};
     };
 
+    static constexpr size_t kMaxVertexCapacity = 1u << 20u;
+
     UiMeshGpuRenderer() noexcept = default;
     ~UiMeshGpuRenderer() { Shutdown(); }
     UiMeshGpuRenderer(const UiMeshGpuRenderer&) = delete;
@@ -340,6 +397,10 @@ public:
 
     [[nodiscard]] Result<void> Initialize(AllocatorContext alloc, rhi::IDevice* device) noexcept {
         Shutdown();
+        if (device == nullptr || alloc.allocate == nullptr || alloc.deallocate == nullptr) {
+            return Result<void>::Failure(
+                Error{ErrorCode::InvalidArgument, "DATA03.Gpu", "null device or allocator", 0u});
+        }
         m_alloc = alloc;
         m_device = device;
         m_cpuVerts = Array<GpuVertex2D>(alloc);
@@ -459,22 +520,23 @@ public:
         return Result<void>::Success();
     }
 
-    void Shutdown() noexcept {
+    [[nodiscard]] bool ShutdownAndVerify() noexcept {
+        bool ok = true;
         if (m_device != nullptr) {
-            (void)m_device->WaitIdle();
-            if (m_vertBuf.IsValid()) { (void)m_device->DestroyBuffer(m_vertBuf); m_vertBuf = {}; }
-            if (m_alphaPipeline.IsValid()) { (void)m_device->DestroyRenderPipeline(m_alphaPipeline); m_alphaPipeline = {}; }
-            if (m_premulPipeline.IsValid()) { (void)m_device->DestroyRenderPipeline(m_premulPipeline); m_premulPipeline = {}; }
-            if (m_fs.IsValid()) { (void)m_device->DestroyShaderModule(m_fs); m_fs = {}; }
-            if (m_vs.IsValid()) { (void)m_device->DestroyShaderModule(m_vs); m_vs = {}; }
-            if (m_pipeLayout.IsValid()) { (void)m_device->DestroyPipelineLayout(m_pipeLayout); m_pipeLayout = {}; }
-            if (m_bgl.IsValid()) { (void)m_device->DestroyBindGroupLayout(m_bgl); m_bgl = {}; }
-            if (m_sampler.IsValid()) { (void)m_device->DestroySampler(m_sampler); m_sampler = {}; }
-            if (m_whiteView.IsValid()) { (void)m_device->DestroyTextureView(m_whiteView); m_whiteView = {}; }
-            if (m_whiteTex.IsValid()) { (void)m_device->DestroyTexture(m_whiteTex); m_whiteTex = {}; }
-            if (m_colorView.IsValid()) { (void)m_device->DestroyTextureView(m_colorView); m_colorView = {}; }
-            if (m_colorTex.IsValid()) { (void)m_device->DestroyTexture(m_colorTex); m_colorTex = {}; }
-            (void)m_device->WaitIdle();
+            ok = m_device->WaitIdle().IsOk() && ok;
+            if (m_vertBuf.IsValid()) { ok = m_device->DestroyBuffer(m_vertBuf).IsOk() && ok; m_vertBuf = {}; }
+            if (m_alphaPipeline.IsValid()) { ok = m_device->DestroyRenderPipeline(m_alphaPipeline).IsOk() && ok; m_alphaPipeline = {}; }
+            if (m_premulPipeline.IsValid()) { ok = m_device->DestroyRenderPipeline(m_premulPipeline).IsOk() && ok; m_premulPipeline = {}; }
+            if (m_fs.IsValid()) { ok = m_device->DestroyShaderModule(m_fs).IsOk() && ok; m_fs = {}; }
+            if (m_vs.IsValid()) { ok = m_device->DestroyShaderModule(m_vs).IsOk() && ok; m_vs = {}; }
+            if (m_pipeLayout.IsValid()) { ok = m_device->DestroyPipelineLayout(m_pipeLayout).IsOk() && ok; m_pipeLayout = {}; }
+            if (m_bgl.IsValid()) { ok = m_device->DestroyBindGroupLayout(m_bgl).IsOk() && ok; m_bgl = {}; }
+            if (m_sampler.IsValid()) { ok = m_device->DestroySampler(m_sampler).IsOk() && ok; m_sampler = {}; }
+            if (m_whiteView.IsValid()) { ok = m_device->DestroyTextureView(m_whiteView).IsOk() && ok; m_whiteView = {}; }
+            if (m_whiteTex.IsValid()) { ok = m_device->DestroyTexture(m_whiteTex).IsOk() && ok; m_whiteTex = {}; }
+            if (m_colorView.IsValid()) { ok = m_device->DestroyTextureView(m_colorView).IsOk() && ok; m_colorView = {}; }
+            if (m_colorTex.IsValid()) { ok = m_device->DestroyTexture(m_colorTex).IsOk() && ok; m_colorTex = {}; }
+            ok = m_device->WaitIdle().IsOk() && ok;
             m_device->Poll();
         }
         m_cpuVerts.Reset();
@@ -482,6 +544,11 @@ public:
         m_vertBufCap = 0u;
         m_device = nullptr;
         m_initialized = false;
+        return ok;
+    }
+
+    void Shutdown() noexcept {
+        (void)ShutdownAndVerify();
     }
 
     void ConfigureGraphics(render::Graphics2D& g2d) const noexcept {
@@ -495,6 +562,10 @@ public:
     [[nodiscard]] Result<void> RenderFrame(const render::Graphics2D& graphics, render::Batcher2D& batcher,
                                            rhi::ColorF clearColor, FrameStats& outStats) noexcept {
         outStats = FrameStats{};
+        if (!m_initialized || m_device == nullptr) {
+            return Result<void>::Failure(
+                Error{ErrorCode::InvalidState, "DATA03.Gpu", "UiMeshGpuRenderer not initialized", 0u});
+        }
         render::BatcherConfig bcfg{};
         bcfg.maxTextureSlots = 4u;
         bcfg.uploadChunkBytes = 4u * 1024u * 1024u;
@@ -516,6 +587,10 @@ public:
         size_t totalVerts = 0u;
         for (size_t bi = 0u; bi < batches.Size(); ++bi) {
             if (batches[bi].kind == render::Draw2DKind::IndexedMesh20B) {
+                if (batches[bi].elementCount > kMaxVertexCapacity - totalVerts) {
+                    return Result<void>::Failure(
+                        Error{ErrorCode::OutOfCapacity, "DATA03.Gpu", "vertex count overflow", 1u});
+                }
                 totalVerts += batches[bi].elementCount;
             }
         }
@@ -526,12 +601,26 @@ public:
 
         for (size_t bi = 0u; bi < batches.Size(); ++bi) {
             const render::DrawBatch2D& b = batches[bi];
-            (void)m_batchVertOffsets.TryPushBack(static_cast<uint32_t>(m_cpuVerts.Size()));
+            if (!m_batchVertOffsets.TryPushBack(static_cast<uint32_t>(m_cpuVerts.Size()))) {
+                return Result<void>::Failure(
+                    Error{ErrorCode::OutOfMemory, "DATA03.Gpu", "batch offset push failed", 1u});
+            }
             if (b.kind == render::Draw2DKind::IndexedMesh20B) {
                 const bool isU16 = (b.indexFormat == rhi::IndexFormat::Uint16);
+                const size_t idxSize = isU16 ? srcIdx16.Size() : srcIdx32.Size();
+                if (static_cast<size_t>(b.firstElement) > idxSize ||
+                    static_cast<size_t>(b.elementCount) > idxSize - static_cast<size_t>(b.firstElement)) {
+                    return Result<void>::Failure(
+                        Error{ErrorCode::InvalidArgument, "DATA03.Gpu", "index slice out of bounds", 1u});
+                }
                 for (uint32_t k = 0u; k < b.elementCount; ++k) {
                     const uint32_t relIdx = isU16 ? static_cast<uint32_t>(srcIdx16[b.firstElement + k])
                                                   : srcIdx32[b.firstElement + k];
+                    if (static_cast<size_t>(b.firstVertex) >= srcVerts.Size() ||
+                        static_cast<size_t>(relIdx) >= srcVerts.Size() - static_cast<size_t>(b.firstVertex)) {
+                        return Result<void>::Failure(
+                            Error{ErrorCode::InvalidArgument, "DATA03.Gpu", "vertex index out of bounds", 1u});
+                    }
                     const render::Vertex2D& v = srcVerts[b.firstVertex + relIdx];
                     GpuVertex2D g{};
                     g.x = v.x * invHalfW - 1.0f;
@@ -542,7 +631,10 @@ public:
                     g.g = static_cast<float>(render::UnpackColorG(v.colorRGBA)) / 255.0f;
                     g.b = static_cast<float>(render::UnpackColorB(v.colorRGBA)) / 255.0f;
                     g.a = static_cast<float>(render::UnpackColorA(v.colorRGBA)) / 255.0f;
-                    (void)m_cpuVerts.TryPushBack(g);
+                    if (!m_cpuVerts.TryPushBack(g)) {
+                        return Result<void>::Failure(
+                            Error{ErrorCode::OutOfMemory, "DATA03.Gpu", "vertex stream push failed", 1u});
+                    }
                 }
             }
         }
@@ -648,18 +740,28 @@ public:
                             {StringView("Data03.MeshBG"), m_bgl, Span<const rhi::BindGroupEntry>(entries, 2u)}),
                         bg);
                     if (step.IsOk()) {
-                        (void)frameBgs.TryPushBack(bg);
-                        const bool premul =
-                            (b.key.blendMode == static_cast<uint8_t>(render::BlendMode2D::PremultipliedAlpha));
-                        step = enc.SetPipeline(premul ? m_premulPipeline : m_alphaPipeline);
+                        if (!frameBgs.TryPushBack(bg)) {
+                            (void)m_device->DestroyBindGroup(bg);
+                            step = Result<void>::Failure(
+                                Error{ErrorCode::OutOfMemory, "DATA03.Gpu", "frame bg push failed", 4u});
+                        } else {
+                            const bool premul =
+                                (b.key.blendMode == static_cast<uint8_t>(render::BlendMode2D::PremultipliedAlpha));
+                            step = enc.SetPipeline(premul ? m_premulPipeline : m_alphaPipeline);
+                        }
                     }
                     if (step.IsOk()) {
                         step = enc.SetBindGroup(0u, bg);
                     }
                     if (step.IsOk()) {
-                        const uint64_t vOff =
-                            static_cast<uint64_t>(*m_batchVertOffsets.TryGet(bi)) * sizeof(GpuVertex2D);
-                        step = enc.SetVertexBuffer(0u, m_vertBuf, vOff);
+                        const uint32_t* batchOff = m_batchVertOffsets.TryGet(bi);
+                        if (batchOff == nullptr) {
+                            step = Result<void>::Failure(
+                                Error{ErrorCode::InvalidState, "DATA03.Gpu", "missing batch vertex offset", 5u});
+                        } else {
+                            const uint64_t vOff = static_cast<uint64_t>(*batchOff) * sizeof(GpuVertex2D);
+                            step = enc.SetVertexBuffer(0u, m_vertBuf, vOff);
+                        }
                     }
                     if (step.IsOk()) {
                         step = enc.Draw(b.elementCount, 1u, 0u, 0u);
@@ -724,6 +826,12 @@ private:
 
     Result<void> UploadTextureRGBA8(rhi::TextureHandle texture, uint32_t w, uint32_t h,
                                     Span<const uint8_t> pixels) noexcept {
+        if (!texture.IsValid() || w == 0u || h == 0u || w > (UINT32_MAX / 4u) ||
+            pixels.Data() == nullptr ||
+            static_cast<uint64_t>(w) * 4ull * static_cast<uint64_t>(h) != static_cast<uint64_t>(pixels.Size())) {
+            return Result<void>::Failure(
+                Error{ErrorCode::InvalidArgument, "DATA03.Gpu", "invalid texture upload dimensions", 6u});
+        }
         rhi::BufferDesc bd{};
         bd.label = StringView("Data03.TexUpload");
         bd.usage = rhi::BufferUsage::CopySrc | rhi::BufferUsage::CopyDst;
@@ -766,11 +874,21 @@ private:
     }
 
     Result<void> EnsureVertexBuffer(size_t count) noexcept {
+        if (count == 0u || count > kMaxVertexCapacity) {
+            return Result<void>::Failure(
+                Error{ErrorCode::OutOfCapacity, "DATA03.Gpu", "vertex buffer capacity exceeded", 7u});
+        }
         if (m_vertBuf.IsValid() && count <= m_vertBufCap) {
             return Result<void>::Success();
         }
         size_t nextCap = m_vertBufCap > 0u ? m_vertBufCap : 1024u;
-        while (nextCap < count) nextCap *= 2u;
+        while (nextCap < count) {
+            if (nextCap > (kMaxVertexCapacity / 2u)) {
+                nextCap = kMaxVertexCapacity;
+                break;
+            }
+            nextCap *= 2u;
+        }
         if (m_vertBuf.IsValid()) {
             (void)m_device->WaitIdle();
             const Result<void> d = m_device->DestroyBuffer(m_vertBuf);
@@ -902,9 +1020,28 @@ inline bool RunData03GpuSuite(DeviceT& device,
         }
     };
 
+    if (readbackFn == nullptr || rasterizer == nullptr || backendName == nullptr || adapterName == nullptr) {
+        return false;
+    }
+    memset(gFrames, 0, sizeof(gFrames));
+    memset(gParityScratchFrame, 0, sizeof(gParityScratchFrame));
+
     const rhi::ColorF clearColor{12.0f / 255.0f, 19.0f / 255.0f, 34.0f / 255.0f, 1.0f};
     const uintptr_t stackBytes = emscripten_stack_get_base() - emscripten_stack_get_end();
     check(stackBytes == 65536u, "default WASM stack is 64 KiB");
+    check(Sha256::SelfTest(), "zero-STL SHA-256 NIST FIPS 180-4 known-answer self-test");
+    {
+        const ui::UiRectI overflowRect{INT32_MAX, INT32_MAX, 100, 100};
+        const ui::UiRectI negativeRect{10, 10, -5, 20};
+        const ui::UiRectI outsideRect{static_cast<int32_t>(kWidth) + 32, 0, 64, 64};
+        check(DiffSubRect(nullptr, gFrames[0], overflowRect).diffPixels == 0u &&
+                  DiffSubRect(gFrames[0], gFrames[1], overflowRect).diffPixels == 0u &&
+                  DiffSubRect(gFrames[0], gFrames[1], negativeRect).diffPixels == 0u &&
+                  DiffSubRect(gFrames[0], gFrames[1], outsideRect).diffPixels == 0u &&
+                  CountNonSolidPixels(gFrames[0], overflowRect, 0u, 0u, 0u) == 0u,
+              "pixel diff/count helpers guard null, negative, and int32 overflow rects");
+    }
+    check(device.PollGlError() == 0u && !device.IsContextLost(), "pre-suite WebGL2 context clean");
     FrameCaptureMeta frames[kFrameCount]{};
     frames[0].name = "baseline";
     frames[1].name = "score_dirty";
@@ -965,6 +1102,13 @@ inline bool RunData03GpuSuite(DeviceT& device,
         ui::UiSystem ui;
         GeneratedUiAutoBinder binder;
 
+        {
+            UiMeshGpuRenderer::FrameStats dummyStats{};
+            check(gpuRenderer.Initialize(alloc, nullptr).Code() == ErrorCode::InvalidArgument,
+                  "gpuRenderer rejects null device");
+            check(gpuRenderer.RenderFrame(graphics, batcher, clearColor, dummyStats).Code() == ErrorCode::InvalidState,
+                  "gpuRenderer rejects RenderFrame before Initialize");
+        }
         check(CheckResult(gpuRenderer.Initialize(alloc, &device), "UiMeshGpuRenderer::Initialize"), "gpuRenderer init");
         check(CheckResult(composer.RegisterScreenCanvas(2u, 1u, render::kScreenCanvasDefaultOrder), "RegisterScreenCanvas"),
               "screen canvas");
@@ -1028,6 +1172,9 @@ inline bool RunData03GpuSuite(DeviceT& device,
         ui::UiDocumentHandle rightDoc = rightDocRes.IsOk() ? rightDocRes.Value() : ui::UiDocumentHandle{};
 
         auto renderAndCapture = [&](uint32_t frameIdx, const AutoBindState& curState) -> bool {
+            if (frameIdx >= kFrameCount) {
+                return false;
+            }
             graphics.BeginFrame();
             gpuRenderer.ConfigureGraphics(graphics);
             if (!CheckResult(composer.ActivateCanvas(graphics, 2u), "ActivateCanvas")) return false;
@@ -1047,6 +1194,11 @@ inline bool RunData03GpuSuite(DeviceT& device,
             memset(gFrames[frameIdx], 0, kImageBytes);
             if (!CheckResult(readbackFn(device, gpuRenderer.ColorTexture(), Span<uint8_t>(gFrames[frameIdx], kImageBytes)),
                              "GPU Readback")) {
+                return false;
+            }
+            if (device.PollGlError() != 0u || device.IsContextLost()) {
+                printf("FAIL [DATA03:%s] WebGL2 error or context lost after frame %u\n",
+                       backendName, static_cast<unsigned>(frameIdx));
                 return false;
             }
 
@@ -1097,7 +1249,11 @@ inline bool RunData03GpuSuite(DeviceT& device,
             m.leftInkPixels = CountNonSolidPixels(gFrames[frameIdx], m.leftPanelRect, 0x16u, 0x23u, 0x3Au);
             m.rightInkPixels = CountNonSolidPixels(gFrames[frameIdx], m.rightPanelRect, 0x1Cu, 0x24u, 0x3Bu);
             Sha256::DigestHex(Span<const uint8_t>(gFrames[frameIdx], kImageBytes), m.rgbaSha256);
-            return rStats.drawCalls > 0u && rStats.meshVertices > 0u;
+            return rStats.batchCount > 0u && rStats.drawCalls > 0u && rStats.meshVertices > 0u &&
+                   rStats.externalViews > 0u &&
+                   IsRectInsideViewport(m.leftPanelRect) && IsRectInsideViewport(m.leftScoreRect) &&
+                   IsRectInsideViewport(m.rightPanelRect) && IsRectInsideViewport(m.rightGoldRect) &&
+                   IsRectInsideViewport(m.rightClicksRect) && IsRectInsideViewport(m.claimBtnRect);
         };
 
         // ---- Capture 0: Baseline (score=1789, gold=50, clicks=0) ----
@@ -1348,6 +1504,45 @@ inline bool RunData03GpuSuite(DeviceT& device,
         }
         check(glyphsRasterized > 0u, "glyphs rasterized > 0");
 
+        // Deterministic live WebGL2 GPU repeat parity check: re-render identical Frame 3 state into
+        // scratch storage and verify 0 layout delta, 0 pixel diff, identical SHA-256, and 0 GL errors.
+        {
+            const uint64_t lLayoutPre = ui.GetContextStats(leftCtx).layoutCount;
+            const uint64_t rLayoutPre = ui.GetContextStats(rightCtx).layoutCount;
+            graphics.BeginFrame();
+            gpuRenderer.ConfigureGraphics(graphics);
+            bool repeatOk = CheckResult(composer.ActivateCanvas(graphics, 2u), "Repeat.ActivateCanvas");
+            ui.BeginFrame();
+            repeatOk = repeatOk && CheckResult(ui.UpdateContext(leftCtx, 0.0), "Repeat.UpdateContext.left") &&
+                       CheckResult(ui.UpdateContext(rightCtx, 0.0), "Repeat.UpdateContext.right") &&
+                       CheckResult(ui.RenderContext(leftCtx, &graphics), "Repeat.RenderContext.left") &&
+                       CheckResult(ui.RenderContext(rightCtx, &graphics), "Repeat.RenderContext.right");
+            UiMeshGpuRenderer::FrameStats repStats{};
+            repeatOk = repeatOk &&
+                       CheckResult(gpuRenderer.RenderFrame(graphics, batcher, clearColor, repStats), "Repeat.RenderFrame");
+            if (repeatOk) {
+                ui.NotifyFrameSubmitted(repStats.token);
+                (void)ui.CollectDeferredDeletions(repStats.token);
+                memset(gParityScratchFrame, 0, kImageBytes);
+                repeatOk = CheckResult(
+                    readbackFn(device, gpuRenderer.ColorTexture(), Span<uint8_t>(gParityScratchFrame, kImageBytes)),
+                    "Repeat.Readback");
+            }
+            const ui::UiRectI fullViewport{0, 0, static_cast<int32_t>(kWidth), static_cast<int32_t>(kHeight)};
+            const SubRectDiff repeatDiff = DiffSubRect(gFrames[3], gParityScratchFrame, fullViewport);
+            char repeatSha[65]{};
+            Sha256::DigestHex(Span<const uint8_t>(gParityScratchFrame, kImageBytes), repeatSha);
+            check(repeatOk && repStats.drawCalls == frames[3].drawCalls && repStats.meshVertices == frames[3].meshVertices,
+                  "repeat GPU render draw/vertex counts deterministic");
+            check(ui.GetContextStats(leftCtx).layoutCount == lLayoutPre &&
+                      ui.GetContextStats(rightCtx).layoutCount == rLayoutPre,
+                  "repeat idle GPU render triggers 0 layout passes");
+            check(repeatDiff.diffPixels == 0u && repeatDiff.maxChannelDiff == 0u &&
+                      strcmp(repeatSha, frames[3].rgbaSha256) == 0,
+                  "repeat live WebGL2 GPU readback 0-pixel-diff & identical SHA-256");
+            check(device.PollGlError() == 0u && !device.IsContextLost(), "repeat render 0 GL errors");
+        }
+
         check(ui.SetDispatchContext(leftCtx, 9u, 3u, 100u).IsOk() &&
               ui.SetBoundInt32(leftDoc, gen::HudBindStateFieldIds::kScore, 1).IsErr(), "old world rejected");
         check(ui.SetDispatchContext(rightCtx, 2u, 3u, 102u).IsOk() &&
@@ -1359,9 +1554,10 @@ inline bool RunData03GpuSuite(DeviceT& device,
         check(ui.DestroyContext(leftCtx).IsOk(), "DestroyContext.left");
         check(ui.DestroyContext(rightCtx).IsOk(), "DestroyContext.right");
         ui.Shutdown();
-        gpuRenderer.Shutdown();
-        (void)device.WaitIdle();
+        check(gpuRenderer.ShutdownAndVerify(), "gpuRenderer clean teardown");
+        check(device.WaitIdle().IsOk(), "device WaitIdle after teardown");
         device.Poll();
+        check(device.PollGlError() == 0u && !device.IsContextLost(), "post-teardown WebGL2 context clean");
     }
 
     const bool deviceClean = CheckDeviceClean(device);
