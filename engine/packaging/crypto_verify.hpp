@@ -2,6 +2,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <type_traits>
 
 #include "sequence/error.hpp"
 #include "sequence/span.hpp"
@@ -13,8 +14,21 @@ inline constexpr size_t kSha256Size = 32;
 inline constexpr size_t kSha512Size = 64;
 inline constexpr size_t kEd25519PublicKeySize = 32;
 inline constexpr size_t kEd25519SignatureSize = 64;
+inline constexpr size_t kSha256HexLength = kSha256Size * 2u;
+inline constexpr size_t kSha256HexBufferSize = kSha256HexLength + 1u;
+inline constexpr size_t kEd25519PublicKeyHexLength = kEd25519PublicKeySize * 2u;
+inline constexpr size_t kEd25519SignatureHexLength = kEd25519SignatureSize * 2u;
 inline constexpr size_t kMaxKeyRingKeys = 16;
 inline constexpr size_t kMaxRevokedDigests = 32;
+
+static_assert(kSha256Size == 32u, "SHA-256 digest size must be 32 bytes");
+static_assert(kSha512Size == 64u, "SHA-512 digest size must be 64 bytes");
+static_assert(kEd25519PublicKeySize == 32u, "Ed25519 public key size must be 32 bytes");
+static_assert(kEd25519SignatureSize == 64u, "Ed25519 signature size must be 64 bytes");
+static_assert(kSha256HexLength == 64u && kSha256HexBufferSize == 65u, "SHA-256 hex buffer must be 64 chars + NUL");
+static_assert(kEd25519PublicKeyHexLength == 64u && kEd25519SignatureHexLength == 128u,
+              "Ed25519 hex lengths must be 64 and 128 ASCII chars");
+static_assert(kMaxKeyRingKeys > 0u && kMaxRevokedDigests > 0u, "Key ring and revocation capacities must be positive");
 
 struct Digest32 {
     uint8_t bytes[kSha256Size]{};
@@ -129,5 +143,84 @@ private:
     Digest32 m_revokedDigests[kMaxRevokedDigests]{};
     size_t m_revokedCount = 0;
 };
+
+// Pure constexpr boundary and hex/key validators (zero STL, zero ABI impact).
+[[nodiscard]] constexpr bool IsAsciiHexDigit(char ch) noexcept {
+    return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
+}
+
+[[nodiscard]] constexpr bool IsValidHexEncodedLength(size_t hexLength, size_t expectedByteCount) noexcept {
+    return expectedByteCount <= (SIZE_MAX / 2u) && hexLength == expectedByteCount * 2u;
+}
+
+[[nodiscard]] constexpr bool IsValidHexBytesView(StringView hex, size_t expectedByteCount) noexcept {
+    if (!IsValidHexEncodedLength(hex.Size(), expectedByteCount)) {
+        return false;
+    }
+    if (expectedByteCount > 0u && hex.Data() == nullptr) {
+        return false;
+    }
+    for (size_t i = 0; i < hex.Size(); ++i) {
+        if (!IsAsciiHexDigit(hex[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] constexpr bool IsValidKeyId(uint32_t keyId) noexcept {
+    return keyId != 0u;
+}
+
+[[nodiscard]] constexpr bool IsValidKeyVerifyStatus(KeyVerifyStatus status) noexcept {
+    switch (status) {
+        case KeyVerifyStatus::Ok:
+        case KeyVerifyStatus::UnknownKey:
+        case KeyVerifyStatus::KeyRevoked:
+        case KeyVerifyStatus::InvalidSignature:
+            return true;
+    }
+    return false;
+}
+
+// Layout, enum, and boundary static_asserts (ABI stability guardrails).
+static_assert(sizeof(Digest32) == kSha256Size && alignof(Digest32) == 1u && offsetof(Digest32, bytes) == 0u,
+              "Digest32 must be a packed 32-byte value");
+static_assert(std::is_standard_layout_v<Digest32> && std::is_trivially_copyable_v<Digest32>,
+              "Digest32 must remain standard-layout and trivially copyable");
+static_assert(sizeof(Digest64) == kSha512Size && alignof(Digest64) == 1u && offsetof(Digest64, bytes) == 0u,
+              "Digest64 must be a packed 64-byte value");
+static_assert(std::is_standard_layout_v<Digest64> && std::is_trivially_copyable_v<Digest64>,
+              "Digest64 must remain standard-layout and trivially copyable");
+static_assert(sizeof(PublicKey32) == kEd25519PublicKeySize && alignof(PublicKey32) == 1u &&
+                  offsetof(PublicKey32, bytes) == 0u,
+              "PublicKey32 must be a packed 32-byte value");
+static_assert(std::is_standard_layout_v<PublicKey32> && std::is_trivially_copyable_v<PublicKey32>,
+              "PublicKey32 must remain standard-layout and trivially copyable");
+static_assert(sizeof(Signature64) == kEd25519SignatureSize && alignof(Signature64) == 1u &&
+                  offsetof(Signature64, bytes) == 0u,
+              "Signature64 must be a packed 64-byte value");
+static_assert(std::is_standard_layout_v<Signature64> && std::is_trivially_copyable_v<Signature64>,
+              "Signature64 must remain standard-layout and trivially copyable");
+static_assert(std::is_standard_layout_v<KeyRingEntry> && std::is_trivially_copyable_v<KeyRingEntry>,
+              "KeyRingEntry must remain standard-layout and trivially copyable");
+static_assert(sizeof(KeyVerifyStatus) == 1u &&
+                  static_cast<uint8_t>(KeyVerifyStatus::Ok) == 0u &&
+                  static_cast<uint8_t>(KeyVerifyStatus::UnknownKey) == 1u &&
+                  static_cast<uint8_t>(KeyVerifyStatus::KeyRevoked) == 2u &&
+                  static_cast<uint8_t>(KeyVerifyStatus::InvalidSignature) == 3u,
+              "KeyVerifyStatus wire values must remain stable");
+static_assert(IsValidHexEncodedLength(64u, kSha256Size) && !IsValidHexEncodedLength(63u, kSha256Size) &&
+                  !IsValidHexEncodedLength(0u, SIZE_MAX),
+              "Hex length validator must enforce exact 2*N length without overflow");
+static_assert(IsValidHexBytesView(StringView("0123456789abcdefABCDEF00", 24u), 12u) &&
+                  !IsValidHexBytesView(StringView("0123456789abcdeg", 16u), 8u) &&
+                  IsValidHexBytesView(StringView(), 0u),
+              "Hex byte view validator must accept valid hex and reject invalid digits");
+static_assert(!IsValidKeyId(0u) && IsValidKeyId(1u), "Key ID 0 must be rejected");
+static_assert(IsValidKeyVerifyStatus(KeyVerifyStatus::Ok) &&
+                  IsValidKeyVerifyStatus(KeyVerifyStatus::InvalidSignature) &&
+                  !IsValidKeyVerifyStatus(static_cast<KeyVerifyStatus>(99u)),
+              "KeyVerifyStatus validator must reject out-of-range values");
 
 } // namespace nova::pkg

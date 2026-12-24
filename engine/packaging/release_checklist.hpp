@@ -2,6 +2,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <type_traits>
 
 #include "text/string_view.hpp"
 #include "update_policy.hpp"
@@ -38,6 +39,11 @@ inline constexpr uint32_t kBlockChannelNotApproved = 1u << 4;
 inline constexpr uint32_t kBlockMockSdkPresent = 1u << 5;
 inline constexpr uint32_t kBlockDevToolLeaked = 1u << 6;
 inline constexpr uint32_t kBlockReproducibilityUnverified = 1u << 7;
+inline constexpr uint32_t kBlockAllKnownMask =
+    kBlockTechnicalFailed | kBlockMissingDeviceEvidence | kBlockMissingLicense | kBlockMissingSigning |
+    kBlockChannelNotApproved | kBlockMockSdkPresent | kBlockDevToolLeaked | kBlockReproducibilityUnverified;
+inline constexpr uint32_t kBlockHardMask =
+    kBlockTechnicalFailed | kBlockMissingLicense | kBlockMockSdkPresent | kBlockDevToolLeaked;
 
 // Separates technical build/test evidence from channel/store review status (REL-04).
 struct TargetReleaseRecord {
@@ -142,6 +148,8 @@ inline constexpr uint32_t kSdkChannelStable = 1u << 0;
 inline constexpr uint32_t kSdkChannelCandidate = 1u << 1;
 inline constexpr uint32_t kSdkChannelPreview = 1u << 2;
 inline constexpr uint32_t kSdkChannelLts = 1u << 3;
+inline constexpr uint32_t kSdkChannelAllKnown =
+    kSdkChannelStable | kSdkChannelCandidate | kSdkChannelPreview | kSdkChannelLts;
 inline constexpr uint32_t kSdkChannelDefaultAllowed = kSdkChannelStable | kSdkChannelLts | kSdkChannelCandidate;
 
 [[nodiscard]] constexpr uint32_t SdkReleaseChannelBit(SdkReleaseChannel channel) noexcept {
@@ -182,6 +190,11 @@ inline constexpr uint32_t kCompatFlagMinorMigrationNeeded = 1u << 8;
 inline constexpr uint32_t kCompatFlagSchemaMigrationNeeded = 1u << 9;
 inline constexpr uint32_t kCompatFlagAbiMigrationNeeded = 1u << 10;
 inline constexpr uint32_t kCompatFlagChannelDeprecated = 1u << 11;
+inline constexpr uint32_t kCompatFlagAllKnown =
+    kCompatFlagInvalidVersion | kCompatFlagUnsupportedChannel | kCompatFlagMajorMismatch |
+    kCompatFlagAbiEpochMismatch | kCompatFlagSchemaEpochMismatch | kCompatFlagConsumerNewerThanSdk |
+    kCompatFlagRuntimeTooOld | kCompatFlagEngineTooOld | kCompatFlagMinorMigrationNeeded |
+    kCompatFlagSchemaMigrationNeeded | kCompatFlagAbiMigrationNeeded | kCompatFlagChannelDeprecated;
 
 struct SdkCompatibilityPolicy {
     SemVer sdkVersion{};
@@ -274,6 +287,11 @@ inline constexpr uint32_t kConsumerErrMissingPlatforms = 1u << 7;
 inline constexpr uint32_t kConsumerErrMissingContentDigest = 1u << 8;
 inline constexpr uint32_t kConsumerErrMissingHeaderDigest = 1u << 9;
 inline constexpr uint32_t kConsumerErrMissingTemplateDigest = 1u << 10;
+inline constexpr uint32_t kConsumerErrAllKnown =
+    kConsumerErrInvalidPackageId | kConsumerErrInvalidSdkRange | kConsumerErrSdkOutOfRange |
+    kConsumerErrUnsupportedChannel | kConsumerErrAbiEpochMismatch | kConsumerErrSchemaUnsupported |
+    kConsumerErrUnsupportedPlatforms | kConsumerErrMissingPlatforms | kConsumerErrMissingContentDigest |
+    kConsumerErrMissingHeaderDigest | kConsumerErrMissingTemplateDigest;
 
 struct ExternalConsumerManifest {
     StringView packageId{};
@@ -316,5 +334,230 @@ struct ConsumerManifestVerificationResult {
     const ConsumerManifestRequirements& requirements) noexcept;
 
 [[nodiscard]] const char* ConsumerManifestErrorName(ConsumerManifestError error) noexcept;
+
+// Pure constexpr enum, channel, platform-mask, and policy/requirements validators (zero STL, zero ABI impact).
+[[nodiscard]] constexpr bool IsValidTechnicalEvidenceStatus(TechnicalEvidenceStatus status) noexcept {
+    switch (status) {
+        case TechnicalEvidenceStatus::Verified:
+        case TechnicalEvidenceStatus::Failed:
+        case TechnicalEvidenceStatus::BlockedMissingEnv:
+        case TechnicalEvidenceStatus::NotRun:
+            return true;
+    }
+    return false;
+}
+
+[[nodiscard]] constexpr bool IsValidChannelReviewStatus(ChannelReviewStatus status) noexcept {
+    switch (status) {
+        case ChannelReviewStatus::Approved:
+        case ChannelReviewStatus::PendingManualReview:
+        case ChannelReviewStatus::BlockedMissingLicense:
+        case ChannelReviewStatus::BlockedMissingSigning:
+        case ChannelReviewStatus::Uncertified:
+            return true;
+    }
+    return false;
+}
+
+[[nodiscard]] constexpr bool IsValidReleaseVerdict(ReleaseVerdict verdict) noexcept {
+    switch (verdict) {
+        case ReleaseVerdict::Approved:
+        case ReleaseVerdict::Uncertified:
+        case ReleaseVerdict::Blocked:
+            return true;
+    }
+    return false;
+}
+
+[[nodiscard]] constexpr bool IsValidSdkReleaseChannel(SdkReleaseChannel channel) noexcept {
+    switch (channel) {
+        case SdkReleaseChannel::Unknown:
+        case SdkReleaseChannel::Stable:
+        case SdkReleaseChannel::Candidate:
+        case SdkReleaseChannel::Preview:
+        case SdkReleaseChannel::Lts:
+        case SdkReleaseChannel::Deprecated:
+            return true;
+    }
+    return false;
+}
+
+[[nodiscard]] constexpr bool IsAllowedSdkReleaseChannel(
+    SdkReleaseChannel channel,
+    uint32_t allowedChannelMask = kSdkChannelDefaultAllowed) noexcept {
+    const uint32_t bit = SdkReleaseChannelBit(channel);
+    return bit != kSdkChannelNone && (bit & (allowedChannelMask & kSdkChannelAllKnown)) != 0u;
+}
+
+[[nodiscard]] constexpr bool IsValidCompatibilityClassification(CompatibilityClassification classification) noexcept {
+    switch (classification) {
+        case CompatibilityClassification::Compatible:
+        case CompatibilityClassification::MigrationRequired:
+        case CompatibilityClassification::BreakingUpgrade:
+        case CompatibilityClassification::UnsupportedChannel:
+            return true;
+    }
+    return false;
+}
+
+[[nodiscard]] constexpr bool IsValidConsumerManifestError(ConsumerManifestError error) noexcept {
+    return static_cast<uint8_t>(error) <= static_cast<uint8_t>(ConsumerManifestError::MissingTemplateDigest);
+}
+
+[[nodiscard]] constexpr bool IsValidSdkPlatformMask(uint32_t mask) noexcept {
+    return (mask & ~kSdkPlatformAllSupportedMask) == 0u;
+}
+
+[[nodiscard]] constexpr bool HasValidSdkCompatibilityPolicyEpochs(const SdkCompatibilityPolicy& policy) noexcept {
+    return IsValidSemVer(policy.sdkVersion) &&
+           IsValidSemVer(policy.minSupportedEngineVersion) &&
+           policy.abiEpoch != 0u &&
+           policy.minSupportedAbiEpoch != 0u &&
+           policy.minSupportedAbiEpoch <= policy.abiEpoch &&
+           policy.schemaVersion != 0u &&
+           policy.minSupportedSchemaVersion != 0u &&
+           policy.minSupportedSchemaVersion <= policy.schemaVersion &&
+           policy.minSupportedRuntimeVersion != 0u &&
+           SdkReleaseChannelBit(policy.channel) != kSdkChannelNone &&
+           (policy.allowedChannelMask & kSdkChannelAllKnown) != 0u;
+}
+
+[[nodiscard]] constexpr bool HasValidConsumerManifestRequirements(
+    const ConsumerManifestRequirements& requirements) noexcept {
+    const uint32_t allowedPlatforms = requirements.supportedPlatformMask & kSdkPlatformAllSupportedMask;
+    return IsValidSemVer(requirements.installedSdkVersion) &&
+           requirements.sdkAbiEpoch != 0u &&
+           requirements.minSupportedSchemaVersion != 0u &&
+           requirements.maxSupportedSchemaVersion != 0u &&
+           requirements.minSupportedSchemaVersion <= requirements.maxSupportedSchemaVersion &&
+           (requirements.allowedChannelMask & kSdkChannelAllKnown) != 0u &&
+           allowedPlatforms != kSdkPlatformNone &&
+           IsValidSdkPlatformMask(requirements.supportedPlatformMask) &&
+           IsValidSdkPlatformMask(requirements.requiredPlatformMask) &&
+           (requirements.requiredPlatformMask & ~allowedPlatforms) == 0u;
+}
+
+// Layout, enum wire stability, bitmask, and version/range boundary static_asserts.
+static_assert(sizeof(TechnicalEvidenceStatus) == 1u &&
+                  static_cast<uint8_t>(TechnicalEvidenceStatus::Verified) == 0u &&
+                  static_cast<uint8_t>(TechnicalEvidenceStatus::NotRun) == 3u,
+              "TechnicalEvidenceStatus wire values must remain stable");
+static_assert(sizeof(ChannelReviewStatus) == 1u &&
+                  static_cast<uint8_t>(ChannelReviewStatus::Approved) == 0u &&
+                  static_cast<uint8_t>(ChannelReviewStatus::Uncertified) == 4u,
+              "ChannelReviewStatus wire values must remain stable");
+static_assert(sizeof(ReleaseVerdict) == 1u &&
+                  static_cast<uint8_t>(ReleaseVerdict::Approved) == 0u &&
+                  static_cast<uint8_t>(ReleaseVerdict::Uncertified) == 1u &&
+                  static_cast<uint8_t>(ReleaseVerdict::Blocked) == 2u,
+              "ReleaseVerdict wire values must remain stable");
+static_assert(sizeof(SdkReleaseChannel) == 1u &&
+                  static_cast<uint8_t>(SdkReleaseChannel::Unknown) == 0u &&
+                  static_cast<uint8_t>(SdkReleaseChannel::Stable) == 1u &&
+                  static_cast<uint8_t>(SdkReleaseChannel::Candidate) == 2u &&
+                  static_cast<uint8_t>(SdkReleaseChannel::Preview) == 3u &&
+                  static_cast<uint8_t>(SdkReleaseChannel::Lts) == 4u &&
+                  static_cast<uint8_t>(SdkReleaseChannel::Deprecated) == 5u,
+              "SdkReleaseChannel wire values must remain stable");
+static_assert(sizeof(CompatibilityClassification) == 1u &&
+                  static_cast<uint8_t>(CompatibilityClassification::Compatible) == 0u &&
+                  static_cast<uint8_t>(CompatibilityClassification::MigrationRequired) == 1u &&
+                  static_cast<uint8_t>(CompatibilityClassification::BreakingUpgrade) == 2u &&
+                  static_cast<uint8_t>(CompatibilityClassification::UnsupportedChannel) == 3u,
+              "CompatibilityClassification wire values must remain stable");
+static_assert(sizeof(ConsumerManifestError) == 1u &&
+                  static_cast<uint8_t>(ConsumerManifestError::None) == 0u &&
+                  static_cast<uint8_t>(ConsumerManifestError::MissingTemplateDigest) == 11u,
+              "ConsumerManifestError wire values must remain stable");
+
+static_assert(kBlockAllKnownMask == 0xffu && (kBlockHardMask & ~kBlockAllKnownMask) == 0u,
+              "Release gate block flags must form a contiguous 8-bit mask");
+static_assert(kSdkChannelAllKnown == 0x0fu &&
+                  (kSdkChannelDefaultAllowed & ~kSdkChannelAllKnown) == 0u &&
+                  (kSdkChannelDefaultAllowed & kSdkChannelPreview) == 0u,
+              "Default allowed SDK channels must exclude preview and stay within known bits");
+static_assert(kCompatFlagAllKnown == 0x0fffu, "Compatibility flags must form a contiguous 12-bit mask");
+static_assert(kSdkPlatformFormalFourMask == 0x0fu &&
+                  kSdkPlatformAllSupportedMask == 0x3fu &&
+                  (kSdkPlatformFormalFourMask & ~kSdkPlatformAllSupportedMask) == 0u,
+              "SDK platform masks must cover the 4 formal and 2 auxiliary targets");
+static_assert(kConsumerErrAllKnown == 0x07ffu, "Consumer manifest error flags must form a contiguous 11-bit mask");
+
+static_assert(sizeof(SemVer) == 12u && alignof(SemVer) == 4u &&
+                  offsetof(SemVer, major) == 0u &&
+                  offsetof(SemVer, minor) == 4u &&
+                  offsetof(SemVer, patch) == 8u,
+              "SemVer binary layout must remain three contiguous uint32_t fields");
+static_assert(std::is_standard_layout_v<SemVer> && std::is_trivially_copyable_v<SemVer> &&
+                  std::is_standard_layout_v<SemVerRange> && std::is_trivially_copyable_v<SemVerRange>,
+              "SemVer and SemVerRange must remain standard-layout and trivially copyable");
+static_assert(std::is_standard_layout_v<TargetReleaseRecord> && std::is_trivially_copyable_v<TargetReleaseRecord> &&
+                  std::is_standard_layout_v<ReleaseGateResult> && std::is_trivially_copyable_v<ReleaseGateResult>,
+              "Release gate structs must remain standard-layout and trivially copyable");
+static_assert(std::is_standard_layout_v<SdkCompatibilityPolicy> &&
+                  std::is_trivially_copyable_v<SdkCompatibilityPolicy> &&
+                  std::is_standard_layout_v<ConsumerSdkRequest> &&
+                  std::is_trivially_copyable_v<ConsumerSdkRequest> &&
+                  std::is_standard_layout_v<SdkCompatibilityResult> &&
+                  std::is_trivially_copyable_v<SdkCompatibilityResult>,
+              "SDK compatibility negotiation structs must remain standard-layout and trivially copyable");
+static_assert(std::is_standard_layout_v<ExternalConsumerManifest> &&
+                  std::is_trivially_copyable_v<ExternalConsumerManifest> &&
+                  std::is_standard_layout_v<ConsumerManifestRequirements> &&
+                  std::is_trivially_copyable_v<ConsumerManifestRequirements> &&
+                  std::is_standard_layout_v<ConsumerManifestVerificationResult> &&
+                  std::is_trivially_copyable_v<ConsumerManifestVerificationResult>,
+              "External consumer manifest structs must remain standard-layout and trivially copyable");
+
+static_assert(!IsValidSemVer(SemVer{0u, 0u, 0u}) &&
+                  IsValidSemVer(SemVer{0u, 0u, 1u}) &&
+                  IsValidSemVer(SemVer{UINT32_MAX, UINT32_MAX, UINT32_MAX}),
+              "SemVer validity must reject 0.0.0 and accept non-zero versions");
+static_assert(CompareSemVer(SemVer{0u, 1u, 0u}, SemVer{0u, 1u, 0u}) == 0 &&
+                  CompareSemVer(SemVer{0u, 1u, 0u}, SemVer{0u, 1u, 1u}) < 0 &&
+                  CompareSemVer(SemVer{1u, 0u, 0u}, SemVer{0u, 99u, 99u}) > 0,
+              "SemVer comparison ordering must be total and strict");
+static_assert(IsValidSemVerRange(SemVerRange{SemVer{0u, 1u, 0u}, SemVer{}, false}) &&
+                  IsValidSemVerRange(SemVerRange{SemVer{0u, 1u, 0u}, SemVer{0u, 2u, 0u}, true}) &&
+                  !IsValidSemVerRange(SemVerRange{SemVer{0u, 0u, 0u}, SemVer{0u, 2u, 0u}, true}) &&
+                  !IsValidSemVerRange(SemVerRange{SemVer{0u, 2u, 0u}, SemVer{0u, 2u, 0u}, true}) &&
+                  !IsValidSemVerRange(SemVerRange{SemVer{0u, 3u, 0u}, SemVer{0u, 2u, 0u}, true}),
+              "SemVerRange validator must enforce non-zero bounds and min < maxExclusive");
+static_assert(IsSemVerInRange(SemVer{0u, 1u, 0u}, SemVerRange{SemVer{0u, 1u, 0u}, SemVer{0u, 2u, 0u}, true}) &&
+                  !IsSemVerInRange(SemVer{0u, 2u, 0u}, SemVerRange{SemVer{0u, 1u, 0u}, SemVer{0u, 2u, 0u}, true}) &&
+                  !IsSemVerInRange(SemVer{0u, 0u, 9u}, SemVerRange{SemVer{0u, 1u, 0u}, SemVer{0u, 2u, 0u}, true}),
+              "SemVerRange membership must be half-open [minInclusive, maxExclusive)");
+static_assert(IsAllowedSdkReleaseChannel(SdkReleaseChannel::Stable) &&
+                  IsAllowedSdkReleaseChannel(SdkReleaseChannel::Lts) &&
+                  !IsAllowedSdkReleaseChannel(SdkReleaseChannel::Preview) &&
+                  !IsAllowedSdkReleaseChannel(SdkReleaseChannel::Deprecated) &&
+                  !IsAllowedSdkReleaseChannel(SdkReleaseChannel::Unknown),
+              "Default SDK channel allowlist must reject preview, deprecated, and unknown channels");
+static_assert(PlatformTargetToSdkBit(PlatformTarget::Web) == kSdkPlatformWeb &&
+                  PlatformTargetToSdkBit(PlatformTarget::Windows) == kSdkPlatformWindows &&
+                  PlatformTargetToSdkBit(PlatformTarget::Android) == kSdkPlatformAndroid &&
+                  PlatformTargetToSdkBit(PlatformTarget::IOS) == kSdkPlatformIOS &&
+                  PlatformTargetToSdkBit(PlatformTarget::OHOS) == kSdkPlatformNone &&
+                  PlatformTargetToSdkBit(PlatformTarget::MinigameWx) == kSdkPlatformNone &&
+                  PlatformTargetToSdkBit(PlatformTarget::MinigameTt) == kSdkPlatformNone &&
+                  PlatformTargetToSdkBit(static_cast<PlatformTarget>(2u)) == kSdkPlatformNone,
+              "PlatformTargetToSdkBit must reject retired and unknown wire IDs");
+static_assert(HasValidSdkCompatibilityPolicyEpochs(
+                  SdkCompatibilityPolicy{SemVer{0u, 1u, 0u}, SemVer{0u, 1u, 0u}, 1u, 1u, 1u, 1u, 1u,
+                                         SdkReleaseChannel::Stable, kSdkChannelDefaultAllowed, true}) &&
+                  !HasValidSdkCompatibilityPolicyEpochs(
+                      SdkCompatibilityPolicy{SemVer{0u, 1u, 0u}, SemVer{0u, 1u, 0u}, 1u, 2u, 1u, 1u, 1u,
+                                             SdkReleaseChannel::Stable, kSdkChannelDefaultAllowed, true}),
+              "SdkCompatibilityPolicy epoch validator must reject inverted min/max epochs");
+static_assert(HasValidConsumerManifestRequirements(
+                  ConsumerManifestRequirements{SemVer{0u, 1u, 0u}, 1u, 1u, 1u, kSdkChannelDefaultAllowed,
+                                               kSdkPlatformWeb, kSdkPlatformFormalFourMask}) &&
+                  !HasValidConsumerManifestRequirements(
+                      ConsumerManifestRequirements{SemVer{0u, 1u, 0u}, 1u, 2u, 1u, kSdkChannelDefaultAllowed,
+                                                   kSdkPlatformWeb, kSdkPlatformFormalFourMask}) &&
+                  !HasValidConsumerManifestRequirements(
+                      ConsumerManifestRequirements{SemVer{0u, 1u, 0u}, 1u, 1u, 1u, kSdkChannelDefaultAllowed,
+                                                   kSdkPlatformMacOS, kSdkPlatformFormalFourMask}),
+              "ConsumerManifestRequirements validator must reject inverted schema bounds or unsupported required targets");
 
 } // namespace nova::pkg
