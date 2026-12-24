@@ -13,6 +13,7 @@ namespace nova::android_game {
 
 bool Report(const Error& error) noexcept;
 [[nodiscard]] bool OutOfDate(const Error& error) noexcept;
+void LogHostManifestDiagnostics(const AndroidHostManifestDiagnostics& diag) noexcept;
 
 class GameDevice final : public rhi::ISurface {
 public:
@@ -47,6 +48,7 @@ public:
     rhi::SwapchainImage image{};
     uint32_t deviceGeneration = 0;
     StartupDiagnosticRecord lastStartup{};
+    AndroidHostManifestDiagnostics lastHostManifest{};
 
 private:
     ANativeWindow* window = nullptr;

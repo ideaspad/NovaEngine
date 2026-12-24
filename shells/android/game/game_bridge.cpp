@@ -9,12 +9,83 @@
 #include <android/input.h>
 #include <android/log.h>
 #include <android/native_window_jni.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <time.h>
+#include <unistd.h>
+
+namespace nova::runtime2d {
+[[nodiscard]] Result<void> MountRuntimeUiThemeConfigJson(Runtime2DApp& app,
+                                                         StringView themeConfigJsonUtf8) noexcept;
+[[nodiscard]] Result<void> SwitchRuntimeUiTheme(Runtime2DApp& app, StringView themeId) noexcept;
+} // namespace nova::runtime2d
 
 namespace nova::android_game {
 namespace {
 
 using Code = runtime2d::RuntimeFrameResultCode;
+
+constexpr size_t kMaxAndroidManifestBytes = 4u * 1024u * 1024u;
+
+uint32_t QueryAndroidHardwareConcurrency() noexcept {
+    const long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    return cpus > 0 ? static_cast<uint32_t>(cpus) : 1u;
+}
+
+bool ReadBoundedFile(const char* path, AllocatorContext allocator, Array<char>& out) noexcept {
+    out.Clear();
+    if (path == nullptr || path[0] == '\0' || !allocator.IsValid()) return false;
+    FILE* f = fopen(path, "rb");
+    if (f == nullptr) return false;
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return false;
+    }
+    const long sz = ftell(f);
+    if (sz <= 0 || static_cast<size_t>(sz) > kMaxAndroidManifestBytes || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return false;
+    }
+    const size_t total = static_cast<size_t>(sz);
+    if (!out.Reserve(total + 1u)) {
+        fclose(f);
+        return false;
+    }
+    char chunk[4096]{};
+    size_t remaining = total;
+    while (remaining > 0u) {
+        const size_t want = remaining < sizeof(chunk) ? remaining : sizeof(chunk);
+        const size_t got = fread(chunk, 1u, want, f);
+        if (got != want) {
+            fclose(f);
+            out.Clear();
+            return false;
+        }
+        for (size_t i = 0u; i < got; ++i) {
+            if (!out.TryPushBack(chunk[i])) {
+                fclose(f);
+                out.Clear();
+                return false;
+            }
+        }
+        remaining -= got;
+    }
+    fclose(f);
+    return true;
+}
+
+void CopyCstr(char* dst, size_t cap, const char* src) noexcept {
+    if (dst == nullptr || cap == 0u) return;
+    if (src == nullptr) {
+        dst[0] = '\0';
+        return;
+    }
+    const size_t len = strlen(src);
+    const size_t n = len < (cap - 1u) ? len : (cap - 1u);
+    if (n > 0u) memcpy(dst, src, n);
+    dst[n] = '\0';
+}
 
 uint64_t MonotonicNs(void*) noexcept {
     timespec time{};
@@ -68,6 +139,12 @@ struct Session {
     AndroidFont font;
     GameDevice graphics;
     runtime2d::Runtime2DApp app;
+    AndroidHostManifest hostManifest{};
+    AndroidHostManifestDiagnostics hostDiagnostics{};
+    bool hostManifestApplied = false;
+#if defined(NOVA_ANDROID_WITH_EXTENSION_LOADER) && NOVA_ANDROID_WITH_EXTENSION_LOADER
+    AndroidPluginSession pluginSession{};
+#endif
     bool interactive = false;
     bool retryRender = false;
     runtime2d::detail::HostFrameWait frameWait{};
@@ -95,7 +172,156 @@ struct Session {
         if (app.IsInitialized() && graphics.device) Check(app.SetPresentationVfxBackend({}));
 #endif
         app.Shutdown();
+        UnloadHostPlugins();
         native::Shutdown();
+    }
+
+    void UnloadHostPlugins() noexcept {
+#if defined(NOVA_ANDROID_WITH_EXTENSION_LOADER) && NOVA_ANDROID_WITH_EXTENSION_LOADER
+        if (pluginSession.loadedCount > 0u) {
+            AndroidPluginUnloadReport report{};
+            UnloadAndroidPluginSession(pluginSession, &report);
+            hostDiagnostics.unloadedPluginCount += report.unloadedCount;
+            hostDiagnostics.loadedPluginCount = 0u;
+            graphics.lastHostManifest = hostDiagnostics;
+            __android_log_print(ANDROID_LOG_INFO, "NovaGame",
+                                "Android plugins unloaded (LIFO) count=%u failed=%u",
+                                static_cast<unsigned>(report.unloadedCount),
+                                static_cast<unsigned>(report.failedCount));
+        }
+#endif
+        hostManifestApplied = false;
+    }
+
+    bool ApplyHostManifestPostStart(AllocatorContext allocator) noexcept {
+        if (hostManifestApplied) return true;
+        hostManifest = AndroidHostManifest{};
+        hostDiagnostics = AndroidHostManifestDiagnostics{};
+
+        const uint32_t hwConcurrency = QueryAndroidHardwareConcurrency();
+        Array<char> manifestFileBytes(allocator);
+        const char* manifestData = nullptr;
+        size_t manifestLen = 0u;
+
+#if defined(NOVA_ANDROID_MANIFEST_JSON)
+        manifestData = NOVA_ANDROID_MANIFEST_JSON;
+        manifestLen = strlen(manifestData);
+#else
+        const char* manifestPath = getenv("NOVA_ANDROID_MANIFEST_PATH");
+        if (manifestPath != nullptr && manifestPath[0] != '\0') {
+            if (!ReadBoundedFile(manifestPath, allocator, manifestFileBytes)) {
+                hostDiagnostics.pluginLastStatus = 1;
+                CopyCstr(hostDiagnostics.pluginDiagnostic, sizeof(hostDiagnostics.pluginDiagnostic),
+                         "failed reading NOVA_ANDROID_MANIFEST_PATH");
+                graphics.lastHostManifest = hostDiagnostics;
+                LogHostManifestDiagnostics(hostDiagnostics);
+                return false;
+            }
+            manifestData = manifestFileBytes.Data();
+            manifestLen = manifestFileBytes.Size();
+        }
+#endif
+
+        if (manifestData != nullptr && manifestLen > 0u) {
+            const AndroidManifestParseResult parsed = ParseAndroidHostManifest(
+                manifestData, manifestLen, hostManifest, kAndroidDefaultWorkerThreads, hwConcurrency);
+            if (!parsed.IsOk()) {
+                hostDiagnostics.manifestParsed = false;
+                hostDiagnostics.pluginLastStatus = static_cast<int32_t>(parsed.status);
+                CopyCstr(hostDiagnostics.pluginDiagnostic, sizeof(hostDiagnostics.pluginDiagnostic),
+                         parsed.diagnostic);
+                graphics.lastHostManifest = hostDiagnostics;
+                __android_log_print(ANDROID_LOG_ERROR, "NovaGame", "Host manifest parse failed [%s]: %s",
+                                    ManifestParseStatusName(parsed.status), parsed.diagnostic);
+                LogHostManifestDiagnostics(hostDiagnostics);
+                return false;
+            }
+            hostDiagnostics.manifestParsed = true;
+            hostDiagnostics.workerFromManifest = hostManifest.workers.hasWorkerThreads;
+            hostDiagnostics.requestedWorkerPolicy = hostManifest.workers.requestedPolicy;
+            hostDiagnostics.workerClamped = hostManifest.workers.clampedForPlatform;
+
+            if (hostManifest.workers.hasWorkerThreads) {
+                runtime2d::WorkerThreadConfig workerCfg{};
+                workerCfg.policy = hostManifest.workers.requestedPolicy;
+                if (!Check(app.ReconfigureWorkerThreads(workerCfg))) {
+                    graphics.lastHostManifest = hostDiagnostics;
+                    LogHostManifestDiagnostics(hostDiagnostics);
+                    return false;
+                }
+            }
+
+            const bool uiThemeConfigured =
+                hostManifest.uiTheme.hasDefaultTheme || hostManifest.uiTheme.hasInlineThemes;
+            hostDiagnostics.uiThemeConfigured = uiThemeConfigured;
+            if (hostManifest.uiTheme.hasDefaultTheme) {
+                CopyCstr(hostDiagnostics.defaultTheme, sizeof(hostDiagnostics.defaultTheme),
+                         hostManifest.uiTheme.defaultTheme);
+            }
+            if (uiThemeConfigured) {
+                runtime2d::Runtime2DApp::UiGlyphStats uiProbe{};
+                if (app.QueryUiGlyphStats(uiProbe)) {
+                    const char* uiSlice = nullptr;
+                    size_t uiSliceLen = 0u;
+                    if (ExtractAndroidManifestUiObjectSlice(manifestData, manifestLen, uiSlice, uiSliceLen)) {
+                        if (!Check(runtime2d::MountRuntimeUiThemeConfigJson(
+                                app, StringView(uiSlice, uiSliceLen)))) {
+                            graphics.lastHostManifest = hostDiagnostics;
+                            LogHostManifestDiagnostics(hostDiagnostics);
+                            return false;
+                        }
+                        hostDiagnostics.uiThemeMounted = true;
+                    } else if (hostManifest.uiTheme.hasDefaultTheme) {
+                        if (!Check(runtime2d::SwitchRuntimeUiTheme(
+                                app, StringView(hostManifest.uiTheme.defaultTheme)))) {
+                            graphics.lastHostManifest = hostDiagnostics;
+                            LogHostManifestDiagnostics(hostDiagnostics);
+                            return false;
+                        }
+                        hostDiagnostics.uiThemeMounted = true;
+                    }
+                }
+            }
+
+            hostDiagnostics.pluginManifestPresent = hostManifest.plugins.present;
+            hostDiagnostics.declaredPluginCount = hostManifest.plugins.count;
+            if (hostManifest.plugins.present && hostManifest.plugins.count > 0u) {
+                const char* pluginRoot = getenv("NOVA_ANDROID_PLUGIN_DIR");
+#if defined(NOVA_ANDROID_WITH_EXTENSION_LOADER) && NOVA_ANDROID_WITH_EXTENSION_LOADER
+                const int32_t loadStatus = LoadAndroidPluginSession(
+                    hostManifest.plugins, pluginRoot, pluginSession, hostDiagnostics.pluginDiagnostic,
+                    sizeof(hostDiagnostics.pluginDiagnostic));
+                hostDiagnostics.pluginLastStatus = loadStatus;
+                hostDiagnostics.loadedPluginCount = pluginSession.loadedCount;
+                if (loadStatus != NOVA_EXT_OK) {
+                    graphics.lastHostManifest = hostDiagnostics;
+                    __android_log_print(ANDROID_LOG_ERROR, "NovaGame",
+                                        "Android .so plugin load failed status=%d diag=%s",
+                                        static_cast<int>(loadStatus), hostDiagnostics.pluginDiagnostic);
+                    LogHostManifestDiagnostics(hostDiagnostics);
+                    return false;
+                }
+#else
+                (void)pluginRoot;
+                hostDiagnostics.pluginLastStatus = 23; // NOVA_EXT_ERR_UNSUPPORTED
+                CopyCstr(hostDiagnostics.pluginDiagnostic, sizeof(hostDiagnostics.pluginDiagnostic),
+                         "dynamic .so plugin loader not linked in this Android shell build");
+                graphics.lastHostManifest = hostDiagnostics;
+                LogHostManifestDiagnostics(hostDiagnostics);
+                return false;
+#endif
+            }
+        }
+
+        const runtime2d::RuntimeJobDiagnostics jobDiag = app.QueryJobDiagnostics();
+        hostDiagnostics.requestedWorkerPolicy = jobDiag.configuredPolicy;
+        hostDiagnostics.activeWorkers = app.WorkerThreadCount();
+        hostDiagnostics.hardwareConcurrency =
+            jobDiag.hardwareConcurrency != 0u ? jobDiag.hardwareConcurrency : hwConcurrency;
+        graphics.lastHostManifest = hostDiagnostics;
+        LogHostManifestDiagnostics(hostDiagnostics);
+        hostManifestApplied = true;
+        return true;
     }
 
     Result<void> BindEffects() noexcept {
@@ -286,6 +512,10 @@ extern "C" JNIEXPORT jint JNICALL Java_com_novaengine_game_GameActivity_attachSu
         return 0;
     }
     if (!Check(current->app.UpdateSurface(w, h, density, insets))) {
+        current->Detach();
+        return 0;
+    }
+    if (!current->ApplyHostManifestPostStart(heap.Context())) {
         current->Detach();
         return 0;
     }

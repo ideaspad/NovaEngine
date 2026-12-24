@@ -79,6 +79,13 @@ static void LogStructuredStartup(const StartupDiagnosticRecord& record) noexcept
     __android_log_write(priority, "NovaGame", line);
 }
 
+void LogHostManifestDiagnostics(const AndroidHostManifestDiagnostics& diag) noexcept {
+    char line[512]{};
+    (void)FormatHostManifestDiagnosticLine(diag, line, sizeof(line));
+    const int priority = (diag.pluginLastStatus == 0) ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR;
+    __android_log_write(priority, "NovaGame", line);
+}
+
 GameDevice::OpenResult GameDevice::Open(AllocatorContext allocator, rhi::GraphicsProfile profile,
                                         ANativeWindow* acquired, uint32_t width, uint32_t height,
                                         uint64_t runId) noexcept {
