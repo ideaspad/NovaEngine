@@ -24,28 +24,42 @@ Honest Platform Scope:
 
 from __future__ import annotations
 
+import os
+import sys
+
+sys.dont_write_bytecode = True
+os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+
 import argparse
 import base64
 import hashlib
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import json
-import os
+import math
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
-import sys
+import tempfile
 import threading
 import time
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[2]
-DEFAULT_OUTPUT = Path("F:/NovaChecks/swarm-70e1620/vfx-e2e-gpu")
+DEFAULT_OUTPUT = Path(tempfile.gettempdir()) / "nova-vfx-gpu-e2e"
+
+TIMEOUT_TOOL_S = 120.0
+TIMEOUT_BUILD_S = 600.0
+TIMEOUT_RUN_S = 300.0
+TIMEOUT_CHROME_S = 60.0
+TIMEOUT_KILL_S = 15.0
+MAX_RESULT_BODY_BYTES = 32 * 1024 * 1024
 
 DXC_PATH = Path(r"C:\Program Files (x86)\Windows Kits\10\bin\10.0.22621.0\x64\dxc.exe")
 SLANG_BIN_DIRS = (Path(r"C:\nv41slang\bin"), Path(r"C:\nv41slang\vk\Bin"))
-SDK_ROOT = Path(r"C:\nv41sdk")
+SDK_ROOT = Path(os.environ.get("NOVA_TOOLCHAIN_ROOT") or r"C:\nv41sdk")
 
 FORBIDDEN_STL_HEADERS = {
     "algorithm", "any", "array", "bitset", "deque", "execution", "expected", "filesystem",
@@ -67,6 +81,164 @@ ALLOWED_STD_SYMS = {
 
 def sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _is_reparse_point(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    if callable(is_junction):
+        try:
+            if is_junction():
+                return True
+        except OSError:
+            return True
+    is_path_junction = getattr(os.path, "isjunction", None)
+    if callable(is_path_junction):
+        try:
+            if is_path_junction(path):
+                return True
+        except OSError:
+            return True
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(getattr(st, "st_file_attributes", 0) & reparse_flag) or stat.S_ISLNK(st.st_mode)
+
+
+def _is_root_path(path: Path) -> bool:
+    return (
+        path == path.parent
+        or not path.name
+        or (bool(path.anchor) and path == Path(path.anchor))
+        or len(path.parts) <= 1
+    )
+
+
+def _reject_reparse_ancestors(path: Path) -> None:
+    anchor = Path(path.anchor) if path.anchor else None
+    for ancestor in (path, *path.parents):
+        if anchor is not None and ancestor == anchor:
+            break
+        if sys.platform == "darwin" and str(ancestor) in ("/var", "/tmp", "/etc"):
+            continue
+        if _is_reparse_point(ancestor):
+            raise ValueError(f"--output must not be or traverse a symlink/junction: {ancestor}")
+
+
+def validate_output_dir(raw_output: str | Path, repo_root: Path = REPO_ROOT) -> Path:
+    text = str(raw_output)
+    if not text or not text.strip():
+        raise ValueError("--output must be a non-empty path")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or 0xD800 <= ord(ch) <= 0xDFFF for ch in text):
+        raise ValueError("--output contains NUL, control, or surrogate characters")
+    raw = Path(text)
+    if raw.drive and not raw.root:
+        raise ValueError(f"--output must not be a drive-relative path: {raw_output}")
+    if os.name == "nt":
+        _, rest = os.path.splitdrive(text)
+        if ":" in rest:
+            raise ValueError(f"--output contains invalid colon or alternate data stream: {raw_output}")
+    elif ":" in text:
+        raise ValueError(f"--output contains invalid colon: {raw_output}")
+
+    if raw.is_absolute():
+        cur = Path(raw.anchor)
+        walk_parts = raw.parts[1:] if raw.anchor else raw.parts
+    else:
+        cwd = Path.cwd()
+        _reject_reparse_ancestors(cwd)
+        cur = cwd
+        walk_parts = raw.parts
+    for part in walk_parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            cur = cur.parent
+            if not _is_root_path(cur) and _is_reparse_point(cur):
+                raise ValueError(f"--output must not be or traverse a symlink/junction: {cur}")
+        else:
+            cur = cur / part
+            if sys.platform == "darwin" and str(cur) in ("/var", "/tmp", "/etc"):
+                continue
+            if _is_reparse_point(cur):
+                raise ValueError(f"--output must not be or traverse a symlink/junction: {cur}")
+            try:
+                cur_st = os.lstat(cur)
+            except OSError:
+                cur_st = None
+            if cur_st is not None and not stat.S_ISDIR(cur_st.st_mode):
+                raise ValueError(f"--output or ancestor exists and is not a directory: {cur}")
+
+    abs_path = Path(os.path.abspath(text))
+    if _is_root_path(abs_path):
+        raise ValueError(f"--output must not be a drive or filesystem root: {abs_path}")
+    _reject_reparse_ancestors(abs_path)
+
+    try:
+        st = os.lstat(abs_path)
+    except FileNotFoundError:
+        st = None
+    if st is not None and not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"--output exists and is not a directory: {abs_path}")
+
+    resolved = abs_path.resolve()
+    if _is_root_path(resolved):
+        raise ValueError(f"--output resolves to a drive or filesystem root: {resolved}")
+
+    lexical_repo = Path(os.path.abspath(str(repo_root)))
+    resolved_repo = repo_root.resolve()
+    roots = [resolved_repo]
+    if lexical_repo != resolved_repo:
+        roots.append(lexical_repo)
+    if (resolved_repo.parent / ".git").exists():
+        roots.append(resolved_repo.parent)
+    for root in roots:
+        for candidate in (abs_path, resolved):
+            if candidate.is_relative_to(root) or root.is_relative_to(candidate):
+                raise ValueError(f"--output must be strictly outside repository ({root}): {candidate}")
+    return resolved
+
+
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON key not allowed: {key!r}")
+        result[key] = value
+    return result
+
+
+def strict_json_loads(text: str):
+    if not isinstance(text, str):
+        raise ValueError("JSON input must be a string")
+    if "\x00" in text:
+        raise ValueError("NUL character not allowed in JSON")
+
+    def _reject_constant(token: str):
+        raise ValueError(f"Non-standard JSON constant not allowed: {token}")
+
+    def _strict_float(token: str) -> float:
+        val = float(token)
+        if not math.isfinite(val):
+            raise ValueError(f"Non-finite JSON number not allowed: {token}")
+        return val
+
+    return json.loads(
+        text,
+        object_pairs_hook=_unique_json_object,
+        parse_constant=_reject_constant,
+        parse_float=_strict_float,
+    )
+
+
+def strict_json_dumps(obj: object, *, indent: int | None = None, ensure_ascii: bool = True) -> str:
+    return json.dumps(obj, indent=indent, allow_nan=False, ensure_ascii=ensure_ascii)
 
 
 def load_check_docs_module():
@@ -107,7 +279,7 @@ def find_vcvars64() -> Path:
     vswhere = Path(r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe")
     res = subprocess.run(
         [str(vswhere), "-all", "-products", "*", "-property", "installationPath"],
-        capture_output=True, text=True, check=True,
+        shell=False, timeout=TIMEOUT_TOOL_S, capture_output=True, text=True, check=True,
     )
     for line in res.stdout.splitlines():
         c = Path(line.strip()) / "VC/Auxiliary/Build/vcvars64.bat"
@@ -122,17 +294,22 @@ def capture_vcvars_env(vcvars: Path, scratch: Path) -> dict[str, str]:
         f'@echo off\r\ncall "{vcvars}" >nul\r\nif errorlevel 1 exit /b %errorlevel%\r\nset\r\n',
         encoding="ascii",
     )
-    completed = subprocess.run(["cmd.exe", "/c", str(bat)], capture_output=True, text=True, check=True)
+    completed = subprocess.run(
+        ["cmd.exe", "/c", str(bat)],
+        shell=False, timeout=TIMEOUT_TOOL_S, capture_output=True, text=True, check=True,
+    )
     env: dict[str, str] = {}
     for line in completed.stdout.splitlines():
         if "=" in line:
             k, v = line.split("=", 1)
             env[k] = v
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
 
 
 def build_slang_env() -> dict[str, str]:
     env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     extra = [str(d) for d in SLANG_BIN_DIRS if d.is_dir()]
     vk_sdk = Path(r"F:\NovaChecks\relay1217\shader_tool\vulkan-sdk-1.4.363.1\Bin")
     if vk_sdk.is_dir():
@@ -155,13 +332,13 @@ def compile_slang_dxil(slangc: str, dxc: Path, src: Path, profile: str, entry: s
     hlsl = out_dxil.with_suffix(".hlsl")
     r1 = subprocess.run(
         [slangc, str(src), "-target", "hlsl", "-profile", profile, "-entry", entry, "-o", str(hlsl)],
-        env=env, capture_output=True, text=True,
+        env=env, shell=False, timeout=TIMEOUT_TOOL_S, capture_output=True, text=True,
     )
     if r1.returncode != 0:
         raise RuntimeError(f"slangc failed for {src.name}:{entry}:\n{r1.stdout}\n{r1.stderr}")
     r2 = subprocess.run(
         [str(dxc), "-T", profile, "-E", entry, str(hlsl), "-Fo", str(out_dxil)],
-        env=env, capture_output=True, text=True,
+        env=env, shell=False, timeout=TIMEOUT_TOOL_S, capture_output=True, text=True,
     )
     if r2.returncode != 0:
         raise RuntimeError(f"dxc failed for {src.name}:{entry}:\n{r2.stdout}\n{r2.stderr}")
@@ -208,13 +385,13 @@ def compile_analytic_webgl2_header(slang_env: dict[str, str], out_dir: Path) -> 
         r1 = subprocess.run(
             [slangc, str(src), "-target", "spirv", "-profile", "spirv_1_3", "-entry", entry, "-stage", stage,
              "-o", str(spv)],
-            env=slang_env, capture_output=True, text=True,
+            env=slang_env, shell=False, timeout=TIMEOUT_TOOL_S, capture_output=True, text=True,
         )
         if r1.returncode != 0:
             raise RuntimeError(f"slangc SPIR-V failed for {entry}:\n{r1.stdout}\n{r1.stderr}")
         r2 = subprocess.run(
             [spirv_val, "--target-env", "vulkan1.1", str(spv)],
-            env=slang_env, capture_output=True, text=True,
+            env=slang_env, shell=False, timeout=TIMEOUT_TOOL_S, capture_output=True, text=True,
         )
         if r2.returncode != 0:
             raise RuntimeError(f"spirv-val failed for {entry}:\n{r2.stdout}\n{r2.stderr}")
@@ -227,7 +404,7 @@ def compile_analytic_webgl2_header(slang_env: dict[str, str], out_dir: Path) -> 
                 "--rename-interface-variable", io_dir, "2", "novaV2",
                 "--output", str(glsl_path),
             ],
-            env=slang_env, capture_output=True, text=True,
+            env=slang_env, shell=False, timeout=TIMEOUT_TOOL_S, capture_output=True, text=True,
         )
         if r3.returncode != 0:
             raise RuntimeError(f"spirv-cross failed for {entry}:\n{r3.stdout}\n{r3.stderr}")
@@ -265,7 +442,7 @@ def build_emscripten_env(out_dir: Path) -> dict[str, str]:
     env["PATH"] = os.pathsep.join(paths) + os.pathsep + env.get("PATH", "")
     env["EM_CONFIG"] = str(SDK_ROOT / "emsdk/.emscripten")
     env["EM_CACHE"] = str(em_cache)
-    env["EMSDK_PYTHON"] = r"C:\Python314\python.exe"
+    env["EMSDK_PYTHON"] = env.get("EMSDK_PYTHON") or r"C:\Python314\python.exe"
     env["EMCC_CORES"] = "2"
     env["BINARYEN_CORES"] = "2"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -289,6 +466,32 @@ def find_chrome() -> str:
     if not found:
         raise RuntimeError("Chrome/Edge binary not found for live WebGL2 GPU run")
     return found
+
+
+def _terminate_process_tree(proc: subprocess.Popen[bytes] | None) -> None:
+    if proc is None:
+        return
+    try:
+        if os.name == "nt":
+            if proc.poll() is None:
+                subprocess.run(
+                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                    shell=False, timeout=TIMEOUT_KILL_S, capture_output=True, text=True, check=False,
+                )
+        elif proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        if proc.poll() is None:
+            proc.kill()
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            pass
+    except Exception:
+        pass
 
 
 def run_chrome_webgl2(chrome_bin: str, wasm_bin_dir: Path, out_dir: Path, capture_dir: Path) -> dict:
@@ -349,7 +552,7 @@ function u8ToBase64(bytes) {
 """
     (site_dir / "index.html").write_text(html, encoding="utf-8")
 
-    box: dict[str, object] = {"payload": None}
+    box: dict[str, object] = {"payload": None, "error": None}
     done_ev = threading.Event()
 
     class Handler(SimpleHTTPRequestHandler):
@@ -361,12 +564,21 @@ function u8ToBase64(bytes) {
 
         def do_POST(self):
             if self.path == "/__vfx_result":
-                length = int(self.headers.get("Content-Length", "0"))
-                body = self.rfile.read(length).decode("utf-8", errors="replace")
-                box["payload"] = json.loads(body)
-                self.send_response(200)
-                self.end_headers()
-                done_ev.set()
+                try:
+                    raw_len = self.headers.get("Content-Length", "0")
+                    length = int(raw_len)
+                    if length <= 0 or length > MAX_RESULT_BODY_BYTES:
+                        raise ValueError(f"invalid Content-Length: {length}")
+                    body = self.rfile.read(length).decode("utf-8", errors="strict")
+                    box["payload"] = strict_json_loads(body)
+                    self.send_response(200)
+                    self.end_headers()
+                except Exception as exc:
+                    box["error"] = f"invalid /__vfx_result payload: {exc}"
+                    self.send_response(400)
+                    self.end_headers()
+                finally:
+                    done_ev.set()
             else:
                 self.send_response(404)
                 self.end_headers()
@@ -377,13 +589,12 @@ function u8ToBase64(bytes) {
     thread.start()
 
     profile_dir = out_dir / "chrome_profile"
-    if profile_dir.exists():
-        shutil.rmtree(profile_dir, ignore_errors=True)
-    profile_dir.mkdir(parents=True, exist_ok=True)
     chrome_log = out_dir / "chrome_webgl2.log"
-
     proc: subprocess.Popen[bytes] | None = None
     try:
+        if profile_dir.exists():
+            shutil.rmtree(profile_dir, ignore_errors=True)
+        profile_dir.mkdir(parents=True, exist_ok=True)
         cmd = [
             chrome_bin,
             "--headless=new",
@@ -396,31 +607,36 @@ function u8ToBase64(bytes) {
             f"http://127.0.0.1:{port}/index.html",
         ]
         with chrome_log.open("wb") as log_f:
-            proc = subprocess.Popen(cmd, stdout=log_f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
-            got = done_ev.wait(timeout=60.0)
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5.0)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5.0)
+            proc = subprocess.Popen(
+                cmd, shell=False, stdout=log_f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+            )
+            got = done_ev.wait(timeout=TIMEOUT_CHROME_S)
+        _terminate_process_tree(proc)
+        if box["error"] is not None:
+            raise RuntimeError(str(box["error"]))
         if not got or box["payload"] is None:
             tail = chrome_log.read_text(encoding="utf-8", errors="replace")[-1200:] if chrome_log.exists() else ""
             raise RuntimeError(f"Chrome WebGL2 E2E timed out:\n{tail}")
         payload = box["payload"]
-        assert isinstance(payload, dict)
+        if not isinstance(payload, dict) or not isinstance(payload.get("report"), dict):
+            raise RuntimeError("Chrome WebGL2 E2E returned malformed payload")
         report = payload["report"]
         pngs = payload.get("pngs", [])
-        for idx, b64 in enumerate(pngs):
-            if idx < len(png_names) and b64:
-                (capture_dir / png_names[idx]).write_bytes(base64.b64decode(b64))
+        if isinstance(pngs, list):
+            for idx, b64 in enumerate(pngs):
+                if idx < len(png_names) and isinstance(b64, str) and b64:
+                    raw_png = base64.b64decode(b64, validate=True)
+                    if not raw_png.startswith(b"\x89PNG\r\n\x1a\n"):
+                        raise RuntimeError(f"invalid PNG capture signature for {png_names[idx]}")
+                    (capture_dir / png_names[idx]).write_bytes(raw_png)
         return report
     finally:
-        if proc is not None and proc.poll() is None:
-            proc.kill()
-        server.shutdown()
-        server.server_close()
+        _terminate_process_tree(proc)
+        try:
+            server.shutdown()
+        finally:
+            server.server_close()
+            thread.join(timeout=5.0)
 
 
 def main() -> int:
@@ -431,10 +647,15 @@ def main() -> int:
     parser.add_argument("--no-validation", action="store_true", help="Disable --validation (default requires live Debug Layer)")
     args = parser.parse_args()
 
+    if args.jobs < 1:
+        print(f"FAIL: --jobs must be >= 1, got {args.jobs}", file=sys.stderr)
+        return 2
+
     t_start = time.perf_counter()
-    out_dir = args.output.resolve()
-    if out_dir.is_relative_to(REPO_ROOT):
-        print(f"FAIL: --output must be out-of-tree (outside {REPO_ROOT})", file=sys.stderr)
+    try:
+        out_dir = validate_output_dir(args.output, REPO_ROOT)
+    except ValueError as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
         return 2
     out_dir.mkdir(parents=True, exist_ok=True)
     dxil_dir = out_dir / "dxil"
@@ -489,7 +710,7 @@ def main() -> int:
             "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
             "-DCMAKE_C_COMPILER=cl", "-DCMAKE_CXX_COMPILER=cl",
         ],
-        env=msvc_env, capture_output=True, text=True,
+        env=msvc_env, shell=False, timeout=TIMEOUT_BUILD_S, capture_output=True, text=True,
     )
     if r_cfg.returncode != 0:
         print(r_cfg.stdout)
@@ -497,7 +718,7 @@ def main() -> int:
         return r_cfg.returncode
     r_bld = subprocess.run(
         ["cmake", "--build", str(d3d12_build), "--target", "nova_vfx_d3d12_e2e", "--parallel", str(args.jobs)],
-        env=msvc_env, capture_output=True, text=True,
+        env=msvc_env, shell=False, timeout=TIMEOUT_BUILD_S, capture_output=True, text=True,
     )
     if r_bld.returncode != 0:
         print(r_bld.stdout)
@@ -508,7 +729,9 @@ def main() -> int:
     d3d12_cmd = [str(d3d12_exe), "--dxil-dir", str(dxil_dir), "--capture-dir", str(capture_dir)]
     if not args.no_validation:
         d3d12_cmd.append("--validation")
-    r_d3d = subprocess.run(d3d12_cmd, env=msvc_env, capture_output=True, text=True)
+    r_d3d = subprocess.run(
+        d3d12_cmd, env=msvc_env, shell=False, timeout=TIMEOUT_RUN_S, capture_output=True, text=True,
+    )
     print(r_d3d.stdout, end="")
     if r_d3d.stderr:
         print(r_d3d.stderr, file=sys.stderr)
@@ -519,7 +742,14 @@ def main() -> int:
     d3d12_perf: dict = {}
     for line in r_d3d.stdout.splitlines():
         if line.startswith("PERF_D3D12_JSON="):
-            d3d12_perf = json.loads(line.split("=", 1)[1])
+            parsed = strict_json_loads(line.split("=", 1)[1])
+            if not isinstance(parsed, dict):
+                print("FAIL PERF_D3D12_JSON did not decode to a JSON object", file=sys.stderr)
+                return 1
+            d3d12_perf = parsed
+    if not d3d12_perf:
+        print("FAIL missing PERF_D3D12_JSON from D3D12 E2E output", file=sys.stderr)
+        return 1
     print("[3/5] PASS Live D3D12 GPU V01/V07 E2E (Debug Layer + GBV + DRED)")
 
     # 4. Emscripten WASM WebGL2 build & live Headless Chrome run
@@ -533,14 +763,16 @@ def main() -> int:
         "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
         f"-DNOVA_VFX_E2E_SHADER_INCLUDE_DIR={gen_shader_dir.as_posix()}",
     ]
-    r_wcfg = subprocess.run(em_cmd, env=wasm_env, capture_output=True, text=True)
+    r_wcfg = subprocess.run(
+        em_cmd, env=wasm_env, shell=False, timeout=TIMEOUT_BUILD_S, capture_output=True, text=True,
+    )
     if r_wcfg.returncode != 0:
         print(r_wcfg.stdout)
         print(r_wcfg.stderr, file=sys.stderr)
         return r_wcfg.returncode
     r_wbld = subprocess.run(
         ["cmake", "--build", str(wasm_build), "--target", "nova_vfx_webgl2_e2e", "--parallel", str(args.jobs)],
-        env=wasm_env, capture_output=True, text=True,
+        env=wasm_env, shell=False, timeout=TIMEOUT_BUILD_S, capture_output=True, text=True,
     )
     if r_wbld.returncode != 0:
         print(r_wbld.stdout)
@@ -549,9 +781,23 @@ def main() -> int:
 
     chrome_bin = find_chrome()
     webgl2_report = run_chrome_webgl2(chrome_bin, wasm_build / "bin", out_dir, capture_dir)
-    print(f"WEBGL2_E2E_REPORT={json.dumps(webgl2_report)}")
-    if webgl2_report.get("status") != "PASS":
-        print(f"FAIL Chrome WebGL2 E2E: {webgl2_report}", file=sys.stderr)
+    print(f"WEBGL2_E2E_REPORT={strict_json_dumps(webgl2_report)}")
+    if (
+        webgl2_report.get("status") != "PASS"
+        or webgl2_report.get("glErrGen1") != 0
+        or webgl2_report.get("glErrGen2") != 0
+        or webgl2_report.get("contextLostGen1") is not False
+        or webgl2_report.get("contextLostGen2") is not False
+        or webgl2_report.get("liveResourcesGen1") != 0
+        or webgl2_report.get("liveResourcesGen2") != 0
+        or webgl2_report.get("liveProgramsGen1") != 0
+        or webgl2_report.get("liveProgramsGen2") != 0
+        or webgl2_report.get("activeCount") != 0
+        or webgl2_report.get("activeBytes") != 0
+        or webgl2_report.get("invalidDeallocations") != 0
+        or webgl2_report.get("crossContextDeallocations") != 0
+    ):
+        print(f"FAIL Chrome WebGL2 E2E: {strict_json_dumps(webgl2_report)}", file=sys.stderr)
         return 1
     print("[4/5] PASS Live Chrome WebGL2 Analytic Constant-Birth-Page & V07 E2E")
 
@@ -591,7 +837,7 @@ def main() -> int:
         ],
     }
     report_path = out_dir / "vfx_gpu_e2e_report.json"
-    report_path.write_text(json.dumps(final_report, indent=2) + "\n", encoding="utf-8")
+    report_path.write_text(strict_json_dumps(final_report, indent=2) + "\n", encoding="utf-8")
     print(f"[5/5] PASS All 5 dimensions verified in {elapsed_s}s -> {report_path}")
     return 0
 

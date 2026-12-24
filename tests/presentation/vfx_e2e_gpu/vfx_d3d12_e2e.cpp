@@ -6,6 +6,7 @@
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define WIN32_LEAN_AND_MEAN
@@ -82,6 +83,83 @@ static const char* kExpectedFourNodeSha256 =
 
 [[nodiscard]] bool NearF(float a, float b, float eps = 1e-4f) noexcept {
     return fabsf(a - b) <= eps;
+}
+
+[[nodiscard]] bool IsFiniteDouble(double v) noexcept {
+    return isfinite(v) != 0;
+}
+
+void EscapeJsonString(const char* src, size_t srcLen, char* dst, size_t dstCap) noexcept {
+    if (dst == nullptr || dstCap == 0u) {
+        return;
+    }
+    if (src == nullptr) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t out = 0u;
+    const size_t limit = dstCap - 1u;
+    for (size_t i = 0u; i < srcLen; ++i) {
+        const unsigned char ch = static_cast<unsigned char>(src[i]);
+        const char* esc = nullptr;
+        char uBuf[7]{};
+        size_t escLen = 0u;
+        switch (ch) {
+            case '"': esc = "\\\""; escLen = 2u; break;
+            case '\\': esc = "\\\\"; escLen = 2u; break;
+            case '\b': esc = "\\b"; escLen = 2u; break;
+            case '\f': esc = "\\f"; escLen = 2u; break;
+            case '\n': esc = "\\n"; escLen = 2u; break;
+            case '\r': esc = "\\r"; escLen = 2u; break;
+            case '\t': esc = "\\t"; escLen = 2u; break;
+            default:
+                if (ch < 0x20u) {
+                    const int n = snprintf(uBuf, sizeof(uBuf), "\\u%04x", static_cast<unsigned>(ch));
+                    if (n == 6) {
+                        esc = uBuf;
+                        escLen = 6u;
+                    }
+                }
+                break;
+        }
+        if (esc != nullptr) {
+            if (out + escLen > limit) {
+                break;
+            }
+            memcpy(dst + out, esc, escLen);
+            out += escLen;
+        } else {
+            if (out + 1u > limit) {
+                break;
+            }
+            dst[out++] = static_cast<char>(ch);
+        }
+    }
+    dst[out] = '\0';
+}
+
+void CheckDeviceZeroLiveResources(TestContext& ctx, const D3D12Device& device) noexcept {
+    NOVA_CHECK(ctx, device.LiveBufferCount() == 0u);
+    NOVA_CHECK(ctx, device.LiveTextureCount() == 0u);
+    NOVA_CHECK(ctx, device.LiveTextureViewCount() == 0u);
+    NOVA_CHECK(ctx, device.LiveSamplerCount() == 0u);
+    NOVA_CHECK(ctx, device.LiveShaderCount() == 0u);
+    NOVA_CHECK(ctx, device.LiveBindGroupLayoutCount() == 0u);
+    NOVA_CHECK(ctx, device.LiveBindGroupCount() == 0u);
+    NOVA_CHECK(ctx, device.LivePipelineLayoutCount() == 0u);
+    NOVA_CHECK(ctx, device.LiveRenderPipelineCount() == 0u);
+    NOVA_CHECK(ctx, device.LiveFenceCount() == 0u);
+    NOVA_CHECK(ctx, device.LiveSwapchainCount() == 0u);
+}
+
+void CheckD3D12DiagnosticsClean(TestContext& ctx, const D3D12Diagnostics& diag, bool requireValidation) noexcept {
+    NOVA_CHECK(ctx, diag.errors == 0u);
+    NOVA_CHECK(ctx, diag.warnings == 0u);
+    NOVA_CHECK(ctx, diag.liveLeaks == 0u);
+    if (requireValidation) {
+        NOVA_CHECK(ctx, diag.validation);
+        NOVA_CHECK(ctx, diag.liveAuditComplete);
+    }
 }
 
 [[nodiscard]] double NowUs() noexcept {
@@ -454,89 +532,127 @@ struct TrailBatchUpload {
                                            u32 rtW, u32 rtH, const TrailDrawParamsGpu& params,
                                            Span<const TrailBatchUpload> batches, Array<u8>& outRgba,
                                            double* outGpuUs = nullptr) noexcept {
-    ShaderModuleDesc vsDesc{StringView("vfxTrailVs"), ShaderStage::Vertex, StringView("vfxTrailVs"),
-                            dxil.vsTrail.AsView()};
-    ShaderModuleDesc psDesc{StringView("vfxTrailPs"), ShaderStage::Fragment, StringView("vfxTrailPs"),
-                            dxil.psTrail.AsView()};
-    auto vsMod = device.CreateShaderModule(vsDesc);
-    auto psMod = device.CreateShaderModule(psDesc);
-    if (vsMod.IsErr() || psMod.IsErr()) {
-        return false;
-    }
-
-    const BindingLayoutEntry bglEntries[1] = {
-        {0u, BindingType::UniformBuffer, ShaderStage::Vertex | ShaderStage::Fragment, 1u},
-    };
-    auto bgl = device.CreateBindGroupLayout({"vfx_trail_bgl", 0u, Span<const BindingLayoutEntry>(bglEntries, 1u)});
-    if (bgl.IsErr()) {
-        (void)device.DestroyShaderModule(vsMod.Value());
-        (void)device.DestroyShaderModule(psMod.Value());
-        return false;
-    }
-    const BindGroupLayoutHandle bglArr[1] = {bgl.Value()};
-    auto pl = device.CreatePipelineLayout({"vfx_trail_pl", Span<const BindGroupLayoutHandle>(bglArr, 1u)});
-    if (pl.IsErr()) {
-        (void)device.DestroyBindGroupLayout(bgl.Value());
-        (void)device.DestroyShaderModule(vsMod.Value());
-        (void)device.DestroyShaderModule(psMod.Value());
-        return false;
-    }
-
-    const VertexBufferLayout vbLayout{0u, sizeof(Vertex2D), false};
-    const VertexAttribute vAttrs[3] = {
-        {0u, 0u, VertexFormat::Float32x2, 0u},
-        {1u, 0u, VertexFormat::Unorm8x4, 8u},
-        {2u, 0u, VertexFormat::Float32x2, 12u},
-    };
-    const ColorTargetState ct{Format::RGBA8Unorm};
-    RenderPipelineDesc rpDesc{};
-    rpDesc.label = StringView("vfx_trail_pso");
-    rpDesc.layout = pl.Value();
-    rpDesc.vertexShader = vsMod.Value();
-    rpDesc.fragmentShader = psMod.Value();
-    rpDesc.vertexLayout = {Span<const VertexBufferLayout>(&vbLayout, 1u), Span<const VertexAttribute>(vAttrs, 3u)};
-    rpDesc.primitive.topology = PrimitiveTopology::TriangleList;
-    rpDesc.primitive.cullMode = CullMode::None;
-    rpDesc.colorTargets = Span<const ColorTargetState>(&ct, 1u);
-    auto pso = device.CreateRenderPipeline(rpDesc);
-
-    auto ubo = device.CreateBuffer({"vfx_trail_ubo", BufferUsage::Uniform | BufferUsage::CopyDst,
-                                    MemoryType::CPUToGPU, 256u});
-    TextureDesc rtDesc{};
-    rtDesc.format = Format::RGBA8Unorm;
-    rtDesc.extent = {rtW, rtH, 1u};
-    rtDesc.mipLevels = 1u;
-    rtDesc.usage = TextureUsage::ColorAttachment | TextureUsage::CopySrc;
-    auto rtTex = device.CreateTexture(rtDesc);
-
-    bool ok = pso.IsOk() && ubo.IsOk() && rtTex.IsOk();
+    ShaderModuleHandle vsMod{};
+    ShaderModuleHandle psMod{};
+    BindGroupLayoutHandle bgl{};
+    PipelineLayoutHandle pl{};
+    RenderPipelineHandle pso{};
+    BufferHandle ubo{};
+    TextureHandle rtTex{};
     TextureViewHandle rtView{};
     BindGroupHandle bg{};
+    Array<BufferHandle> vbs(alloc);
+    Array<BufferHandle> ibs(alloc);
+
+    bool ok = true;
+    const ShaderModuleDesc vsDesc{StringView("vfxTrailVs"), ShaderStage::Vertex, StringView("vfxTrailVs"),
+                                  dxil.vsTrail.AsView()};
+    const ShaderModuleDesc psDesc{StringView("vfxTrailPs"), ShaderStage::Fragment, StringView("vfxTrailPs"),
+                                  dxil.psTrail.AsView()};
+    auto vsRes = device.CreateShaderModule(vsDesc);
+    if (vsRes.IsOk()) {
+        vsMod = vsRes.Value();
+    } else {
+        ok = false;
+    }
     if (ok) {
-        auto rv = device.CreateTextureView(rtTex.Value(), {});
-        ok = rv.IsOk();
-        if (ok) {
-            rtView = rv.Value();
+        auto psRes = device.CreateShaderModule(psDesc);
+        if (psRes.IsOk()) {
+            psMod = psRes.Value();
+        } else {
+            ok = false;
+        }
+    }
+
+    if (ok) {
+        const BindingLayoutEntry bglEntries[1] = {
+            {0u, BindingType::UniformBuffer, ShaderStage::Vertex | ShaderStage::Fragment, 1u},
+        };
+        auto bglRes = device.CreateBindGroupLayout({"vfx_trail_bgl", 0u, Span<const BindingLayoutEntry>(bglEntries, 1u)});
+        if (bglRes.IsOk()) {
+            bgl = bglRes.Value();
+        } else {
+            ok = false;
         }
     }
     if (ok) {
-        ok = device.WriteBuffer(ubo.Value(), 0u,
-                                Span<const u8>(reinterpret_cast<const u8*>(&params), sizeof(params)))
-                 .IsOk();
+        const BindGroupLayoutHandle bglArr[1] = {bgl};
+        auto plRes = device.CreatePipelineLayout({"vfx_trail_pl", Span<const BindGroupLayoutHandle>(bglArr, 1u)});
+        if (plRes.IsOk()) {
+            pl = plRes.Value();
+        } else {
+            ok = false;
+        }
+    }
+    if (ok) {
+        const VertexBufferLayout vbLayout{0u, sizeof(Vertex2D), false};
+        const VertexAttribute vAttrs[3] = {
+            {0u, 0u, VertexFormat::Float32x2, 0u},
+            {1u, 0u, VertexFormat::Unorm8x4, 8u},
+            {2u, 0u, VertexFormat::Float32x2, 12u},
+        };
+        const ColorTargetState ct{Format::RGBA8Unorm};
+        RenderPipelineDesc rpDesc{};
+        rpDesc.label = StringView("vfx_trail_pso");
+        rpDesc.layout = pl;
+        rpDesc.vertexShader = vsMod;
+        rpDesc.fragmentShader = psMod;
+        rpDesc.vertexLayout = {Span<const VertexBufferLayout>(&vbLayout, 1u), Span<const VertexAttribute>(vAttrs, 3u)};
+        rpDesc.primitive.topology = PrimitiveTopology::TriangleList;
+        rpDesc.primitive.cullMode = CullMode::None;
+        rpDesc.colorTargets = Span<const ColorTargetState>(&ct, 1u);
+        auto psoRes = device.CreateRenderPipeline(rpDesc);
+        if (psoRes.IsOk()) {
+            pso = psoRes.Value();
+        } else {
+            ok = false;
+        }
+    }
+    if (ok) {
+        auto uboRes = device.CreateBuffer({"vfx_trail_ubo", BufferUsage::Uniform | BufferUsage::CopyDst,
+                                           MemoryType::CPUToGPU, 256u});
+        if (uboRes.IsOk()) {
+            ubo = uboRes.Value();
+        } else {
+            ok = false;
+        }
+    }
+    if (ok) {
+        TextureDesc rtDesc{};
+        rtDesc.format = Format::RGBA8Unorm;
+        rtDesc.extent = {rtW, rtH, 1u};
+        rtDesc.mipLevels = 1u;
+        rtDesc.usage = TextureUsage::ColorAttachment | TextureUsage::CopySrc;
+        auto rtTexRes = device.CreateTexture(rtDesc);
+        if (rtTexRes.IsOk()) {
+            rtTex = rtTexRes.Value();
+        } else {
+            ok = false;
+        }
+    }
+    if (ok) {
+        auto rv = device.CreateTextureView(rtTex, {});
+        if (rv.IsOk()) {
+            rtView = rv.Value();
+        } else {
+            ok = false;
+        }
+    }
+    if (ok) {
+        ok = device.WriteBuffer(ubo, 0u, Span<const u8>(reinterpret_cast<const u8*>(&params), sizeof(params))).IsOk();
     }
     if (ok) {
         BindGroupEntry bgEntry{};
         bgEntry.binding = 0u;
-        bgEntry.resource = BindGroupResource::FromBuffer(ubo.Value(), 0u, 256u);
-        auto bgRes = device.CreateBindGroup({"vfx_trail_bg", bgl.Value(), Span<const BindGroupEntry>(&bgEntry, 1u)});
-        ok = bgRes.IsOk();
-        if (ok) {
+        bgEntry.resource = BindGroupResource::FromBuffer(ubo, 0u, 256u);
+        auto bgRes = device.CreateBindGroup({"vfx_trail_bg", bgl, Span<const BindGroupEntry>(&bgEntry, 1u)});
+        if (bgRes.IsOk()) {
             bg = bgRes.Value();
+        } else {
+            ok = false;
         }
     }
 
-    Array<BufferHandle> vbs(alloc);
-    Array<BufferHandle> ibs(alloc);
     if (ok) {
         ok = vbs.Reserve(batches.Size()) && ibs.Reserve(batches.Size());
         for (size_t i = 0u; ok && i < batches.Size(); ++i) {
@@ -548,20 +664,42 @@ struct TrailBatchUpload {
             const u64 ibBytes = static_cast<u64>(b.indices.Size()) * sizeof(u16);
             auto vbR = device.CreateBuffer({"vfx_trail_vb", BufferUsage::Vertex | BufferUsage::CopyDst,
                                             MemoryType::CPUToGPU, vbBytes});
-            auto ibR = device.CreateBuffer({"vfx_trail_ib", BufferUsage::Index | BufferUsage::CopyDst,
-                                            MemoryType::CPUToGPU, ibBytes});
-            ok = vbR.IsOk() && ibR.IsOk();
-            if (ok) {
-                ok = device.WriteBuffer(vbR.Value(), 0u,
-                                        Span<const u8>(reinterpret_cast<const u8*>(b.verts.Data()), vbBytes))
-                         .IsOk() &&
-                     device.WriteBuffer(ibR.Value(), 0u,
-                                        Span<const u8>(reinterpret_cast<const u8*>(b.indices.Data()), ibBytes))
-                         .IsOk() &&
-                     vbs.TryPushBack(vbR.Value()) && ibs.TryPushBack(ibR.Value());
+            BufferHandle vbH{};
+            BufferHandle ibH{};
+            if (vbR.IsOk()) {
+                vbH = vbR.Value();
             } else {
-                if (vbR.IsOk()) (void)device.DestroyBuffer(vbR.Value());
-                if (ibR.IsOk()) (void)device.DestroyBuffer(ibR.Value());
+                ok = false;
+            }
+            if (ok) {
+                auto ibR = device.CreateBuffer({"vfx_trail_ib", BufferUsage::Index | BufferUsage::CopyDst,
+                                                MemoryType::CPUToGPU, ibBytes});
+                if (ibR.IsOk()) {
+                    ibH = ibR.Value();
+                } else {
+                    ok = false;
+                }
+            }
+            if (ok) {
+                ok = device.WriteBuffer(vbH, 0u, Span<const u8>(reinterpret_cast<const u8*>(b.verts.Data()), vbBytes))
+                         .IsOk() &&
+                     device.WriteBuffer(ibH, 0u, Span<const u8>(reinterpret_cast<const u8*>(b.indices.Data()), ibBytes))
+                         .IsOk();
+            }
+            if (ok) {
+                const bool pushedVb = vbs.TryPushBack(vbH);
+                const bool pushedIb = pushedVb ? ibs.TryPushBack(ibH) : false;
+                if (!pushedVb) {
+                    (void)device.DestroyBuffer(vbH);
+                    (void)device.DestroyBuffer(ibH);
+                    ok = false;
+                } else if (!pushedIb) {
+                    (void)device.DestroyBuffer(ibH);
+                    ok = false;
+                }
+            } else {
+                if (vbH.IsValid()) (void)device.DestroyBuffer(vbH);
+                if (ibH.IsValid()) (void)device.DestroyBuffer(ibH);
             }
         }
     }
@@ -581,7 +719,7 @@ struct TrailBatchUpload {
                 ok = enc.SetViewport(ViewportRect{0.0f, 0.0f, static_cast<float>(rtW), static_cast<float>(rtH), 0.0f,
                                                   1.0f})
                          .IsOk() &&
-                     enc.SetScissor(Rect2D{0, 0, rtW, rtH}).IsOk() && enc.SetPipeline(pso.Value()).IsOk() &&
+                     enc.SetScissor(Rect2D{0, 0, rtW, rtH}).IsOk() && enc.SetPipeline(pso).IsOk() &&
                      enc.SetBindGroup(0u, bg).IsOk();
                 size_t bufIdx = 0u;
                 for (size_t i = 0u; ok && i < batches.Size(); ++i) {
@@ -620,22 +758,26 @@ struct TrailBatchUpload {
             ok = outRgba.TryPushBack(0u);
         }
         if (ok) {
-            ok = device.Readback(rtTex.Value(), Span<u8>(outRgba.Data(), rgbaBytes)).IsOk();
+            ok = device.Readback(rtTex, Span<u8>(outRgba.Data(), rgbaBytes)).IsOk();
         }
     }
 
     (void)device.WaitIdle();
-    for (size_t i = 0u; i < vbs.Size(); ++i) (void)device.DestroyBuffer(vbs[i]);
-    for (size_t i = 0u; i < ibs.Size(); ++i) (void)device.DestroyBuffer(ibs[i]);
+    for (size_t i = 0u; i < vbs.Size(); ++i) {
+        if (vbs[i].IsValid()) (void)device.DestroyBuffer(vbs[i]);
+    }
+    for (size_t i = 0u; i < ibs.Size(); ++i) {
+        if (ibs[i].IsValid()) (void)device.DestroyBuffer(ibs[i]);
+    }
     if (bg.IsValid()) (void)device.DestroyBindGroup(bg);
     if (rtView.IsValid()) (void)device.DestroyTextureView(rtView);
-    if (rtTex.IsOk()) (void)device.DestroyTexture(rtTex.Value());
-    if (ubo.IsOk()) (void)device.DestroyBuffer(ubo.Value());
-    if (pso.IsOk()) (void)device.DestroyRenderPipeline(pso.Value());
-    (void)device.DestroyPipelineLayout(pl.Value());
-    (void)device.DestroyBindGroupLayout(bgl.Value());
-    (void)device.DestroyShaderModule(vsMod.Value());
-    (void)device.DestroyShaderModule(psMod.Value());
+    if (rtTex.IsValid()) (void)device.DestroyTexture(rtTex);
+    if (ubo.IsValid()) (void)device.DestroyBuffer(ubo);
+    if (pso.IsValid()) (void)device.DestroyRenderPipeline(pso);
+    if (pl.IsValid()) (void)device.DestroyPipelineLayout(pl);
+    if (bgl.IsValid()) (void)device.DestroyBindGroupLayout(bgl);
+    if (vsMod.IsValid()) (void)device.DestroyShaderModule(vsMod);
+    if (psMod.IsValid()) (void)device.DestroyShaderModule(psMod);
     return ok;
 }
 
@@ -700,9 +842,11 @@ void RunCase1_V01FourNodeTrajectory(TestContext& ctx, AllocatorContext alloc) no
             NOVA_CHECK(ctx, cpuSim.NodeParticles(1u).Data()[0u].birthSeq == 1u &&
                                 NearF(cpuSim.NodeParticles(1u).Data()[0u].pos.x, 31.5f));
             NOVA_CHECK(ctx, cpuSim.NodeParticles(2u).Size() == 2u);
-            for (u32 k = 0u; k < 2u; ++k) {
+            const auto* compPage30 = compRt.TryGetCommittedPage(30u);
+            NOVA_CHECK(ctx, compPage30 != nullptr);
+            for (u32 k = 0u; compPage30 != nullptr && k < 2u; ++k) {
                 const VfxCpuParticle& sp = cpuSim.NodeParticles(2u).Data()[k];
-                const ComputeParticleRecord csp = compRt.TryGetCommittedPage(30u)->ReadParticle(k);
+                const ComputeParticleRecord csp = compPage30->ReadParticle(k);
                 NOVA_CHECK(ctx, sp.birthSeq == k && sp.birthStep == 32u);
                 NOVA_CHECK(ctx, NearF(sp.pos.x, 1.5f) && NearF(sp.pos.y, -2.9f));
                 NOVA_CHECK(ctx, NearF(sp.vel.x, 6.0f) && NearF(sp.vel.y, -6.0f));
@@ -719,10 +863,14 @@ void RunCase1_V01FourNodeTrajectory(TestContext& ctx, AllocatorContext alloc) no
         } else if (step == 33u) {
             cpuFp33 = cpuSim.ComputeStateFingerprint();
             compDigest33 = compRt.ComputeCommittedStateDigest();
+            const auto* compPage30 = compRt.TryGetCommittedPage(30u);
+            NOVA_CHECK(ctx, compPage30 != nullptr);
             NOVA_CHECK(ctx, NearF(cpuSim.NodeParticles(2u).Data()[0u].pos.x, 1.55f) &&
                                 NearF(cpuSim.NodeParticles(2u).Data()[0u].pos.y, -2.95f));
-            NOVA_CHECK(ctx, NearF(compRt.TryGetCommittedPage(30u)->ReadParticle(0u).position.x, 1.55f) &&
-                                NearF(compRt.TryGetCommittedPage(30u)->ReadParticle(0u).position.y, -2.95f));
+            if (compPage30 != nullptr) {
+                NOVA_CHECK(ctx, NearF(compPage30->ReadParticle(0u).position.x, 1.55f) &&
+                                    NearF(compPage30->ReadParticle(0u).position.y, -2.95f));
+            }
         } else if (step == 45u) {
             NOVA_CHECK(ctx, NearF(cpuSim.NodeParticles(0u).Data()[0u].rotationRad, 0.75f, 1e-4f));
             NOVA_CHECK(ctx, NearF(cpuSim.NodeParticles(0u).Data()[0u].alphaMultiplier, 1.0f, 1e-5f));
@@ -858,16 +1006,42 @@ GpuV01DrawHashes RunGpuCompactionAndDrawPipeline(TestContext& ctx, D3D12Device& 
     const nova::rhi::compute::DrawIndexedIndirectArgs poisonInd{0xDEADu, 0xDEADu, 0u, 0, 0u};
     const nova::rhi::compute::DrawIndexedIndirectArgs zeroInd{6u, 0u, 0u, 0, 0u};
 
-    NOVA_CHECK(ctx, device.WriteBuffer(simBuf, 0u, Span<const u8>(reinterpret_cast<const u8*>(&uSim), sizeof(uSim))).IsOk());
-    NOVA_CHECK(ctx, device.WriteBuffer(simDrawBuf, 0u, Span<const u8>(reinterpret_cast<const u8*>(&uSimDraw), sizeof(uSimDraw))).IsOk());
-    NOVA_CHECK(ctx, device.WriteBuffer(readBuf, 0u, Span<const u8>(readPageInit, kPageBytes)).IsOk());
-    NOVA_CHECK(ctx, device.WriteBuffer(stageBuf, 0u, Span<const u8>(stagePageInit, kPageBytes)).IsOk());
-    NOVA_CHECK(ctx, device.WriteBuffer(writeBuf, 0u, Span<const u8>(poisonPage, kPageBytes)).IsOk());
-    NOVA_CHECK(ctx, device.WriteBuffer(drawStageBuf, 0u, Span<const u8>(poisonPage, kPageBytes)).IsOk());
-    NOVA_CHECK(ctx, device.WriteBuffer(spawnBuf, 0u, Span<const u8>(spawnReqsInit, sizeof(spawnReqsInit))).IsOk());
-    NOVA_CHECK(ctx, device.WriteBuffer(indCompBuf, 0u, Span<const u8>(reinterpret_cast<const u8*>(&poisonInd), sizeof(poisonInd))).IsOk());
-    NOVA_CHECK(ctx, device.WriteBuffer(indDrawBuf, 0u, Span<const u8>(reinterpret_cast<const u8*>(&poisonInd), sizeof(poisonInd))).IsOk());
-    NOVA_CHECK(ctx, device.WriteBuffer(indZeroBuf, 0u, Span<const u8>(reinterpret_cast<const u8*>(&zeroInd), sizeof(zeroInd))).IsOk());
+    const bool coreBufsOk = simBuf.IsValid() && simDrawBuf.IsValid() && readBuf.IsValid() && stageBuf.IsValid() &&
+                            writeBuf.IsValid() && drawStageBuf.IsValid() && aliveBuf.IsValid() &&
+                            prefixBuf.IsValid() && blockBuf.IsValid() && indCompBuf.IsValid() &&
+                            indDrawBuf.IsValid() && indZeroBuf.IsValid() && spawnBuf.IsValid();
+    NOVA_CHECK(ctx, coreBufsOk);
+
+    ShaderModuleHandle vsMod{};
+    ShaderModuleHandle psMod{};
+    BindGroupLayoutHandle bgl{};
+    PipelineLayoutHandle pl{};
+    BufferHandle vb{};
+    BufferHandle ib{};
+    BufferHandle drawUbo{};
+    RenderPipelineHandle pso{};
+    TextureHandle rtInd{};
+    TextureHandle rtDir{};
+    TextureHandle rtZero{};
+    TextureViewHandle rtIndView{};
+    TextureViewHandle rtDirView{};
+    TextureViewHandle rtZeroView{};
+
+    bool computeOk = coreBufsOk;
+    if (computeOk) {
+        computeOk =
+            device.WriteBuffer(simBuf, 0u, Span<const u8>(reinterpret_cast<const u8*>(&uSim), sizeof(uSim))).IsOk() &&
+            device.WriteBuffer(simDrawBuf, 0u, Span<const u8>(reinterpret_cast<const u8*>(&uSimDraw), sizeof(uSimDraw))).IsOk() &&
+            device.WriteBuffer(readBuf, 0u, Span<const u8>(readPageInit, kPageBytes)).IsOk() &&
+            device.WriteBuffer(stageBuf, 0u, Span<const u8>(stagePageInit, kPageBytes)).IsOk() &&
+            device.WriteBuffer(writeBuf, 0u, Span<const u8>(poisonPage, kPageBytes)).IsOk() &&
+            device.WriteBuffer(drawStageBuf, 0u, Span<const u8>(poisonPage, kPageBytes)).IsOk() &&
+            device.WriteBuffer(spawnBuf, 0u, Span<const u8>(spawnReqsInit, sizeof(spawnReqsInit))).IsOk() &&
+            device.WriteBuffer(indCompBuf, 0u, Span<const u8>(reinterpret_cast<const u8*>(&poisonInd), sizeof(poisonInd))).IsOk() &&
+            device.WriteBuffer(indDrawBuf, 0u, Span<const u8>(reinterpret_cast<const u8*>(&poisonInd), sizeof(poisonInd))).IsOk() &&
+            device.WriteBuffer(indZeroBuf, 0u, Span<const u8>(reinterpret_cast<const u8*>(&zeroInd), sizeof(zeroInd))).IsOk();
+        NOVA_CHECK(ctx, computeOk);
+    }
 
     // Execute 7-pass REAL GPU pipeline in ONE command list submission (ZERO CPU involvement between passes!):
     // Pass 0: cs_age_and_mark(readBuf -> stageBuf, aliveBuf) -> GPU kills slots 1 & 3, ages slots 0 & 2!
@@ -878,91 +1052,108 @@ GpuV01DrawHashes RunGpuCompactionAndDrawPipeline(TestContext& ctx, D3D12Device& 
     // Pass 5: cs_age_and_mark(writeBuf -> drawStageBuf, aliveBuf) at step 12 -> all 4 alive!
     // Pass 6: cs_prefix_scan_local(writeBuf, aliveBuf -> prefixBuf, blockBuf) -> blockSum=4
     // Pass 7: cs_write_indirect_args(blockBuf -> indDrawBuf) -> writes (6, 4) for live ExecuteIndirect draw!
-    D3D12ComputeBinding b0[4] = {
-        {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, simBuf, 0u, 256u, 0u},
-        {D3D12ComputeBinding::Kind::RawSrv, 0u, 0u, readBuf, 0u, kPageBytes, 0u},
-        {D3D12ComputeBinding::Kind::RawUav, 0u, 0u, stageBuf, 0u, kPageBytes, 0u},
-        {D3D12ComputeBinding::Kind::StructuredUav, 1u, 0u, aliveBuf, 0u, kCap * 4u, 4u},
-    };
-    D3D12ComputeBinding b1[5] = {
-        {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, simBuf, 0u, 256u, 0u},
-        {D3D12ComputeBinding::Kind::RawSrv, 0u, 0u, stageBuf, 0u, kPageBytes, 0u},
-        {D3D12ComputeBinding::Kind::StructuredUav, 1u, 0u, aliveBuf, 0u, kCap * 4u, 4u},
-        {D3D12ComputeBinding::Kind::StructuredUav, 2u, 0u, prefixBuf, 0u, kCap * 4u, 4u},
-        {D3D12ComputeBinding::Kind::StructuredUav, 3u, 0u, blockBuf, 0u, 4u, 4u},
-    };
-    D3D12ComputeBinding b2[6] = {
-        {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, simBuf, 0u, 256u, 0u},
-        {D3D12ComputeBinding::Kind::RawSrv, 0u, 0u, stageBuf, 0u, kPageBytes, 0u},
-        {D3D12ComputeBinding::Kind::RawUav, 0u, 0u, writeBuf, 0u, kPageBytes, 0u},
-        {D3D12ComputeBinding::Kind::StructuredUav, 1u, 0u, aliveBuf, 0u, kCap * 4u, 4u},
-        {D3D12ComputeBinding::Kind::StructuredUav, 2u, 0u, prefixBuf, 0u, kCap * 4u, 4u},
-        {D3D12ComputeBinding::Kind::StructuredUav, 3u, 0u, blockBuf, 0u, 4u, 4u},
-    };
-    D3D12ComputeBinding b3[5] = {
-        {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, simBuf, 0u, 256u, 0u},
-        {D3D12ComputeBinding::Kind::RawSrv, 0u, 0u, stageBuf, 0u, kPageBytes, 0u},
-        {D3D12ComputeBinding::Kind::RawSrv, 1u, 0u, spawnBuf, 0u, sizeof(spawnReqsInit), 0u},
-        {D3D12ComputeBinding::Kind::RawUav, 0u, 0u, writeBuf, 0u, kPageBytes, 0u},
-        {D3D12ComputeBinding::Kind::StructuredUav, 3u, 0u, blockBuf, 0u, 4u, 4u},
-    };
-    D3D12ComputeBinding b4[4] = {
-        {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, simBuf, 0u, 256u, 0u},
-        {D3D12ComputeBinding::Kind::RawUav, 0u, 0u, writeBuf, 0u, kPageBytes, 0u},
-        {D3D12ComputeBinding::Kind::StructuredUav, 3u, 0u, blockBuf, 0u, 4u, 4u},
-        {D3D12ComputeBinding::Kind::StructuredUav, 5u, 0u, indCompBuf, 0u, 20u, 20u},
-    };
-    D3D12ComputeBinding b5[4] = {
-        {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, simDrawBuf, 0u, 256u, 0u},
-        {D3D12ComputeBinding::Kind::RawSrv, 0u, 0u, writeBuf, 0u, kPageBytes, 0u},
-        {D3D12ComputeBinding::Kind::RawUav, 0u, 0u, drawStageBuf, 0u, kPageBytes, 0u},
-        {D3D12ComputeBinding::Kind::StructuredUav, 1u, 0u, aliveBuf, 0u, kCap * 4u, 4u},
-    };
-    D3D12ComputeBinding b6[5] = {
-        {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, simDrawBuf, 0u, 256u, 0u},
-        {D3D12ComputeBinding::Kind::RawSrv, 0u, 0u, writeBuf, 0u, kPageBytes, 0u},
-        {D3D12ComputeBinding::Kind::StructuredUav, 1u, 0u, aliveBuf, 0u, kCap * 4u, 4u},
-        {D3D12ComputeBinding::Kind::StructuredUav, 2u, 0u, prefixBuf, 0u, kCap * 4u, 4u},
-        {D3D12ComputeBinding::Kind::StructuredUav, 3u, 0u, blockBuf, 0u, 4u, 4u},
-    };
-    D3D12ComputeBinding b7[4] = {
-        {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, simDrawBuf, 0u, 256u, 0u},
-        {D3D12ComputeBinding::Kind::RawUav, 0u, 0u, writeBuf, 0u, kPageBytes, 0u},
-        {D3D12ComputeBinding::Kind::StructuredUav, 3u, 0u, blockBuf, 0u, 4u, 4u},
-        {D3D12ComputeBinding::Kind::StructuredUav, 5u, 0u, indDrawBuf, 0u, 20u, 20u},
-    };
+    if (computeOk) {
+        D3D12ComputeBinding b0[4] = {
+            {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, simBuf, 0u, 256u, 0u},
+            {D3D12ComputeBinding::Kind::RawSrv, 0u, 0u, readBuf, 0u, kPageBytes, 0u},
+            {D3D12ComputeBinding::Kind::RawUav, 0u, 0u, stageBuf, 0u, kPageBytes, 0u},
+            {D3D12ComputeBinding::Kind::StructuredUav, 1u, 0u, aliveBuf, 0u, kCap * 4u, 4u},
+        };
+        D3D12ComputeBinding b1[5] = {
+            {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, simBuf, 0u, 256u, 0u},
+            {D3D12ComputeBinding::Kind::RawSrv, 0u, 0u, stageBuf, 0u, kPageBytes, 0u},
+            {D3D12ComputeBinding::Kind::StructuredUav, 1u, 0u, aliveBuf, 0u, kCap * 4u, 4u},
+            {D3D12ComputeBinding::Kind::StructuredUav, 2u, 0u, prefixBuf, 0u, kCap * 4u, 4u},
+            {D3D12ComputeBinding::Kind::StructuredUav, 3u, 0u, blockBuf, 0u, 4u, 4u},
+        };
+        D3D12ComputeBinding b2[6] = {
+            {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, simBuf, 0u, 256u, 0u},
+            {D3D12ComputeBinding::Kind::RawSrv, 0u, 0u, stageBuf, 0u, kPageBytes, 0u},
+            {D3D12ComputeBinding::Kind::RawUav, 0u, 0u, writeBuf, 0u, kPageBytes, 0u},
+            {D3D12ComputeBinding::Kind::StructuredUav, 1u, 0u, aliveBuf, 0u, kCap * 4u, 4u},
+            {D3D12ComputeBinding::Kind::StructuredUav, 2u, 0u, prefixBuf, 0u, kCap * 4u, 4u},
+            {D3D12ComputeBinding::Kind::StructuredUav, 3u, 0u, blockBuf, 0u, 4u, 4u},
+        };
+        D3D12ComputeBinding b3[5] = {
+            {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, simBuf, 0u, 256u, 0u},
+            {D3D12ComputeBinding::Kind::RawSrv, 0u, 0u, stageBuf, 0u, kPageBytes, 0u},
+            {D3D12ComputeBinding::Kind::RawSrv, 1u, 0u, spawnBuf, 0u, sizeof(spawnReqsInit), 0u},
+            {D3D12ComputeBinding::Kind::RawUav, 0u, 0u, writeBuf, 0u, kPageBytes, 0u},
+            {D3D12ComputeBinding::Kind::StructuredUav, 3u, 0u, blockBuf, 0u, 4u, 4u},
+        };
+        D3D12ComputeBinding b4[4] = {
+            {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, simBuf, 0u, 256u, 0u},
+            {D3D12ComputeBinding::Kind::RawUav, 0u, 0u, writeBuf, 0u, kPageBytes, 0u},
+            {D3D12ComputeBinding::Kind::StructuredUav, 3u, 0u, blockBuf, 0u, 4u, 4u},
+            {D3D12ComputeBinding::Kind::StructuredUav, 5u, 0u, indCompBuf, 0u, 20u, 20u},
+        };
+        D3D12ComputeBinding b5[4] = {
+            {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, simDrawBuf, 0u, 256u, 0u},
+            {D3D12ComputeBinding::Kind::RawSrv, 0u, 0u, writeBuf, 0u, kPageBytes, 0u},
+            {D3D12ComputeBinding::Kind::RawUav, 0u, 0u, drawStageBuf, 0u, kPageBytes, 0u},
+            {D3D12ComputeBinding::Kind::StructuredUav, 1u, 0u, aliveBuf, 0u, kCap * 4u, 4u},
+        };
+        D3D12ComputeBinding b6[5] = {
+            {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, simDrawBuf, 0u, 256u, 0u},
+            {D3D12ComputeBinding::Kind::RawSrv, 0u, 0u, writeBuf, 0u, kPageBytes, 0u},
+            {D3D12ComputeBinding::Kind::StructuredUav, 1u, 0u, aliveBuf, 0u, kCap * 4u, 4u},
+            {D3D12ComputeBinding::Kind::StructuredUav, 2u, 0u, prefixBuf, 0u, kCap * 4u, 4u},
+            {D3D12ComputeBinding::Kind::StructuredUav, 3u, 0u, blockBuf, 0u, 4u, 4u},
+        };
+        D3D12ComputeBinding b7[4] = {
+            {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, simDrawBuf, 0u, 256u, 0u},
+            {D3D12ComputeBinding::Kind::RawUav, 0u, 0u, writeBuf, 0u, kPageBytes, 0u},
+            {D3D12ComputeBinding::Kind::StructuredUav, 3u, 0u, blockBuf, 0u, 4u, 4u},
+            {D3D12ComputeBinding::Kind::StructuredUav, 5u, 0u, indDrawBuf, 0u, 20u, 20u},
+        };
 
-    D3D12ComputePassDesc passes[8]{};
-    passes[0] = {dxil.csAgeMark.AsSpan(), Span<const D3D12ComputeBinding>(b0, 4u), 1u, 1u, 1u, true};
-    passes[1] = {dxil.csPrefixScan.AsSpan(), Span<const D3D12ComputeBinding>(b1, 5u), 1u, 1u, 1u, true};
-    passes[2] = {dxil.csStableCompact.AsSpan(), Span<const D3D12ComputeBinding>(b2, 6u), 1u, 1u, 1u, true};
-    passes[3] = {dxil.csNormalEmit.AsSpan(), Span<const D3D12ComputeBinding>(b3, 5u), 1u, 1u, 1u, true};
-    passes[4] = {dxil.csWriteIndirect.AsSpan(), Span<const D3D12ComputeBinding>(b4, 4u), 1u, 1u, 1u, true};
-    passes[5] = {dxil.csAgeMark.AsSpan(), Span<const D3D12ComputeBinding>(b5, 4u), 1u, 1u, 1u, true};
-    passes[6] = {dxil.csPrefixScan.AsSpan(), Span<const D3D12ComputeBinding>(b6, 5u), 1u, 1u, 1u, true};
-    passes[7] = {dxil.csWriteIndirect.AsSpan(), Span<const D3D12ComputeBinding>(b7, 4u), 1u, 1u, 1u, true};
+        D3D12ComputePassDesc passes[8]{};
+        passes[0] = {dxil.csAgeMark.AsSpan(), Span<const D3D12ComputeBinding>(b0, 4u), 1u, 1u, 1u, true};
+        passes[1] = {dxil.csPrefixScan.AsSpan(), Span<const D3D12ComputeBinding>(b1, 5u), 1u, 1u, 1u, true};
+        passes[2] = {dxil.csStableCompact.AsSpan(), Span<const D3D12ComputeBinding>(b2, 6u), 1u, 1u, 1u, true};
+        passes[3] = {dxil.csNormalEmit.AsSpan(), Span<const D3D12ComputeBinding>(b3, 5u), 1u, 1u, 1u, true};
+        passes[4] = {dxil.csWriteIndirect.AsSpan(), Span<const D3D12ComputeBinding>(b4, 4u), 1u, 1u, 1u, true};
+        passes[5] = {dxil.csAgeMark.AsSpan(), Span<const D3D12ComputeBinding>(b5, 4u), 1u, 1u, 1u, true};
+        passes[6] = {dxil.csPrefixScan.AsSpan(), Span<const D3D12ComputeBinding>(b6, 5u), 1u, 1u, 1u, true};
+        passes[7] = {dxil.csWriteIndirect.AsSpan(), Span<const D3D12ComputeBinding>(b7, 4u), 1u, 1u, 1u, true};
 
-    NOVA_CHECK(ctx, device.ExecuteComputePasses(Span<const D3D12ComputePassDesc>(passes, 8u)).IsOk());
+        computeOk = device.ExecuteComputePasses(Span<const D3D12ComputePassDesc>(passes, 8u)).IsOk();
+        NOVA_CHECK(ctx, computeOk);
+    }
 
     // ---- 2B: Immediately consume GPU-computed writeBuf (t0 RawSrv) + indDrawBuf via ExecuteIndirect! ----
     // (Done BEFORE any CPU readback of writeBuf to prove draw consumes GPU-resident VRAM directly!)
-    ShaderModuleDesc vsDesc{StringView("vfxParticleVs"), ShaderStage::Vertex, StringView("vfxParticleVs"),
-                            dxil.vsParticle.AsView()};
-    ShaderModuleDesc psDesc{StringView("vfxParticlePs"), ShaderStage::Fragment, StringView("vfxParticlePs"),
-                            dxil.psParticle.AsView()};
-    auto vsMod = device.CreateShaderModule(vsDesc);
-    auto psMod = device.CreateShaderModule(psDesc);
-    NOVA_CHECK(ctx, vsMod.IsOk() && psMod.IsOk());
+    bool gfxOk = computeOk;
+    if (gfxOk) {
+        const ShaderModuleDesc vsDesc{StringView("vfxParticleVs"), ShaderStage::Vertex, StringView("vfxParticleVs"),
+                                      dxil.vsParticle.AsView()};
+        const ShaderModuleDesc psDesc{StringView("vfxParticlePs"), ShaderStage::Fragment, StringView("vfxParticlePs"),
+                                      dxil.psParticle.AsView()};
+        auto vsRes = device.CreateShaderModule(vsDesc);
+        auto psRes = device.CreateShaderModule(psDesc);
+        if (vsRes.IsOk()) vsMod = vsRes.Value();
+        if (psRes.IsOk()) psMod = psRes.Value();
+        gfxOk = vsMod.IsValid() && psMod.IsValid();
+        NOVA_CHECK(ctx, gfxOk);
+    }
 
-    const BindingLayoutEntry gfxEntries[2] = {
-        {0u, BindingType::UniformBuffer, ShaderStage::Vertex, 1u},
-        {1u, BindingType::ReadOnlyStorageBuffer, ShaderStage::Vertex, 1u},
-    };
-    auto bgl = device.CreateBindGroupLayout({"v01_gfx_bgl", 0u, Span<const BindingLayoutEntry>(gfxEntries, 2u)});
-    NOVA_CHECK(ctx, bgl.IsOk());
-    const BindGroupLayoutHandle bglArr[1] = {bgl.Value()};
-    auto pl = device.CreatePipelineLayout({"v01_gfx_pl", Span<const BindGroupLayoutHandle>(bglArr, 1u)});
-    NOVA_CHECK(ctx, pl.IsOk());
+    if (gfxOk) {
+        const BindingLayoutEntry gfxEntries[2] = {
+            {0u, BindingType::UniformBuffer, ShaderStage::Vertex, 1u},
+            {1u, BindingType::ReadOnlyStorageBuffer, ShaderStage::Vertex, 1u},
+        };
+        auto bglRes = device.CreateBindGroupLayout({"v01_gfx_bgl", 0u, Span<const BindingLayoutEntry>(gfxEntries, 2u)});
+        if (bglRes.IsOk()) bgl = bglRes.Value();
+        gfxOk = bgl.IsValid();
+        NOVA_CHECK(ctx, gfxOk);
+    }
+    if (gfxOk) {
+        const BindGroupLayoutHandle bglArr[1] = {bgl};
+        auto plRes = device.CreatePipelineLayout({"v01_gfx_pl", Span<const BindGroupLayoutHandle>(bglArr, 1u)});
+        if (plRes.IsOk()) pl = plRes.Value();
+        gfxOk = pl.IsValid();
+        NOVA_CHECK(ctx, gfxOk);
+    }
 
     struct QuadVert {
         float x;
@@ -970,153 +1161,177 @@ GpuV01DrawHashes RunGpuCompactionAndDrawPipeline(TestContext& ctx, D3D12Device& 
     };
     const QuadVert quadVerts[4] = {{-0.5f, -0.5f}, {0.5f, -0.5f}, {-0.5f, 0.5f}, {0.5f, 0.5f}};
     const u16 quadIdx[6] = {0u, 1u, 2u, 2u, 1u, 3u};
-    auto vbRes = device.CreateBuffer({"v01_qvb", BufferUsage::Vertex | BufferUsage::CopyDst, MemoryType::CPUToGPU,
-                                      sizeof(quadVerts)});
-    auto ibRes = device.CreateBuffer({"v01_qib", BufferUsage::Index | BufferUsage::CopyDst, MemoryType::CPUToGPU,
-                                      sizeof(quadIdx)});
-    auto drawUboRes = device.CreateBuffer({"v01_draw_ubo", BufferUsage::Uniform | BufferUsage::CopyDst,
-                                           MemoryType::CPUToGPU, 256u});
-    NOVA_CHECK(ctx, vbRes.IsOk() && ibRes.IsOk() && drawUboRes.IsOk());
-
-    const VfxDrawParamsGpu drawParams{0.0f, 0.0f, 256.0f, 256.0f, kCap, 0u, 0u, 0u};
-    NOVA_CHECK(ctx, device.WriteBuffer(vbRes.Value(), 0u,
-                                       Span<const u8>(reinterpret_cast<const u8*>(quadVerts), sizeof(quadVerts)))
-                        .IsOk());
-    NOVA_CHECK(ctx, device.WriteBuffer(ibRes.Value(), 0u,
-                                       Span<const u8>(reinterpret_cast<const u8*>(quadIdx), sizeof(quadIdx)))
-                        .IsOk());
-    NOVA_CHECK(ctx, device.WriteBuffer(drawUboRes.Value(), 0u,
-                                       Span<const u8>(reinterpret_cast<const u8*>(&drawParams), sizeof(drawParams)))
-                        .IsOk());
-
-    const VertexBufferLayout vbLayout{0u, sizeof(QuadVert), false};
-    const VertexAttribute vAttr{0u, 0u, VertexFormat::Float32x2, 0u};
-    const ColorTargetState ct{Format::RGBA8Unorm};
-    RenderPipelineDesc rpDesc{};
-    rpDesc.label = StringView("v01_particle_pso");
-    rpDesc.layout = pl.Value();
-    rpDesc.vertexShader = vsMod.Value();
-    rpDesc.fragmentShader = psMod.Value();
-    rpDesc.vertexLayout = {Span<const VertexBufferLayout>(&vbLayout, 1u), Span<const VertexAttribute>(&vAttr, 1u)};
-    rpDesc.primitive.cullMode = CullMode::None;
-    rpDesc.colorTargets = Span<const ColorTargetState>(&ct, 1u);
-    auto psoRes = device.CreateRenderPipeline(rpDesc);
-    NOVA_CHECK(ctx, psoRes.IsOk());
-
-    TextureDesc rtDesc{};
-    rtDesc.format = Format::RGBA8Unorm;
-    rtDesc.extent = {256u, 256u, 1u};
-    rtDesc.mipLevels = 1u;
-    rtDesc.usage = TextureUsage::ColorAttachment | TextureUsage::CopySrc;
-    auto rtInd = device.CreateTexture(rtDesc);
-    auto rtDir = device.CreateTexture(rtDesc);
-    auto rtZero = device.CreateTexture(rtDesc);
-    NOVA_CHECK(ctx, rtInd.IsOk() && rtDir.IsOk() && rtZero.IsOk());
-    auto rtIndView = device.CreateTextureView(rtInd.Value(), {});
-    auto rtDirView = device.CreateTextureView(rtDir.Value(), {});
-    auto rtZeroView = device.CreateTextureView(rtZero.Value(), {});
-    NOVA_CHECK(ctx, rtIndView.IsOk() && rtDirView.IsOk() && rtZeroView.IsOk());
-
-    D3D12ComputeBinding gfxBindings[2] = {
-        {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, drawUboRes.Value(), 0u, 256u, 0u},
-        {D3D12ComputeBinding::Kind::RawSrv, 1u, 0u, writeBuf, 0u, kPageBytes, 0u},
-    };
-
-    D3D12IndirectDrawDesc drawIndirect{};
-    drawIndirect.pipeline = psoRes.Value();
-    drawIndirect.colorTarget = rtIndView.Value();
-    drawIndirect.targetWidth = 256u;
-    drawIndirect.targetHeight = 256u;
-    drawIndirect.vertexBuffer = vbRes.Value();
-    drawIndirect.vertexStride = sizeof(QuadVert);
-    drawIndirect.indexBuffer = ibRes.Value();
-    drawIndirect.indexFormat = IndexFormat::Uint16;
-    drawIndirect.indirectBuffer = indDrawBuf;
-    drawIndirect.indirectOffset = 0u;
-    drawIndirect.graphicsBindings = Span<const D3D12ComputeBinding>(gfxBindings, 2u);
-    drawIndirect.useDirectDrawInstead = false;
-
-    D3D12IndirectDrawDesc drawDirect = drawIndirect;
-    drawDirect.colorTarget = rtDirView.Value();
-    drawDirect.useDirectDrawInstead = true;
-    drawDirect.directIndexCount = 6u;
-    drawDirect.directInstanceCount = 4u;
-
-    D3D12IndirectDrawDesc drawZero = drawIndirect;
-    drawZero.colorTarget = rtZeroView.Value();
-    drawZero.indirectBuffer = indZeroBuf;
-    drawZero.useDirectDrawInstead = false;
-
-    NOVA_CHECK(ctx, device.ExecuteSingleIndirectOrDirectDraw(drawIndirect).IsOk());
-    NOVA_CHECK(ctx, device.ExecuteSingleIndirectOrDirectDraw(drawDirect).IsOk());
-    NOVA_CHECK(ctx, device.ExecuteSingleIndirectOrDirectDraw(drawZero).IsOk());
-
-    // Now read back GPU compute buffers AND GPU rendered pixels and verify every invariant!
-    u8 gpuWrite[kPageBytes]{};
-    nova::rhi::compute::DrawIndexedIndirectArgs gpuIndComp{};
-    nova::rhi::compute::DrawIndexedIndirectArgs gpuIndDraw{};
-    NOVA_CHECK(ctx, device.ReadbackBuffer(writeBuf, 0u, Span<u8>(gpuWrite, kPageBytes)).IsOk());
-    NOVA_CHECK(ctx, device.ReadbackBuffer(indCompBuf, 0u, Span<u8>(reinterpret_cast<u8*>(&gpuIndComp), 20u)).IsOk());
-    NOVA_CHECK(ctx, device.ReadbackBuffer(indDrawBuf, 0u, Span<u8>(reinterpret_cast<u8*>(&gpuIndDraw), 20u)).IsOk());
-
-    // Verify GPU compute compaction results:
-    // alive=4, nextBirthSeq=6, dropped=1, birthSeq=[0,2,4,5], GPU-aged pos0=(33,64), pos1=(96,129), new birthStep=11!
-    NOVA_CHECK(ctx, ReadU32(gpuWrite, 0u) == 4u && ReadU32(gpuWrite, 8u) == 6u && ReadU32(gpuWrite, 16u) == 1u);
-    NOVA_CHECK(ctx, ReadU32(gpuWrite, kBirthSeqOff + 0u) == 0u && ReadU32(gpuWrite, kBirthSeqOff + 8u) == 2u &&
-                        ReadU32(gpuWrite, kBirthSeqOff + 16u) == 4u && ReadU32(gpuWrite, kBirthSeqOff + 24u) == 5u);
-    NOVA_CHECK(ctx, ReadU32(gpuWrite, kBirthStepOff + 16u) == 11u && ReadU32(gpuWrite, kBirthStepOff + 24u) == 11u);
-    NOVA_CHECK(ctx, NearF(ReadF32(gpuWrite, 64u + 0u), 33.0f) && NearF(ReadF32(gpuWrite, 64u + 4u), 64.0f));
-    NOVA_CHECK(ctx, NearF(ReadF32(gpuWrite, 64u + 8u), 96.0f) && NearF(ReadF32(gpuWrite, 64u + 12u), 129.0f));
-    NOVA_CHECK(ctx, gpuIndComp.indexCount == 6u && gpuIndComp.instanceCount == 2u);
-    NOVA_CHECK(ctx, gpuIndDraw.indexCount == 6u && gpuIndDraw.instanceCount == 4u);
-
-    static constexpr size_t kRgbaBytes = 256u * 256u * 4u;
-    Array<u8> pxInd(alloc);
-    Array<u8> pxDir(alloc);
-    Array<u8> pxZero(alloc);
-    NOVA_CHECK(ctx, pxInd.Reserve(kRgbaBytes) && pxDir.Reserve(kRgbaBytes) && pxZero.Reserve(kRgbaBytes));
-    for (size_t i = 0u; i < kRgbaBytes; ++i) {
-        (void)pxInd.TryPushBack(0u);
-        (void)pxDir.TryPushBack(0u);
-        (void)pxZero.TryPushBack(0u);
+    if (gfxOk) {
+        auto vbRes = device.CreateBuffer({"v01_qvb", BufferUsage::Vertex | BufferUsage::CopyDst, MemoryType::CPUToGPU,
+                                          sizeof(quadVerts)});
+        auto ibRes = device.CreateBuffer({"v01_qib", BufferUsage::Index | BufferUsage::CopyDst, MemoryType::CPUToGPU,
+                                          sizeof(quadIdx)});
+        auto drawUboRes = device.CreateBuffer({"v01_draw_ubo", BufferUsage::Uniform | BufferUsage::CopyDst,
+                                               MemoryType::CPUToGPU, 256u});
+        if (vbRes.IsOk()) vb = vbRes.Value();
+        if (ibRes.IsOk()) ib = ibRes.Value();
+        if (drawUboRes.IsOk()) drawUbo = drawUboRes.Value();
+        gfxOk = vb.IsValid() && ib.IsValid() && drawUbo.IsValid();
+        NOVA_CHECK(ctx, gfxOk);
     }
-    NOVA_CHECK(ctx, device.Readback(rtInd.Value(), Span<u8>(pxInd.Data(), kRgbaBytes)).IsOk());
-    NOVA_CHECK(ctx, device.Readback(rtDir.Value(), Span<u8>(pxDir.Data(), kRgbaBytes)).IsOk());
-    NOVA_CHECK(ctx, device.Readback(rtZero.Value(), Span<u8>(pxZero.Data(), kRgbaBytes)).IsOk());
 
-    // Exact Direct vs Single ExecuteIndirect pixel parity!
-    NOVA_CHECK(ctx, memcmp(pxInd.Data(), pxDir.Data(), kRgbaBytes) == 0);
-    hashes.indirectHash = Hash64(pxInd.Data(), kRgbaBytes, 0u);
-    hashes.directHash = Hash64(pxDir.Data(), kRgbaBytes, 0u);
-    hashes.litPixels = CountLitPixels(pxInd.Data(), 256u, 256u, 0u, 0u, 256u, 256u);
-    NOVA_CHECK(ctx, hashes.indirectHash == hashes.directHash && hashes.indirectHash != 0u);
+    if (gfxOk) {
+        const VfxDrawParamsGpu drawParams{0.0f, 0.0f, 256.0f, 256.0f, kCap, 0u, 0u, 0u};
+        gfxOk =
+            device.WriteBuffer(vb, 0u, Span<const u8>(reinterpret_cast<const u8*>(quadVerts), sizeof(quadVerts))).IsOk() &&
+            device.WriteBuffer(ib, 0u, Span<const u8>(reinterpret_cast<const u8*>(quadIdx), sizeof(quadIdx))).IsOk() &&
+            device.WriteBuffer(drawUbo, 0u, Span<const u8>(reinterpret_cast<const u8*>(&drawParams), sizeof(drawParams))).IsOk();
+        NOVA_CHECK(ctx, gfxOk);
+    }
 
-    // Check each of the 4 GPU-evaluated particle centers rendered in pxInd:
-    // Slot 0 (birthSeq 0, Red 0xFF2020FF) @ (33, 64)
-    // Slot 1 (birthSeq 2, Green 0xFF20FF20) @ (96, 129)
-    // Slot 2 (birthSeq 4, Blue 0xFFFF4020) @ (160, 128)
-    // Slot 3 (birthSeq 5, Cyan 0xFFFFFF20) @ (208, 192)
-    // Dead slot 1 old position (96, 64) MUST be black (0,0,0,255) — proving GPU compaction removed it!
-    auto checkPx = [&](u32 x, u32 y, u8 r, u8 g, u8 b) {
-        const size_t off = (static_cast<size_t>(y) * 256u + x) * 4u;
-        NOVA_CHECK(ctx, pxInd[off + 0u] == r && pxInd[off + 1u] == g && pxInd[off + 2u] == b);
-    };
-    checkPx(33u, 64u, 255u, 32u, 32u);
-    checkPx(96u, 129u, 32u, 255u, 32u);
-    checkPx(160u, 128u, 32u, 64u, 255u);
-    checkPx(208u, 192u, 32u, 255u, 255u);
-    checkPx(96u, 64u, 0u, 0u, 0u); // Dead particle 1 MUST NOT be drawn!
-    // Negative control: zero-instance indirect buffer MUST produce 0 lit pixels!
-    NOVA_CHECK(ctx, CountLitPixels(pxZero.Data(), 256u, 256u, 0u, 0u, 256u, 256u) == 0u);
+    if (gfxOk) {
+        const VertexBufferLayout vbLayout{0u, sizeof(QuadVert), false};
+        const VertexAttribute vAttr{0u, 0u, VertexFormat::Float32x2, 0u};
+        const ColorTargetState ct{Format::RGBA8Unorm};
+        RenderPipelineDesc rpDesc{};
+        rpDesc.label = StringView("v01_particle_pso");
+        rpDesc.layout = pl;
+        rpDesc.vertexShader = vsMod;
+        rpDesc.fragmentShader = psMod;
+        rpDesc.vertexLayout = {Span<const VertexBufferLayout>(&vbLayout, 1u), Span<const VertexAttribute>(&vAttr, 1u)};
+        rpDesc.primitive.cullMode = CullMode::None;
+        rpDesc.colorTargets = Span<const ColorTargetState>(&ct, 1u);
+        auto psoRes = device.CreateRenderPipeline(rpDesc);
+        if (psoRes.IsOk()) pso = psoRes.Value();
+        gfxOk = pso.IsValid();
+        NOVA_CHECK(ctx, gfxOk);
+    }
 
-    if (saveCaptures && captureDir && captureDir[0]) {
-        NOVA_CHECK(ctx, SaveRgba8Png(alloc, captureDir, "d3d12_v01_gpu_indirect.png", 256u, 256u, pxInd.Data()));
-        NOVA_CHECK(ctx, SaveRgba8Png(alloc, captureDir, "d3d12_v01_gpu_direct.png", 256u, 256u, pxDir.Data()));
-        NOVA_CHECK(ctx, SaveRgba8Png(alloc, captureDir, "d3d12_v01_gpu_zero_indirect.png", 256u, 256u, pxZero.Data()));
+    if (gfxOk) {
+        TextureDesc rtDesc{};
+        rtDesc.format = Format::RGBA8Unorm;
+        rtDesc.extent = {256u, 256u, 1u};
+        rtDesc.mipLevels = 1u;
+        rtDesc.usage = TextureUsage::ColorAttachment | TextureUsage::CopySrc;
+        auto rtIndRes = device.CreateTexture(rtDesc);
+        auto rtDirRes = device.CreateTexture(rtDesc);
+        auto rtZeroRes = device.CreateTexture(rtDesc);
+        if (rtIndRes.IsOk()) rtInd = rtIndRes.Value();
+        if (rtDirRes.IsOk()) rtDir = rtDirRes.Value();
+        if (rtZeroRes.IsOk()) rtZero = rtZeroRes.Value();
+        gfxOk = rtInd.IsValid() && rtDir.IsValid() && rtZero.IsValid();
+        NOVA_CHECK(ctx, gfxOk);
+    }
+    if (gfxOk) {
+        auto rtIndViewRes = device.CreateTextureView(rtInd, {});
+        auto rtDirViewRes = device.CreateTextureView(rtDir, {});
+        auto rtZeroViewRes = device.CreateTextureView(rtZero, {});
+        if (rtIndViewRes.IsOk()) rtIndView = rtIndViewRes.Value();
+        if (rtDirViewRes.IsOk()) rtDirView = rtDirViewRes.Value();
+        if (rtZeroViewRes.IsOk()) rtZeroView = rtZeroViewRes.Value();
+        gfxOk = rtIndView.IsValid() && rtDirView.IsValid() && rtZeroView.IsValid();
+        NOVA_CHECK(ctx, gfxOk);
+    }
+
+    if (gfxOk) {
+        D3D12ComputeBinding gfxBindings[2] = {
+            {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, drawUbo, 0u, 256u, 0u},
+            {D3D12ComputeBinding::Kind::RawSrv, 1u, 0u, writeBuf, 0u, kPageBytes, 0u},
+        };
+
+        D3D12IndirectDrawDesc drawIndirect{};
+        drawIndirect.pipeline = pso;
+        drawIndirect.colorTarget = rtIndView;
+        drawIndirect.targetWidth = 256u;
+        drawIndirect.targetHeight = 256u;
+        drawIndirect.vertexBuffer = vb;
+        drawIndirect.vertexStride = sizeof(QuadVert);
+        drawIndirect.indexBuffer = ib;
+        drawIndirect.indexFormat = IndexFormat::Uint16;
+        drawIndirect.indirectBuffer = indDrawBuf;
+        drawIndirect.indirectOffset = 0u;
+        drawIndirect.graphicsBindings = Span<const D3D12ComputeBinding>(gfxBindings, 2u);
+        drawIndirect.useDirectDrawInstead = false;
+
+        D3D12IndirectDrawDesc drawDirect = drawIndirect;
+        drawDirect.colorTarget = rtDirView;
+        drawDirect.useDirectDrawInstead = true;
+        drawDirect.directIndexCount = 6u;
+        drawDirect.directInstanceCount = 4u;
+
+        D3D12IndirectDrawDesc drawZero = drawIndirect;
+        drawZero.colorTarget = rtZeroView;
+        drawZero.indirectBuffer = indZeroBuf;
+        drawZero.useDirectDrawInstead = false;
+
+        NOVA_CHECK(ctx, device.ExecuteSingleIndirectOrDirectDraw(drawIndirect).IsOk());
+        NOVA_CHECK(ctx, device.ExecuteSingleIndirectOrDirectDraw(drawDirect).IsOk());
+        NOVA_CHECK(ctx, device.ExecuteSingleIndirectOrDirectDraw(drawZero).IsOk());
+
+        // Now read back GPU compute buffers AND GPU rendered pixels and verify every invariant!
+        u8 gpuWrite[kPageBytes]{};
+        nova::rhi::compute::DrawIndexedIndirectArgs gpuIndComp{};
+        nova::rhi::compute::DrawIndexedIndirectArgs gpuIndDraw{};
+        NOVA_CHECK(ctx, device.ReadbackBuffer(writeBuf, 0u, Span<u8>(gpuWrite, kPageBytes)).IsOk());
+        NOVA_CHECK(ctx, device.ReadbackBuffer(indCompBuf, 0u, Span<u8>(reinterpret_cast<u8*>(&gpuIndComp), 20u)).IsOk());
+        NOVA_CHECK(ctx, device.ReadbackBuffer(indDrawBuf, 0u, Span<u8>(reinterpret_cast<u8*>(&gpuIndDraw), 20u)).IsOk());
+
+        // Verify GPU compute compaction results:
+        // alive=4, nextBirthSeq=6, dropped=1, birthSeq=[0,2,4,5], GPU-aged pos0=(33,64), pos1=(96,129), new birthStep=11!
+        NOVA_CHECK(ctx, ReadU32(gpuWrite, 0u) == 4u && ReadU32(gpuWrite, 8u) == 6u && ReadU32(gpuWrite, 16u) == 1u);
+        NOVA_CHECK(ctx, ReadU32(gpuWrite, kBirthSeqOff + 0u) == 0u && ReadU32(gpuWrite, kBirthSeqOff + 8u) == 2u &&
+                            ReadU32(gpuWrite, kBirthSeqOff + 16u) == 4u && ReadU32(gpuWrite, kBirthSeqOff + 24u) == 5u);
+        NOVA_CHECK(ctx, ReadU32(gpuWrite, kBirthStepOff + 16u) == 11u && ReadU32(gpuWrite, kBirthStepOff + 24u) == 11u);
+        NOVA_CHECK(ctx, NearF(ReadF32(gpuWrite, 64u + 0u), 33.0f) && NearF(ReadF32(gpuWrite, 64u + 4u), 64.0f));
+        NOVA_CHECK(ctx, NearF(ReadF32(gpuWrite, 64u + 8u), 96.0f) && NearF(ReadF32(gpuWrite, 64u + 12u), 129.0f));
+        NOVA_CHECK(ctx, gpuIndComp.indexCount == 6u && gpuIndComp.instanceCount == 2u);
+        NOVA_CHECK(ctx, gpuIndDraw.indexCount == 6u && gpuIndDraw.instanceCount == 4u);
+
+        static constexpr size_t kRgbaBytes = 256u * 256u * 4u;
+        Array<u8> pxInd(alloc);
+        Array<u8> pxDir(alloc);
+        Array<u8> pxZero(alloc);
+        bool pxAllocOk = pxInd.Reserve(kRgbaBytes) && pxDir.Reserve(kRgbaBytes) && pxZero.Reserve(kRgbaBytes);
+        for (size_t i = 0u; pxAllocOk && i < kRgbaBytes; ++i) {
+            pxAllocOk = pxInd.TryPushBack(0u) && pxDir.TryPushBack(0u) && pxZero.TryPushBack(0u);
+        }
+        NOVA_CHECK(ctx, pxAllocOk && pxInd.Size() == kRgbaBytes && pxDir.Size() == kRgbaBytes &&
+                            pxZero.Size() == kRgbaBytes);
+        if (pxAllocOk) {
+            NOVA_CHECK(ctx, device.Readback(rtInd, Span<u8>(pxInd.Data(), kRgbaBytes)).IsOk());
+            NOVA_CHECK(ctx, device.Readback(rtDir, Span<u8>(pxDir.Data(), kRgbaBytes)).IsOk());
+            NOVA_CHECK(ctx, device.Readback(rtZero, Span<u8>(pxZero.Data(), kRgbaBytes)).IsOk());
+
+            // Exact Direct vs Single ExecuteIndirect pixel parity!
+            NOVA_CHECK(ctx, memcmp(pxInd.Data(), pxDir.Data(), kRgbaBytes) == 0);
+            hashes.indirectHash = Hash64(pxInd.Data(), kRgbaBytes, 0u);
+            hashes.directHash = Hash64(pxDir.Data(), kRgbaBytes, 0u);
+            hashes.litPixels = CountLitPixels(pxInd.Data(), 256u, 256u, 0u, 0u, 256u, 256u);
+            NOVA_CHECK(ctx, hashes.indirectHash == hashes.directHash && hashes.indirectHash != 0u);
+
+            // Check each of the 4 GPU-evaluated particle centers rendered in pxInd:
+            // Slot 0 (birthSeq 0, Red 0xFF2020FF) @ (33, 64)
+            // Slot 1 (birthSeq 2, Green 0xFF20FF20) @ (96, 129)
+            // Slot 2 (birthSeq 4, Blue 0xFFFF4020) @ (160, 128)
+            // Slot 3 (birthSeq 5, Cyan 0xFFFFFF20) @ (208, 192)
+            // Dead slot 1 old position (96, 64) MUST be black (0,0,0,255) — proving GPU compaction removed it!
+            auto checkPx = [&](u32 x, u32 y, u8 r, u8 g, u8 b) {
+                const size_t off = (static_cast<size_t>(y) * 256u + x) * 4u;
+                NOVA_CHECK(ctx, pxInd[off + 0u] == r && pxInd[off + 1u] == g && pxInd[off + 2u] == b);
+            };
+            checkPx(33u, 64u, 255u, 32u, 32u);
+            checkPx(96u, 129u, 32u, 255u, 32u);
+            checkPx(160u, 128u, 32u, 64u, 255u);
+            checkPx(208u, 192u, 32u, 255u, 255u);
+            checkPx(96u, 64u, 0u, 0u, 0u); // Dead particle 1 MUST NOT be drawn!
+            // Negative control: zero-instance indirect buffer MUST produce 0 lit pixels!
+            NOVA_CHECK(ctx, CountLitPixels(pxZero.Data(), 256u, 256u, 0u, 0u, 256u, 256u) == 0u);
+
+            if (saveCaptures && captureDir && captureDir[0]) {
+                NOVA_CHECK(ctx, SaveRgba8Png(alloc, captureDir, "d3d12_v01_gpu_indirect.png", 256u, 256u, pxInd.Data()));
+                NOVA_CHECK(ctx, SaveRgba8Png(alloc, captureDir, "d3d12_v01_gpu_direct.png", 256u, 256u, pxDir.Data()));
+                NOVA_CHECK(ctx, SaveRgba8Png(alloc, captureDir, "d3d12_v01_gpu_zero_indirect.png", 256u, 256u, pxZero.Data()));
+            }
+        }
     }
 
     // ---- 2C: Live GPU step-31->32 smoke death/drop + step-32->33 spark GPU integration ----
-    {
+    if (coreBufsOk) {
         // Node 20 (cap=1): birthSeq=0 at step 31 (1.5, -2.9), birthStep=2, expireDelta=30 -> dies at step 32!
         // Burst 2 requests 2 spawns -> GPU accepts birthSeq=1 at (31.5, 0), drops 1!
         static constexpr u32 kCap1 = 1u;
@@ -1175,108 +1390,113 @@ GpuV01DrawHashes RunGpuCompactionAndDrawPipeline(TestContext& ctx, D3D12Device& 
         const BufferHandle r30Buf = makeBuf("n30_r", BufferUsage::Storage, 256u);
         const BufferHandle s30Buf = makeBuf("n30_s", BufferUsage::Storage, 256u);
 
-        NOVA_CHECK(ctx, device.WriteBuffer(u20Buf, 0u, Span<const u8>(reinterpret_cast<const u8*>(&u20), sizeof(u20))).IsOk());
-        NOVA_CHECK(ctx, device.WriteBuffer(r20Buf, 0u, Span<const u8>(n20Read, kPage1)).IsOk());
-        NOVA_CHECK(ctx, device.WriteBuffer(s20Buf, 0u, Span<const u8>(n20Stage, kPage1)).IsOk());
-        NOVA_CHECK(ctx, device.WriteBuffer(sp20Buf, 0u, Span<const u8>(n20Spawns, sizeof(n20Spawns))).IsOk());
-        NOVA_CHECK(ctx, device.WriteBuffer(u30Buf, 0u, Span<const u8>(reinterpret_cast<const u8*>(&u30), sizeof(u30))).IsOk());
-        NOVA_CHECK(ctx, device.WriteBuffer(r30Buf, 0u, Span<const u8>(n30Read, kPage2)).IsOk());
-        NOVA_CHECK(ctx, device.WriteBuffer(s30Buf, 0u, Span<const u8>(n30Stage, kPage2)).IsOk());
+        const bool subBufsOk = u20Buf.IsValid() && r20Buf.IsValid() && s20Buf.IsValid() && w20Buf.IsValid() &&
+                               sp20Buf.IsValid() && u30Buf.IsValid() && r30Buf.IsValid() && s30Buf.IsValid();
+        NOVA_CHECK(ctx, subBufsOk);
+        if (subBufsOk) {
+            NOVA_CHECK(ctx, device.WriteBuffer(u20Buf, 0u, Span<const u8>(reinterpret_cast<const u8*>(&u20), sizeof(u20))).IsOk());
+            NOVA_CHECK(ctx, device.WriteBuffer(r20Buf, 0u, Span<const u8>(n20Read, kPage1)).IsOk());
+            NOVA_CHECK(ctx, device.WriteBuffer(s20Buf, 0u, Span<const u8>(n20Stage, kPage1)).IsOk());
+            NOVA_CHECK(ctx, device.WriteBuffer(sp20Buf, 0u, Span<const u8>(n20Spawns, sizeof(n20Spawns))).IsOk());
+            NOVA_CHECK(ctx, device.WriteBuffer(u30Buf, 0u, Span<const u8>(reinterpret_cast<const u8*>(&u30), sizeof(u30))).IsOk());
+            NOVA_CHECK(ctx, device.WriteBuffer(r30Buf, 0u, Span<const u8>(n30Read, kPage2)).IsOk());
+            NOVA_CHECK(ctx, device.WriteBuffer(s30Buf, 0u, Span<const u8>(n30Stage, kPage2)).IsOk());
 
-        D3D12ComputeBinding n20Age[4] = {
-            {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, u20Buf, 0u, 256u, 0u},
-            {D3D12ComputeBinding::Kind::RawSrv, 0u, 0u, r20Buf, 0u, kPage1, 0u},
-            {D3D12ComputeBinding::Kind::RawUav, 0u, 0u, s20Buf, 0u, kPage1, 0u},
-            {D3D12ComputeBinding::Kind::StructuredUav, 1u, 0u, aliveBuf, 0u, 4u, 4u},
-        };
-        D3D12ComputeBinding n20Scan[5] = {
-            {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, u20Buf, 0u, 256u, 0u},
-            {D3D12ComputeBinding::Kind::RawSrv, 0u, 0u, s20Buf, 0u, kPage1, 0u},
-            {D3D12ComputeBinding::Kind::StructuredUav, 1u, 0u, aliveBuf, 0u, 4u, 4u},
-            {D3D12ComputeBinding::Kind::StructuredUav, 2u, 0u, prefixBuf, 0u, 4u, 4u},
-            {D3D12ComputeBinding::Kind::StructuredUav, 3u, 0u, blockBuf, 0u, 4u, 4u},
-        };
-        D3D12ComputeBinding n20Comp[6] = {
-            {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, u20Buf, 0u, 256u, 0u},
-            {D3D12ComputeBinding::Kind::RawSrv, 0u, 0u, s20Buf, 0u, kPage1, 0u},
-            {D3D12ComputeBinding::Kind::RawUav, 0u, 0u, w20Buf, 0u, kPage1, 0u},
-            {D3D12ComputeBinding::Kind::StructuredUav, 1u, 0u, aliveBuf, 0u, 4u, 4u},
-            {D3D12ComputeBinding::Kind::StructuredUav, 2u, 0u, prefixBuf, 0u, 4u, 4u},
-            {D3D12ComputeBinding::Kind::StructuredUav, 3u, 0u, blockBuf, 0u, 4u, 4u},
-        };
-        D3D12ComputeBinding n20Emit[5] = {
-            {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, u20Buf, 0u, 256u, 0u},
-            {D3D12ComputeBinding::Kind::RawSrv, 0u, 0u, s20Buf, 0u, kPage1, 0u},
-            {D3D12ComputeBinding::Kind::RawSrv, 1u, 0u, sp20Buf, 0u, sizeof(n20Spawns), 0u},
-            {D3D12ComputeBinding::Kind::RawUav, 0u, 0u, w20Buf, 0u, kPage1, 0u},
-            {D3D12ComputeBinding::Kind::StructuredUav, 3u, 0u, blockBuf, 0u, 4u, 4u},
-        };
-        D3D12ComputeBinding n30Age[4] = {
-            {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, u30Buf, 0u, 256u, 0u},
-            {D3D12ComputeBinding::Kind::RawSrv, 0u, 0u, r30Buf, 0u, kPage2, 0u},
-            {D3D12ComputeBinding::Kind::RawUav, 0u, 0u, s30Buf, 0u, kPage2, 0u},
-            {D3D12ComputeBinding::Kind::StructuredUav, 1u, 0u, aliveBuf, 0u, 8u, 4u},
-        };
-        D3D12ComputePassDesc v01Passes[5] = {
-            {dxil.csAgeMark.AsSpan(), Span<const D3D12ComputeBinding>(n20Age, 4u), 1u, 1u, 1u, true},
-            {dxil.csPrefixScan.AsSpan(), Span<const D3D12ComputeBinding>(n20Scan, 5u), 1u, 1u, 1u, true},
-            {dxil.csStableCompact.AsSpan(), Span<const D3D12ComputeBinding>(n20Comp, 6u), 1u, 1u, 1u, true},
-            {dxil.csNormalEmit.AsSpan(), Span<const D3D12ComputeBinding>(n20Emit, 5u), 1u, 1u, 1u, true},
-            {dxil.csAgeMark.AsSpan(), Span<const D3D12ComputeBinding>(n30Age, 4u), 1u, 1u, 1u, true},
-        };
-        NOVA_CHECK(ctx, device.ExecuteComputePasses(Span<const D3D12ComputePassDesc>(v01Passes, 5u)).IsOk());
+            D3D12ComputeBinding n20Age[4] = {
+                {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, u20Buf, 0u, 256u, 0u},
+                {D3D12ComputeBinding::Kind::RawSrv, 0u, 0u, r20Buf, 0u, kPage1, 0u},
+                {D3D12ComputeBinding::Kind::RawUav, 0u, 0u, s20Buf, 0u, kPage1, 0u},
+                {D3D12ComputeBinding::Kind::StructuredUav, 1u, 0u, aliveBuf, 0u, 4u, 4u},
+            };
+            D3D12ComputeBinding n20Scan[5] = {
+                {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, u20Buf, 0u, 256u, 0u},
+                {D3D12ComputeBinding::Kind::RawSrv, 0u, 0u, s20Buf, 0u, kPage1, 0u},
+                {D3D12ComputeBinding::Kind::StructuredUav, 1u, 0u, aliveBuf, 0u, 4u, 4u},
+                {D3D12ComputeBinding::Kind::StructuredUav, 2u, 0u, prefixBuf, 0u, 4u, 4u},
+                {D3D12ComputeBinding::Kind::StructuredUav, 3u, 0u, blockBuf, 0u, 4u, 4u},
+            };
+            D3D12ComputeBinding n20Comp[6] = {
+                {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, u20Buf, 0u, 256u, 0u},
+                {D3D12ComputeBinding::Kind::RawSrv, 0u, 0u, s20Buf, 0u, kPage1, 0u},
+                {D3D12ComputeBinding::Kind::RawUav, 0u, 0u, w20Buf, 0u, kPage1, 0u},
+                {D3D12ComputeBinding::Kind::StructuredUav, 1u, 0u, aliveBuf, 0u, 4u, 4u},
+                {D3D12ComputeBinding::Kind::StructuredUav, 2u, 0u, prefixBuf, 0u, 4u, 4u},
+                {D3D12ComputeBinding::Kind::StructuredUav, 3u, 0u, blockBuf, 0u, 4u, 4u},
+            };
+            D3D12ComputeBinding n20Emit[5] = {
+                {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, u20Buf, 0u, 256u, 0u},
+                {D3D12ComputeBinding::Kind::RawSrv, 0u, 0u, s20Buf, 0u, kPage1, 0u},
+                {D3D12ComputeBinding::Kind::RawSrv, 1u, 0u, sp20Buf, 0u, sizeof(n20Spawns), 0u},
+                {D3D12ComputeBinding::Kind::RawUav, 0u, 0u, w20Buf, 0u, kPage1, 0u},
+                {D3D12ComputeBinding::Kind::StructuredUav, 3u, 0u, blockBuf, 0u, 4u, 4u},
+            };
+            D3D12ComputeBinding n30Age[4] = {
+                {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, u30Buf, 0u, 256u, 0u},
+                {D3D12ComputeBinding::Kind::RawSrv, 0u, 0u, r30Buf, 0u, kPage2, 0u},
+                {D3D12ComputeBinding::Kind::RawUav, 0u, 0u, s30Buf, 0u, kPage2, 0u},
+                {D3D12ComputeBinding::Kind::StructuredUav, 1u, 0u, aliveBuf, 0u, 8u, 4u},
+            };
+            D3D12ComputePassDesc v01Passes[5] = {
+                {dxil.csAgeMark.AsSpan(), Span<const D3D12ComputeBinding>(n20Age, 4u), 1u, 1u, 1u, true},
+                {dxil.csPrefixScan.AsSpan(), Span<const D3D12ComputeBinding>(n20Scan, 5u), 1u, 1u, 1u, true},
+                {dxil.csStableCompact.AsSpan(), Span<const D3D12ComputeBinding>(n20Comp, 6u), 1u, 1u, 1u, true},
+                {dxil.csNormalEmit.AsSpan(), Span<const D3D12ComputeBinding>(n20Emit, 5u), 1u, 1u, 1u, true},
+                {dxil.csAgeMark.AsSpan(), Span<const D3D12ComputeBinding>(n30Age, 4u), 1u, 1u, 1u, true},
+            };
+            NOVA_CHECK(ctx, device.ExecuteComputePasses(Span<const D3D12ComputePassDesc>(v01Passes, 5u)).IsOk());
 
-        u8 out20[kPage1]{};
-        u8 out30[kPage2]{};
-        NOVA_CHECK(ctx, device.ReadbackBuffer(w20Buf, 0u, Span<u8>(out20, kPage1)).IsOk());
-        NOVA_CHECK(ctx, device.ReadbackBuffer(s30Buf, 0u, Span<u8>(out30, kPage2)).IsOk());
-        // Node 20 GPU output at step 32: alive=1, nextBirthSeq=2, dropped=1, pos=(31.5, 0), birthSeq=1, birthStep=32!
-        NOVA_CHECK(ctx, ReadU32(out20, 0u) == 1u && ReadU32(out20, 8u) == 2u && ReadU32(out20, 16u) == 1u);
-        NOVA_CHECK(ctx, NearF(ReadF32(out20, 64u), 31.5f) && ReadU32(out20, 64u + 24u) == 1u &&
-                            ReadU32(out20, 64u + 52u) == 32u);
-        // Node 30 GPU output at step 33: both sparks integrated on GPU to (1.55, -2.95)!
-        NOVA_CHECK(ctx, NearF(ReadF32(out30, 64u + 0u), 1.55f) && NearF(ReadF32(out30, 64u + 4u), -2.95f));
-        NOVA_CHECK(ctx, NearF(ReadF32(out30, 64u + 8u), 1.55f) && NearF(ReadF32(out30, 64u + 12u), -2.95f));
+            u8 out20[kPage1]{};
+            u8 out30[kPage2]{};
+            NOVA_CHECK(ctx, device.ReadbackBuffer(w20Buf, 0u, Span<u8>(out20, kPage1)).IsOk());
+            NOVA_CHECK(ctx, device.ReadbackBuffer(s30Buf, 0u, Span<u8>(out30, kPage2)).IsOk());
+            // Node 20 GPU output at step 32: alive=1, nextBirthSeq=2, dropped=1, pos=(31.5, 0), birthSeq=1, birthStep=32!
+            NOVA_CHECK(ctx, ReadU32(out20, 0u) == 1u && ReadU32(out20, 8u) == 2u && ReadU32(out20, 16u) == 1u);
+            NOVA_CHECK(ctx, NearF(ReadF32(out20, 64u), 31.5f) && ReadU32(out20, 64u + 24u) == 1u &&
+                                ReadU32(out20, 64u + 52u) == 32u);
+            // Node 30 GPU output at step 33: both sparks integrated on GPU to (1.55, -2.95)!
+            NOVA_CHECK(ctx, NearF(ReadF32(out30, 64u + 0u), 1.55f) && NearF(ReadF32(out30, 64u + 4u), -2.95f));
+            NOVA_CHECK(ctx, NearF(ReadF32(out30, 64u + 8u), 1.55f) && NearF(ReadF32(out30, 64u + 12u), -2.95f));
+        }
 
         (void)device.WaitIdle();
-        (void)device.DestroyBuffer(u20Buf);
-        (void)device.DestroyBuffer(r20Buf);
-        (void)device.DestroyBuffer(s20Buf);
-        (void)device.DestroyBuffer(w20Buf);
-        (void)device.DestroyBuffer(sp20Buf);
-        (void)device.DestroyBuffer(u30Buf);
-        (void)device.DestroyBuffer(r30Buf);
-        (void)device.DestroyBuffer(s30Buf);
+        if (u20Buf.IsValid()) (void)device.DestroyBuffer(u20Buf);
+        if (r20Buf.IsValid()) (void)device.DestroyBuffer(r20Buf);
+        if (s20Buf.IsValid()) (void)device.DestroyBuffer(s20Buf);
+        if (w20Buf.IsValid()) (void)device.DestroyBuffer(w20Buf);
+        if (sp20Buf.IsValid()) (void)device.DestroyBuffer(sp20Buf);
+        if (u30Buf.IsValid()) (void)device.DestroyBuffer(u30Buf);
+        if (r30Buf.IsValid()) (void)device.DestroyBuffer(r30Buf);
+        if (s30Buf.IsValid()) (void)device.DestroyBuffer(s30Buf);
     }
 
     (void)device.WaitIdle();
-    (void)device.DestroyTextureView(rtIndView.Value());
-    (void)device.DestroyTextureView(rtDirView.Value());
-    (void)device.DestroyTextureView(rtZeroView.Value());
-    (void)device.DestroyTexture(rtInd.Value());
-    (void)device.DestroyTexture(rtDir.Value());
-    (void)device.DestroyTexture(rtZero.Value());
-    (void)device.DestroyRenderPipeline(psoRes.Value());
-    (void)device.DestroyPipelineLayout(pl.Value());
-    (void)device.DestroyBindGroupLayout(bgl.Value());
-    (void)device.DestroyShaderModule(vsMod.Value());
-    (void)device.DestroyShaderModule(psMod.Value());
-    (void)device.DestroyBuffer(vbRes.Value());
-    (void)device.DestroyBuffer(ibRes.Value());
-    (void)device.DestroyBuffer(drawUboRes.Value());
-    (void)device.DestroyBuffer(simBuf);
-    (void)device.DestroyBuffer(simDrawBuf);
-    (void)device.DestroyBuffer(readBuf);
-    (void)device.DestroyBuffer(stageBuf);
-    (void)device.DestroyBuffer(writeBuf);
-    (void)device.DestroyBuffer(drawStageBuf);
-    (void)device.DestroyBuffer(aliveBuf);
-    (void)device.DestroyBuffer(prefixBuf);
-    (void)device.DestroyBuffer(blockBuf);
-    (void)device.DestroyBuffer(indCompBuf);
-    (void)device.DestroyBuffer(indDrawBuf);
-    (void)device.DestroyBuffer(indZeroBuf);
-    (void)device.DestroyBuffer(spawnBuf);
+    if (rtIndView.IsValid()) (void)device.DestroyTextureView(rtIndView);
+    if (rtDirView.IsValid()) (void)device.DestroyTextureView(rtDirView);
+    if (rtZeroView.IsValid()) (void)device.DestroyTextureView(rtZeroView);
+    if (rtInd.IsValid()) (void)device.DestroyTexture(rtInd);
+    if (rtDir.IsValid()) (void)device.DestroyTexture(rtDir);
+    if (rtZero.IsValid()) (void)device.DestroyTexture(rtZero);
+    if (pso.IsValid()) (void)device.DestroyRenderPipeline(pso);
+    if (pl.IsValid()) (void)device.DestroyPipelineLayout(pl);
+    if (bgl.IsValid()) (void)device.DestroyBindGroupLayout(bgl);
+    if (vsMod.IsValid()) (void)device.DestroyShaderModule(vsMod);
+    if (psMod.IsValid()) (void)device.DestroyShaderModule(psMod);
+    if (vb.IsValid()) (void)device.DestroyBuffer(vb);
+    if (ib.IsValid()) (void)device.DestroyBuffer(ib);
+    if (drawUbo.IsValid()) (void)device.DestroyBuffer(drawUbo);
+    if (simBuf.IsValid()) (void)device.DestroyBuffer(simBuf);
+    if (simDrawBuf.IsValid()) (void)device.DestroyBuffer(simDrawBuf);
+    if (readBuf.IsValid()) (void)device.DestroyBuffer(readBuf);
+    if (stageBuf.IsValid()) (void)device.DestroyBuffer(stageBuf);
+    if (writeBuf.IsValid()) (void)device.DestroyBuffer(writeBuf);
+    if (drawStageBuf.IsValid()) (void)device.DestroyBuffer(drawStageBuf);
+    if (aliveBuf.IsValid()) (void)device.DestroyBuffer(aliveBuf);
+    if (prefixBuf.IsValid()) (void)device.DestroyBuffer(prefixBuf);
+    if (blockBuf.IsValid()) (void)device.DestroyBuffer(blockBuf);
+    if (indCompBuf.IsValid()) (void)device.DestroyBuffer(indCompBuf);
+    if (indDrawBuf.IsValid()) (void)device.DestroyBuffer(indDrawBuf);
+    if (indZeroBuf.IsValid()) (void)device.DestroyBuffer(indZeroBuf);
+    if (spawnBuf.IsValid()) (void)device.DestroyBuffer(spawnBuf);
 
     return hashes;
 }
@@ -1565,6 +1785,9 @@ void RunCase4_FailureRejections(TestContext& ctx) noexcept {
     }
     const auto graphRes = BuildComputeDependencyGroups(Span<const ComputeEmitterPlanInput>(inputs.Data(), 4u));
     NOVA_CHECK(ctx, graphRes.IsOk());
+    if (graphRes.IsErr()) {
+        return;
+    }
 
     // 4A: ForceGpu on WebGL2 -> MUST reject entire effect with UnsupportedPlatform & zero partial publish!
     ComputeDeviceCapabilities webgl2Caps{};
@@ -1665,34 +1888,41 @@ void RunCase5_RecoveryDeviceRebind(TestContext& ctx, AllocatorContext alloc, HWN
     NOVA_CHECK(ctx, rtFault.DeviceState() == ComputeRuntimeDeviceState::DeviceLost);
 
     // Open a brand-new Gen-2 physical D3D12Device with full Debug Layer + GBV + DRED!
-    D3D12Surface surface2(hwnd);
+    // Keep diag2 outside the D3D12Device scope so ~D3D12Device() populates liveLeaks & liveAuditComplete before we assert!
     D3D12Diagnostics diag2{};
-    D3D12Device device2(alloc);
-    NOVA_CHECK(ctx, device2.Open(surface2, diag2, validation).IsOk());
-    NOVA_CHECK(ctx, rtFault.RebuildAndRecover(capsGen2, false).IsOk());
-    NOVA_CHECK(ctx, rtFault.ActiveDeviceGeneration() == 2u);
-    NOVA_CHECK(ctx, rtFault.AdvanceSubsteps(1u, Span<const ComputeAnchorSample>(&anc33, 1u)).IsOk());
-    NOVA_CHECK(ctx, rtFault.ComputeCommittedStateDigest() == refDigest33);
-    // Zero duplicate bursts!
-    NOVA_CHECK(ctx, rtFault.TotalAcceptedForEmitter(10u) == 1u && rtFault.TotalAcceptedForEmitter(20u) == 2u &&
-                        rtFault.TotalAcceptedForEmitter(30u) == 2u && rtFault.TotalDroppedForEmitter(20u) == 1u);
+    {
+        D3D12Surface surface2(hwnd);
+        D3D12Device device2(alloc);
+        const bool open2Ok = device2.Open(surface2, diag2, validation).IsOk();
+        NOVA_CHECK(ctx, open2Ok);
+        NOVA_CHECK(ctx, rtFault.RebuildAndRecover(capsGen2, false).IsOk());
+        NOVA_CHECK(ctx, rtFault.ActiveDeviceGeneration() == 2u);
+        NOVA_CHECK(ctx, rtFault.AdvanceSubsteps(1u, Span<const ComputeAnchorSample>(&anc33, 1u)).IsOk());
+        NOVA_CHECK(ctx, rtFault.ComputeCommittedStateDigest() == refDigest33);
+        // Zero duplicate bursts!
+        NOVA_CHECK(ctx, rtFault.TotalAcceptedForEmitter(10u) == 1u && rtFault.TotalAcceptedForEmitter(20u) == 2u &&
+                            rtFault.TotalAcceptedForEmitter(30u) == 2u && rtFault.TotalDroppedForEmitter(20u) == 1u);
 
-    // Re-run real GPU compute compaction + ExecuteIndirect draw on Gen-2 D3D12Device -> MUST match Gen-1 pixel hash!
-    const GpuV01DrawHashes postHashes =
-        RunGpuCompactionAndDrawPipeline(ctx, device2, alloc, dxil, captureDir, false);
-    NOVA_CHECK(ctx, postHashes.indirectHash == preLossIndirectHash && postHashes.directHash == preLossIndirectHash);
-    NOVA_CHECK(ctx, device2.WaitIdle().IsOk());
-    NOVA_CHECK(ctx, diag2.errors == 0u && diag2.warnings == 0u && device2.LiveBufferCount() == 0u);
+        if (open2Ok) {
+            // Re-run real GPU compute compaction + ExecuteIndirect draw on Gen-2 D3D12Device -> MUST match Gen-1 pixel hash!
+            const GpuV01DrawHashes postHashes =
+                RunGpuCompactionAndDrawPipeline(ctx, device2, alloc, dxil, captureDir, false);
+            NOVA_CHECK(ctx, postHashes.indirectHash == preLossIndirectHash && postHashes.directHash == preLossIndirectHash);
+            NOVA_CHECK(ctx, device2.WaitIdle().IsOk());
+            CheckDeviceZeroLiveResources(ctx, device2);
+        }
+    }
+    CheckD3D12DiagnosticsClean(ctx, diag2, validation);
 
-    printf("RECOVERY_D3D12_REBIND gen2=PASS digestMatch=1 pixelHashMatch=1 errors=%u warnings=%u dupBursts=0\n",
-           diag2.errors, diag2.warnings);
+    printf("RECOVERY_D3D12_REBIND gen2=PASS digestMatch=1 pixelHashMatch=1 errors=%u warnings=%u liveLeaks=%u liveAudit=%d dupBursts=0\n",
+           diag2.errors, diag2.warnings, diag2.liveLeaks, diag2.liveAuditComplete ? 1 : 0);
 }
 
 // ============================================================================
 // Case 6 [Real Perf]: Timed Particle Emit / Sim / Upload / GPU Compute / Trail Draw
 // ============================================================================
 void RunCase6_RealPerf(TestContext& ctx, D3D12Device& device, AllocatorContext alloc,
-                       const LoadedDxilSet& dxil) noexcept {
+                       const LoadedDxilSet& dxil, const char* adapterName) noexcept {
     static constexpr u32 kWarmup = 2u;
     static constexpr u32 kIters = 10u;
     double cpuSimSamples[kIters]{};
@@ -1706,15 +1936,18 @@ void RunCase6_RealPerf(TestContext& ctx, D3D12Device& device, AllocatorContext a
     req.useDefaultTestReflection = true;
     auto compRes = CompileEffectSourceToNef1(StringView(kFourNodeEffectJson, strlen(kFourNodeEffectJson)), req, alloc);
     NOVA_CHECK(ctx, compRes.IsOk());
+    if (compRes.IsErr()) {
+        return;
+    }
     const Nef1Plan& plan = compRes.Value().VerifiedPlan();
     VfxInjectedCapabilities cpuCaps{};
     for (u32 it = 0u; it < kWarmup + kIters; ++it) {
         const double t0 = NowUs();
         VfxCpuEffectInstance sim;
-        (void)sim.Initialize(alloc, plan, 1u, 1001u, 1u, Nef1SimMode::Auto, cpuCaps, Vec2(0.0f, 0.0f));
+        NOVA_CHECK(ctx, sim.Initialize(alloc, plan, 1u, 1001u, 1u, Nef1SimMode::Auto, cpuCaps, Vec2(0.0f, 0.0f)).IsOk());
         for (u64 s = 1u; s <= 92u; ++s) {
             const Vec2 a(static_cast<float>(s), 0.0f);
-            (void)sim.AdvanceSteps(1u, Span<const Vec2>(&a, 1u), 1u);
+            NOVA_CHECK(ctx, sim.AdvanceSteps(1u, Span<const Vec2>(&a, 1u), 1u).IsOk());
         }
         const double dt = NowUs() - t0;
         if (it >= kWarmup) {
@@ -1726,8 +1959,19 @@ void RunCase6_RealPerf(TestContext& ctx, D3D12Device& device, AllocatorContext a
     static constexpr u32 kCap = 128u;
     static constexpr u32 kPageBytes = 64u + 60u * kCap; // 7,744 B
     Array<u8> pageInit(alloc);
-    NOVA_CHECK(ctx, pageInit.Reserve(kPageBytes));
-    for (u32 i = 0u; i < kPageBytes; ++i) (void)pageInit.TryPushBack(0u);
+    bool initDataOk = pageInit.Reserve(kPageBytes);
+    for (u32 i = 0u; initDataOk && i < kPageBytes; ++i) {
+        initDataOk = pageInit.TryPushBack(0u);
+    }
+    Array<u8> spawnsInit(alloc);
+    initDataOk = initDataOk && spawnsInit.Reserve(64u * 64u);
+    for (u32 i = 0u; initDataOk && i < 64u * 64u; ++i) {
+        initDataOk = spawnsInit.TryPushBack(0u);
+    }
+    NOVA_CHECK(ctx, initDataOk && pageInit.Size() == kPageBytes && spawnsInit.Size() == 64u * 64u);
+    if (!initDataOk) {
+        return;
+    }
     WriteU32(pageInit.Data(), 0u, kCap);
     WriteU32(pageInit.Data(), 4u, kCap);
     WriteU32(pageInit.Data(), 8u, kCap);
@@ -1738,9 +1982,6 @@ void RunCase6_RealPerf(TestContext& ctx, D3D12Device& device, AllocatorContext a
                          static_cast<float>((i / 16u) * 32u + 16u), 10.0f, -5.0f, 1.0f, expD, i, 0.0f, 0.5f, 8.0f,
                          8.0f, 0xFF40C0FFu, 0u);
     }
-    Array<u8> spawnsInit(alloc);
-    NOVA_CHECK(ctx, spawnsInit.Reserve(64u * 64u));
-    for (u32 i = 0u; i < 64u * 64u; ++i) (void)spawnsInit.TryPushBack(0u);
     for (u32 i = 0u; i < 64u; ++i) {
         WriteSpawnReq64(spawnsInit.Data(), i, 128.0f, 128.0f, 5.0f, 5.0f, 1.0f, 20u, 0.0f, 0.0f, 8.0f, 8.0f,
                         0xFFFF8040u);
@@ -1759,164 +2000,229 @@ void RunCase6_RealPerf(TestContext& ctx, D3D12Device& device, AllocatorContext a
         return r.IsOk() ? r.Value() : BufferHandle{};
     };
     const BufferHandle simBuf = mk("pf_u", BufferUsage::Uniform, 256u);
-    const BufferHandle rBuf = mk("pf_r", BufferUsage::Storage, 8192u);
-    const BufferHandle sBuf = mk("pf_s", BufferUsage::Storage, 8192u);
-    const BufferHandle wBuf = mk("pf_w", BufferUsage::Storage, 8192u);
+    const BufferHandle rBuf = mk("pf_r", BufferUsage::Storage, kPageBytes);
+    const BufferHandle sBuf = mk("pf_s", BufferUsage::Storage, kPageBytes);
+    const BufferHandle wBuf = mk("pf_w", BufferUsage::Storage, kPageBytes);
     const BufferHandle aBuf = mk("pf_a", BufferUsage::Storage, 512u);
     const BufferHandle pBuf = mk("pf_p", BufferUsage::Storage, 512u);
     const BufferHandle blkBuf = mk("pf_blk", BufferUsage::Storage, 256u);
     const BufferHandle indBuf = mk("pf_ind", BufferUsage::Storage | BufferUsage::Indirect, 256u);
     const BufferHandle spBuf = mk("pf_sp", BufferUsage::Storage, 4096u);
 
-    NOVA_CHECK(ctx, device.WriteBuffer(simBuf, 0u, Span<const u8>(reinterpret_cast<const u8*>(&uSim), sizeof(uSim))).IsOk());
-    NOVA_CHECK(ctx, device.WriteBuffer(spBuf, 0u, spawnsInit.AsSpan()).IsOk());
+    ShaderModuleHandle vsM{};
+    ShaderModuleHandle psM{};
+    BindGroupLayoutHandle bgl{};
+    PipelineLayoutHandle pl{};
+    BufferHandle vb{};
+    BufferHandle ib{};
+    BufferHandle du{};
+    RenderPipelineHandle pso{};
+    TextureHandle rt{};
+    TextureViewHandle rtv{};
 
-    D3D12ComputeBinding bAge[4] = {
-        {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, simBuf, 0u, 256u, 0u},
-        {D3D12ComputeBinding::Kind::RawSrv, 0u, 0u, rBuf, 0u, kPageBytes, 0u},
-        {D3D12ComputeBinding::Kind::RawUav, 0u, 0u, sBuf, 0u, kPageBytes, 0u},
-        {D3D12ComputeBinding::Kind::StructuredUav, 1u, 0u, aBuf, 0u, kCap * 4u, 4u},
-    };
-    D3D12ComputeBinding bScan[5] = {
-        {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, simBuf, 0u, 256u, 0u},
-        {D3D12ComputeBinding::Kind::RawSrv, 0u, 0u, sBuf, 0u, kPageBytes, 0u},
-        {D3D12ComputeBinding::Kind::StructuredUav, 1u, 0u, aBuf, 0u, kCap * 4u, 4u},
-        {D3D12ComputeBinding::Kind::StructuredUav, 2u, 0u, pBuf, 0u, kCap * 4u, 4u},
-        {D3D12ComputeBinding::Kind::StructuredUav, 3u, 0u, blkBuf, 0u, 8u, 4u},
-    };
-    D3D12ComputeBinding bComp[6] = {
-        {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, simBuf, 0u, 256u, 0u},
-        {D3D12ComputeBinding::Kind::RawSrv, 0u, 0u, sBuf, 0u, kPageBytes, 0u},
-        {D3D12ComputeBinding::Kind::RawUav, 0u, 0u, wBuf, 0u, kPageBytes, 0u},
-        {D3D12ComputeBinding::Kind::StructuredUav, 1u, 0u, aBuf, 0u, kCap * 4u, 4u},
-        {D3D12ComputeBinding::Kind::StructuredUav, 2u, 0u, pBuf, 0u, kCap * 4u, 4u},
-        {D3D12ComputeBinding::Kind::StructuredUav, 3u, 0u, blkBuf, 0u, 8u, 4u},
-    };
-    D3D12ComputeBinding bEmit[5] = {
-        {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, simBuf, 0u, 256u, 0u},
-        {D3D12ComputeBinding::Kind::RawSrv, 0u, 0u, sBuf, 0u, kPageBytes, 0u},
-        {D3D12ComputeBinding::Kind::RawSrv, 1u, 0u, spBuf, 0u, 4096u, 0u},
-        {D3D12ComputeBinding::Kind::RawUav, 0u, 0u, wBuf, 0u, kPageBytes, 0u},
-        {D3D12ComputeBinding::Kind::StructuredUav, 3u, 0u, blkBuf, 0u, 8u, 4u},
-    };
-    D3D12ComputeBinding bInd[4] = {
-        {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, simBuf, 0u, 256u, 0u},
-        {D3D12ComputeBinding::Kind::RawUav, 0u, 0u, wBuf, 0u, kPageBytes, 0u},
-        {D3D12ComputeBinding::Kind::StructuredUav, 3u, 0u, blkBuf, 0u, 8u, 4u},
-        {D3D12ComputeBinding::Kind::StructuredUav, 5u, 0u, indBuf, 0u, 20u, 20u},
-    };
-    D3D12ComputePassDesc compPasses[5] = {
-        {dxil.csAgeMark.AsSpan(), Span<const D3D12ComputeBinding>(bAge, 4u), 2u, 1u, 1u, true},
-        {dxil.csPrefixScan.AsSpan(), Span<const D3D12ComputeBinding>(bScan, 5u), 2u, 1u, 1u, true},
-        {dxil.csStableCompact.AsSpan(), Span<const D3D12ComputeBinding>(bComp, 6u), 2u, 1u, 1u, true},
-        {dxil.csNormalEmit.AsSpan(), Span<const D3D12ComputeBinding>(bEmit, 5u), 1u, 1u, 1u, true},
-        {dxil.csWriteIndirect.AsSpan(), Span<const D3D12ComputeBinding>(bInd, 4u), 1u, 1u, 1u, true},
-    };
+    bool gpuOk = simBuf.IsValid() && rBuf.IsValid() && sBuf.IsValid() && wBuf.IsValid() && aBuf.IsValid() &&
+                 pBuf.IsValid() && blkBuf.IsValid() && indBuf.IsValid() && spBuf.IsValid();
+    NOVA_CHECK(ctx, gpuOk);
+    if (gpuOk) {
+        gpuOk =
+            device.WriteBuffer(simBuf, 0u, Span<const u8>(reinterpret_cast<const u8*>(&uSim), sizeof(uSim))).IsOk() &&
+            device.WriteBuffer(spBuf, 0u, spawnsInit.AsSpan()).IsOk();
+        NOVA_CHECK(ctx, gpuOk);
+    }
 
-    // Graphics pipeline for indirect draw perf
-    ShaderModuleDesc vsD{StringView("vfxParticleVs"), ShaderStage::Vertex, StringView("vfxParticleVs"), dxil.vsParticle.AsView()};
-    ShaderModuleDesc psD{StringView("vfxParticlePs"), ShaderStage::Fragment, StringView("vfxParticlePs"), dxil.psParticle.AsView()};
-    auto vsM = device.CreateShaderModule(vsD);
-    auto psM = device.CreateShaderModule(psD);
-    const BindingLayoutEntry ge[2] = {
-        {0u, BindingType::UniformBuffer, ShaderStage::Vertex, 1u},
-        {1u, BindingType::ReadOnlyStorageBuffer, ShaderStage::Vertex, 1u},
-    };
-    auto bgl = device.CreateBindGroupLayout({"pf_bgl", 0u, Span<const BindingLayoutEntry>(ge, 2u)});
-    const BindGroupLayoutHandle bglA[1] = {bgl.Value()};
-    auto pl = device.CreatePipelineLayout({"pf_pl", Span<const BindGroupLayoutHandle>(bglA, 1u)});
     struct QV { float x; float y; };
     const QV qv[4] = {{-0.5f, -0.5f}, {0.5f, -0.5f}, {-0.5f, 0.5f}, {0.5f, 0.5f}};
     const u16 qi[6] = {0u, 1u, 2u, 2u, 1u, 3u};
-    auto vb = device.CreateBuffer({"pf_vb", BufferUsage::Vertex | BufferUsage::CopyDst, MemoryType::CPUToGPU, sizeof(qv)});
-    auto ib = device.CreateBuffer({"pf_ib", BufferUsage::Index | BufferUsage::CopyDst, MemoryType::CPUToGPU, sizeof(qi)});
-    auto du = device.CreateBuffer({"pf_du", BufferUsage::Uniform | BufferUsage::CopyDst, MemoryType::CPUToGPU, 256u});
-    const VfxDrawParamsGpu dp{0.0f, 0.0f, 256.0f, 256.0f, kCap, 0u, 0u, 0u};
-    (void)device.WriteBuffer(vb.Value(), 0u, Span<const u8>(reinterpret_cast<const u8*>(qv), sizeof(qv)));
-    (void)device.WriteBuffer(ib.Value(), 0u, Span<const u8>(reinterpret_cast<const u8*>(qi), sizeof(qi)));
-    (void)device.WriteBuffer(du.Value(), 0u, Span<const u8>(reinterpret_cast<const u8*>(&dp), sizeof(dp)));
-    const VertexBufferLayout vbl{0u, sizeof(QV), false};
-    const VertexAttribute va{0u, 0u, VertexFormat::Float32x2, 0u};
-    const ColorTargetState ct{Format::RGBA8Unorm};
-    RenderPipelineDesc rpd{};
-    rpd.label = StringView("pf_pso");
-    rpd.layout = pl.Value();
-    rpd.vertexShader = vsM.Value();
-    rpd.fragmentShader = psM.Value();
-    rpd.vertexLayout = {Span<const VertexBufferLayout>(&vbl, 1u), Span<const VertexAttribute>(&va, 1u)};
-    rpd.primitive.cullMode = CullMode::None;
-    rpd.colorTargets = Span<const ColorTargetState>(&ct, 1u);
-    auto pso = device.CreateRenderPipeline(rpd);
-    TextureDesc rtd{};
-    rtd.format = Format::RGBA8Unorm;
-    rtd.extent = {256u, 256u, 1u};
-    rtd.mipLevels = 1u;
-    rtd.usage = TextureUsage::ColorAttachment | TextureUsage::CopySrc;
-    auto rt = device.CreateTexture(rtd);
-    auto rtv = device.CreateTextureView(rt.Value(), {});
-    D3D12ComputeBinding gb[2] = {
-        {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, du.Value(), 0u, 256u, 0u},
-        {D3D12ComputeBinding::Kind::RawSrv, 1u, 0u, wBuf, 0u, kPageBytes, 0u},
-    };
-    D3D12IndirectDrawDesc idd{};
-    idd.pipeline = pso.Value();
-    idd.colorTarget = rtv.Value();
-    idd.targetWidth = 256u;
-    idd.targetHeight = 256u;
-    idd.vertexBuffer = vb.Value();
-    idd.vertexStride = sizeof(QV);
-    idd.indexBuffer = ib.Value();
-    idd.indexFormat = IndexFormat::Uint16;
-    idd.indirectBuffer = indBuf;
-    idd.graphicsBindings = Span<const D3D12ComputeBinding>(gb, 2u);
 
-    for (u32 it = 0u; it < kWarmup + kIters; ++it) {
-        (void)device.WriteBuffer(rBuf, 0u, pageInit.AsSpan());
-        (void)device.WriteBuffer(sBuf, 0u, Span<const u8>(pageInit.Data(), 64u));
-        const double tc0 = NowUs();
-        NOVA_CHECK(ctx, device.ExecuteComputePasses(Span<const D3D12ComputePassDesc>(compPasses, 5u)).IsOk());
-        const double tc1 = NowUs();
-        const double td0 = NowUs();
-        NOVA_CHECK(ctx, device.ExecuteSingleIndirectOrDirectDraw(idd).IsOk());
-        const double td1 = NowUs();
-        if (it >= kWarmup) {
-            gpuCompSamples[it - kWarmup] = tc1 - tc0;
-            gpuDrawSamples[it - kWarmup] = td1 - td0;
+    if (gpuOk) {
+        const ShaderModuleDesc vsD{StringView("vfxParticleVs"), ShaderStage::Vertex, StringView("vfxParticleVs"), dxil.vsParticle.AsView()};
+        const ShaderModuleDesc psD{StringView("vfxParticlePs"), ShaderStage::Fragment, StringView("vfxParticlePs"), dxil.psParticle.AsView()};
+        auto vsRes = device.CreateShaderModule(vsD);
+        auto psRes = device.CreateShaderModule(psD);
+        if (vsRes.IsOk()) vsM = vsRes.Value();
+        if (psRes.IsOk()) psM = psRes.Value();
+        gpuOk = vsM.IsValid() && psM.IsValid();
+        NOVA_CHECK(ctx, gpuOk);
+    }
+    if (gpuOk) {
+        const BindingLayoutEntry ge[2] = {
+            {0u, BindingType::UniformBuffer, ShaderStage::Vertex, 1u},
+            {1u, BindingType::ReadOnlyStorageBuffer, ShaderStage::Vertex, 1u},
+        };
+        auto bglRes = device.CreateBindGroupLayout({"pf_bgl", 0u, Span<const BindingLayoutEntry>(ge, 2u)});
+        if (bglRes.IsOk()) bgl = bglRes.Value();
+        gpuOk = bgl.IsValid();
+        NOVA_CHECK(ctx, gpuOk);
+    }
+    if (gpuOk) {
+        const BindGroupLayoutHandle bglA[1] = {bgl};
+        auto plRes = device.CreatePipelineLayout({"pf_pl", Span<const BindGroupLayoutHandle>(bglA, 1u)});
+        if (plRes.IsOk()) pl = plRes.Value();
+        gpuOk = pl.IsValid();
+        NOVA_CHECK(ctx, gpuOk);
+    }
+    if (gpuOk) {
+        auto vbRes = device.CreateBuffer({"pf_vb", BufferUsage::Vertex | BufferUsage::CopyDst, MemoryType::CPUToGPU, sizeof(qv)});
+        auto ibRes = device.CreateBuffer({"pf_ib", BufferUsage::Index | BufferUsage::CopyDst, MemoryType::CPUToGPU, sizeof(qi)});
+        auto duRes = device.CreateBuffer({"pf_du", BufferUsage::Uniform | BufferUsage::CopyDst, MemoryType::CPUToGPU, 256u});
+        if (vbRes.IsOk()) vb = vbRes.Value();
+        if (ibRes.IsOk()) ib = ibRes.Value();
+        if (duRes.IsOk()) du = duRes.Value();
+        gpuOk = vb.IsValid() && ib.IsValid() && du.IsValid();
+        NOVA_CHECK(ctx, gpuOk);
+    }
+    if (gpuOk) {
+        const VfxDrawParamsGpu dp{0.0f, 0.0f, 256.0f, 256.0f, kCap, 0u, 0u, 0u};
+        gpuOk =
+            device.WriteBuffer(vb, 0u, Span<const u8>(reinterpret_cast<const u8*>(qv), sizeof(qv))).IsOk() &&
+            device.WriteBuffer(ib, 0u, Span<const u8>(reinterpret_cast<const u8*>(qi), sizeof(qi))).IsOk() &&
+            device.WriteBuffer(du, 0u, Span<const u8>(reinterpret_cast<const u8*>(&dp), sizeof(dp))).IsOk();
+        NOVA_CHECK(ctx, gpuOk);
+    }
+    if (gpuOk) {
+        const VertexBufferLayout vbl{0u, sizeof(QV), false};
+        const VertexAttribute va{0u, 0u, VertexFormat::Float32x2, 0u};
+        const ColorTargetState ct{Format::RGBA8Unorm};
+        RenderPipelineDesc rpd{};
+        rpd.label = StringView("pf_pso");
+        rpd.layout = pl;
+        rpd.vertexShader = vsM;
+        rpd.fragmentShader = psM;
+        rpd.vertexLayout = {Span<const VertexBufferLayout>(&vbl, 1u), Span<const VertexAttribute>(&va, 1u)};
+        rpd.primitive.cullMode = CullMode::None;
+        rpd.colorTargets = Span<const ColorTargetState>(&ct, 1u);
+        auto psoRes = device.CreateRenderPipeline(rpd);
+        if (psoRes.IsOk()) pso = psoRes.Value();
+        gpuOk = pso.IsValid();
+        NOVA_CHECK(ctx, gpuOk);
+    }
+    if (gpuOk) {
+        TextureDesc rtd{};
+        rtd.format = Format::RGBA8Unorm;
+        rtd.extent = {256u, 256u, 1u};
+        rtd.mipLevels = 1u;
+        rtd.usage = TextureUsage::ColorAttachment | TextureUsage::CopySrc;
+        auto rtRes = device.CreateTexture(rtd);
+        if (rtRes.IsOk()) rt = rtRes.Value();
+        gpuOk = rt.IsValid();
+        NOVA_CHECK(ctx, gpuOk);
+    }
+    if (gpuOk) {
+        auto rtvRes = device.CreateTextureView(rt, {});
+        if (rtvRes.IsOk()) rtv = rtvRes.Value();
+        gpuOk = rtv.IsValid();
+        NOVA_CHECK(ctx, gpuOk);
+    }
+
+    if (gpuOk) {
+        D3D12ComputeBinding bAge[4] = {
+            {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, simBuf, 0u, 256u, 0u},
+            {D3D12ComputeBinding::Kind::RawSrv, 0u, 0u, rBuf, 0u, kPageBytes, 0u},
+            {D3D12ComputeBinding::Kind::RawUav, 0u, 0u, sBuf, 0u, kPageBytes, 0u},
+            {D3D12ComputeBinding::Kind::StructuredUav, 1u, 0u, aBuf, 0u, kCap * 4u, 4u},
+        };
+        D3D12ComputeBinding bScan[5] = {
+            {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, simBuf, 0u, 256u, 0u},
+            {D3D12ComputeBinding::Kind::RawSrv, 0u, 0u, sBuf, 0u, kPageBytes, 0u},
+            {D3D12ComputeBinding::Kind::StructuredUav, 1u, 0u, aBuf, 0u, kCap * 4u, 4u},
+            {D3D12ComputeBinding::Kind::StructuredUav, 2u, 0u, pBuf, 0u, kCap * 4u, 4u},
+            {D3D12ComputeBinding::Kind::StructuredUav, 3u, 0u, blkBuf, 0u, 8u, 4u},
+        };
+        D3D12ComputeBinding bComp[6] = {
+            {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, simBuf, 0u, 256u, 0u},
+            {D3D12ComputeBinding::Kind::RawSrv, 0u, 0u, sBuf, 0u, kPageBytes, 0u},
+            {D3D12ComputeBinding::Kind::RawUav, 0u, 0u, wBuf, 0u, kPageBytes, 0u},
+            {D3D12ComputeBinding::Kind::StructuredUav, 1u, 0u, aBuf, 0u, kCap * 4u, 4u},
+            {D3D12ComputeBinding::Kind::StructuredUav, 2u, 0u, pBuf, 0u, kCap * 4u, 4u},
+            {D3D12ComputeBinding::Kind::StructuredUav, 3u, 0u, blkBuf, 0u, 8u, 4u},
+        };
+        D3D12ComputeBinding bEmit[5] = {
+            {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, simBuf, 0u, 256u, 0u},
+            {D3D12ComputeBinding::Kind::RawSrv, 0u, 0u, sBuf, 0u, kPageBytes, 0u},
+            {D3D12ComputeBinding::Kind::RawSrv, 1u, 0u, spBuf, 0u, 4096u, 0u},
+            {D3D12ComputeBinding::Kind::RawUav, 0u, 0u, wBuf, 0u, kPageBytes, 0u},
+            {D3D12ComputeBinding::Kind::StructuredUav, 3u, 0u, blkBuf, 0u, 8u, 4u},
+        };
+        D3D12ComputeBinding bInd[4] = {
+            {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, simBuf, 0u, 256u, 0u},
+            {D3D12ComputeBinding::Kind::RawUav, 0u, 0u, wBuf, 0u, kPageBytes, 0u},
+            {D3D12ComputeBinding::Kind::StructuredUav, 3u, 0u, blkBuf, 0u, 8u, 4u},
+            {D3D12ComputeBinding::Kind::StructuredUav, 5u, 0u, indBuf, 0u, 20u, 20u},
+        };
+        D3D12ComputePassDesc compPasses[5] = {
+            {dxil.csAgeMark.AsSpan(), Span<const D3D12ComputeBinding>(bAge, 4u), 2u, 1u, 1u, true},
+            {dxil.csPrefixScan.AsSpan(), Span<const D3D12ComputeBinding>(bScan, 5u), 2u, 1u, 1u, true},
+            {dxil.csStableCompact.AsSpan(), Span<const D3D12ComputeBinding>(bComp, 6u), 2u, 1u, 1u, true},
+            {dxil.csNormalEmit.AsSpan(), Span<const D3D12ComputeBinding>(bEmit, 5u), 1u, 1u, 1u, true},
+            {dxil.csWriteIndirect.AsSpan(), Span<const D3D12ComputeBinding>(bInd, 4u), 1u, 1u, 1u, true},
+        };
+        D3D12ComputeBinding gb[2] = {
+            {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, du, 0u, 256u, 0u},
+            {D3D12ComputeBinding::Kind::RawSrv, 1u, 0u, wBuf, 0u, kPageBytes, 0u},
+        };
+        D3D12IndirectDrawDesc idd{};
+        idd.pipeline = pso;
+        idd.colorTarget = rtv;
+        idd.targetWidth = 256u;
+        idd.targetHeight = 256u;
+        idd.vertexBuffer = vb;
+        idd.vertexStride = sizeof(QV);
+        idd.indexBuffer = ib;
+        idd.indexFormat = IndexFormat::Uint16;
+        idd.indirectBuffer = indBuf;
+        idd.graphicsBindings = Span<const D3D12ComputeBinding>(gb, 2u);
+
+        for (u32 it = 0u; it < kWarmup + kIters; ++it) {
+            NOVA_CHECK(ctx, device.WriteBuffer(rBuf, 0u, pageInit.AsSpan()).IsOk());
+            NOVA_CHECK(ctx, device.WriteBuffer(sBuf, 0u, pageInit.AsSpan()).IsOk());
+            const double tc0 = NowUs();
+            NOVA_CHECK(ctx, device.ExecuteComputePasses(Span<const D3D12ComputePassDesc>(compPasses, 5u)).IsOk());
+            const double tc1 = NowUs();
+            const double td0 = NowUs();
+            NOVA_CHECK(ctx, device.ExecuteSingleIndirectOrDirectDraw(idd).IsOk());
+            const double td1 = NowUs();
+            if (it >= kWarmup) {
+                gpuCompSamples[it - kWarmup] = tc1 - tc0;
+                gpuDrawSamples[it - kWarmup] = td1 - td0;
+            }
         }
     }
 
-    // 6C: V07 65,538-vertex dual-batch trail extraction + GPU draw timing (5 warmup + 25 iters -> smaller 5 iters for fast runtime)
+    // 6C: V07 65,538-vertex dual-batch trail extraction timing
     static constexpr u32 kTrailIters = 10u;
     Array<PolylinePoint> pts(alloc);
-    NOVA_CHECK(ctx, pts.Reserve(32768u));
-    for (u32 i = 0u; i < 32768u; ++i) {
+    bool ptsOk = pts.Reserve(32768u);
+    for (u32 i = 0u; ptsOk && i < 32768u; ++i) {
         PolylinePoint pp{};
         pp.position = Vec2(static_cast<float>(i), 0.0f);
         pp.colorRGBA = 0xFF00FF00u;
         pp.hasExplicitColor = true;
-        (void)pts.TryPushBack(pp);
+        ptsOk = pts.TryPushBack(pp);
     }
-    StripStyle st{};
-    st.widthStart = 2.0f;
-    st.widthEnd = 2.0f;
-    st.uvMode = StripUvMode::Tile;
-    st.tilePeriod = 4.0f;
-    GeometrySubmitMeta meta{};
-    MemoryGeometrySink sink;
-    MemoryGeometrySink::Budget bg{};
-    bg.maxVertices = 65538u;
-    bg.maxIndices16 = 200000u;
-    bg.maxPayloadBytes = 2000000u;
-    NOVA_CHECK(ctx, sink.Initialize(alloc, bg).IsOk());
-    for (u32 it = 0u; it < 2u + kTrailIters; ++it) {
-        sink.ResetFrame();
-        const double t0 = NowUs();
-        NOVA_CHECK(ctx, StripMeshGenerator2D::ExtractPolyline(alloc, sink, pts.AsSpan(), st, Transform2D::Identity(),
-                                                              Transform2D::Identity(), 1.0f, meta)
-                            .IsOk());
-        const double dt = NowUs() - t0;
-        if (it >= 2u) {
-            trailSplitSamples[it - 2u] = dt;
+    NOVA_CHECK(ctx, ptsOk && pts.Size() == 32768u);
+    if (ptsOk) {
+        StripStyle st{};
+        st.widthStart = 2.0f;
+        st.widthEnd = 2.0f;
+        st.uvMode = StripUvMode::Tile;
+        st.tilePeriod = 4.0f;
+        GeometrySubmitMeta meta{};
+        MemoryGeometrySink sink;
+        MemoryGeometrySink::Budget bg{};
+        bg.maxVertices = 65538u;
+        bg.maxIndices16 = 200000u;
+        bg.maxPayloadBytes = 2000000u;
+        NOVA_CHECK(ctx, sink.Initialize(alloc, bg).IsOk());
+        for (u32 it = 0u; it < 2u + kTrailIters; ++it) {
+            sink.ResetFrame();
+            const double t0 = NowUs();
+            NOVA_CHECK(ctx, StripMeshGenerator2D::ExtractPolyline(alloc, sink, pts.AsSpan(), st, Transform2D::Identity(),
+                                                                  Transform2D::Identity(), 1.0f, meta)
+                                .IsOk());
+            const double dt = NowUs() - t0;
+            if (it >= 2u) {
+                trailSplitSamples[it - 2u] = dt;
+            }
         }
     }
 
@@ -1924,35 +2230,44 @@ void RunCase6_RealPerf(TestContext& ctx, D3D12Device& device, AllocatorContext a
     const PerfStats compPs = ComputePerfStats(gpuCompSamples, kIters);
     const PerfStats drawPs = ComputePerfStats(gpuDrawSamples, kIters);
     const PerfStats trailPs = ComputePerfStats(trailSplitSamples, kTrailIters);
-    printf("PERF_D3D12_JSON={\"cpu4Node92StepUs\":{\"p50\":%.2f,\"p95\":%.2f,\"max\":%.2f,\"samples\":%u},"
+    const bool allFinite = IsFiniteDouble(cpuPs.p50Us) && IsFiniteDouble(cpuPs.p95Us) && IsFiniteDouble(cpuPs.maxUs) &&
+                           IsFiniteDouble(compPs.p50Us) && IsFiniteDouble(compPs.p95Us) && IsFiniteDouble(compPs.maxUs) &&
+                           IsFiniteDouble(drawPs.p50Us) && IsFiniteDouble(drawPs.p95Us) && IsFiniteDouble(drawPs.maxUs) &&
+                           IsFiniteDouble(trailPs.p50Us) && IsFiniteDouble(trailPs.p95Us) && IsFiniteDouble(trailPs.maxUs);
+    NOVA_CHECK(ctx, allFinite);
+    char escAdapter[512]{};
+    EscapeJsonString(adapterName, adapterName ? strlen(adapterName) : 0u, escAdapter, sizeof(escAdapter));
+    printf("PERF_D3D12_JSON={\"adapter\":\"%s\","
+           "\"cpu4Node92StepUs\":{\"p50\":%.2f,\"p95\":%.2f,\"max\":%.2f,\"samples\":%u},"
            "\"d3d12Compute128Pass5Us\":{\"p50\":%.2f,\"p95\":%.2f,\"max\":%.2f,\"samples\":%u},"
            "\"d3d12IndirectDrawUs\":{\"p50\":%.2f,\"p95\":%.2f,\"max\":%.2f,\"samples\":%u},"
            "\"v07Split65538ExtractUs\":{\"p50\":%.2f,\"p95\":%.2f,\"max\":%.2f,\"samples\":%u}}\n",
-           cpuPs.p50Us, cpuPs.p95Us, cpuPs.maxUs, cpuPs.samples,
-           compPs.p50Us, compPs.p95Us, compPs.maxUs, compPs.samples,
-           drawPs.p50Us, drawPs.p95Us, drawPs.maxUs, drawPs.samples,
-           trailPs.p50Us, trailPs.p95Us, trailPs.maxUs, trailPs.samples);
+           escAdapter,
+           allFinite ? cpuPs.p50Us : 0.0, allFinite ? cpuPs.p95Us : 0.0, allFinite ? cpuPs.maxUs : 0.0, cpuPs.samples,
+           allFinite ? compPs.p50Us : 0.0, allFinite ? compPs.p95Us : 0.0, allFinite ? compPs.maxUs : 0.0, compPs.samples,
+           allFinite ? drawPs.p50Us : 0.0, allFinite ? drawPs.p95Us : 0.0, allFinite ? drawPs.maxUs : 0.0, drawPs.samples,
+           allFinite ? trailPs.p50Us : 0.0, allFinite ? trailPs.p95Us : 0.0, allFinite ? trailPs.maxUs : 0.0, trailPs.samples);
 
     (void)device.WaitIdle();
-    (void)device.DestroyTextureView(rtv.Value());
-    (void)device.DestroyTexture(rt.Value());
-    (void)device.DestroyRenderPipeline(pso.Value());
-    (void)device.DestroyPipelineLayout(pl.Value());
-    (void)device.DestroyBindGroupLayout(bgl.Value());
-    (void)device.DestroyShaderModule(vsM.Value());
-    (void)device.DestroyShaderModule(psM.Value());
-    (void)device.DestroyBuffer(vb.Value());
-    (void)device.DestroyBuffer(ib.Value());
-    (void)device.DestroyBuffer(du.Value());
-    (void)device.DestroyBuffer(simBuf);
-    (void)device.DestroyBuffer(rBuf);
-    (void)device.DestroyBuffer(sBuf);
-    (void)device.DestroyBuffer(wBuf);
-    (void)device.DestroyBuffer(aBuf);
-    (void)device.DestroyBuffer(pBuf);
-    (void)device.DestroyBuffer(blkBuf);
-    (void)device.DestroyBuffer(indBuf);
-    (void)device.DestroyBuffer(spBuf);
+    if (rtv.IsValid()) (void)device.DestroyTextureView(rtv);
+    if (rt.IsValid()) (void)device.DestroyTexture(rt);
+    if (pso.IsValid()) (void)device.DestroyRenderPipeline(pso);
+    if (pl.IsValid()) (void)device.DestroyPipelineLayout(pl);
+    if (bgl.IsValid()) (void)device.DestroyBindGroupLayout(bgl);
+    if (vsM.IsValid()) (void)device.DestroyShaderModule(vsM);
+    if (psM.IsValid()) (void)device.DestroyShaderModule(psM);
+    if (vb.IsValid()) (void)device.DestroyBuffer(vb);
+    if (ib.IsValid()) (void)device.DestroyBuffer(ib);
+    if (du.IsValid()) (void)device.DestroyBuffer(du);
+    if (simBuf.IsValid()) (void)device.DestroyBuffer(simBuf);
+    if (rBuf.IsValid()) (void)device.DestroyBuffer(rBuf);
+    if (sBuf.IsValid()) (void)device.DestroyBuffer(sBuf);
+    if (wBuf.IsValid()) (void)device.DestroyBuffer(wBuf);
+    if (aBuf.IsValid()) (void)device.DestroyBuffer(aBuf);
+    if (pBuf.IsValid()) (void)device.DestroyBuffer(pBuf);
+    if (blkBuf.IsValid()) (void)device.DestroyBuffer(blkBuf);
+    if (indBuf.IsValid()) (void)device.DestroyBuffer(indBuf);
+    if (spBuf.IsValid()) (void)device.DestroyBuffer(spBuf);
 }
 
 } // namespace
@@ -1976,7 +2291,7 @@ int main(int argc, char** argv) {
     }
 
     TestContext ctx{};
-    TestAllocator alloc;
+    HeapAllocator alloc;
 
     LoadedDxilSet dxil{};
     if (!dxil.LoadAll(dxilDir)) {
@@ -1984,16 +2299,17 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    HWND hwnd = CreateHiddenTestWindow(L"NovaVfxD3D12E2EWin", 256, 256);
+    static constexpr wchar_t kWindowClassName[] = L"NovaVfxD3D12E2EWin";
+    HWND hwnd = CreateHiddenTestWindow(kWindowClassName, 256, 256);
     if (!hwnd) {
         fprintf(stderr, "FAIL CreateHiddenTestWindow\n");
         return 1;
     }
 
     u64 preLossIndirectHash = 0u;
+    D3D12Diagnostics diag{};
     {
         D3D12Surface surface(hwnd);
-        D3D12Diagnostics diag{};
         D3D12Device device(alloc.Context());
         const Result<void> openRes = device.Open(surface, diag, requireValidation);
         if (openRes.IsErr()) {
@@ -2001,6 +2317,7 @@ int main(int argc, char** argv) {
                     requireValidation ? 1 : 0, openRes.GetError().message.Data(), static_cast<u32>(openRes.Code()),
                     openRes.GetError().position);
             DestroyWindow(hwnd);
+            UnregisterClassW(kWindowClassName, GetModuleHandleW(nullptr));
             return 1;
         }
         printf("GPU_D3D12_ADAPTER name=\"%s\" vendor=0x%04x device=0x%04x vramMB=%llu tier=%u validation=%d compute=%d indirect=%d\n",
@@ -2031,30 +2348,43 @@ int main(int argc, char** argv) {
         ctx.EndCase();
 
         ctx.BeginCase("Perf.D3D12GpuComputeDrawAndCpuSim");
-        RunCase6_RealPerf(ctx, device, alloc.Context(), dxil);
+        RunCase6_RealPerf(ctx, device, alloc.Context(), dxil, diag.adapter);
         ctx.EndCase();
 
-        ctx.BeginCase("D3D12.Gen1ZeroErrorsZeroLeaks");
+        ctx.BeginCase("D3D12.Gen1LiveResourcesZero");
         NOVA_CHECK(ctx, device.WaitIdle().IsOk());
-        NOVA_CHECK(ctx, diag.errors == 0u && diag.warnings == 0u && device.LiveBufferCount() == 0u);
-        printf("GPU_D3D12_GEN1_DIAG errors=%u warnings=%u fenceWaits=%llu liveBuffers=%zu\n", diag.errors,
-               diag.warnings, static_cast<unsigned long long>(diag.fenceWaits), device.LiveBufferCount());
+        CheckDeviceZeroLiveResources(ctx, device);
         ctx.EndCase();
     }
+
+    // Assert D3D12 diagnostics AFTER ~D3D12Device() completes ReportLiveDeviceObjects!
+    ctx.BeginCase("D3D12.Gen1ZeroErrorsWarningsLiveLeaks");
+    CheckD3D12DiagnosticsClean(ctx, diag, requireValidation);
+    printf("GPU_D3D12_GEN1_DIAG errors=%u warnings=%u liveLeaks=%u liveAudit=%d fenceWaits=%llu\n", diag.errors,
+           diag.warnings, diag.liveLeaks, diag.liveAuditComplete ? 1 : 0,
+           static_cast<unsigned long long>(diag.fenceWaits));
+    ctx.EndCase();
 
     ctx.BeginCase("Recovery.D3D12DeviceLossRebindZeroLeaksNoDupBurst");
     RunCase5_RecoveryDeviceRebind(ctx, alloc.Context(), hwnd, requireValidation, dxil, preLossIndirectHash, captureDir);
     ctx.EndCase();
 
     DestroyWindow(hwnd);
+    UnregisterClassW(kWindowClassName, GetModuleHandleW(nullptr));
 
     ctx.BeginCase("Memory.ZeroLeaks");
-    NOVA_CHECK(ctx, alloc.ActiveBlocks() == 0u && alloc.ActiveBytes() == 0u);
+    NOVA_CHECK(ctx, alloc.ActiveCount() == 0u && alloc.ActiveBytes() == 0u &&
+                        alloc.InvalidDeallocationCount() == 0u &&
+                        alloc.CrossContextDeallocationCount() == 0u);
     ctx.EndCase();
 
-    printf("VFX_D3D12_E2E_SUMMARY cases=%llu checks=%llu failures=%llu failed_cases=%llu activeBytes=%zu\n",
+    const bool passed = ctx.Finalize();
+    printf("VFX_D3D12_E2E_SUMMARY cases=%llu checks=%llu failures=%llu failed_cases=%llu activeCount=%llu activeBytes=%llu invalidDeallocs=%llu crossCtxDeallocs=%llu\n",
            static_cast<unsigned long long>(ctx.cases), static_cast<unsigned long long>(ctx.checks),
            static_cast<unsigned long long>(ctx.failures), static_cast<unsigned long long>(ctx.failedCases),
-           alloc.ActiveBytes());
-    return ctx.failures == 0u ? 0 : 1;
+           static_cast<unsigned long long>(alloc.ActiveCount()),
+           static_cast<unsigned long long>(alloc.ActiveBytes()),
+           static_cast<unsigned long long>(alloc.InvalidDeallocationCount()),
+           static_cast<unsigned long long>(alloc.CrossContextDeallocationCount()));
+    return passed ? 0 : 1;
 }

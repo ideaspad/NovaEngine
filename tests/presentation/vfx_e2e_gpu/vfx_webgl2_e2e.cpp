@@ -4,6 +4,7 @@
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifdef __EMSCRIPTEN__
@@ -77,15 +78,88 @@ struct TrailParamsStd140 {
 static_assert(sizeof(TrailParamsStd140) == 32u, "TrailParamsStd140 must be 32 B");
 
 // Global report & up to 3 encoded PNG captures for JS/Python extraction.
-char gReportJson[4096]{};
+char gReportJson[8192]{};
 constexpr uint32_t kMaxPngs = 3u;
 uint8_t* gPngBufs[kMaxPngs]{};
 uint32_t gPngSizes[kMaxPngs]{};
 
+void EscapeJsonString(const char* src, size_t srcLen, char* dst, size_t dstCap) noexcept {
+    if (dst == nullptr || dstCap == 0u) {
+        return;
+    }
+    if (src == nullptr) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t out = 0u;
+    const size_t limit = dstCap - 1u;
+    for (size_t i = 0u; i < srcLen; ++i) {
+        const unsigned char ch = static_cast<unsigned char>(src[i]);
+        const char* esc = nullptr;
+        char uBuf[7]{};
+        size_t escLen = 0u;
+        switch (ch) {
+            case '"': esc = "\\\""; escLen = 2u; break;
+            case '\\': esc = "\\\\"; escLen = 2u; break;
+            case '\b': esc = "\\b"; escLen = 2u; break;
+            case '\f': esc = "\\f"; escLen = 2u; break;
+            case '\n': esc = "\\n"; escLen = 2u; break;
+            case '\r': esc = "\\r"; escLen = 2u; break;
+            case '\t': esc = "\\t"; escLen = 2u; break;
+            default:
+                if (ch < 0x20u) {
+                    const int n = snprintf(uBuf, sizeof(uBuf), "\\u%04x", static_cast<unsigned>(ch));
+                    if (n == 6) {
+                        esc = uBuf;
+                        escLen = 6u;
+                    }
+                }
+                break;
+        }
+        if (esc != nullptr) {
+            if (out + escLen > limit) {
+                break;
+            }
+            memcpy(dst + out, esc, escLen);
+            out += escLen;
+        } else {
+            if (out + 1u > limit) {
+                break;
+            }
+            dst[out++] = static_cast<char>(ch);
+        }
+    }
+    dst[out] = '\0';
+}
+
+[[nodiscard]] double JsonSafeFinite(double v, bool& allFinite) noexcept {
+    if (!isfinite(v)) {
+        allFinite = false;
+        return 0.0;
+    }
+    return v;
+}
+
+[[nodiscard]] size_t CountLiveWebGL2Resources(const WebGL2Device& dev) noexcept {
+    return dev.LiveBufferCount() + dev.LiveTextureCount() + dev.LiveTextureViewCount() +
+           dev.LiveSamplerCount() + dev.LiveShaderCount() + dev.LiveBindGroupLayoutCount() +
+           dev.LiveBindGroupCount() + dev.LivePipelineLayoutCount() + dev.LiveRenderPipelineCount() +
+           dev.LiveFenceCount() + dev.LiveSwapchainCount();
+}
+
+void WriteFailJson(const char* stage, const char* err, size_t errLen) noexcept {
+    char escStage[128]{};
+    char escErr[1024]{};
+    EscapeJsonString(stage, stage ? strlen(stage) : 0u, escStage, sizeof(escStage));
+    EscapeJsonString(err, errLen, escErr, sizeof(escErr));
+    snprintf(gReportJson, sizeof(gReportJson), "{\"status\":\"FAIL\",\"stage\":\"%s\",\"err\":\"%s\"}",
+             escStage, escErr);
+}
+
 void ClearStoredPngs() noexcept {
     for (uint32_t i = 0u; i < kMaxPngs; ++i) {
         if (gPngBufs[i] != nullptr) {
-            delete[] gPngBufs[i];
+            free(gPngBufs[i]);
             gPngBufs[i] = nullptr;
             gPngSizes[i] = 0u;
         }
@@ -167,10 +241,16 @@ void StoreRgba8Png(AllocatorContext alloc, uint32_t slot, uint32_t w, uint32_t h
         return;
     }
     if (gPngBufs[slot] != nullptr) {
-        delete[] gPngBufs[slot];
+        free(gPngBufs[slot]);
+        gPngBufs[slot] = nullptr;
+        gPngSizes[slot] = 0u;
     }
-    gPngBufs[slot] = new uint8_t[png.Size()];
-    memcpy(gPngBufs[slot], png.Data(), png.Size());
+    uint8_t* copied = static_cast<uint8_t*>(malloc(png.Size()));
+    if (copied == nullptr) {
+        return;
+    }
+    memcpy(copied, png.Data(), png.Size());
+    gPngBufs[slot] = copied;
     gPngSizes[slot] = static_cast<uint32_t>(png.Size());
 }
 
@@ -235,20 +315,21 @@ struct AnalyticGlPipelineSet {
         const AnalyticUnitQuadData q = MakeAnalyticUnitQuad();
         auto qvbR = dev.CreateBuffer({"gl_qvb", BufferUsage::Vertex | BufferUsage::CopyDst, MemoryType::CPUToGPU,
                                       sizeof(q.vertices)});
+        if (qvbR.IsOk()) quadVb = qvbR.Value();
         auto qibR = dev.CreateBuffer({"gl_qib", BufferUsage::Index | BufferUsage::CopyDst, MemoryType::CPUToGPU,
                                       sizeof(q.indices)});
+        if (qibR.IsOk()) quadIb = qibR.Value();
         auto fuboR = dev.CreateBuffer({"gl_fubo", BufferUsage::Uniform | BufferUsage::CopyDst, MemoryType::CPUToGPU,
                                        kAnalyticViewportUniformBytes});
+        if (fuboR.IsOk()) frameUbo = fuboR.Value();
         auto auboR = dev.CreateBuffer({"gl_aubo", BufferUsage::Uniform | BufferUsage::CopyDst, MemoryType::CPUToGPU,
                                        kAnalyticFrameUniformBytes});
-        if (qvbR.IsErr() || qibR.IsErr() || fuboR.IsErr() || auboR.IsErr()) {
+        if (auboR.IsOk()) analyticUbo = auboR.Value();
+        if (!quadVb.IsValid() || !quadIb.IsValid() || !frameUbo.IsValid() || !analyticUbo.IsValid()) {
             snprintf(failBuf, failCap, "create_analytic_buffers");
+            Destroy(dev);
             return false;
         }
-        quadVb = qvbR.Value();
-        quadIb = qibR.Value();
-        frameUbo = fuboR.Value();
-        analyticUbo = auboR.Value();
         if (dev.WriteBuffer(quadVb, 0u,
                             Span<const u8>(reinterpret_cast<const u8*>(q.vertices.Data()), sizeof(q.vertices)))
                 .IsErr() ||
@@ -256,6 +337,7 @@ struct AnalyticGlPipelineSet {
                             Span<const u8>(reinterpret_cast<const u8*>(q.indices.Data()), sizeof(q.indices)))
                 .IsErr()) {
             snprintf(failBuf, failCap, "upload_unit_quad");
+            Destroy(dev);
             return false;
         }
 
@@ -269,6 +351,7 @@ struct AnalyticGlPipelineSet {
         auto stR = dev.CreateTexture(stDesc);
         if (stR.IsErr()) {
             snprintf(failBuf, failCap, "create_src_tex");
+            Destroy(dev);
             return false;
         }
         srcTex = stR.Value();
@@ -281,22 +364,25 @@ struct AnalyticGlPipelineSet {
         up.bytesPerRow = 16u;
         if (dev.WriteTexturePixels(up, Span<const u8>(whitePx, sizeof(whitePx))).IsErr()) {
             snprintf(failBuf, failCap, "upload_src_tex");
+            Destroy(dev);
             return false;
         }
         auto svR = dev.CreateTextureView(srcTex, {});
+        if (svR.IsOk()) srcView = svR.Value();
         auto ssR = dev.CreateSampler({});
-        if (svR.IsErr() || ssR.IsErr()) {
+        if (ssR.IsOk()) srcSamp = ssR.Value();
+        if (!srcView.IsValid() || !srcSamp.IsValid()) {
             snprintf(failBuf, failCap, "create_src_view_samp");
+            Destroy(dev);
             return false;
         }
-        srcView = svR.Value();
-        srcSamp = ssR.Value();
 
         // Bind group layouts (group 0: srcTex/srcSamp, group 1: frameUbo, analyticUbo, curveTex, curveSamp)
         BindingLayoutEntry g0E[2]{};
         g0E[0] = {0u, BindingType::SampledTexture, ShaderStage::Fragment, 1u};
         g0E[1] = {1u, BindingType::Sampler, ShaderStage::Fragment, 1u};
         auto bgl0R = dev.CreateBindGroupLayout({"gl_bgl0", 0u, Span<const BindingLayoutEntry>(g0E, 2u)});
+        if (bgl0R.IsOk()) bgl0 = bgl0R.Value();
 
         BindingLayoutEntry g1E[4]{};
         g1E[0] = {0u, BindingType::UniformBuffer, ShaderStage::Vertex, 1u};
@@ -304,17 +390,18 @@ struct AnalyticGlPipelineSet {
         g1E[2] = {2u, BindingType::SampledTexture, ShaderStage::Vertex, 1u};
         g1E[3] = {3u, BindingType::Sampler, ShaderStage::Vertex, 1u};
         auto bgl1R = dev.CreateBindGroupLayout({"gl_bgl1", 1u, Span<const BindingLayoutEntry>(g1E, 4u)});
-        if (bgl0R.IsErr() || bgl1R.IsErr()) {
+        if (bgl1R.IsOk()) bgl1 = bgl1R.Value();
+        if (!bgl0.IsValid() || !bgl1.IsValid()) {
             snprintf(failBuf, failCap, "create_bgl");
+            Destroy(dev);
             return false;
         }
-        bgl0 = bgl0R.Value();
-        bgl1 = bgl1R.Value();
 
         const BindGroupLayoutHandle bgls[2] = {bgl0, bgl1};
         auto plR = dev.CreatePipelineLayout({"gl_pl", Span<const BindGroupLayoutHandle>(bgls, 2u)});
         if (plR.IsErr()) {
             snprintf(failBuf, failCap, "create_pl");
+            Destroy(dev);
             return false;
         }
         pipeLayout = plR.Value();
@@ -325,6 +412,7 @@ struct AnalyticGlPipelineSet {
         auto bg0R = dev.CreateBindGroup({"gl_bg0", bgl0, Span<const BindGroupEntry>(bg0E, 2u)});
         if (bg0R.IsErr()) {
             snprintf(failBuf, failCap, "create_bg0");
+            Destroy(dev);
             return false;
         }
         bg0 = bg0R.Value();
@@ -338,16 +426,17 @@ struct AnalyticGlPipelineSet {
         ShaderModuleDesc fsDD{StringView("analyticFsDiag"), ShaderStage::Fragment, StringView("main"),
                               StringView(kAnalyticDiagFsGlsl, strlen(kAnalyticDiagFsGlsl))};
         auto vsR = dev.CreateShaderModule(vsD);
+        if (vsR.IsOk()) vs = vsR.Value();
         auto fsAR = dev.CreateShaderModule(fsAD);
+        if (fsAR.IsOk()) fsAlpha = fsAR.Value();
         auto fsDR = dev.CreateShaderModule(fsDD);
-        if (vsR.IsErr() || fsAR.IsErr() || fsDR.IsErr()) {
+        if (fsDR.IsOk()) fsDiag = fsDR.Value();
+        if (!vs.IsValid() || !fsAlpha.IsValid() || !fsDiag.IsValid()) {
             snprintf(failBuf, failCap, "create_shader_modules:%.*s",
                      static_cast<int>(dev.LastDiagnostic().Size()), dev.LastDiagnostic().Data());
+            Destroy(dev);
             return false;
         }
-        vs = vsR.Value();
-        fsAlpha = fsAR.Value();
-        fsDiag = fsDR.Value();
 
         // Explicit PipelineProgramDesc mapping exact SPIRV-Cross UBOs & combined samplers!
         PipelineUniformBlockMapping ubos[2]{};
@@ -420,6 +509,7 @@ struct AnalyticGlPipelineSet {
         if (psoAR.IsErr()) {
             snprintf(failBuf, failCap, "create_pso_alpha:%.*s",
                      static_cast<int>(dev.LastDiagnostic().Size()), dev.LastDiagnostic().Data());
+            Destroy(dev);
             return false;
         }
         psoAlpha = psoAR.Value();
@@ -437,6 +527,7 @@ struct AnalyticGlPipelineSet {
         if (psoDR.IsErr()) {
             snprintf(failBuf, failCap, "create_pso_diag:%.*s",
                      static_cast<int>(dev.LastDiagnostic().Size()), dev.LastDiagnostic().Data());
+            Destroy(dev);
             return false;
         }
         psoDiag = psoDR.Value();
@@ -444,22 +535,22 @@ struct AnalyticGlPipelineSet {
     }
 
     void Destroy(WebGL2Device& dev) noexcept {
-        if (psoDiag.IsValid()) (void)dev.DestroyRenderPipeline(psoDiag);
-        if (psoAlpha.IsValid()) (void)dev.DestroyRenderPipeline(psoAlpha);
-        if (fsDiag.IsValid()) (void)dev.DestroyShaderModule(fsDiag);
-        if (fsAlpha.IsValid()) (void)dev.DestroyShaderModule(fsAlpha);
-        if (vs.IsValid()) (void)dev.DestroyShaderModule(vs);
-        if (bg0.IsValid()) (void)dev.DestroyBindGroup(bg0);
-        if (pipeLayout.IsValid()) (void)dev.DestroyPipelineLayout(pipeLayout);
-        if (bgl1.IsValid()) (void)dev.DestroyBindGroupLayout(bgl1);
-        if (bgl0.IsValid()) (void)dev.DestroyBindGroupLayout(bgl0);
-        if (srcSamp.IsValid()) (void)dev.DestroySampler(srcSamp);
-        if (srcView.IsValid()) (void)dev.DestroyTextureView(srcView);
-        if (srcTex.IsValid()) (void)dev.DestroyTexture(srcTex);
-        if (analyticUbo.IsValid()) (void)dev.DestroyBuffer(analyticUbo);
-        if (frameUbo.IsValid()) (void)dev.DestroyBuffer(frameUbo);
-        if (quadIb.IsValid()) (void)dev.DestroyBuffer(quadIb);
-        if (quadVb.IsValid()) (void)dev.DestroyBuffer(quadVb);
+        if (psoDiag.IsValid()) { (void)dev.DestroyRenderPipeline(psoDiag); psoDiag = {}; }
+        if (psoAlpha.IsValid()) { (void)dev.DestroyRenderPipeline(psoAlpha); psoAlpha = {}; }
+        if (fsDiag.IsValid()) { (void)dev.DestroyShaderModule(fsDiag); fsDiag = {}; }
+        if (fsAlpha.IsValid()) { (void)dev.DestroyShaderModule(fsAlpha); fsAlpha = {}; }
+        if (vs.IsValid()) { (void)dev.DestroyShaderModule(vs); vs = {}; }
+        if (bg0.IsValid()) { (void)dev.DestroyBindGroup(bg0); bg0 = {}; }
+        if (pipeLayout.IsValid()) { (void)dev.DestroyPipelineLayout(pipeLayout); pipeLayout = {}; }
+        if (bgl1.IsValid()) { (void)dev.DestroyBindGroupLayout(bgl1); bgl1 = {}; }
+        if (bgl0.IsValid()) { (void)dev.DestroyBindGroupLayout(bgl0); bgl0 = {}; }
+        if (srcSamp.IsValid()) { (void)dev.DestroySampler(srcSamp); srcSamp = {}; }
+        if (srcView.IsValid()) { (void)dev.DestroyTextureView(srcView); srcView = {}; }
+        if (srcTex.IsValid()) { (void)dev.DestroyTexture(srcTex); srcTex = {}; }
+        if (analyticUbo.IsValid()) { (void)dev.DestroyBuffer(analyticUbo); analyticUbo = {}; }
+        if (frameUbo.IsValid()) { (void)dev.DestroyBuffer(frameUbo); frameUbo = {}; }
+        if (quadIb.IsValid()) { (void)dev.DestroyBuffer(quadIb); quadIb = {}; }
+        if (quadVb.IsValid()) { (void)dev.DestroyBuffer(quadVb); quadVb = {}; }
     }
 };
 
@@ -537,6 +628,16 @@ AnalyticRunMetrics RunAnalyticSuiteOnDevice(WebGL2Device& dev, AllocatorContext 
 
     auto uploadCurveTex = [&](const AnalyticCurvePage& page, TextureHandle& outTex, TextureViewHandle& outView,
                               SamplerHandle& outSamp, BindGroupHandle& outBg1) -> bool {
+        outTex = {};
+        outView = {};
+        outSamp = {};
+        outBg1 = {};
+        auto cleanupPartial = [&]() noexcept {
+            if (outBg1.IsValid()) { (void)dev.DestroyBindGroup(outBg1); outBg1 = {}; }
+            if (outSamp.IsValid()) { (void)dev.DestroySampler(outSamp); outSamp = {}; }
+            if (outView.IsValid()) { (void)dev.DestroyTextureView(outView); outView = {}; }
+            if (outTex.IsValid()) { (void)dev.DestroyTexture(outTex); outTex = {}; }
+        };
         auto ctR = dev.CreateTexture(page.MakeTextureDesc());
         if (ctR.IsErr()) return false;
         outTex = ctR.Value();
@@ -545,19 +646,28 @@ AnalyticRunMetrics RunAnalyticSuiteOnDevice(WebGL2Device& dev, AllocatorContext 
         cup.width = kAnalyticCurveTableWidth;
         cup.height = page.Height();
         cup.bytesPerRow = kAnalyticCurveTableWidth * sizeof(float);
-        if (dev.WriteTexturePixels(cup, page.RawBytes()).IsErr()) return false;
+        if (dev.WriteTexturePixels(cup, page.RawBytes()).IsErr()) {
+            cleanupPartial();
+            return false;
+        }
         auto cvR = dev.CreateTextureView(outTex, {});
+        if (cvR.IsOk()) outView = cvR.Value();
         auto csR = dev.CreateSampler(page.MakeSamplerDesc());
-        if (cvR.IsErr() || csR.IsErr()) return false;
-        outView = cvR.Value();
-        outSamp = csR.Value();
+        if (csR.IsOk()) outSamp = csR.Value();
+        if (!outView.IsValid() || !outSamp.IsValid()) {
+            cleanupPartial();
+            return false;
+        }
         BindGroupEntry e[4]{};
         e[0] = {0u, BindGroupResource::FromBuffer(pipes.frameUbo, 0u, kAnalyticViewportUniformBytes)};
         e[1] = {1u, BindGroupResource::FromBuffer(pipes.analyticUbo, 0u, kAnalyticFrameUniformBytes)};
         e[2] = {2u, BindGroupResource::FromTextureView(outView)};
         e[3] = {3u, BindGroupResource::FromSampler(outSamp)};
         auto bgR = dev.CreateBindGroup({"gl_bg1", pipes.bgl1, Span<const BindGroupEntry>(e, 4u)});
-        if (bgR.IsErr()) return false;
+        if (bgR.IsErr()) {
+            cleanupPartial();
+            return false;
+        }
         outBg1 = bgR.Value();
         return true;
     };
@@ -602,12 +712,22 @@ AnalyticRunMetrics RunAnalyticSuiteOnDevice(WebGL2Device& dev, AllocatorContext 
         if (outDrawUs) *outDrawUs = t1 - t0;
         outPx.Clear();
         if (!outPx.Reserve(kRgbaBytes)) return false;
-        for (size_t i = 0u; i < kRgbaBytes; ++i) (void)outPx.TryPushBack(0u);
+        for (size_t i = 0u; i < kRgbaBytes; ++i) {
+            if (!outPx.TryPushBack(0u)) return false;
+        }
         return dev.ReadTextureRGBA8TopLeft(rtTex, 0u, Span<u8>(outPx.Data(), kRgbaBytes)).IsOk();
     };
 
+    bool suiteOk = true;
+
     // ---- Test 1: V01 Node 10 Halo (constant birth page + time-only redraw at steps 15, 44, 45, 46) ----
-    {
+    if (suiteOk) {
+        TextureHandle cTex{};
+        TextureViewHandle cView{};
+        SamplerHandle cSamp{};
+        BindGroupHandle bg1{};
+        BufferHandle birthBuf{};
+
         AnalyticEmitterConfig hCfg{};
         hCfg.emitterId = 10u;
         hCfg.instanceSeed = 424242u;
@@ -616,142 +736,189 @@ AnalyticRunMetrics RunAnalyticSuiteOnDevice(WebGL2Device& dev, AllocatorContext 
         AnalyticParticleEmitter halo;
         if (halo.Initialize(alloc, hCfg).IsErr()) {
             snprintf(failBuf, failCap, "halo_init");
-            return m;
+            suiteOk = false;
         }
-        const AnalyticCurveKey alphaKeys[3] = {
-            {0.0f, 0.0f, false},
-            {0.5f, 1.0f, false},
-            {1.0f, 0.0f, false},
-        };
-        if (halo.CurvePage().SetConstantRow(kCurveRowVelX, 0.0f).IsErr() ||
-            halo.CurvePage().SetConstantRow(kCurveRowVelY, 0.0f).IsErr() ||
-            halo.CurvePage().BakeAndSetRow(kCurveRowAlpha, Span<const AnalyticCurveKey>(alphaKeys, 3u)).IsErr()) {
-            snprintf(failBuf, failCap, "halo_curves");
-            return m;
+        if (suiteOk) {
+            const AnalyticCurveKey alphaKeys[3] = {
+                {0.0f, 0.0f, false},
+                {0.5f, 1.0f, false},
+                {1.0f, 0.0f, false},
+            };
+            if (halo.CurvePage().SetConstantRow(kCurveRowVelX, 0.0f).IsErr() ||
+                halo.CurvePage().SetConstantRow(kCurveRowVelY, 0.0f).IsErr() ||
+                halo.CurvePage().BakeAndSetRow(kCurveRowAlpha, Span<const AnalyticCurveKey>(alphaKeys, 3u)).IsErr()) {
+                snprintf(failBuf, failCap, "halo_curves");
+                suiteOk = false;
+            }
         }
-        halo.CurvePage().FinalizeDigest();
+        if (suiteOk) {
+            halo.CurvePage().FinalizeDigest();
+            if (!uploadCurveTex(halo.CurvePage(), cTex, cView, cSamp, bg1)) {
+                snprintf(failBuf, failCap, "halo_upload_curve_tex");
+                suiteOk = false;
+            }
+        }
+        if (suiteOk) {
+            auto birthBufR = dev.CreateBuffer({"gl_halo_birth", BufferUsage::Vertex | BufferUsage::CopyDst,
+                                               MemoryType::CPUToGPU, 4u * kAnalyticBirthRecordBytes});
+            if (birthBufR.IsErr()) {
+                snprintf(failBuf, failCap, "halo_birth_buf");
+                suiteOk = false;
+            } else {
+                birthBuf = birthBufR.Value();
+            }
+        }
+        u32 pageIdx = 0u;
+        if (suiteOk) {
+            auto pageRes = halo.BirthPool().RegisterPhysicalPage(birthBuf, 4u * kAnalyticBirthRecordBytes);
+            if (pageRes.IsErr()) {
+                snprintf(failBuf, failCap, "halo_register_page");
+                suiteOk = false;
+            } else {
+                pageIdx = pageRes.Value();
+            }
+        }
 
+        AnalyticUploadPlan upPlan(alloc);
+        if (suiteOk) {
+            AnalyticBirthRecord rec{};
+            rec.posX = 64.0f;
+            rec.posY = 64.0f;
+            rec.sizeX = 48.0f;
+            rec.sizeY = 48.0f;
+            rec.baseAngularVel = 2.0f;
+            rec.lifetimeSec = 0.75f;
+            rec.initialColorRGBA = 0xFFFFFFFFu;
+            u32 slot = 0u;
+            u64 seq = 0u;
+            if (halo.AdvanceToStep(0u).IsErr() ||
+                halo.BirthPool().TrySpawn(rec, 0u, 90u, slot, seq).IsErr() ||
+                halo.BirthPool().PlanIncrementalUpload(pageIdx, halo.BirthPool().LiveSlotsInBirthOrder(), upPlan).IsErr()) {
+                snprintf(failBuf, failCap, "halo_spawn_plan");
+                suiteOk = false;
+            } else {
+                m.haloInitBirthBytes = upPlan.totalUploadBytes;
+                if (halo.BirthPool().ExecuteUploadToDevice(dev, upPlan, 0u).IsErr() ||
+                    halo.BirthPool().CommitUploadedVersions(upPlan, 1u).IsErr()) {
+                    snprintf(failBuf, failCap, "halo_initial_upload");
+                    suiteOk = false;
+                }
+            }
+        }
+
+        if (suiteOk) {
+            m.haloTimeOnlyBirthBytes = 0u;
+            const u64 steps[4] = {15u, 44u, 45u, 46u};
+            Array<u8> px(alloc);
+            Array<u8> px45A(alloc);
+            Array<u8> px45B(alloc);
+            const size_t centerOff = (64u * kW + 64u) * 4u;
+
+            for (u32 i = 0u; suiteOk && i < 4u; ++i) {
+                if (halo.AdvanceToStep(steps[i]).IsErr() ||
+                    halo.BirthPool().PlanIncrementalUpload(pageIdx, halo.BirthPool().LiveSlotsInBirthOrder(), upPlan).IsErr()) {
+                    snprintf(failBuf, failCap, "halo_step_plan_%u", static_cast<unsigned>(steps[i]));
+                    suiteOk = false;
+                    break;
+                }
+                m.haloTimeOnlyBirthBytes += upPlan.totalUploadBytes; // MUST stay 0!
+                const AnalyticFrameUniforms u = halo.BuildFrameUniforms(Mat3::Identity());
+                if (!drawOne(pipes.psoAlpha, bg1, birthBuf, u, px)) {
+                    snprintf(failBuf, failCap, "halo_draw_step_%u", static_cast<unsigned>(steps[i]));
+                    suiteOk = false;
+                    break;
+                }
+                const u8 rVal = px[centerOff + 0u]; // RGB = white * srcAlpha over black -> equals round(255 * alpha)!
+                if (i == 0u) m.haloAlpha15 = rVal;
+                if (i == 1u) m.haloAlpha44 = rVal;
+                if (i == 2u) {
+                    m.haloAlpha45 = rVal;
+                    px45A.Clear();
+                    if (!px45A.Reserve(kRgbaBytes)) {
+                        snprintf(failBuf, failCap, "halo_px45_reserve");
+                        suiteOk = false;
+                        break;
+                    }
+                    for (size_t k = 0u; k < kRgbaBytes; ++k) {
+                        if (!px45A.TryPushBack(px[k])) {
+                            snprintf(failBuf, failCap, "halo_px45_copy");
+                            suiteOk = false;
+                            break;
+                        }
+                    }
+                    if (!suiteOk) break;
+                    m.haloStep45Hash = Hash64(px.Data(), kRgbaBytes, 0u);
+                    if (saveCaptures) {
+                        StoreRgba8Png(alloc, 0u, kW, kH, px.Data());
+                    }
+                    // Check rotation 0.75 rad at step 45:
+                    // At 0.75 rad (~43 deg), axis-aligned corner (64+22, 64+22) is OUTSIDE rotated 48x48 square (distance from axis ~31 > 24)!
+                    // While rotated tip (64 + 28, 64) is INSIDE rotated square (extends to 24*sqrt(2) ~= 33.9 along X)!
+                    const size_t unrotCornerOff = (86u * kW + 86u) * 4u;
+                    const size_t rotTipOff = (64u * kW + 92u) * 4u;
+                    if (px[unrotCornerOff + 0u] > 10u || px[rotTipOff + 0u] < 240u) {
+                        snprintf(failBuf, failCap, "halo_step45_rotation_check(corner=%u,tip=%u)",
+                                 px[unrotCornerOff + 0u], px[rotTipOff + 0u]);
+                        suiteOk = false;
+                        break;
+                    }
+                    // 0-substep time-only redraw of step 45 -> MUST have 0 pixel diff & 0 birth upload bytes!
+                    if (halo.BirthPool().PlanIncrementalUpload(pageIdx, halo.BirthPool().LiveSlotsInBirthOrder(), upPlan).IsErr()) {
+                        snprintf(failBuf, failCap, "halo_redraw_plan");
+                        suiteOk = false;
+                        break;
+                    }
+                    m.haloTimeOnlyBirthBytes += upPlan.totalUploadBytes;
+                    if (!drawOne(pipes.psoAlpha, bg1, birthBuf, u, px45B)) {
+                        snprintf(failBuf, failCap, "halo_redraw_step45");
+                        suiteOk = false;
+                        break;
+                    }
+                    m.haloRedrawDiff = CountDiffPixels(px45A.Data(), px45B.Data(), kRgbaBytes);
+
+                    // Timed time-only UBO redraw benchmark at step 45 (5 warmup + 25 timed frames, 0 B birth upload!)
+                    if (runPerf) {
+                        static constexpr u32 kWarm = 5u;
+                        static constexpr u32 kIters = 25u;
+                        double times[kIters]{};
+                        for (u32 it = 0u; it < kWarm + kIters; ++it) {
+                            double dtUs = 0.0;
+                            if (!drawOne(pipes.psoAlpha, bg1, birthBuf, u, px, &dtUs)) {
+                                snprintf(failBuf, failCap, "halo_perf_draw");
+                                suiteOk = false;
+                                break;
+                            }
+                            if (it >= kWarm) {
+                                times[it - kWarm] = dtUs;
+                            }
+                        }
+                        if (!suiteOk) break;
+                        SortDoubles(times, kIters);
+                        m.timeOnlyP50Us = times[kIters / 2u];
+                        m.timeOnlyP95Us = times[(kIters * 95u) / 100u];
+                        m.timeOnlyMaxUs = times[kIters - 1u];
+                    }
+                }
+                if (i == 3u) m.haloAlpha46 = rVal;
+            }
+        }
+
+        (void)dev.WaitIdle();
+        if (birthBuf.IsValid()) (void)dev.DestroyBuffer(birthBuf);
+        if (bg1.IsValid()) (void)dev.DestroyBindGroup(bg1);
+        if (cSamp.IsValid()) (void)dev.DestroySampler(cSamp);
+        if (cView.IsValid()) (void)dev.DestroyTextureView(cView);
+        if (cTex.IsValid()) (void)dev.DestroyTexture(cTex);
+    }
+
+    // ---- Test 2: Analytic 32-bit wraparound (0xFFFFFFFE -> 0x00000005) + GPU Diagnostic RGBA8 Readback ----
+    if (suiteOk) {
         TextureHandle cTex{};
         TextureViewHandle cView{};
         SamplerHandle cSamp{};
         BindGroupHandle bg1{};
-        if (!uploadCurveTex(halo.CurvePage(), cTex, cView, cSamp, bg1)) {
-            snprintf(failBuf, failCap, "halo_upload_curve_tex");
-            return m;
-        }
+        BufferHandle birthBuf{};
 
-        auto birthBufR = dev.CreateBuffer({"gl_halo_birth", BufferUsage::Vertex | BufferUsage::CopyDst,
-                                           MemoryType::CPUToGPU, 4u * kAnalyticBirthRecordBytes});
-        if (birthBufR.IsErr()) {
-            snprintf(failBuf, failCap, "halo_birth_buf");
-            return m;
-        }
-        const BufferHandle birthBuf = birthBufR.Value();
-        const u32 pageIdx = halo.BirthPool().RegisterPhysicalPage(birthBuf, 4u * kAnalyticBirthRecordBytes).Value();
-
-        AnalyticBirthRecord rec{};
-        rec.posX = 64.0f;
-        rec.posY = 64.0f;
-        rec.sizeX = 48.0f;
-        rec.sizeY = 48.0f;
-        rec.baseAngularVel = 2.0f;
-        rec.lifetimeSec = 0.75f;
-        rec.initialColorRGBA = 0xFFFFFFFFu;
-        u32 slot = 0u;
-        u64 seq = 0u;
-        (void)halo.AdvanceToStep(0u);
-        (void)halo.BirthPool().TrySpawn(rec, 0u, 90u, slot, seq);
-
-        // Initial upload ONCE (exact 64 bytes!)
-        AnalyticUploadPlan upPlan(alloc);
-        (void)halo.BirthPool().PlanIncrementalUpload(pageIdx, halo.BirthPool().LiveSlotsInBirthOrder(), upPlan);
-        m.haloInitBirthBytes = upPlan.totalUploadBytes;
-        (void)halo.BirthPool().ExecuteUploadToDevice(dev, upPlan, 0u);
-        (void)halo.BirthPool().CommitUploadedVersions(upPlan, 1u);
-
-        m.haloTimeOnlyBirthBytes = 0u;
-        const u64 steps[4] = {15u, 44u, 45u, 46u};
-        Array<u8> px(alloc);
-        Array<u8> px45A(alloc);
-        Array<u8> px45B(alloc);
-        const size_t centerOff = (64u * kW + 64u) * 4u;
-
-        for (u32 i = 0u; i < 4u; ++i) {
-            (void)halo.AdvanceToStep(steps[i]);
-            (void)halo.BirthPool().PlanIncrementalUpload(pageIdx, halo.BirthPool().LiveSlotsInBirthOrder(), upPlan);
-            m.haloTimeOnlyBirthBytes += upPlan.totalUploadBytes; // MUST stay 0!
-            const AnalyticFrameUniforms u = halo.BuildFrameUniforms(Mat3::Identity());
-            if (!drawOne(pipes.psoAlpha, bg1, birthBuf, u, px)) {
-                snprintf(failBuf, failCap, "halo_draw_step_%u", static_cast<unsigned>(steps[i]));
-                return m;
-            }
-            const u8 rVal = px[centerOff + 0u]; // RGB = white * srcAlpha over black -> equals round(255 * alpha)!
-            if (i == 0u) m.haloAlpha15 = rVal;
-            if (i == 1u) m.haloAlpha44 = rVal;
-            if (i == 2u) {
-                m.haloAlpha45 = rVal;
-                px45A.Clear();
-                (void)px45A.Reserve(kRgbaBytes);
-                for (size_t k = 0u; k < kRgbaBytes; ++k) (void)px45A.TryPushBack(px[k]);
-                m.haloStep45Hash = Hash64(px.Data(), kRgbaBytes, 0u);
-                if (saveCaptures) {
-                    StoreRgba8Png(alloc, 0u, kW, kH, px.Data());
-                }
-                // Check rotation 0.75 rad at step 45:
-                // At 0.75 rad (~43 deg), axis-aligned corner (64+22, 64+22) is OUTSIDE rotated 48x48 square (distance from axis ~31 > 24)!
-                // While rotated tip (64 + 28, 64) is INSIDE rotated square (extends to 24*sqrt(2) ~= 33.9 along X)!
-                const size_t unrotCornerOff = (86u * kW + 86u) * 4u;
-                const size_t rotTipOff = (64u * kW + 92u) * 4u;
-                if (px[unrotCornerOff + 0u] > 10u || px[rotTipOff + 0u] < 240u) {
-                    snprintf(failBuf, failCap, "halo_step45_rotation_check(corner=%u,tip=%u)",
-                             px[unrotCornerOff + 0u], px[rotTipOff + 0u]);
-                    return m;
-                }
-                // 0-substep time-only redraw of step 45 -> MUST have 0 pixel diff & 0 birth upload bytes!
-                (void)halo.BirthPool().PlanIncrementalUpload(pageIdx, halo.BirthPool().LiveSlotsInBirthOrder(), upPlan);
-                m.haloTimeOnlyBirthBytes += upPlan.totalUploadBytes;
-                if (!drawOne(pipes.psoAlpha, bg1, birthBuf, u, px45B)) {
-                    snprintf(failBuf, failCap, "halo_redraw_step45");
-                    return m;
-                }
-                m.haloRedrawDiff = CountDiffPixels(px45A.Data(), px45B.Data(), kRgbaBytes);
-            }
-            if (i == 3u) m.haloAlpha46 = rVal;
-        }
-
-        // Timed time-only UBO redraw benchmark (5 warmup + 25 timed frames, 0 B birth upload!)
-        if (runPerf) {
-            (void)halo.AdvanceToStep(45u);
-            const AnalyticFrameUniforms u = halo.BuildFrameUniforms(Mat3::Identity());
-            static constexpr u32 kWarm = 5u;
-            static constexpr u32 kIters = 25u;
-            double times[kIters]{};
-            for (u32 it = 0u; it < kWarm + kIters; ++it) {
-                double dtUs = 0.0;
-                if (!drawOne(pipes.psoAlpha, bg1, birthBuf, u, px, &dtUs)) {
-                    snprintf(failBuf, failCap, "halo_perf_draw");
-                    return m;
-                }
-                if (it >= kWarm) {
-                    times[it - kWarm] = dtUs;
-                }
-            }
-            SortDoubles(times, kIters);
-            m.timeOnlyP50Us = times[kIters / 2u];
-            m.timeOnlyP95Us = times[(kIters * 95u) / 100u];
-            m.timeOnlyMaxUs = times[kIters - 1u];
-        }
-
-        (void)dev.WaitIdle();
-        (void)dev.DestroyBuffer(birthBuf);
-        (void)dev.DestroyBindGroup(bg1);
-        (void)dev.DestroySampler(cSamp);
-        (void)dev.DestroyTextureView(cView);
-        (void)dev.DestroyTexture(cTex);
-    }
-
-    // ---- Test 2: Analytic 32-bit wraparound (0xFFFFFFFE -> 0x00000005) + GPU Diagnostic RGBA8 Readback ----
-    {
         AnalyticEmitterConfig wCfg{};
         wCfg.emitterId = 7u;
         wCfg.instanceSeed = 1u;
@@ -761,109 +928,140 @@ AnalyticRunMetrics RunAnalyticSuiteOnDevice(WebGL2Device& dev, AllocatorContext 
         AnalyticParticleEmitter em;
         if (em.Initialize(alloc, wCfg).IsErr()) {
             snprintf(failBuf, failCap, "wrap_init");
-            return m;
+            suiteOk = false;
         }
-        const AnalyticCurveKey velXKeys[2] = {{0.0f, 0.0f, false}, {1.0f, 4.0f, false}};
-        const AnalyticCurveKey alphaKeys[3] = {{0.0f, 0.25f, false}, {0.5f, 1.0f, true}, {1.0f, 1.0f, false}};
-        if (em.CurvePage().BakeAndSetRow(kCurveRowVelX, Span<const AnalyticCurveKey>(velXKeys, 2u)).IsErr() ||
-            em.CurvePage().SetConstantRow(kCurveRowVelY, 0.0f).IsErr() ||
-            em.CurvePage().BakeAndSetRow(kCurveRowAlpha, Span<const AnalyticCurveKey>(alphaKeys, 3u)).IsErr()) {
-            snprintf(failBuf, failCap, "wrap_curves");
-            return m;
+        if (suiteOk) {
+            const AnalyticCurveKey velXKeys[2] = {{0.0f, 0.0f, false}, {1.0f, 4.0f, false}};
+            const AnalyticCurveKey alphaKeys[3] = {{0.0f, 0.25f, false}, {0.5f, 1.0f, true}, {1.0f, 1.0f, false}};
+            if (em.CurvePage().BakeAndSetRow(kCurveRowVelX, Span<const AnalyticCurveKey>(velXKeys, 2u)).IsErr() ||
+                em.CurvePage().SetConstantRow(kCurveRowVelY, 0.0f).IsErr() ||
+                em.CurvePage().BakeAndSetRow(kCurveRowAlpha, Span<const AnalyticCurveKey>(alphaKeys, 3u)).IsErr()) {
+                snprintf(failBuf, failCap, "wrap_curves");
+                suiteOk = false;
+            }
         }
-        em.CurvePage().FinalizeDigest();
-
-        TextureHandle cTex{};
-        TextureViewHandle cView{};
-        SamplerHandle cSamp{};
-        BindGroupHandle bg1{};
-        if (!uploadCurveTex(em.CurvePage(), cTex, cView, cSamp, bg1)) {
-            snprintf(failBuf, failCap, "wrap_upload_curve");
-            return m;
+        if (suiteOk) {
+            em.CurvePage().FinalizeDigest();
+            if (!uploadCurveTex(em.CurvePage(), cTex, cView, cSamp, bg1)) {
+                snprintf(failBuf, failCap, "wrap_upload_curve");
+                suiteOk = false;
+            }
         }
-        auto birthBufR = dev.CreateBuffer({"gl_wrap_birth", BufferUsage::Vertex | BufferUsage::CopyDst,
-                                           MemoryType::CPUToGPU, 4u * kAnalyticBirthRecordBytes});
-        if (birthBufR.IsErr()) {
-            snprintf(failBuf, failCap, "wrap_birth_buf");
-            return m;
+        if (suiteOk) {
+            auto birthBufR = dev.CreateBuffer({"gl_wrap_birth", BufferUsage::Vertex | BufferUsage::CopyDst,
+                                               MemoryType::CPUToGPU, 4u * kAnalyticBirthRecordBytes});
+            if (birthBufR.IsErr()) {
+                snprintf(failBuf, failCap, "wrap_birth_buf");
+                suiteOk = false;
+            } else {
+                birthBuf = birthBufR.Value();
+            }
         }
-        const BufferHandle birthBuf = birthBufR.Value();
-        const u32 pageIdx = em.BirthPool().RegisterPhysicalPage(birthBuf, 4u * kAnalyticBirthRecordBytes).Value();
+        u32 pageIdx = 0u;
+        if (suiteOk) {
+            auto pageRes = em.BirthPool().RegisterPhysicalPage(birthBuf, 4u * kAnalyticBirthRecordBytes);
+            if (pageRes.IsErr()) {
+                snprintf(failBuf, failCap, "wrap_register_page");
+                suiteOk = false;
+            } else {
+                pageIdx = pageRes.Value();
+            }
+        }
 
         const u64 birthStep = UINT64_C(0xFFFFFFFE);
-        (void)em.AdvanceToStep(birthStep);
-        AnalyticBirthRecord rec{};
-        rec.posX = 10.0f;
-        rec.posY = 20.0f;
-        rec.velX = 3.0f;
-        rec.velY = -2.0f;
-        rec.sizeX = 16.0f;
-        rec.sizeY = 16.0f;
-        rec.lifetimeSec = 2.0f;
-        rec.initialColorRGBA = 0xFFFFFFFFu;
-        u32 slot = 0u;
-        u64 seq = 0u;
-        (void)em.BirthPool().TrySpawn(rec, birthStep, 8u, slot, seq);
-
         AnalyticUploadPlan upPlan(alloc);
-        (void)em.BirthPool().PlanIncrementalUpload(pageIdx, em.BirthPool().LiveSlotsInBirthOrder(), upPlan);
-        m.diagInitBirthBytes = upPlan.totalUploadBytes;
-        (void)em.BirthPool().ExecuteUploadToDevice(dev, upPlan, 0u);
-        (void)em.BirthPool().CommitUploadedVersions(upPlan, 1u);
-
-        m.diagTimeOnlyBirthBytes = 0u;
-        const u64 deltas[4] = {0u, 2u, 4u, 7u};
-        const float expX[4] = {10.0f, 11.75f, 14.0f, 18.3125f};
-        const float expY[4] = {20.0f, 19.5f, 20.0f, 22.625f};
-        Array<u8> px(alloc);
-
-        for (u32 i = 0u; i < 4u; ++i) {
-            (void)em.AdvanceToStep(birthStep + deltas[i]);
-            (void)em.BirthPool().PlanIncrementalUpload(pageIdx, em.BirthPool().LiveSlotsInBirthOrder(), upPlan);
-            m.diagTimeOnlyBirthBytes += upPlan.totalUploadBytes; // MUST be 0!
-            const AnalyticFrameUniforms u = em.BuildFrameUniforms(Mat3::Identity());
-            if (!drawOne(pipes.psoDiag, bg1, birthBuf, u, px)) {
-                snprintf(failBuf, failCap, "wrap_draw_delta_%u", static_cast<unsigned>(deltas[i]));
-                return m;
+        if (suiteOk) {
+            AnalyticBirthRecord rec{};
+            rec.posX = 10.0f;
+            rec.posY = 20.0f;
+            rec.velX = 3.0f;
+            rec.velY = -2.0f;
+            rec.sizeX = 16.0f;
+            rec.sizeY = 16.0f;
+            rec.lifetimeSec = 2.0f;
+            rec.initialColorRGBA = 0xFFFFFFFFu;
+            u32 slot = 0u;
+            u64 seq = 0u;
+            if (em.AdvanceToStep(birthStep).IsErr() ||
+                em.BirthPool().TrySpawn(rec, birthStep, 8u, slot, seq).IsErr() ||
+                em.BirthPool().PlanIncrementalUpload(pageIdx, em.BirthPool().LiveSlotsInBirthOrder(), upPlan).IsErr()) {
+                snprintf(failBuf, failCap, "wrap_spawn_plan");
+                suiteOk = false;
+            } else {
+                m.diagInitBirthBytes = upPlan.totalUploadBytes;
+                if (em.BirthPool().ExecuteUploadToDevice(dev, upPlan, 0u).IsErr() ||
+                    em.BirthPool().CommitUploadedVersions(upPlan, 1u).IsErr()) {
+                    snprintf(failBuf, failCap, "wrap_initial_upload");
+                    suiteOk = false;
+                }
             }
-            const u32 sx = static_cast<u32>(expX[i] + 0.5f);
-            const u32 sy = static_cast<u32>(expY[i] + 0.5f);
-            const size_t off = (static_cast<size_t>(sy) * kW + sx) * 4u;
-            const u32 qx = static_cast<u32>(px[off + 0u]) | (static_cast<u32>(px[off + 1u]) << 8u);
-            const u32 qy = static_cast<u32>(px[off + 2u]) | (static_cast<u32>(px[off + 3u]) << 8u);
-            m.diagDecodedX[i] = static_cast<float>(qx) / 16.0f;
-            m.diagDecodedY[i] = static_cast<float>(qy) / 16.0f;
-            if (fabsf(m.diagDecodedX[i] - expX[i]) > 0.0626f || fabsf(m.diagDecodedY[i] - expY[i]) > 0.0626f) {
-                snprintf(failBuf, failCap, "wrap_diag_mismatch_d%u(got=%.4f,%.4f exp=%.4f,%.4f)",
-                         static_cast<unsigned>(deltas[i]), static_cast<double>(m.diagDecodedX[i]),
-                         static_cast<double>(m.diagDecodedY[i]), static_cast<double>(expX[i]),
-                         static_cast<double>(expY[i]));
-                return m;
-            }
-            if (deltas[i] == 4u) {
-                m.diagDelta4Rgba[0] = px[off + 0u];
-                m.diagDelta4Rgba[1] = px[off + 1u];
-                m.diagDelta4Rgba[2] = px[off + 2u];
-                m.diagDelta4Rgba[3] = px[off + 3u];
-                m.diagDelta4Hash = Hash64(px.Data(), kRgbaBytes, 0u);
-                if (saveCaptures) {
-                    StoreRgba8Png(alloc, 1u, kW, kH, px.Data());
+        }
+
+        if (suiteOk) {
+            m.diagTimeOnlyBirthBytes = 0u;
+            const u64 deltas[4] = {0u, 2u, 4u, 7u};
+            const float expX[4] = {10.0f, 11.75f, 14.0f, 18.3125f};
+            const float expY[4] = {20.0f, 19.5f, 20.0f, 22.625f};
+            Array<u8> px(alloc);
+
+            for (u32 i = 0u; i < 4u; ++i) {
+                if (em.AdvanceToStep(birthStep + deltas[i]).IsErr() ||
+                    em.BirthPool().PlanIncrementalUpload(pageIdx, em.BirthPool().LiveSlotsInBirthOrder(), upPlan).IsErr()) {
+                    snprintf(failBuf, failCap, "wrap_step_plan_%u", static_cast<unsigned>(deltas[i]));
+                    suiteOk = false;
+                    break;
+                }
+                m.diagTimeOnlyBirthBytes += upPlan.totalUploadBytes; // MUST be 0!
+                const AnalyticFrameUniforms u = em.BuildFrameUniforms(Mat3::Identity());
+                if (!drawOne(pipes.psoDiag, bg1, birthBuf, u, px)) {
+                    snprintf(failBuf, failCap, "wrap_draw_delta_%u", static_cast<unsigned>(deltas[i]));
+                    suiteOk = false;
+                    break;
+                }
+                const u32 sx = static_cast<u32>(expX[i] + 0.5f);
+                const u32 sy = static_cast<u32>(expY[i] + 0.5f);
+                const size_t off = (static_cast<size_t>(sy) * kW + sx) * 4u;
+                const u32 qx = static_cast<u32>(px[off + 0u]) | (static_cast<u32>(px[off + 1u]) << 8u);
+                const u32 qy = static_cast<u32>(px[off + 2u]) | (static_cast<u32>(px[off + 3u]) << 8u);
+                m.diagDecodedX[i] = static_cast<float>(qx) / 16.0f;
+                m.diagDecodedY[i] = static_cast<float>(qy) / 16.0f;
+                if (fabsf(m.diagDecodedX[i] - expX[i]) > 0.0626f || fabsf(m.diagDecodedY[i] - expY[i]) > 0.0626f) {
+                    snprintf(failBuf, failCap, "wrap_diag_mismatch_d%u(got=%.4f,%.4f exp=%.4f,%.4f)",
+                             static_cast<unsigned>(deltas[i]), static_cast<double>(m.diagDecodedX[i]),
+                             static_cast<double>(m.diagDecodedY[i]), static_cast<double>(expX[i]),
+                             static_cast<double>(expY[i]));
+                    suiteOk = false;
+                    break;
+                }
+                if (deltas[i] == 4u) {
+                    m.diagDelta4Rgba[0] = px[off + 0u];
+                    m.diagDelta4Rgba[1] = px[off + 1u];
+                    m.diagDelta4Rgba[2] = px[off + 2u];
+                    m.diagDelta4Rgba[3] = px[off + 3u];
+                    m.diagDelta4Hash = Hash64(px.Data(), kRgbaBytes, 0u);
+                    if (saveCaptures) {
+                        StoreRgba8Png(alloc, 1u, kW, kH, px.Data());
+                    }
                 }
             }
         }
 
         (void)dev.WaitIdle();
-        (void)dev.DestroyBuffer(birthBuf);
-        (void)dev.DestroyBindGroup(bg1);
-        (void)dev.DestroySampler(cSamp);
-        (void)dev.DestroyTextureView(cView);
-        (void)dev.DestroyTexture(cTex);
+        if (birthBuf.IsValid()) (void)dev.DestroyBuffer(birthBuf);
+        if (bg1.IsValid()) (void)dev.DestroyBindGroup(bg1);
+        if (cSamp.IsValid()) (void)dev.DestroySampler(cSamp);
+        if (cView.IsValid()) (void)dev.DestroyTextureView(cView);
+        if (cTex.IsValid()) (void)dev.DestroyTexture(cTex);
     }
 
     (void)dev.WaitIdle();
     (void)dev.DestroyTextureView(rtView);
     (void)dev.DestroyTexture(rtTex);
     pipes.Destroy(dev);
+
+    if (!suiteOk) {
+        return m;
+    }
 
     // Final invariant verification
     const bool haloAlphaOk = (m.haloAlpha15 >= 83u && m.haloAlpha15 <= 87u) &&
@@ -893,24 +1091,54 @@ AnalyticRunMetrics RunAnalyticSuiteOnDevice(WebGL2Device& dev, AllocatorContext 
 
 bool RunV07TrailOnWebGL2(WebGL2Device& dev, AllocatorContext alloc, u32& outMainGap, u32& outHalfGap,
                          u32& outReuseGap, char* failBuf, size_t failCap) noexcept {
+    BindGroupLayoutHandle bgl{};
+    PipelineLayoutHandle pl{};
+    ShaderModuleHandle vs{};
+    ShaderModuleHandle fs{};
+    BufferHandle ubo{};
+    BindGroupHandle bg{};
+    RenderPipelineHandle pso{};
+
+    auto cleanupPipeline = [&]() noexcept {
+        (void)dev.WaitIdle();
+        if (pso.IsValid()) { (void)dev.DestroyRenderPipeline(pso); pso = {}; }
+        if (bg.IsValid()) { (void)dev.DestroyBindGroup(bg); bg = {}; }
+        if (ubo.IsValid()) { (void)dev.DestroyBuffer(ubo); ubo = {}; }
+        if (fs.IsValid()) { (void)dev.DestroyShaderModule(fs); fs = {}; }
+        if (vs.IsValid()) { (void)dev.DestroyShaderModule(vs); vs = {}; }
+        if (pl.IsValid()) { (void)dev.DestroyPipelineLayout(pl); pl = {}; }
+        if (bgl.IsValid()) { (void)dev.DestroyBindGroupLayout(bgl); bgl = {}; }
+    };
+
     // Build trail pipeline
     BindingLayoutEntry e0[1] = {{0u, BindingType::UniformBuffer, ShaderStage::Vertex, 1u}};
     auto bglR = dev.CreateBindGroupLayout({"gl_tr_bgl", 0u, Span<const BindingLayoutEntry>(e0, 1u)});
-    if (bglR.IsErr()) { snprintf(failBuf, failCap, "tr_bgl"); return false; }
-    const BindGroupLayoutHandle bglA[1] = {bglR.Value()};
-    auto plR = dev.CreatePipelineLayout({"gl_tr_pl", Span<const BindGroupLayoutHandle>(bglA, 1u)});
-    auto vsR = dev.CreateShaderModule({StringView("trVs"), ShaderStage::Vertex, StringView("main"),
-                                       StringView(kWebGL2TrailVsGlsl, strlen(kWebGL2TrailVsGlsl))});
-    auto fsR = dev.CreateShaderModule({StringView("trFs"), ShaderStage::Fragment, StringView("main"),
-                                       StringView(kWebGL2TrailFsGlsl, strlen(kWebGL2TrailFsGlsl))});
-    auto uboR = dev.CreateBuffer({"gl_tr_ubo", BufferUsage::Uniform | BufferUsage::CopyDst, MemoryType::CPUToGPU,
-                                  sizeof(TrailParamsStd140)});
-    if (plR.IsErr() || vsR.IsErr() || fsR.IsErr() || uboR.IsErr()) {
-        snprintf(failBuf, failCap, "tr_res");
+    if (bglR.IsErr()) {
+        snprintf(failBuf, failCap, "tr_bgl");
+        cleanupPipeline();
         return false;
     }
-    BindGroupEntry bge[1] = {{0u, BindGroupResource::FromBuffer(uboR.Value(), 0u, sizeof(TrailParamsStd140))}};
-    auto bgR = dev.CreateBindGroup({"gl_tr_bg", bglR.Value(), Span<const BindGroupEntry>(bge, 1u)});
+    bgl = bglR.Value();
+    const BindGroupLayoutHandle bglA[1] = {bgl};
+    auto plR = dev.CreatePipelineLayout({"gl_tr_pl", Span<const BindGroupLayoutHandle>(bglA, 1u)});
+    if (plR.IsOk()) pl = plR.Value();
+    auto vsR = dev.CreateShaderModule({StringView("trVs"), ShaderStage::Vertex, StringView("main"),
+                                       StringView(kWebGL2TrailVsGlsl, strlen(kWebGL2TrailVsGlsl))});
+    if (vsR.IsOk()) vs = vsR.Value();
+    auto fsR = dev.CreateShaderModule({StringView("trFs"), ShaderStage::Fragment, StringView("main"),
+                                       StringView(kWebGL2TrailFsGlsl, strlen(kWebGL2TrailFsGlsl))});
+    if (fsR.IsOk()) fs = fsR.Value();
+    auto uboR = dev.CreateBuffer({"gl_tr_ubo", BufferUsage::Uniform | BufferUsage::CopyDst, MemoryType::CPUToGPU,
+                                  sizeof(TrailParamsStd140)});
+    if (uboR.IsOk()) ubo = uboR.Value();
+    if (!pl.IsValid() || !vs.IsValid() || !fs.IsValid() || !ubo.IsValid()) {
+        snprintf(failBuf, failCap, "tr_res");
+        cleanupPipeline();
+        return false;
+    }
+    BindGroupEntry bge[1] = {{0u, BindGroupResource::FromBuffer(ubo, 0u, sizeof(TrailParamsStd140))}};
+    auto bgR = dev.CreateBindGroup({"gl_tr_bg", bgl, Span<const BindGroupEntry>(bge, 1u)});
+    if (bgR.IsOk()) bg = bgR.Value();
 
     PipelineUniformBlockMapping uboMap{};
     uboMap.group = 0u;
@@ -934,26 +1162,35 @@ bool RunV07TrailOnWebGL2(WebGL2Device& dev, AllocatorContext alloc, u32& outMain
     const ColorTargetState ct{Format::RGBA8Unorm};
     RenderPipelineDesc rpd{};
     rpd.label = StringView("gl_tr_pso");
-    rpd.layout = plR.Value();
-    rpd.vertexShader = vsR.Value();
-    rpd.fragmentShader = fsR.Value();
+    rpd.layout = pl;
+    rpd.vertexShader = vs;
+    rpd.fragmentShader = fs;
     rpd.vertexLayout = {Span<const VertexBufferLayout>(&vbl, 1u), Span<const VertexAttribute>(va, 3u)};
     rpd.primitive.topology = PrimitiveTopology::TriangleList;
     rpd.primitive.cullMode = CullMode::None;
     rpd.colorTargets = Span<const ColorTargetState>(&ct, 1u);
     rpd.programDesc = &prog;
     auto psoR = dev.CreateRenderPipeline(rpd);
-    if (bgR.IsErr() || psoR.IsErr()) {
+    if (psoR.IsOk()) pso = psoR.Value();
+    if (!bg.IsValid() || !pso.IsValid()) {
         snprintf(failBuf, failCap, "tr_pso:%.*s", static_cast<int>(dev.LastDiagnostic().Size()),
                  dev.LastDiagnostic().Data());
+        cleanupPipeline();
         return false;
     }
 
     auto renderSink = [&](const MemoryGeometrySink& sink, u32 w, u32 h, Array<u8>& outPx) -> bool {
+        BufferHandle vb{};
+        BufferHandle ib{};
+        TextureHandle rt{};
+        TextureViewHandle rtv{};
+
         const u64 vbSz = static_cast<u64>(sink.Vertices().Size()) * sizeof(Vertex2D);
         const u64 ibSz = static_cast<u64>(sink.Indices16().Size()) * sizeof(u16);
         auto vbR = dev.CreateBuffer({"gl_tr_vb", BufferUsage::Vertex | BufferUsage::CopyDst, MemoryType::CPUToGPU, vbSz});
+        if (vbR.IsOk()) vb = vbR.Value();
         auto ibR = dev.CreateBuffer({"gl_tr_ib", BufferUsage::Index | BufferUsage::CopyDst, MemoryType::CPUToGPU, ibSz});
+        if (ibR.IsOk()) ib = ibR.Value();
         TextureDesc tDesc{};
         tDesc.dimension = TextureDimension::Dim2D;
         tDesc.extent = {w, h, 1u};
@@ -961,27 +1198,36 @@ bool RunV07TrailOnWebGL2(WebGL2Device& dev, AllocatorContext alloc, u32& outMain
         tDesc.format = Format::RGBA8Unorm;
         tDesc.usage = TextureUsage::ColorAttachment | TextureUsage::CopySrc;
         auto rtR = dev.CreateTexture(tDesc);
-        if (vbR.IsErr() || ibR.IsErr() || rtR.IsErr()) return false;
-        auto rtvR = dev.CreateTextureView(rtR.Value(), {});
-        if (rtvR.IsErr()) return false;
+        if (rtR.IsOk()) rt = rtR.Value();
+        bool ok = vb.IsValid() && ib.IsValid() && rt.IsValid();
+        if (ok) {
+            auto rtvR = dev.CreateTextureView(rt, {});
+            if (rtvR.IsOk()) {
+                rtv = rtvR.Value();
+            } else {
+                ok = false;
+            }
+        }
 
-        TrailParamsStd140 tp{{0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h)}, {0.0f, 0.0f, 0.0f, 0.0f}};
-        bool ok = dev.WriteBuffer(uboR.Value(), 0u, Span<const u8>(reinterpret_cast<const u8*>(&tp), sizeof(tp))).IsOk() &&
-                  dev.WriteBuffer(vbR.Value(), 0u, Span<const u8>(reinterpret_cast<const u8*>(sink.Vertices().Data()), vbSz)).IsOk() &&
-                  dev.WriteBuffer(ibR.Value(), 0u, Span<const u8>(reinterpret_cast<const u8*>(sink.Indices16().Data()), ibSz)).IsOk();
+        if (ok) {
+            TrailParamsStd140 tp{{0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h)}, {0.0f, 0.0f, 0.0f, 0.0f}};
+            ok = dev.WriteBuffer(ubo, 0u, Span<const u8>(reinterpret_cast<const u8*>(&tp), sizeof(tp))).IsOk() &&
+                 dev.WriteBuffer(vb, 0u, Span<const u8>(reinterpret_cast<const u8*>(sink.Vertices().Data()), vbSz)).IsOk() &&
+                 dev.WriteBuffer(ib, 0u, Span<const u8>(reinterpret_cast<const u8*>(sink.Indices16().Data()), ibSz)).IsOk();
+        }
         if (ok) {
             CommandEncoder enc;
             RenderPassColorAttachment att{};
-            att.view = rtvR.Value();
+            att.view = rtv;
             att.loadOp = LoadOp::Clear;
             att.storeOp = StoreOp::Store;
             att.clearValue = {0.0f, 0.0f, 0.0f, 1.0f};
             ok = enc.Initialize(dev, alloc).IsOk() &&
                  enc.BeginRenderPass({"gl_tr_pass", Span<const RenderPassColorAttachment>(&att, 1u)}).IsOk() &&
                  enc.SetViewport(ViewportRect{0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h), 0.0f, 1.0f}).IsOk() &&
-                 enc.SetScissor(Rect2D{0, 0, w, h}).IsOk() && enc.SetPipeline(psoR.Value()).IsOk() &&
-                 enc.SetBindGroup(0u, bgR.Value()).IsOk() && enc.SetVertexBuffer(0u, vbR.Value(), 0u).IsOk() &&
-                 enc.SetIndexBuffer(ibR.Value(), IndexFormat::Uint16, 0u).IsOk() &&
+                 enc.SetScissor(Rect2D{0, 0, w, h}).IsOk() && enc.SetPipeline(pso).IsOk() &&
+                 enc.SetBindGroup(0u, bg).IsOk() && enc.SetVertexBuffer(0u, vb, 0u).IsOk() &&
+                 enc.SetIndexBuffer(ib, IndexFormat::Uint16, 0u).IsOk() &&
                  enc.DrawIndexed(static_cast<u32>(sink.Indices16().Size()), 1u, 0u, 0, 0u).IsOk() &&
                  enc.EndRenderPass().IsOk();
             if (ok) {
@@ -994,13 +1240,13 @@ bool RunV07TrailOnWebGL2(WebGL2Device& dev, AllocatorContext alloc, u32& outMain
             outPx.Clear();
             ok = outPx.Reserve(bytes);
             for (size_t i = 0u; ok && i < bytes; ++i) ok = outPx.TryPushBack(0u);
-            if (ok) ok = dev.ReadTextureRGBA8TopLeft(rtR.Value(), 0u, Span<u8>(outPx.Data(), bytes)).IsOk();
+            if (ok) ok = dev.ReadTextureRGBA8TopLeft(rt, 0u, Span<u8>(outPx.Data(), bytes)).IsOk();
         }
         (void)dev.WaitIdle();
-        (void)dev.DestroyTextureView(rtvR.Value());
-        (void)dev.DestroyTexture(rtR.Value());
-        (void)dev.DestroyBuffer(vbR.Value());
-        (void)dev.DestroyBuffer(ibR.Value());
+        if (rtv.IsValid()) (void)dev.DestroyTextureView(rtv);
+        if (rt.IsValid()) (void)dev.DestroyTexture(rt);
+        if (vb.IsValid()) (void)dev.DestroyBuffer(vb);
+        if (ib.IsValid()) (void)dev.DestroyBuffer(ib);
         return ok;
     };
 
@@ -1018,12 +1264,14 @@ bool RunV07TrailOnWebGL2(WebGL2Device& dev, AllocatorContext alloc, u32& outMain
         trail.StepSample(1u, 0.0, Vec2(20.0f, 64.0f)).IsErr() ||
         trail.StepSample(2u, 0.1, Vec2(88.0f, 64.0f)).IsErr()) {
         snprintf(failBuf, failCap, "tr_step1");
+        cleanupPipeline();
         return false;
     }
     trail.Detach();
     if (trail.StepSample(3u, 0.2, Vec2(168.0f, 64.0f)).IsErr() ||
         trail.StepSample(4u, 0.3, Vec2(236.0f, 64.0f)).IsErr()) {
         snprintf(failBuf, failCap, "tr_step2");
+        cleanupPipeline();
         return false;
     }
 
@@ -1040,6 +1288,7 @@ bool RunV07TrailOnWebGL2(WebGL2Device& dev, AllocatorContext alloc, u32& outMain
                             meta)
             .IsErr()) {
         snprintf(failBuf, failCap, "tr_extract");
+        cleanupPipeline();
         return false;
     }
 
@@ -1047,6 +1296,7 @@ bool RunV07TrailOnWebGL2(WebGL2Device& dev, AllocatorContext alloc, u32& outMain
     Array<u8> halfPx(alloc);
     if (!renderSink(sMain, 256u, 256u, mainPx) || !renderSink(sHalf, 128u, 128u, halfPx)) {
         snprintf(failBuf, failCap, "tr_render");
+        cleanupPipeline();
         return false;
     }
     const u32 mR1 = CountLitPixels(mainPx.Data(), 256u, 256u, 24u, 58u, 84u, 70u);
@@ -1062,6 +1312,7 @@ bool RunV07TrailOnWebGL2(WebGL2Device& dev, AllocatorContext alloc, u32& outMain
     if (trail.StepSample(1u, 10.0, Vec2(168.0f, 192.0f)).IsErr() ||
         trail.StepSample(2u, 10.1, Vec2(236.0f, 192.0f)).IsErr()) {
         snprintf(failBuf, failCap, "tr_reuse_step");
+        cleanupPipeline();
         return false;
     }
     MemoryGeometrySink sReuse;
@@ -1070,19 +1321,13 @@ bool RunV07TrailOnWebGL2(WebGL2Device& dev, AllocatorContext alloc, u32& outMain
         trail.ExtractToSink(sReuse, 10.1, style, Transform2D::Identity(), Transform2D::Identity(), 1.0f, meta).IsErr() ||
         !renderSink(sReuse, 256u, 256u, reusePx)) {
         snprintf(failBuf, failCap, "tr_reuse_render");
+        cleanupPipeline();
         return false;
     }
     outReuseGap = CountLitPixels(reusePx.Data(), 256u, 256u, 0u, 0u, 256u, 160u);
     const u32 rLit = CountLitPixels(reusePx.Data(), 256u, 256u, 172u, 186u, 232u, 198u);
 
-    (void)dev.WaitIdle();
-    (void)dev.DestroyRenderPipeline(psoR.Value());
-    (void)dev.DestroyBindGroup(bgR.Value());
-    (void)dev.DestroyBuffer(uboR.Value());
-    (void)dev.DestroyShaderModule(fsR.Value());
-    (void)dev.DestroyShaderModule(vsR.Value());
-    (void)dev.DestroyPipelineLayout(plR.Value());
-    (void)dev.DestroyBindGroupLayout(bglR.Value());
+    cleanupPipeline();
 
     if (mR1 <= 400u || mR2 <= 400u || outMainGap != 0u || hR1 <= 100u || hR2 <= 100u || outHalfGap != 0u ||
         outReuseGap != 0u || rLit <= 400u) {
@@ -1119,6 +1364,12 @@ const char* nova_vfx_webgl2_run() {
     bool badLayoutRejected = false;
     u32 glErr1 = 999u;
     u32 glErr2 = 999u;
+    bool ctxLost1 = true;
+    bool ctxLost2 = true;
+    size_t liveRes1 = 999u;
+    size_t liveRes2 = 999u;
+    u64 liveProgs1 = 999u;
+    u64 liveProgs2 = 999u;
 
     // ---- Gen 1 WebGL2Device: V01 Analytic + Wraparound Diagnostic + V07 Trail + Failure + Perf ----
     {
@@ -1130,8 +1381,7 @@ const char* nova_vfx_webgl2_run() {
         String diag(alloc);
         auto devRes = WebGL2Device::Create(alloc, desc, &diag);
         if (devRes.IsErr()) {
-            snprintf(gReportJson, sizeof(gReportJson), "{\"status\":\"FAIL\",\"stage\":\"create_gen1\",\"err\":\"%.*s\"}",
-                     static_cast<int>(diag.View().Size()), diag.View().Data());
+            WriteFailJson("create_gen1", diag.View().Data(), diag.View().Size());
             return gReportJson;
         }
         Unique<WebGL2Device> dev = static_cast<Unique<WebGL2Device>&&>(devRes.Value());
@@ -1147,16 +1397,17 @@ const char* nova_vfx_webgl2_run() {
 
         gen1 = RunAnalyticSuiteOnDevice(*dev, alloc, true, true, failBuf, sizeof(failBuf));
         if (!gen1.ok) {
-            snprintf(gReportJson, sizeof(gReportJson), "{\"status\":\"FAIL\",\"stage\":\"gen1_analytic\",\"err\":\"%s\"}",
-                     failBuf);
+            WriteFailJson("gen1_analytic", failBuf, strlen(failBuf));
             return gReportJson;
         }
         if (!RunV07TrailOnWebGL2(*dev, alloc, v07MainGap, v07HalfGap, v07ReuseGap, failBuf, sizeof(failBuf))) {
-            snprintf(gReportJson, sizeof(gReportJson), "{\"status\":\"FAIL\",\"stage\":\"gen1_v07\",\"err\":\"%s\"}",
-                     failBuf);
+            WriteFailJson("gen1_v07", failBuf, strlen(failBuf));
             return gReportJson;
         }
         glErr1 = dev->PollGlError();
+        ctxLost1 = dev->IsContextLost();
+        liveRes1 = CountLiveWebGL2Resources(*dev);
+        liveProgs1 = dev->GetProgramStats().livePrograms;
     }
 
     // ---- Gen 2 WebGL2Device (Context Loss / Recreate Recovery): re-render & verify 0 pixel diff! ----
@@ -1169,30 +1420,62 @@ const char* nova_vfx_webgl2_run() {
         String diag(alloc);
         auto devRes = WebGL2Device::Create(alloc, desc, &diag);
         if (devRes.IsErr()) {
-            snprintf(gReportJson, sizeof(gReportJson), "{\"status\":\"FAIL\",\"stage\":\"create_gen2\",\"err\":\"%.*s\"}",
-                     static_cast<int>(diag.View().Size()), diag.View().Data());
+            WriteFailJson("create_gen2", diag.View().Data(), diag.View().Size());
             return gReportJson;
         }
         Unique<WebGL2Device> dev2 = static_cast<Unique<WebGL2Device>&&>(devRes.Value());
         gen2 = RunAnalyticSuiteOnDevice(*dev2, alloc, false, false, failBuf, sizeof(failBuf));
         if (!gen2.ok) {
-            snprintf(gReportJson, sizeof(gReportJson), "{\"status\":\"FAIL\",\"stage\":\"gen2_recovery\",\"err\":\"%s\"}",
-                     failBuf);
+            WriteFailJson("gen2_recovery", failBuf, strlen(failBuf));
             return gReportJson;
         }
         glErr2 = dev2->PollGlError();
+        ctxLost2 = dev2->IsContextLost();
+        liveRes2 = CountLiveWebGL2Resources(*dev2);
+        liveProgs2 = dev2->GetProgramStats().livePrograms;
     }
 
     const bool recoveryExact = (gen2.haloStep45Hash == gen1.haloStep45Hash) &&
                                (gen2.diagDelta4Hash == gen1.diagDelta4Hash);
-    const size_t activeBytes = heap.ActiveBytes();
+    const uint64_t activeCount = heap.ActiveCount();
+    const uint64_t activeBytes = heap.ActiveBytes();
+    const uint64_t invalidDeallocs = heap.InvalidDeallocationCount();
+    const uint64_t crossCtxDeallocs = heap.CrossContextDeallocationCount();
+
+    bool allFinite = true;
+    const double dx0 = JsonSafeFinite(static_cast<double>(gen1.diagDecodedX[0]), allFinite);
+    const double dx1 = JsonSafeFinite(static_cast<double>(gen1.diagDecodedX[1]), allFinite);
+    const double dx2 = JsonSafeFinite(static_cast<double>(gen1.diagDecodedX[2]), allFinite);
+    const double dx3 = JsonSafeFinite(static_cast<double>(gen1.diagDecodedX[3]), allFinite);
+    const double dy0 = JsonSafeFinite(static_cast<double>(gen1.diagDecodedY[0]), allFinite);
+    const double dy1 = JsonSafeFinite(static_cast<double>(gen1.diagDecodedY[1]), allFinite);
+    const double dy2 = JsonSafeFinite(static_cast<double>(gen1.diagDecodedY[2]), allFinite);
+    const double dy3 = JsonSafeFinite(static_cast<double>(gen1.diagDecodedY[3]), allFinite);
+    const double p50 = JsonSafeFinite(gen1.timeOnlyP50Us, allFinite);
+    const double p95 = JsonSafeFinite(gen1.timeOnlyP95Us, allFinite);
+    const double pMax = JsonSafeFinite(gen1.timeOnlyMaxUs, allFinite);
+
+    const bool allocClean = (activeCount == 0u) && (activeBytes == 0u) && (invalidDeallocs == 0u) &&
+                            (crossCtxDeallocs == 0u);
+    const bool glClean = (glErr1 == 0u) && (glErr2 == 0u) && !ctxLost1 && !ctxLost2 && (liveRes1 == 0u) &&
+                         (liveRes2 == 0u) && (liveProgs1 == 0u) && (liveProgs2 == 0u);
     const bool allOk = gen1.ok && gen2.ok && recoveryExact && computeAbsent && badLayoutRejected &&
-                       glErr1 == 0u && glErr2 == 0u && activeBytes == 0u;
+                       glClean && allocClean && allFinite;
+
+    char escVendor[512]{};
+    char escRenderer[1024]{};
+    EscapeJsonString(vendorStr, strlen(vendorStr), escVendor, sizeof(escVendor));
+    EscapeJsonString(rendererStr, strlen(rendererStr), escRenderer, sizeof(escRenderer));
 
     snprintf(gReportJson, sizeof(gReportJson),
              "{\"status\":\"%s\","
              "\"vendor\":\"%s\",\"renderer\":\"%s\","
-             "\"glErrGen1\":%u,\"glErrGen2\":%u,\"activeBytes\":%zu,"
+             "\"glErrGen1\":%u,\"glErrGen2\":%u,"
+             "\"contextLostGen1\":%s,\"contextLostGen2\":%s,"
+             "\"liveResourcesGen1\":%zu,\"liveResourcesGen2\":%zu,"
+             "\"liveProgramsGen1\":%llu,\"liveProgramsGen2\":%llu,"
+             "\"activeCount\":%llu,\"activeBytes\":%llu,"
+             "\"invalidDeallocations\":%llu,\"crossContextDeallocations\":%llu,"
              "\"computeAbsent\":%s,\"badAnalyticLayoutRejected\":%s,"
              "\"v01Analytic\":{"
              "\"haloInitBirthBytes\":%llu,\"haloTimeOnlyBirthBytes\":%llu,"
@@ -1205,7 +1488,11 @@ const char* nova_vfx_webgl2_run() {
              "\"v07Trail\":{\"mainGapLitPixels\":%u,\"halfGapLitPixels\":%u,\"reuseGapLitPixels\":%u},"
              "\"recovery\":{\"gen2HaloHashMatch\":%s,\"gen2DiagHashMatch\":%s},"
              "\"perfTimeOnlyRedrawUs\":{\"p50\":%.2f,\"p95\":%.2f,\"max\":%.2f,\"samples\":25}}",
-             allOk ? "PASS" : "FAIL", vendorStr, rendererStr, glErr1, glErr2, activeBytes,
+             allOk ? "PASS" : "FAIL", escVendor, escRenderer, glErr1, glErr2,
+             ctxLost1 ? "true" : "false", ctxLost2 ? "true" : "false", liveRes1, liveRes2,
+             static_cast<unsigned long long>(liveProgs1), static_cast<unsigned long long>(liveProgs2),
+             static_cast<unsigned long long>(activeCount), static_cast<unsigned long long>(activeBytes),
+             static_cast<unsigned long long>(invalidDeallocs), static_cast<unsigned long long>(crossCtxDeallocs),
              computeAbsent ? "true" : "false", badLayoutRejected ? "true" : "false",
              static_cast<unsigned long long>(gen1.haloInitBirthBytes),
              static_cast<unsigned long long>(gen1.haloTimeOnlyBirthBytes), gen1.haloAlpha15, gen1.haloAlpha44,
@@ -1214,14 +1501,10 @@ const char* nova_vfx_webgl2_run() {
              static_cast<unsigned long long>(gen1.diagInitBirthBytes),
              static_cast<unsigned long long>(gen1.diagTimeOnlyBirthBytes), gen1.diagDelta4Rgba[0],
              gen1.diagDelta4Rgba[1], gen1.diagDelta4Rgba[2], gen1.diagDelta4Rgba[3],
-             static_cast<double>(gen1.diagDecodedX[0]), static_cast<double>(gen1.diagDecodedX[1]),
-             static_cast<double>(gen1.diagDecodedX[2]), static_cast<double>(gen1.diagDecodedX[3]),
-             static_cast<double>(gen1.diagDecodedY[0]), static_cast<double>(gen1.diagDecodedY[1]),
-             static_cast<double>(gen1.diagDecodedY[2]), static_cast<double>(gen1.diagDecodedY[3]),
+             dx0, dx1, dx2, dx3, dy0, dy1, dy2, dy3,
              static_cast<unsigned long long>(gen1.diagDelta4Hash), v07MainGap, v07HalfGap, v07ReuseGap,
              (gen2.haloStep45Hash == gen1.haloStep45Hash) ? "true" : "false",
-             (gen2.diagDelta4Hash == gen1.diagDelta4Hash) ? "true" : "false", gen1.timeOnlyP50Us, gen1.timeOnlyP95Us,
-             gen1.timeOnlyMaxUs);
+             (gen2.diagDelta4Hash == gen1.diagDelta4Hash) ? "true" : "false", p50, p95, pMax);
     return gReportJson;
 }
 
