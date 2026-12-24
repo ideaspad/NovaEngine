@@ -38,10 +38,15 @@ void ReleaseRuntimeDomainHookSlot(const void* implRaw) noexcept;
                                                    asset::AssetResidencyTier tier) noexcept;
 [[nodiscard]] Result<void> TrackRuntimeInitialProjectTexture(Runtime2DAppImpl& impl, uint64_t assetId, uint32_t width,
                                                              uint32_t height, Span<const uint8_t> rgbaPixels) noexcept;
+void CommitStagedWave12FeelOps(Runtime2DAppImpl& owner) noexcept;
+void CommitRuntimeWave12HapticsPulse(Runtime2DAppImpl& impl, uint32_t slotIndex, float lowFreqMotor,
+                                     float highFreqMotor, uint32_t durationMs) noexcept;
+void CancelRuntimeWave12AllHaptics(Runtime2DAppImpl& impl) noexcept;
 } // namespace internal
 
 namespace {
 
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
 inline constexpr uint64_t kCoreHudRmlAssetGuid = UINT64_C(0xF001000000000001);
 inline constexpr uint64_t kCoreHudRcssAssetGuid = UINT64_C(0xF001000000000002);
 inline constexpr uint64_t kCoreUiFontAtlasAssetGuid = UINT64_C(0xF001000000000003);
@@ -52,6 +57,7 @@ inline constexpr uint64_t kCoreUiFontAtlasAssetGuid = UINT64_C(0xF00100000000000
     const uint64_t masked = hash & UINT64_C(0x0000FFFFFFFFFFFF);
     return UINT64_C(0xF002000000000000) | (masked != 0u ? masked : UINT64_C(1));
 }
+#endif
 
 std::atomic<uint64_t> gNextRuntimeSessionId{1u};
 
@@ -720,6 +726,9 @@ public:
             r = ctx.RegisterFixedStepCommit(
                 {[](void* p, uint64_t committedTick) {
                     auto* app = static_cast<Runtime2DAppImpl*>(p);
+                    if (app->stepActive && !app->stepWasRestart) {
+                        CommitStagedWave12FeelOps(*app);
+                    }
                     app->OnFixedStepCommit(committedTick);
                     Wave12OnSimStepEnd(*app);
                 },
@@ -4296,6 +4305,51 @@ void Runtime2DApp::PublishSubsystemTelemetry() noexcept {
     if (hasResidency) {
         NOVA_TELEMETRY_UPDATE_MEMORY_RESIDENCY(*m_telemetryCollector, memSnap);
     }
+
+    // 6. FrameTimingTelemetry (live 120-frame timing ring percentiles, hitstop, and time scale).
+    const RuntimeFrameTimingSummary totalTiming = QueryFrameTimingSummary(RuntimeFrameTimingMetric::Total);
+    diag::FrameTimingTelemetry timingSnap{};
+    timingSnap.p50Us = totalTiming.p50Us;
+    timingSnap.p95Us = totalTiming.p95Us;
+    timingSnap.p99Us = totalTiming.p99Us;
+    timingSnap.maxUs = totalTiming.maxUs;
+    if (isfinite(totalTiming.meanUs) && totalTiming.meanUs > 0.0) {
+        timingSnap.meanUs = static_cast<uint64_t>(totalTiming.meanUs + 0.5);
+    }
+    timingSnap.sampleCount = totalTiming.sampleCount;
+    const double hitstopRemSec = GameplayHitstopRemainingSeconds();
+    timingSnap.hitstopActive = IsGameplayHitstopActive() || (isfinite(hitstopRemSec) && hitstopRemSec > 0.0);
+    const double scale = GameplayTimeScale();
+    if (isfinite(scale) && scale >= 0.0) {
+        const double scaledMilli = scale * 1000.0 + 0.5;
+        timingSnap.timeScaleMilli =
+            scaledMilli >= static_cast<double>(UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(scaledMilli);
+    } else {
+        timingSnap.timeScaleMilli = 1000u;
+    }
+    NOVA_TELEMETRY_UPDATE_FRAME_TIMING(*m_telemetryCollector, timingSnap);
+
+    // 7. RenderBatchShaderTelemetry (live BatchBreakStats + ShaderWarmup / PSO cache telemetry).
+    const render::BatchBreakStats batchStats = m_impl->renderer.QueryLastBatchBreakStats();
+    const ShaderWarmupStats warmup = m_impl->renderer.LastShaderWarmupStats();
+    diag::RenderBatchShaderTelemetry rbsSnap{};
+    rbsSnap.totalBatches = batchStats.totalBatches;
+    rbsSnap.mergedDrawCalls = batchStats.mergedDrawCalls;
+    rbsSnap.breaksByTexture = batchStats.breaksByTexture;
+    rbsSnap.breaksByPipeline = batchStats.breaksByPipeline;
+    rbsSnap.breaksByBlend = batchStats.breaksByBlend;
+    rbsSnap.breaksByScissorClip = batchStats.breaksByScissorClip;
+    uint64_t managedMaterials = 0u;
+    if (m_impl->livePresentation.bundle) {
+        managedMaterials = static_cast<uint64_t>(m_impl->livePresentation.bundle->autoManagedMaterialCount);
+    }
+    const uint64_t warmedEntries = static_cast<uint64_t>(warmup.builtinPipelinesCreated) +
+                                   static_cast<uint64_t>(warmup.projectEntriesWarmed) + managedMaterials;
+    rbsSnap.psoPrewarmHits = warmup.pipelineIndexHits;
+    rbsSnap.psoCacheHits = warmup.pipelineIndexHits + warmedEntries;
+    rbsSnap.psoColdCompiles = warmup.pipelineIndexMisses;
+    rbsSnap.psoMaxColdCompileUs = 0u;
+    NOVA_TELEMETRY_UPDATE_RENDER_BATCH_SHADER(*m_telemetryCollector, rbsSnap);
 }
 
 bool Runtime2DApp::QueryPresentedRawInputSequence(uint64_t& out) const noexcept {
@@ -4561,12 +4615,43 @@ DevObservationStats Runtime2DApp::QueryDevObservationStats() const noexcept {
 // & Transactional Display Metrics
 // ============================================================================
 
+namespace internal {
+
+void CommitRuntimeWave12HapticsPulse(Runtime2DAppImpl& impl, uint32_t slotIndex, float lowFreqMotor,
+                                     float highFreqMotor, uint32_t durationMs) noexcept {
+    Wave12AuxState* aux = LookupWave12AuxState(&impl);
+    if (aux == nullptr) {
+        return;
+    }
+    pal::HapticsPulseRequest req{};
+    req.slotIndex = slotIndex;
+    req.lowFreqMotor = lowFreqMotor;
+    req.highFreqMotor = highFreqMotor;
+    req.durationMs = durationMs;
+    req.expectedGeneration = 0u;
+    (void)aux->haptics.RequestPulse(req);
+}
+
+void CancelRuntimeWave12AllHaptics(Runtime2DAppImpl& impl) noexcept {
+    if (Wave12AuxState* aux = LookupWave12AuxState(&impl)) {
+        aux->haptics.CancelAll();
+    }
+}
+
+} // namespace internal
+
 Result<void> Runtime2DApp::SetGameplayTimeScale(double scale) noexcept {
     if (!IsInitialized() || !m_impl->kernel) {
         return Result<void>::Failure(
             MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized for SetGameplayTimeScale", 120u));
     }
-    return m_impl->kernel->SetTimeScale(scale);
+    Result<void> r = m_impl->kernel->SetTimeScale(scale);
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+    if (r.IsOk() && m_telemetryCollector != nullptr) {
+        PublishSubsystemTelemetry();
+    }
+#endif
+    return r;
 }
 
 Result<void> Runtime2DApp::TriggerGameplayHitstop(double unscaledDurationSec, RuntimeHitstopPolicy policy) noexcept {
@@ -4579,12 +4664,24 @@ Result<void> Runtime2DApp::TriggerGameplayHitstop(double unscaledDurationSec, Ru
         return Result<void>::Failure(
             MakeRuntimeError(ErrorCode::InvalidArgument, "invalid RuntimeHitstopPolicy", 121u));
     }
-    return m_impl->kernel->TriggerHitstop(unscaledDurationSec, static_cast<HitstopPolicy>(static_cast<uint8_t>(policy)));
+    Result<void> r =
+        m_impl->kernel->TriggerHitstop(unscaledDurationSec, static_cast<HitstopPolicy>(static_cast<uint8_t>(policy)));
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+    if (r.IsOk() && m_telemetryCollector != nullptr) {
+        PublishSubsystemTelemetry();
+    }
+#endif
+    return r;
 }
 
 void Runtime2DApp::ClearGameplayHitstop() noexcept {
     if (IsInitialized() && m_impl->kernel) {
         m_impl->kernel->ClearHitstop();
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+        if (m_telemetryCollector != nullptr) {
+            PublishSubsystemTelemetry();
+        }
+#endif
     }
 }
 
@@ -4633,6 +4730,11 @@ void Runtime2DApp::ResetFrameTiming() noexcept {
     if (m_impl != nullptr && m_impl->kernel) {
         m_impl->kernel->ResetFrameTiming();
     }
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+    if (IsInitialized() && m_telemetryCollector != nullptr) {
+        PublishSubsystemTelemetry();
+    }
+#endif
 }
 
 Result<uint64_t> Runtime2DApp::SyncGamepadConnection(uint32_t slotIndex, bool connected, uint64_t hostDeviceId,

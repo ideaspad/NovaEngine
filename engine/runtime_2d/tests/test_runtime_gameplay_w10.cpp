@@ -113,6 +113,7 @@ struct GameplayW10ScriptHost final : IScriptHost2D {
         InvalidFollowNegativeDeadzone,
         ResetConfiguresBoundsAndPixelSnap,
         SetTimeScaleAndHitstop,
+        SetTimeScaleAndHitstopWithCameraAndHaptics,
         SetTimeScaleAndHitstopThenScriptFail,
         InvalidTimeScaleNaN,
         InvalidTimeScaleNegative,
@@ -585,6 +586,16 @@ struct GameplayW10ScriptHost final : IScriptHost2D {
                 if (r.IsOk()) {
                     r = world.TriggerHitstop(reqHitstopSec);
                 }
+                return r;
+            }
+
+            case Mode::SetTimeScaleAndHitstopWithCameraAndHaptics: {
+                Result<void> r = world.AddCameraTrauma(0.90f, 77u);
+                if (r.IsOk()) r = world.SetCameraWorldBounds(Rect2(Vec2(0.0f, 0.0f), Vec2(800.0f, 500.0f)), true);
+                if (r.IsOk()) r = world.SetCameraPixelSnap(true, 8.0f);
+                if (r.IsOk()) r = world.SetTimeScale(reqTimeScale);
+                if (r.IsOk()) r = world.TriggerHitstop(reqHitstopSec);
+                if (r.IsOk()) r = world.TriggerHapticsPulse(0u, 0.75f, 0.35f, 150u);
                 return r;
             }
 
@@ -1602,12 +1613,10 @@ bool RunCore07TimeControlRegressionTests(HeapAllocator& heap) noexcept {
     CHECK(heap.ActiveBytes() == 0u);
 
     // ------------------------------------------------------------------------
-    // 2. Runtime2D script-path SetTimeScale + TriggerHitstop valid path,
-    //    fail-closed validation, pre-FixedSimulate rollback (non-default state),
-    //    and realtime multi-substep halt + UI clock contract.
-    //    Note: On baseline bc8b5af, StagePostUpdate rollback of script time ops
-    //    fails because runtime_script_world.cpp mutates kernel->m_timeScale in
-    //    FixedSimulate (see reports/core/CORE-07.md and staged Wave 13 e420c34).
+    // 2. Runtime2D script-path SetTimeScale + TriggerHitstop + Haptics
+    //    transactional commit & rollback (before-fail, after-fail, idle no-leak,
+    //    next-valid-step single-apply, default & non-default initial state,
+    //    fixed-step & realtime Stage::PostUpdate fault rollback, Restart reset).
     // ------------------------------------------------------------------------
     rhi::DeviceDesc desc{};
     desc.backend = rhi::BackendType::Null;
@@ -1619,6 +1628,7 @@ bool RunCore07TimeControlRegressionTests(HeapAllocator& heap) noexcept {
     {
         GameplayW10ScriptHost host{};
         VisibilityFaultCtx visFault{};
+        RecordingHapticsSink feelSink{};
         Runtime2DApp app;
         ProjectConfig cfg{};
         cfg.allocator = heap.Context();
@@ -1642,13 +1652,88 @@ bool RunCore07TimeControlRegressionTests(HeapAllocator& heap) noexcept {
         cfg.visibilityJobHook = &VisibilityFaultHook;
 
         OK(app.Initialize(cfg));
+        app.AttachHapticsSink(&feelSink);
+        const Result<uint64_t> padGenRes = app.SyncGamepadConnection(0u, true, UINT64_C(0xC007), true);
+        CHECK(padGenRes.IsOk());
         auto drain = [&]() noexcept { dev.CompleteAllSubmissions(); };
 
-        // 2a. Non-default initial time state: timeScale=0.75, active hitstop=0.040s.
+        // 2a. Default initial state (1.0, 0.0s) Stage::PostUpdate rollback (camera + timeScale + hitstop + haptics).
+        {
+            host.mode = GameplayW10ScriptHost::Mode::Idle;
+            OK(app.StepFixedTicks(1u));
+            drain();
+
+            const ScriptCameraSnapshot camBefore = QueryScriptCameraSnapshot(app);
+            const uint64_t stepsBefore = app.CommittedStepCount();
+            const uint64_t tickBefore = app.Snapshot().simTick;
+            const uint64_t rolledBefore = app.RolledBackStepCount();
+            CHECK(fabs(app.GameplayTimeScale() - 1.0) < 1e-6);
+            CHECK(!app.IsGameplayHitstopActive());
+            CHECK(app.GameplayHitstopRemainingSeconds() == 0.0);
+            CHECK(app.ActiveGamepadRumbleCount() == 0u);
+            CHECK(feelSink.count == 0u);
+
+            host.mode = GameplayW10ScriptHost::Mode::SetTimeScaleAndHitstopWithCameraAndHaptics;
+            host.reqTimeScale = 0.5f;
+            host.reqHitstopSec = 0.100f;
+            visFault.failNext = true;
+            const Result<void> postFail = app.StepFixedTicks(1u);
+            drain();
+            CHECK(postFail.IsErr() && postFail.Code() == ErrorCode::InternalError);
+            CHECK(app.CommittedStepCount() == stepsBefore);
+            CHECK(app.Snapshot().simTick == tickBefore);
+            CHECK(app.RolledBackStepCount() == rolledBefore + 1u);
+            CHECK(fabs(app.GameplayTimeScale() - 1.0) < 1e-6);
+            CHECK(!app.IsGameplayHitstopActive());
+            CHECK(app.GameplayHitstopRemainingSeconds() == 0.0);
+            CHECK(app.ActiveGamepadRumbleCount() == 0u);
+            CHECK(feelSink.count == 0u);
+            const ScriptCameraSnapshot camAfter = QueryScriptCameraSnapshot(app);
+            CHECK(camAfter.cameraGeneration == camBefore.cameraGeneration);
+            CHECK(camAfter.shakeTrauma == camBefore.shakeTrauma);
+            CHECK(!camAfter.clampToBounds && !camAfter.pixelSnap);
+
+            // Idle next step verifies zero leaked staged feel/camera ops after PostUpdate rollback!
+            host.mode = GameplayW10ScriptHost::Mode::Idle;
+            OK(app.StepFixedTicks(1u));
+            drain();
+            CHECK(app.CommittedStepCount() == stepsBefore + 1u);
+            CHECK(fabs(app.GameplayTimeScale() - 1.0) < 1e-6);
+            CHECK(!app.IsGameplayHitstopActive());
+            CHECK(app.GameplayHitstopRemainingSeconds() == 0.0);
+            CHECK(app.ActiveGamepadRumbleCount() == 0u);
+            CHECK(feelSink.count == 0u);
+
+            // Clear-fault retry commits camera + timeScale + hitstop + haptics EXACTLY ONCE.
+            host.mode = GameplayW10ScriptHost::Mode::SetTimeScaleAndHitstopWithCameraAndHaptics;
+            host.reqTimeScale = 0.5f;
+            host.reqHitstopSec = 0.125f;
+            OK(app.StepFixedTicks(1u));
+            drain();
+            CHECK(app.CommittedStepCount() == stepsBefore + 2u);
+            CHECK(fabs(app.GameplayTimeScale() - 0.5) < 1e-6);
+            CHECK(app.IsGameplayHitstopActive() && fabs(app.GameplayHitstopRemainingSeconds() - 0.125) < 1e-6);
+            CHECK(app.ActiveGamepadRumbleCount() == 1u);
+            CHECK(feelSink.count == 1u);
+
+            // Restart cleanly resets timeScale=1.0, clears hitstop, cancels haptics (emitting zero write), and resets camera.
+            const uint32_t zerosBeforeRestart = feelSink.zeroWrites;
+            OK(app.Restart());
+            drain();
+            CHECK(fabs(app.GameplayTimeScale() - 1.0) < 1e-6);
+            CHECK(!app.IsGameplayHitstopActive());
+            CHECK(app.GameplayHitstopRemainingSeconds() == 0.0);
+            CHECK(app.ActiveGamepadRumbleCount() == 0u);
+            CHECK(feelSink.zeroWrites == zerosBeforeRestart + 1u);
+        }
+
+        // 2b. Non-default initial time state: timeScale=0.75, active hitstop=0.040s.
         OK(app.SetGameplayTimeScale(0.75));
         OK(app.TriggerGameplayHitstop(0.040));
         const uint64_t stepsBeforeInvalid = app.CommittedStepCount();
+        const uint64_t tickBeforeInvalid = app.Snapshot().simTick;
         const uint64_t rolledBeforeInvalid = app.RolledBackStepCount();
+        const uint32_t sinkBeforeNonDefault = feelSink.count;
 
         // Fail-closed script argument validation (including ErrorLatch on ignored NaN).
         const GameplayW10ScriptHost::Mode invalidTimeModes[6] = {
@@ -1670,25 +1755,51 @@ bool RunCore07TimeControlRegressionTests(HeapAllocator& heap) noexcept {
         }
         CHECK(app.RolledBackStepCount() == rolledBeforeInvalid + 6u);
 
-        // 2b. Pre-FixedSimulate script-stage rollback preserves non-default (0.75, 0.040s).
+        // Pre-FixedSimulate script-stage rollback preserves non-default (0.75, 0.040s).
         host.mode = GameplayW10ScriptHost::Mode::SetTimeScaleAndHitstopThenScriptFail;
         host.reqTimeScale = 0.5f;
         host.reqHitstopSec = 0.100f;
         CHECK(app.StepFixedTicks(1u).IsErr());
         drain();
         CHECK(app.CommittedStepCount() == stepsBeforeInvalid);
+        CHECK(app.Snapshot().simTick == tickBeforeInvalid);
         CHECK(app.RolledBackStepCount() == rolledBeforeInvalid + 7u);
         CHECK(fabs(app.GameplayTimeScale() - 0.75) < 1e-6);
         CHECK(app.IsGameplayHitstopActive() && fabs(app.GameplayHitstopRemainingSeconds() - 0.040) < 1e-4);
 
+        // PostUpdate rollback on non-default (0.75, 0.040s) preserves non-default state & emits 0 haptics!
+        host.mode = GameplayW10ScriptHost::Mode::SetTimeScaleAndHitstopWithCameraAndHaptics;
+        host.reqTimeScale = 0.5f;
+        host.reqHitstopSec = 0.100f;
+        visFault.failNext = true;
+        const Result<void> nonDefPostFail = app.StepFixedTicks(1u);
+        drain();
+        CHECK(nonDefPostFail.IsErr() && nonDefPostFail.Code() == ErrorCode::InternalError);
+        CHECK(app.CommittedStepCount() == stepsBeforeInvalid);
+        CHECK(app.Snapshot().simTick == tickBeforeInvalid);
+        CHECK(app.RolledBackStepCount() == rolledBeforeInvalid + 8u);
+        CHECK(fabs(app.GameplayTimeScale() - 0.75) < 1e-6);
+        CHECK(app.IsGameplayHitstopActive() && fabs(app.GameplayHitstopRemainingSeconds() - 0.040) < 1e-4);
+        CHECK(feelSink.count == sinkBeforeNonDefault);
+
+        // Idle step after non-default PostUpdate rollback preserves (0.75, 0.040s) with 0 leaked ops.
+        host.mode = GameplayW10ScriptHost::Mode::Idle;
+        OK(app.StepFixedTicks(1u));
+        drain();
+        CHECK(app.CommittedStepCount() == stepsBeforeInvalid + 1u);
+        CHECK(fabs(app.GameplayTimeScale() - 0.75) < 1e-6);
+        CHECK(app.IsGameplayHitstopActive() && fabs(app.GameplayHitstopRemainingSeconds() - 0.040) < 1e-4);
+        CHECK(feelSink.count == sinkBeforeNonDefault);
+
         // 2c. Clean StepFixedTicks(1) applies script SetTimeScale(0.5) + TriggerHitstop(0.125f) cleanly.
         //     (0.125f is exact in binary float32 so 2 * 0.0625s hits exact zero ticks.)
+        const uint64_t stepsBeforeClean = app.CommittedStepCount();
         host.mode = GameplayW10ScriptHost::Mode::SetTimeScaleAndHitstop;
         host.reqTimeScale = 0.5f;
         host.reqHitstopSec = 0.125f;
         OK(app.StepFixedTicks(1u));
         drain();
-        CHECK(app.CommittedStepCount() == stepsBeforeInvalid + 1u);
+        CHECK(app.CommittedStepCount() == stepsBeforeClean + 1u);
         CHECK(fabs(app.GameplayTimeScale() - 0.5) < 1e-6);
         CHECK(app.IsGameplayHitstopActive() && fabs(app.GameplayHitstopRemainingSeconds() - 0.125) < 1e-6);
 
@@ -1718,10 +1829,52 @@ bool RunCore07TimeControlRegressionTests(HeapAllocator& heap) noexcept {
         CHECK(app.CommittedStepCount() == stepsFrozen + 1u);
         CHECK(NearF(app.InterpolationAlpha(), 0.0f, 1e-3f));
 
-        // 2d. Realtime-driven multi-substep AdvanceFrame(0.05) (3 candidate substeps):
+        // 2d. Realtime AdvanceFrame(1/60) Stage::PostUpdate rollback & clean retry:
+        //     failed frame MUST NOT freeze retry frame with leaked hitstop!
+        OK(app.SetGameplayTimeScale(1.0));
+        app.ClearGameplayHitstop();
+        app.CancelAllGamepadHaptics();
+        {
+            const uint64_t rtStepsBefore = app.CommittedStepCount();
+            const uint64_t rtTickBefore = app.Snapshot().simTick;
+            const uint32_t rtSinkBefore = feelSink.count;
+
+            host.mode = GameplayW10ScriptHost::Mode::SetTimeScaleAndHitstopWithCameraAndHaptics;
+            host.reqTimeScale = 0.5f;
+            host.reqHitstopSec = 0.125f;
+            visFault.failNext = true;
+            const Result<void> rtFail = app.AdvanceFrame(1.0 / 60.0);
+            drain();
+            CHECK(rtFail.IsErr() && rtFail.Code() == ErrorCode::InternalError);
+            CHECK(app.CommittedStepCount() == rtStepsBefore);
+            CHECK(app.Snapshot().simTick == rtTickBefore);
+            CHECK(fabs(app.GameplayTimeScale() - 1.0) < 1e-6);
+            CHECK(!app.IsGameplayHitstopActive());
+            CHECK(app.GameplayHitstopRemainingSeconds() == 0.0);
+            CHECK(app.ActiveGamepadRumbleCount() == 0u);
+            CHECK(feelSink.count == rtSinkBefore);
+
+            // Clearing fault and retrying AdvanceFrame(1/60) commits EXACTLY 1 step (not frozen by leaked hitstop!).
+            host.mode = GameplayW10ScriptHost::Mode::SetTimeScaleAndHitstopWithCameraAndHaptics;
+            host.reqTimeScale = 0.5f;
+            host.reqHitstopSec = 0.125f;
+            OK(app.AdvanceFrame(1.0 / 60.0));
+            drain();
+            CHECK(app.CommittedStepCount() == rtStepsBefore + 1u);
+            CHECK(app.LastFrameReport().committedSteps == 1u);
+            CHECK(fabs(app.GameplayTimeScale() - 0.5) < 1e-6);
+            CHECK(app.IsGameplayHitstopActive() && fabs(app.GameplayHitstopRemainingSeconds() - 0.125) < 1e-5);
+            CHECK(NearF(app.CurrentClockState().visualDt, 0.0f, 1e-6f));
+            CHECK(NearF(app.CurrentClockState().uiUnscaledDt, static_cast<float>(1.0 / 60.0), 1e-4f));
+            CHECK(app.ActiveGamepadRumbleCount() == 1u);
+            CHECK(feelSink.count == rtSinkBefore + 1u);
+        }
+
+        // 2e. Realtime-driven multi-substep AdvanceFrame(0.05) (3 candidate substeps):
         //     step 1 requests SetTimeScale(0.5) + TriggerHitstop(0.100f) -> halts remaining substeps cleanly!
         OK(app.SetGameplayTimeScale(1.0));
         app.ClearGameplayHitstop();
+        app.CancelAllGamepadHaptics();
         const uint64_t multiStartSteps = app.CommittedStepCount();
         host.mode = GameplayW10ScriptHost::Mode::SetTimeScaleAndHitstop;
         host.reqTimeScale = 0.5f;
@@ -1734,6 +1887,78 @@ bool RunCore07TimeControlRegressionTests(HeapAllocator& heap) noexcept {
         CHECK(fabs(app.GameplayTimeScale() - 0.5) < 1e-6);
         CHECK(NearF(app.CurrentClockState().uiUnscaledDt, 0.05f, 1e-4f));
         CHECK(NearF(app.CurrentClockState().visualDt, 0.0f, 1e-6f));
+
+        app.Shutdown();
+        CHECK(!app.IsInitialized());
+    }
+
+    // ------------------------------------------------------------------------
+    // 3. Multi-worker (workerThreadCount = 2) Stage::PostUpdate feel rollback
+    //    (verifies concurrent visibility pass rollback matches single-thread).
+    // ------------------------------------------------------------------------
+    {
+        GameplayW10ScriptHost host{};
+        VisibilityFaultCtx visFault{};
+        RecordingHapticsSink feelSink{};
+        Runtime2DApp app;
+        ProjectConfig cfg{};
+        cfg.allocator = heap.Context();
+        cfg.device = &dev;
+        cfg.scriptHost = &host;
+        cfg.gameId = StringView("core07_mt_time_control_test");
+        cfg.buildId = StringView("core07-mt-1");
+        cfg.sessionId = 70071u;
+        cfg.initialSceneName = StringView("stage_01");
+        cfg.initialLocale = StringView("en-US");
+        cfg.width = 640u;
+        cfg.height = 384u;
+        cfg.enableUi = false;
+        cfg.headless = false;
+        cfg.workerThreadCount = 2u;
+        cfg.simulationMode = SimulationMode::ScriptDriven;
+        cfg.simulationModeExplicit = true;
+        cfg.driverPolicy = DriverSelectionPolicy::ExplicitRequired;
+        cfg.inputMappingPolicy = RuntimeInputMappingPolicy::ExplicitNoBindings;
+        cfg.visibilityJobHookContext = &visFault;
+        cfg.visibilityJobHook = &VisibilityFaultHook;
+
+        OK(app.Initialize(cfg));
+        app.AttachHapticsSink(&feelSink);
+        OK(app.SyncGamepadConnection(0u, true, UINT64_C(0xC008), true));
+        auto drain = [&]() noexcept { dev.CompleteAllSubmissions(); };
+
+        OK(app.SetGameplayTimeScale(0.75));
+        OK(app.TriggerGameplayHitstop(0.040));
+        const uint64_t mtStepsBefore = app.CommittedStepCount();
+
+        host.mode = GameplayW10ScriptHost::Mode::SetTimeScaleAndHitstopWithCameraAndHaptics;
+        host.reqTimeScale = 0.5f;
+        host.reqHitstopSec = 0.125f;
+        visFault.failNext = true;
+        CHECK(app.StepFixedTicks(1u).IsErr());
+        drain();
+        CHECK(app.CommittedStepCount() == mtStepsBefore);
+        CHECK(fabs(app.GameplayTimeScale() - 0.75) < 1e-6);
+        CHECK(app.IsGameplayHitstopActive() && fabs(app.GameplayHitstopRemainingSeconds() - 0.040) < 1e-4);
+        CHECK(feelSink.count == 0u);
+
+        host.mode = GameplayW10ScriptHost::Mode::Idle;
+        OK(app.StepFixedTicks(1u));
+        drain();
+        CHECK(app.CommittedStepCount() == mtStepsBefore + 1u);
+        CHECK(fabs(app.GameplayTimeScale() - 0.75) < 1e-6);
+        CHECK(app.IsGameplayHitstopActive() && fabs(app.GameplayHitstopRemainingSeconds() - 0.040) < 1e-4);
+        CHECK(feelSink.count == 0u);
+
+        host.mode = GameplayW10ScriptHost::Mode::SetTimeScaleAndHitstopWithCameraAndHaptics;
+        host.reqTimeScale = 0.5f;
+        host.reqHitstopSec = 0.125f;
+        OK(app.StepFixedTicks(1u));
+        drain();
+        CHECK(app.CommittedStepCount() == mtStepsBefore + 2u);
+        CHECK(fabs(app.GameplayTimeScale() - 0.5) < 1e-6);
+        CHECK(app.IsGameplayHitstopActive() && fabs(app.GameplayHitstopRemainingSeconds() - 0.125) < 1e-6);
+        CHECK(feelSink.count == 1u);
 
         app.Shutdown();
         CHECK(!app.IsInitialized());

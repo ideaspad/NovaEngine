@@ -38,6 +38,10 @@ void RestoreGameplayCameraBackup(Runtime2DAppImpl* owner) noexcept;
                                                                  bool runScriptReset) noexcept;
 void CommitGameplayCameraWorldTransition(Runtime2DAppImpl* owner) noexcept;
 void AbortGameplayCameraWorldTransition(Runtime2DAppImpl* owner) noexcept;
+void CommitStagedWave12FeelOps(Runtime2DAppImpl& owner) noexcept;
+void CommitRuntimeWave12HapticsPulse(Runtime2DAppImpl& impl, uint32_t slotIndex, float lowFreqMotor,
+                                     float highFreqMotor, uint32_t durationMs) noexcept;
+void CancelRuntimeWave12AllHaptics(Runtime2DAppImpl& impl) noexcept;
 } // namespace internal
 
 // Host calls read the candidate world and stage operations. Only the fixed step publishes them.
@@ -2380,21 +2384,27 @@ Result<void> ApplyStagedGameplayCameraStep(Runtime2DAppImpl& owner, WorldMetaSta
         }
     }
 
+    slot->committed = next;
+    slot->stagedCount = 0u;
+    slot->hasStepCameraRequest = false;
+    slot->stepCameraReq = ScriptCameraRequest{};
+    return Result<void>::Success();
+}
+
+void CommitStagedWave12FeelOps(Runtime2DAppImpl& owner) noexcept {
+    GameplayCameraSlot* slot = FindGameplaySlot(&owner);
+    if (slot == nullptr || slot->stagedFeelCount == 0u) {
+        return;
+    }
     for (uint32_t fi = 0u; fi < slot->stagedFeelCount; ++fi) {
         const StagedWave12FeelOp& fop = slot->stagedFeelOps[fi];
         if (fop.kind == StagedWave12FeelOpKind::TriggerHitstop) {
             if (owner.kernel) {
-                const Result<void> hr = owner.kernel->TriggerHitstop(static_cast<double>(fop.valueA));
-                if (hr.IsErr()) {
-                    return hr;
-                }
+                (void)owner.kernel->TriggerHitstop(static_cast<double>(fop.valueA));
             }
         } else if (fop.kind == StagedWave12FeelOpKind::SetTimeScale) {
             if (owner.kernel) {
-                const Result<void> sr = owner.kernel->SetTimeScale(static_cast<double>(fop.valueA));
-                if (sr.IsErr()) {
-                    return sr;
-                }
+                (void)owner.kernel->SetTimeScale(static_cast<double>(fop.valueA));
             }
         } else if (fop.kind == StagedWave12FeelOpKind::TriggerHapticsPulse) {
             ++slot->committedHapticsCount;
@@ -2402,15 +2412,10 @@ Result<void> ApplyStagedGameplayCameraStep(Runtime2DAppImpl& owner, WorldMetaSta
             slot->lastHapticsLowFreq = fop.valueA;
             slot->lastHapticsHighFreq = fop.valueB;
             slot->lastHapticsDurationMs = fop.durationMs;
+            CommitRuntimeWave12HapticsPulse(owner, fop.padIndex, fop.valueA, fop.valueB, fop.durationMs);
         }
     }
-
-    slot->committed = next;
-    slot->stagedCount = 0u;
     slot->stagedFeelCount = 0u;
-    slot->hasStepCameraRequest = false;
-    slot->stepCameraReq = ScriptCameraRequest{};
-    return Result<void>::Success();
 }
 
 Result<void> ApplyGameplayCameraForWorldTransition(Runtime2DAppImpl& owner, camera::Camera2DSystem& targetCamera,
@@ -2493,6 +2498,12 @@ Result<void> ApplyGameplayCameraForWorldTransition(Runtime2DAppImpl& owner, came
 }
 
 void CommitGameplayCameraWorldTransition(Runtime2DAppImpl* owner) noexcept {
+    if (owner != nullptr) {
+        if (owner->kernel) {
+            (void)owner->kernel->SetTimeScale(1.0);
+        }
+        CancelRuntimeWave12AllHaptics(*owner);
+    }
     if (GameplayCameraSlot* slot = FindGameplaySlot(owner)) {
         if (slot->hasTransitionCandidate) {
             slot->committed = slot->transitionCandidate;

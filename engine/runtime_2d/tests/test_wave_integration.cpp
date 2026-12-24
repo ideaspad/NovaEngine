@@ -331,6 +331,25 @@ Result<void> ConfigureIntegrationHud(ui::UiWindowStack& stack) noexcept {
     return r;
 }
 
+struct Wave13HapticsSink final : IRuntimeHapticsSink {
+    uint32_t writeCount = 0u;
+    uint32_t zeroWriteCount = 0u;
+    uint32_t lastSlot = UINT32_MAX;
+    uint64_t lastGen = 0u;
+    RuntimeHapticsMotorState lastMotors{};
+
+    void ApplyMotorState(uint32_t slotIndex, uint64_t deviceGeneration,
+                         RuntimeHapticsMotorState motors) noexcept override {
+        ++writeCount;
+        if (!motors.IsActive()) {
+            ++zeroWriteCount;
+        }
+        lastSlot = slotIndex;
+        lastGen = deviceGeneration;
+        lastMotors = motors;
+    }
+};
+
 struct FullStackScriptHost final : IScriptHost2D {
     enum class Action : uint8_t {
         Idle = 0,
@@ -346,6 +365,9 @@ struct FullStackScriptHost final : IScriptHost2D {
         ChatCreate,
         ChatPush,
         RichTextSet,
+        TriggerFeelCommit,
+        TriggerFeelThenScriptFault,
+        TriggerFeelThenPostSimUiFail,
     };
 
     Action nextAction = Action::Idle;
@@ -458,6 +480,36 @@ struct FullStackScriptHost final : IScriptHost2D {
                 return world.StageUiBindText(StringView("__nova_ui"), StringView("chat.push"), payload);
             case Action::RichTextSet:
                 return world.StageUiBindText(StringView("__nova_ui"), StringView("richtext.set"), payload);
+            case Action::TriggerFeelCommit: {
+                Result<void> r = world.TriggerHitstop(0.20f);
+                if (r.IsErr()) return r;
+                r = world.SetTimeScale(0.5f);
+                if (r.IsErr()) return r;
+                return world.TriggerHapticsPulse(0u, 0.75f, 0.35f, 180u);
+            }
+            case Action::TriggerFeelThenScriptFault: {
+                Result<void> r = world.TriggerHitstop(0.40f);
+                if (r.IsErr()) return r;
+                r = world.SetTimeScale(2.0f);
+                if (r.IsErr()) return r;
+                r = world.TriggerHapticsPulse(0u, 0.90f, 0.80f, 500u);
+                if (r.IsErr()) return r;
+                // Trigger an invalid feel call that latches a script fault so the whole step MUST roll back.
+                return world.TriggerHitstop(-1.0f);
+            }
+            case Action::TriggerFeelThenPostSimUiFail: {
+                Result<void> r = world.TriggerHitstop(0.35f);
+                if (r.IsErr()) return r;
+                r = world.SetTimeScale(0.25f);
+                if (r.IsErr()) return r;
+                r = world.TriggerHapticsPulse(0u, 0.85f, 0.50f, 400u);
+                if (r.IsErr()) return r;
+                // Fails AFTER FixedSimulate during SealFixedStep UI commit to verify post-simulate feel rollback.
+                ScriptUiWindowCommand badClose{};
+                badClose.kind = ScriptUiWindowCommandKind::Close;
+                badClose.windowId = StringView("nonexistent_feel_rollback_win");
+                return world.StageUiWindowCommand(badClose);
+            }
         }
         return Result<void>::Success();
     }
@@ -2408,7 +2460,8 @@ bool RunWave8FullStackIntegration(HeapAllocator& heap) noexcept {
     OK(app.ExecuteStepBoundaryReload(reloadOps));
 
     const diag::SubsystemTelemetrySnapshot snap = collector.CaptureSnapshot();
-    CHECK(snap.HasJobs() && snap.HasUi() && snap.HasVfx() && snap.HasScripting() && snap.HasMemoryResidency());
+    CHECK(snap.HasJobs() && snap.HasUi() && snap.HasVfx() && snap.HasScripting() && snap.HasMemoryResidency() &&
+          snap.HasFrameTiming() && snap.HasRenderBatchShader());
     CHECK(snap.jobs.activeWorkers == app.WorkerThreadCount());
     CHECK(snap.jobs.waves > 0u && snap.jobs.claimed > 0u);
     CHECK(StringView(snap.ui.activeThemeId) == StringView("high_contrast"));
@@ -2431,6 +2484,29 @@ bool RunWave8FullStackIntegration(HeapAllocator& heap) noexcept {
         }
         CHECK(histSum == snap.memoryResidency.totalActiveBytes && nonZeroBuckets >= 2u);
     }
+    {
+        const RuntimeFrameTimingSummary liveTiming = app.QueryFrameTimingSummary(RuntimeFrameTimingMetric::Total);
+        CHECK(liveTiming.sampleCount > 0u);
+        CHECK(snap.frameTiming.sampleCount == liveTiming.sampleCount);
+        CHECK(snap.frameTiming.p50Us == liveTiming.p50Us && snap.frameTiming.p50Us > 0u);
+        CHECK(snap.frameTiming.p95Us == liveTiming.p95Us && snap.frameTiming.p95Us >= snap.frameTiming.p50Us);
+        CHECK(snap.frameTiming.p99Us == liveTiming.p99Us && snap.frameTiming.p99Us >= snap.frameTiming.p95Us);
+        CHECK(snap.frameTiming.maxUs == liveTiming.maxUs && snap.frameTiming.maxUs >= snap.frameTiming.p99Us);
+        CHECK(snap.frameTiming.meanUs > 0u);
+        CHECK(!snap.frameTiming.hitstopActive);
+        CHECK(snap.frameTiming.timeScaleMilli == 1000u);
+    }
+    {
+        const render::BatchBreakStats liveBs = QueryRuntimeLastBatchBreakStats(app);
+        CHECK(liveBs.totalBatches >= 1u);
+        CHECK(snap.renderBatchShader.totalBatches == liveBs.totalBatches);
+        CHECK(snap.renderBatchShader.mergedDrawCalls == liveBs.mergedDrawCalls);
+        CHECK(snap.renderBatchShader.breaksByTexture == liveBs.breaksByTexture);
+        CHECK(snap.renderBatchShader.breaksByPipeline == liveBs.breaksByPipeline);
+        CHECK(snap.renderBatchShader.breaksByBlend == liveBs.breaksByBlend);
+        CHECK(snap.renderBatchShader.breaksByScissorClip == liveBs.breaksByScissorClip);
+        CHECK(snap.renderBatchShader.psoCacheHits >= 4u);
+    }
 
     auto probeJsonRes =
         externalProbe.InspectSceneJson(probe::Request{extSession.sessionId, extSession.worldEpoch, ++probeReqId});
@@ -2442,6 +2518,8 @@ bool RunWave8FullStackIntegration(HeapAllocator& heap) noexcept {
     CHECK(Contains(probeJs, "\"scripting\":{"));
     CHECK(Contains(probeJs, "\"memoryResidency\":{"));
     CHECK(Contains(probeJs, "\"sizeHistogram\":["));
+    CHECK(Contains(probeJs, "\"frameTiming\":{"));
+    CHECK(Contains(probeJs, "\"renderBatchShader\":{"));
 
     char expectedWorkers[64]{};
     snprintf(expectedWorkers, sizeof(expectedWorkers), "\"activeWorkers\":%u",
@@ -2455,8 +2533,24 @@ bool RunWave8FullStackIntegration(HeapAllocator& heap) noexcept {
     CHECK(Contains(probeJs, "\"reloadGeneration\":\"1\""));
     CHECK(Contains(probeJs, "\"structuredErrorCount\":1"));
     CHECK(Contains(probeJs, "\"activeAliasCount\":2"));
+    CHECK(Contains(probeJs, "\"hitstopActive\":false"));
+    CHECK(Contains(probeJs, "\"timeScaleMilli\":1000"));
+    {
+        char expectedSamples[64]{};
+        snprintf(expectedSamples, sizeof(expectedSamples), "\"sampleCount\":%u",
+                 static_cast<unsigned>(snap.frameTiming.sampleCount));
+        CHECK(Contains(probeJs, expectedSamples));
+        char expectedBatches[64]{};
+        snprintf(expectedBatches, sizeof(expectedBatches), "\"totalBatches\":%u",
+                 static_cast<unsigned>(snap.renderBatchShader.totalBatches));
+        CHECK(Contains(probeJs, expectedBatches));
+        char expectedPsoHits[64]{};
+        snprintf(expectedPsoHits, sizeof(expectedPsoHits), "\"psoCacheHits\":\"%" PRIu64 "\"",
+                 snap.renderBatchShader.psoCacheHits);
+        CHECK(Contains(probeJs, expectedPsoHits));
+    }
 
-    // Built-in dev probe reflects the exact same live sections (including Wave 11 memoryResidency)
+    // Built-in dev probe reflects all 7 live telemetry sections.
     auto devJsonRes = app.InspectDevSceneJson();
     OK(devJsonRes);
     CHECK(Contains(devJsonRes.Value().View(), "\"jobs\":{"));
@@ -2465,6 +2559,8 @@ bool RunWave8FullStackIntegration(HeapAllocator& heap) noexcept {
     CHECK(Contains(devJsonRes.Value().View(), "\"scripting\":{"));
     CHECK(Contains(devJsonRes.Value().View(), "\"memoryResidency\":{"));
     CHECK(Contains(devJsonRes.Value().View(), "\"sizeHistogram\":["));
+    CHECK(Contains(devJsonRes.Value().View(), "\"frameTiming\":{"));
+    CHECK(Contains(devJsonRes.Value().View(), "\"renderBatchShader\":{"));
 
     // ------------------------------------------------------------------------
     // 7b. Wave 9 + Wave 10 + Wave 11 Full-Stack Capabilities in the Live Session:
@@ -2536,10 +2632,130 @@ bool RunWave8FullStackIntegration(HeapAllocator& heap) noexcept {
     CHECK(Contains(devJsonAfterTrim.Value().View(), expectedSkipped));
 
     // ------------------------------------------------------------------------
+    // 7c. Wave 13: Script-Driven FeelInput (TriggerHitstop / SetTimeScale /
+    //     TriggerHapticsPulse) Live Commit, Pre/Post-Simulate Fault Rollback,
+    //     Idle No-Leak Check, and Live C23/C24 FrameTiming Telemetry Update
+    // ------------------------------------------------------------------------
+    Wave13HapticsSink feelSink{};
+    app.AttachHapticsSink(&feelSink);
+    const Result<uint64_t> padGenRes = app.SyncGamepadConnection(0u, true, UINT64_C(0x1301), true);
+    OK(padGenRes);
+    const uint64_t padGen = padGenRes.Value();
+    CHECK(!app.IsGameplayHitstopActive());
+    CHECK(fabs(app.GameplayTimeScale() - 1.0) < 1e-6);
+    CHECK(app.ActiveGamepadRumbleCount() == 0u);
+    CHECK(feelSink.writeCount == 0u);
+
+    // Pre-FixedSimulate script fault rollback: staged hitstop / timeScale / haptics MUST be discarded!
+    const uint64_t feelStepsBeforeFail = app.CommittedStepCount();
+    host.nextAction = FullStackScriptHost::Action::TriggerFeelThenScriptFault;
+    CHECK(app.StepFixedTicks(1u).IsErr());
+    CHECK(app.CommittedStepCount() == feelStepsBeforeFail);
+    CHECK(!app.IsGameplayHitstopActive());
+    CHECK(app.GameplayHitstopRemainingSeconds() == 0.0);
+    CHECK(fabs(app.GameplayTimeScale() - 1.0) < 1e-6);
+    CHECK(app.ActiveGamepadRumbleCount() == 0u);
+    CHECK(!app.QueryGamepadHapticsMotors(0u).IsActive());
+    CHECK(feelSink.writeCount == 0u);
+
+    // Post-FixedSimulate (SealFixedStep UI failure) rollback: staged feel ops MUST STILL be discarded!
+    host.nextAction = FullStackScriptHost::Action::TriggerFeelThenPostSimUiFail;
+    CHECK(app.StepFixedTicks(1u).IsErr());
+    CHECK(app.CommittedStepCount() == feelStepsBeforeFail);
+    CHECK(!app.IsGameplayHitstopActive());
+    CHECK(app.GameplayHitstopRemainingSeconds() == 0.0);
+    CHECK(fabs(app.GameplayTimeScale() - 1.0) < 1e-6);
+    CHECK(app.ActiveGamepadRumbleCount() == 0u);
+    CHECK(!app.QueryGamepadHapticsMotors(0u).IsActive());
+    CHECK(feelSink.writeCount == 0u);
+
+    // Next valid idle step proves zero leftover staged feel ops leak after rollback!
+    host.nextAction = FullStackScriptHost::Action::Idle;
+    OK(app.StepFixedTicks(1u));
+    dev.CompleteAllSubmissions();
+    CHECK(app.CommittedStepCount() == feelStepsBeforeFail + 1u);
+    CHECK(!app.IsGameplayHitstopActive());
+    CHECK(app.GameplayHitstopRemainingSeconds() == 0.0);
+    CHECK(fabs(app.GameplayTimeScale() - 1.0) < 1e-6);
+    CHECK(app.ActiveGamepadRumbleCount() == 0u);
+    CHECK(feelSink.writeCount == 0u);
+
+    // Committed script step: TriggerHitstop(0.20) + SetTimeScale(0.5) + TriggerHapticsPulse(0, 0.75, 0.35, 180)
+    // MUST commit live into KernelTimeScaleController & PalHapticsController AND update C23/C24 telemetry!
+    host.nextAction = FullStackScriptHost::Action::TriggerFeelCommit;
+    OK(app.StepFixedTicks(1u));
+    dev.CompleteAllSubmissions();
+    CHECK(app.IsGameplayHitstopActive());
+    CHECK(app.GameplayHitstopRemainingSeconds() > 0.15 && app.GameplayHitstopRemainingSeconds() <= 0.21);
+    CHECK(fabs(app.GameplayTimeScale() - 0.5) < 1e-6);
+    CHECK(app.ActiveGamepadRumbleCount() == 1u);
+    const RuntimeHapticsMotorState expectedFeelMotors{0.75f, 0.35f};
+    CHECK(app.QueryGamepadHapticsMotors(0u) == expectedFeelMotors);
+    CHECK(feelSink.writeCount == 1u && feelSink.lastSlot == 0u && feelSink.lastGen == padGen &&
+          feelSink.lastMotors == expectedFeelMotors);
+
+    {
+        const diag::SubsystemTelemetrySnapshot snapFeel = collector.CaptureSnapshot();
+        CHECK(snapFeel.HasFrameTiming() && snapFeel.HasRenderBatchShader());
+        CHECK(snapFeel.frameTiming.hitstopActive);
+        CHECK(snapFeel.frameTiming.timeScaleMilli == 500u);
+        CHECK(snapFeel.frameTiming.sampleCount > 0u);
+
+        auto probeFeelRes =
+            externalProbe.InspectSceneJson(probe::Request{extSession.sessionId, extSession.worldEpoch, ++probeReqId});
+        OK(probeFeelRes);
+        CHECK(Contains(probeFeelRes.Value().View(), "\"frameTiming\":{"));
+        CHECK(Contains(probeFeelRes.Value().View(), "\"hitstopActive\":true"));
+        CHECK(Contains(probeFeelRes.Value().View(), "\"timeScaleMilli\":500"));
+
+        auto devFeelRes = app.InspectDevSceneJson();
+        OK(devFeelRes);
+        CHECK(Contains(devFeelRes.Value().View(), "\"hitstopActive\":true"));
+        CHECK(Contains(devFeelRes.Value().View(), "\"timeScaleMilli\":500"));
+    }
+
+    // Advance 50ms under hitstop: 0 fixed steps committed, hitstop shrinks, 180ms haptics still active.
+    const uint64_t stepsBeforeHitstopFrame = app.CommittedStepCount();
+    OK(app.AdvanceFrame(0.05));
+    dev.CompleteAllSubmissions();
+    CHECK(app.CommittedStepCount() == stepsBeforeHitstopFrame);
+    CHECK(app.IsGameplayHitstopActive());
+    CHECK(app.ActiveGamepadRumbleCount() == 1u);
+
+    // Advance 200ms: both hitstop (200ms) and haptics (180ms) expire; hardware sink receives zero write!
+    const uint32_t zerosBeforeExpiry = feelSink.zeroWriteCount;
+    OK(app.AdvanceFrame(0.20));
+    dev.CompleteAllSubmissions();
+    CHECK(!app.IsGameplayHitstopActive());
+    CHECK(app.ActiveGamepadRumbleCount() == 0u);
+    CHECK(!app.QueryGamepadHapticsMotors(0u).IsActive());
+    CHECK(feelSink.zeroWriteCount == zerosBeforeExpiry + 1u);
+    {
+        const diag::SubsystemTelemetrySnapshot snapPostHitstop = collector.CaptureSnapshot();
+        CHECK(!snapPostHitstop.frameTiming.hitstopActive);
+        CHECK(snapPostHitstop.frameTiming.timeScaleMilli == 500u);
+    }
+
+    // Re-trigger live feel state right before Section 8 Restart() to verify clean Restart reset!
+    host.nextAction = FullStackScriptHost::Action::TriggerFeelCommit;
+    OK(app.StepFixedTicks(1u));
+    dev.CompleteAllSubmissions();
+    CHECK(app.IsGameplayHitstopActive());
+    CHECK(app.ActiveGamepadRumbleCount() == 1u);
+    const uint32_t zerosBeforeRestart = feelSink.zeroWriteCount;
+
+    // ------------------------------------------------------------------------
     // 8. Clean Restart() + Shutdown() -> 0 GPU liveResources & 0 HeapAllocator Leaks
     // ------------------------------------------------------------------------
     OK(app.Restart());
     dev.CompleteAllSubmissions();
+
+    // Restart clears hitstop, resets timeScale to 1.0, and cancels active haptics (emitting zero write to sink).
+    CHECK(!app.IsGameplayHitstopActive());
+    CHECK(fabs(app.GameplayTimeScale() - 1.0) < 1e-6);
+    CHECK(app.ActiveGamepadRumbleCount() == 0u);
+    CHECK(!app.QueryGamepadHapticsMotors(0u).IsActive());
+    CHECK(feelSink.zeroWriteCount == zerosBeforeRestart + 1u);
 
     // Theme & pinned core UI/font assets persist across Restart; transient toasts, tabs, vlist, and chat cleanly reset while HUD stays live!
     CHECK(QueryRuntimeUiThemeState(app).activeThemeId.Equals(StringView("high_contrast")));
@@ -2552,12 +2768,21 @@ bool RunWave8FullStackIntegration(HeapAllocator& heap) noexcept {
     CHECK(g_observedStack->IsWindowAlive(StringView("hud")));
     CHECK(g_observedStack->IsWindowElementHitTarget(StringView("hud"), StringView("btn_hud_ok")));
 
+    // Trigger live script haptics right before Shutdown() to verify Shutdown() emits zero write & zero leaks!
+    host.nextAction = FullStackScriptHost::Action::TriggerFeelCommit;
+    OK(app.StepFixedTicks(1u));
+    dev.CompleteAllSubmissions();
+    CHECK(app.ActiveGamepadRumbleCount() == 1u);
+    const uint32_t zerosBeforeShutdown = feelSink.zeroWriteCount;
+
     OK(app.RenderFrame());
     dev.CompleteAllSubmissions();
 
     OK(externalProbe.Close());
     app.DisableDevObservation();
     app.Shutdown();
+    CHECK(feelSink.zeroWriteCount == zerosBeforeShutdown + 1u);
+    CHECK(!feelSink.lastMotors.IsActive());
     CHECK(dev.WaitIdle().IsOk() && dev.Stats().liveResources == 0u);
 
     // 8b. Live UiSystem cluster-safe paragraph layout & caret editing (after Runtime2DApp releases RmlUi)
