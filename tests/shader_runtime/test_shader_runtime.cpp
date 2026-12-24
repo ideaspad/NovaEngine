@@ -105,6 +105,18 @@ void WriteLe16(uint8_t* p, uint16_t v) noexcept {
     p[1] = static_cast<uint8_t>((v >> 8u) & 0xffu);
 }
 
+void WriteLe32(uint8_t* p, uint32_t v) noexcept {
+    p[0] = static_cast<uint8_t>(v & 0xffu);
+    p[1] = static_cast<uint8_t>((v >> 8u) & 0xffu);
+    p[2] = static_cast<uint8_t>((v >> 16u) & 0xffu);
+    p[3] = static_cast<uint8_t>((v >> 24u) & 0xffu);
+}
+
+uint32_t ReadLe32(const uint8_t* p) noexcept {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8u) |
+           (static_cast<uint32_t>(p[2]) << 16u) | (static_cast<uint32_t>(p[3]) << 24u);
+}
+
 void RecomputeBundleHeaderChecksum(Array<uint8_t>& bytes) noexcept {
     if (bytes.Size() < kShaderBundleHeaderSize) {
         return;
@@ -112,6 +124,96 @@ void RecomputeBundleHeaderChecksum(Array<uint8_t>& bytes) noexcept {
     memset(bytes.Data() + 56u, 0, kSha256Size);
     const Digest32 d = ComputeSha256(Span<const uint8_t>(bytes.Data(), bytes.Size()));
     memcpy(bytes.Data() + 56u, d.bytes, kSha256Size);
+}
+
+struct ShaderOomAllocator final : IAllocator {
+    explicit ShaderOomAllocator(HeapAllocator& backing) noexcept : heap(backing) {}
+    uint64_t InstanceId() const noexcept override { return id; }
+    void* Allocate(size_t bytes, size_t alignment) noexcept override {
+        if (remaining == 0u) {
+            ++oomHits;
+            return nullptr;
+        }
+        if (remaining != UINT64_MAX) {
+            --remaining;
+        }
+        return heap.Allocate(bytes, alignment);
+    }
+    bool Deallocate(void* ptr, size_t bytes, size_t alignment) noexcept override {
+        return heap.Deallocate(ptr, bytes, alignment);
+    }
+    void Arm(uint64_t passCount) noexcept { remaining = passCount; }
+    void Disarm() noexcept { remaining = UINT64_MAX; }
+
+    HeapAllocator& heap;
+    const uint64_t id = NextAllocatorInstanceId();
+    uint64_t remaining = UINT64_MAX;
+    uint64_t oomHits = 0u;
+};
+
+constexpr size_t kMetalV2FixtureSize = 424u + 180u;
+
+void BuildValidMetalV2Fixture(uint8_t wire[kMetalV2FixtureSize]) noexcept {
+    constexpr uint32_t librarySize = 180u;
+    memset(wire, 0, kMetalV2FixtureSize);
+    const uint8_t hdr[] = {
+        'N','V','S','H', 2,0,0,0, 88,0,0,0, 5,1,1,0, 92,2,0,0,
+        2,0,0,0, 88,0,0,0, 1,0,0,0, 88,1,0,0, 1,0,0,0, 136,1,0,0,
+        156,1,0,0, 12,0,0,0, 168,1,0,0,
+    };
+    memcpy(wire, hdr, sizeof(hdr));
+    for (uint8_t i = 0; i < 2u; ++i) {
+        uint8_t* row = wire + 88u + 128u * i;
+        memset(row, i ? 0x22 : 0x11, 32u);
+        memset(row + 32u, 0x21 + i, 32u);
+        memset(row + 64u, 0x31 + i, 32u);
+        row[96] = i + 1u;
+        WriteLe16(row + 104u, i ? 418u : 412u);
+        row[108] = 6u;
+        row[112] = i;
+        row[116] = 1u - i;
+    }
+    memcpy(wire + 412u, "vsMainfsMain", 12u);
+    uint8_t* lib = wire + 424u;
+    memcpy(lib, "MTLB", 4u);
+    lib[4] = 1u;
+    lib[6] = 2u;
+    lib[8] = 6u;
+    lib[11] = 0x82u;
+    lib[12] = 15u;
+    lib[16] = librarySize;
+    lib[24] = 88u;
+    lib[32] = 84u;
+    lib[72] = 176u;
+    lib[80] = 4u;
+    lib[88] = 2u;
+    for (uint8_t i = 0; i < 2u; ++i) {
+        uint8_t* record = lib + 92u + 42u * i;
+        record[0] = 42u;
+        memcpy(record + 4u, "VERS", 4u);
+        record[8] = 8u;
+        record[10] = 2u;
+        record[12] = 4u;
+        record[14] = 2u;
+        record[16] = 4u;
+        memcpy(record + 18u, "NAME", 4u);
+        record[22] = 7u;
+        memcpy(record + 24u, i ? "fsMain" : "vsMain", 7u);
+        memcpy(record + 31u, "TYPE", 4u);
+        record[35] = 1u;
+        record[37] = i;
+        memcpy(record + 38u, "ENDT", 4u);
+    }
+    memcpy(wire + 344u, ComputeSha256(lib, librarySize).bytes, 32u);
+    WriteLe16(wire + 376u, 424u);
+    wire[380] = librarySize;
+    wire[386] = 15u;
+    wire[389] = 4u;
+    wire[390] = 2u;
+    wire[404] = 1u;
+    wire[408] = 2u;
+    memset(wire + 56u, 0, 32u);
+    memcpy(wire + 56u, ComputeSha256(wire, kMetalV2FixtureSize).bytes, 32u);
 }
 
 [[nodiscard]] Result<Unique<rhi::NullDevice>> MakeNullDevice(AllocatorContext allocator, bool withCompute = false) noexcept {
@@ -940,6 +1042,337 @@ void RunS3CorruptionAndUncompiledNegatives(const FixtureFiles& fx) noexcept {
                 ++rejectedCases;
             }
         }
+
+        // 14. Exhaustive NVSH v1 truncation/structural corruption, invalid stage/profile/alignment,
+        //     and NVSH v2 (Metal) truncation/padding/target rejections with atomic preservation.
+        {
+            ShaderArtifactBundle intactVk;
+            CHECK(intactVk.LoadFromBytes(alloc.Context(), AsSpan(fx.vulkanBundle)).IsOk());
+            const Digest32 origVkSha = intactVk.BundleSha256();
+            const size_t origVkCount = intactVk.VariantCount();
+
+            auto checkV1Rejected = [&](Span<const uint8_t> badBytes, ErrorCode expectedCode) noexcept {
+                const Result<void> r = intactVk.LoadFromBytes(alloc.Context(), badBytes);
+                CHECK(r.IsErr() && r.Code() == expectedCode);
+                CHECK(intactVk.IsLoaded() && intactVk.BundleSha256() == origVkSha &&
+                      intactVk.VariantCount() == origVkCount);
+                ++rejectedCases;
+            };
+
+            // 14a) NVSH v1 truncation sweep + trailing extra byte
+            const size_t v1Truncs[] = {0u, 4u, 7u, 8u, 55u, 87u, 88u, kShaderBundleHeaderSize + 1u,
+                                       fx.vulkanBundle.Size() - 1u};
+            for (size_t tl : v1Truncs) {
+                checkV1Rejected(Span<const uint8_t>(fx.vulkanBundle.Data(), tl), ErrorCode::IncompatibleContent);
+            }
+            {
+                Array<uint8_t> extra;
+                CHECK(CopyBytes(alloc.Context(), AsSpan(fx.vulkanBundle), extra));
+                CHECK(extra.Reserve(extra.Size() + 1u) && extra.TryPushBack(0u));
+                checkV1Rejected(AsSpan(extra), ErrorCode::IncompatibleContent);
+            }
+
+            // 14b) NVSH v1 corrupt header/table fields with recomputed whole-bundle checksum
+            {
+                Array<uint8_t> bad;
+                // Wrong headerSize (84)
+                CHECK(CopyBytes(alloc.Context(), AsSpan(fx.vulkanBundle), bad));
+                WriteLe32(bad.Data() + 8u, 84u);
+                RecomputeBundleHeaderChecksum(bad);
+                checkV1Rejected(AsSpan(bad), ErrorCode::IncompatibleContent);
+
+                // Nonzero reserved uint16 at offset 6 -> VersionMismatch
+                CHECK(CopyBytes(alloc.Context(), AsSpan(fx.vulkanBundle), bad));
+                WriteLe16(bad.Data() + 6u, 1u);
+                RecomputeBundleHeaderChecksum(bad);
+                checkV1Rejected(AsSpan(bad), ErrorCode::VersionMismatch);
+
+                // variantCount > kMaxBundleVariants -> OutOfCapacity
+                CHECK(CopyBytes(alloc.Context(), AsSpan(fx.vulkanBundle), bad));
+                WriteLe32(bad.Data() + 20u, kMaxBundleVariants + 1u);
+                RecomputeBundleHeaderChecksum(bad);
+                checkV1Rejected(AsSpan(bad), ErrorCode::OutOfCapacity);
+
+                // entryTableOffset < 88 -> IncompatibleContent
+                CHECK(CopyBytes(alloc.Context(), AsSpan(fx.vulkanBundle), bad));
+                WriteLe32(bad.Data() + 24u, 80u);
+                RecomputeBundleHeaderChecksum(bad);
+                checkV1Rejected(AsSpan(bad), ErrorCode::IncompatibleContent);
+
+                // OOB stringTableOffset -> IncompatibleContent
+                CHECK(CopyBytes(alloc.Context(), AsSpan(fx.vulkanBundle), bad));
+                WriteLe32(bad.Data() + 44u, static_cast<uint32_t>(bad.Size()) + 16u);
+                RecomputeBundleHeaderChecksum(bad);
+                checkV1Rejected(AsSpan(bad), ErrorCode::IncompatibleContent);
+
+                // Empty shaderIdLen (entry 0 offset +4) -> InvalidEncoding
+                CHECK(CopyBytes(alloc.Context(), AsSpan(fx.vulkanBundle), bad));
+                WriteLe32(bad.Data() + kShaderBundleHeaderSize + 4u, 0u);
+                RecomputeBundleHeaderChecksum(bad);
+                checkV1Rejected(AsSpan(bad), ErrorCode::InvalidEncoding);
+
+                // Embedded NUL inside entry 0 shaderId in string table -> InvalidEncoding
+                CHECK(CopyBytes(alloc.Context(), AsSpan(fx.vulkanBundle), bad));
+                const uint32_t strOff = ReadLe32(bad.Data() + 44u);
+                const uint32_t sidOff = ReadLe32(bad.Data() + kShaderBundleHeaderSize + 0u);
+                bad.Data()[strOff + sidOff] = 0u;
+                RecomputeBundleHeaderChecksum(bad);
+                checkV1Rejected(AsSpan(bad), ErrorCode::InvalidEncoding);
+
+                // Invalid stage (0 and 99) in entry 0 -> InvalidArgument
+                CHECK(CopyBytes(alloc.Context(), AsSpan(fx.vulkanBundle), bad));
+                WriteLe32(bad.Data() + kShaderBundleHeaderSize + 24u, 0u);
+                RecomputeBundleHeaderChecksum(bad);
+                checkV1Rejected(AsSpan(bad), ErrorCode::InvalidArgument);
+
+                CHECK(CopyBytes(alloc.Context(), AsSpan(fx.vulkanBundle), bad));
+                WriteLe32(bad.Data() + kShaderBundleHeaderSize + 24u, 99u);
+                RecomputeBundleHeaderChecksum(bad);
+                checkV1Rejected(AsSpan(bad), ErrorCode::InvalidArgument);
+
+                // Entry targetBackend disagreeing with single-backend bundle header -> IncompatibleContent
+                CHECK(CopyBytes(alloc.Context(), AsSpan(fx.vulkanBundle), bad));
+                bad.Data()[kShaderBundleHeaderSize + 28u] = static_cast<uint8_t>(rhi::BackendType::WebGL2);
+                RecomputeBundleHeaderChecksum(bad);
+                checkV1Rejected(AsSpan(bad), ErrorCode::IncompatibleContent);
+
+                // Zero payloadSha256 on compiled entry -> IncompatibleContent
+                CHECK(CopyBytes(alloc.Context(), AsSpan(fx.vulkanBundle), bad));
+                memset(bad.Data() + kShaderBundleHeaderSize + 80u, 0, kSha256Size);
+                RecomputeBundleHeaderChecksum(bad);
+                checkV1Rejected(AsSpan(bad), ErrorCode::IncompatibleContent);
+            }
+
+            // 14c) Duplicate variantKey within a single NVSH v1 bundle -> DuplicateKey
+            {
+                const ShaderVariantArtifact* vk0 = intactVk.Entry(0);
+                CHECK(vk0 != nullptr);
+                ShaderVariantInput dupPair[2]{};
+                for (int k = 0; k < 2; ++k) {
+                    dupPair[k].shaderId = vk0->shaderId;
+                    dupPair[k].variantKey = vk0->variantKey;
+                    dupPair[k].entryPoint = vk0->entryPoint;
+                    dupPair[k].stage = vk0->stage;
+                    dupPair[k].targetBackend = rhi::BackendType::Vulkan;
+                    dupPair[k].payloadFormat = ShaderPayloadFormat::Spirv13;
+                    dupPair[k].compiled = true;
+                    dupPair[k].payload = vk0->payload;
+                    dupPair[k].layoutSha256 = vk0->layoutSha256;
+                    dupPair[k].reflectionSha256 = vk0->reflectionSha256;
+                }
+                Array<uint8_t> dupWire(alloc.Context());
+                CHECK(SerializeShaderBundle(alloc.Context(), rhi::BackendType::Vulkan,
+                                            Span<const ShaderVariantInput>(dupPair, 2u), dupWire).IsOk());
+                checkV1Rejected(AsSpan(dupWire), ErrorCode::DuplicateKey);
+            }
+
+            // 14d) Unaligned payloadOffset (non-4-byte-aligned) for SPIR-V & DXIL -> ErrorCode::InvalidAlignment!
+            {
+                const ShaderVariantArtifact* vk0 = intactVk.Entry(0);
+                ShaderVariantInput single{};
+                single.shaderId = vk0->shaderId;
+                single.variantKey = vk0->variantKey;
+                single.entryPoint = vk0->entryPoint;
+                single.stage = vk0->stage;
+                single.targetBackend = rhi::BackendType::Vulkan;
+                single.payloadFormat = ShaderPayloadFormat::Spirv13;
+                single.compiled = true;
+                single.payload = vk0->payload;
+                single.layoutSha256 = vk0->layoutSha256;
+                single.reflectionSha256 = vk0->reflectionSha256;
+                Array<uint8_t> wire(alloc.Context());
+                CHECK(SerializeShaderBundle(alloc.Context(), rhi::BackendType::Vulkan,
+                                            Span<const ShaderVariantInput>(&single, 1u), wire).IsOk());
+                const uint32_t oldOff = ReadLe32(wire.Data() + kShaderBundleHeaderSize + 44u);
+                const uint32_t paySize = ReadLe32(wire.Data() + kShaderBundleHeaderSize + 48u);
+                CHECK(wire.Reserve(wire.Size() + 1u) && wire.TryPushBack(0u));
+                memmove(wire.Data() + oldOff + 1u, wire.Data() + oldOff, paySize);
+                wire.Data()[oldOff] = 0u;
+                WriteLe32(wire.Data() + 16u, static_cast<uint32_t>(wire.Size()));
+                WriteLe32(wire.Data() + kShaderBundleHeaderSize + 44u, oldOff + 1u);
+                RecomputeBundleHeaderChecksum(wire);
+                checkV1Rejected(AsSpan(wire), ErrorCode::InvalidAlignment);
+
+                // Same unaligned payloadOffset check for D3D12/DXIL
+                constexpr uint8_t goodDxil2[] = {
+                    'D','X','B','C', 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,
+                    1,0,0,0, 85,0,0,0, 2,0,0,0, 40,0,0,0, 49,0,0,0,
+                    'P','R','I','V', 1,0,0,0, 'x',
+                    'D','X','I','L', 28,0,0,0, 0x60,0,1,0, 7,0,0,0,
+                    'D','X','I','L', 0,1,0,0, 16,0,0,0, 4,0,0,0, 0x42,0x43,0xc0,0xde,
+                };
+                ShaderVariantInput dxSingle{};
+                dxSingle.shaderId = StringView("dx_align");
+                dxSingle.variantKey = StringView("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc");
+                dxSingle.entryPoint = StringView("vertexMain");
+                dxSingle.stage = rhi::ShaderStage::Vertex;
+                dxSingle.targetBackend = rhi::BackendType::D3D12;
+                dxSingle.payloadFormat = ShaderPayloadFormat::Dxil;
+                dxSingle.compiled = true;
+                dxSingle.payload = Span<const uint8_t>(goodDxil2, sizeof(goodDxil2));
+                Array<uint8_t> dxWire(alloc.Context());
+                CHECK(SerializeShaderBundle(alloc.Context(), rhi::BackendType::D3D12,
+                                            Span<const ShaderVariantInput>(&dxSingle, 1u), dxWire).IsOk());
+                const uint32_t dxOff = ReadLe32(dxWire.Data() + kShaderBundleHeaderSize + 44u);
+                const uint32_t dxSize = ReadLe32(dxWire.Data() + kShaderBundleHeaderSize + 48u);
+                CHECK(dxWire.Reserve(dxWire.Size() + 1u) && dxWire.TryPushBack(0u));
+                memmove(dxWire.Data() + dxOff + 1u, dxWire.Data() + dxOff, dxSize);
+                dxWire.Data()[dxOff] = 0u;
+                WriteLe32(dxWire.Data() + 16u, static_cast<uint32_t>(dxWire.Size()));
+                WriteLe32(dxWire.Data() + kShaderBundleHeaderSize + 44u, dxOff + 1u);
+                RecomputeBundleHeaderChecksum(dxWire);
+                checkV1Rejected(AsSpan(dxWire), ErrorCode::InvalidAlignment);
+            }
+
+            // 14e) Invalid stage, SPIR-V header/alignment, GLSL ES 3.00 profile directives, and compute flags
+            {
+                const uint8_t validSpv20[20] = {0x03u, 0x02u, 0x23u, 0x07u, 0u, 3u, 1u, 0u, 0u, 0u, 0u, 0u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+                const uint8_t unalignedSpv21[21] = {0x03u, 0x02u, 0x23u, 0x07u, 0u, 3u, 1u, 0u, 0u, 0u, 0u, 0u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+                uint8_t zeroBoundSpv[20]{};
+                memcpy(zeroBoundSpv, validSpv20, 20u);
+                zeroBoundSpv[12] = 0u;
+                uint8_t badSchemaSpv[20]{};
+                memcpy(badSchemaSpv, validSpv20, 20u);
+                badSchemaSpv[16] = 1u;
+
+                CHECK(ValidatePayloadForTarget(rhi::BackendType::Vulkan, ShaderPayloadFormat::Spirv13,
+                                               rhi::ShaderStage::None, {validSpv20, 20u}, StringView("main")).Code() ==
+                      ErrorCode::InvalidArgument);
+                CHECK(ValidatePayloadForTarget(rhi::BackendType::Vulkan, ShaderPayloadFormat::Spirv13,
+                                               static_cast<rhi::ShaderStage>(0x7Fu), {validSpv20, 20u}, StringView("main")).Code() ==
+                      ErrorCode::InvalidArgument);
+                CHECK(ValidatePayloadForTarget(rhi::BackendType::Vulkan, ShaderPayloadFormat::Spirv13,
+                                               rhi::ShaderStage::Vertex, {unalignedSpv21, 21u}, StringView("main")).Code() ==
+                      ErrorCode::IncompatibleContent);
+                CHECK(ValidatePayloadForTarget(rhi::BackendType::Vulkan, ShaderPayloadFormat::Spirv13,
+                                               rhi::ShaderStage::Vertex, {zeroBoundSpv, 20u}, StringView("main")).Code() ==
+                      ErrorCode::IncompatibleContent);
+                CHECK(ValidatePayloadForTarget(rhi::BackendType::Vulkan, ShaderPayloadFormat::Spirv13,
+                                               rhi::ShaderStage::Vertex, {badSchemaSpv, 20u}, StringView("main")).Code() ==
+                      ErrorCode::IncompatibleContent);
+
+                // GLSL ES 3.00 profile violations: missing #version, embedded NUL, #extension, layout(binding=0)
+                const char* noVer = "precision mediump float; void main(){}";
+                const char nulGlsl[] = "#version 300 es\n\0void main(){}";
+                const char* extGlsl = "#version 300 es\n#extension GL_OES_standard_derivatives : enable\nvoid main(){}";
+                const char* bindGlsl = "#version 300 es\nlayout(binding = 0) uniform Frame { vec4 c; };\nvoid main(){}";
+                CHECK(ValidatePayloadForTarget(rhi::BackendType::WebGL2, ShaderPayloadFormat::GlslEs300,
+                                               rhi::ShaderStage::Fragment,
+                                               {reinterpret_cast<const uint8_t*>(noVer), strlen(noVer)},
+                                               StringView("main")).Code() == ErrorCode::IncompatibleContent);
+                CHECK(ValidatePayloadForTarget(rhi::BackendType::WebGL2, ShaderPayloadFormat::GlslEs300,
+                                               rhi::ShaderStage::Fragment,
+                                               {reinterpret_cast<const uint8_t*>(nulGlsl), sizeof(nulGlsl) - 1u},
+                                               StringView("main")).Code() == ErrorCode::InvalidEncoding);
+                CHECK(ValidatePayloadForTarget(rhi::BackendType::WebGL2, ShaderPayloadFormat::GlslEs300,
+                                               rhi::ShaderStage::Fragment,
+                                               {reinterpret_cast<const uint8_t*>(extGlsl), strlen(extGlsl)},
+                                               StringView("main")).Code() == ErrorCode::IncompatibleContent);
+                CHECK(ValidatePayloadForTarget(rhi::BackendType::WebGL2, ShaderPayloadFormat::GlslEs300,
+                                               rhi::ShaderStage::Fragment,
+                                               {reinterpret_cast<const uint8_t*>(bindGlsl), strlen(bindGlsl)},
+                                               StringView("main")).Code() == ErrorCode::IncompatibleContent);
+
+                // Compute stage with OffscreenFbo orientation rejected
+                ShaderVariantInput badComp{};
+                badComp.shaderId = StringView("bad_comp");
+                badComp.variantKey = StringView("dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd");
+                badComp.entryPoint = StringView("computeMain");
+                badComp.stage = rhi::ShaderStage::Compute;
+                badComp.targetBackend = rhi::BackendType::Vulkan;
+                badComp.payloadFormat = ShaderPayloadFormat::Spirv13;
+                badComp.surfaceKind = ShaderSurfaceKind::OffscreenFbo;
+                badComp.compiled = true;
+                badComp.payload = {validSpv20, 20u};
+                Array<uint8_t> compWire(alloc.Context());
+                CHECK(SerializeShaderBundle(alloc.Context(), rhi::BackendType::Vulkan,
+                                            Span<const ShaderVariantInput>(&badComp, 1u), compWire).IsOk());
+                checkV1Rejected(AsSpan(compWire), ErrorCode::IncompatibleContent);
+
+                // Invalid ShaderLibraryConfig backend / graphicsProfile combinations
+                ShaderLibrary probeLib;
+                ShaderLibraryConfig badCfg{};
+                badCfg.targetBackend = rhi::BackendType::Null;
+                CHECK(probeLib.Initialize(alloc.Context(), device, badCfg).Code() == ErrorCode::UnsupportedPlatform);
+                badCfg.targetBackend = rhi::BackendType::Auto;
+                CHECK(probeLib.Initialize(alloc.Context(), device, badCfg).Code() == ErrorCode::UnsupportedPlatform);
+                badCfg.targetBackend = rhi::BackendType::Vulkan;
+                badCfg.graphicsProfile = rhi::GraphicsProfile::WebWebGL2;
+                CHECK(probeLib.Initialize(alloc.Context(), device, badCfg).Code() == ErrorCode::IncompatibleContent);
+                badCfg.targetBackend = rhi::BackendType::WebGL2;
+                badCfg.graphicsProfile = rhi::GraphicsProfile::AndroidVulkan;
+                CHECK(probeLib.Initialize(alloc.Context(), device, badCfg).Code() == ErrorCode::IncompatibleContent);
+                badCfg.targetBackend = rhi::BackendType::WebGL2;
+                badCfg.graphicsProfile = rhi::GraphicsProfile::WebWebGL2;
+                badCfg.missingPolicy = MissingVariantPolicy::FallbackToVerified;
+                badCfg.fallbackVariantKey = StringView("");
+                CHECK(probeLib.Initialize(alloc.Context(), device, badCfg).Code() == ErrorCode::InvalidArgument);
+
+                TargetBackendProfile prof{};
+                CHECK(!ResolveTargetBackendProfile(StringView("ios"), StringView("Vulkan"), prof));
+                CHECK(!ResolveTargetBackendProfile(StringView("android"), StringView("D3D12"), prof));
+                CHECK(!ResolveTargetBackendProfile(StringView("windows"), StringView("Metal"), prof));
+                CHECK(!ResolveTargetBackendProfile(StringView("web"), StringView("GLES3"), prof));
+                CHECK(!ResolveTargetBackendProfile(StringView(""), StringView(""), prof));
+                rejectedCases += 18u;
+            }
+
+            // 14f) NVSH v2 (Metal) truncation sweep, trailing byte, 8-byte alignment violation, and invalid targets
+            {
+                uint8_t metalWire[kMetalV2FixtureSize]{};
+                BuildValidMetalV2Fixture(metalWire);
+                BundleLoadOptions metalOpts{};
+                metalOpts.expectedBackend = rhi::BackendType::Metal;
+                metalOpts.metalMinIosVersion = 0x000f0000u;
+                metalOpts.metalMslVersion = 0x00020400u;
+
+                ShaderArtifactBundle intactMetal;
+                CHECK(intactMetal.LoadFromBytes(alloc.Context(), {metalWire, kMetalV2FixtureSize}, metalOpts).IsOk());
+                const Digest32 origMetalSha = intactMetal.BundleSha256();
+
+                auto checkV2Rejected = [&](Span<const uint8_t> badBytes, const BundleLoadOptions& opts) noexcept {
+                    CHECK(intactMetal.LoadFromBytes(alloc.Context(), badBytes, opts).IsErr());
+                    CHECK(intactMetal.IsLoaded() && intactMetal.Version() == 2u &&
+                          intactMetal.BundleSha256() == origMetalSha && intactMetal.VariantCount() == 2u);
+                    ++rejectedCases;
+                };
+
+                const size_t v2Truncs[] = {0u, 4u, 8u, 56u, 87u, 88u, 152u, 368u, 416u, 515u, kMetalV2FixtureSize - 1u};
+                for (size_t tl : v2Truncs) {
+                    checkV2Rejected(Span<const uint8_t>(metalWire, tl), metalOpts);
+                }
+                // Trailing extra byte after MTLB
+                {
+                    uint8_t extra[kMetalV2FixtureSize + 1u]{};
+                    memcpy(extra, metalWire, kMetalV2FixtureSize);
+                    checkV2Rejected({extra, sizeof(extra)}, metalOpts);
+                }
+                // Unaligned Metal payloadOffset (425 not 8-byte aligned)
+                {
+                    uint8_t unaligned[kMetalV2FixtureSize + 1u]{};
+                    memcpy(unaligned, metalWire, 424u);
+                    memcpy(unaligned + 425u, metalWire + 424u, 180u);
+                    WriteLe32(unaligned + 16u, static_cast<uint32_t>(sizeof(unaligned)));
+                    WriteLe32(unaligned + 52u, 425u);
+                    WriteLe32(unaligned + 376u, 425u);
+                    memset(unaligned + 56u, 0, 32u);
+                    memcpy(unaligned + 56u, ComputeSha256(unaligned, sizeof(unaligned)).bytes, 32u);
+                    checkV2Rejected({unaligned, sizeof(unaligned)}, metalOpts);
+                }
+                // Invalid Metal iOS / MSL target versions in options
+                {
+                    BundleLoadOptions badOpt = metalOpts;
+                    badOpt.metalMinIosVersion = 0x000e0000u; // iOS 14 < 15.0
+                    checkV2Rejected({metalWire, kMetalV2FixtureSize}, badOpt);
+                    badOpt = metalOpts;
+                    badOpt.metalMslVersion = 0x00020401u;    // nonzero patch
+                    checkV2Rejected({metalWire, kMetalV2FixtureSize}, badOpt);
+                    badOpt = metalOpts;
+                    badOpt.metalMslVersion = 0x00026400u;    // minor=100 > 99
+                    checkV2Rejected({metalWire, kMetalV2FixtureSize}, badOpt);
+                }
+            }
+        }
     }
 
     CHECK(alloc.ActiveCount() == 0u);
@@ -1263,6 +1696,275 @@ void RunS5DuplicatesDeviceLostAndStress(const FixtureFiles& fx) noexcept {
             CHECK(lib.AcquireVariant(vkManifest.Entry(0)->variantKey.View()).Code() == ErrorCode::DeviceLost);
             CHECK(lib.WarmupFromManifest(vkManifest).Code() == ErrorCode::DeviceLost);
             lib.Shutdown();
+        }
+
+        // 4. Exhaustive OOM rollback sweeps across ShaderArtifactBundle (v1/v2), ShaderLibrary::MountBundle,
+        //    ShaderLibrary::MountPackageV2, and render::PipelineCache — preserving prior state with 0 leaks!
+        {
+            HeapAllocator oomHeap;
+            ShaderOomAllocator oomAlloc(oomHeap);
+            const AllocatorContext oomCtx = MakeAllocatorContext(oomAlloc);
+
+            // 4a) ShaderArtifactBundle::LoadFromBytes (v1) fresh + replacement OOM sweep
+            {
+                uint32_t v1OomSteps = 0u;
+                for (uint64_t step = 0u; step < 64u; ++step) {
+                    ShaderArtifactBundle b;
+                    oomAlloc.Arm(step);
+                    const Result<void> r = b.LoadFromBytes(oomCtx, AsSpan(fx.vulkanBundle));
+                    oomAlloc.Disarm();
+                    if (r.IsOk()) {
+                        break;
+                    }
+                    CHECK(r.Code() == ErrorCode::OutOfMemory && !b.IsLoaded());
+                    CHECK(oomHeap.ActiveCount() == 0u && oomHeap.ActiveBytes() == 0u);
+                    ++v1OomSteps;
+                }
+                CHECK(v1OomSteps >= 2u);
+
+                // Replacement OOM sweep preserves already-loaded bundle intact!
+                ShaderArtifactBundle loaded;
+                CHECK(loaded.LoadFromBytes(oomCtx, AsSpan(fx.vulkanBundle)).IsOk());
+                const Digest32 origSha = loaded.BundleSha256();
+                const size_t origCount = loaded.VariantCount();
+                const uint64_t baseBytes = oomHeap.ActiveBytes();
+                for (uint64_t step = 0u; step < 64u; ++step) {
+                    oomAlloc.Arm(step);
+                    const Result<void> r = loaded.LoadFromBytes(oomCtx, AsSpan(fx.webgl2Bundle));
+                    oomAlloc.Disarm();
+                    if (r.IsOk()) {
+                        break;
+                    }
+                    CHECK(r.Code() == ErrorCode::OutOfMemory && loaded.IsLoaded() &&
+                          loaded.BundleSha256() == origSha && loaded.VariantCount() == origCount);
+                    CHECK(oomHeap.ActiveBytes() == baseBytes);
+                }
+            }
+            CHECK(oomHeap.ActiveCount() == 0u && oomHeap.ActiveBytes() == 0u);
+
+            // 4b) ShaderArtifactBundle::LoadFromBytes (v2 Metal) OOM sweep
+            {
+                uint8_t metalWire[kMetalV2FixtureSize]{};
+                BuildValidMetalV2Fixture(metalWire);
+                BundleLoadOptions metalOpts{};
+                metalOpts.expectedBackend = rhi::BackendType::Metal;
+                metalOpts.metalMinIosVersion = 0x000f0000u;
+                metalOpts.metalMslVersion = 0x00020400u;
+
+                uint32_t v2OomSteps = 0u;
+                for (uint64_t step = 0u; step < 64u; ++step) {
+                    ShaderArtifactBundle b;
+                    oomAlloc.Arm(step);
+                    const Result<void> r = b.LoadFromBytes(oomCtx, {metalWire, kMetalV2FixtureSize}, metalOpts);
+                    oomAlloc.Disarm();
+                    if (r.IsOk()) {
+                        break;
+                    }
+                    CHECK(r.Code() == ErrorCode::OutOfMemory && !b.IsLoaded());
+                    CHECK(oomHeap.ActiveCount() == 0u && oomHeap.ActiveBytes() == 0u);
+                    ++v2OomSteps;
+                }
+                CHECK(v2OomSteps >= 2u);
+            }
+            CHECK(oomHeap.ActiveCount() == 0u && oomHeap.ActiveBytes() == 0u);
+
+            // 4c) ShaderLibrary::MountBundle OOM rollback preserving prior mounted bundle & cached handle
+            {
+                ShaderArtifactBundle parsedVk;
+                CHECK(parsedVk.LoadFromBytes(alloc.Context(), AsSpan(fx.vulkanBundle)).IsOk());
+                const ShaderVariantArtifact* e0 = parsedVk.Entry(0);
+                const ShaderVariantArtifact* e1 = parsedVk.Entry(1);
+                CHECK(e0 != nullptr && e1 != nullptr);
+
+                auto makeOneBundle = [&](const ShaderVariantArtifact* src, StringView keyOverride,
+                                         Array<uint8_t>& outWire) noexcept {
+                    ShaderVariantInput in{};
+                    in.shaderId = src->shaderId;
+                    in.variantKey = keyOverride;
+                    in.entryPoint = src->entryPoint;
+                    in.stage = src->stage;
+                    in.targetBackend = rhi::BackendType::Vulkan;
+                    in.payloadFormat = ShaderPayloadFormat::Spirv13;
+                    in.compiled = true;
+                    in.payload = src->payload;
+                    in.layoutSha256 = src->layoutSha256;
+                    in.reflectionSha256 = src->reflectionSha256;
+                    CHECK(SerializeShaderBundle(alloc.Context(), rhi::BackendType::Vulkan,
+                                                Span<const ShaderVariantInput>(&in, 1u), outWire).IsOk());
+                };
+                Array<uint8_t> bun1(alloc.Context());
+                Array<uint8_t> bun2(alloc.Context());
+                makeOneBundle(e0, StringView("oom_keep_v1"), bun1);
+                makeOneBundle(e1, StringView("oom_cand_v2"), bun2);
+
+                ShaderLibrary lib;
+                ShaderLibraryConfig cfg{};
+                cfg.targetBackend = rhi::BackendType::Vulkan;
+                CHECK(lib.Initialize(oomCtx, device, cfg).IsOk());
+                CHECK(lib.MountBundle(AsSpan(bun1)).IsOk());
+                auto acq1 = lib.AcquireVariant(StringView("oom_keep_v1"));
+                CHECK(acq1.IsOk());
+                const rhi::ShaderModuleHandle keptHandle = acq1.Value().handle;
+                const rhi::ShaderStage wrongStage =
+                    (e0->stage == rhi::ShaderStage::Vertex) ? rhi::ShaderStage::Fragment : rhi::ShaderStage::Vertex;
+                CHECK(lib.AcquireVariant(StringView("oom_keep_v1"), wrongStage).Code() == ErrorCode::NotFound);
+
+                const uint64_t baseBytes = oomHeap.ActiveBytes();
+                uint32_t mountOomSteps = 0u;
+                for (uint64_t step = 0u; step < 64u; ++step) {
+                    oomAlloc.Arm(step);
+                    const Result<MountReport> mr = lib.MountBundle(AsSpan(bun2));
+                    oomAlloc.Disarm();
+                    if (mr.IsOk()) {
+                        break;
+                    }
+                    CHECK(mr.Code() == ErrorCode::OutOfMemory);
+                    CHECK(lib.MountedBundleCount() == 1u && lib.CachedModuleCount() == 1u);
+                    CHECK(lib.FindMountedVariant(StringView("oom_keep_v1")) != nullptr);
+                    CHECK(lib.FindMountedVariant(StringView("oom_cand_v2")) == nullptr);
+                    auto stillCached = lib.AcquireVariant(StringView("oom_keep_v1"));
+                    CHECK(stillCached.IsOk() && stillCached.Value().fromCache &&
+                          stillCached.Value().handle == keptHandle);
+                    CHECK(oomHeap.ActiveBytes() == baseBytes);
+                    ++mountOomSteps;
+                }
+                CHECK(mountOomSteps >= 2u);
+                CHECK(lib.MountedBundleCount() == 2u && lib.FindMountedVariant(StringView("oom_cand_v2")) != nullptr);
+                lib.Shutdown();
+                device.CollectGarbage();
+                CHECK(device.Stats().liveResources == 0u);
+            }
+            CHECK(oomHeap.ActiveCount() == 0u && oomHeap.ActiveBytes() == 0u);
+
+            // 4d) render::PipelineCache Initialize & entry-growth OOM rollback (0 GPU/CPU leaks)
+            {
+                render::PipelineCache cache;
+                oomAlloc.Arm(0u);
+                CHECK(cache.Initialize(oomCtx, device).Code() == ErrorCode::OutOfMemory);
+                oomAlloc.Disarm();
+                CHECK(!cache.IsInitialized() && oomHeap.ActiveBytes() == 0u);
+
+                CHECK(cache.Initialize(oomCtx, device).IsOk());
+                ShaderLibrary vkLib;
+                ShaderLibraryConfig cfg{};
+                cfg.targetBackend = rhi::BackendType::Vulkan;
+                CHECK(vkLib.Initialize(alloc.Context(), device, cfg).IsOk());
+                CHECK(vkLib.MountBundle(AsSpan(fx.vulkanBundle)).IsOk());
+                ShaderArtifactBundle parsedVk;
+                CHECK(parsedVk.LoadFromBytes(alloc.Context(), AsSpan(fx.vulkanBundle)).IsOk());
+                rhi::ShaderModuleHandle vsH{};
+                rhi::ShaderModuleHandle fsH{};
+                for (size_t i = 0; i < parsedVk.VariantCount(); ++i) {
+                    const ShaderVariantArtifact* a = parsedVk.Entry(i);
+                    if (!vsH && a->stage == rhi::ShaderStage::Vertex) vsH = vkLib.AcquireVariant(a->variantKey).Value().handle;
+                    if (!fsH && a->stage == rhi::ShaderStage::Fragment) fsH = vkLib.AcquireVariant(a->variantKey).Value().handle;
+                }
+                auto bglR = device.CreateBindGroupLayout({StringView("OOM.BGL"), 0u, {}});
+                CHECK(bglR.IsOk());
+                const rhi::BindGroupLayoutHandle bgls[1] = {bglR.Value()};
+                auto plR = device.CreatePipelineLayout({StringView("OOM.PL"), {bgls, 1u}});
+                CHECK(plR.IsOk());
+
+                // Fill initial 32 reserved PipelineCache slots (16 writeMasks x 2 blends = 32 distinct PSOs)
+                for (uint32_t i = 0u; i < 32u; ++i) {
+                    rhi::ColorTargetState ct = MakeColorTargetState(
+                        rhi::Format::RGBA8Unorm, (i & 16u) ? BlendPreset::Alpha : BlendPreset::Opaque,
+                        static_cast<uint8_t>(i & 0x0Fu));
+                    rhi::RenderPipelineDesc d{};
+                    d.layout = plR.Value();
+                    d.vertexShader = vsH;
+                    d.fragmentShader = fsH;
+                    d.colorTargets = Span<const rhi::ColorTargetState>(&ct, 1u);
+                    d.sampleCount = 1u;
+                    CHECK(cache.GetOrCreateEx(render::ShaderDomain::Canvas2D, d).IsOk());
+                }
+                CHECK(cache.Size() == 32u);
+                const uint64_t liveBefore33 = device.Stats().liveResources;
+                // 33rd PSO forces m_entries growth -> arm OOM, verify OutOfMemory + transient PSO destroyed!
+                {
+                    rhi::ColorTargetState ct33 = MakeColorTargetState(rhi::Format::RGBA8Unorm, BlendPreset::Premul, 0x0Fu);
+                    rhi::RenderPipelineDesc d33{};
+                    d33.layout = plR.Value();
+                    d33.vertexShader = vsH;
+                    d33.fragmentShader = fsH;
+                    d33.colorTargets = Span<const rhi::ColorTargetState>(&ct33, 1u);
+                    d33.sampleCount = 1u;
+                    oomAlloc.Arm(0u);
+                    auto r33 = cache.GetOrCreateEx(render::ShaderDomain::Canvas2D, d33);
+                    oomAlloc.Disarm();
+                    CHECK(r33.IsErr() && r33.Code() == ErrorCode::OutOfMemory);
+                    CHECK(cache.Size() == 32u);
+                    device.CollectGarbage();
+                    CHECK(device.Stats().liveResources == liveBefore33);
+                    // Lift OOM -> 33rd PSO succeeds cleanly!
+                    CHECK(cache.GetOrCreateEx(render::ShaderDomain::Canvas2D, d33).IsOk());
+                    CHECK(cache.Size() == 33u);
+                }
+                cache.DestroyAllPipelines();
+                (void)device.DestroyPipelineLayout(plR.Value());
+                (void)device.DestroyBindGroupLayout(bglR.Value());
+                vkLib.Shutdown();
+                device.CollectGarbage();
+                CHECK(device.Stats().liveResources == 0u);
+            }
+            CHECK(oomHeap.ActiveCount() == 0u && oomHeap.ActiveBytes() == 0u);
+
+            // 4e) ShaderLibrary::MountPackageV2 OOM rollback preserving prior active v2 package & lease
+            if (fx.g06SamplesDir != nullptr) {
+                Array<uint8_t> manBytes(alloc.Context());
+                Array<uint8_t> bunBytes(alloc.Context());
+                String manPath(alloc.Context());
+                String bunPath(alloc.Context());
+                CHECK(manPath.TryAssign(StringView(fx.g06SamplesDir)) &&
+                      manPath.TryAppend(StringView("/positive/shaders/web/WebGL2/pso_prewarm.json")));
+                CHECK(bunPath.TryAssign(StringView(fx.g06SamplesDir)) &&
+                      bunPath.TryAppend(StringView("/positive/shaders/web/WebGL2/shaders.nvsh")));
+                CHECK(ReadFileBytes(manPath.Data(), alloc.Context(), manBytes));
+                CHECK(ReadFileBytes(bunPath.Data(), alloc.Context(), bunBytes));
+
+                ShaderPackageManifest v2Man;
+                CHECK(v2Man.LoadFromCanonicalJson(alloc.Context(), AsText(manBytes)).IsOk());
+                const NamedBundleBytes named[1] = {
+                    {StringView("shaders/web/WebGL2/shaders.nvsh"), AsSpan(bunBytes)},
+                };
+
+                ShaderLibrary lib;
+                ShaderLibraryConfig glCfg{};
+                glCfg.targetBackend = rhi::BackendType::WebGL2;
+                CHECK(lib.Initialize(oomCtx, device, glCfg).IsOk());
+                PackageLeaseToken lease1{};
+                CHECK(lib.MountPackageV2(v2Man, {named, 1u}, &lease1).IsOk());
+                CHECK(lease1.IsValid() && lib.IsLeaseLive(lease1));
+                const StringView firstKey = v2Man.Stage(0)->variantKey.View();
+                auto acq = lib.AcquireVariant(firstKey);
+                CHECK(acq.IsOk());
+                const rhi::ShaderModuleHandle keptMod = acq.Value().handle;
+                const uint64_t baseBytes = oomHeap.ActiveBytes();
+
+                uint32_t v2MountOomSteps = 0u;
+                for (uint64_t step = 0u; step < 64u; ++step) {
+                    PackageLeaseToken candLease{};
+                    oomAlloc.Arm(step);
+                    const Result<MountReport> mr = lib.MountPackageV2(v2Man, {named, 1u}, &candLease);
+                    oomAlloc.Disarm();
+                    if (mr.IsOk()) {
+                        CHECK(candLease.IsValid() && lib.ReleasePackageLease(candLease).IsOk());
+                        break;
+                    }
+                    CHECK(mr.Code() == ErrorCode::OutOfMemory && !candLease.IsValid());
+                    CHECK(lib.IsLeaseLive(lease1) && lib.MountedBundleCount() == 1u && lib.CachedModuleCount() == 1u);
+                    auto stillHit = lib.AcquireVariant(firstKey);
+                    CHECK(stillHit.IsOk() && stillHit.Value().fromCache && stillHit.Value().handle == keptMod);
+                    CHECK(oomHeap.ActiveBytes() == baseBytes);
+                    ++v2MountOomSteps;
+                }
+                CHECK(v2MountOomSteps >= 2u);
+                CHECK(lib.ReleasePackageLease(lease1).IsOk());
+                lib.Shutdown();
+                device.CollectGarbage();
+                CHECK(device.Stats().liveResources == 0u);
+            }
+            CHECK(oomHeap.ActiveCount() == 0u && oomHeap.ActiveBytes() == 0u);
         }
     }
 
@@ -1821,6 +2523,86 @@ void RunS7PipelineCacheAndMaterialBindings(const FixtureFiles& fx) noexcept {
             // InvalidateLease(tagA, true) destroys the 4 leaseA pipelines while preserving the 3 leaseB pipelines!
             const size_t evicted = cache.InvalidateLease(tagA, true);
             CHECK(evicted == 4u && cache.Size() == 3u);
+        }
+
+        // 4b. Pipeline cache hash collision across different PipelineLayouts & ShaderDomains +
+        //     layout-swap invalidation (destroyed/recreated BGL/PL in same slot evicts stale PSO!)
+        {
+            const rhi::BindingLayoutEntry uboEntry[1] = {
+                {0u, rhi::BindingType::UniformBuffer, rhi::ShaderStage::Vertex, 1u},
+            };
+            auto bgl2Res = device.CreateBindGroupLayout({StringView("S7.BGL2"), 0u, {uboEntry, 1u}});
+            CHECK(bgl2Res.IsOk());
+            const rhi::BindGroupLayoutHandle bgls2[1] = {bgl2Res.Value()};
+            auto pl2Res = device.CreatePipelineLayout({StringView("S7.PL2"), {bgls2, 1u}});
+            CHECK(pl2Res.IsOk());
+
+            rhi::ColorTargetState ct1{}, ct2{};
+            rhi::RenderPipelineDesc dPl1 = makeDesc(BlendPreset::Opaque, false, ct1);
+            rhi::RenderPipelineDesc dPl2 = makeDesc(BlendPreset::Opaque, false, ct2);
+            dPl2.layout = pl2Res.Value();
+
+            // Natural canonical keys differ when PipelineLayout or ShaderDomain differs.
+            const rhi::PipelineKey128 natK1 = render::PipelineCache::ComputeKey(render::ShaderDomain::Canvas2D, dPl1);
+            const rhi::PipelineKey128 natK2 = render::PipelineCache::ComputeKey(render::ShaderDomain::Canvas2D, dPl2);
+            const rhi::PipelineKey128 natK3 = render::PipelineCache::ComputeKey(render::ShaderDomain::PostProcess, dPl2);
+            CHECK(natK1 != natK2 && natK2 != natK3 && natK1 != natK3);
+
+            // Forced identical 128-bit key across DIFFERENT PipelineLayouts & ShaderDomains:
+            // must NEVER alias; all 3 distinct PSOs stay live and hit their own handles!
+            const rhi::PipelineKey128 forcedLayoutKey{0xCAFEBABE00000001ULL, 0xDEADBEEF00000002ULL};
+            const uint64_t colBefore = cache.Stats().hashCollisions;
+            auto lp1 = cache.GetOrCreateWithForcedKeyForTest(render::ShaderDomain::Canvas2D, dPl1, forcedLayoutKey, tagB, SyntheticNowUs);
+            auto lp2 = cache.GetOrCreateWithForcedKeyForTest(render::ShaderDomain::Canvas2D, dPl2, forcedLayoutKey, tagB, SyntheticNowUs);
+            auto lp3 = cache.GetOrCreateWithForcedKeyForTest(render::ShaderDomain::PostProcess, dPl2, forcedLayoutKey, tagB, SyntheticNowUs);
+            CHECK(lp1.IsOk() && lp2.IsOk() && lp3.IsOk());
+            CHECK(!lp1.Value().fromCache && !lp2.Value().fromCache && !lp3.Value().fromCache);
+            CHECK(lp1.Value().handle != lp2.Value().handle && lp2.Value().handle != lp3.Value().handle &&
+                  lp1.Value().handle != lp3.Value().handle);
+            CHECK(cache.Stats().hashCollisions > colBefore);
+            auto lp1Hit = cache.GetOrCreateWithForcedKeyForTest(render::ShaderDomain::Canvas2D, dPl1, forcedLayoutKey, tagB, SyntheticNowUs);
+            auto lp2Hit = cache.GetOrCreateWithForcedKeyForTest(render::ShaderDomain::Canvas2D, dPl2, forcedLayoutKey, tagB, SyntheticNowUs);
+            auto lp3Hit = cache.GetOrCreateWithForcedKeyForTest(render::ShaderDomain::PostProcess, dPl2, forcedLayoutKey, tagB, SyntheticNowUs);
+            CHECK(lp1Hit.IsOk() && lp1Hit.Value().fromCache && lp1Hit.Value().handle == lp1.Value().handle);
+            CHECK(lp2Hit.IsOk() && lp2Hit.Value().fromCache && lp2Hit.Value().handle == lp2.Value().handle);
+            CHECK(lp3Hit.IsOk() && lp3Hit.Value().fromCache && lp3Hit.Value().handle == lp3.Value().handle);
+            collisionPsos += 3u;
+
+            // Layout-swap invalidation:
+            // 1. Live PSO blocks DestroyPipelineLayout (InvalidState) until retired.
+            CHECK(device.DestroyPipelineLayout(pl2Res.Value()).Code() == ErrorCode::InvalidState);
+            // 2. Destroy PSOs using pl2 + destroy pl2 + destroy bgl2 -> recreate bgl2' & pl2' (bumped generation)
+            //    and force-lookup with the SAME key: PipelineCache MUST evict the stale entries and rebuild!
+            CHECK(device.DestroyRenderPipeline(lp2.Value().handle).IsOk());
+            CHECK(device.DestroyRenderPipeline(lp3.Value().handle).IsOk());
+            CHECK(device.DestroyPipelineLayout(pl2Res.Value()).IsOk());
+            CHECK(device.DestroyBindGroupLayout(bgl2Res.Value()).IsOk());
+            device.CollectGarbage();
+
+            auto bgl2New = device.CreateBindGroupLayout({StringView("S7.BGL2.Swapped"), 0u, {uboEntry, 1u}});
+            CHECK(bgl2New.IsOk() && bgl2New.Value() != bgl2Res.Value());
+            const rhi::BindGroupLayoutHandle bgls2New[1] = {bgl2New.Value()};
+            auto pl2New = device.CreatePipelineLayout({StringView("S7.PL2.Swapped"), {bgls2New, 1u}});
+            CHECK(pl2New.IsOk() && pl2New.Value() != pl2Res.Value());
+
+            rhi::ColorTargetState ctSwap{};
+            rhi::RenderPipelineDesc dSwap = makeDesc(BlendPreset::Opaque, false, ctSwap);
+            dSwap.layout = pl2New.Value();
+            const uint64_t staleBefore = cache.Stats().staleEvictions;
+            const uint64_t telEvictBefore = cache.Telemetry().evictions;
+            auto rebuilt = cache.GetOrCreateWithForcedKeyForTest(render::ShaderDomain::Canvas2D, dSwap, forcedLayoutKey, tagB, SyntheticNowUs);
+            CHECK(rebuilt.IsOk() && !rebuilt.Value().fromCache && rebuilt.Value().handle != lp2.Value().handle);
+            CHECK(cache.Stats().staleEvictions > staleBefore && cache.Telemetry().evictions > telEvictBefore);
+
+            // Clean up swapped layout after destroying cache pipelines referencing it
+            CHECK(device.DestroyRenderPipeline(rebuilt.Value().handle).IsOk());
+            // Evict any remaining lp3 stale entry by querying PostProcess with dSwap
+            auto rebuiltPost = cache.GetOrCreateWithForcedKeyForTest(render::ShaderDomain::PostProcess, dSwap, forcedLayoutKey, tagB, SyntheticNowUs);
+            CHECK(rebuiltPost.IsOk() && !rebuiltPost.Value().fromCache && rebuiltPost.Value().handle != lp3.Value().handle);
+            CHECK(device.DestroyRenderPipeline(rebuiltPost.Value().handle).IsOk());
+            CHECK(device.DestroyPipelineLayout(pl2New.Value()).IsOk());
+            CHECK(device.DestroyBindGroupLayout(bgl2New.Value()).IsOk());
+            device.CollectGarbage();
         }
 
         // 5. MaterialBindingCache: dedup, forced digest collision, expired lease & stale epoch rejection

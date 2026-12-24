@@ -4,6 +4,7 @@
 #include "commands/command_encoder.hpp"
 #include "cooked_bundle.hpp"
 #include "hydration.hpp"
+#include "presentation_catalog.hpp"
 #include "world/world.hpp"
 
 #include <atomic>
@@ -317,6 +318,200 @@ bool WrapWithTag(Array<uint8_t>& dst, const char tag[4], Span<const uint8_t> pay
     }
     for (size_t i = 0; i < payload.Size(); ++i) {
         if (!dst.TryPushBack(payload[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool AppendLe16(Array<uint8_t>& out, uint16_t v) noexcept {
+    return out.TryPushBack(static_cast<uint8_t>(v & 0xFFu)) &&
+           out.TryPushBack(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+}
+
+bool AppendLe32(Array<uint8_t>& out, uint32_t v) noexcept {
+    return AppendLe16(out, static_cast<uint16_t>(v & 0xFFFFu)) &&
+           AppendLe16(out, static_cast<uint16_t>((v >> 16u) & 0xFFFFu));
+}
+
+bool AppendLe64(Array<uint8_t>& out, uint64_t v) noexcept {
+    return AppendLe32(out, static_cast<uint32_t>(v & 0xFFFFFFFFu)) &&
+           AppendLe32(out, static_cast<uint32_t>((v >> 32u) & 0xFFFFFFFFu));
+}
+
+void PatchLe16(uint8_t* dst, uint16_t v) noexcept {
+    dst[0] = static_cast<uint8_t>(v & 0xFFu);
+    dst[1] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+}
+
+void PatchLe32(uint8_t* dst, uint32_t v) noexcept {
+    PatchLe16(dst, static_cast<uint16_t>(v & 0xFFFFu));
+    PatchLe16(dst + 2u, static_cast<uint16_t>((v >> 16u) & 0xFFFFu));
+}
+
+void PatchLe64(uint8_t* dst, uint64_t v) noexcept {
+    PatchLe32(dst, static_cast<uint32_t>(v & 0xFFFFFFFFu));
+    PatchLe32(dst + 4u, static_cast<uint32_t>((v >> 32u) & 0xFFFFFFFFu));
+}
+
+bool AppendBytes(Array<uint8_t>& out, const void* src, size_t len) noexcept {
+    const auto* p = static_cast<const uint8_t*>(src);
+    for (size_t i = 0; i < len; ++i) {
+        if (!out.TryPushBack(p[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool CopyBytesTo(Array<uint8_t>& dst, Span<const uint8_t> src) noexcept {
+    dst.Clear();
+    if (!dst.Reserve(src.Size())) {
+        return false;
+    }
+    return AppendBytes(dst, src.Data(), src.Size());
+}
+
+bool BuildValidNrg1(Array<uint8_t>& out, uint16_t w, uint16_t h, uint8_t seed) noexcept {
+    out.Clear();
+    const size_t pixelBytes = 4u * size_t(w) * size_t(h);
+    if (!out.Reserve(8u + pixelBytes)) {
+        return false;
+    }
+    if (!AppendBytes(out, "NRG1", 4u) || !AppendLe16(out, w) || !AppendLe16(out, h)) {
+        return false;
+    }
+    for (size_t i = 0; i < pixelBytes; ++i) {
+        if (!out.TryPushBack(static_cast<uint8_t>((seed + i * 17u) & 0xFFu))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Build a valid 2-page NAT2 atlas:
+//   page 0: 16x16 with 2 tiles (guidBase+1 at (1,1,4,4), guidBase+2 at (7,1,4,4) -> 2px gutter)
+//   page 1: 12x12 with 1 tile  (guidBase+3 at (2,2,4,4))
+bool BuildValidNat2TwoPage(Array<uint8_t>& out, uint64_t guidBase, uint8_t seed) noexcept {
+    out.Clear();
+    constexpr uint32_t kPageCount = 2u;
+    constexpr uint32_t kTileCount = 3u;
+    constexpr uint16_t kP0W = 16u, kP0H = 16u;
+    constexpr uint16_t kP1W = 12u, kP1H = 12u;
+    constexpr uint32_t kP0Bytes = 4u * kP0W * kP0H;
+    constexpr uint32_t kP1Bytes = 4u * kP1W * kP1H;
+    constexpr uint32_t kPixelStart = 20u + kPageCount * 16u + kTileCount * 20u;
+    const size_t total = kPixelStart + kP0Bytes + kP1Bytes;
+    if (!out.Reserve(total)) {
+        return false;
+    }
+    // Header (20B)
+    if (!AppendBytes(out, "NAT2", 4u) || !AppendLe32(out, 3u) || !AppendLe32(out, kPageCount) ||
+        !AppendLe32(out, kTileCount) || !AppendLe32(out, 0u)) {
+        return false;
+    }
+    // Page descriptors (16B each)
+    if (!AppendLe16(out, kP0W) || !AppendLe16(out, kP0H) || !AppendLe32(out, kPixelStart) ||
+        !AppendLe32(out, kP0Bytes) || !AppendLe32(out, 0u)) {
+        return false;
+    }
+    if (!AppendLe16(out, kP1W) || !AppendLe16(out, kP1H) || !AppendLe32(out, kPixelStart + kP0Bytes) ||
+        !AppendLe32(out, kP1Bytes) || !AppendLe32(out, 0u)) {
+        return false;
+    }
+    // Tile descriptors (20B each, strictly ascending GUIDs)
+    struct TileSpec {
+        uint64_t guid;
+        uint16_t x, y, w, h, page;
+    };
+    const TileSpec tiles[3] = {
+        {guidBase + 1u, 1u, 1u, 4u, 4u, 0u},
+        {guidBase + 2u, 7u, 1u, 4u, 4u, 0u},
+        {guidBase + 3u, 2u, 2u, 4u, 4u, 1u},
+    };
+    for (const auto& t : tiles) {
+        if (!AppendLe64(out, t.guid) || !AppendLe16(out, t.x) || !AppendLe16(out, t.y) || !AppendLe16(out, t.w) ||
+            !AppendLe16(out, t.h) || !AppendLe16(out, t.page) || !AppendLe16(out, 0u)) {
+            return false;
+        }
+    }
+    for (size_t i = 0; i < kP0Bytes + kP1Bytes; ++i) {
+        if (!out.TryPushBack(static_cast<uint8_t>((seed + i * 29u) & 0xFFu))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Build a valid NBL1 + minimal NMT1 v1 tagged module body (4B NBL1 + 12B NMT1 header).
+bool BuildValidNbl1Material(Array<uint8_t>& out, uint8_t tagByte) noexcept {
+    out.Clear();
+    if (!out.Reserve(20u)) {
+        return false;
+    }
+    // NBL1 (4) + NMT1 (4) + ver=1 (2) + hdrOrRes=12 (2) + totalBytes=16 (4) + 4 payload bytes
+    return AppendBytes(out, "NBL1", 4u) && AppendBytes(out, "NMT1", 4u) && AppendLe16(out, 1u) &&
+           AppendLe16(out, 12u) && AppendLe32(out, 16u) && out.TryPushBack(tagByte) && out.TryPushBack(0x11u) &&
+           out.TryPushBack(0x22u) && out.TryPushBack(0x33u);
+}
+
+struct NpacBuildRecord {
+    AssetGUID guid = 0u;
+    uint32_t variant = 0u;
+    CatalogKind kind = CatalogKind::TextureNrg1;
+    uint16_t bodyVersion = 1u;
+    AssetVersion contentVersion = 1u;
+    Span<const uint8_t> payload{};
+    uint32_t edgeStart = 0u;
+    uint32_t edgeCount = 0u;
+};
+
+bool BuildNpacCatalog(Array<uint8_t>& outCatalog, Array<uint8_t>& outPayload, Span<const NpacBuildRecord> recs,
+                      Span<const uint32_t> edges, Span<const uint32_t> roots) noexcept {
+    outCatalog.Clear();
+    outPayload.Clear();
+    const size_t catBytes = PresentationCatalog::kHeaderBytes + recs.Size() * PresentationCatalog::kRecordBytes +
+                            edges.Size() * 4u + roots.Size() * 4u;
+    size_t totalPayload = 0u;
+    for (size_t i = 0; i < recs.Size(); ++i) {
+        totalPayload += recs[i].payload.Size();
+    }
+    if (!outCatalog.Reserve(catBytes) || !outPayload.Reserve(totalPayload)) {
+        return false;
+    }
+    // Header (32B)
+    if (!AppendBytes(outCatalog, "NPAC", 4u) || !AppendLe16(outCatalog, PresentationCatalog::kMajorVersion) ||
+        !AppendLe16(outCatalog, PresentationCatalog::kMinorVersion) || !AppendLe32(outCatalog, 0u) ||
+        !AppendLe32(outCatalog, static_cast<uint32_t>(recs.Size())) ||
+        !AppendLe32(outCatalog, static_cast<uint32_t>(edges.Size())) ||
+        !AppendLe32(outCatalog, static_cast<uint32_t>(roots.Size())) || !AppendLe32(outCatalog, 0u) ||
+        !AppendLe32(outCatalog, 0u)) {
+        return false;
+    }
+    uint64_t payloadOffset = 0u;
+    for (size_t i = 0; i < recs.Size(); ++i) {
+        const NpacBuildRecord& r = recs[i];
+        const Sha256Digest sha = ComputeSha256(r.payload);
+        if (!AppendLe64(outCatalog, r.guid) || !AppendLe32(outCatalog, r.variant) ||
+            !AppendLe16(outCatalog, static_cast<uint16_t>(r.kind)) || !AppendLe16(outCatalog, r.bodyVersion) ||
+            !AppendLe64(outCatalog, r.contentVersion) || !AppendLe64(outCatalog, payloadOffset) ||
+            !AppendLe32(outCatalog, static_cast<uint32_t>(r.payload.Size())) || !AppendLe32(outCatalog, r.edgeStart) ||
+            !AppendLe32(outCatalog, r.edgeCount) || !AppendLe32(outCatalog, 0u) ||
+            !AppendBytes(outCatalog, sha.bytes, 32u)) {
+            return false;
+        }
+        if (!AppendBytes(outPayload, r.payload.Data(), r.payload.Size())) {
+            return false;
+        }
+        payloadOffset += r.payload.Size();
+    }
+    for (size_t i = 0; i < edges.Size(); ++i) {
+        if (!AppendLe32(outCatalog, edges[i])) {
+            return false;
+        }
+    }
+    for (size_t i = 0; i < roots.Size(); ++i) {
+        if (!AppendLe32(outCatalog, roots[i])) {
             return false;
         }
     }
@@ -1138,6 +1333,400 @@ void RunStage3Rec07CorruptAndTruncatedRecovery(const CookedSet& setA, const Cook
         const StringView truncManifest{reinterpret_cast<const char*>(setB.manifestBytes.Data()),
                                        setB.manifestBytes.Size() - 12u};
         D01_CHECK(!CookedBundle::Parse(parseRig.hostAlloc.Context(), truncManifest).IsOk());
+
+        const AllocatorContext alloc = parseRig.hostAlloc.Context();
+
+        // 1a. Corrupt NRG1 rejection (both cook::Nrg1View and asset::Nrg1TextureView)
+        {
+            Array<uint8_t> nrg(alloc);
+            D01_CHECK(BuildValidNrg1(nrg, 4u, 4u, 0x10u));
+            D01_CHECK(Nrg1View::Parse(nrg.AsSpan()).IsOk());
+            D01_CHECK(Nrg1TextureView::Parse(nrg.AsSpan()).IsOk());
+
+            auto checkBadNrg = [&](Span<const uint8_t> bad, uint32_t maxDim = 4096u) noexcept {
+                D01_CHECK(Nrg1View::Parse(bad, maxDim).Code() == ErrorCode::IncompatibleContent);
+                D01_CHECK(Nrg1TextureView::Parse(bad, maxDim).Code() == ErrorCode::IncompatibleContent);
+            };
+            checkBadNrg(Span<const uint8_t>(nrg.Data(), 7u));                // truncated header
+            checkBadNrg(Span<const uint8_t>(nrg.Data(), nrg.Size() - 1u));   // truncated pixels
+            checkBadNrg(nrg.AsSpan(), 0u);                                   // invalid maxDimension=0
+            checkBadNrg(nrg.AsSpan(), 2u);                                   // width/height > maxDimension
+
+            Array<uint8_t> mut(alloc);
+            D01_CHECK(CopyBytesTo(mut, nrg.AsSpan()));
+            mut.Data()[3] = '2';                                             // bad magic "NRG2"
+            checkBadNrg(mut.AsSpan());
+
+            D01_CHECK(CopyBytesTo(mut, nrg.AsSpan()));
+            PatchLe16(mut.Data() + 4u, 0u);                                  // zero width
+            checkBadNrg(mut.AsSpan());
+
+            D01_CHECK(CopyBytesTo(mut, nrg.AsSpan()));
+            PatchLe16(mut.Data() + 6u, 0u);                                  // zero height
+            checkBadNrg(mut.AsSpan());
+
+            D01_CHECK(CopyBytesTo(mut, nrg.AsSpan()));
+            PatchLe16(mut.Data() + 4u, 4097u);                               // width > 4096
+            checkBadNrg(mut.AsSpan());
+
+            D01_CHECK(CopyBytesTo(mut, nrg.AsSpan()));
+            D01_CHECK(mut.Reserve(mut.Size() + 1u) && mut.TryPushBack(0u));  // trailing extra byte
+            checkBadNrg(mut.AsSpan());
+        }
+
+        // 1b. Corrupt NBL1 envelope rejection (both cook::UnwrapNbl1 and asset::UnwrapNbl1Envelope)
+        {
+            const uint8_t goodNbl[] = {'N', 'B', 'L', '1', 0x5Au};
+            auto uw1 = UnwrapNbl1({goodNbl, sizeof(goodNbl)});
+            auto uw2 = UnwrapNbl1Envelope({goodNbl, sizeof(goodNbl)});
+            D01_CHECK(uw1.IsOk() && uw1.Value().Size() == 1u && uw1.Value()[0] == 0x5Au);
+            D01_CHECK(uw2.IsOk() && uw2.Value().Size() == 1u && uw2.Value()[0] == 0x5Au);
+
+            const uint8_t emptyBody[] = {'N', 'B', 'L', '1'};
+            const uint8_t badMagic[] = {'N', 'B', 'L', '2', 0x5Au};
+            const uint8_t shortMagic[] = {'N', 'B', 'L'};
+            auto checkBadNbl = [&](Span<const uint8_t> bad) noexcept {
+                D01_CHECK(UnwrapNbl1(bad).Code() == ErrorCode::IncompatibleContent);
+                D01_CHECK(UnwrapNbl1Envelope(bad).Code() == ErrorCode::IncompatibleContent);
+            };
+            checkBadNbl({});
+            checkBadNbl({shortMagic, sizeof(shortMagic)});
+            checkBadNbl({emptyBody, sizeof(emptyBody)});
+            checkBadNbl({badMagic, sizeof(badMagic)});
+        }
+
+        // 1c. Corrupt NAT2 multi-page atlas rejection (both cook::AtlasView and asset::Nat2AtlasView)
+        {
+            Array<uint8_t> nat2(alloc);
+            D01_CHECK(BuildValidNat2TwoPage(nat2, 0x5000ULL, 0x33u));
+            auto av = AtlasView::Parse(nat2.AsSpan());
+            auto nv = Nat2AtlasView::Parse(nat2.AsSpan());
+            D01_CHECK(av.IsOk() && av.Value().PageCount() == 2u && av.Value().Count() == 3u &&
+                      av.Value().Premultiplied() && av.Value().Extruded() && av.Value().Find(0x5003ULL).IsOk());
+            D01_CHECK(nv.IsOk() && nv.Value().PageCount() == 2u && nv.Value().TileCount() == 3u &&
+                      nv.Value().FindTile(0x5003ULL).IsOk());
+
+            auto checkBadNat2 = [&](Span<const uint8_t> bad) noexcept {
+                D01_CHECK(AtlasView::Parse(bad).Code() == ErrorCode::IncompatibleContent);
+                D01_CHECK(Nat2AtlasView::Parse(bad).Code() == ErrorCode::IncompatibleContent);
+            };
+            checkBadNat2(Span<const uint8_t>(nat2.Data(), 19u));                 // truncated header
+            checkBadNat2(Span<const uint8_t>(nat2.Data(), nat2.Size() - 1u));    // truncated pixels
+
+            Array<uint8_t> mut(alloc);
+            // Trailing extra byte
+            D01_CHECK(CopyBytesTo(mut, nat2.AsSpan()) && mut.Reserve(mut.Size() + 1u) && mut.TryPushBack(0u));
+            checkBadNat2(mut.AsSpan());
+            // Bad magic "NAT3"
+            D01_CHECK(CopyBytesTo(mut, nat2.AsSpan()));
+            mut.Data()[3] = '3';
+            checkBadNat2(mut.AsSpan());
+            // Unknown flags bit
+            D01_CHECK(CopyBytesTo(mut, nat2.AsSpan()));
+            PatchLe32(mut.Data() + 4u, 4u);
+            checkBadNat2(mut.AsSpan());
+            // Nonzero header reserved
+            D01_CHECK(CopyBytesTo(mut, nat2.AsSpan()));
+            PatchLe32(mut.Data() + 16u, 1u);
+            checkBadNat2(mut.AsSpan());
+            // Zero pages / >64 pages / zero tiles
+            D01_CHECK(CopyBytesTo(mut, nat2.AsSpan()));
+            PatchLe32(mut.Data() + 8u, 0u);
+            checkBadNat2(mut.AsSpan());
+            D01_CHECK(CopyBytesTo(mut, nat2.AsSpan()));
+            PatchLe32(mut.Data() + 8u, 65u);
+            checkBadNat2(mut.AsSpan());
+            D01_CHECK(CopyBytesTo(mut, nat2.AsSpan()));
+            PatchLe32(mut.Data() + 12u, 0u);
+            checkBadNat2(mut.AsSpan());
+            // Page 0 width < 3 & page 0 reserved nonzero & page 0 pixel offset mismatch
+            D01_CHECK(CopyBytesTo(mut, nat2.AsSpan()));
+            PatchLe16(mut.Data() + 20u, 2u);
+            checkBadNat2(mut.AsSpan());
+            D01_CHECK(CopyBytesTo(mut, nat2.AsSpan()));
+            PatchLe32(mut.Data() + 32u, 1u);
+            checkBadNat2(mut.AsSpan());
+            D01_CHECK(CopyBytesTo(mut, nat2.AsSpan()));
+            PatchLe32(mut.Data() + 24u, 20u + 32u + 60u + 4u);
+            checkBadNat2(mut.AsSpan());
+            // Tile table starts at offset 20 + 2*16 = 52; tile 1 is at 52 + 20 = 72
+            // Tile page index out of range (>= 2)
+            D01_CHECK(CopyBytesTo(mut, nat2.AsSpan()));
+            PatchLe16(mut.Data() + 52u + 16u, 2u);
+            checkBadNat2(mut.AsSpan());
+            // Tile reserved nonzero
+            D01_CHECK(CopyBytesTo(mut, nat2.AsSpan()));
+            PatchLe16(mut.Data() + 52u + 18u, 1u);
+            checkBadNat2(mut.AsSpan());
+            // Duplicate/unsorted tile GUID
+            D01_CHECK(CopyBytesTo(mut, nat2.AsSpan()));
+            PatchLe64(mut.Data() + 72u, 0x5001ULL);
+            checkBadNat2(mut.AsSpan());
+            // Tile x == 0 (missing 1px border) & tile overlapping (<2px gutter)
+            D01_CHECK(CopyBytesTo(mut, nat2.AsSpan()));
+            PatchLe16(mut.Data() + 52u + 8u, 0u);
+            checkBadNat2(mut.AsSpan());
+            D01_CHECK(CopyBytesTo(mut, nat2.AsSpan()));
+            PatchLe16(mut.Data() + 72u + 8u, 6u); // tile 0 is [1..5), tile 1 at x=6 has only 1px gutter (<2px)!
+            checkBadNat2(mut.AsSpan());
+        }
+
+        // 1d. Corrupt NPF1 rejection (PrefabView::Parse)
+        {
+            const Span<const uint8_t> goodNpf = setA.raw[kGuidHeroVarPrefab - 1].AsSpan();
+            D01_CHECK(PrefabView::Parse(goodNpf).IsOk());
+            D01_CHECK(PrefabView::Parse(Span<const uint8_t>(goodNpf.Data(), 19u)).Code() ==
+                      ErrorCode::IncompatibleContent);
+            D01_CHECK(PrefabView::Parse(Span<const uint8_t>(goodNpf.Data(), goodNpf.Size() - 1u)).Code() ==
+                      ErrorCode::IncompatibleContent);
+
+            Array<uint8_t> mut(alloc);
+            // Bad magic "NPF2"
+            D01_CHECK(CopyBytesTo(mut, goodNpf));
+            mut.Data()[3] = '2';
+            D01_CHECK(PrefabView::Parse(mut.AsSpan()).Code() == ErrorCode::IncompatibleContent);
+            // Version == 0
+            D01_CHECK(CopyBytesTo(mut, goodNpf));
+            PatchLe32(mut.Data() + 12u, 0u);
+            D01_CHECK(PrefabView::Parse(mut.AsSpan()).Code() == ErrorCode::IncompatibleContent);
+            // Count > 4096
+            D01_CHECK(CopyBytesTo(mut, goodNpf));
+            PatchLe32(mut.Data() + 16u, 4097u);
+            D01_CHECK(PrefabView::Parse(mut.AsSpan()).Code() == ErrorCode::IncompatibleContent);
+            // Overridden == 1 when base == 0
+            D01_CHECK(CopyBytesTo(mut, goodNpf));
+            PatchLe64(mut.Data() + 4u, 0ULL);
+            D01_CHECK(PrefabView::Parse(mut.AsSpan()).Code() == ErrorCode::IncompatibleContent);
+            // Invalid overridden byte (> 1) on field 0 (offset 20 + 9)
+            D01_CHECK(CopyBytesTo(mut, goodNpf));
+            mut.Data()[29u] = 2u;
+            D01_CHECK(PrefabView::Parse(mut.AsSpan()).Code() == ErrorCode::IncompatibleContent);
+            // Unknown FieldType (5) on field 0 (offset 20 + 8)
+            D01_CHECK(CopyBytesTo(mut, goodNpf));
+            mut.Data()[28u] = 5u;
+            D01_CHECK(PrefabView::Parse(mut.AsSpan()).Code() == ErrorCode::IncompatibleContent);
+            // Trailing extra byte
+            D01_CHECK(CopyBytesTo(mut, goodNpf) && mut.Reserve(mut.Size() + 1u) && mut.TryPushBack(0u));
+            D01_CHECK(PrefabView::Parse(mut.AsSpan()).Code() == ErrorCode::IncompatibleContent);
+
+            // Synthetic NPF1 with NaN double, +Inf double, bad bool=2, embedded NUL text, unsorted field IDs.
+            auto makeSingleFieldNpf = [&](Array<uint8_t>& dst, uint64_t fieldId, uint8_t ftype,
+                                          Span<const uint8_t> val) noexcept -> bool {
+                dst.Clear();
+                if (!dst.Reserve(20u + 14u + val.Size())) {
+                    return false;
+                }
+                return AppendBytes(dst, "NPF1", 4u) && AppendLe64(dst, 0ULL) && AppendLe32(dst, 1u) &&
+                       AppendLe32(dst, 1u) && AppendLe64(dst, fieldId) && dst.TryPushBack(ftype) &&
+                       dst.TryPushBack(0u) && AppendLe32(dst, static_cast<uint32_t>(val.Size())) &&
+                       AppendBytes(dst, val.Data(), val.Size());
+            };
+            const uint8_t nanBytes[8] = {0, 0, 0, 0, 0, 0, 0xF8u, 0x7Fu};
+            const uint8_t infBytes[8] = {0, 0, 0, 0, 0, 0, 0xF0u, 0x7Fu};
+            const uint8_t badBool[1] = {2u};
+            const uint8_t nulText[4] = {'a', '\0', 'b', 'c'};
+            const uint8_t badUtf8Text[2] = {0xFFu, 0xFEu};
+            D01_CHECK(makeSingleFieldNpf(mut, 1u, 3u, {nanBytes, 8u}) &&
+                      PrefabView::Parse(mut.AsSpan()).Code() == ErrorCode::IncompatibleContent);
+            D01_CHECK(makeSingleFieldNpf(mut, 1u, 3u, {infBytes, 8u}) &&
+                      PrefabView::Parse(mut.AsSpan()).Code() == ErrorCode::IncompatibleContent);
+            D01_CHECK(makeSingleFieldNpf(mut, 1u, 1u, {badBool, 1u}) &&
+                      PrefabView::Parse(mut.AsSpan()).Code() == ErrorCode::IncompatibleContent);
+            D01_CHECK(makeSingleFieldNpf(mut, 1u, 4u, {nulText, 4u}) &&
+                      PrefabView::Parse(mut.AsSpan()).Code() == ErrorCode::IncompatibleContent);
+            D01_CHECK(makeSingleFieldNpf(mut, 1u, 4u, {badUtf8Text, 2u}) &&
+                      PrefabView::Parse(mut.AsSpan()).Code() == ErrorCode::IncompatibleContent);
+        }
+
+        // 1e. Corrupt CookedBundle JSON & NPAC v1 PresentationCatalog rejection
+        {
+            D01_CHECK(CookedBundle::Parse(alloc, StringView("")).Code() == ErrorCode::IncompatibleContent);
+            D01_CHECK(CookedBundle::Parse(alloc, StringView("{\"assets\":[],\"profile\":\"web_webgl2\",\"schema\":1,"
+                                                            "\"tree\":\"0000000000000000000000000000000000000000000000000000000000000000\"}"))
+                          .Code() == ErrorCode::IncompatibleContent);
+            const char nulMan[] = "{\"assets\":[{\0}]}";
+            D01_CHECK(CookedBundle::Parse(alloc, StringView(nulMan, sizeof(nulMan) - 1u)).Code() ==
+                      ErrorCode::IncompatibleContent);
+            // Unknown profile & wrong format in CookedBundle
+            D01_CHECK(CookedBundle::Parse(
+                          alloc,
+                          StringView("{\"assets\":[{\"dependencies\":[],\"format\":\"RGBA8\",\"guid\":\"0000000000000001\","
+                                     "\"key\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
+                                     "\"sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\","
+                                     "\"size\":8,\"type\":\"Texture\"}],\"profile\":\"unknown_gpu\",\"schema\":1,"
+                                     "\"tree\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"}"))
+                          .Code() == ErrorCode::IncompatibleContent);
+
+            // Build valid 2-record NPAC v1 catalog (rec 0 = NRG1 tex, rec 1 = NBL1+NMT1 material -> edge 0; root = 1)
+            Array<uint8_t> texP(alloc);
+            Array<uint8_t> matP(alloc);
+            D01_CHECK(BuildValidNrg1(texP, 4u, 4u, 0x21u));
+            D01_CHECK(BuildValidNbl1Material(matP, 0x42u));
+            const NpacBuildRecord goodRecs[2] = {
+                {0x101ULL, 0u, CatalogKind::TextureNrg1, 1u, 1u, texP.AsSpan(), 0u, 0u},
+                {0x102ULL, 0u, CatalogKind::Material, 1u, 1u, matP.AsSpan(), 0u, 1u},
+            };
+            const uint32_t goodEdges[1] = {0u};
+            const uint32_t goodRoots[1] = {1u};
+            Array<uint8_t> npacCat(alloc);
+            Array<uint8_t> npacBlob(alloc);
+            D01_CHECK(BuildNpacCatalog(npacCat, npacBlob, {goodRecs, 2u}, {goodEdges, 1u}, {goodRoots, 1u}));
+
+            CatalogDiagnostic diag{};
+            auto parsedCat =
+                PresentationCatalog::Parse(alloc, npacCat.AsSpan(), true, npacBlob.Size(), {}, &diag);
+            D01_CHECK(parsedCat.IsOk() && parsedCat.Value().Records().Size() == 2u &&
+                      parsedCat.Value().TopologicalOrder().Size() == 2u &&
+                      parsedCat.Value().TopologicalOrder()[0] == 0u &&
+                      parsedCat.Value().TopologicalOrder()[1] == 1u);
+            D01_CHECK(VerifyCatalogRecordPayload(parsedCat.Value(), 0u, texP.AsSpan(), {}, &diag).IsOk());
+            D01_CHECK(VerifyCatalogRecordPayload(parsedCat.Value(), 1u, matP.AsSpan(), {}, &diag).IsOk());
+
+            // Bit-flip payload -> PayloadDigest rejection
+            Array<uint8_t> badTex(alloc);
+            D01_CHECK(CopyBytesTo(badTex, texP.AsSpan()));
+            badTex.Data()[badTex.Size() - 1u] ^= 0x01u;
+            D01_CHECK(VerifyCatalogRecordPayload(parsedCat.Value(), 0u, badTex.AsSpan(), {}, &diag).Code() ==
+                          ErrorCode::IncompatibleContent &&
+                      diag.layer == CatalogErrorLayer::PayloadDigest);
+
+            Array<uint8_t> mutCat(alloc);
+            // Bad magic
+            D01_CHECK(CopyBytesTo(mutCat, npacCat.AsSpan()));
+            mutCat.Data()[3] = 'X';
+            D01_CHECK(PresentationCatalog::Parse(alloc, mutCat.AsSpan(), true, npacBlob.Size(), {}, &diag).Code() ==
+                          ErrorCode::IncompatibleContent &&
+                      diag.layer == CatalogErrorLayer::Header);
+            // Unsupported version
+            D01_CHECK(CopyBytesTo(mutCat, npacCat.AsSpan()));
+            PatchLe16(mutCat.Data() + 4u, 2u);
+            D01_CHECK(PresentationCatalog::Parse(alloc, mutCat.AsSpan(), true, npacBlob.Size(), {}, &diag).Code() ==
+                          ErrorCode::VersionMismatch &&
+                      diag.layer == CatalogErrorLayer::Header);
+            // Nonzero feature flags
+            D01_CHECK(CopyBytesTo(mutCat, npacCat.AsSpan()));
+            PatchLe32(mutCat.Data() + 8u, 1u);
+            D01_CHECK(PresentationCatalog::Parse(alloc, mutCat.AsSpan(), true, npacBlob.Size(), {}, &diag).Code() ==
+                          ErrorCode::IncompatibleContent &&
+                      diag.layer == CatalogErrorLayer::Header);
+            // Truncated catalog & trailing byte
+            D01_CHECK(PresentationCatalog::Parse(alloc, Span<const uint8_t>(npacCat.Data(), npacCat.Size() - 1u),
+                                                 true, npacBlob.Size(), {}, &diag)
+                          .Code() == ErrorCode::IncompatibleContent);
+            D01_CHECK(CopyBytesTo(mutCat, npacCat.AsSpan()) && mutCat.Reserve(mutCat.Size() + 1u) &&
+                      mutCat.TryPushBack(0u));
+            D01_CHECK(PresentationCatalog::Parse(alloc, mutCat.AsSpan(), true, npacBlob.Size(), {}, &diag).Code() ==
+                      ErrorCode::IncompatibleContent);
+            // Zero GUID in record 0 (offset 32)
+            D01_CHECK(CopyBytesTo(mutCat, npacCat.AsSpan()));
+            PatchLe64(mutCat.Data() + 32u, 0ULL);
+            D01_CHECK(PresentationCatalog::Parse(alloc, mutCat.AsSpan(), true, npacBlob.Size(), {}, &diag).Code() ==
+                          ErrorCode::InvalidArgument &&
+                      diag.layer == CatalogErrorLayer::RecordTable);
+            // Duplicate (guid, variant) in record 1 (offset 32 + 80 = 112)
+            D01_CHECK(CopyBytesTo(mutCat, npacCat.AsSpan()));
+            PatchLe64(mutCat.Data() + 112u, 0x101ULL);
+            D01_CHECK(PresentationCatalog::Parse(alloc, mutCat.AsSpan(), true, npacBlob.Size(), {}, &diag).Code() ==
+                          ErrorCode::DuplicateKey &&
+                      diag.layer == CatalogErrorLayer::RecordTable);
+            // Unknown CatalogKind (9) in record 0 (offset 32 + 12 = 44)
+            D01_CHECK(CopyBytesTo(mutCat, npacCat.AsSpan()));
+            PatchLe16(mutCat.Data() + 44u, 9u);
+            D01_CHECK(PresentationCatalog::Parse(alloc, mutCat.AsSpan(), true, npacBlob.Size(), {}, &diag).Code() ==
+                          ErrorCode::IncompatibleContent &&
+                      diag.layer == CatalogErrorLayer::RecordTable);
+            // Mismatched bodyVersion (99) in record 0 (offset 32 + 14 = 46)
+            D01_CHECK(CopyBytesTo(mutCat, npacCat.AsSpan()));
+            PatchLe16(mutCat.Data() + 46u, 99u);
+            D01_CHECK(PresentationCatalog::Parse(alloc, mutCat.AsSpan(), true, npacBlob.Size(), {}, &diag).Code() ==
+                          ErrorCode::VersionMismatch &&
+                      diag.layer == CatalogErrorLayer::RecordTable);
+            // Payload size mismatch vs blob total
+            D01_CHECK(PresentationCatalog::Parse(alloc, npacCat.AsSpan(), true, npacBlob.Size() - 1u, {}, &diag)
+                          .Code() == ErrorCode::IncompatibleContent &&
+                      diag.layer == CatalogErrorLayer::PayloadBounds);
+            // Dangling edge target index (offset 32 + 160 = 192)
+            D01_CHECK(CopyBytesTo(mutCat, npacCat.AsSpan()));
+            PatchLe32(mutCat.Data() + 192u, 99u);
+            D01_CHECK(PresentationCatalog::Parse(alloc, mutCat.AsSpan(), true, npacBlob.Size(), {}, &diag).Code() ==
+                          ErrorCode::MissingDependency &&
+                      diag.layer == CatalogErrorLayer::EdgeTable);
+            // Self-loop edge (record 1 -> record 1)
+            D01_CHECK(CopyBytesTo(mutCat, npacCat.AsSpan()));
+            PatchLe32(mutCat.Data() + 192u, 1u);
+            D01_CHECK(PresentationCatalog::Parse(alloc, mutCat.AsSpan(), true, npacBlob.Size(), {}, &diag).Code() ==
+                          ErrorCode::CyclicDependency &&
+                      diag.layer == CatalogErrorLayer::DependencyGraph && diag.cycleCount == 2u);
+            // 2-node cycle (rec 0 -> rec 1, rec 1 -> rec 0)
+            {
+                const NpacBuildRecord cycRecs[2] = {
+                    {0x201ULL, 0u, CatalogKind::Material, 1u, 1u, matP.AsSpan(), 0u, 1u},
+                    {0x202ULL, 0u, CatalogKind::Material, 1u, 1u, matP.AsSpan(), 1u, 1u},
+                };
+                const uint32_t cycEdges[2] = {1u, 0u};
+                const uint32_t cycRoots[1] = {0u};
+                Array<uint8_t> cycCat(alloc);
+                Array<uint8_t> cycBlob(alloc);
+                D01_CHECK(BuildNpacCatalog(cycCat, cycBlob, {cycRecs, 2u}, {cycEdges, 2u}, {cycRoots, 1u}));
+                D01_CHECK(PresentationCatalog::Parse(alloc, cycCat.AsSpan(), true, cycBlob.Size(), {}, &diag).Code() ==
+                              ErrorCode::CyclicDependency &&
+                          diag.layer == CatalogErrorLayer::DependencyGraph && diag.cycleCount >= 3u);
+            }
+            // Unreachable record (root = 0 only -> record 1 unreachable)
+            D01_CHECK(CopyBytesTo(mutCat, npacCat.AsSpan()));
+            PatchLe32(mutCat.Data() + 196u, 0u);
+            D01_CHECK(PresentationCatalog::Parse(alloc, mutCat.AsSpan(), true, npacBlob.Size(), {}, &diag).Code() ==
+                          ErrorCode::IncompatibleContent &&
+                      diag.layer == CatalogErrorLayer::RootTable);
+
+            // 1f. Moved-from catalog fail-closed (both CookedBundle and PresentationCatalog)
+            {
+                const StringView manJson{reinterpret_cast<const char*>(setA.manifestBytes.Data()),
+                                         setA.manifestBytes.Size()};
+                auto cbRes = CookedBundle::Parse(alloc, manJson);
+                D01_CHECK(cbRes.IsOk());
+                CookedBundle srcCb = std::move(cbRes.Value());
+                CookedBundle movedCtorCb(std::move(srcCb));
+                // Verify moved-from srcCb is fail-closed
+                D01_CHECK(srcCb.Profile().IsEmpty() && srcCb.Tree().IsEmpty() && srcCb.Entries().IsEmpty() &&
+                          srcCb.TotalDependencyCount() == 0u && srcCb.Find(kGuidHeroTex) == nullptr);
+                D01_CHECK(srcCb.Verify(kGuidHeroTex, setA.raw[kGuidHeroTex - 1].AsSpan()).Code() == ErrorCode::NotFound);
+                const uint64_t heroRoot[1] = {kGuidHeroTex};
+                D01_CHECK(srcCb.CollectClosure(alloc, {heroRoot, 1u}, 16u).Code() == ErrorCode::NotFound);
+                // Verify destination works, then test move-assignment fail-closed
+                D01_CHECK(movedCtorCb.Entries().Size() == kCookedAssetCount &&
+                          movedCtorCb.Verify(kGuidHeroTex, setA.raw[kGuidHeroTex - 1].AsSpan()).IsOk());
+                CookedBundle movedAssignCb;
+                movedAssignCb = std::move(movedCtorCb);
+                D01_CHECK(movedCtorCb.Profile().IsEmpty() && movedCtorCb.Tree().IsEmpty() &&
+                          movedCtorCb.Entries().IsEmpty() && movedCtorCb.Find(kGuidHeroTex) == nullptr &&
+                          movedCtorCb.Verify(kGuidHeroTex, setA.raw[kGuidHeroTex - 1].AsSpan()).Code() ==
+                              ErrorCode::NotFound);
+                D01_CHECK(movedAssignCb.Entries().Size() == kCookedAssetCount);
+
+                // PresentationCatalog move-construction & move-assignment fail-closed
+                PresentationCatalog srcPc = std::move(parsedCat.Value());
+                PresentationCatalog dstPc(std::move(srcPc));
+                const PresentationCatalog::RootRequest reqs[1] = {{0x102ULL, 0u}};
+                D01_CHECK(srcPc.MajorVersion() == 0u && srcPc.MinorVersion() == 0u &&
+                          srcPc.TotalPayloadBytes() == 0u && srcPc.CatalogDigest().IsZero() &&
+                          srcPc.Records().IsEmpty() && srcPc.Roots().IsEmpty() && srcPc.TopologicalOrder().IsEmpty() &&
+                          srcPc.FindRecord(0x101ULL) == nullptr && srcPc.FindRecordIndex(0x101ULL) == UINT32_MAX);
+                D01_CHECK(srcPc.SlicePayload(0u, npacBlob.AsSpan()).IsErr());
+                D01_CHECK(srcPc.CollectRootClosure(alloc, {reqs, 1u}, 16u).IsErr());
+                D01_CHECK(dstPc.MajorVersion() == 1u && dstPc.Records().Size() == 2u &&
+                          dstPc.SlicePayload(0u, npacBlob.AsSpan()).IsOk() &&
+                          dstPc.CollectRootClosure(alloc, {reqs, 1u}, 16u).IsOk());
+
+                PresentationCatalog dstPc2;
+                dstPc2 = std::move(dstPc);
+                D01_CHECK(dstPc.MajorVersion() == 0u && dstPc.Records().IsEmpty() && dstPc.CatalogDigest().IsZero() &&
+                          dstPc.FindRecord(0x102ULL) == nullptr && dstPc.SlicePayload(0u, npacBlob.AsSpan()).IsErr() &&
+                          dstPc.CollectRootClosure(alloc, {reqs, 1u}, 16u).IsErr());
+                D01_CHECK(dstPc2.MajorVersion() == 1u && dstPc2.Records().Size() == 2u);
+            }
+        }
+
         D01_CHECK(parseRig.gate.IsZeroLeakClean());
     }
 
@@ -1452,7 +2041,162 @@ void RunStage4Rec08AllocationGateOomAndRetry(const CookedSet& setA, const Cooked
     D01_CHECK(rig.gate.IsZeroLeakClean());
     D01_CHECK(rig.accounting.Stats(rig.bundles).activeBytes == 0u);
 
+    // 4f) PresentationCatalogMount OOM mount rollback preserving prior committed catalog (0 leaks)
+    uint32_t catalogOomSweepPoints = 0u;
+    {
+        DomainRig catRig;
+        const AllocatorContext hostAlloc = catRig.hostAlloc.Context();
+
+        Array<uint8_t> texA(hostAlloc);
+        Array<uint8_t> nat2A(hostAlloc);
+        Array<uint8_t> matA(hostAlloc);
+        D01_CHECK(BuildValidNrg1(texA, 8u, 8u, 0x11u));
+        D01_CHECK(BuildValidNat2TwoPage(nat2A, 0x6000ULL, 0x22u));
+        D01_CHECK(BuildValidNbl1Material(matA, 0xAAu));
+        const NpacBuildRecord recsA[3] = {
+            {0x301ULL, 0u, CatalogKind::TextureNrg1, 1u, 1u, texA.AsSpan(), 0u, 0u},
+            {0x302ULL, 0u, CatalogKind::AtlasNat2, 2u, 1u, nat2A.AsSpan(), 0u, 0u},
+            {0x303ULL, 0u, CatalogKind::Material, 1u, 1u, matA.AsSpan(), 0u, 2u},
+        };
+        const uint32_t edgesA[2] = {0u, 1u};
+        const uint32_t rootsA[1] = {2u};
+        Array<uint8_t> catABytes(hostAlloc);
+        Array<uint8_t> blobA(hostAlloc);
+        D01_CHECK(BuildNpacCatalog(catABytes, blobA, {recsA, 3u}, {edgesA, 2u}, {rootsA, 1u}));
+        const Sha256Digest catADigest = ComputeSha256(catABytes.AsSpan());
+
+        Array<uint8_t> texB(hostAlloc);
+        Array<uint8_t> nat2B(hostAlloc);
+        Array<uint8_t> matB(hostAlloc);
+        D01_CHECK(BuildValidNrg1(texB, 16u, 16u, 0x77u));
+        D01_CHECK(BuildValidNat2TwoPage(nat2B, 0x7000ULL, 0x88u));
+        D01_CHECK(BuildValidNbl1Material(matB, 0xBBu));
+        const NpacBuildRecord recsB[3] = {
+            {0x401ULL, 0u, CatalogKind::TextureNrg1, 1u, 2u, texB.AsSpan(), 0u, 0u},
+            {0x402ULL, 0u, CatalogKind::AtlasNat2, 2u, 2u, nat2B.AsSpan(), 0u, 0u},
+            {0x403ULL, 0u, CatalogKind::Material, 1u, 2u, matB.AsSpan(), 0u, 2u},
+        };
+        const uint32_t edgesB[2] = {0u, 1u};
+        const uint32_t rootsB[1] = {2u};
+        Array<uint8_t> catBBytes(hostAlloc);
+        Array<uint8_t> blobB(hostAlloc);
+        D01_CHECK(BuildNpacCatalog(catBBytes, blobB, {recsB, 3u}, {edgesB, 2u}, {rootsB, 1u}));
+        const Sha256Digest catBDigest = ComputeSha256(catBBytes.AsSpan());
+
+        const PresentationCatalog::RootRequest reqA[1] = {{0x303ULL, 0u}};
+        const PresentationCatalog::RootRequest reqB[1] = {{0x403ULL, 0u}};
+
+        {
+            PresentationCatalogMount mount(catRig.gate.Context(), 0xD0100099ULL, PackWorld(1u, 1u), 1u);
+            CatalogDiagnostic diag{};
+
+            // Commit Catalog A into bundleA domain
+            {
+                DomainScope scopeA(catRig.gate, catRig.bundleA);
+                D01_CHECK(mount.PrepareCandidate(catABytes.AsSpan(), blobA.AsSpan(), {reqA, 1u}, {},
+                                                 AssetManager::kCapacity, {}, {}, &diag)
+                              .IsOk());
+                D01_CHECK(mount.CommitCandidate().IsOk());
+            }
+            D01_CHECK(mount.HasActive() && !mount.HasCandidate() && mount.ActiveEpoch() == 1u &&
+                      mount.ActiveLeaseCount() == 3u && mount.ActiveCatalog() != nullptr &&
+                      mount.ActiveCatalog()->CatalogDigest() == catADigest);
+            const uint64_t catABytesActive = catRig.accounting.Stats(catRig.bundleA).activeBytes;
+            D01_CHECK(catABytesActive > 0u);
+
+            auto verifyCatalogAIntact = [&]() noexcept {
+                D01_CHECK(mount.HasActive() && !mount.HasCandidate());
+                D01_CHECK(mount.ActiveEpoch() == 1u && mount.ActiveLeaseCount() == 3u);
+                D01_CHECK(mount.ActiveCatalog() != nullptr && mount.ActiveCatalog()->CatalogDigest() == catADigest);
+                D01_CHECK(catRig.accounting.Stats(catRig.bundleA).activeBytes == catABytesActive);
+                D01_CHECK(catRig.accounting.Stats(catRig.bundleB).activeBytes == 0u);
+                D01_CHECK(catRig.accounting.Stats(catRig.bundleB).reservedBytes == 0u);
+                D01_CHECK(catRig.gate.ActiveBlocksForDomain(catRig.bundleB) == 0u);
+                auto lTex = mount.AcquireActiveLease(0x301ULL);
+                auto lNat = mount.AcquireActiveLease(0x302ULL);
+                auto lMat = mount.AcquireActiveLease(0x303ULL);
+                D01_CHECK(lTex.IsOk() && lTex.Value().Bytes().Size() == texA.Size() &&
+                          memcmp(lTex.Value().Bytes().Data(), texA.Data(), texA.Size()) == 0);
+                D01_CHECK(lNat.IsOk() && lNat.Value().Bytes().Size() == nat2A.Size() &&
+                          memcmp(lNat.Value().Bytes().Data(), nat2A.Data(), nat2A.Size()) == 0);
+                D01_CHECK(lMat.IsOk() && lMat.Value().Bytes().Size() == matA.Size() &&
+                          memcmp(lMat.Value().Bytes().Data(), matA.Data(), matA.Size()) == 0);
+            };
+
+            // Exhaustive N-th allocation OOM sweep across PrepareCandidate(Catalog B)
+            for (uint64_t nth = 1u; nth <= 256u; ++nth) {
+                bool succeeded = false;
+                {
+                    DomainScope scopeB(catRig.gate, catRig.bundleB);
+                    catRig.gate.ArmFailOnNth(nth, catRig.bundleB);
+                    auto prep = mount.PrepareCandidate(catBBytes.AsSpan(), blobB.AsSpan(), {reqB, 1u}, {},
+                                                       AssetManager::kCapacity, {}, {}, &diag);
+                    catRig.gate.DisarmAll();
+                    if (!prep) {
+                        D01_CHECK(prep.Code() == ErrorCode::OutOfMemory);
+                        D01_CHECK(diag.activeEpoch == 1u && diag.activeLeaseCount == 3u);
+                    } else {
+                        succeeded = true;
+                        mount.RollbackCandidate();
+                    }
+                }
+                verifyCatalogAIntact();
+                if (succeeded) {
+                    break;
+                }
+                ++catalogOomSweepPoints;
+            }
+            D01_CHECK(catalogOomSweepPoints >= 10u);
+
+            // Mid-mount fault hook failure on final record preserves Catalog A & leaks 0 bytes
+            {
+                CatalogValidationHooks faultHooks{};
+                faultHooks.faultHook = {
+                    nullptr,
+                    [](void*, uint32_t recIdx, const CatalogRecord&) noexcept -> ErrorCode {
+                        return recIdx == 2u ? ErrorCode::OutOfMemory : ErrorCode::Ok;
+                    },
+                };
+                DomainScope scopeB(catRig.gate, catRig.bundleB);
+                auto prep = mount.PrepareCandidate(catBBytes.AsSpan(), blobB.AsSpan(), {reqB, 1u}, faultHooks,
+                                                   AssetManager::kCapacity, {}, {}, &diag);
+                D01_CHECK(prep.Code() == ErrorCode::OutOfMemory && diag.recordIndex == 2u);
+            }
+            verifyCatalogAIntact();
+
+            // Lift OOM -> PrepareCandidate(Catalog B) + CommitCandidate() succeeds and retires Catalog A to 0 bytes!
+            {
+                DomainScope scopeB(catRig.gate, catRig.bundleB);
+                D01_CHECK(mount.PrepareCandidate(catBBytes.AsSpan(), blobB.AsSpan(), {reqB, 1u}, {},
+                                                 AssetManager::kCapacity, {}, {}, &diag)
+                              .IsOk());
+                D01_CHECK(mount.CommitCandidate().IsOk());
+            }
+            D01_CHECK(mount.HasActive() && !mount.HasCandidate() && mount.ActiveEpoch() > 1u &&
+                      mount.ActiveLeaseCount() == 3u && mount.ActiveCatalog()->CatalogDigest() == catBDigest);
+            D01_CHECK(catRig.accounting.Stats(catRig.bundleA).activeBytes == 0u &&
+                      catRig.gate.ActiveBlocksForDomain(catRig.bundleA) == 0u);
+            auto lTexB = mount.AcquireActiveLease(0x401ULL);
+            D01_CHECK(lTexB.IsOk() && lTexB.Value().Bytes().Size() == texB.Size() &&
+                      memcmp(lTexB.Value().Bytes().Data(), texB.Data(), texB.Size()) == 0);
+        }
+
+        // Destroy temporary host arrays before checking zero-leak clean
+        texA.Reset();
+        nat2A.Reset();
+        matA.Reset();
+        catABytes.Reset();
+        blobA.Reset();
+        texB.Reset();
+        nat2B.Reset();
+        matB.Reset();
+        catBBytes.Reset();
+        blobB.Reset();
+        D01_CHECK(catRig.gate.IsZeroLeakClean());
+    }
+
     g_state.Fold(oomSweepPoints);
+    g_state.Fold(catalogOomSweepPoints);
     g_state.Fold(targetedTexPayloadOomOk ? 1u : 0u);
     g_state.Fold(targetedUploadOomOk ? 1u : 0u);
     g_state.Fold(budgetCapOomOk ? 1u : 0u);

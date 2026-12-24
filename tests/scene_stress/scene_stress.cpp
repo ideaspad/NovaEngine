@@ -2,6 +2,7 @@
 
 #include <math.h>
 #include <new>
+#include <prefab/prefab.hpp>
 #include <snapshot/snapshot.hpp>
 #include <stdio.h>
 #include <string.h>
@@ -968,7 +969,123 @@ bool TestDeep256ChainCycleRejection(HeapAllocator& heap) {
     CHECK(AuditHierarchyInvariants(world, kMaxEntities));
     CHECK(mgr.Stop(wk));
 
-    printf("METRIC CYCLE-01 max_depth=%u rejected_cycles=%u tree_damage=0\n", kMaxEntities - 1u, rejected);
+    // Deep hierarchy keepWorld=true accuracy, singular rejection, overflow rejection, and recovery.
+    uint32_t keepWorldRecoveries = 0;
+    {
+        WorldManager kwMgr(heap.Context(), 0x4001AULL);
+        auto kwKeyRes = kwMgr.Create();
+        CHECK(kwKeyRes);
+        const WorldKey kwWk = kwKeyRes.Value();
+        SceneWorld& kwWorld = *kwMgr.Find(kwWk);
+
+        // 1. Two 32-node chains with exact invertible dyadic transforms: ReparentKeepWorld preserves worldMatrix.
+        constexpr unsigned kBranchLen = 32u;
+        FixedArray<EntityHandle, kBranchLen> branchA{};
+        FixedArray<EntityHandle, kBranchLen> branchB{};
+        for (unsigned i = 0; i < kBranchLen; ++i) {
+            const Transform2D localA(1.0f, 0.0f, 0.5f, 0.0f, 1.0f, 0.25f);
+            const Transform2D localB(1.0f, 0.0f, -0.25f, 0.0f, 1.0f, 0.75f);
+            auto ha = kwWorld.Spawn(MakeUuid(0xC1C20001ULL, i + 1ULL), {static_cast<int32_t>(i), {}}, localA);
+            auto hb = kwWorld.Spawn(MakeUuid(0xC1C20002ULL, i + 1ULL), {static_cast<int32_t>(100u + i), {}}, localB);
+            CHECK(ha && hb);
+            branchA[i] = ha.Value();
+            branchB[i] = hb.Value();
+            if (i > 0u) {
+                CHECK(kwWorld.SetParent(branchA[i], branchA[i - 1u]).IsOk());
+                CHECK(kwWorld.SetParent(branchB[i], branchB[i - 1u]).IsOk());
+            }
+        }
+        CHECK(kwWorld.Refresh().IsOk());
+        const Transform2D leafWorldBefore = kwWorld.Tree().Get(branchA[kBranchLen - 1u])->worldMatrix;
+        CHECK(kwWorld.ReparentKeepWorld(branchA[kBranchLen - 1u], branchB[kBranchLen - 1u]).IsOk());
+        CHECK(kwWorld.Refresh().IsOk());
+        CHECK(kwWorld.Tree().Get(branchA[kBranchLen - 1u])->depth == kBranchLen);
+        CHECK(kwWorld.Tree().Get(branchA[kBranchLen - 1u])->worldMatrix.ApproxEquals(leafWorldBefore, 1e-3f));
+        ++keepWorldRecoveries;
+
+        // 2. ReparentKeepWorld onto a singular deep parent (scaleX=0) fails with SingularMatrix, zero tree damage.
+        auto singRes = kwWorld.Spawn(MakeUuid(0xC1C20003ULL, 1ULL), {900, {}}, Transform2D(0.0f, 0.0f, 5.0f, 0.0f, 1.0f, 0.0f));
+        CHECK(singRes);
+        const EntityHandle singH = singRes.Value();
+        CHECK(kwWorld.SetParent(singH, branchB[15]).IsOk());
+        CHECK(kwWorld.Refresh().IsOk());
+        auto beforeSingCanon = scene::Canonical(kwWorld, heap.Context());
+        CHECK(beforeSingCanon);
+        const HierarchyComponent leafBeforeSing = *kwWorld.Tree().Get(branchA[kBranchLen - 1u]);
+        CHECK(kwWorld.ReparentKeepWorld(branchA[kBranchLen - 1u], singH).Code() == ErrorCode::SingularMatrix);
+        CHECK(HierarchyNodeEqual(leafBeforeSing, *kwWorld.Tree().Get(branchA[kBranchLen - 1u])));
+        auto afterSingCanon = scene::Canonical(kwWorld, heap.Context());
+        CHECK(afterSingCanon);
+        auto singDiff = scene::Compare(beforeSingCanon.Value().AsSpan(), afterSingCanon.Value().AsSpan());
+        CHECK(singDiff && !singDiff.Value().HasValue());
+        ++keepWorldRecoveries;
+
+        // 3. ReparentKeepWorld inverse-compose overflow:
+        //    tinyChain: 4 nodes * 2^-4 = 2^-16 (det = 2^-32 > 1e-12 -> TryInverse succeeds with scale 65536),
+        //    hugeChain: 4 nodes * 1e9  = 1e36  (finite < FLT_MAX) -> inverse * childWorld = 6.55e40 overflows FLT_MAX!
+        FixedArray<EntityHandle, 4> tinyChain{};
+        FixedArray<EntityHandle, 4> hugeChain{};
+        for (unsigned i = 0; i < 4u; ++i) {
+            auto ht = kwWorld.Spawn(MakeUuid(0xC1C20004ULL, i + 1ULL), {static_cast<int32_t>(200u + i), {}},
+                                    Transform2D(0.0625f, 0.0f, 0.0f, 0.0f, 0.0625f, 0.0f));
+            auto hh = kwWorld.Spawn(MakeUuid(0xC1C20005ULL, i + 1ULL), {static_cast<int32_t>(300u + i), {}},
+                                    Transform2D(1e9f, 0.0f, 0.0f, 0.0f, 1e9f, 0.0f));
+            CHECK(ht && hh);
+            tinyChain[i] = ht.Value();
+            hugeChain[i] = hh.Value();
+            if (i > 0u) {
+                CHECK(kwWorld.SetParent(tinyChain[i], tinyChain[i - 1u]).IsOk());
+                CHECK(kwWorld.SetParent(hugeChain[i], hugeChain[i - 1u]).IsOk());
+            }
+        }
+        CHECK(kwWorld.Refresh().IsOk());
+        const HierarchyComponent hugeLeafBefore = *kwWorld.Tree().Get(hugeChain[3]);
+        auto beforeKwOvf = scene::Canonical(kwWorld, heap.Context());
+        CHECK(beforeKwOvf);
+        CHECK(kwWorld.ReparentKeepWorld(hugeChain[3], tinyChain[3]).Code() == ErrorCode::Overflow);
+        CHECK(HierarchyNodeEqual(hugeLeafBefore, *kwWorld.Tree().Get(hugeChain[3])));
+        auto afterKwOvf = scene::Canonical(kwWorld, heap.Context());
+        CHECK(afterKwOvf);
+        auto kwOvfDiff = scene::Compare(beforeKwOvf.Value().AsSpan(), afterKwOvf.Value().AsSpan());
+        CHECK(kwOvfDiff && !kwOvfDiff.Value().HasValue());
+        // Recovery: reparenting hugeChain[3] onto a normal unit-scale branch succeeds cleanly!
+        CHECK(kwWorld.ReparentKeepWorld(hugeChain[3], branchA[0]).IsOk());
+        CHECK(kwWorld.Refresh().IsOk());
+        CHECK(kwWorld.Tree().Get(hugeChain[3])->parent == branchA[0]);
+        ++keepWorldRecoveries;
+
+        // 4. Deep scale accumulation overflow (20 nodes * 100x = 1e40 > FLT_MAX) blocks both Refresh()
+        //    and keepWorld=true ReparentKeepWorld; fixing the offending scale recovers cleanly!
+        FixedArray<EntityHandle, 20> scaleChain{};
+        for (unsigned i = 0; i < 20u; ++i) {
+            auto hs = kwWorld.Spawn(MakeUuid(0xC1C20006ULL, i + 1ULL), {static_cast<int32_t>(400u + i), {}},
+                                    Transform2D(100.0f, 0.0f, 1.0f, 0.0f, 100.0f, 0.0f));
+            CHECK(hs);
+            scaleChain[i] = hs.Value();
+            if (i > 0u) {
+                CHECK(kwWorld.SetParent(scaleChain[i], scaleChain[i - 1u]).IsOk());
+            }
+        }
+        CHECK(kwWorld.Refresh().Code() == ErrorCode::Overflow);
+        const EntityHandle savedParent = kwWorld.Tree().Get(branchA[10])->parent;
+        CHECK(kwWorld.ReparentKeepWorld(branchA[10], branchB[10]).Code() == ErrorCode::Overflow);
+        CHECK(kwWorld.Tree().Get(branchA[10])->parent == savedParent);
+        // Recover by reducing scales along scaleChain back to 1.0f.
+        for (unsigned i = 0; i < 20u; ++i) {
+            CHECK(kwWorld.SetLocal(scaleChain[i], Transform2D::Translation(Vec2(1.0f, 0.0f))).IsOk());
+        }
+        CHECK(kwWorld.Refresh().IsOk());
+        CHECK(kwWorld.ReparentKeepWorld(branchA[10], branchB[10]).IsOk());
+        CHECK(kwWorld.Refresh().IsOk());
+        CHECK(kwWorld.Tree().Get(branchA[10])->parent == branchB[10]);
+        ++keepWorldRecoveries;
+
+        CHECK(AuditHierarchyInvariants(kwWorld, kwWorld.Entities().AliveCount()));
+        CHECK(kwMgr.Stop(kwWk).IsOk());
+    }
+
+    printf("METRIC CYCLE-01 max_depth=%u rejected_cycles=%u keepworld_recoveries=%u tree_damage=0\n",
+           kMaxEntities - 1u, rejected, keepWorldRecoveries);
     return true;
 }
 
@@ -1131,11 +1248,297 @@ bool TestComplexForestAndJsonCycles(HeapAllocator& heap) {
         CHECK(world.Entities().AliveCount() == kJsonNodes);
         CHECK(!world.Tree().Get(nodes[0])->parent.IsValid());
         CHECK(world.Tree().Get(nodes[kJsonNodes - 1u])->depth == kJsonNodes - 1u);
-        CHECK(mgr.Stop(wk));
+
+        // Additional JSON snapshot truncation, NaN/Inf/overflow, schema, duplicate, and invalid UTF-8 rejections.
+        uint32_t jsonExtraRejects = 0;
+        const auto checkJsonRejected = [&](StringView badJson, ErrorCode expected) -> bool {
+            const Result<WorldKey> r = mgr.Restore(wk, badJson);
+            CHECK(r.Code() == expected);
+            CHECK(mgr.Find(wk) == &world && world.Entities().AliveCount() == kJsonNodes);
+            ++jsonExtraRejects;
+            return true;
+        };
+
+        // Truncations at key boundaries + trailing garbage.
+        const size_t truncLens[] = {0u, 1u, 10u, 32u, src.Size() / 2u, src.Size() - 1u, src.Size() - 2u};
+        for (size_t tl : truncLens) {
+            CHECK(checkJsonRejected(StringView(src.Data(), tl), ErrorCode::InvalidEncoding));
+        }
+        {
+            String trailing(heap.Context());
+            CHECK(trailing.TryAssign(src) && trailing.TryAppend(" trailing"));
+            CHECK(checkJsonRejected(trailing.View(), ErrorCode::InvalidEncoding));
+        }
+
+        // Embedded NUL & invalid UTF-8 byte sequence.
+        {
+            const char embeddedNul[] = "{\"schema\":1,\0\"entities\":[]}";
+            CHECK(checkJsonRejected(StringView(embeddedNul, sizeof(embeddedNul) - 1u), ErrorCode::InvalidEncoding));
+            const char badUtf8[] = "{\"schema\":1,\"entities\":[\xFF]}";
+            CHECK(checkJsonRejected(StringView(badUtf8, sizeof(badUtf8) - 1u), ErrorCode::InvalidEncoding));
+        }
+
+        // Schema version mismatch, NaN, Infinity, -Infinity, float overflow (1e50), world-matrix Refresh overflow.
+        CHECK(checkJsonRejected(StringView("{\"schema\":2,\"entities\":[]}"), ErrorCode::VersionMismatch));
+        CHECK(checkJsonRejected(
+            StringView("{\"schema\":1,\"entities\":[{\"uuid\":\"a0a0a0a0-0000-0001-0000-000000000001\","
+                       "\"parent\":null,\"target\":null,\"score\":1,\"local\":[NaN,0,0,0,1,0]}]}"),
+            ErrorCode::InvalidEncoding));
+        CHECK(checkJsonRejected(
+            StringView("{\"schema\":1,\"entities\":[{\"uuid\":\"a0a0a0a0-0000-0001-0000-000000000001\","
+                       "\"parent\":null,\"target\":null,\"score\":1,\"local\":[Infinity,0,0,0,1,0]}]}"),
+            ErrorCode::InvalidEncoding));
+        CHECK(checkJsonRejected(
+            StringView("{\"schema\":1,\"entities\":[{\"uuid\":\"a0a0a0a0-0000-0001-0000-000000000001\","
+                       "\"parent\":null,\"target\":null,\"score\":1,\"local\":[-Infinity,0,0,0,1,0]}]}"),
+            ErrorCode::InvalidEncoding));
+        CHECK(checkJsonRejected(
+            StringView("{\"schema\":1,\"entities\":[{\"uuid\":\"a0a0a0a0-0000-0001-0000-000000000001\","
+                       "\"parent\":null,\"target\":null,\"score\":1,\"local\":[1e50,0,0,0,1,0]}]}"),
+            ErrorCode::InvalidEncoding));
+        CHECK(checkJsonRejected(
+            StringView("{\"schema\":1,\"entities\":["
+                       "{\"uuid\":\"a0a0a0a0-0000-0001-0000-000000000001\",\"parent\":null,\"target\":null,"
+                       "\"score\":1,\"local\":[1e25,0,0,0,1e25,0]},"
+                       "{\"uuid\":\"a0a0a0a0-0000-0001-0000-000000000002\","
+                       "\"parent\":\"a0a0a0a0-0000-0001-0000-000000000001\",\"target\":null,"
+                       "\"score\":2,\"local\":[1e25,0,0,0,1e25,0]}]}"),
+            ErrorCode::Overflow));
+
+        // Duplicate UUID, missing parent, missing target, self-cycle, 2-node cycle.
+        CHECK(checkJsonRejected(
+            StringView("{\"schema\":1,\"entities\":["
+                       "{\"uuid\":\"a0a0a0a0-0000-0001-0000-000000000001\",\"parent\":null,\"target\":null,"
+                       "\"score\":1,\"local\":[1,0,0,0,1,0]},"
+                       "{\"uuid\":\"a0a0a0a0-0000-0001-0000-000000000001\",\"parent\":null,\"target\":null,"
+                       "\"score\":2,\"local\":[1,0,0,0,1,0]}]}"),
+            ErrorCode::DuplicateKey));
+        CHECK(checkJsonRejected(
+            StringView("{\"schema\":1,\"entities\":["
+                       "{\"uuid\":\"a0a0a0a0-0000-0001-0000-000000000001\","
+                       "\"parent\":\"a0a0a0a0-0000-0001-0000-0000000000ff\",\"target\":null,"
+                       "\"score\":1,\"local\":[1,0,0,0,1,0]}]}"),
+            ErrorCode::MissingDependency));
+        CHECK(checkJsonRejected(
+            StringView("{\"schema\":1,\"entities\":["
+                       "{\"uuid\":\"a0a0a0a0-0000-0001-0000-000000000001\",\"parent\":null,"
+                       "\"target\":\"a0a0a0a0-0000-0001-0000-0000000000ff\","
+                       "\"score\":1,\"local\":[1,0,0,0,1,0]}]}"),
+            ErrorCode::MissingDependency));
+        CHECK(checkJsonRejected(
+            StringView("{\"schema\":1,\"entities\":["
+                       "{\"uuid\":\"a0a0a0a0-0000-0001-0000-000000000001\","
+                       "\"parent\":\"a0a0a0a0-0000-0001-0000-000000000001\",\"target\":null,"
+                       "\"score\":1,\"local\":[1,0,0,0,1,0]}]}"),
+            ErrorCode::CyclicDependency));
+        CHECK(checkJsonRejected(
+            StringView("{\"schema\":1,\"entities\":["
+                       "{\"uuid\":\"a0a0a0a0-0000-0001-0000-000000000001\","
+                       "\"parent\":\"a0a0a0a0-0000-0001-0000-000000000002\",\"target\":null,"
+                       "\"score\":1,\"local\":[1,0,0,0,1,0]},"
+                       "{\"uuid\":\"a0a0a0a0-0000-0001-0000-000000000002\","
+                       "\"parent\":\"a0a0a0a0-0000-0001-0000-000000000001\",\"target\":null,"
+                       "\"score\":2,\"local\":[1,0,0,0,1,0]}]}"),
+            ErrorCode::CyclicDependency));
+        jsonCycleRejects += jsonExtraRejects;
+
+        // Valid recovery restore after all rejections succeeds cleanly.
+        auto beforeRestoreCanon = scene::Canonical(world, heap.Context());
+        CHECK(beforeRestoreCanon);
+        auto restoredWk = mgr.Restore(wk, src);
+        CHECK(restoredWk);
+        SceneWorld* restoredWorld = mgr.Find(restoredWk.Value());
+        CHECK(restoredWorld != nullptr && restoredWorld->Entities().AliveCount() == kJsonNodes);
+        auto afterRestoreCanon = scene::Canonical(*restoredWorld, heap.Context());
+        CHECK(afterRestoreCanon);
+        auto restoreDiff = scene::Compare(beforeRestoreCanon.Value().AsSpan(), afterRestoreCanon.Value().AsSpan());
+        CHECK(restoreDiff && !restoreDiff.Value().HasValue());
+        CHECK(mgr.Stop(restoredWk.Value()));
     }
 
-    printf("METRIC CYCLE-02 deferred_indirect_rejects=%u json_deep_rejects=%u tree_damage=0\n",
-           deferredCycleRejects, jsonCycleRejects);
+    // Part C: Binary canonical snapshot & replay truncation, NaN/Inf/-0.0f, and parent cycle rejection.
+    uint32_t binaryRejects = 0;
+    {
+        WorldManager mgr(heap.Context(), 0x4004ULL);
+        auto keyRes = mgr.Create(16u);
+        CHECK(keyRes);
+        SceneWorld& world = *mgr.Find(keyRes.Value());
+        EntityHandle chain[4]{};
+        for (unsigned i = 0; i < 4u; ++i) {
+            auto h = world.Spawn(MakeUuid(0xB1000001ULL, i + 1ULL), {static_cast<int32_t>(i + 10u), {}},
+                                 Transform2D(1.0f, 0.0f, static_cast<float>(i), 0.0f, 1.0f, 0.5f));
+            CHECK(h);
+            chain[i] = h.Value();
+            if (i > 0u) {
+                CHECK(world.SetParent(chain[i], chain[i - 1u]).IsOk());
+            }
+        }
+        CHECK(world.Refresh().IsOk());
+
+        auto canonRes = scene::Canonical(world, heap.Context());
+        CHECK(canonRes);
+        const Span<const uint8_t> good = canonRes.Value().AsSpan();
+        auto selfCmp = scene::Compare(good, good);
+        CHECK(selfCmp && !selfCmp.Value().HasValue());
+
+        // 1. Truncations (non-11B-multiple and 11B-multiple) and trailing record.
+        const size_t binTruncs[] = {0u, 1u, scene::kCanonicalRecordBytes - 1u, scene::kCanonicalRecordBytes,
+                                    good.Size() - 1u, good.Size() - scene::kCanonicalRecordBytes};
+        for (size_t tl : binTruncs) {
+            const Span<const uint8_t> cut(good.Data(), tl);
+            CHECK(scene::Compare(good, cut).Code() == ErrorCode::InvalidEncoding);
+            CHECK(scene::Compare(cut, good).Code() == ErrorCode::InvalidEncoding);
+            ++binaryRejects;
+        }
+        {
+            scene::Bytes extra(heap.Context());
+            CHECK(extra.Reserve(good.Size() + scene::kCanonicalRecordBytes));
+            for (size_t i = 0; i < good.Size(); ++i) {
+                CHECK(extra.TryPushBack(good[i]));
+            }
+            for (size_t i = 0; i < scene::kCanonicalRecordBytes; ++i) {
+                CHECK(extra.TryPushBack(0u));
+            }
+            CHECK(scene::Compare(good, extra.AsSpan()).Code() == ErrorCode::InvalidEncoding);
+            ++binaryRejects;
+        }
+
+        // Helper to locate a canonical record by (Field, index) and patch its 8-byte little-endian value.
+        auto writeU64 = [](uint8_t* p, uint64_t val) noexcept {
+            for (unsigned b = 0; b < 8u; ++b) {
+                p[b] = static_cast<uint8_t>((val >> (b * 8u)) & 0xFFu);
+            }
+        };
+        auto patchRecord = [&](scene::Bytes& buf, scene::Field field, uint16_t index, uint64_t value) noexcept -> bool {
+            for (size_t off = 0; off + scene::kCanonicalRecordBytes <= buf.Size(); off += scene::kCanonicalRecordBytes) {
+                const uint8_t f = buf.Data()[off];
+                const uint16_t idx =
+                    static_cast<uint16_t>(buf.Data()[off + 1u] | (static_cast<uint16_t>(buf.Data()[off + 2u]) << 8u));
+                if (f == static_cast<uint8_t>(field) && idx == index) {
+                    writeU64(buf.Data() + off + 3u, value);
+                    return true;
+                }
+            }
+            return false;
+        };
+        auto copyGood = [&](scene::Bytes& dst) -> bool {
+            dst.Clear();
+            if (!dst.Reserve(good.Size())) {
+                return false;
+            }
+            for (size_t i = 0; i < good.Size(); ++i) {
+                if (!dst.TryPushBack(good[i])) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        // 2. Non-canonical float payloads (qNaN, +Inf, -Inf, -0.0f, upper-32-bit garbage) in M00..M12.
+        const uint64_t badFloatValues[] = {
+            0x7FC00000ULL,          // qNaN
+            0x7F800000ULL,          // +Inf
+            0xFF800000ULL,          // -Inf
+            0x80000000ULL,          // non-canonical -0.0f
+            0x000000013F800000ULL,  // upper 32 bits non-zero
+        };
+        for (uint64_t fv : badFloatValues) {
+            scene::Bytes bad(heap.Context());
+            CHECK(copyGood(bad));
+            CHECK(patchRecord(bad, scene::Field::M00, 0u, fv));
+            CHECK(scene::Compare(good, bad.AsSpan()).Code() == ErrorCode::InvalidEncoding);
+            ++binaryRejects;
+        }
+
+        // 3. Binary self-parent cycle, 4-node cycle, dangling parent, and unsorted UUIDs.
+        {
+            scene::Bytes bad(heap.Context());
+            const EntityUUID id0 = MakeUuid(0xB1000001ULL, 1ULL);
+            const EntityUUID id3 = MakeUuid(0xB1000001ULL, 4ULL);
+            const EntityUUID ghost = MakeUuid(0xB1000001ULL, 999ULL);
+
+            // Self-parent on entity 0
+            CHECK(copyGood(bad));
+            CHECK(patchRecord(bad, scene::Field::Parent, 0u, id0.high) &&
+                  patchRecord(bad, scene::Field::Parent, 1u, id0.low));
+            CHECK(scene::Compare(good, bad.AsSpan()).Code() == ErrorCode::InvalidEncoding);
+            ++binaryRejects;
+
+            // 4-node cycle: entity 0 -> entity 3 -> entity 2 -> entity 1 -> entity 0
+            CHECK(copyGood(bad));
+            CHECK(patchRecord(bad, scene::Field::Parent, 0u, id3.high) &&
+                  patchRecord(bad, scene::Field::Parent, 1u, id3.low));
+            CHECK(scene::Compare(good, bad.AsSpan()).Code() == ErrorCode::InvalidEncoding);
+            ++binaryRejects;
+
+            // Dangling parent UUID
+            CHECK(copyGood(bad));
+            CHECK(patchRecord(bad, scene::Field::Parent, 0u, ghost.high) &&
+                  patchRecord(bad, scene::Field::Parent, 1u, ghost.low));
+            CHECK(scene::Compare(good, bad.AsSpan()).Code() == ErrorCode::InvalidEncoding);
+            ++binaryRejects;
+
+            // Unsorted UUIDs (entity 0 ID > entity 1 ID)
+            CHECK(copyGood(bad));
+            CHECK(patchRecord(bad, scene::Field::Id, 0u, id3.high) && patchRecord(bad, scene::Field::Id, 1u, id3.low));
+            CHECK(scene::Compare(good, bad.AsSpan()).Code() == ErrorCode::InvalidEncoding);
+            ++binaryRejects;
+        }
+
+        // 4. Binary Replay wire truncation, bad format, and out-of-order commands.
+        {
+            ReplayHeader hdr{};
+            hdr.format = 1;
+            hdr.build = 1;
+            hdr.scriptMode = 0;
+            hdr.inputMap = 1;
+            hdr.algorithm = Pcg32::kAlgorithmVersion;
+            hdr.hz = 100;
+            hdr.seed = 0xC0FFEE123456789AULL;
+            hdr.stream = 77ULL;
+            hdr.api = 1;
+            hdr.bundle = 1;
+            hdr.sceneHash = 0x5CE9E1000ULL;
+            hdr.floatMode = 0;
+            InputLog log(hdr);
+            CHECK(log.Record({5u, 0u, 1u, 5}).IsOk());
+            CHECK(log.Record({10u, 0u, 2u, -3}).IsOk());
+            auto wire = scene::RecordReplay(log, heap.Context());
+            CHECK(wire);
+            const Span<const uint8_t> rGood = wire.Value().AsSpan();
+            CHECK(scene::LoadReplay(rGood, hdr).IsOk());
+
+            CHECK(scene::LoadReplay(Span<const uint8_t>{}, hdr).Code() == ErrorCode::InvalidEncoding);
+            CHECK(scene::LoadReplay(Span<const uint8_t>(rGood.Data(), scene::kReplayHeaderBytes - 1u), hdr).Code() ==
+                  ErrorCode::InvalidEncoding);
+            CHECK(scene::LoadReplay(Span<const uint8_t>(rGood.Data(), rGood.Size() - 1u), hdr).Code() ==
+                  ErrorCode::InvalidEncoding);
+            binaryRejects += 3u;
+
+            // Corrupt header format -> VersionMismatch
+            scene::Bytes badRep(heap.Context());
+            CHECK(badRep.Reserve(rGood.Size()));
+            for (size_t i = 0; i < rGood.Size(); ++i) {
+                CHECK(badRep.TryPushBack(rGood[i]));
+            }
+            badRep.Data()[0] = 2u;
+            CHECK(scene::LoadReplay(badRep.AsSpan(), hdr).Code() == ErrorCode::VersionMismatch);
+            ++binaryRejects;
+
+            // Corrupt command 1 targetTick to 0 -> InvalidArgument, and to 2 (< 5 -> out of order) -> InvalidEncoding
+            badRep.Data()[0] = 1u;
+            writeU64(badRep.Data() + scene::kReplayHeaderBytes + scene::kReplayCommandBytes, 0ULL);
+            CHECK(scene::LoadReplay(badRep.AsSpan(), hdr).Code() == ErrorCode::InvalidArgument);
+            writeU64(badRep.Data() + scene::kReplayHeaderBytes + scene::kReplayCommandBytes, 2ULL);
+            CHECK(scene::LoadReplay(badRep.AsSpan(), hdr).Code() == ErrorCode::InvalidEncoding);
+            binaryRejects += 2u;
+        }
+
+        CHECK(mgr.Stop(keyRes.Value()).IsOk());
+    }
+
+    printf("METRIC CYCLE-02 deferred_indirect_rejects=%u json_deep_rejects=%u binary_rejects=%u tree_damage=0\n",
+           deferredCycleRejects, jsonCycleRejects, binaryRejects);
     return true;
 }
 
@@ -1821,9 +2224,241 @@ bool TestTransactionalPreflightAndRollback(HeapAllocator& heap) {
         CHECK(localHeap.ActiveBytes() == 0u && localHeap.ActiveCount() == 0u);
     }
 
-    printf("METRIC TX-01 negative_rejects=%llu steady_allocs=%llu pool_oom_retained_bytes=%llu\n",
+    // 5. Prefab SwitchScene & SpawnPrefabBatch UUID conflict rollback + mid-switch overflow recovery.
+    uint64_t prefabRollbacks = 0;
+    {
+        WorldManager mgr(alloc, 0xC06400ULL);
+        auto wkRes = mgr.Create(16u);
+        CHECK(wkRes);
+        SceneWorld& world = *mgr.Find(wkRes.Value());
+        uint64_t destroyCbs = 0;
+        world.onDestroy = {[](void* p, EntityUUID) { ++(*static_cast<uint64_t*>(p)); }, &destroyCbs};
+
+        scene::PrefabLibrary lib(alloc);
+        // Nested prefab 101: Shield (1 node)
+        {
+            scene::PrefabAsset shield(alloc, 101u, 1u);
+            CHECK(shield.name.TryAssign("Shield"));
+            scene::PrefabNode plate(alloc);
+            plate.nodeId = 1u;
+            CHECK(plate.name.TryAssign("plate"));
+            plate.local = Transform2D::Translation(Vec2(2.0f, 0.0f));
+            plate.score = 15;
+            CHECK(shield.AddNode(std::move(plate)).IsOk());
+            CHECK(lib.Register(std::move(shield)).IsOk());
+        }
+        // Main prefab 100: HeroUnit (root + child + nested Shield = 3 nodes)
+        {
+            scene::PrefabAsset hero(alloc, 100u, 1u);
+            CHECK(hero.name.TryAssign("HeroUnit"));
+            scene::PrefabNode root(alloc);
+            root.nodeId = 1u;
+            CHECK(root.name.TryAssign("root"));
+            root.local = Transform2D::Translation(Vec2(1.0f, 2.0f));
+            root.score = 100;
+            root.nestedPrefabId = 101u;
+            CHECK(hero.AddNode(std::move(root)).IsOk());
+            scene::PrefabNode weapon(alloc);
+            weapon.nodeId = 2u;
+            weapon.parentNodeId = 1u;
+            weapon.targetNodeId = 1u;
+            CHECK(weapon.name.TryAssign("weapon"));
+            weapon.local = Transform2D::Translation(Vec2(0.0f, 3.0f));
+            weapon.score = 50;
+            CHECK(hero.AddNode(std::move(weapon)).IsOk());
+            CHECK(lib.Register(std::move(hero)).IsOk());
+        }
+        // Prefab 102: OverflowTrap (2 finite locals whose parent*child world matrix overflows FLT_MAX in Refresh)
+        {
+            scene::PrefabAsset trap(alloc, 102u, 1u);
+            CHECK(trap.name.TryAssign("OverflowTrap"));
+            scene::PrefabNode p(alloc);
+            p.nodeId = 1u;
+            CHECK(p.name.TryAssign("p"));
+            p.local = Transform2D(1e25f, 0.0f, 0.0f, 0.0f, 1e25f, 0.0f);
+            CHECK(trap.AddNode(std::move(p)).IsOk());
+            scene::PrefabNode c(alloc);
+            c.nodeId = 2u;
+            c.parentNodeId = 1u;
+            CHECK(c.name.TryAssign("c"));
+            c.local = Transform2D(1e25f, 0.0f, 0.0f, 0.0f, 1e25f, 0.0f);
+            CHECK(trap.AddNode(std::move(c)).IsOk());
+            CHECK(lib.Register(std::move(trap)).IsOk());
+        }
+
+        // Load initial Scene A (2 HeroUnit instances = 6 entities) via SwitchScene.
+        scene::SceneAsset sceneA(alloc, 10u);
+        CHECK(sceneA.name.TryAssign("SceneA"));
+        {
+            scene::ScenePrefabEntry e1(alloc);
+            e1.prefabId = 100u;
+            e1.instanceId = 1u;
+            e1.uuidSalt = 0x1111ULL;
+            CHECK(sceneA.AddEntry(std::move(e1)).IsOk());
+            scene::ScenePrefabEntry e2(alloc);
+            e2.prefabId = 100u;
+            e2.instanceId = 2u;
+            e2.uuidSalt = 0x2222ULL;
+            CHECK(sceneA.AddEntry(std::move(e2)).IsOk());
+        }
+        scene::PrefabReport report(alloc);
+        auto instA = scene::SwitchScene(world, lib, sceneA, &report);
+        CHECK(instA && instA.Value().TotalSpawned() == 6u && world.Entities().AliveCount() == 6u);
+        const EntityHandle hero1Root = instA.Value().Instances()[0].RootHandle();
+        CHECK(hero1Root.IsValid());
+        auto snapA = world.ReadSnapshot();
+        CHECK(snapA);
+        auto canonA = scene::Canonical(world, alloc);
+        CHECK(canonA);
+
+        // Helper verifying Scene A is 100% untouched.
+        auto verifySceneAIntact = [&]() -> bool {
+            CHECK(destroyCbs == 0u);
+            CHECK(world.Entities().AliveCount() == 6u);
+            CHECK(world.Entities().IsAlive(hero1Root));
+            auto curCanon = scene::Canonical(world, alloc);
+            CHECK(curCanon);
+            auto d = scene::Compare(canonA.Value().AsSpan(), curCanon.Value().AsSpan());
+            CHECK(d && !d.Value().HasValue());
+            return true;
+        };
+
+        // 5a) SwitchScene duplicate instanceId conflict preserves Scene A untouched!
+        {
+            scene::SceneAsset dupScene(alloc, 20u);
+            CHECK(dupScene.name.TryAssign("DupInstanceScene"));
+            scene::ScenePrefabEntry e1(alloc);
+            e1.prefabId = 100u;
+            e1.instanceId = 7u;
+            CHECK(dupScene.AddEntry(std::move(e1)).IsOk());
+            scene::ScenePrefabEntry e2(alloc);
+            e2.prefabId = 100u;
+            e2.instanceId = 7u;
+            CHECK(dupScene.AddEntry(std::move(e2)).IsOk());
+            auto swRes = scene::SwitchScene(world, lib, dupScene, &report);
+            CHECK(swRes.Code() == ErrorCode::DuplicateKey);
+            CHECK(report.oldScenePreserved && !report.oldSceneCleared && !report.rolledBack);
+            CHECK(verifySceneAIntact());
+            ++prefabRollbacks;
+            ++negativeRejects;
+        }
+
+        // 5b) SwitchScene over-capacity (>16 entities) and missing prefab preserve Scene A untouched!
+        {
+            scene::SceneAsset bigScene(alloc, 21u);
+            CHECK(bigScene.name.TryAssign("OverCapScene"));
+            for (uint64_t k = 1u; k <= 6u; ++k) { // 6 * 3 = 18 > 16
+                scene::ScenePrefabEntry e(alloc);
+                e.prefabId = 100u;
+                e.instanceId = k;
+                CHECK(bigScene.AddEntry(std::move(e)).IsOk());
+            }
+            auto swCap = scene::SwitchScene(world, lib, bigScene, &report);
+            CHECK(swCap.Code() == ErrorCode::OutOfCapacity && report.oldScenePreserved && !report.oldSceneCleared);
+            CHECK(verifySceneAIntact());
+            ++prefabRollbacks;
+            ++negativeRejects;
+
+            scene::SceneAsset missScene(alloc, 22u);
+            CHECK(missScene.name.TryAssign("MissingPrefabScene"));
+            scene::ScenePrefabEntry em(alloc);
+            em.prefabId = 9999u;
+            em.instanceId = 1u;
+            CHECK(missScene.AddEntry(std::move(em)).IsOk());
+            auto swMiss = scene::SwitchScene(world, lib, missScene, &report);
+            CHECK(swMiss.Code() == ErrorCode::MissingDependency && report.oldScenePreserved);
+            CHECK(verifySceneAIntact());
+            ++prefabRollbacks;
+            ++negativeRejects;
+        }
+
+        // 5c) InstantiatePrefab & SpawnPrefabBatch DuplicateUuid rollback (vs live world & intra-batch) +
+        //     SpawnPrefabBatch mid-commit Refresh() overflow rollback with zero leaked slots/generations!
+        {
+            // Effective salt used by SwitchScene for Scene A entry 0:
+            const uint64_t liveSalt = 0x1111ULL ^ Mix64(10ULL + UINT64_C(0x517CC1B727220A95));
+            scene::PrefabInstantiateOptions dupOpt{};
+            dupOpt.instanceId = 1u;
+            dupOpt.uuidSalt = liveSalt;
+            auto instDup = scene::InstantiatePrefab(world, lib, 100u, dupOpt, &report);
+            CHECK(instDup.Code() == ErrorCode::DuplicateKey);
+            CHECK(!report.conflicts.IsEmpty() &&
+                  report.conflicts.Data()[0].reason == scene::PrefabConflictReason::DuplicateUuid);
+            CHECK(verifySceneAIntact());
+            ++prefabRollbacks;
+            ++negativeRejects;
+
+            // Intra-batch duplicate UUID: item 0 fresh, item 1 duplicates item 0 -> neither spawned!
+            const scene::PrefabBatchSpawnItem dupBatch[2] = {
+                {100u, 55u, 0xAAAAULL, {}, {}, {}},
+                {100u, 55u, 0xAAAAULL, {}, {}, {}},
+            };
+            auto batchDup = scene::SpawnPrefabBatch(world, lib, Span<const scene::PrefabBatchSpawnItem>(dupBatch, 2u), &report);
+            CHECK(batchDup.Code() == ErrorCode::DuplicateKey);
+            CHECK(!report.conflicts.IsEmpty() &&
+                  report.conflicts.Data()[0].reason == scene::PrefabConflictReason::DuplicateUuid);
+            CHECK(verifySceneAIntact());
+            ++prefabRollbacks;
+            ++negativeRejects;
+
+            // Mid-commit Refresh() overflow rollback in SpawnPrefabBatch:
+            // item 0 (HeroUnit, 3 nodes) + item 1 (OverflowTrap, 2 nodes) -> rolls back all 5, 0 gen bumps!
+            const uint32_t highBefore = world.Entities().HighWaterMark();
+            const scene::PrefabBatchSpawnItem ovfBatch[2] = {
+                {100u, 77u, 0xBBBBULL, {}, {}, {}},
+                {102u, 78u, 0xCCCCULL, {}, {}, {}},
+            };
+            auto batchOvf = scene::SpawnPrefabBatch(world, lib, Span<const scene::PrefabBatchSpawnItem>(ovfBatch, 2u), &report);
+            CHECK(batchOvf.Code() == ErrorCode::Overflow);
+            CHECK(report.rolledBack && report.rolledBackEntities == 5u);
+            CHECK(world.Entities().HighWaterMark() == highBefore);
+            CHECK(verifySceneAIntact());
+            ++prefabRollbacks;
+            ++negativeRejects;
+        }
+
+        // 5d) SwitchScene mid-instantiation Refresh() overflow rollback (after Scene A unload) + clean recovery!
+        {
+            scene::SceneAsset trapScene(alloc, 30u);
+            CHECK(trapScene.name.TryAssign("TrapScene"));
+            scene::ScenePrefabEntry okEntry(alloc);
+            okEntry.prefabId = 100u;
+            okEntry.instanceId = 1u;
+            CHECK(trapScene.AddEntry(std::move(okEntry)).IsOk());
+            scene::ScenePrefabEntry badEntry(alloc);
+            badEntry.prefabId = 102u;
+            badEntry.instanceId = 2u;
+            CHECK(trapScene.AddEntry(std::move(badEntry)).IsOk());
+
+            auto swFail = scene::SwitchScene(world, lib, trapScene, &report);
+            CHECK(swFail.Code() == ErrorCode::Overflow);
+            CHECK(report.oldSceneCleared && !report.oldScenePreserved && report.rolledBack &&
+                  report.rolledBackEntities == 5u);
+            CHECK(destroyCbs == 6u);
+            CHECK(world.Entities().AliveCount() == 0u);
+            ++prefabRollbacks;
+            ++negativeRejects;
+
+            // Immediate recovery: SwitchScene to valid Scene D succeeds cleanly!
+            scene::SceneAsset sceneD(alloc, 40u);
+            CHECK(sceneD.name.TryAssign("RecoverySceneD"));
+            scene::ScenePrefabEntry d1(alloc);
+            d1.prefabId = 100u;
+            d1.instanceId = 10u;
+            CHECK(sceneD.AddEntry(std::move(d1)).IsOk());
+            auto swRec = scene::SwitchScene(world, lib, sceneD, &report);
+            CHECK(swRec && swRec.Value().TotalSpawned() == 3u && world.Entities().AliveCount() == 3u);
+            CHECK(AuditHierarchyInvariants(world, 3u));
+        }
+
+        // SnapshotReader from Scene A stays readable even after Scene A was unloaded & world stopped.
+        CHECK(mgr.Stop(wkRes.Value()).IsOk());
+        CHECK(snapA.Value().Rows().Size() == 6u);
+    }
+
+    printf("METRIC TX-01 negative_rejects=%llu steady_allocs=%llu pool_oom_retained_bytes=%llu prefab_rollbacks=%llu\n",
            static_cast<unsigned long long>(negativeRejects), static_cast<unsigned long long>(steadyAllocs),
-           static_cast<unsigned long long>(peakPoolOomBytes));
+           static_cast<unsigned long long>(peakPoolOomBytes), static_cast<unsigned long long>(prefabRollbacks));
     return true;
 }
 
