@@ -8,6 +8,18 @@ namespace nova::asset {
 using AssetGUID = uint64_t;
 using AssetVersion = uint64_t;
 enum class AssetType : uint8_t { Blob, Texture, Scene, Script, UIDocument, UIStyle };
+static constexpr uint32_t kAssetTypeCount = 6u;
+static_assert(static_cast<uint32_t>(AssetType::UIStyle) + 1u == kAssetTypeCount);
+
+// Residency tier controlling eviction priority during Reclaim().
+// Evictable slots are reclaimed first in LRU order; HighPriority slots are
+// reclaimed only after all eligible Evictable slots are exhausted; Pinned slots
+// are never evicted by Reclaim() and count against residency budgets.
+enum class AssetResidencyTier : uint8_t {
+    Evictable = 0,
+    HighPriority = 1,
+    Pinned = 2,
+};
 template <AssetType Type> struct AssetTag {
     static constexpr AssetType kType = Type;
 };
@@ -71,6 +83,17 @@ struct Status {
     ErrorCode lastError = ErrorCode::Ok;
     bool queued = false;
 };
+struct ReloadTransaction {
+    LoadTicket ticket{};
+    AssetVersion baseVersion = 0;
+    AssetVersion stagedVersion = 0;
+    uint32_t stagedBytes = 0;
+    bool IsValid() const noexcept {
+        return ticket.generation != 0 && ticket.index != UINT32_MAX && ticket.sequence != 0 &&
+               stagedVersion > baseVersion && stagedBytes > 0;
+    }
+    bool operator==(const ReloadTransaction&) const = default;
+};
 
 // Immutable CPU snapshot. Copies hold a strong reference strictly to their own
 // published payload version, so old readers never pin a newly published version.
@@ -123,6 +146,10 @@ struct Limits {
     uint32_t maxBytes = 16 * 1024 * 1024;
     uint32_t pendingBytes = 32 * 1024 * 1024;
     uint32_t maxDimension = 4096;
+    // Optional total CPU residency budget (live + retired leases + staged bytes; 0 = unlimited).
+    uint64_t totalBudgetBytes = 0;
+    // Optional cap on Pinned-tier bytes (0 = bounded by totalBudgetBytes if set, else unlimited).
+    uint64_t maxPinnedBytes = 0;
 };
 struct ReadSource {
     void* context = nullptr;
@@ -197,6 +224,35 @@ public:
     [[nodiscard]] bool IsPublishedLive(LoadTicket ticket);
     // Explicit RAII slot pin for decoupled GPU texture hydrators.
     [[nodiscard]] Result<Shared<uint8_t>> PinTextureSlot(AssetHandle<Texture> handle);
+    // Pinned / priority eviction tier controls. Fail-closed on budget overshoot.
+    template <class T>
+    [[nodiscard]] Result<void> SetAssetResidencyTier(AssetHandle<T> handle, AssetResidencyTier tier) {
+        return SetResidencyTierSlot(handle.index, handle.generation, T::kType, tier);
+    }
+    [[nodiscard]] Result<void> SetAssetResidencyTier(AssetKey key, AssetResidencyTier tier);
+    template <class T> [[nodiscard]] Result<AssetResidencyTier> GetAssetResidencyTier(AssetHandle<T> handle) {
+        return GetResidencyTierSlot(handle.index, handle.generation, T::kType);
+    }
+    [[nodiscard]] Result<AssetResidencyTier> GetAssetResidencyTier(AssetKey key);
+
+    // Transactional live asset hot-reload.
+    // BeginAssetReload validates and stages `bytes` with budget pre-check while keeping
+    // the active live payload and existing ReadLeases untouched. When `nextVersion == 0`,
+    // assigns `max(published.version, expected.version) + 1`.
+    template <class T>
+    [[nodiscard]] Result<ReloadTransaction> BeginAssetReload(AssetHandle<T> handle, Span<const uint8_t> bytes,
+                                                             AssetVersion nextVersion = 0) {
+        return BeginReloadSlot(handle.index, handle.generation, T::kType, bytes, nextVersion);
+    }
+    [[nodiscard]] Result<ReloadTransaction> BeginAssetReload(AssetKey key, Span<const uint8_t> bytes,
+                                                             AssetVersion nextVersion = 0);
+    // Atomically publishes the staged reload payload, bumps the version high-water mark,
+    // and retires the old live payload (keeping active old ReadLeases valid until dropped).
+    [[nodiscard]] Result<AssetVersion> CommitAssetReload(const ReloadTransaction& transaction);
+    // Aborts an uncommitted reload transaction, releasing staged bytes and leaving the
+    // old live payload and version high-water mark untouched.
+    [[nodiscard]] Result<void> RollbackAssetReload(const ReloadTransaction& transaction);
+
     struct ReclaimStats {
         uint64_t passes = 0;
         uint64_t visited = 0;
@@ -220,10 +276,47 @@ public:
         uint32_t loadingSlots = 0;
         // Subset of leasedPinnedBytes. Retired versions occupy no current slots.
         uint64_t retiredLeaseBytes = 0;
+        uint64_t tierPinnedBytes = 0;
+        uint64_t highPriorityBytes = 0;
+        uint32_t tierPinnedSlots = 0;
+        uint32_t highPrioritySlots = 0;
+    };
+    struct CategoryResidencyStats {
+        AssetType type = AssetType::Blob;
+        uint32_t liveCount = 0;
+        uint64_t residentBytes = 0;
+        uint64_t peakBytes = 0;
+        uint64_t pinnedBytes = 0;
+        uint64_t tierPinnedBytes = 0;
+        uint64_t highPriorityBytes = 0;
+        uint64_t evictionCount = 0;
+        uint64_t evictedBytes = 0;
+    };
+    struct ResidencyBreakdown {
+        static constexpr uint32_t kCategoryCount = kAssetTypeCount;
+        CategoryResidencyStats categories[kCategoryCount]{};
+        uint32_t totalLiveCount = 0;
+        uint64_t totalResidentBytes = 0;
+        uint64_t totalPeakBytes = 0;
+        uint64_t totalPinnedBytes = 0;
+        uint64_t totalTierPinnedBytes = 0;
+        uint64_t totalHighPriorityBytes = 0;
+        uint64_t totalEvictionCount = 0;
+        uint64_t totalEvictedBytes = 0;
+        uint64_t pendingStagingBytes = 0;
+        uint64_t retiredLeaseBytes = 0;
+        uint64_t totalBudgetBytes = 0;
+        uint64_t maxPinnedBytes = 0;
+
+        const CategoryResidencyStats& Category(AssetType type) const noexcept {
+            const uint32_t idx = static_cast<uint32_t>(type);
+            return categories[idx < kCategoryCount ? idx : 0u];
+        }
     };
     [[nodiscard]] uint64_t Reclaim(uint64_t targetBytes);
     [[nodiscard]] ReclaimStats LastReclaimStats();
     [[nodiscard]] MemoryBreakdown InspectMemory();
+    [[nodiscard]] ResidencyBreakdown QueryResidencyBreakdown();
     [[nodiscard]] uint32_t PendingBytes();
 
 private:
@@ -234,6 +327,7 @@ private:
     }
 
     static constexpr uint32_t kInvalidReaderSet = UINT32_MAX;
+    static constexpr uint32_t kTierCount = 3u;
     struct ReaderSet {
         uint64_t ids[kMaxReadersPerLoad]{};
         uint32_t nextFree = kInvalidReaderSet;
@@ -242,13 +336,21 @@ private:
         LoadTicket request{};
         Content expected{};
         Content published{};
+        LoadTicket reloadTicket{};
+        Content reloadExpected{};
         Shared<uint8_t> pin;
         Shared<ReadLease::Payload> live;
         Shared<ReadLease::Payload> candidate;
+        Shared<ReadLease::Payload> reloadCandidate;
         uint32_t readerSet = kInvalidReaderSet;
+        uint32_t pinnedCharge = 0;
         ErrorCode error = ErrorCode::Ok;
+        AssetResidencyTier tier = AssetResidencyTier::Evictable;
+        uint8_t lruTier = 0;
         bool loading = false;
         bool completing = false;
+        bool reloading = false;
+        bool reloadCompleting = false;
         bool inLru = false;
         uint32_t nextFree = kCapacity;
         uint32_t lruPrev = kCapacity;
@@ -261,6 +363,10 @@ private:
     Result<Start> Subscribe(AssetKey key, Content content);
     Result<ReadLease> Read(uint32_t index, uint32_t generation, AssetType type);
     Result<Status> InspectSlot(uint32_t index, uint32_t generation, AssetType type);
+    Result<void> SetResidencyTierSlot(uint32_t index, uint32_t generation, AssetType type, AssetResidencyTier tier);
+    Result<AssetResidencyTier> GetResidencyTierSlot(uint32_t index, uint32_t generation, AssetType type);
+    Result<ReloadTransaction> BeginReloadSlot(uint32_t index, uint32_t generation, AssetType type,
+                                              Span<const uint8_t> bytes, AssetVersion nextVersion);
     Error Check(uint32_t index, uint32_t generation, AssetType type) const;
     Slot* Pending(LoadTicket ticket);
     // Declare outside the registry guard. A canceled, already copied candidate
@@ -274,8 +380,11 @@ private:
     void Stop(Slot& slot, ErrorCode error, PendingRelease& retiredCandidate);
     void ReleaseReaderSet(uint32_t& readerSetIndex);
     Result<uint32_t> AcquireReaderSet();
+    uint64_t EffectivePinnedCap() const noexcept;
+    static uint32_t DesiredSlotPinnedCharge(const Slot& slot) noexcept;
     static bool IsSlotPinned(const Slot& slot) noexcept {
-        return (slot.live && slot.live.UseCount() > 1) || (slot.pin && slot.pin.UseCount() > 1);
+        return slot.tier == AssetResidencyTier::Pinned || (slot.live && slot.live.UseCount() > 1) ||
+               (slot.pin && slot.pin.UseCount() > 1);
     }
 
     AllocatorContext m_allocator;
@@ -298,6 +407,13 @@ private:
     struct Page {
         Slot slots[kPageSize]{};
     };
+    struct CategoryCounters {
+        uint32_t liveCount = 0;
+        uint64_t residentBytes = 0;
+        uint64_t peakBytes = 0;
+        uint64_t evictionCount = 0;
+        uint64_t evictedBytes = 0;
+    };
     struct Table {
         explicit Table(AllocatorContext allocator)
             : lookup(allocator), readerPool(allocator), retiredBytes(MakeShared<ReadLease::RetiredBytes>(allocator, 0u)) {}
@@ -307,15 +423,22 @@ private:
         Array<ReaderSet> readerPool;
         Shared<ReadLease::RetiredBytes> retiredBytes;
         Shared<ReadLease::Payload> pendingReturns;
+        CategoryCounters categoryStats[kAssetTypeCount]{};
+        uint64_t totalResidentBytes = 0;
+        uint64_t totalPeakBytes = 0;
+        uint64_t totalTierPinnedBytes = 0;
         uint32_t firstFreeReaderSet = kInvalidReaderSet;
         uint32_t count = 0;
         uint32_t firstFree = kCapacity;
-        uint32_t lruHead = kCapacity;
-        uint32_t lruTail = kCapacity;
+        uint32_t lruHead[kTierCount]{kCapacity, kCapacity, kCapacity};
+        uint32_t lruTail[kTierCount]{kCapacity, kCapacity, kCapacity};
         Slot& At(uint32_t index) {
             return pages[index / kPageSize]->slots[index % kPageSize];
         }
     };
+    Error TryReservePinnedCharge(Table& table, Slot& slot, uint32_t desiredCharge) noexcept;
+    void SyncSlotPinnedCharge(Table& table, Slot& slot) noexcept;
+    void RecordPublishStats(Table& table, AssetType type, bool hadLive, uint32_t oldSize, uint32_t newSize) noexcept;
     void LruUnlink(Table& table, uint32_t index);
     void Touch(Table& table, uint32_t index);
     Unique<Table> m_storage;

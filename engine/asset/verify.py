@@ -233,7 +233,7 @@ def main():
         if target == "nova_asset_purity_probe":
             require(not re.search(r"libnova_rhi\.a\(|nova::rhi::", link, re.I),
                     "RHI symbol leaked into nova_asset_purity_probe")
-    require("NOVA_ASSET_TESTS groups=12" in results[0] and results[1] == "NOVA_ASSET_PURITY ok", abi)
+    require("NOVA_ASSET_TESTS groups=15" in results[0] and results[1] == "NOVA_ASSET_PURITY ok", abi)
     print(f"PASS headers={len(headers)} targets={len(TARGETS)} abi=wasm32 symbols_clean=1")
 
 

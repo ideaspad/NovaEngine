@@ -444,6 +444,78 @@ void AssetManager::ReleaseReaderSet(uint32_t& readerSetIndex) {
     readerSetIndex = kInvalidReaderSet;
 }
 
+uint64_t AssetManager::EffectivePinnedCap() const noexcept {
+    if (m_limits.maxPinnedBytes > 0u && m_limits.totalBudgetBytes > 0u) {
+        return m_limits.maxPinnedBytes < m_limits.totalBudgetBytes ? m_limits.maxPinnedBytes : m_limits.totalBudgetBytes;
+    }
+    if (m_limits.maxPinnedBytes > 0u) {
+        return m_limits.maxPinnedBytes;
+    }
+    if (m_limits.totalBudgetBytes > 0u) {
+        return m_limits.totalBudgetBytes;
+    }
+    return UINT64_MAX;
+}
+
+uint32_t AssetManager::DesiredSlotPinnedCharge(const Slot& slot) noexcept {
+    if (slot.tier != AssetResidencyTier::Pinned) {
+        return 0u;
+    }
+    uint32_t charge = slot.live ? slot.published.size : 0u;
+    if (slot.loading && slot.expected.size > charge) {
+        charge = slot.expected.size;
+    }
+    if (slot.reloading && slot.reloadExpected.size > charge) {
+        charge = slot.reloadExpected.size;
+    }
+    return charge;
+}
+
+Error AssetManager::TryReservePinnedCharge(Table& table, Slot& slot, uint32_t desiredCharge) noexcept {
+    if (desiredCharge <= slot.pinnedCharge) {
+        table.totalTierPinnedBytes -= uint64_t(slot.pinnedCharge - desiredCharge);
+        slot.pinnedCharge = desiredCharge;
+        return {};
+    }
+    const uint64_t delta = uint64_t(desiredCharge - slot.pinnedCharge);
+    const uint64_t cap = EffectivePinnedCap();
+    if (table.totalTierPinnedBytes > cap || delta > cap - table.totalTierPinnedBytes) {
+        return Bad(ErrorCode::OutOfCapacity, "pinned budget exceeded");
+    }
+    table.totalTierPinnedBytes += delta;
+    slot.pinnedCharge = desiredCharge;
+    return {};
+}
+
+void AssetManager::SyncSlotPinnedCharge(Table& table, Slot& slot) noexcept {
+    const uint32_t desired = DesiredSlotPinnedCharge(slot);
+    if (desired > slot.pinnedCharge) {
+        table.totalTierPinnedBytes += uint64_t(desired - slot.pinnedCharge);
+    } else if (desired < slot.pinnedCharge) {
+        table.totalTierPinnedBytes -= uint64_t(slot.pinnedCharge - desired);
+    }
+    slot.pinnedCharge = desired;
+}
+
+void AssetManager::RecordPublishStats(Table& table, AssetType type, bool hadLive, uint32_t oldSize,
+                                      uint32_t newSize) noexcept {
+    const uint32_t typeIdx = static_cast<uint32_t>(type);
+    if (typeIdx < kAssetTypeCount) {
+        auto& cat = table.categoryStats[typeIdx];
+        if (!hadLive) {
+            ++cat.liveCount;
+        }
+        cat.residentBytes = cat.residentBytes - uint64_t(oldSize) + uint64_t(newSize);
+        if (cat.residentBytes > cat.peakBytes) {
+            cat.peakBytes = cat.residentBytes;
+        }
+    }
+    table.totalResidentBytes = table.totalResidentBytes - uint64_t(oldSize) + uint64_t(newSize);
+    if (table.totalResidentBytes > table.totalPeakBytes) {
+        table.totalPeakBytes = table.totalResidentBytes;
+    }
+}
+
 Result<AssetManager::Start> AssetManager::Subscribe(AssetKey key, Content content) {
     PendingRelease retiredCandidate{*this};
     Result<Start> out = Bad(ErrorCode::InternalError, "uninitialized");
@@ -458,6 +530,9 @@ Result<AssetManager::Start> AssetManager::Subscribe(AssetKey key, Content conten
         }
         if (content.size > m_limits.maxBytes || m_sequence == UINT64_MAX || m_reader == UINT64_MAX) {
             return Bad(ErrorCode::OutOfCapacity, "asset limits");
+        }
+        if (m_limits.totalBudgetBytes > 0u && uint64_t(content.size) > m_limits.totalBudgetBytes) {
+            return Bad(ErrorCode::OutOfCapacity, "residency budget exceeded");
         }
         Table& table = *m_storage;
         const IdentityKey identity{key.guid, key.variant};
@@ -489,8 +564,22 @@ Result<AssetManager::Start> AssetManager::Subscribe(AssetKey key, Content conten
             Touch(table, index);
             return Start{{slot.live->ticket, 0}, false};
         }
+        if (existing && slot.reloading) {
+            return Bad(ErrorCode::InvalidState, "asset reload in progress");
+        }
         const bool start = !slot.loading || slot.expected != content;
         if (start) {
+            if (existing && slot.tier == AssetResidencyTier::Pinned) {
+                const uint32_t liveSize = slot.live ? slot.published.size : 0u;
+                const uint32_t desiredPin = content.size > liveSize ? content.size : liveSize;
+                if (desiredPin > slot.pinnedCharge) {
+                    const uint64_t delta = uint64_t(desiredPin - slot.pinnedCharge);
+                    const uint64_t cap = EffectivePinnedCap();
+                    if (table.totalTierPinnedBytes > cap || delta > cap - table.totalTierPinnedBytes) {
+                        return Bad(ErrorCode::OutOfCapacity, "pinned budget exceeded");
+                    }
+                }
+            }
             const uint32_t generation = slot.request.generation ? slot.request.generation : Generation();
             if (!generation) {
                 return Bad(ErrorCode::OutOfCapacity, "generation exhausted");
@@ -529,6 +618,7 @@ Result<AssetManager::Start> AssetManager::Subscribe(AssetKey key, Content conten
             slot.request = {m_domain, key, content.version, ++m_sequence, index, generation};
             slot.expected = content;
             slot.loading = true;
+            SyncSlotPinnedCharge(table, slot);
         }
         ReaderSet& readers = table.readerPool.Data()[slot.readerSet];
         uint64_t* freeReader = nullptr;
@@ -623,6 +713,9 @@ void AssetManager::Stop(Slot& s, ErrorCode error, PendingRelease& retiredCandida
     s.loading = false;
     s.completing = false;
     s.error = error;
+    if (m_storage) {
+        SyncSlotPinnedCharge(*m_storage, s);
+    }
 }
 
 AssetManager::Slot* AssetManager::Pending(LoadTicket t) {
@@ -697,6 +790,15 @@ Result<void> AssetManager::Complete(LoadTicket t, Span<const uint8_t> bytes) {
             Stop(*s, ErrorCode::OutOfCapacity, retiredCandidate);
             return Bad(ErrorCode::OutOfCapacity, "candidate rejected");
         }
+        if (m_limits.totalBudgetBytes > 0u) {
+            const uint64_t retiredNow = m_storage->retiredBytes->load(std::memory_order_relaxed);
+            const uint64_t currentUsed = m_storage->totalResidentBytes + retiredNow + m_pending;
+            if (currentUsed > m_limits.totalBudgetBytes ||
+                uint64_t(expected.size) > m_limits.totalBudgetBytes - currentUsed) {
+                Stop(*s, ErrorCode::OutOfCapacity, retiredCandidate);
+                return Bad(ErrorCode::OutOfCapacity, "residency budget exceeded");
+            }
+        }
         m_pending += expected.size;
         s->completing = true;
     }
@@ -748,6 +850,8 @@ Result<void> AssetManager::Publish(LoadTicket t) {
             return Bad(ErrorCode::StaleLease, "no matching candidate");
         }
         retiredLive = std::move(s->live);
+        const bool hadLive = bool(retiredLive);
+        const uint32_t oldSize = hadLive ? s->published.size : 0u;
         if (retiredLive && retiredLive.UseCount() > 1) {
             // One charge per immutable version, regardless of the number of leases.
             auto& charge = retiredLive->retired;
@@ -757,6 +861,7 @@ Result<void> AssetManager::Publish(LoadTicket t) {
         }
         s->live = std::move(s->candidate);
         m_pending -= s->expected.size;
+        RecordPublishStats(*m_storage, s->request.key.type, hadLive, oldSize, s->expected.size);
         s->published = s->expected;
         Touch(*m_storage, t.index);
         Stop(*s, ErrorCode::Ok, retiredCandidate);
@@ -816,7 +921,295 @@ Result<Status> AssetManager::InspectSlot(uint32_t index, uint32_t generation, As
     }
     const auto& s = m_storage->At(index);
     return Status{s.live ? State::Loaded : (s.loading ? State::Loading : State::Failed), s.published.version, s.error,
-                  bool(s.candidate)};
+                  bool(s.candidate) || bool(s.reloadCandidate)};
+}
+
+Result<void> AssetManager::SetResidencyTierSlot(uint32_t index, uint32_t generation, AssetType type,
+                                                AssetResidencyTier tier) {
+    if (tier > AssetResidencyTier::Pinned) {
+        return Bad(ErrorCode::InvalidArgument, "invalid residency tier");
+    }
+    Guard guard(m_lock);
+    auto check = Check(index, generation, type);
+    if (!check.IsOk()) {
+        return check;
+    }
+    Table& table = *m_storage;
+    Slot& slot = table.At(index);
+    if (slot.tier == tier) {
+        return {};
+    }
+    if (tier == AssetResidencyTier::Pinned) {
+        if (!slot.live && !slot.loading && !slot.reloading) {
+            return Bad(ErrorCode::InvalidState, "cannot pin unloaded asset");
+        }
+        uint32_t desiredCharge = slot.live ? slot.published.size : 0u;
+        if (slot.loading && slot.expected.size > desiredCharge) {
+            desiredCharge = slot.expected.size;
+        }
+        if (slot.reloading && slot.reloadExpected.size > desiredCharge) {
+            desiredCharge = slot.reloadExpected.size;
+        }
+        const auto reserveErr = TryReservePinnedCharge(table, slot, desiredCharge);
+        if (!reserveErr.IsOk()) {
+            return reserveErr;
+        }
+        slot.tier = tier;
+        Touch(table, index);
+        return {};
+    }
+    slot.tier = tier;
+    SyncSlotPinnedCharge(table, slot);
+    Touch(table, index);
+    return {};
+}
+
+Result<void> AssetManager::SetAssetResidencyTier(AssetKey key, AssetResidencyTier tier) {
+    if (tier > AssetResidencyTier::Pinned) {
+        return Bad(ErrorCode::InvalidArgument, "invalid residency tier");
+    }
+    uint32_t index = UINT32_MAX;
+    uint32_t generation = 0u;
+    {
+        Guard guard(m_lock);
+        if (!m_storage || !key.guid || key.type > AssetType::UIStyle) {
+            return Bad(ErrorCode::InvalidHandle, "unknown asset key");
+        }
+        const auto* found = m_storage->lookup.Find({key.guid, key.variant});
+        if (!found) {
+            return Bad(ErrorCode::InvalidHandle, "unknown asset key");
+        }
+        const Slot& slot = m_storage->At(*found);
+        if (slot.request.key.type != key.type) {
+            return Bad(ErrorCode::IncompatibleContent, "wrong asset type");
+        }
+        index = *found;
+        generation = slot.request.generation;
+    }
+    return SetResidencyTierSlot(index, generation, key.type, tier);
+}
+
+Result<AssetResidencyTier> AssetManager::GetResidencyTierSlot(uint32_t index, uint32_t generation, AssetType type) {
+    Guard guard(m_lock);
+    auto check = Check(index, generation, type);
+    if (!check.IsOk()) {
+        return check;
+    }
+    return m_storage->At(index).tier;
+}
+
+Result<AssetResidencyTier> AssetManager::GetAssetResidencyTier(AssetKey key) {
+    Guard guard(m_lock);
+    if (!m_storage || !key.guid || key.type > AssetType::UIStyle) {
+        return Bad(ErrorCode::InvalidHandle, "unknown asset key");
+    }
+    const auto* found = m_storage->lookup.Find({key.guid, key.variant});
+    if (!found) {
+        return Bad(ErrorCode::InvalidHandle, "unknown asset key");
+    }
+    const Slot& slot = m_storage->At(*found);
+    if (slot.request.key.type != key.type) {
+        return Bad(ErrorCode::IncompatibleContent, "wrong asset type");
+    }
+    return slot.tier;
+}
+
+Result<ReloadTransaction> AssetManager::BeginReloadSlot(uint32_t index, uint32_t generation, AssetType type,
+                                                        Span<const uint8_t> bytes, AssetVersion nextVersion) {
+    if (!bytes.Data() || bytes.Size() == 0u || bytes.Size() > UINT32_MAX) {
+        return Bad(ErrorCode::InvalidArgument, "reload payload empty");
+    }
+    const uint32_t newSize = static_cast<uint32_t>(bytes.Size());
+    LoadTicket reloadTicket{};
+    AssetVersion baseVersion = 0u;
+    AssetVersion targetVersion = 0u;
+    {
+        Guard guard(m_lock);
+        auto check = Check(index, generation, type);
+        if (!check.IsOk()) {
+            return check;
+        }
+        if (newSize > m_limits.maxBytes || m_sequence == UINT64_MAX) {
+            return Bad(ErrorCode::OutOfCapacity, "reload limits");
+        }
+        Table& table = *m_storage;
+        Slot& slot = table.At(index);
+        if (!slot.live) {
+            return Bad(ErrorCode::InvalidState, "asset not live");
+        }
+        if (slot.loading || slot.completing || slot.reloading || slot.reloadCompleting) {
+            return Bad(ErrorCode::InvalidState, "asset busy");
+        }
+        baseVersion = slot.published.version;
+        const AssetVersion highWater =
+            slot.published.version > slot.expected.version ? slot.published.version : slot.expected.version;
+        if (nextVersion == 0u) {
+            if (highWater == UINT64_MAX) {
+                return Bad(ErrorCode::OutOfCapacity, "version exhausted");
+            }
+            targetVersion = highWater + 1u;
+        } else {
+            if (nextVersion <= highWater) {
+                return Bad(ErrorCode::StaleLease, "reload version regressed");
+            }
+            targetVersion = nextVersion;
+        }
+        if (newSize > m_limits.pendingBytes - m_pending) {
+            return Bad(ErrorCode::OutOfCapacity, "staging budget exceeded");
+        }
+        if (m_limits.totalBudgetBytes > 0u) {
+            const uint64_t retiredNow = table.retiredBytes->load(std::memory_order_relaxed);
+            const uint64_t currentUsed = table.totalResidentBytes + retiredNow + m_pending;
+            if (currentUsed > m_limits.totalBudgetBytes ||
+                uint64_t(newSize) > m_limits.totalBudgetBytes - currentUsed) {
+                return Bad(ErrorCode::OutOfCapacity, "residency budget exceeded");
+            }
+        }
+        if (slot.tier == AssetResidencyTier::Pinned) {
+            const uint32_t desiredPin = slot.published.size > newSize ? slot.published.size : newSize;
+            const auto pinErr = TryReservePinnedCharge(table, slot, desiredPin);
+            if (!pinErr.IsOk()) {
+                return pinErr;
+            }
+        }
+        m_pending += newSize;
+        reloadTicket = {m_domain, slot.request.key, targetVersion, ++m_sequence, index, generation};
+        slot.reloading = true;
+        slot.reloadCompleting = true;
+        slot.reloadTicket = reloadTicket;
+        slot.reloadExpected = {targetVersion, newSize, 0u};
+    }
+
+    // Validate, hash, and copy staged reload bytes strictly outside m_lock.
+    ErrorCode code = ErrorCode::Ok;
+    uint64_t digest = 0u;
+    Shared<ReadLease::Payload> staged;
+    const bool contentValid = m_validator.validate
+                                  ? m_validator.validate(m_validator.context, type, bytes, m_limits.maxDimension)
+                                  : DefaultValidateContent(type, bytes, m_limits.maxDimension);
+    if (!contentValid) {
+        code = ErrorCode::IncompatibleContent;
+    } else {
+        digest = Fnv1a64(bytes.Data(), bytes.Size());
+        staged = MakeShared<ReadLease::Payload>(m_allocator, m_allocator, reloadTicket);
+        if (!staged || !staged->CopyBytes(bytes)) {
+            staged = {};
+            code = ErrorCode::OutOfMemory;
+        }
+    }
+
+    {
+        Guard guard(m_lock);
+        Table& table = *m_storage;
+        Slot& slot = table.At(index);
+        if (code != ErrorCode::Ok) {
+            m_pending -= newSize;
+            slot.reloading = false;
+            slot.reloadCompleting = false;
+            slot.reloadTicket = {};
+            slot.reloadExpected = {};
+            SyncSlotPinnedCharge(table, slot);
+            return Bad(code, "reload staging rejected");
+        }
+        slot.reloadCompleting = false;
+        slot.reloadExpected.digest = digest;
+        slot.reloadCandidate = std::move(staged);
+        SyncSlotPinnedCharge(table, slot);
+    }
+    return ReloadTransaction{reloadTicket, baseVersion, targetVersion, newSize};
+}
+
+Result<ReloadTransaction> AssetManager::BeginAssetReload(AssetKey key, Span<const uint8_t> bytes,
+                                                         AssetVersion nextVersion) {
+    uint32_t index = UINT32_MAX;
+    uint32_t generation = 0u;
+    {
+        Guard guard(m_lock);
+        if (!m_storage || !key.guid || key.type > AssetType::UIStyle) {
+            return Bad(ErrorCode::InvalidHandle, "unknown asset key");
+        }
+        const auto* found = m_storage->lookup.Find({key.guid, key.variant});
+        if (!found) {
+            return Bad(ErrorCode::InvalidHandle, "unknown asset key");
+        }
+        const Slot& slot = m_storage->At(*found);
+        if (slot.request.key.type != key.type) {
+            return Bad(ErrorCode::IncompatibleContent, "wrong asset type");
+        }
+        index = *found;
+        generation = slot.request.generation;
+    }
+    return BeginReloadSlot(index, generation, key.type, bytes, nextVersion);
+}
+
+Result<AssetVersion> AssetManager::CommitAssetReload(const ReloadTransaction& tx) {
+    Shared<ReadLease::Payload> retiredLive;
+    AssetVersion committedVersion = 0u;
+    {
+        Guard guard(m_lock);
+        if (!m_storage || !tx.IsValid() || tx.ticket.index >= m_storage->count) {
+            return Bad(ErrorCode::StaleLease, "stale reload transaction");
+        }
+        Table& table = *m_storage;
+        Slot& slot = table.At(tx.ticket.index);
+        if (!slot.reloading || slot.reloadCompleting || !slot.reloadCandidate || !slot.live ||
+            slot.request.generation != tx.ticket.generation || slot.reloadTicket != tx.ticket ||
+            slot.published.version != tx.baseVersion) {
+            return Bad(ErrorCode::StaleLease, "stale reload transaction");
+        }
+        retiredLive = std::move(slot.live);
+        const uint32_t oldSize = slot.published.size;
+        if (retiredLive && retiredLive.UseCount() > 1) {
+            auto& charge = retiredLive->retired;
+            charge.size = oldSize;
+            charge.counter = table.retiredBytes;
+            charge.counter->fetch_add(charge.size, std::memory_order_relaxed);
+        }
+        const uint32_t newSize = slot.reloadExpected.size;
+        slot.live = std::move(slot.reloadCandidate);
+        m_pending -= newSize;
+        RecordPublishStats(table, slot.request.key.type, true, oldSize, newSize);
+        slot.published = slot.reloadExpected;
+        if (slot.reloadExpected.version > slot.expected.version) {
+            slot.expected = slot.reloadExpected;
+        }
+        slot.request.version = slot.published.version;
+        slot.request.sequence = slot.reloadTicket.sequence;
+        slot.reloading = false;
+        slot.reloadCompleting = false;
+        slot.reloadTicket = {};
+        slot.reloadExpected = {};
+        slot.error = ErrorCode::Ok;
+        SyncSlotPinnedCharge(table, slot);
+        Touch(table, tx.ticket.index);
+        committedVersion = slot.published.version;
+    }
+    // Destroy replaced live payload strictly outside m_lock.
+    retiredLive = {};
+    return committedVersion;
+}
+
+Result<void> AssetManager::RollbackAssetReload(const ReloadTransaction& tx) {
+    PendingRelease retiredCandidate{*this};
+    {
+        Guard guard(m_lock);
+        if (!m_storage || !tx.IsValid() || tx.ticket.index >= m_storage->count) {
+            return Bad(ErrorCode::StaleLease, "stale reload transaction");
+        }
+        Table& table = *m_storage;
+        Slot& slot = table.At(tx.ticket.index);
+        if (!slot.reloading || slot.reloadCompleting || !slot.reloadCandidate ||
+            slot.request.generation != tx.ticket.generation || slot.reloadTicket != tx.ticket) {
+            return Bad(ErrorCode::StaleLease, "stale reload transaction");
+        }
+        retiredCandidate.payload = std::move(slot.reloadCandidate);
+        slot.reloading = false;
+        slot.reloadCompleting = false;
+        slot.reloadTicket = {};
+        slot.reloadExpected = {};
+        SyncSlotPinnedCharge(table, slot);
+    }
+    return {};
 }
 
 bool AssetManager::IsCurrent(LoadTicket t) {
@@ -842,15 +1235,16 @@ void AssetManager::LruUnlink(Table& table, uint32_t index) {
     if (!slot.inLru) {
         return;
     }
+    const uint32_t tier = slot.lruTier < kTierCount ? uint32_t(slot.lruTier) : 0u;
     if (slot.lruPrev != kCapacity) {
         table.At(slot.lruPrev).lruNext = slot.lruNext;
     } else {
-        table.lruHead = slot.lruNext;
+        table.lruHead[tier] = slot.lruNext;
     }
     if (slot.lruNext != kCapacity) {
         table.At(slot.lruNext).lruPrev = slot.lruPrev;
     } else {
-        table.lruTail = slot.lruPrev;
+        table.lruTail[tier] = slot.lruPrev;
     }
     slot.lruPrev = kCapacity;
     slot.lruNext = kCapacity;
@@ -859,20 +1253,23 @@ void AssetManager::LruUnlink(Table& table, uint32_t index) {
 
 void AssetManager::Touch(Table& table, uint32_t index) {
     Slot& slot = table.At(index);
+    const uint32_t targetTier =
+        static_cast<uint32_t>(slot.tier) < kTierCount ? static_cast<uint32_t>(slot.tier) : 0u;
     if (slot.inLru) {
-        if (table.lruTail == index) {
+        if (slot.lruTier == targetTier && table.lruTail[targetTier] == index) {
             return;
         }
         LruUnlink(table, index);
     }
-    slot.lruPrev = table.lruTail;
+    slot.lruPrev = table.lruTail[targetTier];
     slot.lruNext = kCapacity;
-    if (table.lruTail != kCapacity) {
-        table.At(table.lruTail).lruNext = index;
+    if (table.lruTail[targetTier] != kCapacity) {
+        table.At(table.lruTail[targetTier]).lruNext = index;
     } else {
-        table.lruHead = index;
+        table.lruHead[targetTier] = index;
     }
-    table.lruTail = index;
+    table.lruTail[targetTier] = index;
+    slot.lruTier = static_cast<uint8_t>(targetTier);
     slot.inLru = true;
 }
 
@@ -904,22 +1301,87 @@ AssetManager::MemoryBreakdown AssetManager::InspectMemory() {
             report.pageTableBytes += sizeof(Page);
         }
     }
-    uint32_t cursor = table.lruHead;
-    while (cursor != kCapacity) {
-        const Slot& slot = table.At(cursor);
-        ++report.activeSlots;
-        const uint64_t liveBytes = slot.live ? uint64_t(slot.published.size) : 0u;
-        if (slot.loading) {
-            ++report.loadingSlots;
-            report.loadingLiveBytes += liveBytes;
-        } else if (IsSlotPinned(slot)) {
-            ++report.pinnedSlots;
-            report.leasedPinnedBytes += liveBytes;
-        } else {
-            ++report.evictableSlots;
-            report.evictableBytes += liveBytes;
+    for (uint32_t tier = 0u; tier < kTierCount; ++tier) {
+        uint32_t cursor = table.lruHead[tier];
+        while (cursor != kCapacity) {
+            const Slot& slot = table.At(cursor);
+            ++report.activeSlots;
+            const uint64_t liveBytes = slot.live ? uint64_t(slot.published.size) : 0u;
+            if (slot.tier == AssetResidencyTier::Pinned) {
+                ++report.tierPinnedSlots;
+                report.tierPinnedBytes += liveBytes;
+            } else if (slot.tier == AssetResidencyTier::HighPriority) {
+                ++report.highPrioritySlots;
+                report.highPriorityBytes += liveBytes;
+            }
+            if (slot.loading || slot.reloading) {
+                ++report.loadingSlots;
+                report.loadingLiveBytes += liveBytes;
+            } else if (IsSlotPinned(slot)) {
+                ++report.pinnedSlots;
+                report.leasedPinnedBytes += liveBytes;
+            } else {
+                ++report.evictableSlots;
+                report.evictableBytes += liveBytes;
+            }
+            cursor = slot.lruNext;
         }
-        cursor = slot.lruNext;
+    }
+    return report;
+}
+
+AssetManager::ResidencyBreakdown AssetManager::QueryResidencyBreakdown() {
+    Guard guard(m_lock);
+    ResidencyBreakdown report{};
+    for (uint32_t i = 0u; i < kAssetTypeCount; ++i) {
+        report.categories[i].type = static_cast<AssetType>(i);
+    }
+    report.totalBudgetBytes = m_limits.totalBudgetBytes;
+    report.maxPinnedBytes = m_limits.maxPinnedBytes;
+    if (!m_storage) {
+        return report;
+    }
+    Table& table = *m_storage;
+    report.pendingStagingBytes = m_pending;
+    report.retiredLeaseBytes = table.retiredBytes->load(std::memory_order_relaxed);
+    report.totalPeakBytes = table.totalPeakBytes;
+    for (uint32_t i = 0u; i < kAssetTypeCount; ++i) {
+        auto& dst = report.categories[i];
+        const auto& src = table.categoryStats[i];
+        dst.liveCount = src.liveCount;
+        dst.residentBytes = src.residentBytes;
+        dst.peakBytes = src.peakBytes;
+        dst.evictionCount = src.evictionCount;
+        dst.evictedBytes = src.evictedBytes;
+        report.totalLiveCount += src.liveCount;
+        report.totalResidentBytes += src.residentBytes;
+        report.totalEvictionCount += src.evictionCount;
+        report.totalEvictedBytes += src.evictedBytes;
+    }
+    for (uint32_t tier = 0u; tier < kTierCount; ++tier) {
+        uint32_t cursor = table.lruHead[tier];
+        while (cursor != kCapacity) {
+            const Slot& slot = table.At(cursor);
+            if (slot.live) {
+                const uint32_t typeIdx = static_cast<uint32_t>(slot.request.key.type);
+                if (typeIdx < kAssetTypeCount) {
+                    auto& cat = report.categories[typeIdx];
+                    const uint64_t liveBytes = uint64_t(slot.published.size);
+                    if (IsSlotPinned(slot)) {
+                        cat.pinnedBytes += liveBytes;
+                        report.totalPinnedBytes += liveBytes;
+                    }
+                    if (slot.tier == AssetResidencyTier::Pinned) {
+                        cat.tierPinnedBytes += liveBytes;
+                        report.totalTierPinnedBytes += liveBytes;
+                    } else if (slot.tier == AssetResidencyTier::HighPriority) {
+                        cat.highPriorityBytes += liveBytes;
+                        report.totalHighPriorityBytes += liveBytes;
+                    }
+                }
+            }
+            cursor = slot.lruNext;
+        }
     }
     return report;
 }
@@ -941,48 +1403,84 @@ uint64_t AssetManager::Reclaim(uint64_t target) {
         uint64_t evicted = 0;
         uint64_t skippedLoading = 0;
         uint64_t skippedPinned = 0;
-        const uint64_t passes = (target > 0 && table.lruHead != kCapacity) ? 1u : 0u;
-        uint32_t cursor = table.lruHead;
-        while (freed < target && cursor != kCapacity) {
-            ++visited;
-            Slot& slot = table.At(cursor);
-            const uint32_t next = slot.lruNext;
-            if (!slot.request.generation) {
+        const bool hasAnyActive =
+            table.lruHead[0] != kCapacity || table.lruHead[1] != kCapacity || table.lruHead[2] != kCapacity;
+        const uint64_t passes = (target > 0 && hasAnyActive) ? 1u : 0u;
+        bool removeFailed = false;
+        // Evict Tier 0 (Evictable) first in LRU order, then Tier 1 (HighPriority) only if needed.
+        for (uint32_t tier = 0u; tier < 2u && freed < target && !removeFailed; ++tier) {
+            uint32_t cursor = table.lruHead[tier];
+            while (freed < target && cursor != kCapacity) {
+                ++visited;
+                Slot& slot = table.At(cursor);
+                const uint32_t next = slot.lruNext;
+                if (!slot.request.generation) {
+                    cursor = next;
+                    continue;
+                }
+                if (slot.loading || slot.reloading) {
+                    ++skippedLoading;
+                    cursor = next;
+                    continue;
+                }
+                if (IsSlotPinned(slot)) {
+                    ++skippedPinned;
+                    cursor = next;
+                    continue;
+                }
+                const auto key = slot.request.key;
+                const uint32_t index = slot.request.index;
+                if (!table.lookup.TryRemove({key.guid, key.variant})) {
+                    removeFailed = true;
+                    break;
+                }
+                LruUnlink(table, index);
+                ReleaseReaderSet(slot.readerSet);
+                const bool hadLive = bool(slot.live);
+                const uint32_t liveSize = hadLive ? slot.published.size : 0u;
+                freed += liveSize;
+                ++evicted;
+                const uint32_t typeIdx = static_cast<uint32_t>(key.type);
+                if (typeIdx < kAssetTypeCount) {
+                    auto& cat = table.categoryStats[typeIdx];
+                    if (hadLive) {
+                        --cat.liveCount;
+                        cat.residentBytes -= uint64_t(liveSize);
+                        table.totalResidentBytes -= uint64_t(liveSize);
+                    }
+                    ++cat.evictionCount;
+                    cat.evictedBytes += uint64_t(liveSize);
+                }
+                // Defer payload destruction outside m_lock via intrusive list (zero heap alloc, O(1) stack).
+                if (slot.live) {
+                    Shared<ReadLease::Payload> livePayload = std::move(slot.live);
+                    livePayload->nextRetired = std::move(retiredHead);
+                    retiredHead = std::move(livePayload);
+                }
+                if (slot.pin && retiredPinCount < kPinBatchCap) {
+                    retiredPins[retiredPinCount++] = std::move(slot.pin);
+                }
+                slot = Slot{};
+                slot.nextFree = table.firstFree;
+                table.firstFree = index;
                 cursor = next;
-                continue;
             }
-            if (slot.loading) {
-                ++skippedLoading;
-                cursor = next;
-                continue;
+        }
+        // Tier 2 (Pinned) is never evicted; account skipped slots if target was not yet satisfied.
+        if (freed < target && !removeFailed) {
+            uint32_t cursor = table.lruHead[2];
+            while (cursor != kCapacity) {
+                ++visited;
+                const Slot& slot = table.At(cursor);
+                if (slot.request.generation) {
+                    if (slot.loading || slot.reloading) {
+                        ++skippedLoading;
+                    } else {
+                        ++skippedPinned;
+                    }
+                }
+                cursor = slot.lruNext;
             }
-            if (IsSlotPinned(slot)) {
-                ++skippedPinned;
-                cursor = next;
-                continue;
-            }
-            const auto key = slot.request.key;
-            const uint32_t index = slot.request.index;
-            if (!table.lookup.TryRemove({key.guid, key.variant})) {
-                break;
-            }
-            LruUnlink(table, index);
-            ReleaseReaderSet(slot.readerSet);
-            freed += slot.published.size;
-            ++evicted;
-            // Defer payload destruction outside m_lock via intrusive list (zero heap alloc, O(1) stack).
-            if (slot.live) {
-                Shared<ReadLease::Payload> livePayload = std::move(slot.live);
-                livePayload->nextRetired = std::move(retiredHead);
-                retiredHead = std::move(livePayload);
-            }
-            if (slot.pin && retiredPinCount < kPinBatchCap) {
-                retiredPins[retiredPinCount++] = std::move(slot.pin);
-            }
-            slot = Slot{};
-            slot.nextFree = table.firstFree;
-            table.firstFree = index;
-            cursor = next;
         }
         const uint64_t shortfall = (target == UINT64_MAX || freed >= target) ? 0u : (target - freed);
         m_lastReclaim = {passes, visited, evicted, freed, target, shortfall, skippedLoading, skippedPinned};

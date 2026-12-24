@@ -1670,6 +1670,425 @@ void Capacity(AllocatorContext a) {
                runtime.AtomicCommit() && retry.visited == 65);
     NOVA_CHECK(runtime.Complete(previous, Bytes(kA)).Code() == ErrorCode::StaleLease);
 }
+void ResidencyTiers(AllocatorContext a) {
+    // 1) Tier priority eviction order (Evictable -> HighPriority -> Pinned never evicted)
+    //    plus handle/key overloads and validation errors.
+    {
+        BudgetAllocator alloc(a);
+        Limits limits{};
+        limits.totalBudgetBytes = 256;
+        limits.maxPinnedBytes = 128;
+        AssetManager mgr(MakeAllocatorContext(alloc), {9, 30, 31}, {}, limits);
+
+        const auto hudRml = TextBytes("<rml><body>HUD</body></rml>");    // 27 B
+        const auto hudCss = TextBytes("body { width: 100%; }");          // 21 B
+        const auto fontBytes = []() {
+            static constexpr uint8_t kFont[16] = {0x00, 0x01, 0x00, 0x00, 0, 1, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4};
+            return Span<const uint8_t>{kFont, sizeof(kFont)};
+        }(); // 16 B
+
+        const AssetKey kHud{9001, AssetType::UIDocument};
+        const AssetKey kCss{9002, AssetType::UIStyle};
+        const AssetKey kFont{9003, AssetType::Blob};
+        const AssetKey kHubTex{9004, AssetType::Texture};
+        const AssetKey kLvlTex1{9005, AssetType::Texture};
+        const AssetKey kLvlTex2{9006, AssetType::Texture};
+
+        auto rHud = NOVA_GET(mgr.Load<UIDocument>(kHud, Spec(1, hudRml)));
+        Publish(mgr, rHud.subscription.ticket, hudRml);
+        auto rCss = NOVA_GET(mgr.Load<UIStyle>(kCss, Spec(1, hudCss)));
+        Publish(mgr, rCss.subscription.ticket, hudCss);
+        auto rFont = NOVA_GET(mgr.Load<Blob>(kFont, Spec(1, fontBytes)));
+        Publish(mgr, rFont.subscription.ticket, fontBytes);
+        auto rHub = NOVA_GET(mgr.Load<Texture>(kHubTex, Spec(1, Bytes(kPixels))));
+        Publish(mgr, rHub.subscription.ticket, Bytes(kPixels));
+        auto rLvl1 = NOVA_GET(mgr.Load<Texture>(kLvlTex1, Spec(1, Bytes(kPixels))));
+        Publish(mgr, rLvl1.subscription.ticket, Bytes(kPixels));
+        auto rLvl2 = NOVA_GET(mgr.Load<Texture>(kLvlTex2, Spec(1, Bytes(kPixels))));
+        Publish(mgr, rLvl2.subscription.ticket, Bytes(kPixels));
+
+        // Default tier is Evictable; invalid enum/handle/type rejected fail-closed.
+        NOVA_CHECK(NOVA_GET(mgr.GetAssetResidencyTier(rHud.handle)) == AssetResidencyTier::Evictable);
+        NOVA_CHECK(NOVA_GET(mgr.GetAssetResidencyTier(kHud)) == AssetResidencyTier::Evictable);
+        NOVA_CHECK(mgr.SetAssetResidencyTier(rHud.handle, static_cast<AssetResidencyTier>(9)).Code() ==
+                   ErrorCode::InvalidArgument);
+        NOVA_CHECK(mgr.SetAssetResidencyTier(AssetHandle<UIDocument>{999, 1}, AssetResidencyTier::Pinned).Code() ==
+                   ErrorCode::InvalidHandle);
+        NOVA_CHECK(mgr.SetAssetResidencyTier(AssetKey{9001, AssetType::Blob}, AssetResidencyTier::Pinned).Code() ==
+                   ErrorCode::IncompatibleContent);
+
+        // Pin core HUD + CSS + font (27 + 21 + 16 = 64 B <= 128 B maxPinnedBytes).
+        NOVA_CHECK(mgr.SetAssetResidencyTier(rHud.handle, AssetResidencyTier::Pinned));
+        NOVA_CHECK(mgr.SetAssetResidencyTier(kCss, AssetResidencyTier::Pinned));
+        NOVA_CHECK(mgr.SetAssetResidencyTier(rFont.handle, AssetResidencyTier::Pinned));
+        // Idempotent re-pin must not double charge.
+        NOVA_CHECK(mgr.SetAssetResidencyTier(rHud.handle, AssetResidencyTier::Pinned));
+        NOVA_CHECK(mgr.SetAssetResidencyTier(rHub.handle, AssetResidencyTier::HighPriority));
+        NOVA_CHECK(NOVA_GET(mgr.GetAssetResidencyTier(rHud.handle)) == AssetResidencyTier::Pinned);
+        NOVA_CHECK(NOVA_GET(mgr.GetAssetResidencyTier(kHubTex)) == AssetResidencyTier::HighPriority);
+
+        // Moderate level-load spike: Reclaim(24) evicts ONLY oldest Evictable (rLvl1), keeping HighPriority & Pinned.
+        NOVA_CHECK(mgr.Reclaim(sizeof(kPixels)) == sizeof(kPixels));
+        NOVA_CHECK(!mgr.Acquire(rLvl1.handle));
+        NOVA_CHECK(mgr.Acquire(rLvl2.handle) && mgr.Acquire(rHub.handle) && mgr.Acquire(rHud.handle) &&
+                   mgr.Acquire(rCss.handle) && mgr.Acquire(rFont.handle));
+
+        // Stronger pressure: Reclaim(48) evicts remaining Evictable (rLvl2) FIRST, then HighPriority (rHub).
+        NOVA_CHECK(mgr.Reclaim(sizeof(kPixels) * 2u) == sizeof(kPixels) * 2u);
+        NOVA_CHECK(!mgr.Acquire(rLvl2.handle) && !mgr.Acquire(rHub.handle));
+        // Pinned assets survive even Reclaim(UINT64_MAX) and report exact skippedPinned / shortfall.
+        NOVA_CHECK(mgr.Reclaim(UINT64_MAX) == 0u);
+        const auto pinSkip = mgr.LastReclaimStats();
+        NOVA_CHECK(pinSkip.passes == 1u && pinSkip.evicted == 0u && pinSkip.skippedPinned == 3u);
+        NOVA_CHECK(mgr.Reclaim(100u) == 0u && mgr.LastReclaimStats().shortfallBytes == 100u);
+        NOVA_CHECK(mgr.Acquire(rHud.handle) && mgr.Acquire(rCss.handle) && mgr.Acquire(rFont.handle));
+
+        // Demoting a Pinned asset makes it reclaimable cleanly.
+        NOVA_CHECK(mgr.SetAssetResidencyTier(rFont.handle, AssetResidencyTier::Evictable));
+        NOVA_CHECK(mgr.Reclaim(UINT64_MAX) == fontBytes.Size());
+        NOVA_CHECK(!mgr.Acquire(rFont.handle) && mgr.Acquire(rHud.handle) && mgr.Acquire(rCss.handle));
+
+        // Cannot pin a failed (non-live, non-loading) slot.
+        auto rFail = NOVA_GET(mgr.Load<Blob>({9010, AssetType::Blob}, Data(1)));
+        NOVA_CHECK(mgr.Fail(rFail.subscription.ticket, ErrorCode::IOError));
+        NOVA_CHECK(mgr.SetAssetResidencyTier(rFail.handle, AssetResidencyTier::Pinned).Code() ==
+                   ErrorCode::InvalidState);
+    }
+
+    // 2) Over-budget pin rejection & totalBudgetBytes enforcement (fail-closed, 0 B overshoot, 0 allocs).
+    {
+        BudgetAllocator alloc(a);
+        Limits limits{};
+        limits.totalBudgetBytes = 80;
+        limits.maxPinnedBytes = 40;
+        limits.pendingBytes = 80;
+        AssetManager mgr(MakeAllocatorContext(alloc), {9, 30, 32}, {}, limits);
+
+        uint8_t b30[30] = {'N', 'B', 'L', '1', 1};
+        uint8_t b20[20] = {'N', 'B', 'L', '1', 2};
+        uint8_t b50[50] = {'N', 'B', 'L', '1', 3};
+
+        auto h1 = NOVA_GET(mgr.Load<Blob>({9101, AssetType::Blob}, Spec(1, Bytes(b30))));
+        Publish(mgr, h1.subscription.ticket, Bytes(b30));
+        auto h2 = NOVA_GET(mgr.Load<Blob>({9102, AssetType::Blob}, Spec(1, Bytes(b20))));
+        Publish(mgr, h2.subscription.ticket, Bytes(b20));
+        auto h3 = NOVA_GET(mgr.Load<Blob>({9103, AssetType::Blob}, Spec(1, Bytes(b30))));
+        Publish(mgr, h3.subscription.ticket, Bytes(b30));
+        // Resident = 30 + 20 + 30 = 80 B (exact totalBudgetBytes).
+
+        // Pin h1 (30 B <= 40 B maxPinnedBytes) succeeds.
+        NOVA_CHECK(mgr.SetAssetResidencyTier(h1.handle, AssetResidencyTier::Pinned));
+        // Attempting to pin h2 (30 + 20 = 50 > 40 B) MUST fail-closed with OutOfCapacity and ZERO allocs.
+        const uint64_t callsBeforePinFail = alloc.allocCalls.load();
+        NOVA_CHECK(mgr.SetAssetResidencyTier(h2.handle, AssetResidencyTier::Pinned).Code() ==
+                   ErrorCode::OutOfCapacity);
+        NOVA_CHECK(alloc.allocCalls.load() == callsBeforePinFail);
+        NOVA_CHECK(NOVA_GET(mgr.GetAssetResidencyTier(h2.handle)) == AssetResidencyTier::Evictable);
+
+        // Attempting to reload pinned h1 to 50 B (> 40 B maxPinnedBytes) fails closed BEFORE mutating expected!
+        NOVA_CHECK(mgr.Load<Blob>({9101, AssetType::Blob}, Spec(2, Bytes(b50))).Code() == ErrorCode::OutOfCapacity);
+        NOVA_CHECK(NOVA_GET(mgr.Inspect(h1.handle)).published == 1u);
+        // Because expected was NOT bumped to v2 on rejected reload, a 30 B v2 reload is still accepted!
+        // First verify totalBudgetBytes blocks Complete() with 0 allocs when resident is already 80/80.
+        auto h4 = NOVA_GET(mgr.Load<Blob>({9104, AssetType::Blob}, Spec(1, Bytes(b20))));
+        const uint64_t callsBeforeBudgetFail = alloc.allocCalls.load();
+        NOVA_CHECK(mgr.Complete(h4.subscription.ticket, Bytes(b20)).Code() == ErrorCode::OutOfCapacity);
+        NOVA_CHECK(alloc.allocCalls.load() == callsBeforeBudgetFail && mgr.PendingBytes() == 0u);
+
+        // Evict 20 B of Evictable level assets (h2); Pinned h1 stays intact; now h4 fits with 0 B overshoot!
+        NOVA_CHECK(mgr.Reclaim(20u) == 20u);
+        NOVA_CHECK(mgr.Acquire(h1.handle) && !mgr.Acquire(h2.handle));
+        auto h4Retry = NOVA_GET(mgr.Load<Blob>({9104, AssetType::Blob}, Spec(1, Bytes(b20))));
+        Publish(mgr, h4Retry.subscription.ticket, Bytes(b20));
+        NOVA_CHECK(mgr.QueryResidencyBreakdown().totalResidentBytes == 80u);
+
+        // Demote h1 (30 B) -> now h3 (30 B) can be pinned!
+        NOVA_CHECK(mgr.SetAssetResidencyTier(h1.handle, AssetResidencyTier::Evictable));
+        NOVA_CHECK(mgr.SetAssetResidencyTier(h3.handle, AssetResidencyTier::Pinned));
+        NOVA_CHECK(mgr.Reclaim(UINT64_MAX) == 50u); // h1 (30) + h4Retry (20) evicted; h3 (30) pinned!
+        NOVA_CHECK(mgr.Acquire(h3.handle) && !mgr.Acquire(h1.handle) && !mgr.Acquire(h4Retry.handle));
+    }
+
+    // 3) When maxPinnedBytes == 0 and totalBudgetBytes > 0, pinned tier is bounded by totalBudgetBytes.
+    {
+        Limits limits{};
+        limits.totalBudgetBytes = 40;
+        limits.maxPinnedBytes = 0;
+        AssetManager mgr(a, {9, 30, 33}, {}, limits);
+        uint8_t b30[30] = {'N', 'B', 'L', '1', 9};
+        auto h1 = NOVA_GET(mgr.Load<Blob>({9201, AssetType::Blob}, Spec(1, Bytes(b30))));
+        Publish(mgr, h1.subscription.ticket, Bytes(b30));
+        NOVA_CHECK(mgr.SetAssetResidencyTier(h1.handle, AssetResidencyTier::Pinned));
+        auto h2Loading = NOVA_GET(mgr.Load<Blob>({9202, AssetType::Blob}, Spec(1, Bytes(b30))));
+        // Pinning loading h2 would commit 30 + 30 = 60 > 40 totalBudgetBytes -> fail-closed!
+        NOVA_CHECK(mgr.SetAssetResidencyTier(h2Loading.handle, AssetResidencyTier::Pinned).Code() ==
+                   ErrorCode::OutOfCapacity);
+        NOVA_CHECK(mgr.Cancel(h2Loading.subscription));
+    }
+    Pass("ASSET-06");
+}
+
+void TransactionalHotReload(AllocatorContext a) {
+    // 1) Happy-path Begin/Commit, active old-lease safety, retired bytes tracking, and Rollback.
+    {
+        BudgetAllocator alloc(a);
+        Limits limits{};
+        limits.totalBudgetBytes = 256;
+        limits.maxPinnedBytes = 64;
+        limits.pendingBytes = 128;
+        AssetManager mgr(MakeAllocatorContext(alloc), {9, 31, 41}, {}, limits);
+
+        const AssetKey key{9301, AssetType::Blob};
+        uint8_t v1Bytes[16] = {'N', 'B', 'L', '1', 0x11};
+        uint8_t v2Bytes[24] = {'N', 'B', 'L', '1', 0x22};
+        uint8_t v3Bytes[12] = {'N', 'B', 'L', '1', 0x33};
+        uint8_t badBytes[16] = {'B', 'A', 'D', '!', 0x44};
+        uint8_t bigBytes[80] = {'N', 'B', 'L', '1', 0x55};
+
+        auto req = NOVA_GET(mgr.Load<Blob>(key, Spec(1, Bytes(v1Bytes))));
+        Publish(mgr, req.subscription.ticket, Bytes(v1Bytes));
+        NOVA_CHECK(mgr.SetAssetResidencyTier(req.handle, AssetResidencyTier::Pinned));
+
+        // Acquire old v1 leases before hot-reload.
+        ReadLease oldLeaseA = NOVA_GET(mgr.Acquire(req.handle));
+        ReadLease oldLeaseB = oldLeaseA;
+        NOVA_CHECK(oldLeaseA.Ticket().version == 1u && oldLeaseA.Bytes()[4] == 0x11);
+
+        // Begin transactional reload to v2 (auto-version = 2).
+        const uint64_t baselineAlloc = alloc.activeBytes.load();
+        auto tx = NOVA_GET(mgr.BeginAssetReload(req.handle, Bytes(v2Bytes)));
+        NOVA_CHECK(tx.IsValid() && tx.baseVersion == 1u && tx.stagedVersion == 2u && tx.stagedBytes == sizeof(v2Bytes));
+        NOVA_CHECK(mgr.PendingBytes() == sizeof(v2Bytes));
+        // While uncommitted: Acquire still serves v1, Inspect shows published=1 & queued=true!
+        NOVA_CHECK(NOVA_GET(mgr.Acquire(req.handle)).Bytes()[4] == 0x11);
+        const auto preCommit = NOVA_GET(mgr.Inspect(req.handle));
+        NOVA_CHECK(preCommit.state == State::Loaded && preCommit.published == 1u && preCommit.queued);
+        // Concurrent BeginAssetReload or Load for new version is rejected while reload tx is open.
+        NOVA_CHECK(mgr.BeginAssetReload(req.handle, Bytes(v3Bytes)).Code() == ErrorCode::InvalidState);
+        NOVA_CHECK(mgr.Load<Blob>(key, Spec(3, Bytes(v3Bytes))).Code() == ErrorCode::InvalidState);
+        // Reclaim must NOT evict a reloading slot (even if demoted to Evictable).
+        NOVA_CHECK(mgr.SetAssetResidencyTier(req.handle, AssetResidencyTier::Evictable));
+        NOVA_CHECK(mgr.Reclaim(UINT64_MAX) == 0u && mgr.LastReclaimStats().skippedLoading == 1u);
+        NOVA_CHECK(mgr.SetAssetResidencyTier(req.handle, AssetResidencyTier::Pinned));
+
+        // Rollback frees staged bytes cleanly and leaves v1 live & untouched.
+        NOVA_CHECK(mgr.RollbackAssetReload(tx));
+        NOVA_CHECK(mgr.PendingBytes() == 0u && alloc.activeBytes.load() == baselineAlloc);
+        NOVA_CHECK(!NOVA_GET(mgr.Inspect(req.handle)).queued && NOVA_GET(mgr.Inspect(req.handle)).published == 1u);
+        // Second rollback or commit of rolled-back tx is rejected with StaleLease.
+        NOVA_CHECK(mgr.RollbackAssetReload(tx).Code() == ErrorCode::StaleLease);
+        NOVA_CHECK(mgr.CommitAssetReload(tx).Code() == ErrorCode::StaleLease);
+
+        // Retry BeginAssetReload (same v2!) and Commit atomically.
+        auto tx2 = NOVA_GET(mgr.BeginAssetReload(key, Bytes(v2Bytes)));
+        NOVA_CHECK(tx2.stagedVersion == 2u);
+        const AssetVersion committedVer = NOVA_GET(mgr.CommitAssetReload(tx2));
+        NOVA_CHECK(committedVer == 2u && mgr.PendingBytes() == 0u);
+        NOVA_CHECK(mgr.IsCurrent(tx2.ticket) && mgr.IsPublishedLive(tx2.ticket));
+        NOVA_CHECK(!mgr.IsCurrent(req.subscription.ticket) && !mgr.IsPublishedLive(req.subscription.ticket));
+        // Double commit or rollback-after-commit rejected.
+        NOVA_CHECK(mgr.CommitAssetReload(tx2).Code() == ErrorCode::StaleLease);
+        NOVA_CHECK(mgr.RollbackAssetReload(tx2).Code() == ErrorCode::StaleLease);
+
+        // New readers get v2; old v1 leases remain 100% valid until retired!
+        auto newLease = NOVA_GET(mgr.Acquire(req.handle));
+        NOVA_CHECK(newLease.Ticket().version == 2u && newLease.Bytes().Size() == sizeof(v2Bytes) &&
+                   newLease.Bytes()[4] == 0x22);
+        NOVA_CHECK(oldLeaseA.Ticket().version == 1u && oldLeaseA.Bytes().Size() == sizeof(v1Bytes) &&
+                   oldLeaseA.Bytes()[4] == 0x11);
+        NOVA_CHECK(mgr.InspectMemory().retiredLeaseBytes == sizeof(v1Bytes));
+        oldLeaseA = {};
+        NOVA_CHECK(mgr.InspectMemory().retiredLeaseBytes == sizeof(v1Bytes));
+        oldLeaseB = {};
+        NOVA_CHECK(mgr.InspectMemory().retiredLeaseBytes == 0u);
+        newLease = {};
+
+        // Validation failure leaves v2 completely untouched & PendingBytes == 0.
+        NOVA_CHECK(mgr.BeginAssetReload(req.handle, Bytes(badBytes)).Code() == ErrorCode::IncompatibleContent);
+        NOVA_CHECK(mgr.PendingBytes() == 0u && NOVA_GET(mgr.Inspect(req.handle)).published == 2u);
+        NOVA_CHECK(NOVA_GET(mgr.Acquire(req.handle)).Bytes()[4] == 0x22);
+
+        // Over-budget failure (exceeds maxPinnedBytes = 64) fails closed with 0 allocs & leaves v2 untouched.
+        const uint64_t callsBeforeBig = alloc.allocCalls.load();
+        NOVA_CHECK(mgr.BeginAssetReload(req.handle, Bytes(bigBytes)).Code() == ErrorCode::OutOfCapacity);
+        NOVA_CHECK(alloc.allocCalls.load() == callsBeforeBig && mgr.PendingBytes() == 0u);
+        NOVA_CHECK(NOVA_GET(mgr.Acquire(req.handle)).Bytes()[4] == 0x22);
+
+        // Shrinking reload (24 B -> 12 B) shrinks pinned charge honestly.
+        auto tx3 = NOVA_GET(mgr.BeginAssetReload(req.handle, Bytes(v3Bytes), 3u));
+        NOVA_CHECK(NOVA_GET(mgr.CommitAssetReload(tx3)) == 3u);
+        NOVA_CHECK(mgr.QueryResidencyBreakdown().Category(AssetType::Blob).tierPinnedBytes == sizeof(v3Bytes));
+
+        // High-water mark regression protection: failed async v5 load raises expected to 5,
+        // so explicit reload to v4 or v5 is rejected with StaleLease, and auto-version selects v6!
+        auto r5 = NOVA_GET(mgr.Load<Blob>(key, Spec(5, Bytes(v2Bytes))));
+        NOVA_CHECK(mgr.Fail(r5.subscription.ticket, ErrorCode::IOError));
+        NOVA_CHECK(mgr.BeginAssetReload(req.handle, Bytes(v2Bytes), 4u).Code() == ErrorCode::StaleLease);
+        NOVA_CHECK(mgr.BeginAssetReload(req.handle, Bytes(v2Bytes), 5u).Code() == ErrorCode::StaleLease);
+        auto tx6 = NOVA_GET(mgr.BeginAssetReload(req.handle, Bytes(v2Bytes)));
+        NOVA_CHECK(tx6.stagedVersion == 6u && tx6.baseVersion == 3u);
+        NOVA_CHECK(NOVA_GET(mgr.CommitAssetReload(tx6)) == 6u);
+        NOVA_CHECK(NOVA_GET(mgr.Inspect(req.handle)).published == 6u);
+    }
+
+    // 2) Coexistence totalBudgetBytes check + OOM failure + teardown with uncommitted reload = 0 leaks.
+    {
+        FaultAllocator fault(a);
+        Limits limits{};
+        limits.totalBudgetBytes = 40;
+        limits.pendingBytes = 40;
+        {
+            AssetManager mgr(MakeAllocatorContext(fault), {9, 31, 42}, {}, limits);
+            uint8_t b24[24] = {'N', 'B', 'L', '1', 1};
+            uint8_t b20[20] = {'N', 'B', 'L', '1', 2};
+            uint8_t b16[16] = {'N', 'B', 'L', '1', 3};
+
+            auto req = NOVA_GET(mgr.Load<Blob>({9310, AssetType::Blob}, Spec(1, Bytes(b24))));
+            Publish(mgr, req.subscription.ticket, Bytes(b24));
+            // Coexistence peak 24 + 20 = 44 > 40 totalBudgetBytes -> fail-closed!
+            NOVA_CHECK(mgr.BeginAssetReload(req.handle, Bytes(b20)).Code() == ErrorCode::OutOfCapacity);
+            NOVA_CHECK(mgr.PendingBytes() == 0u && NOVA_GET(mgr.Acquire(req.handle)).Bytes()[4] == 1);
+
+            // OOM during staged copy fails cleanly without corrupting live asset or pending bytes.
+            fault.failAfter = 0;
+            NOVA_CHECK(mgr.BeginAssetReload(req.handle, Bytes(b16)).Code() == ErrorCode::OutOfMemory);
+            fault.failAfter = UINT32_MAX;
+            NOVA_CHECK(mgr.PendingBytes() == 0u && NOVA_GET(mgr.Acquire(req.handle)).Bytes()[4] == 1);
+
+            // 24 + 16 = 40 <= 40 exact coexistence peak -> succeeds! Leave uncommitted on teardown -> 0 leaks!
+            auto openTx = NOVA_GET(mgr.BeginAssetReload(req.handle, Bytes(b16)));
+            NOVA_CHECK(openTx.IsValid() && mgr.PendingBytes() == sizeof(b16));
+        }
+    }
+    Pass("ASSET-07");
+}
+
+void CategoryResidencyBreakdown(AllocatorContext a) {
+    BudgetAllocator alloc(a);
+    Limits limits{};
+    limits.totalBudgetBytes = 4096;
+    limits.maxPinnedBytes = 1024;
+    AssetManager mgr(MakeAllocatorContext(alloc), {9, 32, 51}, {}, limits);
+
+    const auto sceneJson = TextBytes("{\"scene\":\"stage_1\",\"nodes\":8}");         // 30 B
+    const auto scriptDas = TextBytes("options gen2\ndef tick() { return; }\n");      // 35 B
+    const auto uiRml = TextBytes("<rml><body><div>Score</div></body></rml>");        // 39 B
+    const auto uiRcss = TextBytes("div { color: #ffffff; width: 64px; }");           // 36 B
+    uint8_t blobA[20] = {'N', 'B', 'L', '1', 1};                                     // 20 B
+    uint8_t blobB[40] = {'N', 'B', 'L', '1', 2};                                     // 40 B
+
+    auto hBlobA = NOVA_GET(mgr.Load<Blob>({9401, AssetType::Blob}, Spec(1, Bytes(blobA))));
+    Publish(mgr, hBlobA.subscription.ticket, Bytes(blobA));
+    auto hBlobB = NOVA_GET(mgr.Load<Blob>({9402, AssetType::Blob}, Spec(1, Bytes(blobB))));
+    Publish(mgr, hBlobB.subscription.ticket, Bytes(blobB));
+    auto hTex = NOVA_GET(mgr.Load<Texture>({9403, AssetType::Texture}, Spec(1, Bytes(kPixels))));
+    Publish(mgr, hTex.subscription.ticket, Bytes(kPixels));
+    auto hScene = NOVA_GET(mgr.Load<Scene>({9404, AssetType::Scene}, Spec(1, sceneJson)));
+    Publish(mgr, hScene.subscription.ticket, sceneJson);
+    auto hScript = NOVA_GET(mgr.Load<Script>({9405, AssetType::Script}, Spec(1, scriptDas)));
+    Publish(mgr, hScript.subscription.ticket, scriptDas);
+    auto hUiDoc = NOVA_GET(mgr.Load<UIDocument>({9406, AssetType::UIDocument}, Spec(1, uiRml)));
+    Publish(mgr, hUiDoc.subscription.ticket, uiRml);
+    auto hUiCss = NOVA_GET(mgr.Load<UIStyle>({9407, AssetType::UIStyle}, Spec(1, uiRcss)));
+    Publish(mgr, hUiCss.subscription.ticket, uiRcss);
+
+    NOVA_CHECK(mgr.SetAssetResidencyTier(hUiDoc.handle, AssetResidencyTier::Pinned));
+    NOVA_CHECK(mgr.SetAssetResidencyTier(hUiCss.handle, AssetResidencyTier::Pinned));
+    NOVA_CHECK(mgr.SetAssetResidencyTier(hScript.handle, AssetResidencyTier::HighPriority));
+    // Hold an active ReadLease on hBlobA (Evictable tier) so Blob pinnedBytes = 20, tierPinnedBytes = 0.
+    ReadLease blobLease = NOVA_GET(mgr.Acquire(hBlobA.handle));
+
+    // QueryResidencyBreakdown MUST perform ZERO heap allocations!
+    const uint64_t allocsBefore = alloc.allocCalls.load();
+    const auto b1 = mgr.QueryResidencyBreakdown();
+    NOVA_CHECK(alloc.allocCalls.load() == allocsBefore);
+
+    NOVA_CHECK(b1.totalBudgetBytes == 4096u && b1.maxPinnedBytes == 1024u);
+    NOVA_CHECK(b1.Category(AssetType::Blob).liveCount == 2u &&
+               b1.Category(AssetType::Blob).residentBytes == 60u &&
+               b1.Category(AssetType::Blob).peakBytes == 60u &&
+               b1.Category(AssetType::Blob).pinnedBytes == 20u &&
+               b1.Category(AssetType::Blob).tierPinnedBytes == 0u &&
+               b1.Category(AssetType::Blob).evictionCount == 0u);
+    NOVA_CHECK(b1.Category(AssetType::Texture).liveCount == 1u &&
+               b1.Category(AssetType::Texture).residentBytes == sizeof(kPixels) &&
+               b1.Category(AssetType::Texture).peakBytes == sizeof(kPixels) &&
+               b1.Category(AssetType::Texture).pinnedBytes == 0u);
+    NOVA_CHECK(b1.Category(AssetType::Scene).liveCount == 1u &&
+               b1.Category(AssetType::Scene).residentBytes == sceneJson.Size());
+    NOVA_CHECK(b1.Category(AssetType::Script).liveCount == 1u &&
+               b1.Category(AssetType::Script).residentBytes == scriptDas.Size() &&
+               b1.Category(AssetType::Script).highPriorityBytes == scriptDas.Size());
+    NOVA_CHECK(b1.Category(AssetType::UIDocument).liveCount == 1u &&
+               b1.Category(AssetType::UIDocument).residentBytes == uiRml.Size() &&
+               b1.Category(AssetType::UIDocument).pinnedBytes == uiRml.Size() &&
+               b1.Category(AssetType::UIDocument).tierPinnedBytes == uiRml.Size());
+    NOVA_CHECK(b1.Category(AssetType::UIStyle).liveCount == 1u &&
+               b1.Category(AssetType::UIStyle).residentBytes == uiRcss.Size() &&
+               b1.Category(AssetType::UIStyle).pinnedBytes == uiRcss.Size() &&
+               b1.Category(AssetType::UIStyle).tierPinnedBytes == uiRcss.Size());
+
+    const uint64_t expectedTotal = 60u + sizeof(kPixels) + sceneJson.Size() + scriptDas.Size() + uiRml.Size() +
+                                   uiRcss.Size();
+    NOVA_CHECK(b1.totalLiveCount == 7u && b1.totalResidentBytes == expectedTotal &&
+               b1.totalPeakBytes == expectedTotal &&
+               b1.totalPinnedBytes == 20u + uiRml.Size() + uiRcss.Size() &&
+               b1.totalTierPinnedBytes == uiRml.Size() + uiRcss.Size() &&
+               b1.totalHighPriorityBytes == scriptDas.Size() && b1.totalEvictionCount == 0u);
+
+    // Grow hUiDoc via hot-reload -> peak increases; then shrink -> resident drops while peak retains high-water!
+    const auto uiRmlBig = TextBytes("<rml><body><div>Score: 9999999999</div></body></rml>"); // 54 B
+    const auto uiRmlSmall = TextBytes("<rml></rml>");                                         // 11 B
+    auto txGrow = NOVA_GET(mgr.BeginAssetReload(hUiDoc.handle, uiRmlBig));
+    NOVA_CHECK(mgr.QueryResidencyBreakdown().pendingStagingBytes == uiRmlBig.Size());
+    NOVA_CHECK(NOVA_GET(mgr.CommitAssetReload(txGrow)) == 2u);
+    const auto bGrown = mgr.QueryResidencyBreakdown();
+    NOVA_CHECK(bGrown.Category(AssetType::UIDocument).residentBytes == uiRmlBig.Size() &&
+               bGrown.Category(AssetType::UIDocument).peakBytes == uiRmlBig.Size());
+    const uint64_t peakTotal = expectedTotal - uiRml.Size() + uiRmlBig.Size();
+    NOVA_CHECK(bGrown.totalPeakBytes == peakTotal);
+
+    auto txShrink = NOVA_GET(mgr.BeginAssetReload(hUiDoc.handle, uiRmlSmall));
+    NOVA_CHECK(NOVA_GET(mgr.CommitAssetReload(txShrink)) == 3u);
+    const auto bShrunk = mgr.QueryResidencyBreakdown();
+    NOVA_CHECK(bShrunk.Category(AssetType::UIDocument).residentBytes == uiRmlSmall.Size() &&
+               bShrunk.Category(AssetType::UIDocument).peakBytes == uiRmlBig.Size() &&
+               bShrunk.totalPeakBytes == peakTotal);
+
+    // Reclaim(UINT64_MAX): evicts BlobB (40 B), Texture (24 B), Scene (30 B), HighPriority Script (35 B).
+    // Preserves leased BlobA (20 B) and Pinned UIDocument + UIStyle!
+    const uint64_t expectedFreed = 40u + sizeof(kPixels) + sceneJson.Size() + scriptDas.Size();
+    NOVA_CHECK(mgr.Reclaim(UINT64_MAX) == expectedFreed);
+    const uint64_t allocsBeforeAfter = alloc.allocCalls.load();
+    const auto bEvicted = mgr.QueryResidencyBreakdown();
+    NOVA_CHECK(alloc.allocCalls.load() == allocsBeforeAfter);
+    NOVA_CHECK(bEvicted.Category(AssetType::Blob).liveCount == 1u &&
+               bEvicted.Category(AssetType::Blob).residentBytes == 20u &&
+               bEvicted.Category(AssetType::Blob).peakBytes == 60u &&
+               bEvicted.Category(AssetType::Blob).evictionCount == 1u &&
+               bEvicted.Category(AssetType::Blob).evictedBytes == 40u);
+    NOVA_CHECK(bEvicted.Category(AssetType::Texture).liveCount == 0u &&
+               bEvicted.Category(AssetType::Texture).residentBytes == 0u &&
+               bEvicted.Category(AssetType::Texture).peakBytes == sizeof(kPixels) &&
+               bEvicted.Category(AssetType::Texture).evictionCount == 1u);
+    NOVA_CHECK(bEvicted.Category(AssetType::Scene).liveCount == 0u &&
+               bEvicted.Category(AssetType::Scene).evictionCount == 1u);
+    NOVA_CHECK(bEvicted.Category(AssetType::Script).liveCount == 0u &&
+               bEvicted.Category(AssetType::Script).evictionCount == 1u);
+    NOVA_CHECK(bEvicted.Category(AssetType::UIDocument).liveCount == 1u &&
+               bEvicted.Category(AssetType::UIDocument).evictionCount == 0u);
+    NOVA_CHECK(bEvicted.Category(AssetType::UIStyle).liveCount == 1u &&
+               bEvicted.Category(AssetType::UIStyle).evictionCount == 0u);
+    NOVA_CHECK(bEvicted.totalLiveCount == 3u && bEvicted.totalEvictionCount == 4u &&
+               bEvicted.totalEvictedBytes == expectedFreed && bEvicted.totalPeakBytes == peakTotal);
+
+    blobLease = {};
+    // Invalid (null allocator) manager returns clean zeroed breakdown without crashing.
+    AssetManager invalid({}, {9, 32, 52});
+    const auto bInvalid = invalid.QueryResidencyBreakdown();
+    NOVA_CHECK(bInvalid.totalLiveCount == 0u && bInvalid.totalResidentBytes == 0u);
+    Pass("ASSET-08");
+}
 } // namespace
 int main() {
     HeapAllocator heap;
@@ -1685,8 +2104,11 @@ int main() {
     PageRecovery(a);
     BudgetReservation(a);
     Capacity(a);
+    ResidencyTiers(a);
+    TransactionalHotReload(a);
+    CategoryResidencyBreakdown(a);
     NOVA_CHECK(!heap.ActiveCount() && !heap.ActiveBytes() && !heap.InvalidDeallocationCount() &&
                !heap.CrossContextDeallocationCount());
     printf("NOVA_ASSET_TESTS groups=%u checks=%u leaks=0\n", groups, checks);
-    return groups == 12 ? 0 : 1;
+    return groups == 15 ? 0 : 1;
 }
