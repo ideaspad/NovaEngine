@@ -1,6 +1,6 @@
 # 核心引擎研发与派工台账
 
-**2026-12-24 · 起始基线 `ad91a17` / 当前核验基线 `69a394a` · 8 Done · 8 Blocked · 34 Planned（Round 1 经独立复核合入，Round 2 进行中）。** 本页接续 [Wave 11 交接](../docs/HANDOFF.md) 和 [运行链整改](maturity-work.md)。后续状态以各行登记为准。先把离线二维引擎的功能、基础设施和跨模块正确性做好，保留必要的性能、设备和异常验证。独立游戏、盲测、商业签名与渠道准备留给后续阶段，原验收责任和发布门禁不变。
+**2026-12-24 · 起始基线 `ad91a17` / 当前核验基线 `331a91f` · 15 Done · 17 Blocked · 18 Planned（Round 1+2 共 32 项经独立复核合入，Round 3 启动中）。** 本页接续 [Wave 11 交接](../docs/HANDOFF.md) 和 [运行链整改](maturity-work.md)。后续状态以各行登记为准。先把离线二维引擎的功能、基础设施和跨模块正确性做好，保留必要的性能、设备和异常验证。独立游戏、盲测、商业签名与渠道准备留给后续阶段，原验收责任和发布门禁不变。
 
 [按编号查验收](../docs/engineering/CORE_ACCEPTANCE.md) · [原 C 组任务](009-industrial/work.md) · [候选范围](coverage.md) · [协作规程](../docs/engineering/COLLABORATION.md) · [测试指南](../docs/engineering/TESTING.md) · [完成标准](../docs/engineering/DEFINITION_OF_DONE.md)
 
@@ -57,12 +57,12 @@ CORE 是本批子项编号。原编号列给出主责，跨领域改动仍须与
 | [CORE-01](../docs/engineering/CORE_ACCEPTANCE.md#core-01) 输入配置贯通 | C25-01 | 01,04 | — | `tools/project_builder/nova_builder/action_map.py` `engine/runtime_2d/input_system_2d.cpp` | Blocked | `7ec40b9c` / `CORE-01@bc8b5af`（源被 `high20-lead` `C14-1220-config`/`C14-1220-ui` Review 占） / [CORE-01](../reports/core/CORE-01.md)（`rev-core-p0` 复核） |
 | [CORE-02](../docs/engineering/CORE_ACCEPTANCE.md#core-02) 组合键与消费顺序 | C14-01 | 03,06 | — | `engine/input/input_router.cpp` | Blocked | `7ec40b9c` / `CORE-02@bc8b5af`（源被 `high20-lead` `C14-1220-ui` Review 占） / [CORE-02](../reports/core/CORE-02.md)（`rev-core-p0` 复核） |
 | [CORE-03](../docs/engineering/CORE_ACCEPTANCE.md#core-03) 纹理限制与预算 | C12-01 | 02,04 | — | `engine/asset/asset_manager.cpp` `engine/runtime_2d/runtime_project_textures.cpp` | Blocked | `7ec40b9c` / `CORE-03@bc8b5af`（源被 `high20-assets`/`high20-lead` Review 占） / [CORE-03](../reports/core/CORE-03.md)（`rev-core-p0` 复核） |
-| [CORE-04](../docs/engineering/CORE_ACCEPTANCE.md#core-04) 资源公开接口与热换 | C12-01 | 02,04 | 03 | `engine/runtime_2d/runtime_project_textures.cpp` `engine/asset/` | Planned | — / — / — |
+| [CORE-04](../docs/engineering/CORE_ACCEPTANCE.md#core-04) 资源公开接口与热换 | C12-01 | 02,04 | 03 | `engine/runtime_2d/runtime_project_textures.cpp` `engine/asset/` | Blocked | `7ec40b9c` / `CORE-04@f82b667`（`fc3d942` 运行时通过，12 公开头缺口被 `high20-lead`/`high20-assets` Review 占） / [CORE-04](../reports/core/CORE-04.md)（`rev-r2-core` 复核） |
 | [CORE-05](../docs/engineering/CORE_ACCEPTANCE.md#core-05) 脚本实体完整身份 | C20-01 | 01,06 | — | `engine/runtime_2d/script_bridge_das.cpp` `templates/web/runtime2d_nano_aot_module.das` | Blocked | `7ec40b9c` / `CORE-05@bc8b5af`（源被 `high20-lead` `C20-1220-*` Review 占） / [CORE-05](../reports/core/CORE-05.md)（`rev-core-p0` 复核） |
-| [CORE-06](../docs/engineering/CORE_ACCEPTANCE.md#core-06) 空间查询对等 | C06-01 | 01,06 | 05 | `engine/scene/world/world.cpp` `engine/runtime_2d/runtime_script_world.cpp` `templates/web/runtime2d_nano_aot_host.cpp.tmpl` | Planned | — / — / — |
+| [CORE-06](../docs/engineering/CORE_ACCEPTANCE.md#core-06) 空间查询对等 | C06-01 | 01,06 | 05 | `engine/scene/world/world.cpp` `engine/runtime_2d/runtime_script_world.cpp` `templates/web/runtime2d_nano_aot_host.cpp.tmpl` | Blocked | `7ec40b9c` / `CORE-06@f82b667`（`b4b0919` 复现 6 处分歧，源被 `high20-lead` Review 占） / [CORE-06](../reports/core/CORE-06.md)（`rev-r2-core` 复核） |
 | [CORE-07](../docs/engineering/CORE_ACCEPTANCE.md#core-07) 时间控制回滚 | C04-01 | 02,06 | — | `engine/kernel/core/kernel.cpp` `engine/runtime_2d/runtime_script_world.cpp` | Blocked | `7ec40b9c` / `CORE-07@bc8b5af`（源被 `high20-lead`/`high20-scene` Review 占；`e420c34` 暂存 `wave13/rt-telemetry-feel`） / [CORE-07](../reports/core/CORE-07.md)（`rev-core-p0` 复核） |
 | [CORE-08](../docs/engineering/CORE_ACCEPTANCE.md#core-08) Spine 正式入口 | C22-03 | 03,05 | — | `engine/runtime_2d/presentation/spine/runtime_spine.cpp` `engine/runtime_2d/runtime_presentation_commands.cpp` | Blocked | `7ec40b9c` / `CORE-08@bc8b5af`（源被 `high20-lead` `P23-1220-spine`/`C22-1220-boundaries` Review 占） / [CORE-08](../reports/core/CORE-08.md)（`rev-core-p0` 复核） |
-| [CORE-09](../docs/engineering/CORE_ACCEPTANCE.md#core-09) 平台事件与震动 | C05-01 | 03,06 | 07 | `engine/platform/core/` `engine/runtime_2d/runtime_app.cpp` `shells/windows_dx12/` `templates/web/runtime2d_host.js.tmpl` | Planned | — / — / — |
+| [CORE-09](../docs/engineering/CORE_ACCEPTANCE.md#core-09) 平台事件与震动 | C05-01 | 03,06 | 07 | `engine/platform/core/` `engine/runtime_2d/runtime_app.cpp` `shells/windows_dx12/` `templates/web/runtime2d_host.js.tmpl` | Blocked | `7ec40b9c` / `CORE-09@f82b667`（`975f4c6` 修 PAL 2 缺陷并通过；宿主/脚本链被 `high20-lead` Review 占） / [CORE-09](../reports/core/CORE-09.md)（`rev-r2-core` 复核） |
 | [CORE-10](../docs/engineering/CORE_ACCEPTANCE.md#core-10) Wave 1–12 调用链核对 | C26-01 | 06,07 | — | 只读 | Done | `7ec40b9c` / `CORE-10@bc8b5af`（`3cfc369`） / [CORE-10](../reports/core/CORE-10.md)（`rev-core-p0` 复核） |
 
 ## 2 基础设施
@@ -71,12 +71,12 @@ CORE 是本批子项编号。原编号列给出主责，跨领域改动仍须与
 | --- | --- | --- | --- | --- | --- | --- |
 | [CORE-11](../docs/engineering/CORE_ACCEPTANCE.md#core-11) 容器、文本与数学边界 | C01-01 | 04,06 | — | `engine/foundation/sequence/` `engine/foundation/text/` `engine/foundation/math/` | Done | `7ec40b9c` / `CORE-11@bc8b5af`（`2413196` 修 `array.hpp`） / [CORE-11](../reports/core/CORE-11.md)（`rev-core-infra` 复核） |
 | [CORE-12](../docs/engineering/CORE_ACCEPTANCE.md#core-12) 分配失败注入 | C02-01 | 04,06 | — | `engine/foundation/memory/` | Done | `7ec40b9c` / `CORE-12@bc8b5af`（`153b072` 修 `lease.hpp`） / [CORE-12](../reports/core/CORE-12.md)（`rev-core-infra` 复核） |
-| [CORE-13](../docs/engineering/CORE_ACCEPTANCE.md#core-13) 分域记账与峰值 | C02-01 | 04,06 | 12 | `engine/foundation/accounting/` | Planned | — / — / — |
-| [CORE-14](../docs/engineering/CORE_ACCEPTANCE.md#core-14) 帧临时内存 | C02-01 | 04,06 | 12 | `engine/foundation/memory/` | Planned | — / — / — |
+| [CORE-13](../docs/engineering/CORE_ACCEPTANCE.md#core-13) 分域记账与峰值 | C02-01 | 04,06 | 12 | `engine/foundation/accounting/` | Blocked | `7ec40b9c` / `CORE-13@f82b667`（`d110165` 核心通过，复现 `memory_residency.hpp` D-01..04 被 `high20-memory` Review 占） / [CORE-13](../reports/core/CORE-13.md)（`rev-r2-core` 复核） |
+| [CORE-14](../docs/engineering/CORE_ACCEPTANCE.md#core-14) 帧临时内存 | C02-01 | 04,06 | 12 | `engine/foundation/memory/` | Done | `7ec40b9c` / `CORE-14@f82b667`（`03c5f5e` 修 `lease.hpp` 2 处 ABA 缺陷） / [CORE-14](../reports/core/CORE-14.md)（`rev-r2-core` 复核） |
 | [CORE-15](../docs/engineering/CORE_ACCEPTANCE.md#core-15) 任务取消与排空 | C03-01 | 04,06 | — | `engine/kernel/jobs/` | Blocked | `7ec40b9c` / `CORE-15@bc8b5af`（核心通过，`tests/job_stress` 被 `high20-lead` `C03-1220-jobs` Review 占） / [CORE-15](../reports/core/CORE-15.md)（`rev-core-infra` 复核） |
-| [CORE-16](../docs/engineering/CORE_ACCEPTANCE.md#core-16) 多线程确定性归并 | C03-01 | 01,06 | 15 | `engine/kernel/jobs/` | Planned | — / — / — |
+| [CORE-16](../docs/engineering/CORE_ACCEPTANCE.md#core-16) 多线程确定性归并 | C03-01 | 01,06 | 15 | `engine/kernel/jobs/` | Blocked | `7ec40b9c` / `CORE-16@f82b667`（`088fef5` 核心归并通过，F1/F2 被 `high20-lead` `C03-1220-jobs` Review 占） / [CORE-16](../reports/core/CORE-16.md)（`rev-r2-core` 复核） |
 | [CORE-17](../docs/engineering/CORE_ACCEPTANCE.md#core-17) 句柄与代次 | C01-01 | 04,06 | — | `engine/foundation/` `engine/scene/world/` | Done | `7ec40b9c` / `CORE-17@bc8b5af`（`89a3e11` 零缺陷复验） / [CORE-17](../reports/core/CORE-17.md)（`rev-core-infra` 复核） |
-| [CORE-18](../docs/engineering/CORE_ACCEPTANCE.md#core-18) 初始化与重复重启 | C22-05 | 02,04 | 12,15 | `engine/runtime_2d/runtime_app.cpp` | Planned | — / — / — |
+| [CORE-18](../docs/engineering/CORE_ACCEPTANCE.md#core-18) 初始化与重复重启 | C22-05 | 02,04 | 12,15 | `engine/runtime_2d/runtime_app.cpp` | Done | `7ec40b9c` / `CORE-18@f82b667`（`2b45247` 777 OOM+25 轮重启+434k 项零泄漏通过） / [CORE-18](../reports/core/CORE-18.md)（`rev-r2-core` 复核） |
 | [CORE-19](../docs/engineering/CORE_ACCEPTANCE.md#core-19) 公共头与依赖隔离 | C26-01 | 04,06 | — | `ci/` | Done | `7ec40b9c` / `CORE-19@bc8b5af`（`158904d` 214 头+9 负例） / [CORE-19](../reports/core/CORE-19.md)（`rev-core-infra` 复核） |
 | [CORE-20](../docs/engineering/CORE_ACCEPTANCE.md#core-20) 稳定帧分配 | C02-01 | 04,06 | 13,14,16 | `engine/foundation/accounting/` `engine/diagnostics/` | Planned | — / — / — |
 
@@ -84,13 +84,13 @@ CORE 是本批子项编号。原编号列给出主责，跨领域改动仍须与
 
 | 子项与用例 | 主责原编号 | PRD | 前置 | 源码定位（仓库相对路径） | 状态 | 负责人 / 登记 / 证据 |
 | --- | --- | --- | --- | --- | --- | --- |
-| [CORE-21](../docs/engineering/CORE_ACCEPTANCE.md#core-21) 实体与层级变换 | C06-01 | 01,06 | 17 | `engine/scene/hierarchy/` | Planned | — / — / — |
+| [CORE-21](../docs/engineering/CORE_ACCEPTANCE.md#core-21) 实体与层级变换 | C06-01 | 01,06 | 17 | `engine/scene/hierarchy/` | Done | `7ec40b9c` / `CORE-21@f82b667`（`b915f2f` 修 `hierarchy.cpp` keepWorld 溢出） / [CORE-21](../reports/core/CORE-21.md)（`rev-r2-scene` 复核） |
 | [CORE-22](../docs/engineering/CORE_ACCEPTANCE.md#core-22) 空间索引与批量查询 | C06-01 | 01,06 | 06,21 | `engine/scene/world/` | Planned | — / — / — |
-| [CORE-23](../docs/engineering/CORE_ACCEPTANCE.md#core-23) Prefab 与组件生命周期 | C06-01 | 02,04 | 17 | `engine/scene/prefab/` `engine/scene/components/` | Planned | — / — / — |
-| [CORE-24](../docs/engineering/CORE_ACCEPTANCE.md#core-24) 多世界切换 | C06-01 | 02,06 | 15,17 | `engine/scene/world/` | Planned | — / — / — |
+| [CORE-23](../docs/engineering/CORE_ACCEPTANCE.md#core-23) Prefab 与组件生命周期 | C06-01 | 02,04 | 17 | `engine/scene/prefab/` `engine/scene/components/` | Done | `7ec40b9c` / `CORE-23@f82b667`（`a081241` 修 `prefab.cpp` D1–D5） / [CORE-23](../reports/core/CORE-23.md)（`rev-r2-scene` 复核） |
+| [CORE-24](../docs/engineering/CORE_ACCEPTANCE.md#core-24) 多世界切换 | C06-01 | 02,06 | 15,17 | `engine/scene/world/` | Done | `7ec40b9c` / `CORE-24@f82b667`（`0e5140f` 43.9k+328 项零泄漏通过） / [CORE-24](../reports/core/CORE-24.md)（`rev-r2-scene` 复核） |
 | [CORE-25](../docs/engineering/CORE_ACCEPTANCE.md#core-25) 跨模块固定步事务 | C22-02 | 02,03,06 | 02,04,07,24 | `engine/runtime_2d/runtime_app_sim.cpp` `engine/runtime_2d/runtime_ui_transaction.cpp` | Planned | — / — / — |
-| [CORE-26](../docs/engineering/CORE_ACCEPTANCE.md#core-26) 脚本热换与迁移 | C21-01 | 02,04 | 04,18 | `engine/scripting/` `engine/reflection/` | Planned | — / — / — |
-| [CORE-27](../docs/engineering/CORE_ACCEPTANCE.md#core-27) 绑定覆盖与类型 | C19-01 | 01,04 | 01,05,08,09 | `engine/reflection/` `engine/runtime_2d/script_world_api.hpp` | Planned | — / — / — |
+| [CORE-26](../docs/engineering/CORE_ACCEPTANCE.md#core-26) 脚本热换与迁移 | C21-01 | 02,04 | 04,18 | `engine/scripting/` `engine/reflection/` | Done | `7ec40b9c` / `CORE-26@f82b667`（`66982a3` 补强 Phase 0b 矩阵 4,308 项通过） / [CORE-26](../reports/core/CORE-26.md)（`rev-r2-scene` 复核） |
+| [CORE-27](../docs/engineering/CORE_ACCEPTANCE.md#core-27) 绑定覆盖与类型 | C19-01 | 01,04 | 01,05,08,09 | `engine/reflection/` `engine/runtime_2d/script_world_api.hpp` | Blocked | `7ec40b9c` / `CORE-27@f82b667`（`6c56e99` WIRE-07+审计门禁通过；23 项脚本绑定缺陷被 `high20-*` Review 占） / [CORE-27](../reports/core/CORE-27.md)（`rev-r2-scene` 复核） |
 | [CORE-28](../docs/engineering/CORE_ACCEPTANCE.md#core-28) 解释执行与 AOT 差分 | C20-01 | 01,06 | 06,25,26,27 | `engine/runtime_2d/script_bridge_das.cpp` `templates/web/runtime2d_nano_aot_module.das` | Planned | — / — / — |
 | [CORE-29](../docs/engineering/CORE_ACCEPTANCE.md#core-29) 异步资源取消 | C12-01 | 02,04 | 04,15,24 | `engine/asset/` `engine/platform/core/` | Planned | — / — / — |
 | [CORE-30](../docs/engineering/CORE_ACCEPTANCE.md#core-30) 时间域与回放 | C04-01 | 01,06 | 07,25 | `engine/kernel/core/` `engine/runtime_2d/presentation/time/` | Planned | — / — / — |
@@ -100,13 +100,13 @@ CORE 是本批子项编号。原编号列给出主责，跨领域改动仍须与
 | 子项与用例 | 主责原编号 | PRD | 前置 | 源码定位（仓库相对路径） | 状态 | 负责人 / 登记 / 证据 |
 | --- | --- | --- | --- | --- | --- | --- |
 | [CORE-31](../docs/engineering/CORE_ACCEPTANCE.md#core-31) 设备与资源代次 | C07-01 | 05,06 | — | `engine/rendering/rhi/` | Done | `7ec40b9c` / `CORE-31@bc8b5af`（`e102e64` Null+双端通过；真 GPU 待验） / [CORE-31](../reports/core/CORE-31.md)（`rev-core-gfx` 复核） |
-| [CORE-32](../docs/engineering/CORE_ACCEPTANCE.md#core-32) RenderGraph 部分提交 | C09-01 | 05,06 | 31 | `engine/rendering/core/` | Planned | — / — / — |
+| [CORE-32](../docs/engineering/CORE_ACCEPTANCE.md#core-32) RenderGraph 部分提交 | C09-01 | 05,06 | 31 | `engine/rendering/core/` | Done | `7ec40b9c` / `CORE-32@f82b667`（`c7c1c03` Null+Chrome WebGL2 0 像素差通过） / [CORE-32](../reports/core/CORE-32.md)（`rev-r2-gfxui` 复核） |
 | [CORE-33](../docs/engineering/CORE_ACCEPTANCE.md#core-33) 二维排序与合批 | C10-01 | 05,06 | — | `engine/rendering/renderer_2d/` | Done | `7ec40b9c` / `CORE-33@bc8b5af`（`ef2cdc2` Null+Chrome WebGL2 通过） / [CORE-33](../reports/core/CORE-33.md)（`rev-core-gfx` 复核） |
 | [CORE-34](../docs/engineering/CORE_ACCEPTANCE.md#core-34) Shader 与管线缓存 | C08-01 | 04,05 | — | `engine/rendering/shader/` | Done | `7ec40b9c` / `CORE-34@bc8b5af`（`22f2ee1` D3D12+WebGL2+WASM32 通过；P2 G-01/02 留档） / [CORE-34](../reports/core/CORE-34.md)（`rev-core-gfx` 复核） |
 | [CORE-35](../docs/engineering/CORE_ACCEPTANCE.md#core-35) 纹理上传与替换 | C12-01 | 02,05 | 03,04,31 | `engine/runtime_2d/runtime_project_textures.cpp` `engine/rendering/rhi/` | Planned | — / — / — |
 | [CORE-36](../docs/engineering/CORE_ACCEPTANCE.md#core-36) 离屏目标与多视口 | C11-01 | 03,05 | 32 | `engine/camera/` `engine/runtime_2d/presentation/targets/` | Planned | — / — / — |
-| [CORE-37](../docs/engineering/CORE_ACCEPTANCE.md#core-37) Spine 姿态与事件 | C22-04 | 03,05 | 08 | `engine/bridges/spine_2d/` `engine/runtime_2d/presentation/spine/` | Planned | — / — / — |
-| [CORE-38](../docs/engineering/CORE_ACCEPTANCE.md#core-38) 粒子、拖尾与组合效果 | C18-01 | 03,05 | 08 | `engine/vfx/` `engine/runtime_2d/presentation/vfx/` `engine/runtime_2d/runtime_vfx_transaction.cpp` | Planned | — / — / — |
+| [CORE-37](../docs/engineering/CORE_ACCEPTANCE.md#core-37) Spine 姿态与事件 | C22-04 | 03,05 | 08 | `engine/bridges/spine_2d/` `engine/runtime_2d/presentation/spine/` | Blocked | `7ec40b9c` / `CORE-37@f82b667`（`c135396` 官方 Spine 4.2 复现 D1–D3，源被 `high20-lead` Review 占） / [CORE-37](../reports/core/CORE-37.md)（`rev-r2-gfxui` 复核） |
+| [CORE-38](../docs/engineering/CORE_ACCEPTANCE.md#core-38) 粒子、拖尾与组合效果 | C18-01 | 03,05 | 08 | `engine/vfx/` `engine/runtime_2d/presentation/vfx/` `engine/runtime_2d/runtime_vfx_transaction.cpp` | Blocked | `7ec40b9c` / `CORE-38@f82b667`（`69542be` 7 套件通过，复现 D1/D2 被 `high20-lead` Review 占） / [CORE-38](../reports/core/CORE-38.md)（`rev-r2-gfxui` 复核） |
 | [CORE-39](../docs/engineering/CORE_ACCEPTANCE.md#core-39) 动态绘制与几何缓存 | C10-01 | 05 | — | `engine/runtime_2d/runtime_presentation_commands.cpp` | Blocked | `7ec40b9c` / `CORE-39@bc8b5af`（`69a394a` 几何/容量通过；稳态分配与公开头被 `high20-lead` Review 占） / [CORE-39](../reports/core/CORE-39.md)（`rev-core-gfx` 复核） |
 | [CORE-40](../docs/engineering/CORE_ACCEPTANCE.md#core-40) 组合帧与恢复 | C22-04 | 03,05 | 32,33,34,35,36,37,38,39 | `engine/runtime_2d/runtime_app_render.cpp` | Planned | — / — / — |
 
@@ -114,7 +114,7 @@ CORE 是本批子项编号。原编号列给出主责，跨领域改动仍须与
 
 | 子项与用例 | 主责原编号 | PRD | 前置 | 源码定位（仓库相对路径） | 状态 | 负责人 / 登记 / 证据 |
 | --- | --- | --- | --- | --- | --- | --- |
-| [CORE-41](../docs/engineering/CORE_ACCEPTANCE.md#core-41) 字形缓存与回退 | C13-01 | 03,05 | — | `engine/ui/glyph_atlas.cpp` `engine/ui/rmlui_font_bridge.cpp` | Planned | — / — / — |
+| [CORE-41](../docs/engineering/CORE_ACCEPTANCE.md#core-41) 字形缓存与回退 | C13-01 | 03,05 | — | `engine/ui/glyph_atlas.cpp` `engine/ui/rmlui_font_bridge.cpp` | Blocked | `7ec40b9c` / `CORE-41@f82b667`（`331a91f` 核心/COLR 通过，P1 G-01 `glyph_atlas.cpp` 被 `high20-lead` Review 占） / [CORE-41](../reports/core/CORE-41.md)（`rev-r2-gfxui` 复核） |
 | [CORE-42](../docs/engineering/CORE_ACCEPTANCE.md#core-42) Unicode 排版 | C13-01 | 03 | 41 | `engine/localization/complex_text.cpp` | Planned | — / — / — |
 | [CORE-43](../docs/engineering/CORE_ACCEPTANCE.md#core-43) 双向文本与整形 | C13-01 | 03 | 42 | `engine/localization/` | Planned | — / — / — |
 | [CORE-44](../docs/engineering/CORE_ACCEPTANCE.md#core-44) 输入法与编辑 | C15-01 | 03 | 42 | `engine/ui/` `engine/runtime_2d/runtime_app_input.cpp` | Planned | — / — / — |
