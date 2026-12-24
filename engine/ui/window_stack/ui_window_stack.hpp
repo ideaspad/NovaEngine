@@ -652,6 +652,25 @@ public:
         uint32_t keyCode, bool pressed, uint32_t modifiers, uint64_t sequence = 0u, bool repeat = false) noexcept;
     [[nodiscard]] Result<UiBackActionResult> ProcessBackAction(uint64_t sequence = 0u) noexcept;
 
+    // Input modality tracking & barrier-aware gamepad UI navigation (CORE-46 / GAP-46-01).
+    static constexpr uint32_t kGamepadNavKeyCodeBase = 0x1000u;
+    [[nodiscard]] static constexpr uint32_t EncodeGamepadNavKeyCode(UiGamepadNavAction action) noexcept {
+        return kGamepadNavKeyCodeBase + static_cast<uint32_t>(action);
+    }
+    [[nodiscard]] static constexpr bool TryDecodeGamepadNavKeyCode(uint32_t keyCode,
+                                                                   UiGamepadNavAction& outAction) noexcept {
+        if (keyCode < kGamepadNavKeyCodeBase ||
+            keyCode > kGamepadNavKeyCodeBase + static_cast<uint32_t>(UiGamepadNavAction::Cancel)) {
+            return false;
+        }
+        outAction = static_cast<UiGamepadNavAction>(keyCode - kGamepadNavKeyCodeBase);
+        return true;
+    }
+    [[nodiscard]] Result<void> SetInputModality(UiInputModality modality) noexcept;
+    [[nodiscard]] UiInputModalityState GetInputModalityState() const noexcept;
+    [[nodiscard]] Result<UiKeyRouteResult> ProcessGamepadNavigation(UiGamepadNavAction action, bool pressed,
+                                                                    uint64_t sequence = 0u) noexcept;
+
     // Atomic two-phase checked hot locale & stylesheet refresh (C13-01 / C15-01 contract):
     // 1. BeginLocaleRefresh stages isolated candidates & checks IsHitTarget on critical interactive elements.
     // 2. ValidateBeforeCommitLocaleRefresh performs ALL fallible checks before the commit barrier.

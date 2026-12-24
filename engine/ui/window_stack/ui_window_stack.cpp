@@ -74,6 +74,18 @@ struct StackObserverEntry {
     }
 }
 
+[[nodiscard]] const char* ModalityAttrValue(UiInputModality modality) noexcept {
+    switch (modality) {
+        case UiInputModality::Gamepad:
+            return "gamepad";
+        case UiInputModality::Touch:
+            return "touch";
+        case UiInputModality::KeyboardMouse:
+        default:
+            return "kbm";
+    }
+}
+
 [[nodiscard]] bool IsInteractiveTag(const Rml::String& tag) noexcept {
     return tag == "button" || tag == "input" || tag == "select" || tag == "textarea" || tag == "a";
 }
@@ -1213,6 +1225,9 @@ struct UiWindowStackImpl {
     // Single-active-pointer primary press capture state.
     bool captureActive = false;
     bool captureCanceled = false;
+    // Gamepad UI confirm/cancel single-shot hold debounce state (CORE-46 / GAP-46-01).
+    bool gamepadConfirmHeld = false;
+    bool gamepadCancelHeld = false;
     bool captureIsBackdrop = false;
     bool captureClickEligible = false;
     UiPointerId capturedPointerId = 0u;
@@ -4803,6 +4818,18 @@ void UiWindowStack::ClearAll() noexcept {
     }
     const bool hadLiveWindows = m_impl->count > 0u;
     const bool hadBarrier = m_impl->cachedModalBarrierIndex >= 0;
+    const bool hadGamepadConfirm = m_impl->gamepadConfirmHeld;
+    const bool hadGamepadCancel = m_impl->gamepadCancelHeld;
+    m_impl->gamepadConfirmHeld = false;
+    m_impl->gamepadCancelHeld = false;
+    if (rmlCtx != nullptr && (hadGamepadConfirm || hadGamepadCancel)) {
+        if (hadGamepadConfirm) {
+            (void)m_impl->ui->ProcessGamepadNavigation(m_impl->context, UiGamepadNavAction::Confirm, false, 0u);
+        }
+        if (hadGamepadCancel) {
+            (void)m_impl->ui->ProcessGamepadNavigation(m_impl->context, UiGamepadNavAction::Cancel, false, 0u);
+        }
+    }
     m_impl->CancelActivePointerCapture(true, true, true);
 
     for (uint32_t i = 0; i < kMaxWindowStackDepth; ++i) {
@@ -5035,6 +5062,10 @@ Result<UiInputRouteResult> UiWindowStack::ProcessPointerDown(UiPointerId pointer
 
     if (m_impl->captureCanceled && pointerId == m_impl->canceledPointerId) {
         m_impl->captureCanceled = false;
+    }
+
+    if (m_impl->ui->GetInputModalityState(m_impl->context).activeModality == UiInputModality::Gamepad) {
+        (void)SetInputModality(UiInputModality::KeyboardMouse);
     }
 
     const UiWindowStackImpl::HitTestOutcome hit = m_impl->HitTestAllowed(rmlCtx, x, y, true);
@@ -5424,11 +5455,38 @@ Result<UiInputRouteResult> UiWindowStack::ProcessPointerWheel(int32_t x, int32_t
             res.hitWindowId = hws->windowId;
         }
         AssignElementId(hit.element, res.hitElementId);
+        if (m_impl->ui->GetInputModalityState(m_impl->context).activeModality == UiInputModality::Gamepad) {
+            (void)SetInputModality(UiInputModality::KeyboardMouse);
+        }
         (void)rmlCtx->ProcessMouseMove(x, y, 0);
-        const Result<bool> wheelRes =
-            m_impl->ui->ProcessPointerWheel(m_impl->context, deltaX, deltaY, modifiers, sequence);
-        if (wheelRes.IsErr()) {
-            return Result<UiInputRouteResult>::Failure(wheelRes.GetError());
+        Rml::Element* hover = rmlCtx->GetHoverElement();
+        if (hws != nullptr && hws->document != nullptr &&
+            (hover == nullptr || hover->GetOwnerDocument() != hws->document)) {
+            Rml::Dictionary scrollParams;
+            scrollParams["mouse_x"] = x;
+            scrollParams["mouse_y"] = y;
+            scrollParams["wheel_delta_x"] = deltaX;
+            scrollParams["wheel_delta_y"] = deltaY;
+            if (hit.element->DispatchEvent(Rml::EventId::Mousescroll, scrollParams)) {
+                if (Rml::Element* scroller = hit.element->GetClosestScrollableContainer(); scroller != nullptr) {
+                    int32_t vpW = 0;
+                    int32_t vpH = 0;
+                    float dpr = 1.0f;
+                    uint64_t layoutVer = 0u;
+                    (void)UiWindowStackBridge::GetContextViewport(*m_impl->ui, m_impl->context, vpW, vpH, dpr,
+                                                                  layoutVer);
+                    const float unit = 80.0f * (dpr > 0.0f ? dpr : 1.0f);
+                    scroller->SetScrollLeft(scroller->GetScrollLeft() + deltaX * unit);
+                    scroller->SetScrollTop(scroller->GetScrollTop() + deltaY * unit);
+                    hws->document->UpdateDocument();
+                }
+            }
+        } else {
+            const Result<bool> wheelRes =
+                m_impl->ui->ProcessPointerWheel(m_impl->context, deltaX, deltaY, modifiers, sequence);
+            if (wheelRes.IsErr()) {
+                return Result<UiInputRouteResult>::Failure(wheelRes.GetError());
+            }
         }
         m_impl->SyncUiSystemContext(rmlCtx, true);
         res.consumed = true;
@@ -5459,6 +5517,18 @@ void UiWindowStack::OnWindowFocusLost() noexcept {
     m_impl->InvalidatePendingThemeSwitch();
     // A platform blur may never produce the original key releases.
     m_impl->keyPresses = {};
+    const bool hadGamepadConfirm = m_impl->gamepadConfirmHeld;
+    const bool hadGamepadCancel = m_impl->gamepadCancelHeld;
+    m_impl->gamepadConfirmHeld = false;
+    m_impl->gamepadCancelHeld = false;
+    if (rmlCtx != nullptr) {
+        if (hadGamepadConfirm) {
+            (void)m_impl->ui->ProcessGamepadNavigation(m_impl->context, UiGamepadNavAction::Confirm, false, 0u);
+        }
+        if (hadGamepadCancel) {
+            (void)m_impl->ui->ProcessGamepadNavigation(m_impl->context, UiGamepadNavAction::Cancel, false, 0u);
+        }
+    }
     m_impl->CancelActivePointerCapture(true, true, true);
     if (rmlCtx != nullptr) {
         UiWindowStackBridge::InterruptHostTextInput(*m_impl->ui, m_impl->context);
@@ -5795,6 +5865,16 @@ Result<void> UiWindowStack::OnSystemInterruptionBegin(UiInterruptionReason reaso
 
     const uint64_t prevCaptureTarget = m_impl->captureActive ? m_impl->capturedTargetId : 0u;
     m_impl->keyPresses = {};
+    const bool hadGamepadConfirm = m_impl->gamepadConfirmHeld;
+    const bool hadGamepadCancel = m_impl->gamepadCancelHeld;
+    m_impl->gamepadConfirmHeld = false;
+    m_impl->gamepadCancelHeld = false;
+    if (hadGamepadConfirm) {
+        (void)m_impl->ui->ProcessGamepadNavigation(m_impl->context, UiGamepadNavAction::Confirm, false, 0u);
+    }
+    if (hadGamepadCancel) {
+        (void)m_impl->ui->ProcessGamepadNavigation(m_impl->context, UiGamepadNavAction::Cancel, false, 0u);
+    }
     m_impl->CancelActivePointerCapture(true, true, true);
     ++m_impl->stats.interruptionCaptureCancelCount;
     UiWindowStackBridge::InterruptHostTextInput(*m_impl->ui, m_impl->context);
@@ -6005,6 +6085,9 @@ Result<UiKeyRouteResult> UiWindowStack::ProcessKeyEventWithModifiers(
             MakeStackError(ErrorCode::InvalidHandle, "UI context is no longer alive", 2));
     }
     UiWindowStackBridge::SetNextSourceSequence(*m_impl->ui, m_impl->context, sequence);
+    if (m_impl->ui->GetInputModalityState(m_impl->context).activeModality == UiInputModality::Gamepad) {
+        (void)SetInputModality(UiInputModality::KeyboardMouse);
+    }
 
     UiKeyRouteResult res{};
     const int32_t barrierIdx = m_impl->cachedModalBarrierIndex;
@@ -6216,6 +6299,319 @@ Result<UiBackActionResult> UiWindowStack::ProcessBackAction(uint64_t sequence) n
         ++m_impl->stats.backActionsHandled;
     }
     return Result<UiBackActionResult>::Success(res);
+}
+
+Result<void> UiWindowStack::SetInputModality(UiInputModality modality) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
+    }
+    if (static_cast<uint8_t>(modality) > static_cast<uint8_t>(UiInputModality::Touch)) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidArgument, "invalid UiInputModality", 2));
+    }
+    const UiInputModality prev = m_impl->ui->GetInputModalityState(m_impl->context).activeModality;
+    const Result<void> setRes = m_impl->ui->SetInputModality(m_impl->context, modality);
+    if (setRes.IsErr()) {
+        return setRes;
+    }
+    if (prev != modality) {
+        if (modality == UiInputModality::Gamepad) {
+            if (m_impl->captureActive) {
+                m_impl->CancelActivePointerCapture(true, true);
+            }
+        } else {
+            m_impl->gamepadConfirmHeld = false;
+            m_impl->gamepadCancelHeld = false;
+        }
+        const char* attrVal = ModalityAttrValue(modality);
+        for (uint32_t i = 0u; i < m_impl->count; ++i) {
+            WindowSlot* ws = m_impl->slotPtrs[m_impl->order[i]];
+            if (ws != nullptr && ws->document != nullptr && ws->state == UiWindowState::Active) {
+                ws->document->SetAttribute("data-input-modality", attrVal);
+            }
+        }
+    }
+    return Result<void>::Success();
+}
+
+UiInputModalityState UiWindowStack::GetInputModalityState() const noexcept {
+    if (!IsInitialized()) {
+        return UiInputModalityState{};
+    }
+    return m_impl->ui->GetInputModalityState(m_impl->context);
+}
+
+Result<UiKeyRouteResult> UiWindowStack::ProcessGamepadNavigation(UiGamepadNavAction action, bool pressed,
+                                                                 uint64_t sequence) noexcept {
+    if (!IsInitialized()) {
+        return Result<UiKeyRouteResult>::Failure(
+            MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
+    }
+    if (static_cast<uint8_t>(action) > static_cast<uint8_t>(UiGamepadNavAction::Cancel)) {
+        return Result<UiKeyRouteResult>::Failure(
+            MakeStackError(ErrorCode::InvalidArgument, "invalid UiGamepadNavAction", 2));
+    }
+    Rml::Context* rmlCtx = m_impl->ResolveLiveRmlContext();
+    if (rmlCtx == nullptr) {
+        return Result<UiKeyRouteResult>::Failure(
+            MakeStackError(ErrorCode::InvalidHandle, "UI context is no longer alive", 3));
+    }
+    UiWindowStackBridge::SetNextSourceSequence(*m_impl->ui, m_impl->context, sequence);
+    const Result<void> modRes = SetInputModality(UiInputModality::Gamepad);
+    if (modRes.IsErr()) {
+        return Result<UiKeyRouteResult>::Failure(modRes.GetError());
+    }
+
+    UiKeyRouteResult res{};
+    if (m_impl->count == 0u) {
+        if (!pressed) {
+            if (action == UiGamepadNavAction::Confirm) {
+                m_impl->gamepadConfirmHeld = false;
+            } else if (action == UiGamepadNavAction::Cancel) {
+                m_impl->gamepadCancelHeld = false;
+            }
+        }
+        return Result<UiKeyRouteResult>::Success(res);
+    }
+
+    const int32_t barrierIdx = m_impl->cachedModalBarrierIndex;
+    const bool modalBarrier = barrierIdx >= 0;
+    const int32_t minIdx = modalBarrier ? barrierIdx : 0;
+
+    // Single-shot debounce for Confirm / Cancel release edges even if focus/window changed while held.
+    if (action == UiGamepadNavAction::Confirm && !pressed) {
+        const bool wasHeld = m_impl->gamepadConfirmHeld;
+        m_impl->gamepadConfirmHeld = false;
+        if (wasHeld) {
+            (void)m_impl->ui->ProcessGamepadNavigation(m_impl->context, UiGamepadNavAction::Confirm, false, sequence);
+            m_impl->SyncUiSystemContext(rmlCtx, true);
+        }
+        res.consumedByUi = modalBarrier;
+        res.blockedByModal = modalBarrier;
+        res.focusedElementId = m_impl->focusedElementId;
+        res.targetWindowId = m_impl->focusedWindowId;
+        return Result<UiKeyRouteResult>::Success(res);
+    }
+    if (action == UiGamepadNavAction::Cancel && !pressed) {
+        const bool wasHeld = m_impl->gamepadCancelHeld;
+        m_impl->gamepadCancelHeld = false;
+        if (wasHeld) {
+            (void)m_impl->ui->ProcessGamepadNavigation(m_impl->context, UiGamepadNavAction::Cancel, false, sequence);
+            m_impl->SyncUiSystemContext(rmlCtx, true);
+        }
+        res.consumedByUi = modalBarrier;
+        res.blockedByModal = modalBarrier;
+        res.focusedElementId = m_impl->focusedElementId;
+        res.targetWindowId = m_impl->focusedWindowId;
+        return Result<UiKeyRouteResult>::Success(res);
+    }
+
+    // Resolve the eligible target window (focused window above barrier, or topmost active interactive window).
+    WindowSlot* target = nullptr;
+    if (!m_impl->focusedWindowId.IsEmpty()) {
+        const int32_t focusIdx = m_impl->FindOrderIndexById(m_impl->focusedWindowId.View());
+        if (focusIdx >= minIdx) {
+            WindowSlot* cand = m_impl->slotPtrs[m_impl->order[static_cast<uint32_t>(focusIdx)]];
+            if (cand != nullptr && cand->state == UiWindowState::Active && cand->visible &&
+                !cand->hiddenBySceneTransition && !cand->pausedByInterruption && cand->acceptingActions &&
+                cand->document != nullptr) {
+                target = cand;
+            }
+        }
+    }
+    if (target == nullptr) {
+        for (int32_t i = static_cast<int32_t>(m_impl->count) - 1; i >= minIdx; --i) {
+            WindowSlot* cand = m_impl->slotPtrs[m_impl->order[static_cast<uint32_t>(i)]];
+            if (cand != nullptr && cand->state == UiWindowState::Active && cand->visible &&
+                !cand->hiddenBySceneTransition && !cand->pausedByInterruption && cand->acceptingActions &&
+                cand->document != nullptr &&
+                cand->document->GetComputedValues().focus() != Rml::Style::Focus::None) {
+                target = cand;
+                break;
+            }
+        }
+    }
+
+    if (target == nullptr) {
+        if (modalBarrier) {
+            res.consumedByUi = true;
+            res.blockedByModal = true;
+            res.consumedByControl = false;
+            res.targetWindowId = m_impl->slotPtrs[m_impl->order[static_cast<uint32_t>(barrierIdx)]]->windowId;
+            res.focusedElementId = m_impl->focusedElementId;
+            ++m_impl->stats.modalBlockedKeys;
+        }
+        return Result<UiKeyRouteResult>::Success(res);
+    }
+
+    const UiFixedText<64> targetWinId = target->windowId;
+    res.targetWindowId = targetWinId;
+    res.focusedElementId = m_impl->focusedElementId;
+
+    // Helper: temporarily bind UiSystem's activeDocument to target->document so UiSystem::ProcessGamepadNavigation
+    // strictly scopes focus collection & dispatch to this stack window (even beneath passive overlays).
+    auto bindTargetDocument = [&]() noexcept {
+        StringView backdropId{};
+        if (modalBarrier) {
+            const WindowSlot* bws = m_impl->slotPtrs[m_impl->order[static_cast<uint32_t>(barrierIdx)]];
+            if (bws != nullptr) {
+                backdropId = bws->backdropElementId.View();
+            }
+        }
+        UiWindowStackBridge::SyncContextState(*m_impl->ui, m_impl->context, target->document, modalBarrier, backdropId,
+                                              rmlCtx->GetFocusElement(), false, true);
+    };
+
+    if (action == UiGamepadNavAction::Cancel) {
+        if (m_impl->gamepadCancelHeld) {
+            res.consumedByUi = true;
+            res.consumedByControl = true;
+            res.blockedByModal = modalBarrier;
+            return Result<UiKeyRouteResult>::Success(res);
+        }
+        m_impl->gamepadCancelHeld = true;
+        if (m_impl->ui->GetImeState(m_impl->context).composing) {
+            bindTargetDocument();
+            const Result<bool> imeCancelRes =
+                m_impl->ui->ProcessGamepadNavigation(m_impl->context, UiGamepadNavAction::Cancel, true, sequence);
+            m_impl->SyncUiSystemContext(rmlCtx, true);
+            if (imeCancelRes.IsErr()) {
+                return Result<UiKeyRouteResult>::Failure(imeCancelRes.GetError());
+            }
+            res.consumedByControl = imeCancelRes.Value();
+            res.consumedByUi = imeCancelRes.Value() || modalBarrier;
+            res.blockedByModal = modalBarrier;
+            res.focusedElementId = m_impl->focusedElementId;
+            return Result<UiKeyRouteResult>::Success(res);
+        }
+        const Result<UiBackActionResult> backRes = ProcessBackAction(sequence);
+        if (backRes.IsErr()) {
+            return Result<UiKeyRouteResult>::Failure(backRes.GetError());
+        }
+        if (backRes.Value().handled || backRes.Value().blockedByModal) {
+            res.consumedByControl = backRes.Value().handled;
+            res.consumedByUi = true;
+            res.blockedByModal = backRes.Value().blockedByModal || modalBarrier;
+            if (!backRes.Value().handledByWindowId.IsEmpty()) {
+                res.targetWindowId = backRes.Value().handledByWindowId;
+            }
+            res.focusedElementId = m_impl->focusedElementId;
+            return Result<UiKeyRouteResult>::Success(res);
+        }
+        bindTargetDocument();
+        const Result<bool> escRes =
+            m_impl->ui->ProcessGamepadNavigation(m_impl->context, UiGamepadNavAction::Cancel, true, sequence);
+        m_impl->SyncUiSystemContext(rmlCtx, true);
+        if (escRes.IsErr()) {
+            return Result<UiKeyRouteResult>::Failure(escRes.GetError());
+        }
+        res.consumedByControl = escRes.Value();
+        res.consumedByUi = escRes.Value() || modalBarrier;
+        res.blockedByModal = modalBarrier;
+        res.focusedElementId = m_impl->focusedElementId;
+        return Result<UiKeyRouteResult>::Success(res);
+    }
+
+    if (action == UiGamepadNavAction::Confirm) {
+        if (m_impl->gamepadConfirmHeld) {
+            res.consumedByUi = true;
+            res.consumedByControl = true;
+            res.blockedByModal = modalBarrier;
+            return Result<UiKeyRouteResult>::Success(res);
+        }
+        m_impl->gamepadConfirmHeld = true;
+        if (!m_impl->ui->GetImeState(m_impl->context).composing) {
+            Rml::Element* focus = rmlCtx->GetFocusElement();
+            if (focus == nullptr || focus == target->document || focus->GetOwnerDocument() != target->document ||
+                !IsElementFocusable(focus)) {
+                focus = FindFirstFocusableDescendant(target->document, m_impl->allocator,
+                                                     m_impl->stats.fullTreeScanCount);
+            }
+            UiFixedText<64> focusElId{};
+            AssignElementId(focus, focusElId);
+            const ConfirmClickAction guardAction =
+                m_impl->EvaluateConfirmGuardClick(targetWinId.View(), focusElId.View());
+            if (guardAction == ConfirmClickAction::Block) {
+                res.consumedByUi = true;
+                res.consumedByControl = true;
+                res.blockedByModal = modalBarrier;
+                res.focusedElementId = focusElId;
+                return Result<UiKeyRouteResult>::Success(res);
+            }
+            bindTargetDocument();
+            const Result<bool> confRes =
+                m_impl->ui->ProcessGamepadNavigation(m_impl->context, UiGamepadNavAction::Confirm, true, sequence);
+            if (confRes.IsErr()) {
+                m_impl->SyncUiSystemContext(rmlCtx, false);
+                return Result<UiKeyRouteResult>::Failure(confRes.GetError());
+            }
+            if (guardAction == ConfirmClickAction::ConfirmedAutoClose ||
+                guardAction == ConfirmClickAction::CanceledAutoClose) {
+                const int32_t stillIdx = m_impl->FindOrderIndexById(targetWinId.View());
+                if (stillIdx >= 0) {
+                    ++m_impl->stats.popCount;
+                    m_impl->CloseWindowAtOrderIndex(rmlCtx, static_cast<uint32_t>(stillIdx), true);
+                }
+                res.consumedByUi = true;
+                res.consumedByControl = true;
+                res.blockedByModal = modalBarrier;
+                res.focusedElementId = m_impl->focusedElementId;
+                return Result<UiKeyRouteResult>::Success(res);
+            }
+            Rml::Element* nextFocus = rmlCtx->GetFocusElement();
+            if (nextFocus != nullptr && nextFocus->GetOwnerDocument() == target->document) {
+                m_impl->focusedWindowId = targetWinId;
+                AssignElementId(nextFocus, m_impl->focusedElementId);
+                m_impl->focusedOnRoot = (nextFocus == target->document);
+                target->savedFocusElementId = m_impl->focusedElementId;
+                target->savedFocusWasRoot = m_impl->focusedOnRoot;
+            }
+            m_impl->SyncUiSystemContext(rmlCtx, true);
+            res.consumedByControl = confRes.Value();
+            res.consumedByUi = confRes.Value() || modalBarrier;
+            res.blockedByModal = modalBarrier;
+            res.focusedElementId = m_impl->focusedElementId;
+            return Result<UiKeyRouteResult>::Success(res);
+        }
+        bindTargetDocument();
+        const Result<bool> imeConfRes =
+            m_impl->ui->ProcessGamepadNavigation(m_impl->context, UiGamepadNavAction::Confirm, true, sequence);
+        m_impl->SyncUiSystemContext(rmlCtx, true);
+        if (imeConfRes.IsErr()) {
+            return Result<UiKeyRouteResult>::Failure(imeConfRes.GetError());
+        }
+        res.consumedByControl = imeConfRes.Value();
+        res.consumedByUi = imeConfRes.Value() || modalBarrier;
+        res.blockedByModal = modalBarrier;
+        res.focusedElementId = m_impl->focusedElementId;
+        return Result<UiKeyRouteResult>::Success(res);
+    }
+
+    // Directional / FocusNext / FocusPrev navigation.
+    Rml::Element* prevFocus = rmlCtx->GetFocusElement();
+    bindTargetDocument();
+    const Result<bool> navRes = m_impl->ui->ProcessGamepadNavigation(m_impl->context, action, pressed, sequence);
+    if (navRes.IsErr()) {
+        m_impl->SyncUiSystemContext(rmlCtx, false);
+        return Result<UiKeyRouteResult>::Failure(navRes.GetError());
+    }
+    Rml::Element* nextFocus = rmlCtx->GetFocusElement();
+    if (nextFocus != nullptr && nextFocus->GetOwnerDocument() == target->document) {
+        if (nextFocus != prevFocus) {
+            m_impl->CancelFocusedKeys();
+            ++m_impl->stats.focusTransitions;
+        }
+        m_impl->focusedWindowId = targetWinId;
+        AssignElementId(nextFocus, m_impl->focusedElementId);
+        m_impl->focusedOnRoot = (nextFocus == target->document);
+        target->savedFocusElementId = m_impl->focusedElementId;
+        target->savedFocusWasRoot = m_impl->focusedOnRoot;
+    }
+    m_impl->SyncUiSystemContext(rmlCtx, true);
+    res.consumedByControl = navRes.Value();
+    res.consumedByUi = navRes.Value() || modalBarrier;
+    res.blockedByModal = modalBarrier;
+    res.focusedElementId = m_impl->focusedElementId;
+    return Result<UiKeyRouteResult>::Success(res);
 }
 
 // ---- Atomic two-phase locale refresh & high-level SetLocale() auto-relocalization ----

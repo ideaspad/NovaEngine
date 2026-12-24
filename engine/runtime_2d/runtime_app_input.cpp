@@ -34,6 +34,17 @@ void ReleasePrimaryOrigin(Runtime2DAppImpl& app, uint64_t pointer, input::Device
 }
 
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+void SetRuntimeUiModality(Runtime2DAppImpl& app, ui::UiInputModality modality) noexcept {
+    if (!app.uiEnabled) {
+        return;
+    }
+    if (app.uiWindowStack.IsInitialized()) {
+        (void)app.uiWindowStack.SetInputModality(modality);
+    } else if (app.uiCtx.IsValid()) {
+        (void)app.uiSystem.SetInputModality(app.uiCtx, modality);
+    }
+}
+
 [[nodiscard]] ui::UiPointerId UiPointer(input::DeviceId device, uint64_t pointer) noexcept {
     return {pointer, device.index, device.generation};
 }
@@ -326,6 +337,40 @@ Result<void> Runtime2DApp::FeedKeyWithModifiers(uint32_t keyCode, bool down, boo
             MakeRuntimeError(ErrorCode::DeviceLost, "device lost; key input rejected until RebindDevice", 25u));
     }
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    ui::UiGamepadNavAction navAction = ui::UiGamepadNavAction::Up;
+    if (ui::UiWindowStack::TryDecodeGamepadNavKeyCode(keyCode, navAction)) {
+        if (IsHostBlocked()) {
+            return Result<void>::Success();
+        }
+        if (repeat &&
+            (navAction == ui::UiGamepadNavAction::Confirm || navAction == ui::UiGamepadNavAction::Cancel)) {
+            return Result<void>::Success();
+        }
+        if (m_impl->uiWindowStack.IsInitialized()) {
+            const uint32_t depthBefore = m_impl->uiWindowStack.GetStackDepth();
+            Result<ui::UiKeyRouteResult> navRes =
+                m_impl->uiWindowStack.ProcessGamepadNavigation(navAction, down, ++m_impl->uiRouteSeq);
+            if (!navRes) {
+                return navRes.GetError();
+            }
+            if (m_impl->uiWindowStack.GetStackDepth() != depthBefore) {
+                m_impl->renderer.InvalidateAllExternalTextureViews();
+                const auto updated = m_impl->uiWindowStack.Update(0.0);
+                if (!updated) {
+                    return updated.GetError();
+                }
+            }
+            if (IsPaused() && m_impl->legacyHudFixtureEnabled) {
+                m_impl->DrainPausedHudActions();
+            }
+            return Result<void>::Success();
+        }
+        if (m_impl->uiEnabled && m_impl->uiCtx.IsValid()) {
+            (void)m_impl->uiSystem.SetInputModality(m_impl->uiCtx, ui::UiInputModality::Gamepad);
+            (void)m_impl->uiSystem.ProcessGamepadNavigation(m_impl->uiCtx, navAction, down, ++m_impl->uiRouteSeq);
+        }
+        return Result<void>::Success();
+    }
     auto& consumed = m_impl->uiConsumedKeys;
     const uint64_t bit = UINT64_C(1) << (keyCode & 63u);
     auto* word = keyCode < sizeof(consumed) * 8u ? &consumed[keyCode >> 6u] : nullptr;
@@ -340,14 +385,20 @@ Result<void> Runtime2DApp::FeedKeyWithModifiers(uint32_t keyCode, bool down, boo
         return Result<void>::Success();
     }
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
-    if (m_impl->uiEnabled && m_impl->uiCtx.IsValid()) {
-        (void)m_impl->uiSystem.SetInputModality(m_impl->uiCtx, ui::UiInputModality::KeyboardMouse);
-    }
+    SetRuntimeUiModality(*m_impl, ui::UiInputModality::KeyboardMouse);
     if (m_impl->uiWindowStack.IsInitialized() && m_impl->uiWindowStack.GetStackDepth() > 0u) {
+        const uint32_t depthBefore = m_impl->uiWindowStack.GetStackDepth();
         Result<ui::UiKeyRouteResult> uiKey =
             m_impl->uiWindowStack.ProcessKeyEventWithModifiers(keyCode, down, modifiers, ++m_impl->uiRouteSeq, repeat);
         if (!uiKey) {
             return uiKey.GetError();
+        }
+        if (m_impl->uiWindowStack.GetStackDepth() != depthBefore) {
+            m_impl->renderer.InvalidateAllExternalTextureViews();
+            const auto updated = m_impl->uiWindowStack.Update(0.0);
+            if (!updated) {
+                return updated.GetError();
+            }
         }
         const bool modalDelivery = uiKey.Value().blockedByModal && !uiKey.Value().consumedByControl &&
                                    m_impl->modalInputGroup != 0u;
@@ -397,13 +448,24 @@ Result<void> Runtime2DApp::FeedWheel(float deltaX, float deltaY, float logicalX,
     if (IsHostBlocked()) {
         return Result<void>::Success();
     }
+    const camera::HostToDesignResult mapped = m_impl->screenAdapter.HostToDesign(Vec2(logicalX, logicalY));
+    const int32_t ix = mapped.IsInside() ? static_cast<int32_t>(floorf(logicalX)) : -1;
+    const int32_t iy = mapped.IsInside() ? static_cast<int32_t>(floorf(logicalY)) : -1;
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
-    if (m_impl->uiEnabled && m_impl->uiCtx.IsValid()) {
-        (void)m_impl->uiSystem.SetInputModality(m_impl->uiCtx, ui::UiInputModality::KeyboardMouse);
+    SetRuntimeUiModality(*m_impl, ui::UiInputModality::KeyboardMouse);
+    if (m_impl->uiWindowStack.IsInitialized() && m_impl->uiWindowStack.GetStackDepth() > 0u) {
+        Result<ui::UiInputRouteResult> route =
+            m_impl->uiWindowStack.ProcessPointerWheel(ix, iy, deltaX, deltaY, 0u, ++m_impl->uiRouteSeq);
+        if (!route) {
+            return route.GetError();
+        }
+        if (route.Value().blockedByModal || route.Value().consumed) {
+            return Result<void>::Success();
+        }
     }
-    if (m_impl->uiWindowStack.IsInitialized() && m_impl->uiWindowStack.HasActiveModalBarrier()) {
-        return Result<void>::Success();
-    }
+#else
+    (void)ix;
+    (void)iy;
 #endif
     if (IsPaused()) {
         return Result<void>::Success();
@@ -432,9 +494,7 @@ Result<void> Runtime2DApp::FeedPointerMove(float logicalX, float logicalY, uint6
     const int32_t ix = mapped.IsInside() ? static_cast<int32_t>(floorf(logicalX)) : -1;
     const int32_t iy = mapped.IsInside() ? static_cast<int32_t>(floorf(logicalY)) : -1;
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
-    if (m_impl->uiEnabled && m_impl->uiCtx.IsValid()) {
-        (void)m_impl->uiSystem.SetInputModality(m_impl->uiCtx, ui::UiInputModality::KeyboardMouse);
-    }
+    SetRuntimeUiModality(*m_impl, ui::UiInputModality::KeyboardMouse);
     if (m_impl->uiWindowStack.IsInitialized() && m_impl->uiWindowStack.GetStackDepth() > 0u) {
         Result<ui::UiInputRouteResult> route = m_impl->uiWindowStack.ProcessPointerMove(
             UiPointer(m_impl->input.MouseDevice(), pointerId), ix, iy, ++m_impl->uiRouteSeq);
@@ -482,10 +542,9 @@ Result<void> Runtime2DApp::FeedPointerButton(uint32_t buttonCode, bool down, flo
     const int32_t ix = mapped.IsInside() ? static_cast<int32_t>(floorf(logicalX)) : -1;
     const int32_t iy = mapped.IsInside() ? static_cast<int32_t>(floorf(logicalY)) : -1;
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
-    if (m_impl->uiEnabled && m_impl->uiCtx.IsValid()) {
-        (void)m_impl->uiSystem.SetInputModality(m_impl->uiCtx, ui::UiInputModality::KeyboardMouse);
-    }
+    SetRuntimeUiModality(*m_impl, ui::UiInputModality::KeyboardMouse);
     if (m_impl->uiWindowStack.IsInitialized() && m_impl->uiWindowStack.GetStackDepth() > 0u) {
+        const uint32_t depthBefore = m_impl->uiWindowStack.GetStackDepth();
         const ui::UiPointerButton uiBtn = ToUiPointerButton(buttonCode);
         Result<ui::UiInputRouteResult> route =
             down ? m_impl->uiWindowStack.ProcessPointerDown(UiPointer(m_impl->input.MouseDevice(), pointerId), uiBtn, ix, iy,
@@ -495,7 +554,7 @@ Result<void> Runtime2DApp::FeedPointerButton(uint32_t buttonCode, bool down, flo
         if (route.IsErr()) {
             return route.GetError();
         }
-        if (route.Value().backdropClosedWindow) {
+        if (route.Value().backdropClosedWindow || m_impl->uiWindowStack.GetStackDepth() != depthBefore) {
             m_impl->renderer.InvalidateAllExternalTextureViews();
             const auto updated = m_impl->uiWindowStack.Update(0.0);
             if (!updated) {
@@ -570,10 +629,9 @@ Result<void> Runtime2DApp::FeedTouch(input::EventKind kind, float logicalX, floa
     const int32_t ix = mapped.IsInside() ? static_cast<int32_t>(floorf(logicalX)) : -1;
     const int32_t iy = mapped.IsInside() ? static_cast<int32_t>(floorf(logicalY)) : -1;
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
-    if (m_impl->uiEnabled && m_impl->uiCtx.IsValid()) {
-        (void)m_impl->uiSystem.SetInputModality(m_impl->uiCtx, ui::UiInputModality::Touch);
-    }
+    SetRuntimeUiModality(*m_impl, ui::UiInputModality::Touch);
     if (m_impl->uiWindowStack.IsInitialized() && m_impl->uiWindowStack.GetStackDepth() > 0u) {
+        const uint32_t depthBefore = m_impl->uiWindowStack.GetStackDepth();
         Result<ui::UiInputRouteResult> route = Result<ui::UiInputRouteResult>::Success(ui::UiInputRouteResult{});
         if (kind == input::EventKind::Down) {
             route = m_impl->uiWindowStack.ProcessPointerDown(UiPointer(m_impl->input.TouchDevice(), pointerId),
@@ -590,7 +648,7 @@ Result<void> Runtime2DApp::FeedTouch(input::EventKind kind, float logicalX, floa
         if (route.IsErr()) {
             return route.GetError();
         }
-        if (route.Value().backdropClosedWindow) {
+        if (route.Value().backdropClosedWindow || m_impl->uiWindowStack.GetStackDepth() != depthBefore) {
             m_impl->renderer.InvalidateAllExternalTextureViews();
             const auto updated = m_impl->uiWindowStack.Update(0.0);
             if (!updated) {
@@ -682,15 +740,14 @@ Result<bool> Runtime2DApp::ClickPointer(int32_t x, int32_t y, uint64_t sequence,
         m_impl->uiRouteSeq = clickSeq;
     }
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
-    if (m_impl->uiEnabled && m_impl->uiCtx.IsValid()) {
-        (void)m_impl->uiSystem.SetInputModality(m_impl->uiCtx, ui::UiInputModality::KeyboardMouse);
-    }
+    SetRuntimeUiModality(*m_impl, ui::UiInputModality::KeyboardMouse);
     if (m_impl->uiWindowStack.IsInitialized() && m_impl->uiWindowStack.GetStackDepth() > 0u) {
+        const uint32_t depthBefore = m_impl->uiWindowStack.GetStackDepth();
         Result<ui::UiInputRouteResult> route = m_impl->uiWindowStack.ProcessPointerClick(x, y, clickSeq);
         if (route.IsErr()) {
             return route.GetError();
         }
-        if (route.Value().backdropClosedWindow) {
+        if (route.Value().backdropClosedWindow || m_impl->uiWindowStack.GetStackDepth() != depthBefore) {
             m_impl->renderer.InvalidateAllExternalTextureViews();
             const auto updated = m_impl->uiWindowStack.Update(0.0);
             if (!updated) {

@@ -2350,11 +2350,80 @@ inline uint64_t RunSuite25() noexcept {
         CHECK(kSuite, stack.GetWindowElementScroll(StringView("scroll_win"), StringView("outer_scroll"), outL, outT2).IsOk());
         CHECK(kSuite, inT2 == inT && outT2 > 0.0f);
 
-        // Modal window blocks wheel bleed to lower scroll_win!
-        CHECK(kSuite, stack.PushWindow(MakeConfirmDesc(true, false)).IsOk());
+        // Modal window with its OWN nested scroll containers: wheel inside modal scrolls modal ONLY
+        // without bleeding to lower scroll_win, and backdrop wheel is blocked with zero bleed!
+        static const char* kModalNestedScrollRml =
+            "<rml><head><link type=\"text/rcss\" href=\"theme_en.rcss\"/><style>"
+            "scrollbarvertical { width: 12px; }"
+            "#modal_outer_scroll { position:absolute;left:420px;top:160px;width:320px;height:220px;overflow:auto;background-color:#36222a; }"
+            "#modal_inner_scroll { display:block;width:260px;height:90px;overflow:auto;background-color:#4a303a; }"
+            ".msrow { display:block;width:220px;height:32px; }"
+            "</style></head><body><div id=\"modal_backdrop\" class=\"modal-backdrop\">"
+            "<div id=\"modal_outer_scroll\">"
+            "<div id=\"modal_inner_scroll\">"
+            "<button id=\"min_0\" class=\"msrow\">MIn 0</button><button id=\"min_1\" class=\"msrow\">MIn 1</button>"
+            "<button id=\"min_2\" class=\"msrow\">MIn 2</button><button id=\"min_3\" class=\"msrow\">MIn 3</button>"
+            "<button id=\"min_4\" class=\"msrow\">MIn 4</button><button id=\"min_5\" class=\"msrow\">MIn 5</button>"
+            "</div>"
+            "<button id=\"mout_0\" class=\"msrow\">MOut 0</button><button id=\"mout_1\" class=\"msrow\">MOut 1</button>"
+            "<button id=\"mout_2\" class=\"msrow\">MOut 2</button><button id=\"mout_3\" class=\"msrow\">MOut 3</button>"
+            "<button id=\"mout_4\" class=\"msrow\">MOut 4</button><button id=\"mout_5\" class=\"msrow\">MOut 5</button>"
+            "</div></div></body></rml>";
+        UiWindowDesc modalScrollDesc{};
+        modalScrollDesc.windowId = StringView("modal_scroll_win");
+        modalScrollDesc.mode = UiWindowMode::Modal;
+        modalScrollDesc.isInlineRml = true;
+        modalScrollDesc.rmlContent = StringView(kModalNestedScrollRml);
+        modalScrollDesc.backdropElementId = StringView("modal_backdrop");
+        modalScrollDesc.defaultFocusElementId = StringView("min_0");
+        CHECK(kSuite, stack.PushWindow(modalScrollDesc).IsOk());
         CHECK(kSuite, stack.Update(0.0).IsOk());
+
+        const UiRectI modalInRect =
+            stack.GetWindowElementRect(StringView("modal_scroll_win"), StringView("modal_inner_scroll")).Value();
+        const UiRectI modalOutRect =
+            stack.GetWindowElementRect(StringView("modal_scroll_win"), StringView("modal_outer_scroll")).Value();
+        CHECK(kSuite, !modalInRect.IsEmpty() && !modalOutRect.IsEmpty());
+
+        for (uint64_t step = 0u; step < 3u; ++step) {
+            const Result<UiInputRouteResult> mwr = stack.ProcessPointerWheel(
+                modalInRect.CenterX(), modalInRect.CenterY(), 0.0f, 3.0f, 0u, 25u + step);
+            CHECK(kSuite, mwr.IsOk() && mwr.Value().consumed && mwr.Value().blockedByModal &&
+                              mwr.Value().hitWindowId.Equals(StringView("modal_scroll_win")));
+        }
+        for (int t = 0; t < 20; ++t) {
+            CHECK(kSuite, stack.Update(0.05).IsOk());
+        }
+        float mInL = 0.0f, mInT = 0.0f, mOutL = 0.0f, mOutT = 0.0f;
+        CHECK(kSuite, stack.GetWindowElementScroll(StringView("modal_scroll_win"), StringView("modal_inner_scroll"),
+                                                   mInL, mInT)
+                          .IsOk());
+        CHECK(kSuite, stack.GetWindowElementScroll(StringView("modal_scroll_win"), StringView("modal_outer_scroll"),
+                                                   mOutL, mOutT)
+                          .IsOk());
+        CHECK(kSuite, mInT > 0.0f && mOutT == 0.0f);
+
+        // Wheel over modal outer area below modal inner scrolls ONLY modal outer.
+        for (uint64_t step = 0u; step < 3u; ++step) {
+            const Result<UiInputRouteResult> mwr = stack.ProcessPointerWheel(
+                modalOutRect.CenterX(), modalOutRect.y + modalOutRect.height - 20, 0.0f, 3.0f, 0u, 30u + step);
+            CHECK(kSuite, mwr.IsOk() && mwr.Value().consumed && mwr.Value().blockedByModal);
+        }
+        for (int t = 0; t < 20; ++t) {
+            CHECK(kSuite, stack.Update(0.05).IsOk());
+        }
+        float mInT2 = 0.0f, mOutT2 = 0.0f;
+        CHECK(kSuite, stack.GetWindowElementScroll(StringView("modal_scroll_win"), StringView("modal_inner_scroll"),
+                                                   mInL, mInT2)
+                          .IsOk());
+        CHECK(kSuite, stack.GetWindowElementScroll(StringView("modal_scroll_win"), StringView("modal_outer_scroll"),
+                                                   mOutL, mOutT2)
+                          .IsOk());
+        CHECK(kSuite, mInT2 == mInT && mOutT2 > 0.0f);
+
+        // Wheel over lower scroll_win area while modal is active: blocked by modal barrier with ZERO bleed!
         const Result<UiInputRouteResult> modalBlockedWheel =
-            stack.ProcessPointerWheel(innerRect.CenterX(), innerRect.CenterY(), 0.0f, 3.0f, 0u, 30u);
+            stack.ProcessPointerWheel(innerRect.CenterX(), innerRect.CenterY(), 0.0f, 3.0f, 0u, 35u);
         CHECK(kSuite, modalBlockedWheel.IsOk() && modalBlockedWheel.Value().consumed &&
                           modalBlockedWheel.Value().blockedByModal);
         for (int t = 0; t < 10; ++t) {
@@ -2364,6 +2433,12 @@ inline uint64_t RunSuite25() noexcept {
         CHECK(kSuite, stack.GetWindowElementScroll(StringView("scroll_win"), StringView("inner_scroll"), inL, inT3).IsOk());
         CHECK(kSuite, inT3 == inT2);
         CHECK(kSuite, stack.PopWindow().IsOk());
+
+        // Wheel over empty space outside any Overlay window (no modal) falls through to gameplay!
+        const Result<UiInputRouteResult> emptySpaceWheel =
+            stack.ProcessPointerWheel(1150, 650, 0.0f, 2.0f, 0u, 36u);
+        CHECK(kSuite, emptySpaceWheel.IsOk() && !emptySpaceWheel.Value().consumed &&
+                          !emptySpaceWheel.Value().blockedByModal);
         CHECK(kSuite, stack.CloseWindow(StringView("scroll_win")).IsOk());
 
         // 3. CORE-47 G-03: SetWindowElementVisible(..., false) migrates focus & cancels capture!
@@ -2510,6 +2585,175 @@ inline uint64_t RunSuite25() noexcept {
         CHECK(kSuite, stack.GetFocusedWindowId() == StringView("theme_win") &&
                           stack.GetFocusedElementId() == StringView("btn_theme_ok"));
 
+        // 6. CORE-46 GAP-46-01: UiWindowStack input modality switching, gamepad navigation,
+        //    capture cancellation, modal isolation, confirm-guard & single-shot Cancel!
+        {
+            // Canonical gamepad nav key-code encoding round-trip & physical key isolation.
+            for (uint32_t a = 0u; a <= static_cast<uint32_t>(UiGamepadNavAction::Cancel); ++a) {
+                const UiGamepadNavAction expected = static_cast<UiGamepadNavAction>(a);
+                const uint32_t encoded = UiWindowStack::EncodeGamepadNavKeyCode(expected);
+                UiGamepadNavAction decoded = UiGamepadNavAction::Up;
+                CHECK(kSuite, UiWindowStack::TryDecodeGamepadNavKeyCode(encoded, decoded) && decoded == expected);
+            }
+            UiGamepadNavAction unusedDecoded = UiGamepadNavAction::Up;
+            CHECK(kSuite, !UiWindowStack::TryDecodeGamepadNavKeyCode(13u, unusedDecoded));
+            CHECK(kSuite, !UiWindowStack::TryDecodeGamepadNavKeyCode(272u, unusedDecoded));
+            CHECK(kSuite, !UiWindowStack::TryDecodeGamepadNavKeyCode(0x1008u, unusedDecoded));
+
+            static const char* kGamepadGridRml =
+                "<rml><head><link type=\"text/rcss\" href=\"theme_en.rcss\"/></head>"
+                "<body><div style=\"position:absolute;left:40px;top:160px;width:440px;height:240px;background-color:#202c3d;\" data-model=\"game_ui\">"
+                "<button id=\"gp_tl\" style=\"position:absolute;left:20px;top:20px;width:120px;height:44px;margin-top:0px;\" data-event-click=\"inv_use(102)\">TopLeft</button>"
+                "<button id=\"gp_tr\" style=\"position:absolute;left:180px;top:20px;width:120px;height:44px;margin-top:0px;\" data-event-click=\"detail_equip(103)\">TopRight</button>"
+                "<button id=\"gp_bl\" style=\"position:absolute;left:20px;top:100px;width:120px;height:44px;margin-top:0px;\" data-event-click=\"hud_skill(101)\">BotLeft</button>"
+                "<button id=\"gp_dis\" style=\"position:absolute;left:180px;top:100px;width:120px;height:44px;margin-top:0px;\" disabled=\"disabled\" data-event-click=\"confirm_cancel(105)\">Disabled</button>"
+                "<button id=\"gp_passive\" style=\"position:absolute;left:320px;top:20px;width:100px;height:44px;margin-top:0px;pointer-events:none;focus:none;\" data-event-click=\"confirm_cancel(105)\">Passive</button>"
+                "</div></body></rml>";
+            UiWindowDesc gpWin{};
+            gpWin.windowId = StringView("gp_grid_win");
+            gpWin.mode = UiWindowMode::Overlay;
+            gpWin.isInlineRml = true;
+            gpWin.rmlContent = StringView(kGamepadGridRml);
+            gpWin.defaultFocusElementId = StringView("gp_tl");
+            gpWin.handleBackAction = true;
+            CHECK(kSuite, stack.PushWindow(gpWin).IsOk());
+            CHECK(kSuite, stack.Update(0.0).IsOk());
+            CHECK(kSuite, stack.GetFocusedWindowId() == StringView("gp_grid_win"));
+            CHECK(kSuite, stack.GetFocusedElementId() == StringView("gp_tl"));
+
+            // Active pointer capture is canceled when modality transitions to Gamepad -> stale Up produces 0 click!
+            CHECK(kSuite, stack.SetInputModality(UiInputModality::KeyboardMouse).IsOk());
+            const UiInputModalityState modBefore = stack.GetInputModalityState();
+            CHECK(kSuite, modBefore.activeModality == UiInputModality::KeyboardMouse &&
+                              !modBefore.pointerHoverSuppressed);
+            const UiRectI tlRect = stack.GetWindowElementRect(StringView("gp_grid_win"), StringView("gp_tl")).Value();
+            CHECK(kSuite, ui.BeginStep(ctx, 60u).IsOk());
+            CHECK(kSuite, stack.ProcessPointerDown(77u, tlRect.CenterX(), tlRect.CenterY(), 60u).Value().captureStarted);
+            CHECK(kSuite, stack.IsPointerCaptureActive());
+
+            const Result<UiKeyRouteResult> navRight =
+                stack.ProcessGamepadNavigation(UiGamepadNavAction::Right, true, 61u);
+            CHECK(kSuite, navRight.IsOk() && navRight.Value().consumedByUi && navRight.Value().consumedByControl);
+            CHECK(kSuite, !stack.IsPointerCaptureActive());
+            CHECK(kSuite, stack.GetFocusedElementId() == StringView("gp_tr"));
+            const UiInputModalityState modGp = stack.GetInputModalityState();
+            CHECK(kSuite, modGp.activeModality == UiInputModality::Gamepad &&
+                              modGp.previousModality == UiInputModality::KeyboardMouse &&
+                              modGp.pointerHoverSuppressed && modGp.switchCount == modBefore.switchCount + 1u);
+
+            // Stale pointer Up after Gamepad switch must be canceled with zero click!
+            const Result<UiInputRouteResult> stalePtrUp =
+                stack.ProcessPointerUp(77u, tlRect.CenterX(), tlRect.CenterY(), 62u);
+            CHECK(kSuite, stalePtrUp.IsOk() && stalePtrUp.Value().captureCanceled && !stalePtrUp.Value().triggeredClick);
+            CHECK(kSuite, ui.DrainActionEvents(ctx, drained.AsSpan()) == 0u);
+
+            // Directional & cyclic nav skips disabled (#gp_dis) and passive (#gp_passive) controls!
+            CHECK(kSuite, stack.ProcessGamepadNavigation(UiGamepadNavAction::Down, true, 63u).IsOk());
+            CHECK(kSuite, stack.GetFocusedElementId() == StringView("gp_bl"));
+            CHECK(kSuite, stack.ProcessGamepadNavigation(UiGamepadNavAction::FocusNext, true, 64u).IsOk());
+            CHECK(kSuite, stack.GetFocusedElementId() == StringView("gp_tl"));
+            CHECK(kSuite, stack.ProcessGamepadNavigation(UiGamepadNavAction::FocusPrev, true, 65u).IsOk());
+            CHECK(kSuite, stack.GetFocusedElementId() == StringView("gp_bl"));
+
+            // Confirm single-shot hold debounce: pressed=true fires ONCE, held pressed=true ignored, release resets!
+            CHECK(kSuite, ui.BeginStep(ctx, 61u).IsOk());
+            const Result<UiKeyRouteResult> gpConf1 =
+                stack.ProcessGamepadNavigation(UiGamepadNavAction::Confirm, true, 66u);
+            const Result<UiKeyRouteResult> gpConfHeld =
+                stack.ProcessGamepadNavigation(UiGamepadNavAction::Confirm, true, 67u);
+            CHECK(kSuite, gpConf1.IsOk() && gpConf1.Value().consumedByControl);
+            CHECK(kSuite, gpConfHeld.IsOk() && gpConfHeld.Value().consumedByControl);
+            CHECK(kSuite, ui.DrainActionEvents(ctx, drained.AsSpan()) == 1u && drained[0].actionId == 101u);
+            CHECK(kSuite, stack.ProcessGamepadNavigation(UiGamepadNavAction::Confirm, false, 68u).IsOk());
+
+            // Gamepad navigation + Modal ConfirmGuard (unarmed blocked -> armed single-shot auto-close + focus restore)!
+            UiConfirmDialogDesc gpConfDesc{};
+            gpConfDesc.windowDesc = MakeConfirmDesc(true, false);
+            gpConfDesc.windowDesc.isInlineRml = true;
+            gpConfDesc.windowDesc.rmlContent = StringView(kKbConfirmRml);
+            gpConfDesc.confirmElementId = StringView("btn_confirm");
+            gpConfDesc.cancelElementId = StringView("btn_cancel");
+            gpConfDesc.requestTag = 4601u;
+            gpConfDesc.confirmArmDelaySeconds = 0.5f;
+            gpConfDesc.allowBackToCancel = false;
+            gpConfDesc.autoCloseOnDecision = true;
+            CHECK(kSuite, stack.PushConfirmDialog(gpConfDesc).IsOk());
+            CHECK(kSuite, stack.Update(0.1).IsOk());
+            CHECK(kSuite, !stack.IsConfirmDialogArmed(StringView("confirm_dialog")));
+            CHECK(kSuite, stack.GetFocusedWindowId() == StringView("confirm_dialog") &&
+                              stack.GetFocusedElementId() == StringView("btn_confirm"));
+
+            // Modal barrier keeps directional nav strictly inside confirm_dialog and blocks Cancel when allowBackToCancel=false!
+            CHECK(kSuite, stack.ProcessGamepadNavigation(UiGamepadNavAction::Down, true, 70u).IsOk());
+            CHECK(kSuite, stack.GetFocusedWindowId() == StringView("confirm_dialog") &&
+                              stack.GetFocusedElementId() == StringView("btn_cancel"));
+            CHECK(kSuite, stack.ProcessGamepadNavigation(UiGamepadNavAction::Up, true, 71u).IsOk());
+            CHECK(kSuite, stack.GetFocusedElementId() == StringView("btn_confirm"));
+
+            const Result<UiKeyRouteResult> blockedCancel =
+                stack.ProcessGamepadNavigation(UiGamepadNavAction::Cancel, true, 72u);
+            CHECK(kSuite, blockedCancel.IsOk() && blockedCancel.Value().blockedByModal &&
+                              stack.IsWindowAlive(StringView("confirm_dialog")));
+            CHECK(kSuite, stack.ProcessGamepadNavigation(UiGamepadNavAction::Cancel, false, 73u).IsOk());
+
+            // Unarmed Gamepad Confirm MUST be blocked with 0 actions and dialog alive!
+            CHECK(kSuite, ui.BeginStep(ctx, 62u).IsOk());
+            const Result<UiKeyRouteResult> unarmedGpConf =
+                stack.ProcessGamepadNavigation(UiGamepadNavAction::Confirm, true, 74u);
+            CHECK(kSuite, unarmedGpConf.IsOk() && unarmedGpConf.Value().consumedByUi &&
+                              unarmedGpConf.Value().blockedByModal);
+            CHECK(kSuite, stack.ProcessGamepadNavigation(UiGamepadNavAction::Confirm, false, 75u).IsOk());
+            CHECK(kSuite, ui.DrainActionEvents(ctx, drained.AsSpan()) == 0u);
+            CHECK(kSuite, stack.IsWindowAlive(StringView("confirm_dialog")));
+            const UiConfirmDialogResult gpPreRes =
+                stack.GetConfirmDialogResult(StringView("confirm_dialog")).Value();
+            CHECK(kSuite, gpPreRes.guardBlockedPrematureConfirm && gpPreRes.blockedConfirmAttempts == 1u &&
+                              gpPreRes.blockedRoutingAttempts >= 1u && gpPreRes.outcome == UiConfirmOutcome::Pending);
+
+            // Arm dialog -> Gamepad Confirm fires confirm_ok(104) ONCE, auto-closes dialog, and restores focus to gp_grid_win!
+            CHECK(kSuite, stack.Update(0.5).IsOk());
+            CHECK(kSuite, stack.IsConfirmDialogArmed(StringView("confirm_dialog")));
+            CHECK(kSuite, ui.BeginStep(ctx, 63u).IsOk());
+            const Result<UiKeyRouteResult> armedGpConf =
+                stack.ProcessGamepadNavigation(UiGamepadNavAction::Confirm, true, 76u);
+            CHECK(kSuite, armedGpConf.IsOk() && armedGpConf.Value().consumedByUi);
+            CHECK(kSuite, !stack.IsWindowAlive(StringView("confirm_dialog")));
+            CHECK(kSuite, stack.GetLastConfirmDialogResult().outcome == UiConfirmOutcome::Confirmed &&
+                              stack.GetLastConfirmDialogResult().requestTag == 4601u);
+            CHECK(kSuite, ui.DrainActionEvents(ctx, drained.AsSpan()) == 1u && drained[0].actionId == 104u);
+            CHECK(kSuite, stack.GetFocusedWindowId() == StringView("gp_grid_win") &&
+                              stack.GetFocusedElementId() == StringView("gp_bl"));
+
+            // Held Confirm after dialog auto-close MUST NOT leak a confirm to gp_grid_win!
+            CHECK(kSuite, ui.BeginStep(ctx, 64u).IsOk());
+            CHECK(kSuite, stack.ProcessGamepadNavigation(UiGamepadNavAction::Confirm, true, 77u).IsOk());
+            CHECK(kSuite, ui.DrainActionEvents(ctx, drained.AsSpan()) == 0u);
+            CHECK(kSuite, stack.ProcessGamepadNavigation(UiGamepadNavAction::Confirm, false, 78u).IsOk());
+
+            // Gamepad Cancel closes at most ONE dismissible window (gp_grid_win) and debounces held press!
+            const Result<UiKeyRouteResult> gpCancelClose =
+                stack.ProcessGamepadNavigation(UiGamepadNavAction::Cancel, true, 79u);
+            CHECK(kSuite, gpCancelClose.IsOk() && gpCancelClose.Value().consumedByControl &&
+                              !stack.IsWindowAlive(StringView("gp_grid_win")));
+            CHECK(kSuite, stack.GetFocusedWindowId() == StringView("theme_win"));
+            CHECK(kSuite, stack.ProcessGamepadNavigation(UiGamepadNavAction::Cancel, true, 80u).IsOk());
+            CHECK(kSuite, stack.IsWindowAlive(StringView("theme_win")));
+            CHECK(kSuite, stack.ProcessGamepadNavigation(UiGamepadNavAction::Cancel, false, 81u).IsOk());
+
+            // Modality transitions: Gamepad -> Touch -> KeyboardMouse!
+            CHECK(kSuite, stack.SetInputModality(UiInputModality::Touch).IsOk());
+            const UiInputModalityState modTouch = stack.GetInputModalityState();
+            CHECK(kSuite, modTouch.activeModality == UiInputModality::Touch &&
+                              modTouch.previousModality == UiInputModality::Gamepad &&
+                              !modTouch.pointerHoverSuppressed);
+            CHECK(kSuite, stack.SetInputModality(UiInputModality::KeyboardMouse).IsOk());
+            const UiInputModalityState modKbm = stack.GetInputModalityState();
+            CHECK(kSuite, modKbm.activeModality == UiInputModality::KeyboardMouse &&
+                              modKbm.previousModality == UiInputModality::Touch &&
+                              !modKbm.pointerHoverSuppressed);
+            fp = FoldU64(fp, modKbm.switchCount);
+        }
+
         // Verify ClearAll & Shutdown observer notifications!
         stack.ClearAll();
         CHECK(kSuite, obsLog.clearEvents == 1u);
@@ -2527,7 +2771,7 @@ inline uint64_t RunSuite25() noexcept {
 
     if (g_failures == failBefore) {
         ++g_passedSuites;
-        printf("PASS %s modal_guard=1 wheel=1 hide_focus=1 kb_confirm_guard=1 replace_theme=1 leaks=0 fp=%016" PRIx64
+        printf("PASS %s modal_guard=1 wheel=1 hide_focus=1 kb_confirm_guard=1 replace_theme=1 gamepad_nav=1 leaks=0 fp=%016" PRIx64
                "\n",
                kSuite, fp);
     }
