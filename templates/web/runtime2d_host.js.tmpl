@@ -206,6 +206,251 @@ const SUSPEND_REASON = Object.freeze({
   SURFACE_LOST: 1 << 5,
 });
 
+const MAX_HAPTICS_DURATION_MS = 5000;
+
+function readNavigatorGamepads(navigatorImpl) {
+  const nav = navigatorImpl !== undefined ? navigatorImpl : globalThis.navigator;
+  if (!nav || typeof nav.getGamepads !== 'function') return null;
+  try {
+    const pads = nav.getGamepads();
+    return pads && typeof pads.length === 'number' ? pads : null;
+  } catch {
+    return null;
+  }
+}
+
+function resolveGamepadByIndex(pads, padIndex) {
+  if (!pads) return null;
+  const direct = pads[padIndex];
+  if (direct && (direct.index === undefined || direct.index === padIndex)) return direct;
+  for (let i = 0; i < pads.length; ++i) {
+    const pad = pads[i];
+    if (pad && pad.index === padIndex) return pad;
+  }
+  return null;
+}
+
+function muteGamepadActuator(actuator) {
+  if (!actuator || typeof actuator !== 'object') return false;
+  let muted = false;
+  if (typeof actuator.reset === 'function') {
+    try {
+      const res = actuator.reset();
+      if (res && typeof res.catch === 'function') res.catch(() => {});
+      muted = true;
+    } catch {
+      muted = false;
+    }
+  }
+  if (!muted && typeof actuator.playEffect === 'function') {
+    try {
+      const res = actuator.playEffect('dual-rumble', {
+        startDelay: 0,
+        duration: 0,
+        strongMagnitude: 0,
+        weakMagnitude: 0,
+      });
+      if (res && typeof res.catch === 'function') res.catch(() => {});
+      muted = true;
+    } catch {
+      muted = false;
+    }
+  }
+  return muted;
+}
+
+// Wave 12: Web Gamepad dual-rumble haptics pulse with fail-closed validation and [0,1] / [0,5000]ms clamping.
+function pulseGamepadHaptics(padIndex, low, high, durationMs, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  if (typeof padIndex !== 'number' || !Number.isInteger(padIndex) || padIndex < 0 ||
+      typeof low !== 'number' || !Number.isFinite(low) || low < 0 ||
+      typeof high !== 'number' || !Number.isFinite(high) || high < 0 ||
+      typeof durationMs !== 'number' || !Number.isFinite(durationMs) || durationMs < 0) {
+    return {
+      ok: false,
+      reason: 'invalid_haptics_args',
+      padIndex,
+      low: 0,
+      high: 0,
+      durationMs: 0,
+    };
+  }
+  const clampedLow = Math.min(1, low);
+  const clampedHigh = Math.min(1, high);
+  const clampedDuration = Math.min(MAX_HAPTICS_DURATION_MS, durationMs);
+  if (opts.disposed) {
+    return {
+      ok: false,
+      reason: 'haptics_disposed',
+      padIndex,
+      low: clampedLow,
+      high: clampedHigh,
+      durationMs: clampedDuration,
+    };
+  }
+  if (opts.blocked) {
+    return {
+      ok: false,
+      reason: 'haptics_muted_background',
+      padIndex,
+      low: clampedLow,
+      high: clampedHigh,
+      durationMs: clampedDuration,
+    };
+  }
+  const pads = readNavigatorGamepads(opts.navigatorImpl);
+  if (!pads) {
+    return {
+      ok: false,
+      reason: 'gamepad_api_unavailable',
+      padIndex,
+      low: clampedLow,
+      high: clampedHigh,
+      durationMs: clampedDuration,
+    };
+  }
+  const pad = resolveGamepadByIndex(pads, padIndex);
+  if (!pad || pad.connected === false) {
+    return {
+      ok: false,
+      reason: 'gamepad_not_connected',
+      padIndex,
+      low: clampedLow,
+      high: clampedHigh,
+      durationMs: clampedDuration,
+    };
+  }
+  const actuator = pad.vibrationActuator;
+  if (!actuator || typeof actuator.playEffect !== 'function' ||
+      (Array.isArray(actuator.effects) && !actuator.effects.includes('dual-rumble'))) {
+    return {
+      ok: false,
+      reason: 'haptics_unsupported',
+      padIndex,
+      low: clampedLow,
+      high: clampedHigh,
+      durationMs: clampedDuration,
+    };
+  }
+  try {
+    const res = actuator.playEffect('dual-rumble', {
+      startDelay: 0,
+      duration: clampedDuration,
+      strongMagnitude: clampedLow,
+      weakMagnitude: clampedHigh,
+    });
+    if (res && typeof res.catch === 'function') res.catch(() => {});
+  } catch {
+    return {
+      ok: false,
+      reason: 'haptics_play_failed',
+      padIndex,
+      low: clampedLow,
+      high: clampedHigh,
+      durationMs: clampedDuration,
+    };
+  }
+  if (opts.activeActuators instanceof Map) {
+    opts.activeActuators.set(padIndex, actuator);
+  }
+  return {
+    ok: true,
+    effect: 'dual-rumble',
+    padIndex,
+    low: clampedLow,
+    high: clampedHigh,
+    strongMagnitude: clampedLow,
+    weakMagnitude: clampedHigh,
+    durationMs: clampedDuration,
+  };
+}
+
+function muteAllGamepadHaptics(options = {}) {
+  const opts = typeof options === 'string'
+    ? { reason: options }
+    : (options && typeof options === 'object' ? options : {});
+  const reason = typeof opts.reason === 'string' && opts.reason ? opts.reason : 'manual';
+  const actuators = new Set();
+  if (opts.activeActuators instanceof Map) {
+    for (const actuator of opts.activeActuators.values()) {
+      if (actuator) actuators.add(actuator);
+    }
+    opts.activeActuators.clear();
+  }
+  const pads = readNavigatorGamepads(opts.navigatorImpl);
+  if (pads) {
+    for (let i = 0; i < pads.length; ++i) {
+      const actuator = pads[i]?.vibrationActuator;
+      if (actuator) actuators.add(actuator);
+    }
+  }
+  let mutedCount = 0;
+  for (const actuator of actuators) {
+    if (muteGamepadActuator(actuator)) ++mutedCount;
+  }
+  return { ok: true, mutedCount, reason };
+}
+
+function createWebGamepadHapticsController({ navigatorImpl, isBlocked } = {}) {
+  const activeActuators = new Map();
+  let disposed = false;
+  let muteEventCount = 0;
+  let lastMuteReason = '';
+
+  function pulse(padIndex, low, high, durationMs) {
+    return pulseGamepadHaptics(padIndex, low, high, durationMs, {
+      navigatorImpl,
+      blocked: Boolean(isBlocked?.()),
+      disposed,
+      activeActuators,
+    });
+  }
+
+  function muteAll(reason = 'manual') {
+    const res = muteAllGamepadHaptics({ navigatorImpl, activeActuators, reason });
+    ++muteEventCount;
+    lastMuteReason = res.reason;
+    return res;
+  }
+
+  function handleDisconnected(ev) {
+    const pad = ev?.gamepad;
+    if (!pad || typeof pad !== 'object') {
+      return muteAll('gamepaddisconnected');
+    }
+    const actuators = new Set();
+    if (pad.vibrationActuator) actuators.add(pad.vibrationActuator);
+    if (Number.isInteger(pad.index)) {
+      const tracked = activeActuators.get(pad.index);
+      if (tracked) actuators.add(tracked);
+      activeActuators.delete(pad.index);
+    }
+    let mutedCount = 0;
+    for (const actuator of actuators) {
+      if (muteGamepadActuator(actuator)) ++mutedCount;
+    }
+    ++muteEventCount;
+    lastMuteReason = 'gamepaddisconnected';
+    return { ok: true, mutedCount, reason: 'gamepaddisconnected' };
+  }
+
+  function dispose() {
+    if (disposed) return { ok: true, mutedCount: 0, reason: 'dispose' };
+    disposed = true;
+    return muteAll('dispose');
+  }
+
+  return {
+    pulse,
+    muteAll,
+    handleDisconnected,
+    dispose,
+    get disposed() { return disposed; },
+    get muteEventCount() { return muteEventCount; },
+    get lastMuteReason() { return lastMuteReason; },
+  };
+}
+
 // Lossless 64-bit host microsecond timestamp split into unsigned (hi, lo) 32-bit words (C14-01 / C22-03).
 function splitHostTimestampUs(rawUs) {
   if (typeof rawUs === 'bigint') {
@@ -3961,6 +4206,120 @@ async function prepareRuntime2D({
     }
   }
 
+  function emptyBatchStats(reason) {
+    const out = {
+      available: !reason,
+      totalBatches: 0,
+      mergedDrawCalls: 0,
+      breaksByTexture: 0,
+      breaksByPipeline: 0,
+      breaksByBlend: 0,
+      breaksByScissorClip: 0,
+      breaksByMaterialParams: 0,
+      breaksByCapacity: 0,
+      breaksByOther: 0,
+      totalBreaks: 0,
+    };
+    if (reason) out.reason = reason;
+    return out;
+  }
+
+  function batchStats() {
+    if (typeof mod._nova_r2d_batch_stats_json !== 'function') {
+      return emptyBatchStats('batch_stats_unavailable');
+    }
+    const ptr = mod._nova_r2d_batch_stats_json();
+    if (!ptr) {
+      return emptyBatchStats('invalid_batch_stats_json');
+    }
+    try {
+      const parsed = JSON.parse(mod.UTF8ToString(ptr));
+      if (!parsed || typeof parsed !== 'object') {
+        return emptyBatchStats('invalid_batch_stats_json');
+      }
+      const toU32 = v => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? (v >>> 0) : 0);
+      const breaksByTexture = toU32(parsed.breaksByTexture);
+      const breaksByPipeline = toU32(parsed.breaksByPipeline);
+      const breaksByBlend = toU32(parsed.breaksByBlend);
+      const breaksByScissorClip = toU32(parsed.breaksByScissorClip);
+      const breaksByMaterialParams = toU32(parsed.breaksByMaterialParams);
+      const breaksByCapacity = toU32(parsed.breaksByCapacity);
+      const breaksByOther = toU32(parsed.breaksByOther);
+      const totalBreaks = typeof parsed.totalBreaks === 'number' && Number.isFinite(parsed.totalBreaks) &&
+          parsed.totalBreaks >= 0
+        ? (parsed.totalBreaks >>> 0)
+        : (breaksByTexture + breaksByPipeline + breaksByBlend + breaksByScissorClip +
+           breaksByMaterialParams + breaksByCapacity + breaksByOther);
+      return {
+        available: true,
+        totalBatches: toU32(parsed.totalBatches),
+        mergedDrawCalls: toU32(parsed.mergedDrawCalls),
+        breaksByTexture,
+        breaksByPipeline,
+        breaksByBlend,
+        breaksByScissorClip,
+        breaksByMaterialParams,
+        breaksByCapacity,
+        breaksByOther,
+        totalBreaks,
+      };
+    } catch {
+      return emptyBatchStats('invalid_batch_stats_json');
+    }
+  }
+
+  function setWorldYSort(minY, maxY, invertY = false) {
+    if (typeof minY !== 'number' || typeof maxY !== 'number' ||
+        !Number.isFinite(minY) || !Number.isFinite(maxY) ||
+        !(minY < maxY) || !Number.isFinite(maxY - minY) || !(maxY - minY > 0)) {
+      return {
+        ok: false,
+        reason: 'invalid_world_ysort_range',
+        lastError: 'invalid_world_ysort_range',
+      };
+    }
+    const fMin = Math.fround(minY);
+    const fMax = Math.fround(maxY);
+    if (!Number.isFinite(fMin) || !Number.isFinite(fMax) ||
+        !(fMin < fMax) || !Number.isFinite(fMax - fMin) || !(fMax - fMin > 0)) {
+      return {
+        ok: false,
+        reason: 'invalid_world_ysort_range',
+        lastError: 'invalid_world_ysort_range',
+      };
+    }
+    if (typeof mod._nova_r2d_set_world_ysort !== 'function') {
+      return {
+        ok: false,
+        reason: 'world_ysort_unavailable',
+        lastError: 'world_ysort_unavailable',
+      };
+    }
+    const ok = Boolean(mod._nova_r2d_set_world_ysort(fMin, fMax, invertY ? 1 : 0));
+    return {
+      ok,
+      minY: fMin,
+      maxY: fMax,
+      invertY: Boolean(invertY),
+      lastError: ok ? '' : mod.UTF8ToString(mod._nova_r2d_last_error()),
+    };
+  }
+
+  function clearWorldYSort() {
+    if (typeof mod._nova_r2d_clear_world_ysort !== 'function') {
+      return {
+        ok: false,
+        reason: 'world_ysort_unavailable',
+        lastError: 'world_ysort_unavailable',
+      };
+    }
+    const ok = Boolean(mod._nova_r2d_clear_world_ysort());
+    return {
+      ok,
+      lastError: ok ? '' : mod.UTF8ToString(mod._nova_r2d_last_error()),
+    };
+  }
+
   if (spritePngBytes && spritePngBytes.length > 0) {
     const initPngRes = loadSpritePngBytes(spritePngBytes);
     if (!initPngRes.ok) {
@@ -4140,6 +4499,9 @@ async function prepareRuntime2D({
   rollback.push(stopLoop);
   const lopts = { signal: listeners.signal };
   const textInput = createWebTextInput(mod, glCanvas, inputBlocked, listeners.signal, pressedKeys);
+  const gamepadHaptics = createWebGamepadHapticsController({
+    isBlocked: () => inputBlocked() || Boolean(document.hidden) || listeners.signal.aborted,
+  });
 
   function toCanvasCoords(ev) {
     const box = glCanvas.getBoundingClientRect();
@@ -4566,6 +4928,18 @@ async function prepareRuntime2D({
         cancelAllPointers(hostUs);
       }
     }
+    if (active) {
+      const muteReason = bit === SUSPEND_REASON.BLUR
+        ? 'blur'
+        : bit === SUSPEND_REASON.HIDDEN
+          ? 'visibilitychange'
+          : bit === SUSPEND_REASON.PAGE_SUSPEND
+            ? 'pagehide'
+            : bit === SUSPEND_REASON.DEVICE_LOST
+              ? 'device_lost'
+              : 'host_suspend';
+      gamepadHaptics.muteAll(muteReason);
+    }
     const ts = splitHostTimestampUs(hostUs);
     const ok = Boolean(mod._nova_r2d_set_suspend_reason(bit, active ? 1 : 0, ts.hi, ts.lo));
     if (wasBlocked !== isBlocked) {
@@ -4576,6 +4950,7 @@ async function prepareRuntime2D({
   }
   window.addEventListener('blur', () => setSuspendReason(SUSPEND_REASON.BLUR, true), lopts);
   window.addEventListener('focus', () => setSuspendReason(SUSPEND_REASON.BLUR, false), lopts);
+  window.addEventListener('gamepaddisconnected', ev => gamepadHaptics.handleDisconnected(ev), lopts);
   let inPageCache = false;
   window.addEventListener('pagehide', ev => {
     inPageCache = ev?.persisted === true;
@@ -4678,6 +5053,7 @@ async function prepareRuntime2D({
 
   listeners.signal.addEventListener('abort', () => {
     retryKey = '';
+    gamepadHaptics.dispose();
     if (retryButton || reloadButton) setStatusBanner('stopped', '', false);
     deviceRebuildPending = false;
     resetRecoveryCounters();
@@ -4692,6 +5068,7 @@ async function prepareRuntime2D({
     retryKey = '';
     pressedKeys.clear();
     textInput?.release();
+    gamepadHaptics.muteAll('webglcontextlost');
     cancelAllPointers();
     deviceRebuildPending = false;
     resetRecoveryCounters();
@@ -5093,6 +5470,11 @@ async function prepareRuntime2D({
     createChatLog,
     pushChatMessage,
     chatStats,
+    batchStats,
+    setWorldYSort,
+    clearWorldYSort,
+    pulseHaptics: (padIndex, low, high, durationMs) => gamepadHaptics.pulse(padIndex, low, high, durationMs),
+    muteHaptics: (reason = 'manual') => gamepadHaptics.muteAll(reason),
     textSelection: () => (textInput ? textInput.getSelection() : { focused: false, composing: false }),
     textSelectAll: () => (textInput ? textInput.selectAll() : false),
     textMoveCaret: (moveOp, extendSelection = false) => (textInput ? textInput.moveCaret(moveOp, extendSelection) : false),
@@ -5151,6 +5533,10 @@ if (typeof module !== 'undefined' && module.exports) {
     TOUCH_EVENT_KIND,
     ASYNC_VFS_ERR,
     SUSPEND_REASON,
+    MAX_HAPTICS_DURATION_MS,
+    pulseGamepadHaptics,
+    muteAllGamepadHaptics,
+    createWebGamepadHapticsController,
     isValidUiThemeId,
     isValidUiIdentifier,
     resolveKeyCode,

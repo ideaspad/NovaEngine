@@ -64,6 +64,12 @@ struct UiVirtualListRange {
 namespace nova::runtime2d {
 // Wave 2 Runtime2D UI theme facade defined in runtime_app_ui_assets.cpp (zero-STL ABI).
 [[nodiscard]] Result<void> SwitchRuntimeUiTheme(Runtime2DApp& app, StringView themeId) noexcept;
+// Wave 11 (C10) Runtime2D world Y-sort & batch-break telemetry facades (zero-STL ABI, no private headers).
+[[nodiscard]] Result<void> SetRuntimeWorldYSortRange(Runtime2DApp& app, float minY, float maxY,
+                                                     bool invertY) noexcept;
+void ClearRuntimeWorldYSortRange(Runtime2DApp& app) noexcept;
+[[nodiscard]] bool IsRuntimeWorldYSortEnabled(const Runtime2DApp& app) noexcept;
+[[nodiscard]] render::BatchBreakStats QueryRuntimeLastBatchBreakStats(const Runtime2DApp& app) noexcept;
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
 // Wave 5 Runtime2D safe rich-text & virtualized chat log facade defined in runtime_app_ui_assets.cpp (zero-STL ABI).
 [[nodiscard]] Result<void> SetRuntimeUiRichText(Runtime2DApp& app, StringView windowId, StringView elementId,
@@ -419,6 +425,7 @@ char gLastError[512]{};
 char gJsonBuf[32768]{};
 char gTextSelectionJsonBuf[4096]{};
 char gChatStatsJsonBuf[1024]{};
+char gBatchStatsJsonBuf[512]{};
 char gActiveUiTheme[64]{};
 uint64_t gUiThemeGeneration = 0u;
 
@@ -1330,6 +1337,7 @@ void ShutdownInternal(uint64_t& outLive, uint64_t& outPending, bool& outClean) n
     gTextSession.Reset();
     ResetHostPresentationState();
     ResetHostChatLogs();
+    gBatchStatsJsonBuf[0] = '\0';
     gWorkerDiag = WebWorkerThreadDiagnostics{};
     gActiveUiTheme[0] = '\0';
     gUiThemeGeneration = 0u;
@@ -1830,6 +1838,7 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_init(
     gReadbackRgba.Reset();
     gTextSession.Reset();
     ResetHostChatLogs();
+    gBatchStatsJsonBuf[0] = '\0';
     SetActiveUiThemeState(StringView("default"));
     gUiThemeGeneration = 1u;
     {
@@ -2597,6 +2606,67 @@ EMSCRIPTEN_KEEPALIVE const char* nova_r2d_chat_stats_json(const char* chatId) {
 #else
     return emitNotFound(chatId);
 #endif
+}
+
+// Wave 12 (C10): Live BatchBreakStats JSON telemetry & world QuantizedYSort range bridge.
+EMSCRIPTEN_KEEPALIVE const char* nova_r2d_batch_stats_json() {
+    render::BatchBreakStats stats{};
+    if (gInitialized && !gContextLost && !gApp.IsDeviceLost()) {
+        stats = ::nova::runtime2d::QueryRuntimeLastBatchBreakStats(gApp);
+    }
+    snprintf(gBatchStatsJsonBuf, sizeof(gBatchStatsJsonBuf),
+             "{\"totalBatches\":%u,\"mergedDrawCalls\":%u,\"breaksByTexture\":%u,"
+             "\"breaksByPipeline\":%u,\"breaksByBlend\":%u,\"breaksByScissorClip\":%u,"
+             "\"breaksByMaterialParams\":%u,\"breaksByCapacity\":%u,\"breaksByOther\":%u,"
+             "\"totalBreaks\":%u}",
+             stats.totalBatches,
+             stats.mergedDrawCalls,
+             stats.breaksByTexture,
+             stats.breaksByPipeline,
+             stats.breaksByBlend,
+             stats.breaksByScissorClip,
+             stats.breaksByMaterialParams,
+             stats.breaksByCapacity,
+             stats.breaksByOther,
+             stats.TotalBreaks());
+    return gBatchStatsJsonBuf;
+}
+
+EMSCRIPTEN_KEEPALIVE int nova_r2d_set_world_ysort(float minY, float maxY, int invertY) {
+    if (!gInitialized || gContextLost || gApp.IsDeviceLost()) {
+        SetLastError("world_ysort: runtime unavailable");
+        return 0;
+    }
+    if (!IsFiniteF32(minY) || !IsFiniteF32(maxY)) {
+        SetLastError("world_ysort: minY and maxY must be finite");
+        return 0;
+    }
+    if (!(minY < maxY)) {
+        SetLastError("world_ysort: requires minY < maxY");
+        return 0;
+    }
+    const double span = static_cast<double>(maxY) - static_cast<double>(minY);
+    if (!IsFiniteF64(span) || !(span > 0.0)) {
+        SetLastError("world_ysort: span must be finite and positive");
+        return 0;
+    }
+    const Result<void> res = ::nova::runtime2d::SetRuntimeWorldYSortRange(gApp, minY, maxY, invertY != 0);
+    if (res.IsErr()) {
+        SetLastErrorView(res.GetError().message);
+        return 0;
+    }
+    SetLastError("");
+    return 1;
+}
+
+EMSCRIPTEN_KEEPALIVE int nova_r2d_clear_world_ysort() {
+    if (!gInitialized || gContextLost || gApp.IsDeviceLost()) {
+        SetLastError("world_ysort: runtime unavailable");
+        return 0;
+    }
+    ::nova::runtime2d::ClearRuntimeWorldYSortRange(gApp);
+    SetLastError("");
+    return 1;
 }
 
 // Explicit opt-in on-demand readback trigger.

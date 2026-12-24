@@ -205,6 +205,23 @@ function makeMockWasmModule({ renderScript = [1], growHeapOnBeginWrite = false }
   const knownRichTextTargets = new Set(['hud:rich_msg', 'rich_preview:rich_msg']);
   const richTextWrites = [];
   const chatLogs = new Map();
+  const batchStatsState = {
+    totalBatches: 12,
+    mergedDrawCalls: 48,
+    breaksByTexture: 4,
+    breaksByPipeline: 2,
+    breaksByBlend: 1,
+    breaksByScissorClip: 3,
+    breaksByMaterialParams: 1,
+    breaksByCapacity: 0,
+    breaksByOther: 1,
+  };
+  const worldYSortState = {
+    enabled: false,
+    minY: 0,
+    maxY: 0,
+    invertY: false,
+  };
   const escapeRml = s => String(s || '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
@@ -445,6 +462,33 @@ function makeMockWasmModule({ renderScript = [1], growHeapOnBeginWrite = false }
         activeSlots: visibleCount,
       }));
     },
+    _nova_r2d_batch_stats_json: () => {
+      const totalBreaks = batchStatsState.breaksByTexture + batchStatsState.breaksByPipeline +
+        batchStatsState.breaksByBlend + batchStatsState.breaksByScissorClip +
+        batchStatsState.breaksByMaterialParams + batchStatsState.breaksByCapacity +
+        batchStatsState.breaksByOther;
+      return allocStr(JSON.stringify({ ...batchStatsState, totalBreaks }));
+    },
+    _nova_r2d_set_world_ysort: (minY, maxY, invertY) => {
+      if (!Number.isFinite(minY) || !Number.isFinite(maxY) || !(minY < maxY)) {
+        lastError = 'world_ysort: invalid range';
+        return 0;
+      }
+      worldYSortState.enabled = true;
+      worldYSortState.minY = minY;
+      worldYSortState.maxY = maxY;
+      worldYSortState.invertY = Boolean(invertY);
+      lastError = '';
+      return 1;
+    },
+    _nova_r2d_clear_world_ysort: () => {
+      worldYSortState.enabled = false;
+      worldYSortState.minY = 0;
+      worldYSortState.maxY = 0;
+      worldYSortState.invertY = false;
+      lastError = '';
+      return 1;
+    },
     _nova_r2d_snapshot_json: () => {
       ++snapshotCalls;
       return allocStr(JSON.stringify({
@@ -469,6 +513,7 @@ function makeMockWasmModule({ renderScript = [1], growHeapOnBeginWrite = false }
       keyEvents, touchEvents, wheelEvents, cancelEvents,
       asyncCommits, asyncFails,
       richTextWrites, chatLogs,
+      batchStatsState, worldYSortState,
       waitForCompletion,
     },
   };
@@ -884,7 +929,235 @@ async function checkHostPurificationAndAsyncVfs() {
       }
     }
 
-    // Zero-STL & Wave 7 template integrity guard on runtime2d_main.cpp.tmpl
+    // Wave 12: BatchBreakStats JSON telemetry & World QuantizedYSort fail-closed checks
+    {
+      const bs = api.batchStats();
+      assert.equal(bs.available, true);
+      assert.equal(bs.totalBatches, 12);
+      assert.equal(bs.mergedDrawCalls, 48);
+      assert.equal(bs.breaksByTexture, 4);
+      assert.equal(bs.breaksByPipeline, 2);
+      assert.equal(bs.breaksByBlend, 1);
+      assert.equal(bs.breaksByScissorClip, 3);
+      assert.equal(bs.breaksByMaterialParams, 1);
+      assert.equal(bs.breaksByCapacity, 0);
+      assert.equal(bs.breaksByOther, 1);
+      assert.equal(bs.totalBreaks, 12);
+
+      const ysOk = api.setWorldYSort(-512, 2048, false);
+      assert.equal(ysOk.ok, true);
+      assert.equal(ysOk.lastError, '');
+      assert.equal(mock.stats.worldYSortState.enabled, true);
+      assert.equal(mock.stats.worldYSortState.minY, -512);
+      assert.equal(mock.stats.worldYSortState.maxY, 2048);
+      assert.equal(mock.stats.worldYSortState.invertY, false);
+
+      const ysInv = api.setWorldYSort(-100, 500, true);
+      assert.equal(ysInv.ok, true);
+      assert.equal(mock.stats.worldYSortState.invertY, true);
+
+      for (const bad of [
+        [NaN, 100, false],
+        [0, NaN, false],
+        [-Infinity, 100, false],
+        [0, Infinity, false],
+        [200, 100, false],
+        [100, 100, false],
+        [0, 1e300, false],
+        ['0', 100, false],
+        [null, 100, false],
+      ]) {
+        const res = api.setWorldYSort(bad[0], bad[1], bad[2]);
+        assert.equal(res.ok, false, `setWorldYSort(${bad.join(',')}) must fail closed`);
+        assert.equal(res.reason, 'invalid_world_ysort_range');
+      }
+      assert.equal(mock.stats.worldYSortState.minY, -100, 'rejected setWorldYSort must not mutate state');
+      assert.equal(mock.stats.worldYSortState.maxY, 500);
+      assert.equal(mock.stats.worldYSortState.invertY, true);
+
+      const ysClear = api.clearWorldYSort();
+      assert.equal(ysClear.ok, true);
+      assert.equal(mock.stats.worldYSortState.enabled, false);
+
+      // Older-mock graceful fallback when Wave 12 WASM exports are absent
+      const savedBatch = mock.mod._nova_r2d_batch_stats_json;
+      const savedSetYs = mock.mod._nova_r2d_set_world_ysort;
+      const savedClrYs = mock.mod._nova_r2d_clear_world_ysort;
+      delete mock.mod._nova_r2d_batch_stats_json;
+      delete mock.mod._nova_r2d_set_world_ysort;
+      delete mock.mod._nova_r2d_clear_world_ysort;
+      try {
+        const fallbackBs = api.batchStats();
+        assert.equal(fallbackBs.available, false);
+        assert.equal(fallbackBs.reason, 'batch_stats_unavailable');
+        assert.equal(fallbackBs.totalBatches, 0);
+        assert.equal(fallbackBs.mergedDrawCalls, 0);
+        assert.equal(api.setWorldYSort(0, 100, false).reason, 'world_ysort_unavailable');
+        assert.equal(api.clearWorldYSort().reason, 'world_ysort_unavailable');
+      } finally {
+        mock.mod._nova_r2d_batch_stats_json = savedBatch;
+        mock.mod._nova_r2d_set_world_ysort = savedSetYs;
+        mock.mod._nova_r2d_clear_world_ysort = savedClrYs;
+      }
+    }
+
+    // Wave 12: Web Gamepad dual-rumble haptics clamping, fail-closed rejection, and auto-mute
+    const origNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    const makePad = (index, { withReset = true, effects = ['dual-rumble'], connected = true } = {}) => {
+      const effectsLog = [];
+      let resetCalls = 0;
+      const vibrationActuator = {
+        type: 'dual-rumble',
+        effects,
+        playEffect(type, params) {
+          effectsLog.push({ type, ...params });
+          return Promise.resolve('complete');
+        },
+      };
+      if (withReset) {
+        vibrationActuator.reset = () => {
+          ++resetCalls;
+          return Promise.resolve('complete');
+        };
+      }
+      return {
+        index,
+        connected,
+        vibrationActuator,
+        effectsLog,
+        get resetCalls() { return resetCalls; },
+      };
+    };
+    const pad0 = makePad(0, { withReset: true });
+    const pad1 = makePad(1, { withReset: false });
+    const padUnsupported = makePad(2, { withReset: false, effects: ['trigger-rumble'] });
+    const padDisconnected = makePad(3, { withReset: true, connected: false });
+    let activeMockPads = [pad0, pad1, padUnsupported, padDisconnected];
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      writable: true,
+      value: { getGamepads: () => activeMockPads },
+    });
+    try {
+      // Clamping [0, 1] intensities and [0, 5000]ms duration
+      const clamped = api.pulseHaptics(0, 1.75, 2.5, 9999);
+      assert.equal(clamped.ok, true);
+      assert.equal(clamped.effect, 'dual-rumble');
+      assert.equal(clamped.low, 1);
+      assert.equal(clamped.high, 1);
+      assert.equal(clamped.durationMs, 5000);
+      assert.deepEqual(pad0.effectsLog.at(-1), {
+        type: 'dual-rumble',
+        startDelay: 0,
+        duration: 5000,
+        strongMagnitude: 1,
+        weakMagnitude: 1,
+      });
+
+      const mid = api.pulseHaptics(1, 0.25, 0.6, 180);
+      assert.equal(mid.ok, true);
+      assert.deepEqual(pad1.effectsLog.at(-1), {
+        type: 'dual-rumble',
+        startDelay: 0,
+        duration: 180,
+        strongMagnitude: 0.25,
+        weakMagnitude: 0.6,
+      });
+
+      const zeroPulse = api.pulseHaptics(0, 0, 0, 0);
+      assert.equal(zeroPulse.ok, true);
+      assert.equal(zeroPulse.durationMs, 0);
+
+      // Fail-closed rejection for NaN, Infinity, negative, non-integer padIndex, disconnected, unsupported
+      const pad0BeforeBad = pad0.effectsLog.length;
+      for (const badArgs of [
+        [-1, 0.5, 0.5, 100],
+        [0.5, 0.5, 0.5, 100],
+        [NaN, 0.5, 0.5, 100],
+        [Infinity, 0.5, 0.5, 100],
+        ['0', 0.5, 0.5, 100],
+        [0, NaN, 0.5, 100],
+        [0, Infinity, 0.5, 100],
+        [0, -Infinity, 0.5, 100],
+        [0, -0.01, 0.5, 100],
+        [0, 0.5, NaN, 100],
+        [0, 0.5, Infinity, 100],
+        [0, 0.5, -0.5, 100],
+        [0, 0.5, 0.5, NaN],
+        [0, 0.5, 0.5, Infinity],
+        [0, 0.5, 0.5, -1],
+      ]) {
+        const badRes = api.pulseHaptics(...badArgs);
+        assert.equal(badRes.ok, false, `pulseHaptics(${badArgs.join(',')}) must reject fail-closed`);
+        assert.equal(badRes.reason, 'invalid_haptics_args');
+      }
+      assert.equal(pad0.effectsLog.length, pad0BeforeBad, 'rejected haptics must never invoke playEffect');
+      assert.equal(api.pulseHaptics(2, 0.5, 0.5, 100).reason, 'haptics_unsupported');
+      assert.equal(api.pulseHaptics(3, 0.5, 0.5, 100).reason, 'gamepad_not_connected');
+      assert.equal(api.pulseHaptics(7, 0.5, 0.5, 100).reason, 'gamepad_not_connected');
+
+      // Standalone exported helpers + missing navigator fallback
+      assert.equal(host.pulseGamepadHaptics(0, 0.5, 0.5, 100, { navigatorImpl: null }).reason, 'gamepad_api_unavailable');
+      const standaloneMute = host.muteAllGamepadHaptics({ navigatorImpl: { getGamepads: () => [pad0] }, reason: 'test' });
+      assert.equal(standaloneMute.ok, true);
+      assert.equal(standaloneMute.mutedCount, 1);
+
+      // Auto-mute on blur (both reset() and playEffect(0,0,0) fallback) + blocked while blurred
+      assert.equal(api.pulseHaptics(0, 0.8, 0.4, 400).ok, true);
+      assert.equal(api.pulseHaptics(1, 0.8, 0.4, 400).ok, true);
+      const pad0ResetsBeforeBlur = pad0.resetCalls;
+      dom.emitWin('blur', {});
+      assert.equal(pad0.resetCalls, pad0ResetsBeforeBlur + 1, 'blur must auto-mute pad0 via reset()');
+      assert.deepEqual(pad1.effectsLog.at(-1), {
+        type: 'dual-rumble',
+        startDelay: 0,
+        duration: 0,
+        strongMagnitude: 0,
+        weakMagnitude: 0,
+      }, 'blur must auto-mute pad1 via zero-intensity fallback when reset() is absent');
+      assert.equal(api.pulseHaptics(0, 0.5, 0.5, 100).reason, 'haptics_muted_background');
+      dom.emitWin('focus', {});
+
+      // Auto-mute on visibilitychange (hidden)
+      assert.equal(api.pulseHaptics(0, 0.6, 0.3, 300).ok, true);
+      const pad0ResetsBeforeHidden = pad0.resetCalls;
+      dom.doc.hidden = true;
+      dom.emitDoc('visibilitychange', {});
+      assert.equal(pad0.resetCalls, pad0ResetsBeforeHidden + 1, 'visibilitychange(hidden) must auto-mute');
+      assert.equal(api.pulseHaptics(0, 0.5, 0.5, 100).reason, 'haptics_muted_background');
+      dom.doc.hidden = false;
+      dom.emitDoc('visibilitychange', {});
+
+      // Auto-mute on pagehide
+      assert.equal(api.pulseHaptics(0, 0.6, 0.3, 300).ok, true);
+      const pad0ResetsBeforePagehide = pad0.resetCalls;
+      dom.emitWin('pagehide', { persisted: true });
+      assert.equal(pad0.resetCalls, pad0ResetsBeforePagehide + 1, 'pagehide must auto-mute');
+      assert.equal(api.pulseHaptics(0, 0.5, 0.5, 100).reason, 'haptics_muted_background');
+      dom.emitWin('pageshow', { persisted: true });
+
+      // Auto-mute on gamepaddisconnected (targeted pad & fallback all)
+      assert.equal(api.pulseHaptics(0, 0.7, 0.5, 500).ok, true);
+      assert.equal(api.pulseHaptics(1, 0.7, 0.5, 500).ok, true);
+      const pad0ResetsBeforeDisc = pad0.resetCalls;
+      const pad1LogsBeforeDisc = pad1.effectsLog.length;
+      dom.emitWin('gamepaddisconnected', { gamepad: pad0 });
+      assert.equal(pad0.resetCalls, pad0ResetsBeforeDisc + 1, 'gamepaddisconnected must mute disconnected pad');
+      assert.equal(pad1.effectsLog.length, pad1LogsBeforeDisc, 'targeted disconnect must not mute unrelated pad');
+      dom.emitWin('gamepaddisconnected', {});
+      assert.deepEqual(pad1.effectsLog.at(-1), {
+        type: 'dual-rumble',
+        startDelay: 0,
+        duration: 0,
+        strongMagnitude: 0,
+        weakMagnitude: 0,
+      }, 'generic gamepaddisconnected must mute remaining active pads');
+    } finally {
+      if (origNavDesc) Object.defineProperty(globalThis, 'navigator', origNavDesc);
+      else delete globalThis.navigator;
+    }
+
+    // Zero-STL & Wave 7/12 template integrity guard on runtime2d_main.cpp.tmpl
     {
       const cppPath = path.resolve(__dirname, '../../templates/web/runtime2d_main.cpp.tmpl');
       if (fs.existsSync(cppPath)) {
@@ -898,6 +1171,12 @@ async function checkHostPurificationAndAsyncVfs() {
           'nova_r2d_chat_create',
           'nova_r2d_chat_push',
           'nova_r2d_chat_stats_json',
+          'nova_r2d_batch_stats_json',
+          'nova_r2d_set_world_ysort',
+          'nova_r2d_clear_world_ysort',
+          'QueryRuntimeLastBatchBreakStats',
+          'SetRuntimeWorldYSortRange',
+          'ClearRuntimeWorldYSortRange',
           'SetRuntimeUiRichText',
           'CreateRuntimeUiChatLog',
           'PushRuntimeUiChatMessage',
@@ -907,7 +1186,7 @@ async function checkHostPurificationAndAsyncVfs() {
           assert.ok(cpp.includes(sym), `runtime2d_main.cpp.tmpl missing ${sym}`);
         }
         assert.doesNotMatch(cpp,
-          /#include\s*<(vector|string|unordered_map|map|set|algorithm|memory|functional|optional|iostream|sstream|list|deque)>/,
+          /#include\s*<(vector|string|unordered_map|map|set|algorithm|memory|functional|optional|iostream|sstream|list|deque|cmath)>/,
           'runtime2d_main.cpp.tmpl must remain strictly zero-STL (ADR-0012)');
         assert.doesNotMatch(cpp, /#include\s*["<](?:.*\/)?ui_dom\.hpp[">]/,
           'runtime2d_main.cpp.tmpl must not include private nova_ui headers');
@@ -1808,18 +2087,44 @@ async function checkHostPurificationAndAsyncVfs() {
       dom.flushRaf(106000);
     }
 
-    // TD-018: shutdown cancels pending controls and rejects host retryContextRecovery.
-    mock.mod._nova_r2d_context_restored = () => { ++attempts; return 0; };
-    lose();
-    restore();
-    const afterExit = button().onclick;
-    api.shutdown();
-    delete globalThis.__novaRuntime2D;
-    assert.equal(dom.statusEl.button, null);
-    assert.equal(dom.statusEl.reloadButton, null);
-    afterExit();
-    assert.equal(api.retryContextRecovery().reason, 'shutdown');
-    assert.equal(attempts, 8, 'shutdown cancels pending controls');
+    // TD-018 + Wave 12: shutdown cancels pending controls, auto-mutes haptics on dispose, and rejects host retryContextRecovery.
+    let disposeMuteResets = 0;
+    const disposePad = {
+      index: 0,
+      connected: true,
+      vibrationActuator: {
+        type: 'dual-rumble',
+        playEffect: () => Promise.resolve('complete'),
+        reset: () => { ++disposeMuteResets; return Promise.resolve('complete'); },
+      },
+    };
+    const disposeNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      writable: true,
+      value: { getGamepads: () => [disposePad] },
+    });
+    try {
+      assert.equal(api.pulseHaptics(0, 0.5, 0.5, 250).ok, true);
+      mock.mod._nova_r2d_context_restored = () => { ++attempts; return 0; };
+      lose();
+      const resetsAfterLose = disposeMuteResets;
+      assert.ok(resetsAfterLose >= 1, 'webglcontextlost must auto-mute haptics');
+      restore();
+      const afterExit = button().onclick;
+      api.shutdown();
+      delete globalThis.__novaRuntime2D;
+      assert.equal(disposeMuteResets, resetsAfterLose + 1, 'host dispose/shutdown must auto-mute haptics');
+      assert.equal(api.pulseHaptics(0, 0.5, 0.5, 100).reason, 'haptics_disposed');
+      assert.equal(dom.statusEl.button, null);
+      assert.equal(dom.statusEl.reloadButton, null);
+      afterExit();
+      assert.equal(api.retryContextRecovery().reason, 'shutdown');
+      assert.equal(attempts, 8, 'shutdown cancels pending controls');
+    } finally {
+      if (disposeNavDesc) Object.defineProperty(globalThis, 'navigator', disposeNavDesc);
+      else delete globalThis.navigator;
+    }
 
   } finally {
     globalThis.__novaRuntime2D?.shutdown();
