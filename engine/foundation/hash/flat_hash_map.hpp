@@ -87,11 +87,23 @@ public:
     [[nodiscard]] MapStatus TryInsert(const K& key, const V& value) noexcept {
         return InsertInternal<false>(key, value);
     }
+    [[nodiscard]] MapStatus TryInsert(const K& key, V&& value) noexcept {
+        return InsertInternal<false>(key, std::move(value));
+    }
+    [[nodiscard]] MapStatus TryInsert(K&& key, const V& value) noexcept {
+        return InsertInternal<false>(std::move(key), value);
+    }
     [[nodiscard]] MapStatus TryInsert(K&& key, V&& value) noexcept {
         return InsertInternal<false>(std::move(key), std::move(value));
     }
     [[nodiscard]] MapStatus TryInsertOrAssign(const K& key, const V& value) noexcept {
         return InsertInternal<true>(key, value);
+    }
+    [[nodiscard]] MapStatus TryInsertOrAssign(const K& key, V&& value) noexcept {
+        return InsertInternal<true>(key, std::move(value));
+    }
+    [[nodiscard]] MapStatus TryInsertOrAssign(K&& key, const V& value) noexcept {
+        return InsertInternal<true>(std::move(key), value);
     }
     [[nodiscard]] MapStatus TryInsertOrAssign(K&& key, V&& value) noexcept {
         return InsertInternal<true>(std::move(key), std::move(value));
@@ -402,11 +414,14 @@ private:
         }
         const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
         const uintptr_t begin = reinterpret_cast<uintptr_t>(m_slots);
-        const uintptr_t end = begin + static_cast<size_t>(m_capacity) * sizeof(Slot);
-        if (addr < begin || addr >= end) {
+        if (addr < begin) {
             return false;
         }
         const uintptr_t delta = addr - begin;
+        const uintptr_t totalBytes = static_cast<uintptr_t>(m_capacity) * sizeof(Slot);
+        if (delta >= totalBytes) {
+            return false;
+        }
         outSlotIndex = static_cast<size_t>(delta / sizeof(Slot));
         outByteOffset = static_cast<size_t>(delta % sizeof(Slot));
         return true;

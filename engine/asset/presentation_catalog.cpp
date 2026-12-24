@@ -984,7 +984,7 @@ uint32_t PresentationCatalog::FindRootRecordIndex(AssetGUID guid, uint32_t varia
 Result<Array<uint32_t>> PresentationCatalog::CollectRootClosure(AllocatorContext allocator,
                                                                 Span<const RootRequest> roots, size_t maxEntries,
                                                                 CatalogDiagnostic* diag) const {
-    if (!allocator.IsValid() || maxEntries == 0u || roots.Size() == 0u) {
+    if (!allocator.IsValid() || maxEntries == 0u || !roots.Data() || roots.Size() == 0u) {
         return FailDiag(diag, CatalogErrorLayer::RootTable, ErrorCode::InvalidArgument, "roots",
                         "invalid closure request");
     }
@@ -1634,6 +1634,10 @@ Result<void> SpriteMapIndex::AddSpriteMap(uint32_t mapRecordIndex, const SpriteM
         const LookupKey key{row.spriteGuid, view.Variant()};
         const auto status = m_map.TryInsert(key, Entry{mapRecordIndex, i, view.AtlasGuid()});
         if (status != decltype(m_map)::MapStatus::Ok) {
+            for (uint32_t j = 0u; j < i; ++j) {
+                const SpriteMapRow prevRow = view.RowAt(j).Value();
+                (void)m_map.TryRemove(LookupKey{prevRow.spriteGuid, view.Variant()});
+            }
             return FailDiag(diag, CatalogErrorLayer::CrossReference, ErrorCode::OutOfMemory, "SpriteMapIndex",
                             "index insertion failed", row.spriteGuid, view.Variant(), mapRecordIndex, i);
         }
@@ -2978,6 +2982,9 @@ Result<void> PresentationCatalogMount::PrepareCandidate(Bytes catalogBytes, Byte
 
     const uint64_t activeEpoch = ActiveEpoch();
     const uint64_t candidateEpoch = m_nextMountEpoch++;
+    if (m_nextMountEpoch == 0u) {
+        m_nextMountEpoch = 1u;
+    }
 
     auto populateMountDiag = [&](CatalogDiagnostic* d, MountState* st) noexcept {
         if (d != nullptr) {
@@ -3096,65 +3103,59 @@ Result<void> PresentationCatalogMount::PrepareCandidate(Bytes catalogBytes, Byte
         const AssetKey key{rec.guid, assetType, rec.variant};
         const Content content{rec.contentVersion, rec.payloadBytes, Fnv1a64(wirePayload.Data(), wirePayload.Size())};
 
+        auto failMountStep = [&](Error err, const char* detail) noexcept -> Error {
+            candidate->ReleaseLeasesReverse();
+            (void)FailDiag(diag, CatalogErrorLayer::RuntimeMount, err.code, "Mount", detail, rec.guid, rec.variant,
+                           recIdx, uint32_t(i), rec.payloadOffset);
+            populateMountDiag(diag, candidate.Get());
+            return err;
+        };
+
         ReadLease lease;
         if (assetType == AssetType::Texture) {
             auto req = candidate->manager.Load<Texture>(key, content);
             if (!req) {
-                candidate->ReleaseLeasesReverse();
-                populateMountDiag(diag, candidate.Get());
-                return req.GetError();
+                return failMountStep(req.GetError(), "texture load failed");
             }
             const LoadTicket ticket = req.Value().subscription.ticket;
             if (req.Value().started) {
                 auto comp = candidate->manager.Complete(ticket, wirePayload);
                 if (!comp) {
                     (void)candidate->manager.Cancel(req.Value().subscription);
-                    candidate->ReleaseLeasesReverse();
-                    populateMountDiag(diag, candidate.Get());
-                    return comp;
+                    return failMountStep(comp.GetError(), "texture complete failed");
                 }
                 auto pub = candidate->manager.Publish(ticket);
                 if (!pub) {
-                    candidate->ReleaseLeasesReverse();
-                    populateMountDiag(diag, candidate.Get());
-                    return pub;
+                    (void)candidate->manager.Cancel(req.Value().subscription);
+                    return failMountStep(pub.GetError(), "texture publish failed");
                 }
             }
             auto acq = candidate->manager.Acquire(req.Value().handle);
             if (!acq) {
-                candidate->ReleaseLeasesReverse();
-                populateMountDiag(diag, candidate.Get());
-                return acq.GetError();
+                return failMountStep(acq.GetError(), "texture acquire failed");
             }
             lease = std::move(acq.Value());
         } else {
             auto req = candidate->manager.Load<Blob>(key, content);
             if (!req) {
-                candidate->ReleaseLeasesReverse();
-                populateMountDiag(diag, candidate.Get());
-                return req.GetError();
+                return failMountStep(req.GetError(), "blob load failed");
             }
             const LoadTicket ticket = req.Value().subscription.ticket;
             if (req.Value().started) {
                 auto comp = candidate->manager.Complete(ticket, wirePayload);
                 if (!comp) {
                     (void)candidate->manager.Cancel(req.Value().subscription);
-                    candidate->ReleaseLeasesReverse();
-                    populateMountDiag(diag, candidate.Get());
-                    return comp;
+                    return failMountStep(comp.GetError(), "blob complete failed");
                 }
                 auto pub = candidate->manager.Publish(ticket);
                 if (!pub) {
-                    candidate->ReleaseLeasesReverse();
-                    populateMountDiag(diag, candidate.Get());
-                    return pub;
+                    (void)candidate->manager.Cancel(req.Value().subscription);
+                    return failMountStep(pub.GetError(), "blob publish failed");
                 }
             }
             auto acq = candidate->manager.Acquire(req.Value().handle);
             if (!acq) {
-                candidate->ReleaseLeasesReverse();
-                populateMountDiag(diag, candidate.Get());
-                return acq.GetError();
+                return failMountStep(acq.GetError(), "blob acquire failed");
             }
             lease = std::move(acq.Value());
         }
