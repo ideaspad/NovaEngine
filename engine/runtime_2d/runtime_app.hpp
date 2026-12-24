@@ -224,6 +224,97 @@ struct RuntimeJobDiagnostics {
     uint64_t lastVisibilityHash = 0u;
 };
 
+// Wave 12: Gameplay hitstop/time-scale, 120-frame timing ring summary, gamepad haptics, and
+// transactional display metrics (pure Foundation ABI; zero STL, Kernel, or PAL header leaks).
+enum class RuntimeHitstopPolicy : uint8_t {
+    ExtendMax = 0u,
+    AccumulateClamped = 1u,
+    Replace = 2u,
+};
+
+enum class RuntimeFrameTimingMetric : uint8_t {
+    Total = 0u,
+    Sim = 1u,
+    Render = 2u,
+};
+
+struct RuntimeFrameTimingSummary {
+    uint64_t p50Us = 0u;
+    uint64_t p95Us = 0u;
+    uint64_t p99Us = 0u;
+    uint64_t maxUs = 0u;
+    double meanUs = 0.0;
+    uint32_t sampleCount = 0u;
+    uint32_t capacity = 120u;
+    uint64_t totalRecorded = 0u;
+    uint32_t hitstopFrameCount = 0u;
+};
+
+inline constexpr uint32_t kMaxRuntimeGamepadSlots = 4u;
+inline constexpr uint32_t kMaxRuntimeHapticsDurationMs = 5000u;
+
+struct RuntimeHapticsMotorState {
+    float lowFreqMotor = 0.0f;
+    float highFreqMotor = 0.0f;
+
+    [[nodiscard]] constexpr bool IsActive() const noexcept {
+        return lowFreqMotor > 0.0f || highFreqMotor > 0.0f;
+    }
+
+    [[nodiscard]] constexpr bool operator==(const RuntimeHapticsMotorState&) const noexcept = default;
+};
+
+struct RuntimeHapticsPulseRequest {
+    uint32_t slotIndex = 0u;
+    float lowFreqMotor = 0.0f;
+    float highFreqMotor = 0.0f;
+    uint32_t durationMs = 0u;
+    uint64_t expectedGeneration = 0u;
+};
+
+struct IRuntimeHapticsSink {
+    virtual ~IRuntimeHapticsSink() = default;
+    virtual void ApplyMotorState(uint32_t slotIndex, uint64_t deviceGeneration,
+                                 RuntimeHapticsMotorState motors) noexcept = 0;
+};
+
+enum class RuntimeDisplayOrientation : uint8_t {
+    Unknown = 0u,
+    Portrait = 1u,
+    PortraitUpsideDown = 2u,
+    LandscapeLeft = 3u,
+    LandscapeRight = 4u,
+};
+
+struct RuntimeDisplayMetricsSnapshot {
+    uint32_t logicalWidth = 0u;
+    uint32_t logicalHeight = 0u;
+    uint32_t physicalWidth = 0u;
+    uint32_t physicalHeight = 0u;
+    float dpiScale = 1.0f;
+    camera::SafeAreaInsets safeArea{};
+    RuntimeDisplayOrientation orientation = RuntimeDisplayOrientation::Unknown;
+    uint32_t displayId = 0u;
+    uint64_t metricsGeneration = 0u;
+
+    [[nodiscard]] constexpr float SafeViewportWidth() const noexcept {
+        return static_cast<float>(logicalWidth) - safeArea.left - safeArea.right;
+    }
+
+    [[nodiscard]] constexpr float SafeViewportHeight() const noexcept {
+        return static_cast<float>(logicalHeight) - safeArea.top - safeArea.bottom;
+    }
+
+    [[nodiscard]] constexpr bool operator==(const RuntimeDisplayMetricsSnapshot& rhs) const noexcept {
+        return logicalWidth == rhs.logicalWidth && logicalHeight == rhs.logicalHeight &&
+               physicalWidth == rhs.physicalWidth && physicalHeight == rhs.physicalHeight &&
+               dpiScale == rhs.dpiScale && safeArea.top == rhs.safeArea.top &&
+               safeArea.bottom == rhs.safeArea.bottom && safeArea.left == rhs.safeArea.left &&
+               safeArea.right == rhs.safeArea.right && orientation == rhs.orientation &&
+               displayId == rhs.displayId && metricsGeneration == rhs.metricsGeneration;
+    }
+};
+
 struct Runtime2DAppImpl;
 
 // Single convergence point for runtimeMode / simulationMode / ownership / conflict resolution (C22-01).
@@ -309,6 +400,42 @@ public:
     // Four clock domains (RFC-0012 Pillar 1 / WP-02 / WP-11): fixedDt, visualDt, uiUnscaledDt, interpolationAlpha.
     [[nodiscard]] RuntimeClockState CurrentClockState() const noexcept;
     [[nodiscard]] float InterpolationAlpha() const noexcept;
+
+    // Wave 12: Gameplay hitstop, slow-mo/fast-forward time-scale & 120-frame timing percentile summary
+    // (backed by KernelTimeScaleController & FrameTimingRing; preserves ABI & zero leaks).
+    [[nodiscard]] Result<void> SetGameplayTimeScale(double scale) noexcept;
+    [[nodiscard]] Result<void> TriggerGameplayHitstop(
+        double unscaledDurationSec, RuntimeHitstopPolicy policy = RuntimeHitstopPolicy::ExtendMax) noexcept;
+    void ClearGameplayHitstop() noexcept;
+    [[nodiscard]] double GameplayTimeScale() const noexcept;
+    [[nodiscard]] bool IsGameplayHitstopActive() const noexcept;
+    [[nodiscard]] double GameplayHitstopRemainingSeconds() const noexcept;
+    [[nodiscard]] RuntimeFrameTimingSummary QueryFrameTimingSummary(
+        RuntimeFrameTimingMetric metric = RuntimeFrameTimingMetric::Total) const noexcept;
+    void ResetFrameTiming() noexcept;
+
+    // Wave 12: Gamepad haptics & transactional display metrics (backed by PalHapticsController &
+    // DisplayMetricsTransaction; automatically mutes active haptics on pause/focus-lost/background/disconnect/Shutdown).
+    [[nodiscard]] Result<uint64_t> SyncGamepadConnection(uint32_t slotIndex, bool connected,
+                                                         uint64_t hostDeviceId = 0u,
+                                                         bool hapticsSupported = true) noexcept;
+    [[nodiscard]] Result<void> TriggerGamepadHaptics(const RuntimeHapticsPulseRequest& request) noexcept;
+    [[nodiscard]] Result<void> TriggerGamepadHaptics(uint32_t slotIndex, float lowFreqMotor, float highFreqMotor,
+                                                     uint32_t durationMs, uint64_t expectedGeneration = 0u) noexcept;
+    [[nodiscard]] Result<void> CancelGamepadHaptics(uint32_t slotIndex) noexcept;
+    void CancelAllGamepadHaptics() noexcept;
+    void AttachHapticsSink(IRuntimeHapticsSink* sink) noexcept;
+    [[nodiscard]] bool IsGamepadHapticsMuted() const noexcept;
+    [[nodiscard]] uint32_t ActiveGamepadRumbleCount() const noexcept;
+    [[nodiscard]] RuntimeHapticsMotorState QueryGamepadHapticsMotors(uint32_t slotIndex) const noexcept;
+
+    [[nodiscard]] RuntimeDisplayMetricsSnapshot QueryDisplayMetrics() const noexcept;
+    [[nodiscard]] Result<uint64_t> StageDisplayMetrics(const RuntimeDisplayMetricsSnapshot& candidate) noexcept;
+    [[nodiscard]] Result<RuntimeDisplayMetricsSnapshot> CommitDisplayMetrics(bool applyToSurface = true) noexcept;
+    bool RollbackDisplayMetrics() noexcept;
+    [[nodiscard]] size_t StagedDisplayMetricsCount() const noexcept;
+    [[nodiscard]] Result<RuntimeDisplayMetricsSnapshot> StageAndCommitDisplayMetrics(
+        const RuntimeDisplayMetricsSnapshot& candidate, bool applyToSurface = true) noexcept;
 
     // Lifecycle, focus & GPU device-loss recovery controls (REC-13 / WIRE-04 / C05-01).
     void SetPaused(bool paused) noexcept;

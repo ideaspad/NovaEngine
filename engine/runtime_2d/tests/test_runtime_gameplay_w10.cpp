@@ -985,12 +985,463 @@ bool RunRuntimeGameplayW10Tests(HeapAllocator& heap) noexcept {
     return true;
 }
 
+struct RecordingHapticsSink final : IRuntimeHapticsSink {
+    struct Event {
+        uint32_t slotIndex = 0u;
+        uint64_t generation = 0u;
+        RuntimeHapticsMotorState motors{};
+    };
+
+    static constexpr uint32_t kMaxEvents = 64u;
+    Event events[kMaxEvents]{};
+    uint32_t count = 0u;
+    uint32_t zeroWrites = 0u;
+
+    void ApplyMotorState(uint32_t slotIndex, uint64_t deviceGeneration,
+                         RuntimeHapticsMotorState motors) noexcept override {
+        if (count < kMaxEvents) {
+            events[count++] = Event{slotIndex, deviceGeneration, motors};
+        }
+        if (!motors.IsActive()) {
+            ++zeroWrites;
+        }
+    }
+
+    [[nodiscard]] const Event* Last() const noexcept { return count > 0u ? &events[count - 1u] : nullptr; }
+};
+
+struct StepMonotonicClock {
+    uint64_t nowNs = UINT64_C(1000000);
+    uint64_t stepNs = UINT64_C(250000); // 250 us per sample
+
+    static uint64_t Read(void* ctx) noexcept {
+        auto* self = static_cast<StepMonotonicClock*>(ctx);
+        self->nowNs += self->stepNs;
+        return self->nowNs;
+    }
+};
+
+bool RunRuntimeWave12Tests(HeapAllocator& heap) noexcept {
+    rhi::DeviceDesc desc{};
+    desc.backend = rhi::BackendType::Null;
+    desc.uploadRingBytes = 4u * 1024u * 1024u;
+    auto devRes = rhi::NullDevice::Create(heap.Context(), desc);
+    CHECK(devRes.IsOk());
+    auto& dev = *devRes.Value();
+
+    RecordingHapticsSink sink{};
+    StepMonotonicClock testClock{};
+
+    {
+        GameplayW10ScriptHost host{};
+        Runtime2DApp app;
+
+        // Pre-init fail-closed checks
+        CHECK(app.SetGameplayTimeScale(0.5).Code() == ErrorCode::InvalidState);
+        CHECK(app.TriggerGameplayHitstop(0.1).Code() == ErrorCode::InvalidState);
+        CHECK(app.GameplayTimeScale() == 1.0);
+        CHECK(!app.IsGameplayHitstopActive());
+        CHECK(app.QueryFrameTimingSummary().sampleCount == 0u);
+        CHECK(app.SyncGamepadConnection(0u, true).Code() == ErrorCode::InvalidState);
+        CHECK(app.TriggerGamepadHaptics(0u, 0.5f, 0.5f, 100u).Code() == ErrorCode::InvalidState);
+        CHECK(app.QueryDisplayMetrics().metricsGeneration == 0u);
+
+        ProjectConfig cfg{};
+        cfg.allocator = heap.Context();
+        cfg.device = &dev;
+        cfg.scriptHost = &host;
+        cfg.gameId = StringView("w12_hitstop_haptics_test");
+        cfg.buildId = StringView("w12-test-1");
+        cfg.sessionId = 12012u;
+        cfg.initialSceneName = StringView("stage_01");
+        cfg.initialLocale = StringView("en-US");
+        cfg.width = 640u;
+        cfg.height = 384u;
+        cfg.dpr = 1.0f;
+        cfg.enableUi = false;
+        cfg.headless = false;
+        cfg.workerThreadCount = 0u;
+        cfg.simulationMode = SimulationMode::ScriptDriven;
+        cfg.simulationModeExplicit = true;
+        cfg.driverPolicy = DriverSelectionPolicy::ExplicitRequired;
+        cfg.inputMappingPolicy = RuntimeInputMappingPolicy::ExplicitNoBindings;
+        cfg.monotonicClockContext = &testClock;
+        cfg.monotonicClockNs = &StepMonotonicClock::Read;
+
+        OK(app.Initialize(cfg));
+        auto drain = [&]() noexcept { dev.CompleteAllSubmissions(); };
+
+        // --------------------------------------------------------------------
+        // 1. Live Hitstop Freeze + UI unscaled dt + Camera Trauma Shake + Spike-Free Resume
+        // --------------------------------------------------------------------
+        // Trigger camera trauma shake (trauma=0.8, decay=2.0/s -> 0.1 decay per 0.05s)
+        host.mode = GameplayW10ScriptHost::Mode::TriggerShakeAndTrauma;
+        OK(app.StepFixedTicks(1u));
+        drain();
+        const ScriptCameraSnapshot preHitstopCam = QueryScriptCameraSnapshot(app);
+        CHECK(NearF(preHitstopCam.shakeTrauma, 0.8f, 1e-4f));
+        CHECK(NearF(preHitstopCam.fixedPosition.x, 320.0f));
+        CHECK(NearF(preHitstopCam.fixedPosition.y, 192.0f));
+
+        // Fail-closed hitstop validation (NaN / Inf / negative / invalid policy)
+        const double qnan = static_cast<double>(MakeQuietNaN());
+        const double pinf = static_cast<double>(MakePosInf());
+        CHECK(app.TriggerGameplayHitstop(qnan).Code() == ErrorCode::InvalidArgument);
+        CHECK(app.TriggerGameplayHitstop(pinf).Code() == ErrorCode::InvalidArgument);
+        CHECK(app.TriggerGameplayHitstop(-0.05).Code() == ErrorCode::InvalidArgument);
+        CHECK(app.TriggerGameplayHitstop(0.1, static_cast<RuntimeHitstopPolicy>(99u)).Code() ==
+              ErrorCode::InvalidArgument);
+        CHECK(!app.IsGameplayHitstopActive());
+
+        // Trigger 100ms hitstop; ExtendMax / AccumulateClamped / Replace policies
+        OK(app.TriggerGameplayHitstop(0.06, RuntimeHitstopPolicy::ExtendMax));
+        CHECK(app.IsGameplayHitstopActive());
+        OK(app.TriggerGameplayHitstop(0.04, RuntimeHitstopPolicy::AccumulateClamped)); // 0.06 + 0.04 = 0.10s
+        CHECK(app.GameplayHitstopRemainingSeconds() > 0.095 && app.GameplayHitstopRemainingSeconds() < 0.105);
+        OK(app.TriggerGameplayHitstop(0.05, RuntimeHitstopPolicy::ExtendMax)); // 0.05 < 0.10 -> keeps 0.10s
+        CHECK(app.GameplayHitstopRemainingSeconds() > 0.095);
+        OK(app.TriggerGameplayHitstop(0.10, RuntimeHitstopPolicy::Replace));
+        CHECK(app.GameplayHitstopRemainingSeconds() > 0.095 && app.GameplayHitstopRemainingSeconds() < 0.105);
+
+        const uint64_t stepsBeforeHitstop = app.CommittedStepCount();
+        const uint64_t tickBeforeHitstop = app.Snapshot().simTick;
+
+        // Frame 1 inside hitstop (50ms real dt):
+        // - 0 fixed gameplay steps executed
+        // - uiUnscaledDt == 0.05f (> 0), visualDt == 0.0f
+        // - camera trauma shake decays smoothly (~0.8 -> ~0.7) while authoritative fixed pose stays frozen!
+        OK(app.AdvanceFrame(0.05));
+        drain();
+        CHECK(app.CommittedStepCount() == stepsBeforeHitstop);
+        CHECK(app.Snapshot().simTick == tickBeforeHitstop);
+        CHECK(app.IsGameplayHitstopActive());
+        CHECK(NearF(app.CurrentClockState().uiUnscaledDt, 0.05f, 1e-4f));
+        CHECK(NearF(app.CurrentClockState().visualDt, 0.0f, 1e-6f));
+        const ScriptCameraSnapshot midHitstopCam = QueryScriptCameraSnapshot(app);
+        CHECK(midHitstopCam.shakeTrauma < preHitstopCam.shakeTrauma - 0.08f);
+        CHECK(midHitstopCam.shakeTrauma > 0.65f && midHitstopCam.shakeTrauma < 0.75f);
+        CHECK(NearF(midHitstopCam.fixedPosition.x, 320.0f));
+        CHECK(NearF(midHitstopCam.fixedPosition.y, 192.0f));
+
+        // Frame 2 completes the 100ms hitstop (another 50ms real dt):
+        // - Still 0 fixed steps on expiry boundary frame (zero catch-up burst!)
+        // - Hitstop is now finished; UI unscaled dt & camera shake continued cleanly
+        OK(app.AdvanceFrame(0.05));
+        drain();
+        CHECK(app.CommittedStepCount() == stepsBeforeHitstop);
+        CHECK(app.Snapshot().simTick == tickBeforeHitstop);
+        CHECK(!app.IsGameplayHitstopActive());
+        CHECK(NearF(app.CurrentClockState().uiUnscaledDt, 0.05f, 1e-4f));
+        const ScriptCameraSnapshot endHitstopCam = QueryScriptCameraSnapshot(app);
+        CHECK(endHitstopCam.shakeTrauma < midHitstopCam.shakeTrauma - 0.08f);
+        CHECK(endHitstopCam.shakeTrauma > 0.55f && endHitstopCam.shakeTrauma < 0.65f);
+
+        // Frame 3 after hitstop (1/60s): resumes SPIKE-FREE with exactly 1 fixed step!
+        OK(app.AdvanceFrame(1.0 / 60.0));
+        drain();
+        CHECK(app.CommittedStepCount() == stepsBeforeHitstop + 1u);
+        CHECK(app.Snapshot().simTick == tickBeforeHitstop + 1u);
+        CHECK(app.LastFrameReport().committedSteps == 1u);
+
+        // ClearGameplayHitstop immediately clears active hitstop
+        OK(app.TriggerGameplayHitstop(0.50));
+        CHECK(app.IsGameplayHitstopActive());
+        app.ClearGameplayHitstop();
+        CHECK(!app.IsGameplayHitstopActive());
+        CHECK(app.GameplayHitstopRemainingSeconds() == 0.0);
+
+        // Restart clears active hitstop so new level never starts frozen
+        OK(app.TriggerGameplayHitstop(0.25));
+        CHECK(app.IsGameplayHitstopActive());
+        OK(app.Restart());
+        CHECK(!app.IsGameplayHitstopActive());
+
+        // --------------------------------------------------------------------
+        // 2. Slow-Mo / Fast-Forward / Zero Time-Scale Scaling
+        // --------------------------------------------------------------------
+        CHECK(app.SetGameplayTimeScale(qnan).Code() == ErrorCode::InvalidArgument);
+        CHECK(app.SetGameplayTimeScale(pinf).Code() == ErrorCode::InvalidArgument);
+        CHECK(app.SetGameplayTimeScale(-0.25).Code() == ErrorCode::InvalidArgument);
+        CHECK(app.SetGameplayTimeScale(4.01).Code() == ErrorCode::InvalidArgument);
+        CHECK(app.GameplayTimeScale() == 1.0);
+
+        // Slow-mo 0.5x: two 1/60s frames produce 1 fixed step (first frame alpha=0.5, second commits 1 step)
+        OK(app.SetGameplayTimeScale(0.5));
+        CHECK(app.GameplayTimeScale() == 0.5);
+        const uint64_t slowStartSteps = app.CommittedStepCount();
+        OK(app.AdvanceFrame(1.0 / 60.0));
+        drain();
+        CHECK(app.CommittedStepCount() == slowStartSteps);
+        CHECK(NearF(app.InterpolationAlpha(), 0.5f, 1e-3f));
+        CHECK(NearF(app.CurrentClockState().uiUnscaledDt, static_cast<float>(1.0 / 60.0), 1e-4f));
+        OK(app.AdvanceFrame(1.0 / 60.0));
+        drain();
+        CHECK(app.CommittedStepCount() == slowStartSteps + 1u);
+        CHECK(NearF(app.InterpolationAlpha(), 0.0f, 1e-3f));
+
+        // Fast-forward 2.0x: single 1/60s frame executes 2 fixed steps
+        OK(app.SetGameplayTimeScale(2.0));
+        const uint64_t fastStartSteps = app.CommittedStepCount();
+        OK(app.AdvanceFrame(1.0 / 60.0));
+        drain();
+        CHECK(app.CommittedStepCount() == fastStartSteps + 2u);
+        CHECK(app.LastFrameReport().committedSteps == 2u);
+
+        // Zero scale: 0 fixed steps while uiUnscaledDt flows
+        OK(app.SetGameplayTimeScale(0.0));
+        const uint64_t zeroStartSteps = app.CommittedStepCount();
+        OK(app.AdvanceFrame(0.05));
+        drain();
+        CHECK(app.CommittedStepCount() == zeroStartSteps);
+        CHECK(NearF(app.CurrentClockState().uiUnscaledDt, 0.05f, 1e-4f));
+        CHECK(NearF(app.CurrentClockState().visualDt, 0.0f, 1e-6f));
+
+        OK(app.SetGameplayTimeScale(1.0));
+
+        // --------------------------------------------------------------------
+        // 3. 120-Frame Timing Percentile Summary Recording (FrameTimingRing)
+        // --------------------------------------------------------------------
+        app.ResetFrameTiming();
+        CHECK(app.QueryFrameTimingSummary().sampleCount == 0u);
+        CHECK(app.QueryFrameTimingSummary().totalRecorded == 0u);
+
+        // Record 150 frames (> 120 capacity) including 5 hitstop frames near the tail
+        for (uint32_t i = 0u; i < 150u; ++i) {
+            if (i == 140u) {
+                OK(app.TriggerGameplayHitstop(0.05)); // ~3 frames of 1/60s hitstop
+            }
+            // Vary clock step slightly so p50 < p95 <= p99 <= max is non-trivial
+            testClock.stepNs = (i % 10u == 0u) ? UINT64_C(600000) : UINT64_C(150000);
+            OK(app.AdvanceFrame(1.0 / 60.0));
+            drain();
+        }
+        testClock.stepNs = UINT64_C(250000);
+
+        const RuntimeFrameTimingSummary totalSummary = app.QueryFrameTimingSummary(RuntimeFrameTimingMetric::Total);
+        const RuntimeFrameTimingSummary simSummary = app.QueryFrameTimingSummary(RuntimeFrameTimingMetric::Sim);
+        const RuntimeFrameTimingSummary renderSummary = app.QueryFrameTimingSummary(RuntimeFrameTimingMetric::Render);
+        CHECK(totalSummary.capacity == 120u);
+        CHECK(totalSummary.sampleCount == 120u);
+        CHECK(totalSummary.totalRecorded == 150u);
+        CHECK(totalSummary.hitstopFrameCount == 3u);
+        CHECK(totalSummary.p50Us > 0u);
+        CHECK(totalSummary.p50Us <= totalSummary.p95Us);
+        CHECK(totalSummary.p95Us <= totalSummary.p99Us);
+        CHECK(totalSummary.p99Us <= totalSummary.maxUs);
+        CHECK(totalSummary.meanUs > 0.0 && totalSummary.meanUs <= static_cast<double>(totalSummary.maxUs));
+        CHECK(simSummary.sampleCount == 120u && simSummary.maxUs > 0u && simSummary.p50Us <= simSummary.maxUs);
+        CHECK(renderSummary.sampleCount == 120u && renderSummary.maxUs > 0u && renderSummary.p50Us <= renderSummary.maxUs);
+
+        // --------------------------------------------------------------------
+        // 4. Gamepad Haptics Pulse + Auto-Mute on Pause / Focus-Lost / Background / Disconnect / Shutdown
+        // --------------------------------------------------------------------
+        app.AttachHapticsSink(&sink);
+
+        // Disconnected slot fails closed
+        CHECK(app.TriggerGamepadHaptics(0u, 0.5f, 0.5f, 100u).Code() == ErrorCode::InvalidState);
+
+        // Connect slot 0
+        const Result<uint64_t> gen1Res = app.SyncGamepadConnection(0u, true, UINT64_C(0xA101), true);
+        CHECK(gen1Res.IsOk() && gen1Res.Value() == 1u);
+        const uint64_t gen1 = gen1Res.Value();
+
+        // Fail-closed validation (bad slot, NaN, Inf, negative, stale generation)
+        CHECK(app.TriggerGamepadHaptics(4u, 0.5f, 0.5f, 100u).Code() == ErrorCode::InvalidArgument);
+        CHECK(app.TriggerGamepadHaptics(0u, MakeQuietNaN(), 0.5f, 100u).Code() == ErrorCode::InvalidArgument);
+        CHECK(app.TriggerGamepadHaptics(0u, 0.5f, MakePosInf(), 100u).Code() == ErrorCode::InvalidArgument);
+        CHECK(app.TriggerGamepadHaptics(0u, -0.1f, 0.5f, 100u).Code() == ErrorCode::InvalidArgument);
+        CHECK(app.TriggerGamepadHaptics(0u, 0.5f, 0.5f, 100u, gen1 + 5u).Code() == ErrorCode::StaleLease);
+        CHECK(app.ActiveGamepadRumbleCount() == 0u);
+
+        // Clamping (>1.0 motors clamp to 1.0, >5000ms clamps to 5000ms) + natural expiry on AdvanceFrame
+        const RuntimeHapticsMotorState kFullMotors{1.0f, 1.0f};
+        OK(app.TriggerGamepadHaptics(0u, 1.8f, 2.2f, 80u, gen1));
+        CHECK(app.ActiveGamepadRumbleCount() == 1u);
+        CHECK(app.QueryGamepadHapticsMotors(0u) == kFullMotors);
+        CHECK(sink.Last() != nullptr && sink.Last()->slotIndex == 0u && sink.Last()->generation == gen1);
+        CHECK(sink.Last()->motors == kFullMotors);
+
+        // 50ms < 80ms -> still active
+        OK(app.AdvanceFrame(0.05));
+        drain();
+        CHECK(app.ActiveGamepadRumbleCount() == 1u);
+        // Another 50ms -> expires and writes (0, 0) to sink!
+        OK(app.AdvanceFrame(0.05));
+        drain();
+        CHECK(app.ActiveGamepadRumbleCount() == 0u);
+        CHECK(sink.Last() != nullptr && !sink.Last()->motors.IsActive());
+
+        // Auto-mute on SetPaused(true)
+        OK(app.TriggerGamepadHaptics(0u, 0.6f, 0.3f, 500u, gen1));
+        CHECK(app.ActiveGamepadRumbleCount() == 1u);
+        const uint32_t zerosBeforePause = sink.zeroWrites;
+        app.SetPaused(true);
+        CHECK(app.IsGamepadHapticsMuted());
+        CHECK(app.ActiveGamepadRumbleCount() == 0u);
+        CHECK(sink.zeroWrites == zerosBeforePause + 1u);
+        CHECK(!sink.Last()->motors.IsActive());
+        CHECK(app.TriggerGamepadHaptics(0u, 0.5f, 0.5f, 100u, gen1).Code() == ErrorCode::InvalidState);
+        app.SetPaused(false);
+        CHECK(!app.IsGamepadHapticsMuted());
+        CHECK(app.ActiveGamepadRumbleCount() == 0u); // Never stranded or restarted on unpause!
+
+        // Auto-mute on OnFocusLost()
+        OK(app.TriggerGamepadHaptics(0u, 0.7f, 0.4f, 500u, gen1));
+        CHECK(app.ActiveGamepadRumbleCount() == 1u);
+        const uint32_t zerosBeforeBlur = sink.zeroWrites;
+        OK(app.OnFocusLost());
+        CHECK(app.IsGamepadHapticsMuted());
+        CHECK(app.ActiveGamepadRumbleCount() == 0u);
+        CHECK(sink.zeroWrites == zerosBeforeBlur + 1u);
+        OK(app.OnFocusGained());
+        CHECK(!app.IsGamepadHapticsMuted());
+
+        // Auto-mute on Background (HostSuspendReason::Hidden)
+        OK(app.TriggerGamepadHaptics(0u, 0.4f, 0.8f, 500u, gen1));
+        CHECK(app.ActiveGamepadRumbleCount() == 1u);
+        const uint32_t zerosBeforeBg = sink.zeroWrites;
+        OK(app.SetSuspendReason(HostSuspendReason::Hidden, true));
+        CHECK(app.IsGamepadHapticsMuted());
+        CHECK(app.ActiveGamepadRumbleCount() == 0u);
+        CHECK(sink.zeroWrites == zerosBeforeBg + 1u);
+        OK(app.SetSuspendReason(HostSuspendReason::Hidden, false));
+        CHECK(!app.IsGamepadHapticsMuted());
+
+        // Auto-mute on Disconnect + generation bump
+        OK(app.TriggerGamepadHaptics(0u, 0.9f, 0.2f, 500u, gen1));
+        CHECK(app.ActiveGamepadRumbleCount() == 1u);
+        const uint32_t zerosBeforeDisc = sink.zeroWrites;
+        const Result<uint64_t> discRes = app.SyncGamepadConnection(0u, false);
+        CHECK(discRes.IsOk() && discRes.Value() == gen1 + 1u);
+        CHECK(app.ActiveGamepadRumbleCount() == 0u);
+        CHECK(sink.zeroWrites == zerosBeforeDisc + 1u);
+
+        // --------------------------------------------------------------------
+        // 5. Display-Metrics Transaction Commit / Coalescing / Rollback
+        // --------------------------------------------------------------------
+        const RuntimeDisplayMetricsSnapshot initialDm = app.QueryDisplayMetrics();
+        CHECK(initialDm.metricsGeneration == 1u);
+        CHECK(initialDm.logicalWidth == 640u && initialDm.logicalHeight == 384u);
+        CHECK(initialDm.physicalWidth == 640u && initialDm.physicalHeight == 384u);
+        CHECK(NearF(initialDm.dpiScale, 1.0f));
+
+        // Valid StageAndCommitDisplayMetrics updates committed snapshot, derives physical size, and updates surface!
+        const uint64_t surfaceVerBefore = app.SurfaceVersion();
+        RuntimeDisplayMetricsSnapshot nextDm{};
+        nextDm.logicalWidth = 1280u;
+        nextDm.logicalHeight = 720u;
+        nextDm.dpiScale = 2.0f;
+        nextDm.safeArea = camera::SafeAreaInsets{44.0f, 34.0f, 16.0f, 16.0f};
+        nextDm.orientation = RuntimeDisplayOrientation::LandscapeRight;
+        nextDm.displayId = 2u;
+        const Result<RuntimeDisplayMetricsSnapshot> commit1 = app.StageAndCommitDisplayMetrics(nextDm);
+        CHECK(commit1.IsOk());
+        CHECK(commit1.Value().metricsGeneration == 2u);
+        CHECK(commit1.Value().logicalWidth == 1280u && commit1.Value().logicalHeight == 720u);
+        CHECK(commit1.Value().physicalWidth == 2560u && commit1.Value().physicalHeight == 1440u);
+        CHECK(NearF(commit1.Value().SafeViewportWidth(), 1248.0f));
+        CHECK(NearF(commit1.Value().SafeViewportHeight(), 642.0f));
+        CHECK(app.QueryDisplayMetrics() == commit1.Value());
+        CHECK(app.SurfaceVersion() > surfaceVerBefore);
+
+        // Fail-closed invalid candidates never mutate committed state or generation
+        {
+            RuntimeDisplayMetricsSnapshot badZero = nextDm;
+            badZero.logicalWidth = 0u;
+            CHECK(app.StageAndCommitDisplayMetrics(badZero).Code() == ErrorCode::InvalidArgument);
+
+            RuntimeDisplayMetricsSnapshot badDpi = nextDm;
+            badDpi.dpiScale = MakeQuietNaN();
+            CHECK(app.StageAndCommitDisplayMetrics(badDpi).Code() == ErrorCode::InvalidArgument);
+
+            RuntimeDisplayMetricsSnapshot badSafe = nextDm;
+            badSafe.safeArea = camera::SafeAreaInsets{0.0f, 0.0f, 700.0f, 600.0f};
+            CHECK(app.StageAndCommitDisplayMetrics(badSafe).Code() == ErrorCode::InvalidArgument);
+
+            RuntimeDisplayMetricsSnapshot badPhys = nextDm;
+            badPhys.physicalWidth = 2560u;
+            badPhys.physicalHeight = 0u;
+            CHECK(app.StageAndCommitDisplayMetrics(badPhys).Code() == ErrorCode::InvalidArgument);
+
+            RuntimeDisplayMetricsSnapshot badOrient = nextDm;
+            badOrient.orientation = static_cast<RuntimeDisplayOrientation>(99u);
+            CHECK(app.StageAndCommitDisplayMetrics(badOrient).Code() == ErrorCode::InvalidArgument);
+
+            CHECK(app.QueryDisplayMetrics() == commit1.Value());
+            CHECK(app.StagedDisplayMetricsCount() == 0u);
+        }
+
+        // Explicit multi-stage + Rollback preserves committed generation & geometry!
+        RuntimeDisplayMetricsSnapshot stagedA = nextDm;
+        stagedA.logicalWidth = 800u;
+        stagedA.logicalHeight = 600u;
+        stagedA.dpiScale = 1.0f;
+        stagedA.safeArea = {};
+        RuntimeDisplayMetricsSnapshot stagedB = nextDm;
+        stagedB.logicalWidth = 960u;
+        stagedB.logicalHeight = 540u;
+        stagedB.dpiScale = 1.5f;
+        stagedB.safeArea = camera::SafeAreaInsets{20.0f, 20.0f, 10.0f, 10.0f};
+
+        OK(app.StageDisplayMetrics(stagedA));
+        OK(app.StageDisplayMetrics(stagedB));
+        CHECK(app.StagedDisplayMetricsCount() == 2u);
+        CHECK(app.QueryDisplayMetrics() == commit1.Value()); // Still untouched!
+        CHECK(app.RollbackDisplayMetrics());
+        CHECK(app.StagedDisplayMetricsCount() == 0u);
+        CHECK(!app.RollbackDisplayMetrics());
+        CHECK(app.QueryDisplayMetrics() == commit1.Value());
+
+        // Multi-stage coalescing Commit publishes latest candidate with generation + 1
+        OK(app.StageDisplayMetrics(stagedA));
+        OK(app.StageDisplayMetrics(stagedB));
+        CHECK(app.StagedDisplayMetricsCount() == 2u);
+        const Result<RuntimeDisplayMetricsSnapshot> commit2 = app.CommitDisplayMetrics();
+        CHECK(commit2.IsOk());
+        CHECK(commit2.Value().metricsGeneration == 3u);
+        CHECK(commit2.Value().logicalWidth == 960u && commit2.Value().logicalHeight == 540u);
+        CHECK(commit2.Value().physicalWidth == 1440u && commit2.Value().physicalHeight == 810u);
+        CHECK(app.StagedDisplayMetricsCount() == 0u);
+        CHECK(app.QueryDisplayMetrics() == commit2.Value());
+
+        // Surface failure during StageAndCommitDisplayMetrics (device lost) rolls back staged entry automatically
+        app.OnDeviceLost();
+        CHECK(app.IsGamepadHapticsMuted());
+        CHECK(app.StageAndCommitDisplayMetrics(stagedA, true).Code() == ErrorCode::DeviceLost);
+        CHECK(app.StagedDisplayMetricsCount() == 0u);
+        CHECK(app.QueryDisplayMetrics() == commit2.Value());
+        OK(app.RebindDevice(&dev));
+        CHECK(!app.IsGamepadHapticsMuted());
+
+        // Auto-mute on Shutdown(): reconnect slot 0, trigger live pulse, call Shutdown() -> sink MUST receive (0, 0)!
+        const Result<uint64_t> gen3Res = app.SyncGamepadConnection(0u, true, UINT64_C(0xA102), true);
+        CHECK(gen3Res.IsOk());
+        OK(app.TriggerGamepadHaptics(0u, 0.8f, 0.5f, 2000u, gen3Res.Value()));
+        CHECK(app.ActiveGamepadRumbleCount() == 1u);
+        const uint32_t zerosBeforeShutdown = sink.zeroWrites;
+
+        app.Shutdown();
+        CHECK(!app.IsInitialized());
+        CHECK(sink.zeroWrites == zerosBeforeShutdown + 1u);
+        CHECK(sink.Last() != nullptr && !sink.Last()->motors.IsActive());
+    }
+
+    devRes.Value().Reset();
+    CHECK(heap.ActiveCount() == 0u);
+    CHECK(heap.ActiveBytes() == 0u);
+    return true;
+}
+
 } // namespace
 
 int main() {
     HeapAllocator heap;
     if (!RunRuntimeGameplayW10Tests(heap)) {
-        fprintf(stderr, "nova_runtime_gameplay_w10_tests: FAILED\n");
+        fprintf(stderr, "nova_runtime_gameplay_w10_tests: FAILED (W10)\n");
+        return 1;
+    }
+    if (!RunRuntimeWave12Tests(heap)) {
+        fprintf(stderr, "nova_runtime_gameplay_w10_tests: FAILED (W12)\n");
         return 1;
     }
     if (heap.ActiveCount() != 0u || heap.ActiveBytes() != 0u) {
@@ -999,6 +1450,6 @@ int main() {
                 static_cast<unsigned long long>(heap.ActiveBytes()));
         return 1;
     }
-    printf("nova_runtime_gameplay_w10_tests: ALL PASSED (0 leaks)\n");
+    printf("nova_runtime_gameplay_w10_tests: ALL PASSED (W10 + W12, 0 leaks)\n");
     return 0;
 }

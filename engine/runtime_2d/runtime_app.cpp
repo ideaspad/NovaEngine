@@ -1,6 +1,8 @@
 #include "runtime_app_internal.hpp"
 
 #include "asset_manager.hpp"
+#include "display_metrics.hpp"
+#include "haptics.hpp"
 #include "presentation/sprites/sprite_types.hpp"
 #include "png_decoder_2d.hpp"
 #if NOVA_DIAG_ENABLE_HEAVY_TRACE
@@ -298,6 +300,328 @@ static uint64_t ReadProfileClock(Runtime2DAppImpl& app) noexcept {
 }
 #endif
 
+// ============================================================================
+// Wave 12: Private Aux State for FrameTimingRing, PalHapticsController, and
+// DisplayMetricsTransaction (allocated via Runtime2DAppImpl::allocator; zero leaks).
+// ============================================================================
+
+struct Wave12HapticsSinkBridge final : pal::IHapticsSink {
+    IRuntimeHapticsSink* userSink = nullptr;
+
+    void ApplyMotorState(uint32_t slotIndex, uint64_t deviceGeneration, pal::HapticsMotorState motors) override {
+        if (userSink != nullptr) {
+            userSink->ApplyMotorState(slotIndex, deviceGeneration,
+                                      RuntimeHapticsMotorState{motors.lowFreqMotor, motors.highFreqMotor});
+        }
+    }
+};
+
+struct Wave12AuxState {
+    FrameTimingRing frameTimingRing{};
+    Wave12HapticsSinkBridge hapticsBridge{};
+    pal::PalHapticsController haptics;
+    pal::DisplayMetricsTransaction displayMetrics{};
+
+    bool frameTimingActive = false;
+    bool simStepActive = false;
+    bool renderStageActive = false;
+    uint64_t frameStartNs = 0u;
+    uint64_t simStepStartNs = 0u;
+    uint64_t simAccumNs = 0u;
+    uint64_t renderStartNs = 0u;
+    uint64_t renderAccumNs = 0u;
+
+    Wave12AuxState() noexcept : haptics(&hapticsBridge) {}
+
+    void BeginFrameTiming(uint64_t nowNs) noexcept {
+        frameTimingActive = true;
+        simStepActive = false;
+        renderStageActive = false;
+        frameStartNs = nowNs;
+        simStepStartNs = 0u;
+        simAccumNs = 0u;
+        renderStartNs = 0u;
+        renderAccumNs = 0u;
+    }
+
+    void BeginSimStep(uint64_t nowNs) noexcept {
+        if (!frameTimingActive) {
+            return;
+        }
+        simStepActive = true;
+        simStepStartNs = nowNs;
+    }
+
+    void EndSimStep(uint64_t nowNs) noexcept {
+        if (!frameTimingActive || !simStepActive) {
+            return;
+        }
+        if (nowNs >= simStepStartNs) {
+            simAccumNs += (nowNs - simStepStartNs);
+        }
+        simStepActive = false;
+    }
+
+    void BeginRenderStage(uint64_t nowNs) noexcept {
+        if (!frameTimingActive) {
+            return;
+        }
+        renderStageActive = true;
+        renderStartNs = nowNs;
+    }
+
+    void EndRenderStage(uint64_t nowNs) noexcept {
+        if (!frameTimingActive || !renderStageActive) {
+            return;
+        }
+        if (nowNs >= renderStartNs) {
+            renderAccumNs += (nowNs - renderStartNs);
+        }
+        renderStageActive = false;
+    }
+
+    void EndFrameTiming(uint64_t nowNs, uint32_t fixedStepsExecuted, bool wasHitstop) noexcept {
+        if (!frameTimingActive) {
+            return;
+        }
+        if (simStepActive) {
+            EndSimStep(nowNs);
+        }
+        if (renderStageActive) {
+            EndRenderStage(nowNs);
+        }
+        const uint64_t simUs = simAccumNs / UINT64_C(1000);
+        const uint64_t renderUs = renderAccumNs / UINT64_C(1000);
+        uint64_t totalUs = (nowNs >= frameStartNs) ? ((nowNs - frameStartNs) / UINT64_C(1000)) : 0u;
+        if (simUs <= UINT64_MAX - renderUs) {
+            const uint64_t minTotalUs = simUs + renderUs;
+            if (totalUs < minTotalUs) {
+                totalUs = minTotalUs;
+            }
+        }
+        frameTimingRing.Record(simUs, renderUs, totalUs, fixedStepsExecuted, wasHitstop);
+        frameTimingActive = false;
+    }
+
+    void CancelFrameTiming() noexcept {
+        frameTimingActive = false;
+        simStepActive = false;
+        renderStageActive = false;
+    }
+};
+
+constexpr size_t kMaxWave12AuxSlots = 256u;
+
+struct Wave12AuxSlot {
+    const Runtime2DAppImpl* owner = nullptr;
+    Wave12AuxState* state = nullptr;
+};
+
+std::atomic<bool> gWave12AuxLock{false};
+Wave12AuxSlot gWave12AuxSlots[kMaxWave12AuxSlots]{};
+
+struct Wave12SpinGuard {
+    explicit Wave12SpinGuard(std::atomic<bool>& lock) noexcept : m_lock(lock) {
+        while (m_lock.exchange(true, std::memory_order_acquire)) {
+        }
+    }
+    ~Wave12SpinGuard() noexcept { m_lock.store(false, std::memory_order_release); }
+    Wave12SpinGuard(const Wave12SpinGuard&) = delete;
+    Wave12SpinGuard& operator=(const Wave12SpinGuard&) = delete;
+
+    std::atomic<bool>& m_lock;
+};
+
+[[nodiscard]] Wave12AuxState* LookupWave12AuxState(const Runtime2DAppImpl* owner) noexcept {
+    if (owner == nullptr) {
+        return nullptr;
+    }
+    Wave12SpinGuard guard(gWave12AuxLock);
+    for (size_t i = 0u; i < kMaxWave12AuxSlots; ++i) {
+        if (gWave12AuxSlots[i].owner == owner) {
+            return gWave12AuxSlots[i].state;
+        }
+    }
+    return nullptr;
+}
+
+[[nodiscard]] bool RegisterWave12AuxState(const Runtime2DAppImpl* owner, Wave12AuxState* state) noexcept {
+    Wave12SpinGuard guard(gWave12AuxLock);
+    for (size_t i = 0u; i < kMaxWave12AuxSlots; ++i) {
+        if (gWave12AuxSlots[i].owner == owner) {
+            gWave12AuxSlots[i].state = state;
+            return true;
+        }
+    }
+    for (size_t i = 0u; i < kMaxWave12AuxSlots; ++i) {
+        if (gWave12AuxSlots[i].owner == nullptr) {
+            gWave12AuxSlots[i].owner = owner;
+            gWave12AuxSlots[i].state = state;
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] Wave12AuxState* UnregisterWave12AuxState(const Runtime2DAppImpl* owner) noexcept {
+    if (owner == nullptr) {
+        return nullptr;
+    }
+    Wave12SpinGuard guard(gWave12AuxLock);
+    for (size_t i = 0u; i < kMaxWave12AuxSlots; ++i) {
+        if (gWave12AuxSlots[i].owner == owner) {
+            Wave12AuxState* st = gWave12AuxSlots[i].state;
+            gWave12AuxSlots[i].owner = nullptr;
+            gWave12AuxSlots[i].state = nullptr;
+            return st;
+        }
+    }
+    return nullptr;
+}
+
+void DestroyWave12AuxState(Runtime2DAppImpl& impl) noexcept {
+    Wave12AuxState* aux = UnregisterWave12AuxState(&impl);
+    if (aux != nullptr) {
+        // Emit zero motor state to any attached hardware sink BEFORE detaching so rumble never gets stranded!
+        aux->haptics.CancelAll();
+        aux->hapticsBridge.userSink = nullptr;
+        aux->haptics.SetSink(nullptr);
+        aux->~Wave12AuxState();
+        (void)impl.allocator.DeallocateRaw(aux, sizeof(Wave12AuxState), alignof(Wave12AuxState));
+    }
+}
+
+[[nodiscard]] Result<void> CreateWave12AuxState(Runtime2DAppImpl& impl) noexcept {
+    DestroyWave12AuxState(impl);
+    void* mem = impl.allocator.AllocateRaw(sizeof(Wave12AuxState), alignof(Wave12AuxState));
+    if (mem == nullptr) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::OutOfMemory, "wave12 aux state alloc failed", 15u));
+    }
+    auto* aux = new (mem) Wave12AuxState();
+    if (!RegisterWave12AuxState(&impl, aux)) {
+        aux->~Wave12AuxState();
+        (void)impl.allocator.DeallocateRaw(aux, sizeof(Wave12AuxState), alignof(Wave12AuxState));
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::OutOfCapacity, "wave12 aux registry full", 15u));
+    }
+    return Result<void>::Success();
+}
+
+void SyncWave12HapticsLifecycle(const Runtime2DAppImpl& impl) noexcept {
+    Wave12AuxState* aux = LookupWave12AuxState(&impl);
+    if (aux == nullptr || !impl.hostServices) {
+        return;
+    }
+    const pal::LifecycleCoordinator& lc = impl.hostServices->lifecycle;
+    const bool paused = lc.ManualPaused();
+    const bool focusLost = lc.HasReason(pal::SuspendReason::Blur);
+    const bool occluded =
+        lc.HasReason(pal::SuspendReason::DeviceLost) || lc.HasReason(pal::SuspendReason::SurfaceLost);
+    const bool background = lc.HasReason(pal::SuspendReason::Hidden) ||
+                            lc.HasReason(pal::SuspendReason::PageSuspend) ||
+                            lc.HasReason(pal::SuspendReason::HostSuspend);
+    aux->haptics.SyncSuspendState(focusLost, paused, occluded, background);
+}
+
+void SeedWave12InitialDisplayMetrics(Runtime2DAppImpl& impl) noexcept {
+    Wave12AuxState* aux = LookupWave12AuxState(&impl);
+    if (aux == nullptr) {
+        return;
+    }
+    pal::DisplayMetricsSnapshot initDm{};
+    initDm.logicalWidth = impl.width;
+    initDm.logicalHeight = impl.height;
+    initDm.physicalWidth = 0u;
+    initDm.physicalHeight = 0u;
+    initDm.dpiScale = impl.dpr > 0.0f ? impl.dpr : 1.0f;
+    initDm.safeArea = {impl.safeAreaInsets.top, impl.safeAreaInsets.bottom, impl.safeAreaInsets.left,
+                       impl.safeAreaInsets.right};
+    initDm.orientation = (impl.width >= impl.height) ? pal::DisplayOrientation::LandscapeLeft
+                                                     : pal::DisplayOrientation::Portrait;
+    initDm.displayId = 0u;
+    if (aux->displayMetrics.StageDisplayMetrics(initDm).IsOk()) {
+        (void)aux->displayMetrics.CommitDisplayMetrics();
+    }
+}
+
+void Wave12OnSimStepBegin(Runtime2DAppImpl& impl) noexcept {
+    if (Wave12AuxState* aux = LookupWave12AuxState(&impl)) {
+        aux->BeginSimStep(impl.SampleMonotonicNs());
+    }
+}
+
+void Wave12OnSimStepEnd(Runtime2DAppImpl& impl) noexcept {
+    if (Wave12AuxState* aux = LookupWave12AuxState(&impl)) {
+        aux->EndSimStep(impl.SampleMonotonicNs());
+    }
+}
+
+void Wave12OnRenderStageBegin(Runtime2DAppImpl& impl) noexcept {
+    if (Wave12AuxState* aux = LookupWave12AuxState(&impl)) {
+        aux->BeginRenderStage(impl.SampleMonotonicNs());
+    }
+}
+
+void Wave12OnRenderStageEnd(Runtime2DAppImpl& impl) noexcept {
+    if (Wave12AuxState* aux = LookupWave12AuxState(&impl)) {
+        aux->EndRenderStage(impl.SampleMonotonicNs());
+    }
+}
+
+void Wave12OnStageUpdateTail(Runtime2DAppImpl& impl, float dt) noexcept {
+    const FrameTimeView ft =
+        impl.kernel ? impl.kernel->CurrentFrameTime() : FrameTimeView{impl.fixedDt, dt, dt, 1.0f, 1.0, false};
+    const bool worldPaused = impl.hostServices && impl.hostServices->Paused();
+    const bool hostBlocked = impl.hostServices && impl.hostServices->lifecycle.HostBlocked();
+    // During hitstop, StageUpdate passed ft.visualDt == 0 to camera.StepVisualFrame so fixed gameplay
+    // stays frozen; advance camera trauma shake on uiUnscaledDt so impact shake flows smoothly while
+    // keeping paused & zero-dt invariance strictly intact.
+    if (ft.hitstopActive && !worldPaused && !hostBlocked && ft.uiUnscaledDt > 0.0f) {
+        const float clampedAlpha =
+            impl.presentingExplicitTick ? 1.0f : fminf(1.0f, fmaxf(0.0f, ft.interpolationAlpha));
+        (void)impl.camera.StepVisualFrame(kPrimaryViewportId, clampedAlpha, ft.uiUnscaledDt);
+    }
+    if (Wave12AuxState* aux = LookupWave12AuxState(&impl)) {
+        if (ft.uiUnscaledDt > 0.0f) {
+            (void)aux->haptics.Tick(static_cast<double>(ft.uiUnscaledDt));
+        }
+    }
+}
+
+[[nodiscard]] bool IsValidRuntimeDisplayOrientation(RuntimeDisplayOrientation orientation) noexcept {
+    return orientation == RuntimeDisplayOrientation::Unknown || orientation == RuntimeDisplayOrientation::Portrait ||
+           orientation == RuntimeDisplayOrientation::PortraitUpsideDown ||
+           orientation == RuntimeDisplayOrientation::LandscapeLeft ||
+           orientation == RuntimeDisplayOrientation::LandscapeRight;
+}
+
+[[nodiscard]] pal::DisplayMetricsSnapshot ToPalDisplayMetrics(const RuntimeDisplayMetricsSnapshot& src) noexcept {
+    pal::DisplayMetricsSnapshot dst{};
+    dst.logicalWidth = src.logicalWidth;
+    dst.logicalHeight = src.logicalHeight;
+    dst.physicalWidth = src.physicalWidth;
+    dst.physicalHeight = src.physicalHeight;
+    dst.dpiScale = src.dpiScale;
+    dst.safeArea = {src.safeArea.top, src.safeArea.bottom, src.safeArea.left, src.safeArea.right};
+    dst.orientation = static_cast<pal::DisplayOrientation>(static_cast<uint8_t>(src.orientation));
+    dst.displayId = src.displayId;
+    dst.metricsGeneration = src.metricsGeneration;
+    return dst;
+}
+
+[[nodiscard]] RuntimeDisplayMetricsSnapshot FromPalDisplayMetrics(const pal::DisplayMetricsSnapshot& src) noexcept {
+    RuntimeDisplayMetricsSnapshot dst{};
+    dst.logicalWidth = src.logicalWidth;
+    dst.logicalHeight = src.logicalHeight;
+    dst.physicalWidth = src.physicalWidth;
+    dst.physicalHeight = src.physicalHeight;
+    dst.dpiScale = src.dpiScale;
+    dst.safeArea = {src.safeArea.top, src.safeArea.bottom, src.safeArea.left, src.safeArea.right};
+    dst.orientation = static_cast<RuntimeDisplayOrientation>(static_cast<uint8_t>(src.orientation));
+    dst.displayId = src.displayId;
+    dst.metricsGeneration = src.metricsGeneration;
+    return dst;
+}
+
 template <void (Runtime2DAppImpl::*run)(float) noexcept>
 void RunStage(void* context, float dt) {
     auto& app = *static_cast<Runtime2DAppImpl*>(context);
@@ -321,7 +645,12 @@ public:
     Result<void> Build(PluginContext& ctx) override {
         Result<void> r = ctx.RegisterStageSystem(
             Stage::First, StringView("Runtime2D.First"),
-            {[](void* p, float dt) { static_cast<Runtime2DAppImpl*>(p)->StageFirst(dt); }, m_owner});
+            {[](void* p, float dt) {
+                auto* app = static_cast<Runtime2DAppImpl*>(p);
+                Wave12OnSimStepBegin(*app);
+                app->StageFirst(dt);
+            },
+             m_owner});
         if (r.IsOk()) {
             r = ctx.RegisterFixedSystem(
                 FixedPhase::Decision, StringView("Runtime2D.Decision"),
@@ -355,17 +684,32 @@ public:
         if (r.IsOk()) {
             r = ctx.RegisterStageSystem(
                 Stage::Update, StringView("Runtime2D.Update"),
-                {[](void* p, float dt) { static_cast<Runtime2DAppImpl*>(p)->StageUpdate(dt); }, m_owner});
+                {[](void* p, float dt) {
+                    auto* app = static_cast<Runtime2DAppImpl*>(p);
+                    app->StageUpdate(dt);
+                    Wave12OnStageUpdateTail(*app, dt);
+                },
+                 m_owner});
         }
         if (r.IsOk()) {
             r = ctx.RegisterStageSystem(
                 Stage::Extract, StringView("Runtime2D.Extract"),
-                {&RunStage<&Runtime2DAppImpl::StageExtract>, m_owner});
+                {[](void* p, float dt) {
+                    auto* app = static_cast<Runtime2DAppImpl*>(p);
+                    Wave12OnRenderStageBegin(*app);
+                    RunStage<&Runtime2DAppImpl::StageExtract>(p, dt);
+                },
+                 m_owner});
         }
         if (r.IsOk()) {
             r = ctx.RegisterStageSystem(
                 Stage::Render, StringView("Runtime2D.Render"),
-                {&RunStage<&Runtime2DAppImpl::StageRender>, m_owner});
+                {[](void* p, float dt) {
+                    auto* app = static_cast<Runtime2DAppImpl*>(p);
+                    RunStage<&Runtime2DAppImpl::StageRender>(p, dt);
+                    Wave12OnRenderStageEnd(*app);
+                },
+                 m_owner});
         }
         if (r.IsOk()) {
             r = ctx.RegisterStageSystem(
@@ -375,11 +719,15 @@ public:
         if (r.IsOk()) {
             r = ctx.RegisterFixedStepCommit(
                 {[](void* p, uint64_t committedTick) {
-                    static_cast<Runtime2DAppImpl*>(p)->OnFixedStepCommit(committedTick);
+                    auto* app = static_cast<Runtime2DAppImpl*>(p);
+                    app->OnFixedStepCommit(committedTick);
+                    Wave12OnSimStepEnd(*app);
                 },
                  m_owner},
                 {[](void* p, uint64_t committedTick, Stage failedStage, Error firstError) {
-                    static_cast<Runtime2DAppImpl*>(p)->OnFixedStepRollback(committedTick, failedStage, firstError);
+                    auto* app = static_cast<Runtime2DAppImpl*>(p);
+                    app->OnFixedStepRollback(committedTick, failedStage, firstError);
+                    Wave12OnSimStepEnd(*app);
                 },
                  m_owner},
                 {[](void* p, uint64_t) { return static_cast<Runtime2DAppImpl*>(p)->SealFixedStep(); }, m_owner});
@@ -1567,6 +1915,9 @@ Result<void> Runtime2DApp::InitializeInternal(const ProjectConfig& config, Packa
         step = CreateRuntimeAssetMemoryState(*m_impl);
     }
     if (step.IsOk()) {
+        step = CreateWave12AuxState(*m_impl);
+    }
+    if (step.IsOk()) {
         m_impl->loc = MakeUnique<i18n::LocalizationServer>(m_impl->allocator, m_impl->allocator);
         if (!m_impl->loc) {
             step = Result<void>::Failure(
@@ -1722,6 +2073,10 @@ Result<void> Runtime2DApp::InitializeInternal(const ProjectConfig& config, Packa
     }
     if (step.IsOk()) {
         step = m_impl->ConfigureScreenAdapter();
+    }
+    if (step.IsOk()) {
+        SeedWave12InitialDisplayMetrics(*m_impl);
+        SyncWave12HapticsLifecycle(*m_impl);
     }
     if (step.IsOk()) {
         camera::Camera2DState camState{};
@@ -2359,6 +2714,7 @@ void Runtime2DApp::Shutdown() noexcept {
             m_impl->extractIndicesScratch.Reset();
             m_impl->visibleBindingsScratch.Reset();
             DestroyRuntimeJobPipelineState(*m_impl);
+            DestroyWave12AuxState(*m_impl);
 
             m_impl->scriptLevels.Reset();
             m_impl->hostServices.Reset();
@@ -2465,7 +2821,23 @@ Result<void> Runtime2DApp::AdvanceFrame(double realDeltaSeconds) noexcept {
     const uint64_t beforePresent = m_impl->presentFrameId;
     m_impl->frameProfiler.Begin(realDeltaSeconds, ReadProfileClock(*m_impl));
 #endif
+    Wave12AuxState* wave12Aux = LookupWave12AuxState(m_impl);
+    const uint64_t prevTimingRecorded =
+        (m_impl->kernel && m_impl->kernel->FrameTiming()) ? m_impl->kernel->FrameTiming()->TotalRecorded() : 0u;
+    if (wave12Aux != nullptr) {
+        wave12Aux->BeginFrameTiming(m_impl->SampleMonotonicNs());
+    }
     Result<void> r = m_impl->kernel->Tick(realDeltaSeconds);
+    if (wave12Aux != nullptr) {
+        const uint64_t nextTimingRecorded =
+            (m_impl->kernel && m_impl->kernel->FrameTiming()) ? m_impl->kernel->FrameTiming()->TotalRecorded() : 0u;
+        if (nextTimingRecorded > prevTimingRecorded) {
+            const FrameReport& kr = m_impl->kernel->LastFrameReport();
+            wave12Aux->EndFrameTiming(m_impl->SampleMonotonicNs(), kr.committedSteps, kr.wasHitstop);
+        } else {
+            wave12Aux->CancelFrameTiming();
+        }
+    }
 #if NOVA_DIAG_ENABLE_HEAVY_TRACE
     const uint64_t tickEndNs = ReadProfileClock(*m_impl);
 #endif
@@ -2558,7 +2930,23 @@ Result<void> Runtime2DApp::StepFixedTicks(uint32_t count) noexcept {
     }
     m_impl->ClearTransientError();
     m_impl->presentingExplicitTick = true;
+    Wave12AuxState* wave12Aux = LookupWave12AuxState(m_impl);
+    const uint64_t prevTimingRecorded =
+        (m_impl->kernel && m_impl->kernel->FrameTiming()) ? m_impl->kernel->FrameTiming()->TotalRecorded() : 0u;
+    if (wave12Aux != nullptr) {
+        wave12Aux->BeginFrameTiming(m_impl->SampleMonotonicNs());
+    }
     Result<void> r = m_impl->kernel->StepFixedTicks(count);
+    if (wave12Aux != nullptr) {
+        const uint64_t nextTimingRecorded =
+            (m_impl->kernel && m_impl->kernel->FrameTiming()) ? m_impl->kernel->FrameTiming()->TotalRecorded() : 0u;
+        if (nextTimingRecorded > prevTimingRecorded) {
+            const FrameReport& kr = m_impl->kernel->LastFrameReport();
+            wave12Aux->EndFrameTiming(m_impl->SampleMonotonicNs(), kr.committedSteps, kr.wasHitstop);
+        } else {
+            wave12Aux->CancelFrameTiming();
+        }
+    }
     if (m_impl->scriptLevels) DriveScriptLevels(*this, *m_impl, false);
     m_impl->presentingExplicitTick = false;
     m_impl->SyncLastFrameReportFromKernel();
@@ -2581,6 +2969,7 @@ Result<void> Runtime2DApp::StepFixedTicks(uint32_t count) noexcept {
 void Runtime2DApp::SetPaused(bool paused) noexcept {
     if (m_impl != nullptr && !m_impl->mountingPackage && m_impl->hostServices) {
         const pal::LifecycleTransition tr = m_impl->hostServices->SetManualPaused(paused);
+        SyncWave12HapticsLifecycle(*m_impl);
         if (m_impl->input.IsInitialized()) {
             if (paused) {
                 m_impl->DiscardRolledBackInputCandidate();
@@ -2645,6 +3034,7 @@ Result<void> Runtime2DApp::SetSuspendReason(HostSuspendReason reason, bool activ
     m_impl->lastReleaseKeysResult = Result<void>::Success();
     const pal::LifecycleTransition tr = m_impl->hostServices->SetSuspendReason(
         palReason, active, &m_impl->lastReleaseKeysResult);
+    SyncWave12HapticsLifecycle(*m_impl);
     Result<void> r = m_impl->lastReleaseKeysResult;
     if (r.IsErr()) {
         m_impl->LogEvent(diag::LogLevel::Warn, StringView("Runtime2D.Lifecycle"), StringView("rt.release_pending"),
@@ -2721,6 +3111,7 @@ void Runtime2DApp::OnDeviceLost() noexcept {
         (void)m_impl->hostServices->SetSuspendReason(
             pal::SuspendReason::DeviceLost, true, &m_impl->lastReleaseKeysResult);
     }
+    SyncWave12HapticsLifecycle(*m_impl);
     if (m_impl->input.IsInitialized()) {
         m_impl->DiscardRolledBackInputCandidate();
         m_impl->input.ClearPointerDown();
@@ -2852,6 +3243,7 @@ Result<void> Runtime2DApp::RebindDevice(rhi::IDevice* newDevice, IReadbackProvid
     if (recoveryGen != 0u && m_impl->hostServices) {
         (void)m_impl->hostServices->lifecycle.CompleteDeviceRecovery(recoveryGen, true);
     }
+    SyncWave12HapticsLifecycle(*m_impl);
     m_impl->pendingDeviceRecoveryGen = 0u;
     m_impl->hasRenderError = false;
     m_impl->lastStepError = Error{};
@@ -4162,6 +4554,257 @@ DevObservationStats Runtime2DApp::QueryDevObservationStats() const noexcept {
     }
 #endif
     return out;
+}
+
+// ============================================================================
+// Wave 12: Hitstop / Slow-Mo Time-Scale, 120-Frame Timing Ring, Gamepad Haptics
+// & Transactional Display Metrics
+// ============================================================================
+
+Result<void> Runtime2DApp::SetGameplayTimeScale(double scale) noexcept {
+    if (!IsInitialized() || !m_impl->kernel) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized for SetGameplayTimeScale", 120u));
+    }
+    return m_impl->kernel->SetTimeScale(scale);
+}
+
+Result<void> Runtime2DApp::TriggerGameplayHitstop(double unscaledDurationSec, RuntimeHitstopPolicy policy) noexcept {
+    if (!IsInitialized() || !m_impl->kernel) {
+        return Result<void>::Failure(MakeRuntimeError(
+            ErrorCode::InvalidState, "Runtime2DApp not initialized for TriggerGameplayHitstop", 121u));
+    }
+    if (policy != RuntimeHitstopPolicy::ExtendMax && policy != RuntimeHitstopPolicy::AccumulateClamped &&
+        policy != RuntimeHitstopPolicy::Replace) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidArgument, "invalid RuntimeHitstopPolicy", 121u));
+    }
+    return m_impl->kernel->TriggerHitstop(unscaledDurationSec, static_cast<HitstopPolicy>(static_cast<uint8_t>(policy)));
+}
+
+void Runtime2DApp::ClearGameplayHitstop() noexcept {
+    if (IsInitialized() && m_impl->kernel) {
+        m_impl->kernel->ClearHitstop();
+    }
+}
+
+double Runtime2DApp::GameplayTimeScale() const noexcept {
+    return (m_impl != nullptr && m_impl->kernel) ? m_impl->kernel->TimeScale() : 1.0;
+}
+
+bool Runtime2DApp::IsGameplayHitstopActive() const noexcept {
+    return (m_impl != nullptr && m_impl->kernel) ? m_impl->kernel->IsHitstopActive() : false;
+}
+
+double Runtime2DApp::GameplayHitstopRemainingSeconds() const noexcept {
+    return (m_impl != nullptr && m_impl->kernel) ? m_impl->kernel->HitstopRemainingSeconds() : 0.0;
+}
+
+RuntimeFrameTimingSummary Runtime2DApp::QueryFrameTimingSummary(RuntimeFrameTimingMetric metric) const noexcept {
+    RuntimeFrameTimingSummary out{};
+    out.capacity = static_cast<uint32_t>(FrameTimingRing::kCapacity);
+    const Wave12AuxState* aux = LookupWave12AuxState(m_impl);
+    if (aux == nullptr) {
+        return out;
+    }
+    FrameTimingMetric kMetric = FrameTimingMetric::Total;
+    if (metric == RuntimeFrameTimingMetric::Sim) {
+        kMetric = FrameTimingMetric::Sim;
+    } else if (metric == RuntimeFrameTimingMetric::Render) {
+        kMetric = FrameTimingMetric::Render;
+    }
+    const FrameTimingSummary ks = aux->frameTimingRing.ComputeSummary(kMetric);
+    out.p50Us = ks.p50Us;
+    out.p95Us = ks.p95Us;
+    out.p99Us = ks.p99Us;
+    out.maxUs = ks.maxUs;
+    out.meanUs = ks.meanUs;
+    out.sampleCount = ks.sampleCount;
+    out.capacity = aux->frameTimingRing.Capacity();
+    out.totalRecorded = aux->frameTimingRing.TotalRecorded();
+    out.hitstopFrameCount = aux->frameTimingRing.HitstopFrameCount();
+    return out;
+}
+
+void Runtime2DApp::ResetFrameTiming() noexcept {
+    if (Wave12AuxState* aux = LookupWave12AuxState(m_impl)) {
+        aux->frameTimingRing.Reset();
+    }
+    if (m_impl != nullptr && m_impl->kernel) {
+        m_impl->kernel->ResetFrameTiming();
+    }
+}
+
+Result<uint64_t> Runtime2DApp::SyncGamepadConnection(uint32_t slotIndex, bool connected, uint64_t hostDeviceId,
+                                                     bool hapticsSupported) noexcept {
+    if (!IsInitialized()) {
+        return Result<uint64_t>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized for SyncGamepadConnection", 122u));
+    }
+    Wave12AuxState* aux = LookupWave12AuxState(m_impl);
+    if (aux == nullptr) {
+        return Result<uint64_t>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidState, "haptics controller uninitialized", 122u));
+    }
+    return connected ? aux->haptics.ConnectGamepad(slotIndex, hostDeviceId, hapticsSupported)
+                     : aux->haptics.DisconnectGamepad(slotIndex);
+}
+
+Result<void> Runtime2DApp::TriggerGamepadHaptics(const RuntimeHapticsPulseRequest& request) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized for TriggerGamepadHaptics", 123u));
+    }
+    Wave12AuxState* aux = LookupWave12AuxState(m_impl);
+    if (aux == nullptr) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidState, "haptics controller uninitialized", 123u));
+    }
+    pal::HapticsPulseRequest palReq{};
+    palReq.slotIndex = request.slotIndex;
+    palReq.lowFreqMotor = request.lowFreqMotor;
+    palReq.highFreqMotor = request.highFreqMotor;
+    palReq.durationMs = request.durationMs;
+    palReq.expectedGeneration = request.expectedGeneration;
+    return aux->haptics.RequestPulse(palReq);
+}
+
+Result<void> Runtime2DApp::TriggerGamepadHaptics(uint32_t slotIndex, float lowFreqMotor, float highFreqMotor,
+                                                 uint32_t durationMs, uint64_t expectedGeneration) noexcept {
+    RuntimeHapticsPulseRequest req{};
+    req.slotIndex = slotIndex;
+    req.lowFreqMotor = lowFreqMotor;
+    req.highFreqMotor = highFreqMotor;
+    req.durationMs = durationMs;
+    req.expectedGeneration = expectedGeneration;
+    return TriggerGamepadHaptics(req);
+}
+
+Result<void> Runtime2DApp::CancelGamepadHaptics(uint32_t slotIndex) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized for CancelGamepadHaptics", 123u));
+    }
+    Wave12AuxState* aux = LookupWave12AuxState(m_impl);
+    if (aux == nullptr) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidState, "haptics controller uninitialized", 123u));
+    }
+    return aux->haptics.CancelSlot(slotIndex);
+}
+
+void Runtime2DApp::CancelAllGamepadHaptics() noexcept {
+    if (Wave12AuxState* aux = LookupWave12AuxState(m_impl)) {
+        aux->haptics.CancelAll();
+    }
+}
+
+void Runtime2DApp::AttachHapticsSink(IRuntimeHapticsSink* sink) noexcept {
+    if (Wave12AuxState* aux = LookupWave12AuxState(m_impl)) {
+        aux->hapticsBridge.userSink = sink;
+        aux->haptics.SetSink(sink != nullptr ? &aux->hapticsBridge : nullptr);
+    }
+}
+
+bool Runtime2DApp::IsGamepadHapticsMuted() const noexcept {
+    const Wave12AuxState* aux = LookupWave12AuxState(m_impl);
+    return aux != nullptr && aux->haptics.IsMuted();
+}
+
+uint32_t Runtime2DApp::ActiveGamepadRumbleCount() const noexcept {
+    const Wave12AuxState* aux = LookupWave12AuxState(m_impl);
+    return aux != nullptr ? aux->haptics.ActiveRumbleCount() : 0u;
+}
+
+RuntimeHapticsMotorState Runtime2DApp::QueryGamepadHapticsMotors(uint32_t slotIndex) const noexcept {
+    const Wave12AuxState* aux = LookupWave12AuxState(m_impl);
+    if (aux == nullptr) {
+        return RuntimeHapticsMotorState{};
+    }
+    const pal::HapticsMotorState m = aux->haptics.CurrentMotors(slotIndex);
+    return RuntimeHapticsMotorState{m.lowFreqMotor, m.highFreqMotor};
+}
+
+RuntimeDisplayMetricsSnapshot Runtime2DApp::QueryDisplayMetrics() const noexcept {
+    const Wave12AuxState* aux = LookupWave12AuxState(m_impl);
+    if (aux == nullptr || !aux->displayMetrics.HasCommittedDisplayMetrics()) {
+        return RuntimeDisplayMetricsSnapshot{};
+    }
+    return FromPalDisplayMetrics(aux->displayMetrics.CommittedDisplayMetrics());
+}
+
+Result<uint64_t> Runtime2DApp::StageDisplayMetrics(const RuntimeDisplayMetricsSnapshot& candidate) noexcept {
+    if (!IsInitialized()) {
+        return Result<uint64_t>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized for StageDisplayMetrics", 124u));
+    }
+    if (!IsValidRuntimeDisplayOrientation(candidate.orientation)) {
+        return Result<uint64_t>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidArgument, "invalid RuntimeDisplayOrientation", 124u));
+    }
+    Wave12AuxState* aux = LookupWave12AuxState(m_impl);
+    if (aux == nullptr) {
+        return Result<uint64_t>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidState, "display metrics transaction uninitialized", 124u));
+    }
+    return aux->displayMetrics.StageDisplayMetrics(ToPalDisplayMetrics(candidate));
+}
+
+Result<RuntimeDisplayMetricsSnapshot> Runtime2DApp::CommitDisplayMetrics(bool applyToSurface) noexcept {
+    if (!IsInitialized()) {
+        return Result<RuntimeDisplayMetricsSnapshot>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized for CommitDisplayMetrics", 125u));
+    }
+    Wave12AuxState* aux = LookupWave12AuxState(m_impl);
+    if (aux == nullptr) {
+        return Result<RuntimeDisplayMetricsSnapshot>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidState, "display metrics transaction uninitialized", 125u));
+    }
+    const pal::DisplayMetricsSnapshot* pending = aux->displayMetrics.PendingDisplayMetrics();
+    if (pending == nullptr) {
+        return Result<RuntimeDisplayMetricsSnapshot>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidState, "no staged display metrics to commit", 125u));
+    }
+    if (applyToSurface) {
+        if (IsDeviceLost()) {
+            (void)aux->displayMetrics.RollbackDisplayMetrics();
+            return Result<RuntimeDisplayMetricsSnapshot>::Failure(MakeRuntimeError(
+                ErrorCode::DeviceLost, "device lost during display metrics commit; staged transaction rolled back",
+                125u));
+        }
+        const camera::SafeAreaInsets safeArea{pending->safeArea.top, pending->safeArea.bottom, pending->safeArea.left,
+                                              pending->safeArea.right};
+        Result<void> surfaceRes = UpdateSurface(pending->logicalWidth, pending->logicalHeight, pending->dpiScale,
+                                                safeArea, m_impl->safeAreaPolicy, m_impl->scaleMode);
+        if (surfaceRes.IsErr()) {
+            (void)aux->displayMetrics.RollbackDisplayMetrics();
+            return surfaceRes.GetError();
+        }
+    }
+    Result<pal::DisplayMetricsSnapshot> committed = aux->displayMetrics.CommitDisplayMetrics();
+    if (committed.IsErr()) {
+        return committed.GetError();
+    }
+    return Result<RuntimeDisplayMetricsSnapshot>::Success(FromPalDisplayMetrics(committed.Value()));
+}
+
+bool Runtime2DApp::RollbackDisplayMetrics() noexcept {
+    Wave12AuxState* aux = LookupWave12AuxState(m_impl);
+    return aux != nullptr && aux->displayMetrics.RollbackDisplayMetrics();
+}
+
+size_t Runtime2DApp::StagedDisplayMetricsCount() const noexcept {
+    const Wave12AuxState* aux = LookupWave12AuxState(m_impl);
+    return aux != nullptr ? aux->displayMetrics.StagedCount() : 0u;
+}
+
+Result<RuntimeDisplayMetricsSnapshot> Runtime2DApp::StageAndCommitDisplayMetrics(
+    const RuntimeDisplayMetricsSnapshot& candidate, bool applyToSurface) noexcept {
+    Result<uint64_t> staged = StageDisplayMetrics(candidate);
+    if (staged.IsErr()) {
+        return staged.GetError();
+    }
+    return CommitDisplayMetrics(applyToSurface);
 }
 
 } // namespace nova::runtime2d

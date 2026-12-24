@@ -1602,6 +1602,9 @@ void Runtime2DAppImpl::CommitCandidateWorldTransitionNoFail(CandidateWorldTransi
 #endif
     ClearWorldQuarantine();
     ClearTransientError();
+    if (kernel) {
+        kernel->ClearHitstop();
+    }
     DiscardRolledBackInputCandidate();
     input.EnterWorld(activeWorldKey);
     CancelHudPress();
