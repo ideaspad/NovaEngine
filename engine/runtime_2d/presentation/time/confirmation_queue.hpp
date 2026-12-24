@@ -4,6 +4,11 @@
 // Implements time-events.md §3.1, §4.2, §5, §6 and particle-runtime.md §1, §2.
 // Strictly STL-free (ADR-0012), bounded pre-allocated storage, zero hot-path heap allocations.
 
+#include <math.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <type_traits>
+
 #include "time_types.hpp"
 
 namespace nova::presentation::time {
@@ -50,6 +55,11 @@ struct ScriptStagedVfxInput {
     float dirY = 0.0f;
     float scale = 1.0f;
     uint32_t count = 1u;
+
+    [[nodiscard]] bool HasValidParameters() const noexcept {
+        return key.IsValid() && assetGuid != 0u && isfinite(x) && isfinite(y) && isfinite(dirX) && isfinite(dirY) &&
+               isfinite(scale) && scale > 0.0f && count > 0u;
+    }
 };
 
 class ScriptStepStaging {
@@ -57,6 +67,10 @@ public:
     static constexpr size_t kMaxCapacity = 256u;
 
     ScriptStepStaging() noexcept = default;
+    ScriptStepStaging(const ScriptStepStaging&) = delete;
+    ScriptStepStaging& operator=(const ScriptStepStaging&) = delete;
+    ScriptStepStaging(ScriptStepStaging&&) = delete;
+    ScriptStepStaging& operator=(ScriptStepStaging&&) = delete;
 
     [[nodiscard]] Result<void> Configure(size_t maxPerStep) noexcept;
     void Clear() noexcept;
@@ -67,7 +81,8 @@ public:
     [[nodiscard]] size_t Count() const noexcept { return m_count; }
     [[nodiscard]] size_t Capacity() const noexcept { return m_limit; }
     [[nodiscard]] Span<const ScriptStagedVfxInput> Items() const noexcept {
-        return Span<const ScriptStagedVfxInput>(m_items.Data(), m_count);
+        const size_t clampedCount = m_count <= kMaxCapacity ? m_count : kMaxCapacity;
+        return Span<const ScriptStagedVfxInput>(m_items.Data(), clampedCount);
     }
     [[nodiscard]] bool HasFirstError() const noexcept { return !m_firstError.IsOk(); }
     [[nodiscard]] Error FirstError() const noexcept { return m_firstError; }
@@ -105,6 +120,25 @@ struct ZeroDeltaTransferBatch {
         payloadBytes = 0u;
     }
 
+    [[nodiscard]] constexpr bool IsWithinBounds() const noexcept {
+        return recordCount <= kMaxRecords && stepCount <= kMaxSteps && payloadBytes <= kMaxPayloadBytes;
+    }
+
+    [[nodiscard]] Span<const FactRecord> RecordsView() const noexcept {
+        const size_t clamped = recordCount <= kMaxRecords ? recordCount : kMaxRecords;
+        return Span<const FactRecord>(records.Data(), clamped);
+    }
+
+    [[nodiscard]] Span<const ConfirmedStepMarker> StepsView() const noexcept {
+        const size_t clamped = stepCount <= kMaxSteps ? stepCount : kMaxSteps;
+        return Span<const ConfirmedStepMarker>(steps.Data(), clamped);
+    }
+
+    [[nodiscard]] Span<const uint8_t> PayloadView() const noexcept {
+        const size_t clamped = payloadBytes <= kMaxPayloadBytes ? payloadBytes : kMaxPayloadBytes;
+        return Span<const uint8_t>(payload.Data(), clamped);
+    }
+
     [[nodiscard]] uint64_t ComputeTrajectoryDigest() const noexcept;
 };
 
@@ -115,6 +149,10 @@ public:
     static constexpr size_t kMaxPayloadStorageBytes = 65536u;
 
     FactConfirmationQueue() noexcept = default;
+    FactConfirmationQueue(const FactConfirmationQueue&) = delete;
+    FactConfirmationQueue& operator=(const FactConfirmationQueue&) = delete;
+    FactConfirmationQueue(FactConfirmationQueue&&) = delete;
+    FactConfirmationQueue& operator=(FactConfirmationQueue&&) = delete;
 
     [[nodiscard]] Result<void> Initialize(const ConfirmationQueueConfig& config) noexcept;
     void ResetForNewWorld(uint64_t newSession, uint64_t newWorldKey) noexcept;
@@ -156,6 +194,7 @@ public:
     [[nodiscard]] size_t PeakConfirmedRecords() const noexcept { return m_peakConfirmedRecords; }
     [[nodiscard]] uint64_t LastCommittedTick() const noexcept { return m_lastCommittedTick; }
     [[nodiscard]] bool HasActiveCandidate() const noexcept { return m_stepActive; }
+    [[nodiscard]] bool IsInitialized() const noexcept { return m_initialized; }
     [[nodiscard]] uint64_t Session() const noexcept { return m_session; }
     [[nodiscard]] uint64_t WorldKey() const noexcept { return m_worldKey; }
 
@@ -207,12 +246,20 @@ enum class ReconcileAction : uint8_t {
     DeduplicatedStale = 2u
 };
 
+[[nodiscard]] constexpr bool IsValidReconcileAction(ReconcileAction action) noexcept {
+    return static_cast<uint8_t>(action) <= static_cast<uint8_t>(ReconcileAction::DeduplicatedStale);
+}
+
 enum class CorrectionDiffKind : uint8_t {
     Keep = 0u,
     Cancel = 1u,
     Replace = 2u,
     Create = 3u
 };
+
+[[nodiscard]] constexpr bool IsValidCorrectionDiffKind(CorrectionDiffKind kind) noexcept {
+    return static_cast<uint8_t>(kind) <= static_cast<uint8_t>(CorrectionDiffKind::Create);
+}
 
 struct CorrectionDiff {
     FactKey key{};
@@ -227,6 +274,10 @@ public:
     static constexpr size_t kMaxWindowRecords = kDefaultCorrectionWindowRecordCapacity;
 
     FactReconciler() noexcept = default;
+    FactReconciler(const FactReconciler&) = delete;
+    FactReconciler& operator=(const FactReconciler&) = delete;
+    FactReconciler(FactReconciler&&) = delete;
+    FactReconciler& operator=(FactReconciler&&) = delete;
 
     [[nodiscard]] Result<void> Initialize(uint64_t session, uint64_t worldKey,
                                           uint64_t correctionWindowTicks = kDefaultCorrectionWindowTicks,
@@ -251,6 +302,7 @@ public:
 
     [[nodiscard]] uint64_t AcceptedTickHighWater() const noexcept { return m_acceptedTickHighWater; }
     [[nodiscard]] bool HasAcceptedAnyTick() const noexcept { return m_hasAcceptedAnyTick; }
+    [[nodiscard]] bool IsInitialized() const noexcept { return m_initialized; }
     [[nodiscard]] uint64_t CorrectionWindowTicks() const noexcept { return m_windowTicks; }
     [[nodiscard]] size_t RetainedCount() const noexcept { return m_entryCount; }
     [[nodiscard]] uint64_t DeduplicatedCount() const noexcept { return m_deduplicatedCount; }
@@ -279,5 +331,119 @@ private:
     FixedArray<WindowEntry, kMaxWindowRecords> m_entries{};
     size_t m_entryCount = 0u;
 };
+
+[[nodiscard]] constexpr bool IsValidConfirmationQueueConfig(const ConfirmationQueueConfig& config) noexcept {
+    return config.session != 0u && config.worldKey != 0u && config.maxScriptFactsPerStep > 0u &&
+           config.maxScriptFactsPerStep <= ScriptStepStaging::kMaxCapacity && config.recordCapacity > 0u &&
+           config.recordCapacity <= FactConfirmationQueue::kMaxRecordStorage && config.stepMarkerCapacity > 0u &&
+           config.stepMarkerCapacity <= FactConfirmationQueue::kMaxStepMarkerStorage &&
+           config.payloadCapacityBytes <= FactConfirmationQueue::kMaxPayloadStorageBytes;
+}
+
+// ============================================================================
+// ABI, Layout, Capacity & Ownership Compile-Time Invariants
+// ============================================================================
+
+static_assert(sizeof(ReconcileAction) == 1u && std::is_same_v<std::underlying_type_t<ReconcileAction>, uint8_t>,
+              "ReconcileAction ABI width invariant");
+static_assert(static_cast<uint8_t>(ReconcileAction::Accepted) == 0u &&
+                  static_cast<uint8_t>(ReconcileAction::Deduplicated) == 1u &&
+                  static_cast<uint8_t>(ReconcileAction::DeduplicatedStale) == 2u,
+              "ReconcileAction enumerator value invariant");
+static_assert(IsValidReconcileAction(ReconcileAction::Accepted) &&
+                  IsValidReconcileAction(ReconcileAction::DeduplicatedStale) &&
+                  !IsValidReconcileAction(static_cast<ReconcileAction>(3u)),
+              "ReconcileAction validation invariant");
+
+static_assert(sizeof(CorrectionDiffKind) == 1u && std::is_same_v<std::underlying_type_t<CorrectionDiffKind>, uint8_t>,
+              "CorrectionDiffKind ABI width invariant");
+static_assert(static_cast<uint8_t>(CorrectionDiffKind::Keep) == 0u &&
+                  static_cast<uint8_t>(CorrectionDiffKind::Cancel) == 1u &&
+                  static_cast<uint8_t>(CorrectionDiffKind::Replace) == 2u &&
+                  static_cast<uint8_t>(CorrectionDiffKind::Create) == 3u,
+              "CorrectionDiffKind enumerator value invariant");
+static_assert(IsValidCorrectionDiffKind(CorrectionDiffKind::Keep) &&
+                  IsValidCorrectionDiffKind(CorrectionDiffKind::Create) &&
+                  !IsValidCorrectionDiffKind(static_cast<CorrectionDiffKind>(4u)),
+              "CorrectionDiffKind validation invariant");
+
+static_assert(std::is_trivially_copyable_v<FactRecord> && std::is_standard_layout_v<FactRecord> &&
+                  std::is_aggregate_v<FactRecord>,
+              "FactRecord value-type invariant");
+static_assert(sizeof(FactRecord) == 88u && alignof(FactRecord) == 8u && offsetof(FactRecord, key) == 0u &&
+                  offsetof(FactRecord, opCode) == 48u && offsetof(FactRecord, flags) == 50u &&
+                  offsetof(FactRecord, payloadOffset) == 52u && offsetof(FactRecord, payloadSize) == 56u &&
+                  offsetof(FactRecord, assetGuid) == 64u && offsetof(FactRecord, requestId) == 72u &&
+                  offsetof(FactRecord, payloadDigest) == 80u,
+              "FactRecord ABI layout invariant");
+
+static_assert(std::is_trivially_copyable_v<ConfirmedStepMarker> && std::is_standard_layout_v<ConfirmedStepMarker> &&
+                  std::is_aggregate_v<ConfirmedStepMarker>,
+              "ConfirmedStepMarker value-type invariant");
+static_assert(sizeof(ConfirmedStepMarker) == 40u && alignof(ConfirmedStepMarker) == 8u &&
+                  offsetof(ConfirmedStepMarker, session) == 0u && offsetof(ConfirmedStepMarker, worldKey) == 8u &&
+                  offsetof(ConfirmedStepMarker, tick) == 16u && offsetof(ConfirmedStepMarker, recordCount) == 24u &&
+                  offsetof(ConfirmedStepMarker, payloadBytes) == 28u &&
+                  offsetof(ConfirmedStepMarker, stepDigest) == 32u,
+              "ConfirmedStepMarker ABI layout invariant");
+
+static_assert(std::is_trivially_copyable_v<ConfirmationQueueConfig> &&
+                  std::is_standard_layout_v<ConfirmationQueueConfig> && std::is_aggregate_v<ConfirmationQueueConfig>,
+              "ConfirmationQueueConfig value-type invariant");
+static_assert(IsValidConfirmationQueueConfig(ConfirmationQueueConfig{}) &&
+                  !IsValidConfirmationQueueConfig(ConfirmationQueueConfig{0u, 1u, 64u, 256u, 16u, 32768u}) &&
+                  !IsValidConfirmationQueueConfig(ConfirmationQueueConfig{1u, 0u, 64u, 256u, 16u, 32768u}) &&
+                  !IsValidConfirmationQueueConfig(
+                      ConfirmationQueueConfig{1u, 1u, 64u, FactConfirmationQueue::kMaxRecordStorage + 1u, 16u, 32768u}),
+              "ConfirmationQueueConfig validation invariant");
+
+static_assert(std::is_trivially_copyable_v<ScriptStagedVfxInput> &&
+                  std::is_standard_layout_v<ScriptStagedVfxInput> && std::is_aggregate_v<ScriptStagedVfxInput>,
+              "ScriptStagedVfxInput value-type invariant");
+static_assert(sizeof(ScriptStagedVfxInput) == 80u && alignof(ScriptStagedVfxInput) == 8u &&
+                  offsetof(ScriptStagedVfxInput, key) == 0u && offsetof(ScriptStagedVfxInput, assetGuid) == 48u &&
+                  offsetof(ScriptStagedVfxInput, x) == 56u && offsetof(ScriptStagedVfxInput, scale) == 72u &&
+                  offsetof(ScriptStagedVfxInput, count) == 76u,
+              "ScriptStagedVfxInput ABI layout invariant");
+
+static_assert(std::is_trivially_copyable_v<ZeroDeltaTransferBatch> &&
+                  std::is_standard_layout_v<ZeroDeltaTransferBatch> && std::is_aggregate_v<ZeroDeltaTransferBatch>,
+              "ZeroDeltaTransferBatch value-type invariant");
+
+static_assert(std::is_trivially_copyable_v<CorrectionDiff> && std::is_standard_layout_v<CorrectionDiff> &&
+                  std::is_aggregate_v<CorrectionDiff>,
+              "CorrectionDiff value-type invariant");
+static_assert(sizeof(CorrectionDiff) == 80u && alignof(CorrectionDiff) == 8u && offsetof(CorrectionDiff, key) == 0u &&
+                  offsetof(CorrectionDiff, kind) == 48u && offsetof(CorrectionDiff, oldDigest) == 56u &&
+                  offsetof(CorrectionDiff, newDigest) == 64u &&
+                  offsetof(CorrectionDiff, notificationSuppressed) == 72u,
+              "CorrectionDiff ABI layout invariant");
+
+static_assert(kDefaultScriptFactsPerStep <= ScriptStepStaging::kMaxCapacity &&
+                  kDefaultConfirmedFactCapacity <= FactConfirmationQueue::kMaxRecordStorage &&
+                  kDefaultConfirmedStepMarkerCapacity <= FactConfirmationQueue::kMaxStepMarkerStorage &&
+                  kDefaultPayloadCapacityBytes <= FactConfirmationQueue::kMaxPayloadStorageBytes &&
+                  FactConfirmationQueue::kMaxRecordStorage <= ZeroDeltaTransferBatch::kMaxRecords &&
+                  FactConfirmationQueue::kMaxStepMarkerStorage <= ZeroDeltaTransferBatch::kMaxSteps &&
+                  FactConfirmationQueue::kMaxPayloadStorageBytes <= ZeroDeltaTransferBatch::kMaxPayloadBytes,
+              "Confirmation queue capacity hierarchy invariant");
+
+static_assert(!std::is_copy_constructible_v<ScriptStepStaging> && !std::is_copy_assignable_v<ScriptStepStaging> &&
+                  !std::is_move_constructible_v<ScriptStepStaging> && !std::is_move_assignable_v<ScriptStepStaging> &&
+                  std::is_nothrow_default_constructible_v<ScriptStepStaging> &&
+                  std::is_nothrow_destructible_v<ScriptStepStaging>,
+              "ScriptStepStaging ownership & lifetime invariant");
+static_assert(!std::is_copy_constructible_v<FactConfirmationQueue> &&
+                  !std::is_copy_assignable_v<FactConfirmationQueue> &&
+                  !std::is_move_constructible_v<FactConfirmationQueue> &&
+                  !std::is_move_assignable_v<FactConfirmationQueue> &&
+                  std::is_nothrow_default_constructible_v<FactConfirmationQueue> &&
+                  std::is_nothrow_destructible_v<FactConfirmationQueue>,
+              "FactConfirmationQueue ownership & lifetime invariant");
+static_assert(!std::is_copy_constructible_v<FactReconciler> && !std::is_copy_assignable_v<FactReconciler> &&
+                  !std::is_move_constructible_v<FactReconciler> && !std::is_move_assignable_v<FactReconciler> &&
+                  std::is_nothrow_default_constructible_v<FactReconciler> &&
+                  std::is_nothrow_destructible_v<FactReconciler>,
+              "FactReconciler ownership & lifetime invariant");
 
 } // namespace nova::presentation::time

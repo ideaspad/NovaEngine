@@ -5,6 +5,10 @@
 // Implements time-events.md §3.2, §4.2, §5 and particle-runtime.md §2, §4.
 // Strictly STL-free (ADR-0012), bounded storage, zero hot-path allocations.
 
+#include <stddef.h>
+#include <stdint.h>
+#include <type_traits>
+
 #include "clock_domains.hpp"
 #include "marker_crossing.hpp"
 #include "time_types.hpp"
@@ -27,6 +31,14 @@ enum class ControlCommandKind : uint8_t {
     Release = 8u
 };
 
+[[nodiscard]] constexpr bool IsValidControlCommandKind(ControlCommandKind kind) noexcept {
+    return static_cast<uint8_t>(kind) <= static_cast<uint8_t>(ControlCommandKind::Release);
+}
+
+[[nodiscard]] constexpr bool IsExecutableControlCommandKind(ControlCommandKind kind) noexcept {
+    return kind != ControlCommandKind::None && IsValidControlCommandKind(kind);
+}
+
 struct ControlCommand {
     uint64_t requestId = 0u;
     PlaybackRootId target{};
@@ -37,6 +49,11 @@ struct ControlCommand {
     bool flag = false; // e.g., paused / silentSeek / clearBacklog / keepTail
     uint32_t payloadOffset = 0u;
     uint32_t payloadSize = 0u;
+
+    [[nodiscard]] constexpr bool IsValidCommand() const noexcept {
+        return IsExecutableControlCommandKind(kind) && target.IsValid() &&
+               (kind != ControlCommandKind::SetRate || rateFixed <= kMaxPlaybackRateFixed);
+    }
 };
 
 struct ControlQueueConfig {
@@ -50,6 +67,10 @@ public:
     static constexpr size_t kMaxPayloadBytesPerPage = 16384u;
 
     ControlCommandDoubleBuffer() noexcept = default;
+    ControlCommandDoubleBuffer(const ControlCommandDoubleBuffer&) = delete;
+    ControlCommandDoubleBuffer& operator=(const ControlCommandDoubleBuffer&) = delete;
+    ControlCommandDoubleBuffer(ControlCommandDoubleBuffer&&) = delete;
+    ControlCommandDoubleBuffer& operator=(ControlCommandDoubleBuffer&&) = delete;
 
     [[nodiscard]] Result<void> Initialize(const ControlQueueConfig& config = {}) noexcept;
     void ClearAll() noexcept;
@@ -76,6 +97,7 @@ public:
     [[nodiscard]] size_t NextTurnPayloadBytes() const noexcept { return m_pages[NextPageIndex()].payloadBytes; }
     [[nodiscard]] size_t CommandCapacity() const noexcept { return m_commandCapacity; }
     [[nodiscard]] size_t PayloadCapacityBytes() const noexcept { return m_payloadCapacity; }
+    [[nodiscard]] bool IsInitialized() const noexcept { return m_initialized; }
 
 private:
     struct Page {
@@ -85,8 +107,8 @@ private:
         size_t payloadBytes = 0u;
     };
 
-    [[nodiscard]] size_t ActivePageIndex() const noexcept { return m_activePage; }
-    [[nodiscard]] size_t NextPageIndex() const noexcept { return m_activePage ^ 1u; }
+    [[nodiscard]] size_t ActivePageIndex() const noexcept { return m_activePage & 1u; }
+    [[nodiscard]] size_t NextPageIndex() const noexcept { return (m_activePage ^ 1u) & 1u; }
 
     Page m_pages[2]{};
     size_t m_activePage = 0u;
@@ -183,6 +205,10 @@ public:
                                                   PresentationTurnCoordinator& coordinator, void* userData) noexcept;
 
     PresentationTurnCoordinator() noexcept = default;
+    PresentationTurnCoordinator(const PresentationTurnCoordinator&) = delete;
+    PresentationTurnCoordinator& operator=(const PresentationTurnCoordinator&) = delete;
+    PresentationTurnCoordinator(PresentationTurnCoordinator&&) = delete;
+    PresentationTurnCoordinator& operator=(PresentationTurnCoordinator&&) = delete;
 
     [[nodiscard]] Result<void> Initialize(const PresentationTurnConfig& config = {}) noexcept;
     void Reset() noexcept;
@@ -216,10 +242,14 @@ public:
         return m_controls.ActiveTurnCommands();
     }
     [[nodiscard]] Span<const NotificationRecord> PublishedNotifications() const noexcept {
-        return m_published ? Span<const NotificationRecord>(m_notifications.Data(), m_notificationCount)
-                           : Span<const NotificationRecord>{};
+        if (!m_published) {
+            return Span<const NotificationRecord>{};
+        }
+        const size_t clampedCount = m_notificationCount <= kMaxNotifications ? m_notificationCount : kMaxNotifications;
+        return Span<const NotificationRecord>(m_notifications.Data(), clampedCount);
     }
     [[nodiscard]] const WorldTimeObservation& ActiveObservation() const noexcept { return m_activeObs; }
+    [[nodiscard]] bool IsInitialized() const noexcept { return m_initialized; }
     [[nodiscard]] bool InUpdate() const noexcept { return m_inUpdate; }
     [[nodiscard]] bool InDispatch() const noexcept { return m_inDispatch; }
     [[nodiscard]] bool IsPublished() const noexcept { return m_published; }
@@ -281,6 +311,10 @@ enum class SubmitDecision : uint8_t {
     BlockedIsolated = 2u      // Group isolated after unknown acceptance / DeviceLost -> rebuild required
 };
 
+[[nodiscard]] constexpr bool IsValidSubmitDecision(SubmitDecision decision) noexcept {
+    return static_cast<uint8_t>(decision) <= static_cast<uint8_t>(SubmitDecision::BlockedIsolated);
+}
+
 enum class DeviceAdvanceStatus : uint8_t {
     Empty = 0u,
     RejectedBeforeSubmit = 1u,
@@ -288,12 +322,20 @@ enum class DeviceAdvanceStatus : uint8_t {
     InvalidatedByLoss = 3u
 };
 
+[[nodiscard]] constexpr bool IsValidDeviceAdvanceStatus(DeviceAdvanceStatus status) noexcept {
+    return static_cast<uint8_t>(status) <= static_cast<uint8_t>(DeviceAdvanceStatus::InvalidatedByLoss);
+}
+
 class DeviceAdvanceLedger {
 public:
     static constexpr size_t kMaxEntries = kDefaultDeviceLedgerCapacity;
     static constexpr size_t kMaxGroups = 64u;
 
     DeviceAdvanceLedger() noexcept = default;
+    DeviceAdvanceLedger(const DeviceAdvanceLedger&) = delete;
+    DeviceAdvanceLedger& operator=(const DeviceAdvanceLedger&) = delete;
+    DeviceAdvanceLedger(DeviceAdvanceLedger&&) = delete;
+    DeviceAdvanceLedger& operator=(DeviceAdvanceLedger&&) = delete;
 
     void Reset() noexcept;
 
@@ -373,6 +415,10 @@ public:
     static constexpr size_t kMaxTracked = kDefaultDrainTrackerCapacity;
 
     DrainCompletionTracker() noexcept = default;
+    DrainCompletionTracker(const DrainCompletionTracker&) = delete;
+    DrainCompletionTracker& operator=(const DrainCompletionTracker&) = delete;
+    DrainCompletionTracker(DrainCompletionTracker&&) = delete;
+    DrainCompletionTracker& operator=(DrainCompletionTracker&&) = delete;
 
     void Reset() noexcept;
 
@@ -419,5 +465,203 @@ private:
     uint64_t m_totalDispatched = 0u;
     uint64_t m_ignoredCount = 0u;
 };
+
+[[nodiscard]] constexpr bool IsValidControlQueueConfig(const ControlQueueConfig& config) noexcept {
+    return config.commandCapacityPerPage > 0u &&
+           config.commandCapacityPerPage <= ControlCommandDoubleBuffer::kMaxCommandsPerPage &&
+           config.payloadCapacityBytesPerPage <= ControlCommandDoubleBuffer::kMaxPayloadBytesPerPage;
+}
+
+[[nodiscard]] constexpr bool IsValidPresentationTurnConfig(const PresentationTurnConfig& config) noexcept {
+    return config.notificationCapacity > 0u &&
+           config.notificationCapacity <= PresentationTurnCoordinator::kMaxNotifications &&
+           config.notificationPayloadBytes <= PresentationTurnCoordinator::kMaxNotificationPayloadBytes &&
+           IsValidControlQueueConfig(config.controlConfig);
+}
+
+// ============================================================================
+// ABI, Layout, Ordering & Ownership Compile-Time Invariants
+// ============================================================================
+
+static_assert(sizeof(ControlCommandKind) == 1u && std::is_same_v<std::underlying_type_t<ControlCommandKind>, uint8_t>,
+              "ControlCommandKind ABI width invariant");
+static_assert(static_cast<uint8_t>(ControlCommandKind::None) == 0u &&
+                  static_cast<uint8_t>(ControlCommandKind::SetRate) == 1u &&
+                  static_cast<uint8_t>(ControlCommandKind::SetLocalPaused) == 2u &&
+                  static_cast<uint8_t>(ControlCommandKind::Restart) == 3u &&
+                  static_cast<uint8_t>(ControlCommandKind::StopEmission) == 4u &&
+                  static_cast<uint8_t>(ControlCommandKind::Cancel) == 5u &&
+                  static_cast<uint8_t>(ControlCommandKind::Seek) == 6u &&
+                  static_cast<uint8_t>(ControlCommandKind::Rebind) == 7u &&
+                  static_cast<uint8_t>(ControlCommandKind::Release) == 8u,
+              "ControlCommandKind enumerator value invariant");
+static_assert(IsValidControlCommandKind(ControlCommandKind::None) &&
+                  !IsExecutableControlCommandKind(ControlCommandKind::None) &&
+                  IsExecutableControlCommandKind(ControlCommandKind::Release) &&
+                  !IsValidControlCommandKind(static_cast<ControlCommandKind>(9u)),
+              "ControlCommandKind validation invariant");
+
+static_assert(sizeof(SubmitDecision) == 1u && std::is_same_v<std::underlying_type_t<SubmitDecision>, uint8_t>,
+              "SubmitDecision ABI width invariant");
+static_assert(static_cast<uint8_t>(SubmitDecision::AllowRecord) == 0u &&
+                  static_cast<uint8_t>(SubmitDecision::ReuseAcceptedOutput) == 1u &&
+                  static_cast<uint8_t>(SubmitDecision::BlockedIsolated) == 2u,
+              "SubmitDecision enumerator value invariant");
+static_assert(IsValidSubmitDecision(SubmitDecision::AllowRecord) &&
+                  IsValidSubmitDecision(SubmitDecision::BlockedIsolated) &&
+                  !IsValidSubmitDecision(static_cast<SubmitDecision>(3u)),
+              "SubmitDecision validation invariant");
+
+static_assert(sizeof(DeviceAdvanceStatus) == 1u && std::is_same_v<std::underlying_type_t<DeviceAdvanceStatus>, uint8_t>,
+              "DeviceAdvanceStatus ABI width invariant");
+static_assert(static_cast<uint8_t>(DeviceAdvanceStatus::Empty) == 0u &&
+                  static_cast<uint8_t>(DeviceAdvanceStatus::RejectedBeforeSubmit) == 1u &&
+                  static_cast<uint8_t>(DeviceAdvanceStatus::Accepted) == 2u &&
+                  static_cast<uint8_t>(DeviceAdvanceStatus::InvalidatedByLoss) == 3u,
+              "DeviceAdvanceStatus enumerator value invariant");
+static_assert(IsValidDeviceAdvanceStatus(DeviceAdvanceStatus::Empty) &&
+                  IsValidDeviceAdvanceStatus(DeviceAdvanceStatus::InvalidatedByLoss) &&
+                  !IsValidDeviceAdvanceStatus(static_cast<DeviceAdvanceStatus>(4u)),
+              "DeviceAdvanceStatus validation invariant");
+
+static_assert(std::is_trivially_copyable_v<ControlCommand> && std::is_standard_layout_v<ControlCommand> &&
+                  std::is_aggregate_v<ControlCommand>,
+              "ControlCommand value-type invariant");
+static_assert(sizeof(ControlCommand) == 80u && alignof(ControlCommand) == 8u &&
+                  offsetof(ControlCommand, requestId) == 0u && offsetof(ControlCommand, target) == 8u &&
+                  offsetof(ControlCommand, kind) == 40u && offsetof(ControlCommand, rateFixed) == 44u &&
+                  offsetof(ControlCommand, seekTimeUnits) == 48u && offsetof(ControlCommand, auxKey) == 56u &&
+                  offsetof(ControlCommand, flag) == 64u && offsetof(ControlCommand, payloadOffset) == 68u &&
+                  offsetof(ControlCommand, payloadSize) == 72u,
+              "ControlCommand ABI layout invariant");
+static_assert(!ControlCommand{}.IsValidCommand() && ControlCommand{}.rateFixed == kRateOne &&
+                  ControlCommand{1u, PlaybackRootId{1u, 1u, 0u, 1u, 1u}, ControlCommandKind::SetRate, kRateOne, 0, 0u,
+                                 false, 0u, 0u}
+                      .IsValidCommand() &&
+                  !(ControlCommand{1u, PlaybackRootId{1u, 1u, 0u, 1u, 1u}, ControlCommandKind::SetRate,
+                                   kMaxPlaybackRateFixed + 1u, 0, 0u, false, 0u, 0u}
+                        .IsValidCommand()),
+              "ControlCommand validation & rate bounds invariant");
+
+static_assert(std::is_trivially_copyable_v<ControlQueueConfig> && std::is_standard_layout_v<ControlQueueConfig> &&
+                  std::is_aggregate_v<ControlQueueConfig>,
+              "ControlQueueConfig value-type invariant");
+static_assert(std::is_trivially_copyable_v<ControlCommandDoubleBuffer::CallbackBookmark> &&
+                  std::is_standard_layout_v<ControlCommandDoubleBuffer::CallbackBookmark> &&
+                  std::is_aggregate_v<ControlCommandDoubleBuffer::CallbackBookmark>,
+              "CallbackBookmark value-type invariant");
+static_assert(IsValidControlQueueConfig(ControlQueueConfig{}) &&
+                  !IsValidControlQueueConfig(ControlQueueConfig{0u, 0u}) &&
+                  !IsValidControlQueueConfig(ControlQueueConfig{ControlCommandDoubleBuffer::kMaxCommandsPerPage + 1u, 0u}),
+              "ControlQueueConfig validation invariant");
+
+static_assert(std::is_trivially_copyable_v<NotificationSortKey> && std::is_standard_layout_v<NotificationSortKey> &&
+                  std::is_aggregate_v<NotificationSortKey>,
+              "NotificationSortKey value-type invariant");
+static_assert(sizeof(NotificationSortKey) == 40u && alignof(NotificationSortKey) == 8u &&
+                  offsetof(NotificationSortKey, worldCreationOrder) == 0u &&
+                  offsetof(NotificationSortKey, domainOrder) == 4u &&
+                  offsetof(NotificationSortKey, crossingNum) == 8u &&
+                  offsetof(NotificationSortKey, crossingDen) == 16u &&
+                  offsetof(NotificationSortKey, instanceCreationOrder) == 24u &&
+                  offsetof(NotificationSortKey, trackOrSegmentOrder) == 28u &&
+                  offsetof(NotificationSortKey, sourceSequenceOrder) == 32u,
+              "NotificationSortKey ABI layout invariant");
+static_assert(NotificationSortKey{}.Compare(NotificationSortKey{}) == 0 &&
+                  NotificationSortKey{0u, 0u, 1u, 2u, 0u, 0u, 0u}.Compare(
+                      NotificationSortKey{0u, 0u, 2u, 4u, 0u, 0u, 0u}) == 0 &&
+                  NotificationSortKey{0u, 0u, 1u, 1u, 9u, 9u, 9u}.Compare(
+                      NotificationSortKey{1u, 0u, 0u, 1u, 0u, 0u, 0u}) < 0 &&
+                  NotificationSortKey{0u, 0u, 1u, 1u, 9u, 9u, 9u}.Compare(
+                      NotificationSortKey{0u, 1u, 0u, 1u, 0u, 0u, 0u}) < 0 &&
+                  NotificationSortKey{0u, 0u, UINT64_MAX - 1u, UINT64_MAX, 0u, 0u, 0u}.Compare(
+                      NotificationSortKey{0u, 0u, 1u, 1u, 0u, 0u, 0u}) < 0 &&
+                  NotificationSortKey{0u, 0u, 10u, 0u, 0u, 0u, 0u}.Compare(
+                      NotificationSortKey{0u, 0u, 0u, 1u, 0u, 0u, 0u}) == 0,
+              "NotificationSortKey deterministic ordering & 128-bit fraction overflow safety invariant");
+
+static_assert(std::is_trivially_copyable_v<NotificationRecord> && std::is_standard_layout_v<NotificationRecord> &&
+                  std::is_aggregate_v<NotificationRecord>,
+              "NotificationRecord value-type invariant");
+static_assert(sizeof(NotificationRecord) == 168u && alignof(NotificationRecord) == 8u &&
+                  offsetof(NotificationRecord, sortKey) == 0u && offsetof(NotificationRecord, target) == 40u &&
+                  offsetof(NotificationRecord, subscriptionGeneration) == 72u &&
+                  offsetof(NotificationRecord, scriptVersion) == 80u &&
+                  offsetof(NotificationRecord, eventKind) == 88u && offsetof(NotificationRecord, markerId) == 92u &&
+                  offsetof(NotificationRecord, unwrappedTimeUnits) == 96u &&
+                  offsetof(NotificationRecord, factKey) == 104u &&
+                  offsetof(NotificationRecord, payloadOffset) == 152u &&
+                  offsetof(NotificationRecord, payloadSize) == 156u &&
+                  offsetof(NotificationRecord, attempted) == 160u &&
+                  offsetof(NotificationRecord, skippedStale) == 163u,
+              "NotificationRecord ABI layout invariant");
+
+static_assert(std::is_trivially_copyable_v<DispatchSummary> && std::is_standard_layout_v<DispatchSummary> &&
+                  std::is_aggregate_v<DispatchSummary>,
+              "DispatchSummary value-type invariant");
+static_assert(std::is_trivially_copyable_v<PresentationTurnConfig> &&
+                  std::is_standard_layout_v<PresentationTurnConfig> && std::is_aggregate_v<PresentationTurnConfig>,
+              "PresentationTurnConfig value-type invariant");
+static_assert(IsValidPresentationTurnConfig(PresentationTurnConfig{}) &&
+                  !IsValidPresentationTurnConfig(PresentationTurnConfig{0u, 0u, ControlQueueConfig{}}) &&
+                  !IsValidPresentationTurnConfig(
+                      PresentationTurnConfig{PresentationTurnCoordinator::kMaxNotifications + 1u, 0u,
+                                             ControlQueueConfig{}}),
+              "PresentationTurnConfig validation invariant");
+
+static_assert(std::is_trivially_copyable_v<DeviceGroupKey> && std::is_standard_layout_v<DeviceGroupKey> &&
+                  std::is_aggregate_v<DeviceGroupKey>,
+              "DeviceGroupKey value-type invariant");
+static_assert(sizeof(DeviceGroupKey) == 32u && alignof(DeviceGroupKey) == 8u &&
+                  offsetof(DeviceGroupKey, worldKey) == 0u && offsetof(DeviceGroupKey, instanceSlot) == 8u &&
+                  offsetof(DeviceGroupKey, instanceGeneration) == 12u &&
+                  offsetof(DeviceGroupKey, playGeneration) == 16u &&
+                  offsetof(DeviceGroupKey, emitterGroupId) == 24u,
+              "DeviceGroupKey ABI layout invariant");
+static_assert(!DeviceGroupKey{}.IsValid() && DeviceGroupKey{1u, 0u, 1u, 1u, 0u}.IsValid() &&
+                  !DeviceGroupKey{1u, 0u, 0u, 1u, 0u}.IsValid() && !DeviceGroupKey{1u, 0u, 1u, 0u, 0u}.IsValid(),
+              "DeviceGroupKey validity invariant");
+
+static_assert(std::is_trivially_copyable_v<DeviceAdvanceKey> && std::is_standard_layout_v<DeviceAdvanceKey> &&
+                  std::is_aggregate_v<DeviceAdvanceKey>,
+              "DeviceAdvanceKey value-type invariant");
+static_assert(sizeof(DeviceAdvanceKey) == 56u && alignof(DeviceAdvanceKey) == 8u &&
+                  offsetof(DeviceAdvanceKey, deviceEpoch) == 0u && offsetof(DeviceAdvanceKey, group) == 8u &&
+                  offsetof(DeviceAdvanceKey, firstStep) == 40u && offsetof(DeviceAdvanceKey, lastStep) == 48u,
+              "DeviceAdvanceKey ABI layout invariant");
+static_assert(!DeviceAdvanceKey{}.IsValid() &&
+                  DeviceAdvanceKey{1u, DeviceGroupKey{1u, 0u, 1u, 1u, 0u}, 1u, 1u}.IsValid() &&
+                  !(DeviceAdvanceKey{0u, DeviceGroupKey{1u, 0u, 1u, 1u, 0u}, 1u, 1u}.IsValid()) &&
+                  !(DeviceAdvanceKey{1u, DeviceGroupKey{1u, 0u, 1u, 1u, 0u}, 0u, 1u}.IsValid()) &&
+                  !(DeviceAdvanceKey{1u, DeviceGroupKey{1u, 0u, 1u, 1u, 0u}, 2u, 1u}.IsValid()),
+              "DeviceAdvanceKey validity & step-range invariant");
+
+static_assert(!std::is_copy_constructible_v<ControlCommandDoubleBuffer> &&
+                  !std::is_copy_assignable_v<ControlCommandDoubleBuffer> &&
+                  !std::is_move_constructible_v<ControlCommandDoubleBuffer> &&
+                  !std::is_move_assignable_v<ControlCommandDoubleBuffer> &&
+                  std::is_nothrow_default_constructible_v<ControlCommandDoubleBuffer> &&
+                  std::is_nothrow_destructible_v<ControlCommandDoubleBuffer>,
+              "ControlCommandDoubleBuffer ownership & lifetime invariant");
+static_assert(!std::is_copy_constructible_v<PresentationTurnCoordinator> &&
+                  !std::is_copy_assignable_v<PresentationTurnCoordinator> &&
+                  !std::is_move_constructible_v<PresentationTurnCoordinator> &&
+                  !std::is_move_assignable_v<PresentationTurnCoordinator> &&
+                  std::is_nothrow_default_constructible_v<PresentationTurnCoordinator> &&
+                  std::is_nothrow_destructible_v<PresentationTurnCoordinator>,
+              "PresentationTurnCoordinator ownership & lifetime invariant");
+static_assert(!std::is_copy_constructible_v<DeviceAdvanceLedger> && !std::is_copy_assignable_v<DeviceAdvanceLedger> &&
+                  !std::is_move_constructible_v<DeviceAdvanceLedger> &&
+                  !std::is_move_assignable_v<DeviceAdvanceLedger> &&
+                  std::is_nothrow_default_constructible_v<DeviceAdvanceLedger> &&
+                  std::is_nothrow_destructible_v<DeviceAdvanceLedger>,
+              "DeviceAdvanceLedger ownership & lifetime invariant");
+static_assert(!std::is_copy_constructible_v<DrainCompletionTracker> &&
+                  !std::is_copy_assignable_v<DrainCompletionTracker> &&
+                  !std::is_move_constructible_v<DrainCompletionTracker> &&
+                  !std::is_move_assignable_v<DrainCompletionTracker> &&
+                  std::is_nothrow_default_constructible_v<DrainCompletionTracker> &&
+                  std::is_nothrow_destructible_v<DrainCompletionTracker>,
+              "DrainCompletionTracker ownership & lifetime invariant");
 
 } // namespace nova::presentation::time
