@@ -428,6 +428,352 @@ void TestLiveDynamicPluginLoaderIntegration(const char* pluginRootDir) {
         EXPECT(session.loadedCount == 0u && NovaDynamicPlugin_ActiveHandleCount() == 0u,
                "rollback closed plugin 1 with zero leaked handles");
     }
+
+    // 4. Empty plugins[] succeeds with zero handles; missing pluginRootDir & over-capacity count fail closed.
+    {
+        const char* emptyPluginsJson = "{\"plugins\":[]}";
+        AndroidHostManifest emptyManifest{};
+        EXPECT(ParseAndroidHostManifest(emptyPluginsJson, strlen(emptyPluginsJson), emptyManifest, 2, 8u).IsOk(),
+               "parse empty plugins[] ok");
+        EXPECT(emptyManifest.plugins.present && emptyManifest.plugins.count == 0u, "empty plugins[] flags");
+        AndroidPluginSession session{};
+        char loadDiag[256]{};
+        EXPECT(LoadAndroidPluginSession(emptyManifest.plugins, pluginRootDir, session, loadDiag, sizeof(loadDiag)) ==
+                   NOVA_EXT_OK,
+               "empty plugins[] load ok");
+        EXPECT(NovaDynamicPlugin_ActiveHandleCount() == 0u, "empty plugins[] zero handles");
+
+        AndroidPluginManifest badCount{};
+        badCount.present = true;
+        badCount.count = kMaxAndroidManifestPlugins + 1u;
+        EXPECT(LoadAndroidPluginSession(badCount, pluginRootDir, session, loadDiag, sizeof(loadDiag)) ==
+                   NOVA_EXT_ERR_OUT_OF_CAPACITY,
+               "over-capacity plugin manifest rejected");
+
+        AndroidPluginManifest onePlugin{};
+        onePlugin.present = true;
+        onePlugin.count = 1u;
+        memcpy(onePlugin.entries[0].id, "alpha_v1", 9u);
+        memcpy(onePlugin.entries[0].path, "plugins/libalpha_v1.so", 23u);
+        EXPECT(LoadAndroidPluginSession(onePlugin, nullptr, session, loadDiag, sizeof(loadDiag)) ==
+                   NOVA_EXT_ERR_INVALID_ARGUMENT,
+               "null pluginRootDir rejected");
+        EXPECT(LoadAndroidPluginSession(onePlugin, "", session, loadDiag, sizeof(loadDiag)) ==
+                   NOVA_EXT_ERR_INVALID_ARGUMENT,
+               "empty pluginRootDir rejected");
+        EXPECT(NovaDynamicPlugin_ActiveHandleCount() == 0u, "invalid root dir zero leaked handles");
+    }
+
+    // 5. Direct-struct defense-in-depth (Round 6 hardening): unterminated fixed buffers, duplicate IDs,
+    // missing .so file preflight, and safe reload over an already-active session.
+    {
+        AndroidPluginSession session{};
+        char loadDiag[256]{};
+
+        // Unterminated id / path / symbol buffers rejected by BoundedStrLen.
+        AndroidPluginManifest unterminatedId{};
+        unterminatedId.present = true;
+        unterminatedId.count = 1u;
+        memset(unterminatedId.entries[0].id, 'a', sizeof(unterminatedId.entries[0].id));
+        memcpy(unterminatedId.entries[0].path, "plugins/libalpha_v1.so", 23u);
+        EXPECT(LoadAndroidPluginSession(unterminatedId, pluginRootDir, session, loadDiag, sizeof(loadDiag)) ==
+                   NOVA_EXT_ERR_VALIDATION_FAILED,
+               "unterminated plugin id rejected");
+
+        AndroidPluginManifest unterminatedPath{};
+        unterminatedPath.present = true;
+        unterminatedPath.count = 1u;
+        memcpy(unterminatedPath.entries[0].id, "alpha_v1", 9u);
+        memset(unterminatedPath.entries[0].path, 'p', sizeof(unterminatedPath.entries[0].path));
+        EXPECT(LoadAndroidPluginSession(unterminatedPath, pluginRootDir, session, loadDiag, sizeof(loadDiag)) ==
+                   NOVA_EXT_ERR_VALIDATION_FAILED,
+               "unterminated plugin path rejected");
+
+        AndroidPluginManifest unterminatedSym{};
+        unterminatedSym.present = true;
+        unterminatedSym.count = 1u;
+        memcpy(unterminatedSym.entries[0].id, "alpha_v1", 9u);
+        memcpy(unterminatedSym.entries[0].path, "plugins/libalpha_v1.so", 23u);
+        memset(unterminatedSym.entries[0].symbol, 's', sizeof(unterminatedSym.entries[0].symbol));
+        EXPECT(LoadAndroidPluginSession(unterminatedSym, pluginRootDir, session, loadDiag, sizeof(loadDiag)) ==
+                   NOVA_EXT_ERR_VALIDATION_FAILED,
+               "unterminated plugin symbol rejected");
+
+        // Duplicate plugin id in direct struct rolls back plugin 0 cleanly.
+        AndroidPluginManifest dupDirect{};
+        dupDirect.present = true;
+        dupDirect.count = 2u;
+        memcpy(dupDirect.entries[0].id, "dup_id", 7u);
+        memcpy(dupDirect.entries[0].path, "plugins/libalpha_v1.so", 23u);
+        memcpy(dupDirect.entries[1].id, "dup_id", 7u);
+        memcpy(dupDirect.entries[1].path, "plugins/libbeta_v2.so", 22u);
+        EXPECT(LoadAndroidPluginSession(dupDirect, pluginRootDir, session, loadDiag, sizeof(loadDiag)) ==
+                   NOVA_EXT_ERR_VALIDATION_FAILED,
+               "direct struct duplicate id rejected");
+        EXPECT(session.loadedCount == 0u && NovaDynamicPlugin_ActiveHandleCount() == 0u,
+               "direct struct duplicate id rolled back plugin 0 cleanly");
+
+        // Missing .so file rejected cleanly in SHA-256 preflight.
+        AndroidPluginManifest missingSo{};
+        missingSo.present = true;
+        missingSo.count = 1u;
+        memcpy(missingSo.entries[0].id, "ghost", 6u);
+        memcpy(missingSo.entries[0].path, "plugins/libmissing_plugin.so", 29u);
+        missingSo.entries[0].hasSha256 = true;
+        missingSo.entries[0].expectedSha256 = alphaSha;
+        EXPECT(LoadAndroidPluginSession(missingSo, pluginRootDir, session, loadDiag, sizeof(loadDiag)) ==
+                   NOVA_EXT_ERR_VALIDATION_FAILED,
+               "missing .so rejected in preflight");
+        EXPECT(NovaDynamicPlugin_ActiveHandleCount() == 0u, "missing .so zero handles");
+
+        // Reloading over an already-active session unloads previous handles before loading new set.
+        AndroidPluginManifest firstSet{};
+        firstSet.present = true;
+        firstSet.count = 1u;
+        memcpy(firstSet.entries[0].id, "alpha_first", 12u);
+        memcpy(firstSet.entries[0].path, "plugins/libalpha_v1.so", 23u);
+        firstSet.entries[0].hasSha256 = true;
+        firstSet.entries[0].expectedSha256 = alphaSha;
+        EXPECT(LoadAndroidPluginSession(firstSet, pluginRootDir, session, loadDiag, sizeof(loadDiag)) == NOVA_EXT_OK,
+               "initial session load ok");
+        EXPECT(session.loadedCount == 1u && NovaDynamicPlugin_ActiveHandleCount() == 1u, "initial 1 handle active");
+
+        AndroidPluginManifest secondSet{};
+        secondSet.present = true;
+        secondSet.count = 1u;
+        memcpy(secondSet.entries[0].id, "beta_second", 12u);
+        memcpy(secondSet.entries[0].path, "plugins/libbeta_v2.so", 22u);
+        secondSet.entries[0].hasSha256 = true;
+        secondSet.entries[0].expectedSha256 = betaSha;
+        EXPECT(LoadAndroidPluginSession(secondSet, pluginRootDir, session, loadDiag, sizeof(loadDiag)) == NOVA_EXT_OK,
+               "reload over active session ok");
+        EXPECT(session.loadedCount == 1u && NovaDynamicPlugin_ActiveHandleCount() == 1u,
+               "reload replaced handle without leak");
+        UnloadAndroidPluginSession(session, nullptr);
+        EXPECT(session.loadedCount == 0u && NovaDynamicPlugin_ActiveHandleCount() == 0u,
+               "final unload zero handles");
+    }
+}
+
+void TestRound6ManifestHardeningContracts() {
+    // 1. Atomic rollback on parse failure: pre-populated outManifest must not retain dirty state
+    // when a later field (plugins[]) fails validation.
+    {
+        AndroidHostManifest m{};
+        const char* good = "{\"runtime\":{\"workerThreads\":4},\"ui\":{\"defaultTheme\":\"nova-dark\"}}";
+        EXPECT(ParseAndroidHostManifest(good, strlen(good), m, 2, 8u).IsOk(), "seed manifest ok");
+        EXPECT(m.workers.hasWorkerThreads && m.uiTheme.hasDefaultTheme, "seed manifest populated");
+
+        const char* partialFail =
+            "{\"runtime\":{\"workerThreads\":3},\"ui\":{\"defaultTheme\":\"amber_rpg\"},"
+            "\"plugins\":[{\"id\":\"bad\",\"path\":\"../escape.so\"}]}";
+        const auto failRes = ParseAndroidHostManifest(partialFail, strlen(partialFail), m, 2, 8u);
+        EXPECT(!failRes.IsOk() && failRes.status == ManifestParseStatus::UnsafePluginPath,
+               "partial failure status is UnsafePluginPath");
+        EXPECT(!m.workers.hasRuntimeBlock && !m.workers.hasWorkerThreads && !m.uiTheme.hasUiBlock &&
+                   !m.uiTheme.hasDefaultTheme && !m.plugins.present && m.plugins.count == 0u,
+               "failed parse leaves outManifest cleanly reset");
+    }
+
+    // 2. Oversized (> 1 MiB), empty, and null manifest JSON rejected fail-closed.
+    {
+        AndroidHostManifest m{};
+        const char* tiny = "{}";
+        EXPECT(ParseAndroidHostManifest(nullptr, 10u, m, 2, 8u).status == ManifestParseStatus::MalformedJson,
+               "null manifest rejected");
+        EXPECT(ParseAndroidHostManifest(tiny, 0u, m, 2, 8u).status == ManifestParseStatus::MalformedJson,
+               "zero-len manifest rejected");
+        EXPECT(ParseAndroidHostManifest(tiny, kMaxAndroidManifestJsonBytes + 1u, m, 2, 8u).status ==
+                   ManifestParseStatus::MalformedJson,
+               "oversized >1MiB manifest rejected");
+        const char* uiSlice = nullptr;
+        size_t uiLen = 0u;
+        EXPECT(!ExtractAndroidManifestUiObjectSlice(nullptr, 10u, uiSlice, uiLen), "extract ui null rejected");
+        EXPECT(!ExtractAndroidManifestUiObjectSlice(tiny, 0u, uiSlice, uiLen), "extract ui zero-len rejected");
+        EXPECT(!ExtractAndroidManifestUiObjectSlice(tiny, kMaxAndroidManifestJsonBytes + 1u, uiSlice, uiLen),
+               "extract ui oversized rejected");
+    }
+
+    // 3. Round 6 JSON unicode escape hardening: reject \u0000 and UTF-16 surrogates (D800..DFFF)
+    // in both skipped strings and parsed strings, plus nesting depth > 32.
+    const char* badJsonCases[] = {
+        "{\"ignored\":\"\\u0000\"}",
+        "{\"ignored\":\"\\uD800\"}",
+        "{\"ignored\":\"\\uDFFF\"}",
+        "{\"ignored\":\"\\uDC01\"}",
+        "{\"ui\":{\"defaultTheme\":\"a\\u0000b\"}}",
+        "{\"ui\":{\"defaultTheme\":\"a\\uD800b\"}}",
+        "{\"ui\":{\"defaultTheme\":\"a\\uDFFFb\"}}",
+        "{\"ui\":{\"defaultTheme\":\"a\\u123\"}}",
+        "{\"ui\":{\"defaultTheme\":\"a\\u123G\"}}",
+        "{\"runtime\":{\"workerThreads\":2},\"runtime\":{\"workerThreads\":3}}",
+        "{\"ui\":{\"defaultTheme\":\"a\"},\"ui\":{\"defaultTheme\":\"b\"}}",
+        "{\"plugins\":[{\"id\":\"a\",\"id\":\"b\",\"path\":\"plugins/liba.so\"}]}",
+        "{\"plugins\":[{\"id\":\"a\",\"path\":\"plugins/liba.so\",\"path\":\"plugins/libb.so\"}]}",
+        "{\"plugins\":[{\"id\":\"a\",\"path\":\"plugins/liba.so\",\"symbol\":\"s1\",\"symbol\":\"s2\"}]}",
+        "{\"uiThemesJson\":\"ui/a.json\",\"ui\":{\"themesJson\":\"ui/b.json\"}}",
+        "{\"runtime2d\":{\"uiThemesJson\":\"../evil.json\"}}",
+    };
+    for (const char* bad : badJsonCases) {
+        AndroidHostManifest m{};
+        const auto r = ParseAndroidHostManifest(bad, strlen(bad), m, 2, 8u);
+        EXPECT(!r.IsOk(), "round6 hardened json case rejected");
+    }
+
+    // Deep nesting > kMaxManifestJsonDepth (32) rejected.
+    {
+        char deep[256]{};
+        size_t pos = 0u;
+        memcpy(deep + pos, "{\"x\":", 5u);
+        pos += 5u;
+        for (int i = 0; i < 40; ++i) deep[pos++] = '[';
+        for (int i = 0; i < 40; ++i) deep[pos++] = ']';
+        deep[pos++] = '}';
+        deep[pos] = '\0';
+        AndroidHostManifest m{};
+        EXPECT(ParseAndroidHostManifest(deep, pos, m, 2, 8u).status == ManifestParseStatus::MalformedJson,
+               "excessive json nesting depth rejected");
+    }
+
+    // Valid BMP \u0061 escape decodes to 'a'.
+    {
+        const char* bmpJson = "{\"runtime\":{\"workerThreads\":\"\\u0061uto\"},\"ui\":{\"defaultTheme\":\"\\u0061lpha\"}}";
+        AndroidHostManifest m{};
+        const auto r = ParseAndroidHostManifest(bmpJson, strlen(bmpJson), m, 2, 8u);
+        EXPECT(r.IsOk() && m.workers.requestedPolicy == kAndroidWorkerPolicyAuto &&
+                   strcmp(m.uiTheme.defaultTheme, "alpha") == 0,
+               "valid BMP unicode escape decoded");
+    }
+
+    // Matching uiThemesJson across top-level, ui, and runtime2d is accepted.
+    {
+        const char* matchPaths =
+            "{\"uiThemesJson\":\"ui/themes.json\",\"ui\":{\"themesJson\":\"ui/themes.json\"},"
+            "\"runtime2d\":{\"uiThemesJson\":\"ui/themes.json\"}}";
+        AndroidHostManifest m{};
+        const auto r = ParseAndroidHostManifest(matchPaths, strlen(matchPaths), m, 2, 8u);
+        EXPECT(r.IsOk() && m.uiTheme.hasThemesJson && strcmp(m.uiTheme.themesJsonPath, "ui/themes.json") == 0,
+               "matching uiThemesJson paths accepted");
+    }
+
+    // 4. Round 6 hardened relative path validators (DEL, control chars, hidden dot segments,
+    // trailing dot/space, shell/glob/URI metacharacters, embedded `..`).
+    const char* badSafePaths[] = {
+        "",
+        ".hidden.json",
+        "ui/.hidden.json",
+        "ui/themes.",
+        "ui/themes ",
+        "ui/a..b.json",
+        "ui/themes\x7f.json",
+        "ui/themes\x01.json",
+        "ui//themes.json",
+    };
+    for (const char* p : badSafePaths) {
+        EXPECT(!ValidateAndroidSafeRelativePath(p, strlen(p)), "hardened safe relative path rejected");
+    }
+    const char* badSoMeta[] = {
+        "plugins/liba..b.so",
+        "plugins/.liba.so",
+        "plugins./liba.so",
+        "plugins/liba*.so",
+        "plugins/liba?.so",
+        "plugins/liba\"b.so",
+        "plugins/liba<b.so",
+        "plugins/liba>b.so",
+        "plugins/liba|b.so",
+        "plugins/liba%20.so",
+        "plugins/liba b.so",
+        "plugins/liba\x7f.so",
+    };
+    for (const char* p : badSoMeta) {
+        EXPECT(!ValidateAndroidPluginRelativeSoPath(p, strlen(p)), "hardened .so path metachar rejected");
+    }
+
+    // 5. Boundary plugin counts: exactly 16 succeeds; 17 fails with TooManyPlugins at index 16.
+    {
+        char buf[4096]{};
+        auto buildPluginsJson = [&](uint32_t count) -> size_t {
+            size_t pos = static_cast<size_t>(snprintf(buf, sizeof(buf), "{\"plugins\":["));
+            for (uint32_t i = 0u; i < count; ++i) {
+                pos += static_cast<size_t>(
+                    snprintf(buf + pos, sizeof(buf) - pos, "%s{\"id\":\"p%u\",\"path\":\"plugins/libp%u.so\"}",
+                             i > 0u ? "," : "", static_cast<unsigned>(i), static_cast<unsigned>(i)));
+            }
+            pos += static_cast<size_t>(snprintf(buf + pos, sizeof(buf) - pos, "]}"));
+            return pos;
+        };
+        AndroidHostManifest m16{};
+        const size_t len16 = buildPluginsJson(kMaxAndroidManifestPlugins);
+        const auto r16 = ParseAndroidHostManifest(buf, len16, m16, 2, 8u);
+        EXPECT(r16.IsOk() && m16.plugins.count == kMaxAndroidManifestPlugins, "16 plugins exact boundary ok");
+
+        AndroidHostManifest m17{};
+        const size_t len17 = buildPluginsJson(kMaxAndroidManifestPlugins + 1u);
+        const auto r17 = ParseAndroidHostManifest(buf, len17, m17, 2, 8u);
+        EXPECT(!r17.IsOk() && r17.status == ManifestParseStatus::TooManyPlugins &&
+                   r17.errorIndex == kMaxAndroidManifestPlugins,
+               "17 plugins rejected with TooManyPlugins");
+    }
+
+    // 6. Invalid default worker policy & ResolveAndroidWorkerPolicy bounds (hw=0, invalid policies).
+    {
+        AndroidHostManifest m{};
+        const char* okJs = "{}";
+        EXPECT(ParseAndroidHostManifest(okJs, strlen(okJs), m, -2, 8u).status ==
+                   ManifestParseStatus::InvalidWorkerThreads,
+               "invalid negative default worker policy rejected");
+        EXPECT(ParseAndroidHostManifest(okJs, strlen(okJs), m, 9, 8u).status ==
+                   ManifestParseStatus::InvalidWorkerThreads,
+               "invalid oversized default worker policy rejected");
+
+        AndroidWorkerThreadManifest w{};
+        EXPECT(ResolveAndroidWorkerPolicy(kAndroidWorkerPolicyAuto, 0u, w) && w.effectiveWorkers == 0u &&
+                   w.clampedForPlatform,
+               "hw=0 auto resolves to 0 clamped");
+        EXPECT(!ResolveAndroidWorkerPolicy(-2, 4u, w) && !w.valid, "policy -2 invalid");
+        EXPECT(!ResolveAndroidWorkerPolicy(9, 4u, w) && !w.valid, "policy 9 invalid");
+    }
+
+    // 7. Round 6 FormatHostManifestDiagnosticLine sanitization: out-of-range workerPolicy clamping,
+    // unterminated defaultTheme, invalid defaultTheme, and empty defaultTheme.
+    {
+        AndroidHostManifestDiagnostics d{};
+        d.requestedWorkerPolicy = -5;
+        memset(d.defaultTheme, 'a', sizeof(d.defaultTheme)); // Intentionally unterminated!
+        char line[512]{};
+        const size_t n = FormatHostManifestDiagnosticLine(d, line, sizeof(line));
+        EXPECT(n > 0u && n < sizeof(line), "sanitized diagnostic line fits");
+        EXPECT(Contains(line, "workerPolicy=0 "), "negative workerPolicy clamped to 0 in log");
+        EXPECT(Contains(line, "uiTheme=invalid "), "unterminated defaultTheme sanitized to invalid");
+
+        d = AndroidHostManifestDiagnostics{};
+        d.requestedWorkerPolicy = 99;
+        memcpy(d.defaultTheme, "../evil", 8u);
+        (void)FormatHostManifestDiagnosticLine(d, line, sizeof(line));
+        EXPECT(Contains(line, "workerPolicy=8 "), "oversized workerPolicy clamped to 8 in log");
+        EXPECT(Contains(line, "uiTheme=invalid "), "unsafe defaultTheme sanitized to invalid");
+
+        d = AndroidHostManifestDiagnostics{};
+        d.requestedWorkerPolicy = 0;
+        (void)FormatHostManifestDiagnosticLine(d, line, sizeof(line));
+        EXPECT(Contains(line, "uiTheme=none "), "empty defaultTheme formatted as none");
+    }
+
+    // 8. ComputeAndroidFileSha256 negative paths & ManifestParseStatusName non-empty coverage.
+    {
+        AndroidPluginSha256 out{};
+        char diag[128]{};
+        EXPECT(!ComputeAndroidFileSha256(nullptr, out, diag, sizeof(diag)), "null file sha256 rejected");
+        EXPECT(!ComputeAndroidFileSha256("", out, diag, sizeof(diag)), "empty file sha256 rejected");
+        EXPECT(!ComputeAndroidFileSha256("__nova_nonexistent_plugin_file__.so", out, diag, sizeof(diag)),
+               "missing file sha256 rejected");
+        EXPECT(strlen(ManifestParseStatusName(ManifestParseStatus::Ok)) > 0u &&
+                   strlen(ManifestParseStatusName(ManifestParseStatus::UnsafePluginPath)) > 0u &&
+                   strlen(ManifestParseStatusName(ManifestParseStatus::TooManyPlugins)) > 0u &&
+                   strlen(ManifestParseStatusName(static_cast<ManifestParseStatus>(255))) > 0u,
+               "ManifestParseStatusName covers valid and fallback values");
+    }
 }
 
 } // namespace
@@ -437,6 +783,7 @@ int main(int argc, char** argv) {
     TestUiDefaultThemeValidationAndParsing();
     TestPluginManifestSoPathAndDigestValidation();
     TestHostManifestDiagnosticsFormatting();
+    TestRound6ManifestHardeningContracts();
     const char* pluginRoot = (argc > 1) ? argv[1] : "";
     TestLiveDynamicPluginLoaderIntegration(pluginRoot);
     printf("ANDROID_HOST_MANIFEST %s checks=%d failures=%d active_handles=%u\n",

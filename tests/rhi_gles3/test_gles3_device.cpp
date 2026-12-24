@@ -405,10 +405,290 @@ int main() {
 
         Check(dev.WaitIdle().IsOk(), "wait_idle_ok");
 
+        // 8. Oversized bounds, zero-extent, layout, and preflight contract guards.
+        {
+            // Invalid allocator Create fails closed.
+            AllocatorContext invalidAlloc{};
+            auto badAllocDev = Gles3Device::Create(invalidAlloc, desc, &diag);
+            Check(!badAllocDev.IsOk() && badAllocDev.GetError().code == ErrorCode::InvalidArgument,
+                  "create_invalid_allocator_rejected");
+
+            // Buffer bounds & null upload rejection.
+            BufferDesc zeroBuf{};
+            zeroBuf.usage = BufferUsage::Vertex;
+            zeroBuf.size = 0;
+            Check(!dev.CreateBuffer(zeroBuf).IsOk(), "reject_zero_size_buffer");
+
+            BufferDesc noUsageBuf{};
+            noUsageBuf.usage = BufferUsage::None;
+            noUsageBuf.size = 64;
+            Check(!dev.CreateBuffer(noUsageBuf).IsOk(), "reject_zero_usage_buffer");
+
+            const u64 uploadsBeforeEmpty = dev.GetStateCacheStats().bufferUploads;
+            const Span<const u8> nullSpan(nullptr, 16);
+            Check(nullSpan.IsEmpty() && dev.WriteBuffer(vbRes.Value(), 0, nullSpan).IsOk(),
+                  "null_span_normalizes_empty_write_buffer_noop");
+            Check(!dev.WriteBuffer(vbRes.Value(), 120, Span<const u8>(vbData, 16)).IsOk(),
+                  "reject_oob_write_buffer");
+            Check(!dev.WriteBuffer(vbRes.Value(), UINT64_MAX - 4u, Span<const u8>(vbData, 8)).IsOk(),
+                  "reject_wraparound_write_buffer");
+            Check(dev.WriteBuffer(vbRes.Value(), 0, Span<const u8>(vbData, 0)).IsOk(),
+                  "zero_len_write_buffer_noop");
+            Check(dev.GetStateCacheStats().bufferUploads == uploadsBeforeEmpty,
+                  "zero_len_write_buffer_no_upload_bump");
+
+            // Texture zero-extent & oversized bounds rejection (> maxTextureDimension2D).
+            const u32 maxTexDim = dev.GetLimits().maxTextureDimension2D;
+            TextureDesc zeroW = colorDesc;
+            zeroW.extent = {0, 8, 1};
+            Check(!dev.CreateTexture(zeroW).IsOk(), "reject_zero_width_texture");
+            TextureDesc zeroH = colorDesc;
+            zeroH.extent = {8, 0, 1};
+            Check(!dev.CreateTexture(zeroH).IsOk(), "reject_zero_height_texture");
+            TextureDesc overW = colorDesc;
+            overW.extent = {maxTexDim + 1u, 8, 1};
+            Check(!dev.CreateTexture(overW).IsOk(), "reject_oversized_width_texture");
+            TextureDesc overH = colorDesc;
+            overH.extent = {8, maxTexDim + 1u, 1};
+            Check(!dev.CreateTexture(overH).IsOk(), "reject_oversized_height_texture");
+            TextureDesc hugeTex = colorDesc;
+            hugeTex.extent = {UINT32_MAX, 8, 1};
+            Check(!dev.CreateTexture(hugeTex).IsOk(), "reject_u32max_width_texture");
+
+            // WriteTexturePixels boundary, alignment, null, and padded sub-region readback.
+            Gles3TextureUpload badTexUp{};
+            badTexUp.texture = TextureHandle{};
+            badTexUp.width = 4;
+            badTexUp.height = 4;
+            auto badHandleUp = dev.WriteTexturePixels(badTexUp, Span<const u8>(rgbaPattern, sizeof(rgbaPattern)));
+            Check(!badHandleUp.IsOk() && badHandleUp.GetError().code == ErrorCode::InvalidHandle,
+                  "reject_invalid_tex_handle_upload");
+
+            badTexUp = {};
+            badTexUp.texture = colorRes.Value();
+            badTexUp.arrayLayer = 1;
+            badTexUp.width = 4;
+            badTexUp.height = 4;
+            Check(!dev.WriteTexturePixels(badTexUp, Span<const u8>(rgbaPattern, sizeof(rgbaPattern))).IsOk(),
+                  "reject_nonzero_array_layer_upload");
+
+            badTexUp = {};
+            badTexUp.texture = colorRes.Value();
+            badTexUp.originY = UINT32_MAX;
+            badTexUp.width = 1;
+            badTexUp.height = 1;
+            Check(!dev.WriteTexturePixels(badTexUp, Span<const u8>(rgbaPattern, sizeof(rgbaPattern))).IsOk(),
+                  "reject_wraparound_origin_y_upload");
+
+            badTexUp = {};
+            badTexUp.texture = colorRes.Value();
+            badTexUp.originX = 6;
+            badTexUp.width = 4;
+            badTexUp.height = 4;
+            Check(!dev.WriteTexturePixels(badTexUp, Span<const u8>(rgbaPattern, sizeof(rgbaPattern))).IsOk(),
+                  "reject_oob_subrect_width_upload");
+
+            badTexUp = {};
+            badTexUp.texture = colorRes.Value();
+            badTexUp.width = 4;
+            badTexUp.height = 4;
+            badTexUp.bytesPerRow = 18; // Not divisible by RGBA8 bpp=4.
+            Check(!dev.WriteTexturePixels(badTexUp, Span<const u8>(rgbaPattern, sizeof(rgbaPattern))).IsOk(),
+                  "reject_unaligned_row_pitch_upload");
+
+            badTexUp.bytesPerRow = 8; // Smaller than width * 4 = 16.
+            auto shortPitchRes = dev.WriteTexturePixels(badTexUp, Span<const u8>(rgbaPattern, sizeof(rgbaPattern)));
+            Check(!shortPitchRes.IsOk() && shortPitchRes.GetError().code == ErrorCode::BufferTooSmall,
+                  "reject_short_row_pitch_upload");
+
+            badTexUp.bytesPerRow = 16;
+            auto shortDataRes = dev.WriteTexturePixels(badTexUp, Span<const u8>(rgbaPattern, 16 * 4 - 1));
+            Check(!shortDataRes.IsOk() && shortDataRes.GetError().code == ErrorCode::BufferTooSmall,
+                  "reject_undersized_pixel_span_upload");
+
+            auto nullDataRes = dev.WriteTexturePixels(badTexUp, Span<const u8>(nullptr, 16 * 4));
+            Check(!nullDataRes.IsOk() && nullDataRes.GetError().code == ErrorCode::InvalidArgument,
+                  "reject_null_pixel_span_upload");
+
+            // Padded sub-region upload (2x2 at origin (2, 2) with bytesPerRow=24 -> unpack alignment=8).
+            u8 paddedSub[24 * 2]{};
+            for (u32 row = 0; row < 2; ++row) {
+                for (u32 col = 0; col < 2; ++col) {
+                    const size_t off = row * 24u + col * 4u;
+                    paddedSub[off + 0] = static_cast<u8>(0xA0u + row);
+                    paddedSub[off + 1] = static_cast<u8>(0xB0u + col);
+                    paddedSub[off + 2] = 0xCCu;
+                    paddedSub[off + 3] = 0xFFu;
+                }
+            }
+            Gles3TextureUpload subUp{};
+            subUp.texture = colorRes.Value();
+            subUp.originX = 2;
+            subUp.originY = 2;
+            subUp.width = 2;
+            subUp.height = 2;
+            subUp.bytesPerRow = 24;
+            Check(dev.WriteTexturePixels(subUp, Span<const u8>(paddedSub, sizeof(paddedSub))).IsOk(),
+                  "padded_subregion_upload_ok");
+            Check(dev.LastUnpackAlignment() == 8u, "padded_row_24_unpack_alignment_8");
+            u8 subRead[8 * 8 * 4]{};
+            Check(dev.ReadTextureRGBA8TopLeft(colorRes.Value(), 0, Span<u8>(subRead, sizeof(subRead))).IsOk(),
+                  "readback_after_subregion_ok");
+            const size_t p22 = (2u * 8u + 2u) * 4u;
+            const size_t p33 = (3u * 8u + 3u) * 4u;
+            Check(subRead[p22 + 0] == 0xA0u && subRead[p22 + 1] == 0xB0u && subRead[p22 + 2] == 0xCCu &&
+                          subRead[p22 + 3] == 0xFFu,
+                  "subregion_pixel_2_2_exact");
+            Check(subRead[p33 + 0] == 0xA1u && subRead[p33 + 1] == 0xB1u && subRead[p33 + 2] == 0xCCu &&
+                          subRead[p33 + 3] == 0xFFu,
+                  "subregion_pixel_3_3_exact");
+
+            // ReadTextureRGBA8TopLeft negative contracts.
+            auto badReadHandle = dev.ReadTextureRGBA8TopLeft(TextureHandle{}, 0, Span<u8>(subRead, sizeof(subRead)));
+            Check(!badReadHandle.IsOk() && badReadHandle.GetError().code == ErrorCode::InvalidHandle,
+                  "reject_readback_invalid_handle");
+            auto badReadFmt = dev.ReadTextureRGBA8TopLeft(r8Res.Value(), 0, Span<u8>(subRead, sizeof(subRead)));
+            Check(!badReadFmt.IsOk() && badReadFmt.GetError().code == ErrorCode::InvalidArgument,
+                  "reject_readback_non_rgba8");
+            auto badReadBuf = dev.ReadTextureRGBA8TopLeft(colorRes.Value(), 0, Span<u8>(subRead, sizeof(subRead) - 1));
+            Check(!badReadBuf.IsOk() && badReadBuf.GetError().code == ErrorCode::BufferTooSmall,
+                  "reject_readback_short_buffer");
+
+            // Empty shader source & invalid pipeline shaders rejected cleanly.
+            ShaderModuleDesc emptyShader{};
+            emptyShader.stage = ShaderStage::Vertex;
+            emptyShader.entryPoint = StringView("main");
+            emptyShader.source = StringView("");
+            auto emptyShRes = dev.CreateShaderModule(emptyShader);
+            Check(!emptyShRes.IsOk() && emptyShRes.GetError().code == ErrorCode::InvalidArgument,
+                  "reject_empty_shader_source");
+            Check(!dev.LastDiagnostic().IsEmpty(), "diagnostic_populated_on_shader_error");
+
+            RenderPipelineDesc badPipe = pipeDesc;
+            badPipe.vertexShader = ShaderModuleHandle{};
+            auto badPipeRes = dev.CreateRenderPipeline(badPipe);
+            Check(!badPipeRes.IsOk() && badPipeRes.GetError().code == ErrorCode::InvalidHandle,
+                  "reject_pipeline_invalid_vs");
+
+            // Command preflight negative contracts: unsealed buffer, non-zero firstInstance / baseVertex,
+            // and zero-count draws skipped cleanly.
+            CommandBuffer unsealedCb{};
+            auto unsealedSub = dev.Submit(unsealedCb);
+            Check(!unsealedSub.IsOk() && unsealedSub.GetError().code == ErrorCode::InvalidState,
+                  "reject_unsealed_command_buffer");
+
+            CommandEncoder badEnc;
+            Check(badEnc.Initialize(dev, alloc).IsOk(), "bad_enc_init_first_inst");
+            Check(badEnc.BeginRenderPass(rp).IsOk() && badEnc.SetPipeline(pipeRes.Value()).IsOk() &&
+                          badEnc.SetBindGroup(0, bgRes.Value()).IsOk() &&
+                          badEnc.SetVertexBuffer(0, vbRes.Value(), 0).IsOk(),
+                  "prepare_nonzero_first_instance");
+            auto badDraw1 = badEnc.Draw(3, 1, 0, 1);
+            Check(!badDraw1.IsOk() && badDraw1.GetError().code == ErrorCode::UnsupportedPlatform,
+                  "reject_nonzero_first_instance_draw");
+
+            CommandEncoder badEnc2;
+            Check(badEnc2.Initialize(dev, alloc).IsOk(), "bad_enc_init_base_vertex");
+            Check(badEnc2.BeginRenderPass(rp).IsOk() && badEnc2.SetPipeline(pipeRes.Value()).IsOk() &&
+                          badEnc2.SetBindGroup(0, bgRes.Value()).IsOk() &&
+                          badEnc2.SetVertexBuffer(0, vbRes.Value(), 0).IsOk() &&
+                          badEnc2.SetIndexBuffer(ibRes.Value(), IndexFormat::Uint16, 0).IsOk(),
+                  "prepare_nonzero_base_vertex");
+            auto badDraw2 = badEnc2.DrawIndexed(6, 1, 0, 1, 0);
+            Check(!badDraw2.IsOk() && badDraw2.GetError().code == ErrorCode::UnsupportedPlatform,
+                  "reject_nonzero_base_vertex_draw_indexed");
+
+            // GLES3 preflight rejects SetBindGroup before SetPipeline inside a pass.
+            CommandEncoder badEnc3;
+            Check(badEnc3.Initialize(dev, alloc).IsOk(), "bad_enc_init_bg_before_pipe");
+            Check(badEnc3.BeginRenderPass(rp).IsOk() && badEnc3.SetBindGroup(0, bgRes.Value()).IsOk() &&
+                          badEnc3.EndRenderPass().IsOk(),
+                  "encode_bg_before_pipe");
+            auto badCb3 = badEnc3.Finish();
+            Check(badCb3.IsOk(), "finish_bg_before_pipe");
+            auto badSub3 = dev.Submit(badCb3.Value());
+            Check(!badSub3.IsOk() && badSub3.GetError().code == ErrorCode::InvalidArgument,
+                  "reject_bg_before_pipeline_in_gles3_preflight");
+
+            // Zero-vertex / zero-instance draw skips cleanly without bumping drawCalls.
+            const u64 drawsBeforeSkip = dev.GetStateCacheStats().drawCalls;
+            CommandEncoder skipEnc;
+            Check(skipEnc.Initialize(dev, alloc).IsOk(), "skip_enc_init");
+            Check(skipEnc.BeginRenderPass(rp).IsOk() && skipEnc.SetPipeline(pipeRes.Value()).IsOk() &&
+                          skipEnc.SetBindGroup(0, bgRes.Value()).IsOk() &&
+                          skipEnc.SetVertexBuffer(0, vbRes.Value(), 0).IsOk() &&
+                          skipEnc.Draw(0, 1, 0, 0).IsOk() && skipEnc.Draw(3, 0, 0, 0).IsOk() &&
+                          skipEnc.EndRenderPass().IsOk(),
+                  "encode_zero_count_draws");
+            auto skipCb = skipEnc.Finish();
+            Check(skipCb.IsOk() && dev.Submit(skipCb.Value()).IsOk(), "submit_zero_count_draws_ok");
+            Check(dev.GetStateCacheStats().drawCalls == drawsBeforeSkip, "zero_count_draws_skipped");
+
+            // Zero-extent half-axis resizes & resume(0, h) / resume(w, 0) keep surface suspended.
+            Check(dev.ResizeSurface(0, 600).IsOk(), "resize_0x600_suspends");
+            Check(dev.GetContextInfo().surfaceSuspended && dev.GetContextInfo().surfaceWidth == 0 &&
+                          dev.GetContextInfo().surfaceHeight == 0,
+                  "suspended_on_0x600");
+            Check(dev.ResizeSurface(800, 0).IsOk(), "resize_800x0_suspends");
+            Check(dev.GetContextInfo().surfaceSuspended, "suspended_on_800x0");
+            Check(dev.ResumeSurface(&fakeWindowSentinel, 0, 1080).IsOk(), "resume_0x1080_remains_suspended");
+            Check(dev.GetContextInfo().surfaceSuspended, "suspended_after_resume_0x1080");
+            Check(!dev.Submit(cbRes.Value()).IsOk(), "submit_rejected_after_resume_0x1080");
+            Check(dev.ResumeSurface(nullptr, 2400, 1080).IsOk(), "resume_pbuffer_restores_active");
+            Check(!dev.GetContextInfo().surfaceSuspended && dev.GetContextInfo().isPbuffer,
+                  "resumed_pbuffer_flag_true");
+            Check(dev.ResumeSurface(&fakeWindowSentinel, 2400, 1080).IsOk(), "resume_window_restores_window");
+            Check(!dev.GetContextInfo().surfaceSuspended && !dev.GetContextInfo().isPbuffer,
+                  "resumed_window_flag_false");
+
+            // Swapchain zero-extent & oversized reconfigure rejected cleanly without breaking active swapchain.
+            MockAndroidSurface zeroSurf(0, 480);
+            SwapchainDesc badSwZero{};
+            badSwZero.surface = &zeroSurf;
+            badSwZero.width = 0;
+            badSwZero.height = 0;
+            badSwZero.format = Format::RGBA8Unorm;
+            auto badSwZeroRes = dev.CreateSwapchain(badSwZero);
+            Check(!badSwZeroRes.IsOk() && badSwZeroRes.GetError().code == ErrorCode::InvalidState,
+                  "reject_swapchain_zero_surface_extent");
+            SwapchainDesc badSwOver{};
+            badSwOver.surface = &surf;
+            badSwOver.width = maxTexDim + 1u;
+            badSwOver.height = 480;
+            badSwOver.format = Format::RGBA8Unorm;
+            Check(!dev.CreateSwapchain(badSwOver).IsOk(), "reject_swapchain_oversized_width");
+            SwapchainDesc badSwNull{};
+            badSwNull.surface = nullptr;
+            badSwNull.width = 320;
+            badSwNull.height = 240;
+            badSwNull.format = Format::RGBA8Unorm;
+            Check(!dev.CreateSwapchain(badSwNull).IsOk(), "reject_swapchain_null_surface");
+            Check(!dev.ReconfigureSwapchain(swRes.Value(), 0, 1080).IsOk(), "reject_reconfigure_zero_width");
+            Check(!dev.ReconfigureSwapchain(swRes.Value(), 2400, 0).IsOk(), "reject_reconfigure_zero_height");
+            Check(!dev.ReconfigureSwapchain(swRes.Value(), maxTexDim + 1u, 1080).IsOk(),
+                  "reject_reconfigure_oversized_width");
+        }
+
+        // 9. EGL_CONTEXT_LOST marks every operational path fail-closed.
         dev.NotifyExternalContextLost();
-        Check(dev.IsLost() && dev.GetContextInfo().contextLost, "context_lost_marked");
+        Check(dev.IsLost() && dev.GetContextInfo().contextLost && dev.GetContextInfo().surfaceSuspended,
+              "context_lost_marked");
+        Check(!dev.LastDiagnostic().IsEmpty(), "context_lost_diagnostic_set");
         Check(!dev.Submit(cbRes.Value()).IsOk(), "submit_rejected_after_context_lost");
         Check(!dev.ResizeSurface(800, 600).IsOk(), "resize_rejected_after_context_lost");
+        Check(!dev.SuspendSurface().IsOk(), "suspend_rejected_after_context_lost");
+        Check(!dev.ResumeSurface(&fakeWindowSentinel, 800, 600).IsOk(), "resume_rejected_after_context_lost");
+        Check(!dev.WaitIdle().IsOk(), "wait_idle_rejected_after_context_lost");
+        Check(!dev.CreateBuffer(vbDesc).IsOk(), "create_buffer_rejected_after_context_lost");
+        Check(!dev.CreateTexture(colorDesc).IsOk(), "create_texture_rejected_after_context_lost");
+        Check(!dev.WriteBuffer(vbRes.Value(), 0, Span<const u8>(vbData, 4)).IsOk(),
+              "write_buffer_rejected_after_context_lost");
+        Check(!dev.WriteTexturePixels(r8Up, r8Pixels.AsSpan()).IsOk(),
+              "write_texture_rejected_after_context_lost");
+        Check(!dev.ReadTextureRGBA8TopLeft(colorRes.Value(), 0, Span<u8>(readback, sizeof(readback))).IsOk(),
+              "readback_rejected_after_context_lost");
+        Check(!dev.Present(swRes.Value(), img3.Value(), resumed).IsOk(), "present_rejected_after_context_lost");
+        dev.Poll(); // Must remain safe no-op while lost.
 
         (void)dev.DestroySwapchain(swRes.Value());
         (void)dev.DestroyRenderPipeline(pipeRes.Value());
@@ -430,9 +710,63 @@ int main() {
         dev.CollectGarbage();
     }
 
+    // 10. Context-lost full device recreation + zero-extent Create fallback (defaults to 128x128).
+    {
+        String diag2(alloc);
+        Gles3DeviceDesc zeroDesc{};
+        zeroDesc.width = 0;
+        zeroDesc.height = 0;
+        zeroDesc.depth = false;
+        zeroDesc.enableMockDriverForTests = true;
+        auto recreatedRes = Gles3Device::Create(alloc, zeroDesc, &diag2);
+        Check(recreatedRes.IsOk(), "recreate_after_context_lost_ok");
+        if (recreatedRes.IsOk()) {
+            Gles3Device& dev2 = *recreatedRes.Value();
+            Check(!dev2.IsLost() && !dev2.GetContextInfo().contextLost && !dev2.GetContextInfo().surfaceSuspended,
+                  "recreated_device_healthy");
+            Check(dev2.GetContextInfo().contextGeneration == 1u, "recreated_context_gen_1");
+            Check(dev2.GetContextInfo().surfaceWidth == 128u && dev2.GetContextInfo().surfaceHeight == 128u,
+                  "zero_extent_create_defaults_to_128x128");
+            Check(dev2.GetContextInfo().isPbuffer, "null_window_create_is_pbuffer");
+
+            MockAndroidSurface surf2(128, 128);
+            SwapchainDesc sw2Desc{};
+            sw2Desc.surface = &surf2;
+            sw2Desc.width = 128;
+            sw2Desc.height = 128;
+            sw2Desc.format = Format::RGBA8Unorm;
+            auto sw2 = dev2.CreateSwapchain(sw2Desc);
+            Check(sw2.IsOk(), "recreated_create_swapchain");
+            auto img = dev2.AcquireNextImage(sw2.Value());
+            Check(img.IsOk(), "recreated_acquire_image");
+            CommandEncoder enc2;
+            Check(enc2.Initialize(dev2, alloc).IsOk(), "recreated_encoder_init");
+            RenderPassColorAttachment ca2{};
+            ca2.view = img.Value().view;
+            ca2.loadOp = LoadOp::Clear;
+            ca2.storeOp = StoreOp::Store;
+            ca2.clearValue = {0.5f, 0.5f, 0.5f, 1.0f};
+            RenderPassDesc rp2{};
+            rp2.colorAttachments = Span<const RenderPassColorAttachment>(&ca2, 1);
+            Check(enc2.BeginRenderPass(rp2).IsOk() && enc2.EndRenderPass().IsOk(), "recreated_encode_pass");
+            auto cb2 = enc2.Finish();
+            Check(cb2.IsOk(), "recreated_finish_cb");
+            auto tok2 = dev2.Submit(cb2.Value());
+            Check(tok2.IsOk(), "recreated_submit_ok");
+            Check(dev2.Present(sw2.Value(), img.Value(), tok2.Value()).IsOk(), "recreated_present_ok");
+            Check(dev2.WaitIdle().IsOk() && dev2.IsComplete(tok2.Value()), "recreated_wait_idle_complete");
+            Check(dev2.GetStateCacheStats().swapBuffersCalls == 1u, "recreated_swap_count_1");
+            (void)dev2.DestroySwapchain(sw2.Value());
+            dev2.CollectGarbage();
+        }
+    }
+
     const uint64_t leaks = heap.ActiveCount();
-    Check(leaks == 0, "foundation_zero_leaks");
+    const uint64_t leakBytes = heap.ActiveBytes();
+    Check(leaks == 0 && leakBytes == 0, "foundation_zero_leaks");
+    Check(heap.InvalidDeallocationCount() == 0 && heap.CrossContextDeallocationCount() == 0,
+          "foundation_zero_invalid_or_cross_free");
     printf("NOVA_RHI_GLES3_TESTS checks=%d failures=%d leaks=%llu\n",
            g_checks, g_failures, static_cast<unsigned long long>(leaks));
-    return (g_failures == 0 && leaks == 0) ? 0 : 1;
+    return (g_failures == 0 && leaks == 0 && leakBytes == 0) ? 0 : 1;
 }
