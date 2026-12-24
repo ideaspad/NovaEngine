@@ -44,6 +44,7 @@ INCLUDE_RE = re.compile(r'^\s*#\s*include\s*<([^>\n]+)>')
 STD_SYM_RE = re.compile(r'\bstd\s*::\s*(\w+)')
 ALLOWED_STD_SYMS = {
     "move", "forward", "swap", "is_trivially_copyable_v", "is_trivially_destructible_v",
+    "is_standard_layout_v", "is_same_v", "underlying_type_t",
     "is_nothrow_move_constructible_v", "is_copy_constructible_v", "is_move_constructible_v",
     "numeric_limits", "launder", "atomic",
 }

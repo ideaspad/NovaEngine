@@ -157,10 +157,10 @@ void CaseCheckedArithmeticAndSoAPageLayout(TestContext& ctx) {
 
     // Overflow & invalid alignment rejections.
     u64 tmp = 0;
-    NOVA_CHECK(ctx, !CheckedAddU64(UINT64_MAX - 4u, 8u, tmp));
-    NOVA_CHECK(ctx, !CheckedMulU64(UINT64_MAX / 2u + 2u, 2u, tmp));
-    NOVA_CHECK(ctx, !CheckedAlignUpU64(UINT64_MAX - 3u, 256u, tmp));
-    NOVA_CHECK(ctx, !CheckByteRangeU64(256u, UINT64_MAX - 4u, 20u));
+    NOVA_CHECK(ctx, !nova::rhi::compute::CheckedAddU64(UINT64_MAX - 4u, 8u, tmp));
+    NOVA_CHECK(ctx, !nova::rhi::compute::CheckedMulU64(UINT64_MAX / 2u + 2u, 2u, tmp));
+    NOVA_CHECK(ctx, !nova::rhi::compute::CheckedAlignUpU64(UINT64_MAX - 3u, 256u, tmp));
+    NOVA_CHECK(ctx, !nova::rhi::compute::CheckByteRangeU64(256u, UINT64_MAX - 4u, 20u));
     NOVA_CHECK(ctx, BuildComputeSoAPageLayout(0u, false, false, 256u).IsErr());
     NOVA_CHECK(ctx, BuildComputeSoAPageLayout(128u, false, false, 12u).IsErr());
 }
@@ -1676,6 +1676,943 @@ void CaseVerifierAuditRegressions(TestContext& ctx) {
     NOVA_CHECK(ctx, alloc.ActiveBlocks() == 0u && alloc.ActiveBytes() == 0u);
 }
 
+void CaseRound6ReflectionOverflowAndNonComputeFailClosed(TestContext& ctx) {
+    const ComputeCapabilities caps = MakeValidComputeCaps(1u, true);
+    const ComputeCapabilities webCaps =
+            BuildComputeCapabilities(GraphicsProfile::WebWebGL2, MakeComputeDeviceCaps(BackendType::WebGL2), 1u, false);
+    ComputeCapabilities noQueueCaps = caps;
+    noQueueCaps.supportsComputeQueue = false;
+    ComputeCapabilities autoBackendCaps = caps;
+    autoBackendCaps.backend = BackendType::Auto;
+    ComputeCapabilities mismatchCaps = caps;
+    mismatchCaps.profile = GraphicsProfile::WindowsD3D12;
+    mismatchCaps.backend = BackendType::Vulkan;
+    ComputeCapabilities invalidProfileCaps = caps;
+    invalidProfileCaps.profile = GraphicsProfile::Invalid;
+
+    ComputeBindingReflection baseBindings[1]{};
+    baseBindings[0] = {0u, 0u, ComputeResourceKind::ReadWriteStorageBuffer, ComputeAccessMode::ReadWrite,
+                       ShaderStage::Compute, 256u, 256u, 4u, 0u, UINT64_C(0x55AA)};
+
+    ComputeKernelReflection kernel{};
+    kernel.variantKey = StringView("r6.var");
+    kernel.kernelId = StringView("r6.kernel");
+    kernel.entryPoint = StringView("r6Main");
+    kernel.stage = ShaderStage::Compute;
+    kernel.workgroupSizeX = 64u;
+    kernel.workgroupSizeY = 1u;
+    kernel.workgroupSizeZ = 1u;
+    kernel.requiredCapabilities = ComputeCapabilityBits::Compute | ComputeCapabilityBits::StorageBuffer;
+    kernel.payloadFormat = ComputePayloadFormat::Dxil;
+    kernel.payloadByteSize = 256u;
+    kernel.layoutDigest = MakeTestDigest(50u);
+    kernel.reflectionDigest = MakeTestDigest(51u);
+    kernel.payloadDigest = MakeTestDigest(52u);
+    kernel.outputLayoutDigest = MakeTestDigest(53u);
+    kernel.bindings = Span<const ComputeBindingReflection>(baseBindings, 1u);
+
+    StringView stageSeq[1] = {StringView("r6.kernel")};
+    ComputeBindingReflection vsRead[1]{};
+    vsRead[0] = {0u, 0u, ComputeResourceKind::ReadOnlyStorageBuffer, ComputeAccessMode::ReadOnly,
+                 ShaderStage::Vertex, 256u, 256u, 4u, 0u, UINT64_C(0x55AA)};
+
+    ComputePurposeReflection purpose{};
+    purpose.purposeId = StringView("r6.purpose");
+    purpose.stageSequence = Span<const StringView>(stageSeq, 1u);
+    purpose.workgroupVariant = 64u;
+    purpose.statePageLayoutDigest = MakeTestDigest(54u);
+    purpose.outputPageLayoutDigest = kernel.outputLayoutDigest;
+    purpose.materialPurposeId = StringView("r6.mat");
+    purpose.drawMode = ComputeDrawMode::DirectInstanced;
+    purpose.vertexReadBindings = Span<const ComputeBindingReflection>(vsRead, 1u);
+
+    ComputeReflectionDiagnostic diag{};
+    NOVA_CHECK(ctx, ValidateComputeKernelReflection(kernel, caps, &diag).IsOk());
+    NOVA_CHECK(ctx, ValidateComputePurposeReflection(purpose, Span<const ComputeKernelReflection>(&kernel, 1u), caps,
+                                                     &diag)
+                            .IsOk());
+
+    // 1. Non-compute / invalid / mismatched capabilities fail closed across reflection APIs.
+    const ComputeCapabilities badCapsList[5] = {webCaps, noQueueCaps, autoBackendCaps, mismatchCaps,
+                                                invalidProfileCaps};
+    for (u32 i = 0; i < 5u; ++i) {
+        NOVA_CHECK(ctx, ValidateComputeKernelReflection(kernel, badCapsList[i], &diag).Code() ==
+                                ErrorCode::UnsupportedPlatform);
+        NOVA_CHECK(ctx, ValidateComputePurposeReflection(purpose, Span<const ComputeKernelReflection>(&kernel, 1u),
+                                                         badCapsList[i], &diag)
+                                .Code() == ErrorCode::UnsupportedPlatform);
+        NOVA_CHECK(ctx, ValidateRuntimeBindingsAgainstKernel(kernel, {}, badCapsList[i], &diag).Code() ==
+                                ErrorCode::UnsupportedPlatform);
+    }
+
+    // 2. Workgroup invocation product overflow in both EvaluateComputeEligibility and ValidateComputeKernelReflection.
+    const ComputeEligibilityReport ovElig =
+            EvaluateComputeEligibility(caps, 0x10000000u, 0x10000000u, 0x10000000u, 0u, 1u, 1u, 256u);
+    NOVA_CHECK(ctx, !ovElig.directInstancedEligible && ovElig.rejectionCode == ErrorCode::SizeOverflow);
+
+    ComputeKernelReflection ovKernel = kernel;
+    ovKernel.workgroupSizeX = 0x10000000u;
+    ovKernel.workgroupSizeY = 0x10000000u;
+    ovKernel.workgroupSizeZ = 0x10000000u;
+    NOVA_CHECK(ctx, ValidateComputeKernelReflection(ovKernel, caps, &diag).Code() == ErrorCode::SizeOverflow);
+
+    // 3. Invalid capability bits, missing Compute bit, embedded NUL, invalid resource kind / access mode, ordering.
+    ComputeKernelReflection badCapBits = kernel;
+    badCapBits.requiredCapabilities =
+            ComputeCapabilityBits::Compute | static_cast<ComputeCapabilityBits>(1u << 5);
+    NOVA_CHECK(ctx, ValidateComputeKernelReflection(badCapBits, caps, &diag).Code() == ErrorCode::UnsupportedPlatform);
+
+    ComputeKernelReflection noComputeBit = kernel;
+    noComputeBit.requiredCapabilities = ComputeCapabilityBits::StorageBuffer;
+    NOVA_CHECK(ctx, ValidateComputeKernelReflection(noComputeBit, caps, &diag).Code() == ErrorCode::InvalidArgument);
+
+    const char nulName[] = {'k', '\0', '1'};
+    ComputeKernelReflection nulKernel = kernel;
+    nulKernel.kernelId = StringView(nulName, 3u);
+    NOVA_CHECK(ctx, ValidateComputeKernelReflection(nulKernel, caps, &diag).Code() == ErrorCode::InvalidArgument);
+    ComputeKernelReflection nulVariant = kernel;
+    nulVariant.variantKey = StringView(nulName, 3u);
+    NOVA_CHECK(ctx, ValidateComputeKernelReflection(nulVariant, caps, &diag).Code() == ErrorCode::InvalidArgument);
+
+    ComputeBindingReflection badKind[1] = {baseBindings[0]};
+    badKind[0].kind = static_cast<ComputeResourceKind>(99u);
+    ComputeKernelReflection badKindKernel = kernel;
+    badKindKernel.bindings = Span<const ComputeBindingReflection>(badKind, 1u);
+    NOVA_CHECK(ctx, ValidateComputeKernelReflection(badKindKernel, caps, &diag).Code() ==
+                            ErrorCode::IncompatibleContent);
+
+    ComputeBindingReflection badAccess[1] = {baseBindings[0]};
+    badAccess[0].access = static_cast<ComputeAccessMode>(99u);
+    ComputeKernelReflection badAccessKernel = kernel;
+    badAccessKernel.bindings = Span<const ComputeBindingReflection>(badAccess, 1u);
+    NOVA_CHECK(ctx, ValidateComputeKernelReflection(badAccessKernel, caps, &diag).Code() ==
+                            ErrorCode::IncompatibleContent);
+
+    ComputeBindingReflection badOrder[2] = {baseBindings[0], baseBindings[0]};
+    badOrder[0].binding = 2u;
+    badOrder[0].physicalSlot = 0u;
+    badOrder[1].binding = 1u;
+    badOrder[1].physicalSlot = 1u;
+    ComputeKernelReflection badOrderKernel = kernel;
+    badOrderKernel.bindings = Span<const ComputeBindingReflection>(badOrder, 2u);
+    NOVA_CHECK(ctx, ValidateComputeKernelReflection(badOrderKernel, caps, &diag).Code() == ErrorCode::DuplicateKey);
+
+    ComputeBindingReflection badAlign[1] = {baseBindings[0]};
+    badAlign[0].alignment = 6u;
+    ComputeKernelReflection badAlignKernel = kernel;
+    badAlignKernel.bindings = Span<const ComputeBindingReflection>(badAlign, 1u);
+    NOVA_CHECK(ctx, ValidateComputeKernelReflection(badAlignKernel, caps, &diag).Code() == ErrorCode::InvalidAlignment);
+
+    ComputeBindingReflection badMinSz[1] = {baseBindings[0]};
+    badMinSz[0].elementStride = 32u;
+    badMinSz[0].minByteSize = 16u;
+    ComputeKernelReflection badMinSzKernel = kernel;
+    badMinSzKernel.bindings = Span<const ComputeBindingReflection>(badMinSz, 1u);
+    NOVA_CHECK(ctx, ValidateComputeKernelReflection(badMinSzKernel, caps, &diag).Code() == ErrorCode::InvalidArgument);
+
+    // 4. Purpose validation edge cases: bad drawMode, embedded NUL, missing stage, duplicate physicalSlot.
+    ComputePurposeReflection badPurpose = purpose;
+    badPurpose.drawMode = static_cast<ComputeDrawMode>(7u);
+    NOVA_CHECK(ctx, ValidateComputePurposeReflection(badPurpose, Span<const ComputeKernelReflection>(&kernel, 1u), caps,
+                                                     &diag)
+                            .Code() == ErrorCode::InvalidArgument);
+
+    badPurpose = purpose;
+    badPurpose.materialPurposeId = StringView(nulName, 3u);
+    NOVA_CHECK(ctx, ValidateComputePurposeReflection(badPurpose, Span<const ComputeKernelReflection>(&kernel, 1u), caps,
+                                                     &diag)
+                            .Code() == ErrorCode::InvalidArgument);
+
+    StringView missingSeq[1] = {StringView("no.such.kernel")};
+    badPurpose = purpose;
+    badPurpose.stageSequence = Span<const StringView>(missingSeq, 1u);
+    NOVA_CHECK(ctx, ValidateComputePurposeReflection(badPurpose, Span<const ComputeKernelReflection>(&kernel, 1u), caps,
+                                                     &diag)
+                            .Code() == ErrorCode::MissingDependency);
+
+    ComputeBindingReflection dupSlotVs[2] = {vsRead[0], vsRead[0]};
+    dupSlotVs[1].binding = 1u; // Same physicalSlot 0!
+    badPurpose = purpose;
+    badPurpose.vertexReadBindings = Span<const ComputeBindingReflection>(dupSlotVs, 2u);
+    NOVA_CHECK(ctx, ValidateComputePurposeReflection(badPurpose, Span<const ComputeKernelReflection>(&kernel, 1u), caps,
+                                                     &diag)
+                            .Code() == ErrorCode::DuplicateKey);
+
+    // 5. ShaderSection validation: invalid profile/backend, mismatch, buildId > 63B, bad version, duplicate keys.
+    ComputeShaderSectionDesc sec{};
+    sec.buildId = StringView("build-r6");
+    sec.targetProfile = GraphicsProfile::WindowsD3D12;
+    sec.backend = BackendType::D3D12;
+    sec.toolchainDigest = MakeTestDigest(55u);
+    sec.kernels = Span<const ComputeKernelReflection>(&kernel, 1u);
+    sec.purposes = Span<const ComputePurposeReflection>(&purpose, 1u);
+    NOVA_CHECK(ctx, ValidateComputeShaderSection(sec, caps, &diag).IsOk());
+
+    ComputeShaderSectionDesc badSec = sec;
+    badSec.contractVersion = 99u;
+    NOVA_CHECK(ctx, ValidateComputeShaderSection(badSec, caps, &diag).Code() == ErrorCode::VersionMismatch);
+
+    badSec = sec;
+    badSec.buildId = StringView("0123456789012345678901234567890123456789012345678901234567890123"); // 64 bytes
+    NOVA_CHECK(ctx, ValidateComputeShaderSection(badSec, caps, &diag).Code() == ErrorCode::InvalidArgument);
+
+    badSec = sec;
+    badSec.targetProfile = GraphicsProfile::Invalid;
+    NOVA_CHECK(ctx, ValidateComputeShaderSection(badSec, caps, &diag).Code() == ErrorCode::InvalidArgument);
+
+    badSec = sec;
+    badSec.backend = BackendType::Auto;
+    NOVA_CHECK(ctx, ValidateComputeShaderSection(badSec, caps, &diag).Code() == ErrorCode::InvalidArgument);
+
+    badSec = sec;
+    badSec.backend = BackendType::Vulkan;
+    NOVA_CHECK(ctx, ValidateComputeShaderSection(badSec, caps, &diag).Code() == ErrorCode::IncompatibleContent);
+
+    badSec = sec;
+    badSec.toolchainDigest = Digest256{};
+    NOVA_CHECK(ctx, ValidateComputeShaderSection(badSec, caps, &diag).Code() == ErrorCode::InvalidArgument);
+
+    NOVA_CHECK(ctx, ValidateComputeShaderSection(sec, noQueueCaps, &diag).Code() == ErrorCode::UnsupportedPlatform);
+
+    ComputeCapabilities vkCaps = BuildComputeCapabilities(GraphicsProfile::AndroidVulkan,
+                                                          MakeComputeDeviceCaps(BackendType::Vulkan), 1u, true);
+    NOVA_CHECK(ctx, ValidateComputeShaderSection(sec, vkCaps, &diag).Code() == ErrorCode::IncompatibleContent);
+
+    ComputeKernelReflection dupKernels[2] = {kernel, kernel};
+    badSec = sec;
+    badSec.kernels = Span<const ComputeKernelReflection>(dupKernels, 2u);
+    NOVA_CHECK(ctx, ValidateComputeShaderSection(badSec, caps, &diag).Code() == ErrorCode::DuplicateKey);
+
+    // 6. Runtime bindings: UniformBuffer, SampledTexture, Sampler rejection, and RW texture subresource aliasing.
+    ComputeBindingReflection uboTexBinds[3]{};
+    uboTexBinds[0] = {0u, 0u, ComputeResourceKind::UniformBuffer, ComputeAccessMode::ReadOnly, ShaderStage::Compute,
+                      16u, 64u, 0u, 0u, UINT64_C(0xC1)};
+    uboTexBinds[1] = {0u, 1u, ComputeResourceKind::SampledTexture, ComputeAccessMode::ReadOnly, ShaderStage::Compute,
+                      4u, 0u, 0u, 0u, UINT64_C(0xC2)};
+    uboTexBinds[2] = {0u, 2u, ComputeResourceKind::ReadWriteStorageTexture, ComputeAccessMode::ReadWrite,
+                      ShaderStage::Compute, 4u, 0u, 0u, 1u, UINT64_C(0xC3)};
+    ComputeKernelReflection utKernel = kernel;
+    utKernel.requiredCapabilities = ComputeCapabilityBits::Compute | ComputeCapabilityBits::StorageTexture;
+    utKernel.bindings = Span<const ComputeBindingReflection>(uboTexBinds, 3u);
+    NOVA_CHECK(ctx, ValidateComputeKernelReflection(utKernel, caps, &diag).IsOk());
+
+    NormalizedBufferDesc uboDesc{};
+    uboDesc.usage = BufferUsage::Uniform | BufferUsage::CopyDst;
+    uboDesc.memory = MemoryType::GPUOnly;
+    uboDesc.size = 256u;
+
+    NormalizedTextureDesc texDesc{};
+    texDesc.dimension = TextureDimension::Dim2D;
+    texDesc.format = Format::RGBA8Unorm;
+    texDesc.extent = {64u, 64u, 1u};
+    texDesc.mipLevels = 2u;
+    texDesc.arrayLayers = 2u;
+    texDesc.usage = TextureUsage::Sampled | TextureUsage::Storage;
+    FormatCapabilities fmtCaps{};
+    fmtCaps.status = CapabilityStatus::Supported;
+    fmtCaps.sampled = true;
+    fmtCaps.storage = true;
+
+    const BufferHandle uboBuf = MakeHandle<BufferTag>(1u, 200u, 1u);
+    const TextureHandle sharedTex = MakeHandle<TextureTag>(1u, 201u, 1u);
+    const TextureViewHandle viewMip0 = MakeHandle<TextureViewTag>(1u, 202u, 1u);
+    const TextureViewHandle viewMip1 = MakeHandle<TextureViewTag>(1u, 203u, 1u);
+
+    SubresourceRange mip0{TextureAspect::Color, 0u, 1u, 0u, 1u};
+    SubresourceRange mip1{TextureAspect::Color, 1u, 1u, 0u, 1u};
+
+    RuntimeComputeBinding rtUt[3]{};
+    rtUt[0] = {0u, 0u, false, {uboBuf, 0u, 64u, 0u, 0u, 16u, ComputeAccessMode::ReadOnly, ShaderStage::Compute, 1u},
+               uboDesc, {}, {}, {}};
+    rtUt[1] = {0u, 1u, true, {}, {}, {sharedTex, viewMip0, Format::RGBA8Unorm, mip0, ComputeAccessMode::ReadOnly,
+               ShaderStage::Compute, ResourceLayout::General, 1u}, texDesc, fmtCaps};
+    rtUt[2] = {0u, 2u, true, {}, {}, {sharedTex, viewMip1, Format::RGBA8Unorm, mip1, ComputeAccessMode::ReadWrite,
+               ShaderStage::Compute, ResourceLayout::General, 1u}, texDesc, fmtCaps};
+
+    // Disjoint mips on the same texture -> OK!
+    NOVA_CHECK(ctx, ValidateRuntimeBindingsAgainstKernel(utKernel, Span<const RuntimeComputeBinding>(rtUt, 3u), caps,
+                                                         &diag)
+                            .IsOk());
+
+    // Overlapping mip subresource with writable storage texture -> InvalidState alias!
+    RuntimeComputeBinding aliasTex[3] = {rtUt[0], rtUt[1], rtUt[2]};
+    aliasTex[2].textureAccess.range = mip0;
+    NOVA_CHECK(ctx, ValidateRuntimeBindingsAgainstKernel(utKernel, Span<const RuntimeComputeBinding>(aliasTex, 3u),
+                                                         caps, &diag)
+                            .Code() == ErrorCode::InvalidState);
+
+    // UniformBuffer missing BufferUsage::Uniform -> InvalidState.
+    RuntimeComputeBinding badUbo[3] = {rtUt[0], rtUt[1], rtUt[2]};
+    badUbo[0].bufferDesc.usage = BufferUsage::Storage;
+    NOVA_CHECK(ctx, ValidateRuntimeBindingsAgainstKernel(utKernel, Span<const RuntimeComputeBinding>(badUbo, 3u), caps,
+                                                         &diag)
+                            .Code() == ErrorCode::InvalidState);
+
+    // UniformBuffer stale epoch -> CrossContext.
+    RuntimeComputeBinding staleUbo[3] = {rtUt[0], rtUt[1], rtUt[2]};
+    staleUbo[0].bufferAccess.buffer = MakeHandle<BufferTag>(7u, 200u, 1u);
+    NOVA_CHECK(ctx, ValidateRuntimeBindingsAgainstKernel(utKernel, Span<const RuntimeComputeBinding>(staleUbo, 3u),
+                                                         caps, &diag)
+                            .Code() == ErrorCode::CrossContext);
+
+    // SampledTexture OOB mip level -> OutOfCapacity.
+    RuntimeComputeBinding oobTex[3] = {rtUt[0], rtUt[1], rtUt[2]};
+    oobTex[1].textureAccess.range = SubresourceRange{TextureAspect::Color, 2u, 1u, 0u, 1u};
+    NOVA_CHECK(ctx, ValidateRuntimeBindingsAgainstKernel(utKernel, Span<const RuntimeComputeBinding>(oobTex, 3u), caps,
+                                                         &diag)
+                            .Code() == ErrorCode::OutOfCapacity);
+
+    // Duplicate runtime binding slot -> DuplicateKey.
+    RuntimeComputeBinding dupRt[2] = {rtUt[0], rtUt[0]};
+    NOVA_CHECK(ctx, ValidateRuntimeBindingsAgainstKernel(utKernel, Span<const RuntimeComputeBinding>(dupRt, 2u), caps,
+                                                         &diag)
+                            .Code() == ErrorCode::DuplicateKey);
+
+    // Kernel declaring Sampler binding rejected by ValidateRuntimeBindingsAgainstKernel.
+    ComputeBindingReflection samplerBind[1]{};
+    samplerBind[0] = {0u, 0u, ComputeResourceKind::Sampler, ComputeAccessMode::ReadOnly, ShaderStage::Compute, 4u, 0u,
+                      0u, 0u, 0u};
+    ComputeKernelReflection samplerKernel = kernel;
+    samplerKernel.bindings = Span<const ComputeBindingReflection>(samplerBind, 1u);
+    NOVA_CHECK(ctx, ValidateRuntimeBindingsAgainstKernel(samplerKernel, {}, caps, &diag).Code() ==
+                            ErrorCode::UnsupportedPlatform);
+}
+
+void CaseRound6ProtocolOverflowDisjointWriteAndSelfCopy(TestContext& ctx) {
+    TestAllocator alloc;
+    const ComputeCapabilities caps = MakeValidComputeCaps(1u, true);
+    const ComputePipelineHandle pipeW = MakeHandle<ComputePipelineTag>(1u, 10u, 1u);
+    const ComputePipelineHandle pipeR = MakeHandle<ComputePipelineTag>(1u, 11u, 1u);
+    const BindGroupHandle bg0 = MakeHandle<BindGroupTag>(1u, 10u, 1u);
+    const BindGroupHandle bg1 = MakeHandle<BindGroupTag>(1u, 11u, 1u);
+    const BindGroupHandle bg2 = MakeHandle<BindGroupTag>(1u, 12u, 1u);
+    const BufferHandle buf = MakeHandle<BufferTag>(1u, 300u, 1u);
+    const BufferHandle countBuf = MakeHandle<BufferTag>(1u, 301u, 1u);
+    const BufferHandle visBuf = MakeHandle<BufferTag>(1u, 302u, 1u);
+    const TextureViewHandle rtView = MakeHandle<TextureViewTag>(1u, 10u, 1u);
+
+    // 1. 32-bit checked arithmetic and CheckTextureSubresourceBounds (from R8 compute_types hardening).
+    u32 out32 = 0u;
+    NOVA_CHECK(ctx, nova::rhi::compute::CheckedAddU32(UINT32_MAX - 1u, 1u, out32) && out32 == UINT32_MAX);
+    NOVA_CHECK(ctx, !nova::rhi::compute::CheckedAddU32(UINT32_MAX, 1u, out32));
+    NOVA_CHECK(ctx, nova::rhi::compute::CheckedMulU32(1024u, 1024u, out32) && out32 == 1048576u);
+    NOVA_CHECK(ctx, !nova::rhi::compute::CheckedMulU32(0x10000u, 0x10000u, out32));
+    NOVA_CHECK(ctx, nova::rhi::compute::CheckedAlignUpU32(257u, 256u, out32) && out32 == 512u);
+    NOVA_CHECK(ctx, !nova::rhi::compute::CheckedAlignUpU32(UINT32_MAX - 1u, 256u, out32));
+    NOVA_CHECK(ctx, !nova::rhi::compute::CheckedAlignUpU32(16u, 0u, out32));
+    NOVA_CHECK(ctx, nova::rhi::compute::CeilDivU64(UINT64_MAX, 1u) == UINT64_MAX);
+    NOVA_CHECK(ctx, nova::rhi::compute::CheckTextureSubresourceBounds(
+                            4u, 2u, SubresourceRange{TextureAspect::Color, 1u, 3u, 0u, 2u}));
+    NOVA_CHECK(ctx, !nova::rhi::compute::CheckTextureSubresourceBounds(
+                            4u, 2u, SubresourceRange{TextureAspect::Color, 2u, 3u, 0u, 1u}));
+
+    // Build 2 minimal kernels: kernel[0] writes 1 RW storage buffer, kernel[1] reads 1 RO storage buffer.
+    ComputeBindingReflection bindW[1] = {{0u, 0u, ComputeResourceKind::ReadWriteStorageBuffer,
+                                          ComputeAccessMode::ReadWrite, ShaderStage::Compute, 256u, 256u, 4u, 0u, 1u}};
+    ComputeBindingReflection bindR[1] = {{0u, 0u, ComputeResourceKind::ReadOnlyStorageBuffer,
+                                          ComputeAccessMode::ReadOnly, ShaderStage::Compute, 256u, 256u, 4u, 0u, 1u}};
+
+    ComputeKernelReflection kernels[2]{};
+    for (u32 i = 0; i < 2u; ++i) {
+        kernels[i].kernelId = i == 0u ? StringView("r6.write") : StringView("r6.read");
+        kernels[i].entryPoint = StringView("main");
+        kernels[i].stage = ShaderStage::Compute;
+        kernels[i].workgroupSizeX = 64u;
+        kernels[i].workgroupSizeY = 1u;
+        kernels[i].workgroupSizeZ = 1u;
+        kernels[i].requiredCapabilities = ComputeCapabilityBits::Compute | ComputeCapabilityBits::StorageBuffer;
+        kernels[i].payloadFormat = ComputePayloadFormat::Dxil;
+        kernels[i].payloadByteSize = 128u;
+        kernels[i].layoutDigest = MakeTestDigest(static_cast<u8>(60u + i));
+        kernels[i].reflectionDigest = MakeTestDigest(static_cast<u8>(62u + i));
+        kernels[i].payloadDigest = MakeTestDigest(static_cast<u8>(64u + i));
+        kernels[i].outputLayoutDigest = MakeTestDigest(66u);
+    }
+    kernels[0].bindings = Span<const ComputeBindingReflection>(bindW, 1u);
+    kernels[1].bindings = Span<const ComputeBindingReflection>(bindR, 1u);
+
+    ComputeBufferResourceSpec specs[3] = {
+        {buf, MakeStorageBufferDesc(1024u)},
+        {countBuf, MakeStorageBufferDesc(256u)},
+        {visBuf, MakeStorageBufferDesc(1024u)},
+    };
+
+    RuntimeComputeBinding sliceAW{0u, 0u, false,
+                                  {buf, 0u, 256u, 4u, 64u, 256u, ComputeAccessMode::ReadWrite, ShaderStage::Compute, 1u},
+                                  specs[0].desc, {}, {}, {}};
+    RuntimeComputeBinding sliceBW{0u, 0u, false,
+                                  {buf, 512u, 256u, 4u, 64u, 256u, ComputeAccessMode::ReadWrite, ShaderStage::Compute, 1u},
+                                  specs[0].desc, {}, {}, {}};
+    RuntimeComputeBinding sliceAR{0u, 0u, false,
+                                  {buf, 0u, 256u, 4u, 64u, 256u, ComputeAccessMode::ReadOnly, ShaderStage::Compute, 1u},
+                                  specs[0].desc, {}, {}, {}};
+
+    // 2. Disjoint-write RAW hazard preservation (R6 RecordBufferWrite fix):
+    //    Write slice A [0,256), write disjoint slice B [512,768), barrier ONLY slice B, then read slice A -> MUST FAIL!
+    {
+        ComputeCommandEncoder enc;
+        NOVA_CHECK(ctx, enc.Initialize(alloc.Context(), 1u).IsOk());
+        (void)enc.SetComputePipeline(pipeW, 0u);
+        (void)enc.SetComputeBindGroup(0u, bg0, Span<const RuntimeComputeBinding>(&sliceAW, 1u));
+        (void)enc.Dispatch(1u, 1u, 1u, 64u, 64u);
+        (void)enc.SetComputeBindGroup(0u, bg1, Span<const RuntimeComputeBinding>(&sliceBW, 1u));
+        (void)enc.Dispatch(1u, 1u, 1u, 64u, 64u);
+        ComputeBarrier onlyB = MakeComputeBufferBarrier(buf, 512u, 256u, ComputeStageMask::ComputeShader,
+                                                        ComputeAccessMask::StorageWrite, ComputeStageMask::ComputeShader,
+                                                        ComputeAccessMask::StorageRead);
+        (void)enc.RecordBarriers(Span<const ComputeBarrier>(&onlyB, 1u));
+        (void)enc.SetComputePipeline(pipeR, 1u);
+        (void)enc.SetComputeBindGroup(0u, bg2, Span<const RuntimeComputeBinding>(&sliceAR, 1u));
+        (void)enc.Dispatch(1u, 1u, 1u, 64u, 64u);
+        Result<ComputeCommandBuffer> cb = enc.Finish();
+        NOVA_CHECK(ctx, cb.IsOk());
+        const ComputePreflightResult pre = PreflightComputeCommandBuffer(
+                alloc.Context(), cb.Value(), caps, Span<const ComputeKernelReflection>(kernels, 2u),
+                Span<const ComputeBufferResourceSpec>(specs, 3u));
+        NOVA_CHECK(ctx, !pre.ok && pre.code == ErrorCode::InvalidState && pre.resourceHandle == buf.value);
+    }
+
+    // Adding barrier for slice A as well -> MUST SUCCEED!
+    {
+        ComputeCommandEncoder enc;
+        NOVA_CHECK(ctx, enc.Initialize(alloc.Context(), 1u).IsOk());
+        (void)enc.SetComputePipeline(pipeW, 0u);
+        (void)enc.SetComputeBindGroup(0u, bg0, Span<const RuntimeComputeBinding>(&sliceAW, 1u));
+        (void)enc.Dispatch(1u, 1u, 1u, 64u, 64u);
+        (void)enc.SetComputeBindGroup(0u, bg1, Span<const RuntimeComputeBinding>(&sliceBW, 1u));
+        (void)enc.Dispatch(1u, 1u, 1u, 64u, 64u);
+        ComputeBarrier bothAB[2] = {
+            MakeComputeBufferBarrier(buf, 512u, 256u, ComputeStageMask::ComputeShader, ComputeAccessMask::StorageWrite,
+                                     ComputeStageMask::ComputeShader, ComputeAccessMask::StorageRead),
+            MakeComputeBufferBarrier(buf, 0u, 256u, ComputeStageMask::ComputeShader, ComputeAccessMask::StorageWrite,
+                                     ComputeStageMask::ComputeShader, ComputeAccessMask::StorageRead),
+        };
+        (void)enc.RecordBarriers(Span<const ComputeBarrier>(bothAB, 2u));
+        (void)enc.SetComputePipeline(pipeR, 1u);
+        (void)enc.SetComputeBindGroup(0u, bg2, Span<const RuntimeComputeBinding>(&sliceAR, 1u));
+        (void)enc.Dispatch(1u, 1u, 1u, 64u, 64u);
+        Result<ComputeCommandBuffer> cb = enc.Finish();
+        NOVA_CHECK(ctx, cb.IsOk());
+        const ComputePreflightResult pre = PreflightComputeCommandBuffer(
+                alloc.Context(), cb.Value(), caps, Span<const ComputeKernelReflection>(kernels, 2u),
+                Span<const ComputeBufferResourceSpec>(specs, 3u));
+        NOVA_CHECK(ctx, pre.ok && pre.dispatchCount == 3u);
+    }
+
+    // 3. Overlapping overwrite invalidates prior VertexShader sync -> draw without fresh barrier fails!
+    {
+        ComputeCommandEncoder enc;
+        NOVA_CHECK(ctx, enc.Initialize(alloc.Context(), 1u).IsOk());
+        (void)enc.SetComputePipeline(pipeW, 0u);
+        (void)enc.SetComputeBindGroup(0u, bg0, Span<const RuntimeComputeBinding>(&sliceAW, 1u));
+        (void)enc.Dispatch(1u, 1u, 1u, 64u, 64u);
+        ComputeBarrier syncs[2] = {
+            MakeComputeBufferBarrier(buf, 0u, 256u, ComputeStageMask::ComputeShader, ComputeAccessMask::StorageWrite,
+                                     ComputeStageMask::VertexShader, ComputeAccessMask::StorageRead),
+            MakeComputeBufferBarrier(buf, 0u, 256u, ComputeStageMask::ComputeShader, ComputeAccessMask::StorageWrite,
+                                     ComputeStageMask::ComputeShader, ComputeAccessMask::StorageWrite),
+        };
+        (void)enc.RecordBarriers(Span<const ComputeBarrier>(syncs, 2u));
+        // Second write overwrites [0,256), invalidating the prior VertexShader sync!
+        (void)enc.Dispatch(1u, 1u, 1u, 64u, 64u);
+        (void)enc.BeginRenderPass(1u, rtView);
+        DirectInstancedDrawDesc dd{6u, 64u, 0u, 0, 0u, countBuf, 0u, buf, 0u, 256u, visBuf, 0u, 256u,
+                                   kernels[0].outputLayoutDigest};
+        (void)enc.DrawIndexedDirect(dd, 3u);
+        (void)enc.EndRenderPass(1u);
+        Result<ComputeCommandBuffer> cb = enc.Finish();
+        NOVA_CHECK(ctx, cb.IsOk());
+        const ComputePreflightResult pre = PreflightComputeCommandBuffer(
+                alloc.Context(), cb.Value(), caps, Span<const ComputeKernelReflection>(kernels, 2u),
+                Span<const ComputeBufferResourceSpec>(specs, 3u));
+        NOVA_CHECK(ctx, !pre.ok && pre.code == ErrorCode::InvalidState && pre.resourceHandle == buf.value);
+    }
+
+    // 4. Dispatch invocation overflow (32-bit globalIdX overflow & 64-bit totalInvocations overflow) + executor guard.
+    {
+        ComputeCapabilities hugeCaps = caps;
+        hugeCaps.maxDispatchGroupsX = UINT32_MAX;
+        hugeCaps.maxDispatchGroupsY = UINT32_MAX;
+        hugeCaps.maxDispatchGroupsZ = UINT32_MAX;
+
+        ComputeCommandEncoder enc32;
+        NOVA_CHECK(ctx, enc32.Initialize(alloc.Context(), 1u).IsOk());
+        (void)enc32.SetComputePipeline(pipeW, 0u);
+        (void)enc32.SetComputeBindGroup(0u, bg0, Span<const RuntimeComputeBinding>(&sliceAW, 1u));
+        (void)enc32.Dispatch(0x10000000u, 1u, 1u, 64u, 64u, 1u, 1u); // 0x10000000 * 64 > UINT32_MAX
+        Result<ComputeCommandBuffer> cb32 = enc32.Finish();
+        NOVA_CHECK(ctx, cb32.IsOk());
+        const ComputePreflightResult pre32 = PreflightComputeCommandBuffer(
+                alloc.Context(), cb32.Value(), hugeCaps, Span<const ComputeKernelReflection>(kernels, 2u),
+                Span<const ComputeBufferResourceSpec>(specs, 3u));
+        NOVA_CHECK(ctx, !pre32.ok && pre32.code == ErrorCode::SizeOverflow);
+        // Reference executor also rejects invocation overflow fail-closed!
+        const ComputeReferenceExecutionReport execOv =
+                ExecuteComputeReference(alloc.Context(), cb32.Value(), {}, {});
+        NOVA_CHECK(ctx, !execOv.ok && execOv.code == ErrorCode::SizeOverflow);
+
+        // 64-bit total invocation product overflow with workgroup 1x1x1.
+        ComputeKernelReflection k1x1 = kernels[0];
+        k1x1.workgroupSizeX = 1u;
+        ComputeCommandEncoder enc64;
+        NOVA_CHECK(ctx, enc64.Initialize(alloc.Context(), 1u).IsOk());
+        (void)enc64.SetComputePipeline(pipeW, 0u);
+        (void)enc64.SetComputeBindGroup(0u, bg0, Span<const RuntimeComputeBinding>(&sliceAW, 1u));
+        (void)enc64.Dispatch(0x80000000u, 0x80000000u, 4u, 1u, 1u, 1u, 1u); // 2^31 * 2^31 * 4 = 2^64 overflow!
+        Result<ComputeCommandBuffer> cb64 = enc64.Finish();
+        NOVA_CHECK(ctx, cb64.IsOk());
+        const ComputePreflightResult pre64 = PreflightComputeCommandBuffer(
+                alloc.Context(), cb64.Value(), hugeCaps, Span<const ComputeKernelReflection>(&k1x1, 1u),
+                Span<const ComputeBufferResourceSpec>(specs, 3u));
+        NOVA_CHECK(ctx, !pre64.ok && pre64.code == ErrorCode::SizeOverflow);
+    }
+
+    // 5. Non-compute device fail-closed in PreflightComputeCommandBuffer.
+    {
+        ComputeCommandEncoder enc;
+        NOVA_CHECK(ctx, enc.Initialize(alloc.Context(), 1u).IsOk());
+        Result<ComputeCommandBuffer> emptyCb = enc.Finish();
+        NOVA_CHECK(ctx, emptyCb.IsOk());
+        const ComputeCapabilities webCaps = BuildComputeCapabilities(
+                GraphicsProfile::WebWebGL2, MakeComputeDeviceCaps(BackendType::WebGL2), 1u, false);
+        const ComputePreflightResult preWeb = PreflightComputeCommandBuffer(
+                alloc.Context(), emptyCb.Value(), webCaps, Span<const ComputeKernelReflection>(kernels, 2u),
+                Span<const ComputeBufferResourceSpec>(specs, 3u));
+        NOVA_CHECK(ctx, !preWeb.ok && preWeb.code == ErrorCode::UnsupportedPlatform);
+    }
+
+    // 6. CopyBufferToBuffer: overlapping self-copy rejected in preflight + executor; non-overlapping self-copy OK;
+    //    host staging without MapRead rejected; stale epoch rejected.
+    {
+        ComputeCommandEncoder encOverlap;
+        NOVA_CHECK(ctx, encOverlap.Initialize(alloc.Context(), 1u).IsOk());
+        (void)encOverlap.CopyBufferToBuffer(buf, 0u, buf, 64u, 128u, false);
+        Result<ComputeCommandBuffer> cbOverlap = encOverlap.Finish();
+        NOVA_CHECK(ctx, cbOverlap.IsOk());
+        const ComputePreflightResult preOv = PreflightComputeCommandBuffer(
+                alloc.Context(), cbOverlap.Value(), caps, Span<const ComputeKernelReflection>(kernels, 2u),
+                Span<const ComputeBufferResourceSpec>(specs, 3u));
+        NOVA_CHECK(ctx, !preOv.ok && preOv.code == ErrorCode::InvalidArgument);
+        u8 hostMem[1024]{};
+        ComputeHostBufferBinding hb[1] = {{buf, hostMem, sizeof(hostMem)}};
+        const ComputeReferenceExecutionReport execSelfOv = ExecuteComputeReference(
+                alloc.Context(), cbOverlap.Value(), {}, Span<const ComputeHostBufferBinding>(hb, 1u));
+        NOVA_CHECK(ctx, !execSelfOv.ok && execSelfOv.code == ErrorCode::InvalidArgument);
+
+        // Non-overlapping self-copy [0,64) -> [64,128) succeeds in preflight and copies exact bytes.
+        ComputeCommandEncoder encDisjoint;
+        NOVA_CHECK(ctx, encDisjoint.Initialize(alloc.Context(), 1u).IsOk());
+        (void)encDisjoint.CopyBufferToBuffer(buf, 0u, buf, 64u, 64u, false);
+        Result<ComputeCommandBuffer> cbDisjoint = encDisjoint.Finish();
+        NOVA_CHECK(ctx, cbDisjoint.IsOk());
+        const ComputePreflightResult preDis = PreflightComputeCommandBuffer(
+                alloc.Context(), cbDisjoint.Value(), caps, Span<const ComputeKernelReflection>(kernels, 2u),
+                Span<const ComputeBufferResourceSpec>(specs, 3u));
+        NOVA_CHECK(ctx, preDis.ok);
+        for (u32 i = 0; i < 64u; ++i) {
+            hostMem[i] = static_cast<u8>(0x30u + i);
+        }
+        const ComputeReferenceExecutionReport execDis = ExecuteComputeReference(
+                alloc.Context(), cbDisjoint.Value(), {}, Span<const ComputeHostBufferBinding>(hb, 1u));
+        NOVA_CHECK(ctx, execDis.ok && memcmp(hostMem, hostMem + 64u, 64u) == 0);
+
+        // Host staging copy to buffer lacking MapRead -> InvalidState.
+        ComputeCommandEncoder encNoMap;
+        NOVA_CHECK(ctx, encNoMap.Initialize(alloc.Context(), 1u).IsOk());
+        (void)encNoMap.CopyBufferToBuffer(buf, 0u, countBuf, 0u, 64u, /*destinationIsHostStaging=*/true);
+        Result<ComputeCommandBuffer> cbNoMap = encNoMap.Finish();
+        NOVA_CHECK(ctx, cbNoMap.IsOk());
+        const ComputePreflightResult preNoMap = PreflightComputeCommandBuffer(
+                alloc.Context(), cbNoMap.Value(), caps, Span<const ComputeKernelReflection>(kernels, 2u),
+                Span<const ComputeBufferResourceSpec>(specs, 3u));
+        NOVA_CHECK(ctx, !preNoMap.ok && preNoMap.code == ErrorCode::InvalidState);
+
+        // Stale epoch in CopyBufferToBuffer -> CrossContext.
+        ComputeCommandEncoder encStaleCopy;
+        NOVA_CHECK(ctx, encStaleCopy.Initialize(alloc.Context(), 1u).IsOk());
+        (void)encStaleCopy.CopyBufferToBuffer(MakeHandle<BufferTag>(9u, 300u, 1u), 0u, countBuf, 0u, 64u, false);
+        Result<ComputeCommandBuffer> cbStaleCopy = encStaleCopy.Finish();
+        NOVA_CHECK(ctx, cbStaleCopy.IsOk());
+        const ComputePreflightResult preStaleCopy = PreflightComputeCommandBuffer(
+                alloc.Context(), cbStaleCopy.Value(), caps, Span<const ComputeKernelReflection>(kernels, 2u),
+                Span<const ComputeBufferResourceSpec>(specs, 3u));
+        NOVA_CHECK(ctx, !preStaleCopy.ok && preStaleCopy.code == ErrorCode::CrossContext);
+    }
+
+    // 7. Synthetic reserved-field, passId mismatch, unconsumed tail bindings/barriers, misaligned draw offset.
+    {
+        auto makeSingleRecord = [&](ComputeCommandOp op, const void* payload, size_t payloadSize,
+                                    Span<const ComputeBarrier> extraBarriers = {},
+                                    Span<const RuntimeComputeBinding> extraBindings = {}) {
+            const size_t stride = ComputeRecordStride(payloadSize);
+            Array<u8> raw(alloc.Context());
+            (void)raw.Reserve(stride);
+            for (size_t i = 0; i < stride; ++i) {
+                (void)raw.TryPushBack(0u);
+            }
+            ComputeCommandHeader h{static_cast<u16>(op), 0u, static_cast<u32>(payloadSize)};
+            memcpy(raw.Data(), &h, sizeof(h));
+            memcpy(raw.Data() + sizeof(h), payload, payloadSize);
+            return ComputeCommandBuffer::CreateSynthetic(alloc.Context(), raw.AsSpan(), extraBarriers, extraBindings,
+                                                         1u, 1u);
+        };
+
+        CmdSetComputePipelinePayload badPipe{pipeW, 0u, /*reserved=*/1u};
+        Result<ComputeCommandBuffer> synPipe = makeSingleRecord(ComputeCommandOp::SetComputePipeline, &badPipe,
+                                                                sizeof(badPipe));
+        NOVA_CHECK(ctx, synPipe.IsOk());
+        NOVA_CHECK(ctx, PreflightComputeCommandBuffer(alloc.Context(), synPipe.Value(), caps,
+                                                      Span<const ComputeKernelReflection>(kernels, 2u),
+                                                      Span<const ComputeBufferResourceSpec>(specs, 3u))
+                                .code == ErrorCode::InvalidArgument);
+
+        CmdCopyBufferToBufferPayload badCopy{buf, countBuf, 0u, 0u, 64u, false, {0, 0, 0, 0, 0, 0, 1u}};
+        Result<ComputeCommandBuffer> synCopy = makeSingleRecord(ComputeCommandOp::CopyBufferToBuffer, &badCopy,
+                                                                sizeof(badCopy));
+        NOVA_CHECK(ctx, synCopy.IsOk());
+        NOVA_CHECK(ctx, PreflightComputeCommandBuffer(alloc.Context(), synCopy.Value(), caps,
+                                                      Span<const ComputeKernelReflection>(kernels, 2u),
+                                                      Span<const ComputeBufferResourceSpec>(specs, 3u))
+                                .code == ErrorCode::InvalidArgument);
+
+        // Unconsumed tail binding in synthetic buffer -> InvalidState.
+        CmdSetComputePipelinePayload okPipe{pipeW, 0u, 0u};
+        Result<ComputeCommandBuffer> synTailBind = makeSingleRecord(
+                ComputeCommandOp::SetComputePipeline, &okPipe, sizeof(okPipe), {},
+                Span<const RuntimeComputeBinding>(&sliceAW, 1u));
+        NOVA_CHECK(ctx, synTailBind.IsOk());
+        NOVA_CHECK(ctx, PreflightComputeCommandBuffer(alloc.Context(), synTailBind.Value(), caps,
+                                                      Span<const ComputeKernelReflection>(kernels, 2u),
+                                                      Span<const ComputeBufferResourceSpec>(specs, 3u))
+                                .code == ErrorCode::InvalidState);
+
+        // EndRenderPass passId mismatch -> InvalidState.
+        ComputeCommandEncoder encPass;
+        NOVA_CHECK(ctx, encPass.Initialize(alloc.Context(), 1u).IsOk());
+        (void)encPass.BeginRenderPass(7u, rtView);
+        (void)encPass.EndRenderPass(8u);
+        Result<ComputeCommandBuffer> cbPass = encPass.Finish();
+        NOVA_CHECK(ctx, cbPass.IsOk());
+        NOVA_CHECK(ctx, PreflightComputeCommandBuffer(alloc.Context(), cbPass.Value(), caps,
+                                                      Span<const ComputeKernelReflection>(kernels, 2u),
+                                                      Span<const ComputeBufferResourceSpec>(specs, 3u))
+                                .code == ErrorCode::InvalidState);
+
+        // Direct draw misaligned stateOffset (128u when minStorageBufferOffsetAlignment == 256u) -> InvalidAlignment.
+        ComputeCommandEncoder encDrawAlign;
+        NOVA_CHECK(ctx, encDrawAlign.Initialize(alloc.Context(), 1u).IsOk());
+        (void)encDrawAlign.BeginRenderPass(1u, rtView);
+        DirectInstancedDrawDesc dd{6u, 64u, 0u, 0, 0u, countBuf, 0u, buf, 128u, 256u, visBuf, 0u, 256u,
+                                   kernels[0].outputLayoutDigest};
+        (void)encDrawAlign.DrawIndexedDirect(dd, 3u);
+        (void)encDrawAlign.EndRenderPass(1u);
+        Result<ComputeCommandBuffer> cbDrawAlign = encDrawAlign.Finish();
+        NOVA_CHECK(ctx, cbDrawAlign.IsOk());
+        NOVA_CHECK(ctx, PreflightComputeCommandBuffer(alloc.Context(), cbDrawAlign.Value(), caps,
+                                                      Span<const ComputeKernelReflection>(kernels, 2u),
+                                                      Span<const ComputeBufferResourceSpec>(specs, 3u))
+                                .code == ErrorCode::InvalidAlignment);
+
+        // ComputeBarrier invalidations: stale epoch, IndirectRead without DrawIndirect, HostRead without Host.
+        ComputeBarrier staleBar = MakeComputeBufferBarrier(MakeHandle<BufferTag>(5u, 300u, 1u), 0u, 64u,
+                                                           ComputeStageMask::ComputeShader,
+                                                           ComputeAccessMask::StorageWrite,
+                                                           ComputeStageMask::VertexShader,
+                                                           ComputeAccessMask::StorageRead);
+        ComputeCommandEncoder encBar;
+        NOVA_CHECK(ctx, encBar.Initialize(alloc.Context(), 1u).IsOk());
+        (void)encBar.RecordBarriers(Span<const ComputeBarrier>(&staleBar, 1u));
+        Result<ComputeCommandBuffer> cbBar = encBar.Finish();
+        NOVA_CHECK(ctx, cbBar.IsOk());
+        NOVA_CHECK(ctx, PreflightComputeCommandBuffer(alloc.Context(), cbBar.Value(), caps,
+                                                      Span<const ComputeKernelReflection>(kernels, 2u),
+                                                      Span<const ComputeBufferResourceSpec>(specs, 3u))
+                                .code == ErrorCode::CrossContext);
+
+        ComputeBarrier badIndBar = MakeComputeBufferBarrier(buf, 0u, 64u, ComputeStageMask::ComputeShader,
+                                                            ComputeAccessMask::StorageWrite,
+                                                            ComputeStageMask::VertexShader,
+                                                            ComputeAccessMask::IndirectRead);
+        NOVA_CHECK(ctx, ValidateComputeBarrier(badIndBar).Code() == ErrorCode::InvalidArgument);
+        ComputeBarrier badHostBar = MakeComputeBufferBarrier(buf, 0u, 64u, ComputeStageMask::Transfer,
+                                                             ComputeAccessMask::TransferWrite,
+                                                             ComputeStageMask::ComputeShader,
+                                                             ComputeAccessMask::HostRead);
+        NOVA_CHECK(ctx, ValidateComputeBarrier(badHostBar).Code() == ErrorCode::InvalidArgument);
+    }
+
+    NOVA_CHECK(ctx, alloc.ActiveBlocks() == 0u && alloc.ActiveBytes() == 0u);
+}
+
+void CaseRound6DispatchSessionNonComputeStaleEpochAndSummaryBounds(TestContext& ctx) {
+    TestAllocator alloc;
+    const ComputeCapabilities caps = MakeValidComputeCaps(1u, true);
+    const ComputeCapabilities webCaps =
+            BuildComputeCapabilities(GraphicsProfile::WebWebGL2, MakeComputeDeviceCaps(BackendType::WebGL2), 1u, false);
+    ComputeCapabilities noQueueCaps = caps;
+    noQueueCaps.supportsComputeQueue = false;
+    ComputeCapabilities mismatchCaps = caps;
+    mismatchCaps.backend = BackendType::Vulkan;
+
+    // 1. Initialize rejects non-compute / mismatched capabilities.
+    {
+        ComputeDispatchSession badSess;
+        NOVA_CHECK(ctx, badSess.Initialize(alloc.Context(), webCaps, 1u, 1u).Code() == ErrorCode::UnsupportedPlatform);
+        NOVA_CHECK(ctx, badSess.Initialize(alloc.Context(), noQueueCaps, 1u, 1u).Code() ==
+                                ErrorCode::UnsupportedPlatform);
+        NOVA_CHECK(ctx, badSess.Initialize(alloc.Context(), mismatchCaps, 1u, 1u).Code() ==
+                                ErrorCode::UnsupportedPlatform);
+        NOVA_CHECK(ctx, !badSess.IsInitialized());
+    }
+
+    P18PipelineFixture fix{};
+    fix.Init(true);
+    const BufferHandle baseState = MakeHandle<BufferTag>(1u, 400u, 1u);
+    const BufferHandle candState = MakeHandle<BufferTag>(1u, 401u, 1u);
+    const BufferHandle otherCand = MakeHandle<BufferTag>(1u, 402u, 1u);
+    const BufferHandle countBuf = MakeHandle<BufferTag>(1u, 403u, 1u);
+    const BufferHandle indBuf = MakeHandle<BufferTag>(1u, 404u, 1u);
+    const BufferHandle devSumBuf = MakeHandle<BufferTag>(1u, 405u, 1u);
+    const BufferHandle hostSumBuf = MakeHandle<BufferTag>(1u, 406u, 1u);
+    const ComputePipelineHandle pipe1 = MakeHandle<ComputePipelineTag>(1u, 2u, 1u);
+    const BindGroupHandle bg1 = MakeHandle<BindGroupTag>(1u, 2u, 1u);
+
+    ComputeBufferResourceSpec specs[4]{};
+    specs[0] = {countBuf, MakeStorageBufferDesc(256u)};
+    specs[1] = {indBuf, MakeStorageBufferDesc(256u, BufferUsage::Indirect)};
+    specs[2] = {devSumBuf, MakeStorageBufferDesc(256u)};
+    specs[3] = {hostSumBuf, MakeStorageBufferDesc(256u, BufferUsage::MapRead)};
+
+    RuntimeComputeBinding b1[3]{};
+    b1[0] = {0u, 0u, false, {countBuf, 0u, 4u, 4u, 1u, 256u, ComputeAccessMode::ReadWrite, ShaderStage::Compute, 1u},
+             specs[0].desc, {}, {}, {}};
+    b1[1] = {0u, 1u, false,
+             {indBuf, 0u, kDrawIndexedIndirectArgsSize, 20u, 1u, 256u, ComputeAccessMode::ReadWrite,
+              ShaderStage::Compute, 1u},
+             specs[1].desc, {}, {}, {}};
+    b1[2] = {0u, 2u, false,
+             {devSumBuf, 0u, sizeof(ComputeCompletionPayload), 64u, 1u, 256u, ComputeAccessMode::ReadWrite,
+              ShaderStage::Compute, 1u},
+             specs[2].desc, {}, {}, {}};
+
+    {
+    ComputeCommandEncoder enc;
+    NOVA_CHECK(ctx, enc.Initialize(alloc.Context(), 1u).IsOk());
+    (void)enc.SetComputePipeline(pipe1, 1u);
+    (void)enc.SetComputeBindGroup(0u, bg1, Span<const RuntimeComputeBinding>(b1, 3u));
+    (void)enc.Dispatch(1u, 1u, 1u, 1u, 1u);
+    ComputeBarrier c2t = MakeComputeBufferBarrier(devSumBuf, 0u, sizeof(ComputeCompletionPayload),
+                                                  ComputeStageMask::ComputeShader, ComputeAccessMask::StorageWrite,
+                                                  ComputeStageMask::Transfer, ComputeAccessMask::TransferRead);
+    (void)enc.RecordBarriers(Span<const ComputeBarrier>(&c2t, 1u));
+    (void)enc.CopyBufferToBuffer(devSumBuf, 0u, hostSumBuf, 0u, sizeof(ComputeCompletionPayload), true);
+    ComputeBarrier t2h = MakeComputeBufferBarrier(hostSumBuf, 0u, sizeof(ComputeCompletionPayload),
+                                                  ComputeStageMask::Transfer, ComputeAccessMask::TransferWrite,
+                                                  ComputeStageMask::Host, ComputeAccessMask::HostRead);
+    (void)enc.RecordBarriers(Span<const ComputeBarrier>(&t2h, 1u));
+    Result<ComputeCommandBuffer> cb = enc.Finish();
+    NOVA_CHECK(ctx, cb.IsOk());
+
+    ComputeDispatchSession session;
+    NOVA_CHECK(ctx, session.Initialize(alloc.Context(), caps, 500u, 7u).IsOk());
+    // Stale baseline epoch rejected.
+    NOVA_CHECK(ctx, session.SetCommittedBaseline(MakeHandle<BufferTag>(9u, 400u, 1u), 1u, 10u).Code() ==
+                            ErrorCode::CrossContext);
+    NOVA_CHECK(ctx, session.SetCommittedBaseline(baseState, 1u, 10u).IsOk());
+
+    auto makeBaseReq = [&](ComputeSubmissionSegment* segArr, u32 segCount) {
+        ComputeTurnRequest req{};
+        req.substepStart = 10u;
+        req.substepEnd = 12u;
+        req.nextInputCursor = 20u;
+        req.candidateStateBuffer = candState;
+        req.segments = Span<const ComputeSubmissionSegment>(segArr, segCount);
+        req.kernels = Span<const ComputeKernelReflection>(fix.kernels, 2u);
+        req.buffers = Span<const ComputeBufferResourceSpec>(specs, 4u);
+        return req;
+    };
+
+    // 2. Candidate page & substep bounds validation.
+    {
+        ComputeSubmissionSegment seg{};
+        seg.commandBuffer = &cb.Value();
+        seg.writesCandidatePage = true;
+        seg.candidateStateBuffer = candState;
+
+        // substepEnd < substepStart -> InvalidArgument.
+        ComputeTurnRequest badStep = makeBaseReq(&seg, 1u);
+        badStep.substepStart = 15u;
+        badStep.substepEnd = 14u;
+        NOVA_CHECK(ctx, session.PreflightSegmentedFrame(badStep).code == ErrorCode::InvalidArgument);
+
+        // Request candidateStateBuffer stale epoch -> CrossContext.
+        ComputeTurnRequest staleCand = makeBaseReq(&seg, 1u);
+        staleCand.candidateStateBuffer = MakeHandle<BufferTag>(8u, 401u, 1u);
+        NOVA_CHECK(ctx, session.PreflightSegmentedFrame(staleCand).code == ErrorCode::CrossContext);
+
+        // In-place overwrite of active committed baseline -> InvalidState.
+        ComputeTurnRequest inPlace = makeBaseReq(&seg, 1u);
+        inPlace.candidateStateBuffer = baseState;
+        NOVA_CHECK(ctx, session.PreflightSegmentedFrame(inPlace).code == ErrorCode::InvalidState);
+
+        // Segment candidateStateBuffer invalid / stale / baseline / mismatched.
+        ComputeSubmissionSegment badSeg = seg;
+        badSeg.candidateStateBuffer = BufferHandle{};
+        NOVA_CHECK(ctx, session.PreflightSegmentedFrame(makeBaseReq(&badSeg, 1u)).code == ErrorCode::InvalidHandle);
+
+        badSeg = seg;
+        badSeg.candidateStateBuffer = MakeHandle<BufferTag>(8u, 401u, 1u);
+        NOVA_CHECK(ctx, session.PreflightSegmentedFrame(makeBaseReq(&badSeg, 1u)).code == ErrorCode::CrossContext);
+
+        badSeg = seg;
+        badSeg.candidateStateBuffer = baseState;
+        NOVA_CHECK(ctx, session.PreflightSegmentedFrame(makeBaseReq(&badSeg, 1u)).code == ErrorCode::InvalidState);
+
+        badSeg = seg;
+        badSeg.candidateStateBuffer = otherCand;
+        NOVA_CHECK(ctx, session.PreflightSegmentedFrame(makeBaseReq(&badSeg, 1u)).code == ErrorCode::InvalidArgument);
+    }
+
+    // 3. Completion summary segment bounds, alignment, usage, registration, and duplicate summary checks.
+    {
+        ComputeSubmissionSegment sumSeg{};
+        sumSeg.commandBuffer = &cb.Value();
+        sumSeg.hasCompletionSummary = true;
+        sumSeg.deviceSummaryBuffer = devSumBuf;
+        sumSeg.deviceSummaryOffset = 0u;
+        sumSeg.hostStagingBuffer = hostSumBuf;
+        sumSeg.hostStagingOffset = 0u;
+        NOVA_CHECK(ctx, session.PreflightSegmentedFrame(makeBaseReq(&sumSeg, 1u)).ok);
+
+        // Duplicate summary segments in one turn -> InvalidArgument at segment 1.
+        ComputeSubmissionSegment dupSum[2] = {sumSeg, sumSeg};
+        const ComputeSegmentedPreflightResult preDup = session.PreflightSegmentedFrame(makeBaseReq(dupSum, 2u));
+        NOVA_CHECK(ctx, !preDup.ok && preDup.code == ErrorCode::InvalidArgument && preDup.failedSegmentIndex == 1u);
+
+        // Stale epoch on summary buffer -> CrossContext.
+        ComputeSubmissionSegment badSum = sumSeg;
+        badSum.hostStagingBuffer = MakeHandle<BufferTag>(4u, 406u, 1u);
+        NOVA_CHECK(ctx, session.PreflightSegmentedFrame(makeBaseReq(&badSum, 1u)).code == ErrorCode::CrossContext);
+
+        // Misaligned deviceSummaryOffset / hostStagingOffset -> InvalidAlignment.
+        badSum = sumSeg;
+        badSum.deviceSummaryOffset = 2u;
+        NOVA_CHECK(ctx, session.PreflightSegmentedFrame(makeBaseReq(&badSum, 1u)).code == ErrorCode::InvalidAlignment);
+        badSum = sumSeg;
+        badSum.hostStagingOffset = 6u;
+        NOVA_CHECK(ctx, session.PreflightSegmentedFrame(makeBaseReq(&badSum, 1u)).code == ErrorCode::InvalidAlignment);
+
+        // Unregistered summary buffer -> NotFound.
+        badSum = sumSeg;
+        badSum.hostStagingBuffer = MakeHandle<BufferTag>(1u, 999u, 1u);
+        NOVA_CHECK(ctx, session.PreflightSegmentedFrame(makeBaseReq(&badSum, 1u)).code == ErrorCode::NotFound);
+
+        // Missing MapRead on hostStagingBuffer -> InvalidState.
+        ComputeBufferResourceSpec noMapSpecs[4] = {specs[0], specs[1], specs[2], specs[3]};
+        noMapSpecs[3].desc.usage = BufferUsage::Storage | BufferUsage::CopyDst;
+        ComputeTurnRequest noMapReq = makeBaseReq(&sumSeg, 1u);
+        noMapReq.buffers = Span<const ComputeBufferResourceSpec>(noMapSpecs, 4u);
+        NOVA_CHECK(ctx, session.PreflightSegmentedFrame(noMapReq).code == ErrorCode::InvalidState);
+
+        // Summary offset + 64 exceeds buffer size (200 + 64 = 264 > 256) and u64 overflow wrap-around -> OutOfCapacity.
+        badSum = sumSeg;
+        badSum.hostStagingOffset = 200u;
+        NOVA_CHECK(ctx, session.PreflightSegmentedFrame(makeBaseReq(&badSum, 1u)).code == ErrorCode::OutOfCapacity);
+
+        badSum = sumSeg;
+        badSum.deviceSummaryOffset = UINT64_MAX - 15u; // 4-byte aligned, wraps on +64!
+        NOVA_CHECK(ctx, session.PreflightSegmentedFrame(makeBaseReq(&badSum, 1u)).code == ErrorCode::OutOfCapacity);
+    }
+
+    // 4. Stale-epoch submission token rejected without publishing candidate page or advancing cursor.
+    {
+        ComputeSubmissionSegment sumSeg{};
+        sumSeg.commandBuffer = &cb.Value();
+        sumSeg.writesCandidatePage = true;
+        sumSeg.candidateStateBuffer = candState;
+        sumSeg.hasCompletionSummary = true;
+        sumSeg.deviceSummaryBuffer = devSumBuf;
+        sumSeg.hostStagingBuffer = hostSumBuf;
+
+        auto staleTokenSubmit = [](u32, const ComputeSubmissionSegment&, void*) noexcept -> Result<SubmissionToken> {
+            return Result<SubmissionToken>::Success(SubmissionToken{50u, /*staleEpoch=*/99u});
+        };
+        const ComputeSegmentedSubmitResult badTokRes =
+                session.SubmitSegmentedFrame(makeBaseReq(&sumSeg, 1u), staleTokenSubmit, nullptr);
+        NOVA_CHECK(ctx, !badTokRes.ok && !badTokRes.published && badTokRes.error.code == ErrorCode::CrossContext);
+        NOVA_CHECK(ctx, session.CommittedStateBuffer() == baseState && session.CommittedInputCursor() == 10u);
+        NOVA_CHECK(ctx, session.PendingSummaryCount() == 0u);
+
+        // Valid submit publishes candidate page and queues 1 pending summary.
+        auto okTokenSubmit = [](u32, const ComputeSubmissionSegment&, void*) noexcept -> Result<SubmissionToken> {
+            return Result<SubmissionToken>::Success(SubmissionToken{55u, 1u});
+        };
+        const ComputeSegmentedSubmitResult okRes =
+                session.SubmitSegmentedFrame(makeBaseReq(&sumSeg, 1u), okTokenSubmit, nullptr);
+        NOVA_CHECK(ctx, okRes.ok && okRes.published && session.PendingSummaryCount() == 1u);
+
+        // 5. OnFenceCompleted payload bounds & malformed-field atomic rejections.
+        u8 shortBuf[32]{};
+        NOVA_CHECK(ctx, session.OnFenceCompleted(55u, 1u, Span<const u8>(shortBuf, sizeof(shortBuf))).Code() ==
+                                ErrorCode::OutOfCapacity);
+        NOVA_CHECK(ctx, session.PendingSummaryCount() == 1u && session.CompletedFenceValue() == 0u);
+
+        ComputeCompletionPayload badPayload{};
+        badPayload.magic = kComputeCompletionMagic;
+        badPayload.substepStart = 10u;
+        badPayload.substepEnd = 12u;
+        u8 staging[sizeof(ComputeCompletionPayload)]{};
+
+        // drainLatched > 1 rejected.
+        badPayload.drainLatched = 2u;
+        memcpy(staging, &badPayload, sizeof(badPayload));
+        NOVA_CHECK(ctx, session.OnFenceCompleted(55u, 1u, Span<const u8>(staging, sizeof(staging))).Code() ==
+                                ErrorCode::IncompatibleContent);
+        NOVA_CHECK(ctx, session.PendingSummaryCount() == 1u && !session.DrainNotificationDelivered());
+
+        // substepEnd < substepStart rejected.
+        badPayload.drainLatched = 1u;
+        badPayload.substepStart = 12u;
+        badPayload.substepEnd = 11u;
+        memcpy(staging, &badPayload, sizeof(badPayload));
+        NOVA_CHECK(ctx, session.OnFenceCompleted(55u, 1u, Span<const u8>(staging, sizeof(staging))).Code() ==
+                                ErrorCode::IncompatibleContent);
+
+        // Non-zero reserved word rejected.
+        badPayload.substepStart = 10u;
+        badPayload.substepEnd = 12u;
+        badPayload.reserved[2] = 0x1u;
+        memcpy(staging, &badPayload, sizeof(badPayload));
+        NOVA_CHECK(ctx, session.OnFenceCompleted(55u, 1u, Span<const u8>(staging, sizeof(staging))).Code() ==
+                                ErrorCode::IncompatibleContent);
+
+        // callbackEpoch == 0 rejected.
+        badPayload.reserved[2] = 0u;
+        memcpy(staging, &badPayload, sizeof(badPayload));
+        NOVA_CHECK(ctx, session.OnFenceCompleted(55u, 0u, Span<const u8>(staging, sizeof(staging))).Code() ==
+                                ErrorCode::CrossContext);
+
+        // Valid payload succeeds cleanly after all rejections!
+        const Result<u32> okComp = session.OnFenceCompleted(55u, 1u, Span<const u8>(staging, sizeof(staging)));
+        NOVA_CHECK(ctx, okComp.IsOk() && okComp.Value() == 1u && session.PendingSummaryCount() == 0u);
+        NOVA_CHECK(ctx, session.CompletedFenceValue() == 55u && session.DrainNotificationDelivered());
+    }
+
+    // 6. HandleDeviceLost switching to non-compute backend fails subsequent baseline & preflight closed.
+    {
+        session.HandleDeviceLost(2u, webCaps);
+        NOVA_CHECK(ctx, session.DeviceEpoch() == 2u && !session.HasCommittedBaseline());
+        NOVA_CHECK(ctx, session.SetCommittedBaseline(MakeHandle<BufferTag>(2u, 400u, 1u), 1u, 1u).Code() ==
+                                ErrorCode::UnsupportedPlatform);
+        ComputeSubmissionSegment seg{};
+        seg.commandBuffer = &cb.Value();
+        NOVA_CHECK(ctx, session.PreflightSegmentedFrame(makeBaseReq(&seg, 1u)).code == ErrorCode::UnsupportedPlatform);
+    }
+    }
+
+    NOVA_CHECK(ctx, alloc.ActiveBlocks() == 0u && alloc.ActiveBytes() == 0u);
+}
+
 } // namespace
 
 int main() {
@@ -1692,6 +2629,12 @@ int main() {
     RunCase(ctx, "P18.FailureVectorLastSegmentSubmitAndAsyncSummary",
             CaseFailureVectorLastSegmentSubmitAndAsyncSummary);
     RunCase(ctx, "P18.VerifierAuditRegressions", CaseVerifierAuditRegressions);
+    RunCase(ctx, "P18.Round6ReflectionOverflowAndNonComputeFailClosed",
+            CaseRound6ReflectionOverflowAndNonComputeFailClosed);
+    RunCase(ctx, "P18.Round6ProtocolOverflowDisjointWriteAndSelfCopy",
+            CaseRound6ProtocolOverflowDisjointWriteAndSelfCopy);
+    RunCase(ctx, "P18.Round6DispatchSessionNonComputeStaleEpochAndSummaryBounds",
+            CaseRound6DispatchSessionNonComputeStaleEpochAndSummaryBounds);
 
     printf("P18 summary cases=%llu checks=%llu failures=%llu failed_cases=%llu\n",
            static_cast<unsigned long long>(ctx.cases), static_cast<unsigned long long>(ctx.checks),
