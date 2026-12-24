@@ -55,8 +55,44 @@ int main() {
         a.advancePx != b.advancePx) return 5;
     const int clusterWidth = a.advancePx;
     if (!Render(host, "👨‍💻", false, a)) return 6;
+    const int emojiWidth = a.advancePx;
+
+    // CORE-42 / CORE-43: Zero-width Word Joiner & BiDi controls must return zero-width whitespace cleanly.
+    const uint32_t zwControls[] = {0x2060u, 0x061Cu, 0x200Eu, 0x200Fu, 0x2066u, 0x2067u, 0x2068u, 0x2069u};
+    for (uint32_t cp : zwControls) {
+        GlyphRasterizeRequest zreq{};
+        zreq.family = "NovaCJK";
+        zreq.pixelSize = 32;
+        zreq.codepoint = cp;
+        RasterizedGlyphInfo zinfo{};
+        if (!host.RasterizeGlyph(zreq, {pixels, sizeof(pixels)}, zinfo) || !zinfo.found || zinfo.hostFailed ||
+            !zinfo.isWhitespace || zinfo.advancePx != 0) {
+            return 10;
+        }
+    }
+    // CORE-42: No-break glue spaces (U+202F NNBSP, U+2007 Figure Space) must rasterize as whitespace, not tofu.
+    const uint32_t glueSpaces[] = {0x202Fu, 0x2007u};
+    for (uint32_t cp : glueSpaces) {
+        GlyphRasterizeRequest sreq{};
+        sreq.family = "NovaCJK";
+        sreq.pixelSize = 32;
+        sreq.codepoint = cp;
+        RasterizedGlyphInfo sinfo{};
+        if (!host.RasterizeGlyph(sreq, {pixels, sizeof(pixels)}, sinfo) || !sinfo.found || sinfo.hostFailed ||
+            !sinfo.isWhitespace || sinfo.advancePx <= 0) {
+            return 11;
+        }
+    }
+    // CORE-42 / CORE-43: Arabic-Indic mixed run, LRI/PDI isolated run, and NBSP/NNBSP/WJ glue runs.
+    if (!Render(host, "سعر ١٢٣ ABC", true, a) || !Render(host, "سعر ١٢٣ ABC", false, b)) return 12;
+    if (!Render(host, "سعر \u2066Nova 2026\u2069 شلوم", true, a)) return 13;
+    if (!Render(host, "100\u00A0km", false, a) || !Render(host, "100\u202F%", false, b) ||
+        !Render(host, "你\u2060好", false, b)) {
+        return 14;
+    }
+
     EM_ASM({
         document.body.textContent += "NOVA_CANVAS_PASS rtl=" + $0 + " cluster=" + $1 + " emoji=" + $2;
-    }, rtlWidth, clusterWidth, a.advancePx);
+    }, rtlWidth, clusterWidth, emojiWidth);
     return 0;
 }

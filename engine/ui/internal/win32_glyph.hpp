@@ -7,7 +7,11 @@ namespace nova::ui {
 enum class TextReadingDirection : uint8_t {
     LeftToRight = 0,
     RightToLeft = 1,
+    Auto = 2,
 };
+
+[[nodiscard]] TextReadingDirection ResolveWin32ParagraphDirection(
+    StringView utf8, TextReadingDirection requested = TextReadingDirection::Auto) noexcept;
 
 enum class TextLayoutStatus : uint8_t {
     Ok = 0,
@@ -184,6 +188,7 @@ struct TextLayoutMetrics {
     uint32_t glyphCount = 0;
     TextReadingDirection readingDirection = TextReadingDirection::LeftToRight;
     ColorGlyphReport colorReport{};
+    bool certifiedShaping = false;
 };
 
 class Win32GlyphRasterizer;
@@ -214,6 +219,7 @@ public:
                                               uint32_t& outVisualIndex) const noexcept;
     [[nodiscard]] bool VisualToLogicalCluster(uint32_t visualClusterIndex,
                                               uint32_t& outLogicalIndex) const noexcept;
+    [[nodiscard]] uint32_t ClampUtf8ToClusterBoundary(uint32_t byteOffset, bool roundUp = false) const noexcept;
 
     // Buffer-retry queries: return InsufficientBuffer and set outCount = required without writing partial data.
     [[nodiscard]] TextLayoutStatus CopyClusters(Span<TextClusterInfo> outClusters,

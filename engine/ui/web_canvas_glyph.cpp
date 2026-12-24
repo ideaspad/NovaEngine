@@ -13,6 +13,11 @@ namespace nova::ui {
 
 namespace {
 
+[[nodiscard]] constexpr bool IsWebZeroWidthControl(uint32_t cp) noexcept {
+    return cp == 0x061Cu || cp == 0x200Eu || cp == 0x200Fu || cp == 0x2060u ||
+           (cp >= 0x202Au && cp <= 0x202Eu) || (cp >= 0x2066u && cp <= 0x2069u);
+}
+
 [[nodiscard]] uint16_t ClampWebPixelSize(uint16_t sizePx) noexcept {
     if (sizePx < 8u) {
         return 8u;
@@ -178,7 +183,7 @@ EM_JS(int, NovaWebCanvasRasterizeGlyphJs,
        uint8_t* outPixels, int outCapacity, int32_t* outMetrics, const char* runPtr, int runLen, int rtl, int spacingPx), {
 try{if(codepoint===0||codepoint>0x10FFFF||(codepoint>=0xD800&&codepoint<=0xDFFF))return 0;
 var mb=outMetrics>>2;
-if(codepoint===10||codepoint===13||codepoint===0x200B||codepoint===0x200C||codepoint===0x200D||codepoint===0xFEFF){
+if(codepoint===10||codepoint===13||codepoint===0x061C||codepoint===0x200B||codepoint===0x200C||codepoint===0x200D||codepoint===0x200E||codepoint===0x200F||(codepoint>=0x202A&&codepoint<=0x202E)||codepoint===0x2060||(codepoint>=0x2066&&codepoint<=0x2069)||codepoint===0xFEFF){
 HEAP32[mb]=0;HEAP32[mb+1]=0;HEAP32[mb+2]=0;HEAP32[mb+3]=0;HEAP32[mb+4]=0;return 2;}
 var g=typeof globalThis!=="undefined"?globalThis:self,st=g.__novaWebCanvasGlyphState;if(!st||!st.ctx)return -1;
 var cx=st.ctx,fs=st.fnt(familyPtr,familyLen,scaledPx,weight,style);
@@ -191,12 +196,12 @@ return cx.letterSpacing===spacingPx+"px";}
 if(!applySpacing())return -1;
 cx.direction=rtl?"rtl":"ltr";
 var ch=runLen?st.dec(runPtr,runLen):String.fromCodePoint(codepoint),m=cx.measureText(ch),adv=Math.max(1,Math.round(m.width||0));
-if(codepoint===32||codepoint===0x3000||codepoint===160||codepoint===9){
+if(codepoint===32||codepoint===0x3000||codepoint===160||codepoint===0x2007||codepoint===0x202F||codepoint===9){
 HEAP32[mb]=adv;HEAP32[mb+1]=0;HEAP32[mb+2]=0;HEAP32[mb+3]=0;HEAP32[mb+4]=0;return 2;}
 if(runLen){
 var blank=true;
 for(var j=0;j<ch.length;++j){var u=ch.charCodeAt(j);
-if(u!==9&&u!==32&&u!==160&&u!==0x3000&&u!==0xfeff&&!(u>=0x2000&&u<=0x200f)&&
+if(u!==9&&u!==32&&u!==160&&u!==0x061c&&u!==0x2060&&u!==0x3000&&u!==0xfeff&&!(u>=0x2000&&u<=0x200f)&&
 !(u>=0x202a&&u<=0x202f)&&!(u>=0x2066&&u<=0x2069)){blank=false;break;}}
 if(blank){HEAP32[mb]=Math.round(m.width||0);return 2;}
 if(spacingPx&&!(Math.round(m.width)>0))return -1;}
@@ -330,8 +335,8 @@ bool WebCanvasHostRasterizeCallback(void* userData, const GlyphRasterizeRequest&
         return false;
     }
 
-    // Handle zero-width control/whitespace codepoints directly without any EM_JS call.
-    if (IsZeroWidthWhitespace(cp)) {
+    // Handle zero-width control/whitespace/BiDi/WordJoiner codepoints directly without any EM_JS call.
+    if (request.runUtf8.IsEmpty() && (IsZeroWidthWhitespace(cp) || IsWebZeroWidthControl(cp))) {
         outInfo.advancePx = 0;
         outInfo.bitmapWidth = 0;
         outInfo.bitmapHeight = 0;
@@ -542,17 +547,21 @@ var seg=endByte>prevByte?st.dec(linePtr+prevByte,endByte-prevByte):"";
 u16Pos+=seg.length;u16Ends[i]=u16Pos;prevByte=endByte;}
 // Prefer browser TextMetrics.getSelectionRects when actually exposed by the host.
 if(fullMetrics&&typeof fullMetrics.getSelectionRects==="function"){
-var usedNative=true,prevU16=0;
+var usedNative=true,prevU16=0,lastX=rtl?totalW:0;
+function isZwCtrl(s){if(!s.length)return true;for(var i=0;i<s.length;++i){var u=s.charCodeAt(i);
+if(u!==0x061c&&u!==0x2060&&u!==0xfeff&&!(u>=0x200b&&u<=0x200f)&&!(u>=0x202a&&u<=0x202e)&&!(u>=0x2066&&u<=0x2069))return false;}return true;}
 for(var k=0;k<clusterCount;++k){
 var curU16=u16Ends[k];
+var segText=curU16>prevU16?fullStr.slice(prevU16,curU16):"";
+if(isZwCtrl(segText)){HEAPF32[lb+k]=lastX;HEAPF32[tb+k]=lastX;prevU16=curU16;continue;}
 var rects=curU16>prevU16?fullMetrics.getSelectionRects(prevU16,curU16):null;
 if(!rects||rects.length===0){usedNative=false;break;}
 var minX=rects[0].x,maxX=rects[0].x+rects[0].width;
 for(var r=1;r<rects.length;++r){
 var rx0=rects[r].x,rx1=rects[r].x+rects[r].width;
 if(rx0<minX)minX=rx0;if(rx1>maxX)maxX=rx1;}
-if(rtl){HEAPF32[lb+k]=maxX;HEAPF32[tb+k]=minX;}
-else{HEAPF32[lb+k]=minX;HEAPF32[tb+k]=maxX;}
+if(rtl){HEAPF32[lb+k]=maxX;HEAPF32[tb+k]=minX;lastX=minX;}
+else{HEAPF32[lb+k]=minX;HEAPF32[tb+k]=maxX;lastX=maxX;}
 prevU16=curU16;}
 if(usedNative)return 2;}
 // Clean fallback when TextMetrics cluster/selection APIs are absent: measure cumulative

@@ -15,6 +15,76 @@ namespace {
 
 constexpr size_t kMaxLayoutUtf8Bytes = 65536u;
 
+[[nodiscard]] constexpr bool IsWin32ZeroWidthControl(uint32_t cp) noexcept {
+    return cp == 0x061Cu || cp == 0x200Eu || cp == 0x200Fu || cp == 0x2060u ||
+           (cp >= 0x202Au && cp <= 0x202Eu) || (cp >= 0x2066u && cp <= 0x2069u);
+}
+
+[[nodiscard]] constexpr bool IsWin32CombiningMark(uint32_t cp) noexcept {
+    if (cp >= 0x0300u && cp <= 0x036Fu) return true;
+    if (cp >= 0x0483u && cp <= 0x0489u) return true;
+    if (cp >= 0x0591u && cp <= 0x05BDu) return true;
+    if (cp == 0x05BFu || cp == 0x05C1u || cp == 0x05C2u || cp == 0x05C4u || cp == 0x05C5u || cp == 0x05C7u) {
+        return true;
+    }
+    if (cp >= 0x0610u && cp <= 0x061Au) return true;
+    if (cp >= 0x064Bu && cp <= 0x065Fu) return true;
+    if (cp == 0x0670u) return true;
+    if (cp >= 0x06D6u && cp <= 0x06EDu && cp != 0x06DDu && cp != 0x06DEu && cp != 0x06E5u && cp != 0x06E6u &&
+        cp != 0x06E9u) {
+        return true;
+    }
+    if ((cp >= 0x0900u && cp <= 0x0903u) || (cp >= 0x093Au && cp <= 0x094Fu) ||
+        (cp >= 0x0951u && cp <= 0x0957u) || cp == 0x0962u || cp == 0x0963u) {
+        return true;
+    }
+    if (cp == 0x09CDu || cp == 0x0ACDu || cp == 0x0B4Du || cp == 0x0C4Du || cp == 0x0D4Du) return true;
+    if (cp == 0x0E31u || (cp >= 0x0E34u && cp <= 0x0E3Au) || (cp >= 0x0E47u && cp <= 0x0E4Eu)) return true;
+    if ((cp >= 0x1AB0u && cp <= 0x1AFFu) || (cp >= 0x1DC0u && cp <= 0x1DFFu) ||
+        (cp >= 0x20D0u && cp <= 0x20FFu) || cp == 0x3099u || cp == 0x309Au ||
+        (cp >= 0xFE20u && cp <= 0xFE2Fu)) {
+        return true;
+    }
+    return false;
+}
+
+[[nodiscard]] constexpr bool IsWin32StrongRtl(uint32_t cp) noexcept {
+    if (cp == 0x200Fu || cp == 0x061Cu) return true;
+    if (IsWin32CombiningMark(cp)) return false;
+    if ((cp >= 0x0660u && cp <= 0x0669u) || (cp >= 0x06F0u && cp <= 0x06F9u) ||
+        cp == 0x060Cu || cp == 0x066Au || cp == 0x066Bu || cp == 0x066Cu ||
+        (cp >= 0x0600u && cp <= 0x0605u)) {
+        return false;
+    }
+    if ((cp >= 0x0590u && cp <= 0x05FFu) || (cp >= 0xFB1Du && cp <= 0xFB4Fu)) return true;
+    if ((cp >= 0x0600u && cp <= 0x06FFu) || (cp >= 0x0700u && cp <= 0x07BFu) ||
+        (cp >= 0x08A0u && cp <= 0x08FFu) || (cp >= 0xFB50u && cp <= 0xFDFFu) ||
+        (cp >= 0xFE70u && cp <= 0xFEFEu) || (cp >= 0x10800u && cp <= 0x10FFFu) ||
+        (cp >= 0x1E800u && cp <= 0x1EEFFu)) {
+        return true;
+    }
+    return false;
+}
+
+[[nodiscard]] constexpr bool IsWin32StrongLtr(uint32_t cp) noexcept {
+    if (cp == 0x200Eu) return true;
+    if (IsWin32CombiningMark(cp)) return false;
+    if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') ||
+        (cp >= 0x00C0u && cp <= 0x024Fu) || (cp >= 0x1E00u && cp <= 0x1EFFu)) {
+        return true;
+    }
+    if ((cp >= 0x0370u && cp <= 0x058Fu) || (cp >= 0x0900u && cp <= 0x1DFFu)) {
+        return true;
+    }
+    if ((cp >= 0x3040u && cp <= 0x30FFu) || (cp >= 0x3100u && cp <= 0x31FFu) ||
+        (cp >= 0x3400u && cp <= 0x4DBFu) || (cp >= 0x4E00u && cp <= 0x9FFFu) ||
+        (cp >= 0xAC00u && cp <= 0xD7AFu) || (cp >= 0xF900u && cp <= 0xFAFFu) ||
+        (cp >= 0x20000u && cp <= 0x2FA1Fu)) {
+        return true;
+    }
+    return false;
+}
+
 template <typename T>
 struct ScopedCom {
     T* value = nullptr;
@@ -604,7 +674,7 @@ bool DrawRun(IDWriteFactory* factory, IDWriteFontCollection* fonts, const GlyphR
         // direction mark. These have layout metrics without a bitmap.
         for (int i = 0; i < n; ++i) {
             const auto cp = text[i];
-            if (cp != 9 && cp != 32 && cp != 160 && cp != 0x3000 && cp != 0xfeff &&
+            if (cp != 9 && cp != 32 && cp != 160 && cp != 0x061c && cp != 0x2060 && cp != 0x3000 && cp != 0xfeff &&
                 !(cp >= 0x2000 && cp <= 0x200f) && !(cp >= 0x202a && cp <= 0x202f) &&
                 !(cp >= 0x2066 && cp <= 0x2069)) return false;
         }
@@ -820,19 +890,60 @@ public:
     if (a.lineIndex != b.lineIndex) {
         return a.lineIndex < b.lineIndex;
     }
+    // Keep newline clusters at the visual end of their line (even on RTL lines where newline X sits at left).
+    if (a.isNewline != b.isNewline) {
+        return !a.isNewline;
+    }
     const float aLeft = a.leadingX < a.trailingX ? a.leadingX : a.trailingX;
     const float bLeft = b.leadingX < b.trailingX ? b.leadingX : b.trailingX;
     if (fabsf(aLeft - bLeft) > 1e-4f) {
         return aLeft < bLeft;
     }
-    // Keep newline clusters at the visual end of their line.
-    if (a.isNewline != b.isNewline) {
-        return !a.isNewline;
-    }
     return a.logicalIndex < b.logicalIndex;
 }
 
 } // namespace
+
+TextReadingDirection ResolveWin32ParagraphDirection(StringView utf8, TextReadingDirection requested) noexcept {
+    if (requested == TextReadingDirection::LeftToRight || requested == TextReadingDirection::RightToLeft) {
+        return requested;
+    }
+    if (utf8.IsEmpty() || utf8.Data() == nullptr) {
+        return TextReadingDirection::LeftToRight;
+    }
+    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(utf8.Data());
+    const size_t len = utf8.Size();
+    size_t pos = 0u;
+    uint32_t isolateDepth = 0u;
+    while (pos < len) {
+        const Utf8Decoded dec = DecodeUtf8(bytes, len, pos);
+        if (dec.error != Utf8Error::Ok) {
+            return TextReadingDirection::LeftToRight;
+        }
+        pos += dec.byteLength;
+        const uint32_t cp = dec.codePoint;
+        if (cp == 0x2066u || cp == 0x2067u || cp == 0x2068u) {
+            ++isolateDepth;
+            continue;
+        }
+        if (cp == 0x2069u) {
+            if (isolateDepth > 0u) {
+                --isolateDepth;
+            }
+            continue;
+        }
+        if (isolateDepth != 0u) {
+            continue;
+        }
+        if (IsWin32StrongLtr(cp)) {
+            return TextReadingDirection::LeftToRight;
+        }
+        if (IsWin32StrongRtl(cp)) {
+            return TextReadingDirection::RightToLeft;
+        }
+    }
+    return TextReadingDirection::LeftToRight;
+}
 
 // --- Win32TextLayout ---
 
@@ -920,6 +1031,33 @@ bool Win32TextLayout::VisualToLogicalCluster(uint32_t visualClusterIndex, uint32
     }
     outLogicalIndex = m_visualToLogical.Data()[visualClusterIndex];
     return true;
+}
+
+uint32_t Win32TextLayout::ClampUtf8ToClusterBoundary(uint32_t byteOffset, bool roundUp) const noexcept {
+    if (byteOffset == 0u || m_clusters.IsEmpty()) {
+        return 0u;
+    }
+    if (byteOffset >= m_metrics.utf8Length) {
+        return m_metrics.utf8Length;
+    }
+    size_t low = 0u;
+    size_t high = m_clusters.Size();
+    while (low < high) {
+        const size_t mid = low + (high - low) / 2u;
+        const TextClusterInfo& cl = m_clusters.Data()[mid];
+        const uint32_t clEnd = cl.utf8ByteStart + cl.utf8ByteLength;
+        if (byteOffset < cl.utf8ByteStart) {
+            high = mid;
+        } else if (byteOffset >= clEnd) {
+            low = mid + 1u;
+        } else {
+            if (byteOffset == cl.utf8ByteStart) {
+                return cl.utf8ByteStart;
+            }
+            return roundUp ? clEnd : cl.utf8ByteStart;
+        }
+    }
+    return m_metrics.utf8Length;
 }
 
 TextLayoutStatus Win32TextLayout::CopyClusters(Span<TextClusterInfo> outClusters, uint32_t& outCount) const noexcept {
@@ -1251,7 +1389,7 @@ bool Win32GlyphRasterizer::RasterizeGlyph(const GlyphRasterizeRequest& request, 
     }
     uint16_t glyph = 0;
     bool failed = false;
-    const bool zero = IsZeroWidthWhitespace(cp);
+    const bool zero = IsZeroWidthWhitespace(cp) || IsWin32ZeroWidthControl(cp);
     const Face* found = Resolve(request.family, request.weight, request.style, zero || cp == 9u ? 32u : cp,
                                 glyph, failed);
     if (!found) {
@@ -1269,7 +1407,8 @@ bool Win32GlyphRasterizer::RasterizeGlyph(const GlyphRasterizeRequest& request, 
     const float size = request.pixelSize * request.scale;
     const float advance = size * static_cast<float>(gm.advanceWidth) / fm.designUnitsPerEm;
     info.advancePx = zero ? 0 : static_cast<int32_t>(advance * (cp == 9u ? 4.0f : 1.0f) + 0.5f);
-    if (zero || cp == 9u || cp == 32u || cp == 0xa0u || cp == 0x3000u || (cp >= 0x2000u && cp <= 0x200au)) {
+    if (zero || cp == 9u || cp == 32u || cp == 0xa0u || cp == 0x202fu || cp == 0x3000u ||
+        (cp >= 0x2000u && cp <= 0x200au)) {
         info.isWhitespace = true;
         info.found = true;
         return true;
@@ -1484,7 +1623,9 @@ TextLayoutStatus Win32GlyphRasterizer::CreateTextLayout(AllocatorContext allocat
     auto* fonts = static_cast<IDWriteFontCollection*>(m_collection);
     ScopedCom<IDWriteTextFormat> format;
     uint32_t actualFontId = 1u;
-    const bool rtl = (request.readingDirection == TextReadingDirection::RightToLeft);
+    const TextReadingDirection resolvedDir =
+        ResolveWin32ParagraphDirection(request.textUtf8, request.readingDirection);
+    const bool rtl = (resolvedDir == TextReadingDirection::RightToLeft);
     if (!BuildTextFormat(factory, fonts, request.family, request.pixelSize, request.weight, request.style,
                          request.scale, rtl, request.wordWrap, format, actualFontId)) {
         return TextLayoutStatus::InvalidArgument;
@@ -1706,6 +1847,7 @@ TextLayoutStatus Win32GlyphRasterizer::CreateTextLayout(AllocatorContext allocat
                                            ? TextReadingDirection::RightToLeft
                                            : TextReadingDirection::LeftToRight;
     fresh.m_metrics.colorReport = colorReport;
+    fresh.m_metrics.certifiedShaping = false;
 
     // Transfer COM ownership only on complete success.
     fresh.m_layout = layout.value;

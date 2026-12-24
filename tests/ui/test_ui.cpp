@@ -2415,7 +2415,10 @@ void TestCore41GlyphRecovery() noexcept {
             CHECK(kUnit, ui->LoadFontFaceFromMemory(StringView("BadFont"), Span<const uint8_t>(badFont, sizeof(badFont)))
                              .IsErr());
             CHECK(kUnit, ui->GetPrimaryFontVersion(20) == fontVerBeforeCorrupt);
-            const uint8_t validSfnt[16] = {0x00u, 0x01u, 0x00u, 0x00u, 0u, 1u, 0u, 16u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+            const uint8_t validSfnt[28] = {
+                0x00u, 0x01u, 0x00u, 0x00u, 0u, 1u, 0u, 16u, 0u, 0u, 0u, 0u,
+                'h', 'e', 'a', 'd', 0u, 0u, 0u, 0u, 0u, 0u, 0u, 28u, 0u, 0u, 0u, 0u,
+            };
             CHECK(kUnit, ui->LoadFontFaceFromMemory(StringView("ValidSfnt"),
                                                     Span<const uint8_t>(validSfnt, sizeof(validSfnt)))
                              .IsOk());
@@ -2433,12 +2436,330 @@ void TestCore41GlyphRecovery() noexcept {
     }
 }
 
+// ---- CORE-42 + CORE-43: UI Font Bridge UAX #29/#14/#9 Consumer Wiring & Honesty Regression ----
+void TestCore42And43UiUnicodeBidi() noexcept {
+    constexpr const char* kUnit = "CORE42-43-UI-UNICODE-BIDI";
+    const int failBefore = g_failures;
+
+    struct NoShapingFixedRasterizer final : IGlyphRasterizer {
+        [[nodiscard]] bool SupportsTextRuns() const noexcept override { return false; }
+        [[nodiscard]] bool SupportsColorGlyphs() const noexcept override { return false; }
+        [[nodiscard]] GlyphRasterizerBackend BackendKind() const noexcept override {
+            return GlyphRasterizerBackend::DesktopDeterministic;
+        }
+        [[nodiscard]] FontFaceMetrics QueryFaceMetrics(StringView, uint16_t pixelSize, uint16_t,
+                                                       float scale) const noexcept override {
+            FontFaceMetrics fm{};
+            fm.pixelSize = pixelSize;
+            fm.scale = scale;
+            fm.ascent = 16.0f;
+            fm.descent = 4.0f;
+            fm.lineSpacing = 20.0f;
+            fm.xHeight = 10.0f;
+            fm.actualFontId = 7u;
+            return fm;
+        }
+        [[nodiscard]] bool RasterizeGlyph(const GlyphRasterizeRequest& req, Span<uint8_t> pixels,
+                                          RasterizedGlyphInfo& info) noexcept override {
+            info = RasterizedGlyphInfo{};
+            info.actualFontId = 7u;
+            info.actualScale = 1.0f;
+            info.found = true;
+            const uint32_t cp = req.codepoint;
+            if (IsZeroWidthWhitespace(cp) || cp == 0x2060u || cp == 0x061Cu || cp == 0x200Eu || cp == 0x200Fu ||
+                (cp >= 0x202Au && cp <= 0x202Eu) || (cp >= 0x2066u && cp <= 0x2069u)) {
+                info.advancePx = 0;
+                info.isWhitespace = true;
+                return true;
+            }
+            info.advancePx = 10;
+            if (cp == ' ' || cp == '\t' || cp == 0x00A0u || cp == 0x2007u || cp == 0x202Fu || cp == 0x3000u) {
+                info.isWhitespace = true;
+                return true;
+            }
+            info.bitmapWidth = 8;
+            info.bitmapHeight = 8;
+            info.bearingX = 1;
+            info.bearingY = 8;
+            if (pixels.Size() >= 64u && pixels.Data() != nullptr) {
+                memset(pixels.Data(), 200, 64u);
+            }
+            return true;
+        }
+    };
+
+    HeapAllocator heap{};
+    const AllocatorContext alloc = heap.Context();
+    {
+        rhi::DeviceDesc desc{};
+        desc.backend = rhi::BackendType::Null;
+        auto devRes = rhi::NullDevice::Create(alloc, desc);
+        auto g2d = MakeUnique<render::Graphics2D>(alloc);
+        auto raster = MakeUnique<NoShapingFixedRasterizer>(alloc);
+        auto ui = MakeUnique<UiSystem>(alloc);
+        CHECK(kUnit, devRes.IsOk() && g2d && raster && ui);
+        if (devRes.IsErr() || !g2d || !raster || !ui) {
+            return;
+        }
+        CHECK(kUnit, g2d->Initialize(alloc, 64u, 256u, 512u).IsOk());
+
+        UiSystemConfig cfg{};
+        cfg.allocator = alloc;
+        cfg.device = devRes.Value().Get();
+        cfg.graphics2D = g2d.Get();
+        cfg.rasterizer = raster.Get();
+        CHECK(kUnit, ui->Initialize(cfg).IsOk());
+
+        // Honesty invariant on WebCanvas capability probe.
+        CHECK(kUnit, !ui->GetWebCanvasTextCapabilities().certifiedShaping);
+
+        auto query = [&](StringView text, UiTextDirection dir, float maxW, UiTextParagraphLayout& out) noexcept -> bool {
+            UiTextLayoutRequest req{};
+            req.family = StringView("NovaCJK");
+            req.pixelSize = 20;
+            req.scale = 1.0f;
+            req.maxWidthPx = maxW;
+            req.direction = dir;
+            const Result<void> r = ui->QueryParagraphLayout(text, req, alloc, out);
+            return r.IsOk() && !out.certifiedShaping;
+        };
+
+        // ---- 1. CORE-42 UAX #29 GB11 & GB9c cluster parity ----
+        struct ClusterExpect {
+            const char* text;
+            uint32_t expectedClusters;
+        };
+        const ClusterExpect clusterCases[] = {
+            {"\xF0\x9F\x87\xBA\xE2\x80\x8D\xF0\x9F\x98\x80", 2u},             // 🇺 + ZWJ + 😀 (RI+ZWJ must split)
+            {"\xF0\x9F\x98\x80\xE2\x80\x8D\xE2\x80\x8D\xF0\x9F\x98\x80", 2u}, // 😀 + ZWJ + ZWJ + 😀
+            {"\xF0\x9F\x8F\xBD\xE2\x80\x8D\xF0\x9F\x98\x80", 2u},             // 🏽 + ZWJ + 😀
+            {"\xF0\x9F\x91\xA8\xE2\x80\x8D\xF0\x9F\x91\xA9\xE2\x80\x8D\xF0\x9F\x91\xA7\xE2\x80\x8D\xF0\x9F\x91\xA6", 1u}, // 👨‍👩‍👧‍👦
+            {"\xF0\x9F\x91\xA9\xF0\x9F\x8F\xBD\xE2\x80\x8D\xE2\x9A\x95\xEF\xB8\x8F", 1u}, // 👩🏽‍⚕️
+            {"\xF0\x9F\x87\xBA\xF0\x9F\x87\xB8", 1u},                         // 🇺🇸
+            {"\xF0\x9F\x87\xBA\xF0\x9F\x87\xB8\xF0\x9F\x87\xAF\xF0\x9F\x87\xB5", 2u}, // 🇺🇸🇯🇵
+            {"\xE0\xA4\x95\xE0\xA5\x8D\xE0\xA4\xB7", 1u},                     // Devanagari क्ष (GB9c)
+            {"\xE0\xA4\x95\xE0\xA5\x8D\xE0\xA4\xA4\xE0\xA5\x8D\xE0\xA4\xB0", 1u}, // Devanagari क्त्र
+            {"\xE0\xA4\x95\xE0\xA4\xBC\xE0\xA5\x8D\xE0\xA4\xB6", 1u},         // Devanagari क़्श (Nukta+Virama)
+            {"\xE0\xA4\x95\xE0\xA5\x8D\xE2\x80\x8D\xE0\xA4\xB7", 1u},         // क + ् + ZWJ + ष
+            {"\xE0\xA6\x95\xE0\xA7\x8D\xE0\xA6\xB7", 1u},                     // Bengali ক্ষ (GB9c)
+            {"\xE0\xA4\x95\xE0\xA4\xA4", 2u},                                 // कत (no linker -> 2)
+        };
+        for (const ClusterExpect& tc : clusterCases) {
+            UiTextParagraphLayout lay{};
+            CHECK(kUnit, query(StringView(tc.text), UiTextDirection::Auto, 0.0f, lay));
+            CHECK(kUnit, !lay.hasUtf8Errors && !lay.certifiedShaping);
+            CHECK(kUnit, lay.clusters.Size() == tc.expectedClusters);
+        }
+
+        // Mid-cluster caret clamping on 25-byte ZWJ family emoji + 'Z'.
+        {
+            const char kFamZ[] =
+                "\xF0\x9F\x91\xA8\xE2\x80\x8D\xF0\x9F\x91\xA9\xE2\x80\x8D\xF0\x9F\x91\xA7\xE2\x80\x8D\xF0\x9F\x91\xA6Z";
+            UiTextParagraphLayout lay{};
+            CHECK(kUnit, query(StringView(kFamZ, sizeof(kFamZ) - 1u), UiTextDirection::Ltr, 0.0f, lay));
+            CHECK(kUnit, lay.clusters.Size() == 2u && lay.clusters.Data()[0].logicalEndByte == 25u);
+            for (uint32_t b = 1u; b < 25u; ++b) {
+                const auto caret = ui->QueryLayoutCaret(lay, b);
+                CHECK(kUnit, caret.IsOk() && caret.Value().byteOffset == 0u);
+            }
+        }
+
+        // ---- 2. CORE-42 UAX #14 LB11/LB12/LB12a no-break glue & Word Joiner in UI soft-wrap ----
+        {
+            // "Hello 100\u00A0km": 6 chars ("Hello ", 60px) + 6 chars ("100\u00A0km", 60px).
+            // At maxWidth=85px, MUST wrap after "Hello " and keep entire "100\u00A0km" intact on line 1!
+            UiTextParagraphLayout lay{};
+            CHECK(kUnit, query(StringView("Hello 100\xC2\xA0km"), UiTextDirection::Ltr, 85.0f, lay));
+            CHECK(kUnit, lay.lineCount == 2u && lay.clusters.Size() == 12u);
+            for (uint32_t i = 0u; i < 6u; ++i) {
+                CHECK(kUnit, lay.clusters.Data()[i].lineIndex == 0u);
+            }
+            for (uint32_t i = 6u; i < 12u; ++i) {
+                CHECK(kUnit, lay.clusters.Data()[i].lineIndex == 1u);
+            }
+        }
+        {
+            // "Hello 100\u202F%": NNBSP glue must keep "100\u202F%" intact on line 1.
+            UiTextParagraphLayout lay{};
+            CHECK(kUnit, query(StringView("Hello 100\xE2\x80\xAF%"), UiTextDirection::Ltr, 85.0f, lay));
+            CHECK(kUnit, lay.lineCount == 2u && lay.clusters.Size() == 11u);
+            for (uint32_t i = 6u; i < 11u; ++i) {
+                CHECK(kUnit, lay.clusters.Data()[i].lineIndex == 1u);
+            }
+        }
+        {
+            // "Hi non\u2011breaking": Non-breaking hyphen must keep "non\u2011breaking" intact on line 1.
+            UiTextParagraphLayout lay{};
+            CHECK(kUnit, query(StringView("Hi non\xE2\x80\x91" "breaking"), UiTextDirection::Ltr, 125.0f, lay));
+            CHECK(kUnit, lay.lineCount == 2u && lay.clusters.Size() == 15u);
+            for (uint32_t i = 3u; i < 15u; ++i) {
+                CHECK(kUnit, lay.clusters.Data()[i].lineIndex == 1u);
+            }
+        }
+        {
+            // "AB 你\u2060好": Word Joiner (0px) glues 你 and 好; at maxWidth=35px wraps after "AB ".
+            UiTextParagraphLayout lay{};
+            CHECK(kUnit, query(StringView("AB \xE4\xBD\xA0\xE2\x81\xA0\xE5\xA5\xBD"), UiTextDirection::Ltr, 35.0f, lay));
+            CHECK(kUnit, lay.lineCount == 2u && lay.clusters.Size() == 6u);
+            CHECK(kUnit, lay.clusters.Data()[3].lineIndex == 1u && lay.clusters.Data()[4].lineIndex == 1u &&
+                             lay.clusters.Data()[5].lineIndex == 1u);
+        }
+
+        // ---- 3. CORE-42 invalid UTF-8 graceful degradation + immediate recovery ----
+        {
+            const char kBad[] = "OK\xFF\xFE!";
+            UiTextParagraphLayout badLay{};
+            CHECK(kUnit, query(StringView(kBad, sizeof(kBad) - 1u), UiTextDirection::Auto, 0.0f, badLay));
+            CHECK(kUnit, badLay.hasUtf8Errors && !badLay.certifiedShaping);
+            UiTextParagraphLayout goodLay{};
+            CHECK(kUnit, query(StringView("Recovered"), UiTextDirection::Auto, 0.0f, goodLay));
+            CHECK(kUnit, !goodLay.hasUtf8Errors && !goodLay.certifiedShaping && goodLay.clusters.Size() == 9u);
+        }
+
+        // ---- 4. CORE-43 G-01: Auto direction excludes Arabic-Indic digits, combining marks, and LRI isolates ----
+        {
+            UiTextParagraphLayout lay1{};
+            CHECK(kUnit, query(StringView("\xD9\xA1\xD9\xA2 ABC \xD7\x90\xD7\x91\xD7\x92"), UiTextDirection::Auto, 0.0f, lay1));
+            CHECK(kUnit, lay1.resolvedDirection == UiTextDirection::Ltr && !lay1.certifiedShaping);
+
+            UiTextParagraphLayout lay2{};
+            CHECK(kUnit, query(StringView("\xD9\x8E ABC"), UiTextDirection::Auto, 0.0f, lay2));
+            CHECK(kUnit, lay2.resolvedDirection == UiTextDirection::Ltr && !lay2.certifiedShaping);
+
+            UiTextParagraphLayout lay3{};
+            CHECK(kUnit, query(StringView("\xE2\x81\xA6" "ABC\xE2\x81\xA9 \xD8\xB3\xD8\xB9\xD8\xB1"), UiTextDirection::Auto,
+                               0.0f, lay3));
+            CHECK(kUnit, lay3.resolvedDirection == UiTextDirection::Rtl && !lay3.certifiedShaping);
+
+            // "سعر ١٢٣": Arabic-Indic digits MUST remain LTR (even bidiLevel, minX(١) < minX(٢) < minX(٣)).
+            UiTextParagraphLayout lay4{};
+            CHECK(kUnit, query(StringView("\xD8\xB3\xD8\xB9\xD8\xB1 \xD9\xA1\xD9\xA2\xD9\xA3"), UiTextDirection::Auto,
+                               0.0f, lay4));
+            CHECK(kUnit, lay4.resolvedDirection == UiTextDirection::Rtl && lay4.clusters.Size() == 7u);
+            const UiTextClusterInfo& cSeen = lay4.clusters.Data()[0];
+            const UiTextClusterInfo& cRa = lay4.clusters.Data()[2];
+            const UiTextClusterInfo& d1 = lay4.clusters.Data()[4];
+            const UiTextClusterInfo& d2 = lay4.clusters.Data()[5];
+            const UiTextClusterInfo& d3 = lay4.clusters.Data()[6];
+            CHECK(kUnit, cSeen.isRtl && cSeen.leadingX > cRa.leadingX);
+            CHECK(kUnit, !d1.isRtl && !d2.isRtl && !d3.isRtl);
+            CHECK(kUnit, (d1.bidiLevel & 1u) == 0u && d1.bidiLevel == 2u);
+            CHECK(kUnit, d1.minX < d2.minX && d2.minX < d3.minX && d3.maxX < cRa.minX);
+        }
+
+        // ---- 5. CORE-43 G-02: "سعر 123 ABC" RTL visual ordering (ABC < 123 < سعر, separate runs) ----
+        {
+            UiTextParagraphLayout lay{};
+            CHECK(kUnit, query(StringView("\xD8\xB3\xD8\xB9\xD8\xB1 123 ABC"), UiTextDirection::Rtl, 0.0f, lay));
+            CHECK(kUnit, lay.resolvedDirection == UiTextDirection::Rtl && lay.clusters.Size() == 11u);
+            const UiTextClusterInfo& cSeen = lay.clusters.Data()[0];
+            const UiTextClusterInfo& cRa = lay.clusters.Data()[2];
+            const UiTextClusterInfo& c1 = lay.clusters.Data()[4];
+            const UiTextClusterInfo& c3 = lay.clusters.Data()[6];
+            const UiTextClusterInfo& cA = lay.clusters.Data()[8];
+            const UiTextClusterInfo& cC = lay.clusters.Data()[10];
+            CHECK(kUnit, cSeen.isRtl && cSeen.leadingX > cRa.leadingX);
+            CHECK(kUnit, !c1.isRtl && !c3.isRtl && c1.minX < c3.minX);
+            CHECK(kUnit, !cA.isRtl && !cC.isRtl && cA.minX < cC.minX);
+            CHECK(kUnit, cC.maxX < c1.minX && c3.maxX < cRa.minX);
+            CHECK(kUnit, lay.runs.Size() >= 4u);
+
+            // Cache hit preserves exact layout & certifiedShaping == false.
+            UiTextParagraphLayout cached{};
+            CHECK(kUnit, query(StringView("\xD8\xB3\xD8\xB9\xD8\xB1 123 ABC"), UiTextDirection::Rtl, 0.0f, cached));
+            CHECK(kUnit, cached.fromCache && !cached.certifiedShaping && cached.clusters.Size() == 11u);
+        }
+
+        // ---- 6. CORE-43 W4 CS glue ("سعر 1\u00A0000" & "سعر 1\u202F000") ----
+        {
+            const char* csCases[] = {
+                "\xD8\xB3\xD8\xB9\xD8\xB1 1\xC2\xA0" "000",
+                "\xD8\xB3\xD8\xB9\xD8\xB1 1\xE2\x80\xAF" "000",
+            };
+            for (const char* text : csCases) {
+                UiTextParagraphLayout lay{};
+                CHECK(kUnit, query(StringView(text), UiTextDirection::Rtl, 0.0f, lay));
+                CHECK(kUnit, lay.clusters.Size() == 9u);
+                for (uint32_t i = 4u; i < 9u; ++i) {
+                    CHECK(kUnit, !lay.clusters.Data()[i].isRtl && (lay.clusters.Data()[i].bidiLevel & 1u) == 0u);
+                    if (i > 4u) {
+                        CHECK(kUnit, lay.clusters.Data()[i - 1u].minX < lay.clusters.Data()[i].minX);
+                    }
+                }
+            }
+        }
+
+        // ---- 7. CORE-43 LRI/PDI isolates + hit-test + selection rects ----
+        {
+            const char kIso[] =
+                "\xD8\xB3\xD8\xB9\xD8\xB1 \xE2\x81\xA6Nova 2026\xE2\x81\xA9 \xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D";
+            UiTextParagraphLayout lay{};
+            CHECK(kUnit, query(StringView(kIso, sizeof(kIso) - 1u), UiTextDirection::Rtl, 0.0f, lay));
+            CHECK(kUnit, lay.resolvedDirection == UiTextDirection::Rtl && lay.clusters.Size() == 20u);
+            const UiTextClusterInfo& cSeen = lay.clusters.Data()[0];
+            const UiTextClusterInfo& cLri = lay.clusters.Data()[4];
+            const UiTextClusterInfo& cN = lay.clusters.Data()[5];
+            const UiTextClusterInfo& c6 = lay.clusters.Data()[13];
+            const UiTextClusterInfo& cPdi = lay.clusters.Data()[14];
+            const UiTextClusterInfo& cShin = lay.clusters.Data()[16];
+            CHECK(kUnit, cLri.maxX == cLri.minX && cPdi.maxX == cPdi.minX);
+            CHECK(kUnit, !cN.isRtl && !c6.isRtl && cN.minX < c6.minX);
+            CHECK(kUnit, cShin.isRtl && cShin.maxX <= cN.minX && c6.maxX <= cSeen.minX);
+
+            const auto hitN = ui->HitTestLayoutPoint(lay, cN.minX + 2.0f, cN.y + 5.0f);
+            CHECK(kUnit, hitN.IsOk() && hitN.Value() == cN.logicalStartByte);
+            const auto hitSeen = ui->HitTestLayoutPoint(lay, cSeen.maxX - 2.0f, cSeen.y + 5.0f);
+            CHECK(kUnit, hitSeen.IsOk() && hitSeen.Value() == cSeen.logicalStartByte);
+
+            UiRectF selRects[16]{};
+            const auto selCount =
+                ui->QueryLayoutSelectionRects(lay, 0u, lay.textLengthBytes, Span<UiRectF>(selRects, 16u));
+            CHECK(kUnit, selCount.IsOk() && selCount.Value() >= 1u);
+            for (uint32_t r = 0u; r < selCount.Value() && r < 16u; ++r) {
+                CHECK(kUnit, !selRects[r].IsEmpty());
+            }
+        }
+
+        // ---- 8. CORE-43 multi-line BidiClass::B isolation ("Hi\n سعر") & L1 trailing space ----
+        {
+            UiTextParagraphLayout lay{};
+            CHECK(kUnit, query(StringView("Hi\n \xD8\xB3\xD8\xB9\xD8\xB1"), UiTextDirection::Auto, 0.0f, lay));
+            CHECK(kUnit, lay.resolvedDirection == UiTextDirection::Ltr && lay.lineCount == 2u &&
+                             lay.clusters.Size() == 7u);
+            const UiTextClusterInfo& cSpace = lay.clusters.Data()[3];
+            const UiTextClusterInfo& cRa = lay.clusters.Data()[6];
+            CHECK(kUnit, cSpace.lineIndex == 1u && cSpace.bidiLevel == 0u && !cSpace.isRtl);
+            CHECK(kUnit, cSpace.maxX <= cRa.minX + 0.01f);
+        }
+        {
+            // RTL soft wrap: "مرحبا Nova world" -> line 0 ends with trailing space reset to RTL level 1 (leftmost).
+            UiTextParagraphLayout lay{};
+            CHECK(kUnit, query(StringView("\xD9\x85\xD8\xB1\xD8\xAD\xD8\xA8\xD8\xA7 Nova world"), UiTextDirection::Rtl,
+                               115.0f, lay));
+            CHECK(kUnit, lay.lineCount == 2u && lay.clusters.Size() == 16u);
+            const UiTextClusterInfo& cTrailSpace = lay.clusters.Data()[10];
+            CHECK(kUnit, cTrailSpace.lineIndex == 0u && cTrailSpace.bidiLevel == 1u && cTrailSpace.isRtl &&
+                             cTrailSpace.visualOrder == 0u);
+        }
+
+        ui->Shutdown();
+        g2d.Reset();
+        CHECK(kUnit, devRes.Value()->LiveTextureCount() == 0u && devRes.Value()->LiveBufferCount() == 0u);
+    }
+
+    CHECK(kUnit, heap.ActiveCount() == 0u && heap.ActiveBytes() == 0u && heap.InvalidDeallocationCount() == 0u);
+    if (g_failures == failBefore) {
+        printf("PASS CORE42-43-UI-UNICODE-BIDI gb11=1 gb9c=1 lb11_glue=1 bidi_g01=1 bidi_g02=1 isolates=1 honesty=0 leaks=0\n");
+    }
+}
+
 int main() {
     // Keep each fixture on an independent call frame under the default wasm32
     // stack. A single inlined caller otherwise competes with nested RML parsing.
     constexpr void (*cases[])() noexcept = {
         TestG11Core,
         TestCore41GlyphRecovery,
+        TestCore42And43UiUnicodeBidi,
         TestMeasuredLabelEviction,
         []() noexcept { TestMenuLayoutRetry(); },
         []() noexcept { TestMenuLayoutRetry(true); },

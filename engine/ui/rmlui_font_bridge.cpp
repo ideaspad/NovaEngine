@@ -17,6 +17,349 @@ namespace nova::ui::detail {
 
 namespace {
 
+constexpr uint32_t kUiMaxBidiDepth = 125u;
+
+[[nodiscard]] constexpr bool IsUiControlOrLineBreak(uint32_t cp) noexcept {
+    return cp == 0x000Au || cp == 0x000Du || cp == 0x0085u || cp == 0x2028u || cp == 0x2029u;
+}
+
+[[nodiscard]] constexpr bool IsUiGraphemeControl(uint32_t cp) noexcept {
+    if (cp == 0x200Cu || cp == 0x200Du) {
+        return false;
+    }
+    if (cp <= 0x001Fu || (cp >= 0x007Fu && cp <= 0x009Fu)) {
+        return true;
+    }
+    return cp == 0x00ADu || cp == 0x061Cu || cp == 0x180Eu || cp == 0x200Bu || cp == 0x200Eu || cp == 0x200Fu ||
+           (cp >= 0x2028u && cp <= 0x202Eu) || (cp >= 0x2060u && cp <= 0x206Fu) || cp == 0xFEFFu;
+}
+
+[[nodiscard]] constexpr bool IsUiVariationSelector(uint32_t cp) noexcept {
+    return (cp >= 0xFE00u && cp <= 0xFE0Fu) || (cp >= 0xE0100u && cp <= 0xE01EFu);
+}
+
+[[nodiscard]] constexpr bool IsUiRegionalIndicator(uint32_t cp) noexcept {
+    return cp >= 0x1F1E6u && cp <= 0x1F1FFu;
+}
+
+[[nodiscard]] constexpr bool IsUiEmojiModifier(uint32_t cp) noexcept {
+    return cp >= 0x1F3FBu && cp <= 0x1F3FFu;
+}
+
+[[nodiscard]] constexpr bool IsUiBidiControlCodePoint(uint32_t cp) noexcept {
+    return cp == 0x061Cu || cp == 0x200Eu || cp == 0x200Fu || (cp >= 0x202Au && cp <= 0x202Eu) ||
+           (cp >= 0x2066u && cp <= 0x2069u);
+}
+
+[[nodiscard]] constexpr bool IsUiCombiningMark(uint32_t cp) noexcept {
+    if (cp >= 0x0300u && cp <= 0x036Fu) return true;
+    if (cp >= 0x0483u && cp <= 0x0489u) return true;
+    if (cp >= 0x0591u && cp <= 0x05BDu) return true;
+    if (cp == 0x05BFu || cp == 0x05C1u || cp == 0x05C2u || cp == 0x05C4u || cp == 0x05C5u || cp == 0x05C7u) {
+        return true;
+    }
+    if (cp >= 0x0610u && cp <= 0x061Au) return true;
+    if (cp >= 0x064Bu && cp <= 0x065Fu) return true;
+    if (cp == 0x0670u) return true;
+    if (cp >= 0x06D6u && cp <= 0x06EDu && cp != 0x06DDu && cp != 0x06DEu && cp != 0x06E5u && cp != 0x06E6u &&
+        cp != 0x06E9u) {
+        return true;
+    }
+    if (cp >= 0x0900u && cp <= 0x0903u) return true;
+    if (cp >= 0x093Au && cp <= 0x094Fu) return true;
+    if (cp >= 0x0951u && cp <= 0x0957u) return true;
+    if (cp == 0x0962u || cp == 0x0963u) return true;
+    if (cp == 0x09CDu || cp == 0x0ACDu || cp == 0x0B4Du || cp == 0x0C4Du || cp == 0x0D4Du) return true;
+    if (cp == 0x0E31u || (cp >= 0x0E34u && cp <= 0x0E3Au) || (cp >= 0x0E47u && cp <= 0x0E4Eu)) return true;
+    if (cp >= 0x1AB0u && cp <= 0x1AFFu) return true;
+    if (cp >= 0x1DC0u && cp <= 0x1DFFu) return true;
+    if (cp >= 0x20D0u && cp <= 0x20FFu) return true;
+    if (cp == 0x3099u || cp == 0x309Au) return true;
+    if (cp >= 0xFE20u && cp <= 0xFE2Fu) return true;
+    return false;
+}
+
+[[nodiscard]] constexpr bool IsUiGraphemeExtend(uint32_t cp) noexcept {
+    if (cp == 0x200Cu) return true;
+    if (IsUiCombiningMark(cp)) return true;
+    if (IsUiVariationSelector(cp)) return true;
+    if (IsUiEmojiModifier(cp)) return true;
+    if (cp >= 0xE0020u && cp <= 0xE007Fu) return true;
+    return false;
+}
+
+[[nodiscard]] constexpr bool IsUiGraphemePrepend(uint32_t cp) noexcept {
+    return (cp >= 0x0600u && cp <= 0x0605u) || cp == 0x06DDu || cp == 0x070Fu || cp == 0x0890u || cp == 0x0891u ||
+           cp == 0x08E2u || cp == 0x110BDu || cp == 0x110CDu;
+}
+
+[[nodiscard]] constexpr bool IsUiIndicConjunctConsonant(uint32_t cp) noexcept {
+    if ((cp >= 0x0915u && cp <= 0x0939u) || (cp >= 0x0958u && cp <= 0x095Fu)) return true;
+    if ((cp >= 0x0995u && cp <= 0x09B9u) || cp == 0x09DCu || cp == 0x09DDu || cp == 0x09DFu || cp == 0x09F0u ||
+        cp == 0x09F1u) {
+        return true;
+    }
+    if (cp >= 0x0A95u && cp <= 0x0AB9u) return true;
+    if ((cp >= 0x0B15u && cp <= 0x0B39u) || cp == 0x0B5Cu || cp == 0x0B5Du || cp == 0x0B5Fu || cp == 0x0B71u) {
+        return true;
+    }
+    if (cp >= 0x0C15u && cp <= 0x0C39u) return true;
+    if (cp >= 0x0D15u && cp <= 0x0D3Au) return true;
+    return false;
+}
+
+[[nodiscard]] constexpr bool IsUiIndicConjunctLinker(uint32_t cp) noexcept {
+    return cp == 0x094Du || cp == 0x09CDu || cp == 0x0ACDu || cp == 0x0B4Du || cp == 0x0C4Du || cp == 0x0D4Du;
+}
+
+[[nodiscard]] constexpr bool IsUiIndicConjunctExtend(uint32_t cp) noexcept {
+    return IsUiCombiningMark(cp) || cp == 0x200Cu || cp == 0x200Du;
+}
+
+[[nodiscard]] constexpr bool IsUiHangulL(uint32_t cp) noexcept {
+    return (cp >= 0x1100u && cp <= 0x115Fu) || (cp >= 0xA960u && cp <= 0xA97Cu);
+}
+
+[[nodiscard]] constexpr bool IsUiHangulV(uint32_t cp) noexcept {
+    return (cp >= 0x1160u && cp <= 0x11A7u) || (cp >= 0xD7B0u && cp <= 0xD7C6u);
+}
+
+[[nodiscard]] constexpr bool IsUiHangulT(uint32_t cp) noexcept {
+    return (cp >= 0x11A8u && cp <= 0x11FFu) || (cp >= 0xD7CBu && cp <= 0xD7FBu);
+}
+
+[[nodiscard]] constexpr bool IsUiHangulSyllable(uint32_t cp) noexcept {
+    return cp >= 0xAC00u && cp <= 0xD7A3u;
+}
+
+[[nodiscard]] constexpr bool IsUiHangulLV(uint32_t cp) noexcept {
+    return IsUiHangulSyllable(cp) && ((cp - 0xAC00u) % 28u == 0u);
+}
+
+[[nodiscard]] constexpr bool IsUiHangulLVT(uint32_t cp) noexcept {
+    return IsUiHangulSyllable(cp) && ((cp - 0xAC00u) % 28u != 0u);
+}
+
+[[nodiscard]] constexpr bool IsUiExtendedPictographic(uint32_t cp) noexcept {
+    if (IsUiRegionalIndicator(cp) || IsUiEmojiModifier(cp)) {
+        return false;
+    }
+    if (cp == 0x00A9u || cp == 0x00AEu || cp == 0x203Cu || cp == 0x2049u || cp == 0x2122u || cp == 0x2139u) {
+        return true;
+    }
+    if ((cp >= 0x2194u && cp <= 0x2199u) || cp == 0x21A9u || cp == 0x21AAu) return true;
+    if ((cp >= 0x231Au && cp <= 0x231Bu) || cp == 0x2328u || cp == 0x23CFu || (cp >= 0x23E9u && cp <= 0x23F3u) ||
+        (cp >= 0x23F8u && cp <= 0x23FAu) || cp == 0x24C2u || cp == 0x25AAu || cp == 0x25ABu || cp == 0x25B6u ||
+        cp == 0x25C0u || (cp >= 0x25FBu && cp <= 0x25FEu)) {
+        return true;
+    }
+    if (cp >= 0x2600u && cp <= 0x27BFu) return true;
+    if (cp == 0x2934u || cp == 0x2935u || (cp >= 0x2B05u && cp <= 0x2B07u) || cp == 0x2B1Bu || cp == 0x2B1Cu ||
+        cp == 0x2B50u || cp == 0x2B55u || cp == 0x3030u || cp == 0x303Du || cp == 0x3297u || cp == 0x3299u) {
+        return true;
+    }
+    if (cp >= 0x1F000u && cp <= 0x1FAFFu) return true;
+    return false;
+}
+
+[[nodiscard]] constexpr bool IsUiNoBreakGlueCodePoint(uint32_t cp) noexcept {
+    return cp == 0x00A0u || cp == 0x2007u || cp == 0x2011u || cp == 0x202Fu;
+}
+
+[[nodiscard]] constexpr bool IsUiWordJoinerCodePoint(uint32_t cp) noexcept {
+    return cp == 0x2060u || cp == 0xFEFFu;
+}
+
+[[nodiscard]] constexpr bool IsUiWhitespaceCodePoint(uint32_t cp) noexcept {
+    return cp == 0x0020u || cp == 0x0009u || cp == 0x000Bu || cp == 0x000Cu || cp == 0x00A0u || cp == 0x1680u ||
+           (cp >= 0x2000u && cp <= 0x200Au) || cp == 0x202Fu || cp == 0x205Fu || cp == 0x3000u;
+}
+
+[[nodiscard]] constexpr bool IsUiBreakableWhitespaceCodePoint(uint32_t cp) noexcept {
+    return IsUiWhitespaceCodePoint(cp) && !IsUiNoBreakGlueCodePoint(cp);
+}
+
+[[nodiscard]] constexpr bool IsUiCjkCodePoint(uint32_t cp) noexcept {
+    if (cp >= 0x3000u && cp <= 0x30FFu) return true;
+    if (cp >= 0x3100u && cp <= 0x31FFu) return true;
+    if (cp >= 0x3400u && cp <= 0x4DBFu) return true;
+    if (cp >= 0x4E00u && cp <= 0x9FFFu) return true;
+    if (cp >= 0xAC00u && cp <= 0xD7AFu) return true;
+    if (cp >= 0xF900u && cp <= 0xFAFFu) return true;
+    if (cp >= 0xFF00u && cp <= 0xFFEFu) return true;
+    if (cp >= 0x20000u && cp <= 0x2FA1Fu) return true;
+    return false;
+}
+
+[[nodiscard]] constexpr bool IsUiArabicCodePoint(uint32_t cp) noexcept {
+    return (cp >= 0x0600u && cp <= 0x06FFu) || (cp >= 0x0750u && cp <= 0x077Fu) || (cp >= 0x08A0u && cp <= 0x08FFu) ||
+           (cp >= 0xFB50u && cp <= 0xFDFFu) || (cp >= 0xFE70u && cp <= 0xFEFEu);
+}
+
+[[nodiscard]] constexpr bool IsUiHebrewCodePoint(uint32_t cp) noexcept {
+    return (cp >= 0x0590u && cp <= 0x05FFu) || (cp >= 0xFB1Du && cp <= 0xFB4Fu);
+}
+
+[[nodiscard]] constexpr bool IsUiDevanagariCodePoint(uint32_t cp) noexcept {
+    return (cp >= 0x0900u && cp <= 0x097Fu) || (cp >= 0xA8E0u && cp <= 0xA8FFu);
+}
+
+[[nodiscard]] constexpr bool IsUiThaiCodePoint(uint32_t cp) noexcept {
+    return cp >= 0x0E00u && cp <= 0x0E7Fu;
+}
+
+[[nodiscard]] constexpr bool IsUiLatinCodePoint(uint32_t cp) noexcept {
+    return (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') || (cp >= 0x00C0u && cp <= 0x024Fu) ||
+           (cp >= 0x1E00u && cp <= 0x1EFFu);
+}
+
+[[nodiscard]] constexpr bool IsUiCjkNoBreakBefore(uint32_t cp) noexcept {
+    return cp == 0x3001u || cp == 0x3002u || cp == 0x3009u || cp == 0x300Bu || cp == 0x300Du || cp == 0x300Fu ||
+           cp == 0x3011u || cp == 0x3015u || cp == 0xFF01u || cp == 0xFF09u || cp == 0xFF0Cu || cp == 0xFF0Eu ||
+           cp == 0xFF1Au || cp == 0xFF1Bu || cp == 0xFF1Fu || cp == 0xFF3Du || cp == 0xFF5Du || cp == ',' ||
+           cp == '.' || cp == '!' || cp == '?' || cp == ':' || cp == ';' || cp == ')' || cp == ']' || cp == '}';
+}
+
+[[nodiscard]] constexpr bool IsUiCjkNoBreakAfter(uint32_t cp) noexcept {
+    return cp == 0x3008u || cp == 0x300Au || cp == 0x300Cu || cp == 0x300Eu || cp == 0x3010u || cp == 0x3014u ||
+           cp == 0xFF08u || cp == 0xFF3Bu || cp == 0xFF5Bu;
+}
+
+[[nodiscard]] constexpr bool IsUiHyphenBreakChar(uint32_t cp) noexcept {
+    return cp == '-' || cp == 0x00ADu || cp == 0x2010u || cp == 0x2013u || cp == 0x2014u;
+}
+
+enum class UiBidiClass : uint8_t {
+    L = 0,
+    R,
+    AL,
+    EN,
+    AN,
+    ES,
+    ET,
+    CS,
+    WS,
+    ON,
+    LRI,
+    RLI,
+    FSI,
+    PDI,
+    LRE,
+    RLE,
+    LRO,
+    RLO,
+    PDF,
+    B,
+};
+
+[[nodiscard]] constexpr UiBidiClass ClassifyUiBidi(uint32_t cp) noexcept {
+    if (cp == 0x2066u) return UiBidiClass::LRI;
+    if (cp == 0x2067u) return UiBidiClass::RLI;
+    if (cp == 0x2068u) return UiBidiClass::FSI;
+    if (cp == 0x2069u) return UiBidiClass::PDI;
+    if (cp == 0x202Au) return UiBidiClass::LRE;
+    if (cp == 0x202Bu) return UiBidiClass::RLE;
+    if (cp == 0x202Du) return UiBidiClass::LRO;
+    if (cp == 0x202Eu) return UiBidiClass::RLO;
+    if (cp == 0x202Cu) return UiBidiClass::PDF;
+    if (cp == 0x200Eu) return UiBidiClass::L;
+    if (cp == 0x200Fu || cp == 0x061Cu) return UiBidiClass::R;
+    if (IsUiControlOrLineBreak(cp)) return UiBidiClass::B;
+    if (cp == 0x00A0u || cp == 0x202Fu || cp == 0x060Cu || cp == 0x066Cu) return UiBidiClass::CS;
+    if (IsUiWhitespaceCodePoint(cp)) return UiBidiClass::WS;
+    if ((cp >= '0' && cp <= '9') || (cp >= 0x06F0u && cp <= 0x06F9u)) return UiBidiClass::EN;
+    if ((cp >= 0x0660u && cp <= 0x0669u) || cp == 0x066Bu || (cp >= 0x0600u && cp <= 0x0605u)) return UiBidiClass::AN;
+    if (cp == '+' || cp == '-') return UiBidiClass::ES;
+    if (cp == '%' || cp == '$' || cp == '#' || cp == 0x066Au || cp == 0x20ACu || cp == 0x00A3u || cp == 0x00A5u) {
+        return UiBidiClass::ET;
+    }
+    if (cp == '.' || cp == ',' || cp == ':' || cp == '/') return UiBidiClass::CS;
+    if (IsUiCombiningMark(cp)) return UiBidiClass::ON;
+    if (IsUiArabicCodePoint(cp)) return UiBidiClass::AL;
+    if (IsUiHebrewCodePoint(cp) || (cp >= 0x0700u && cp <= 0x074Fu) || (cp >= 0x0780u && cp <= 0x07BFu) ||
+        (cp >= 0x10800u && cp <= 0x10FFFu) || (cp >= 0x1E800u && cp <= 0x1EEFFu)) {
+        return UiBidiClass::R;
+    }
+    if (IsUiLatinCodePoint(cp) || IsUiDevanagariCodePoint(cp) || IsUiThaiCodePoint(cp)) {
+        return UiBidiClass::L;
+    }
+    if (IsUiCjkCodePoint(cp)) {
+        if ((cp >= 0x3000u && cp <= 0x303Fu) || (cp >= 0xFF00u && cp <= 0xFF0Fu) ||
+            (cp >= 0xFF1Au && cp <= 0xFF20u) || (cp >= 0xFF3Bu && cp <= 0xFF40u) ||
+            (cp >= 0xFF5Bu && cp <= 0xFF65u)) {
+            return UiBidiClass::ON;
+        }
+        return UiBidiClass::L;
+    }
+    if ((cp >= 0x0370u && cp <= 0x058Fu) || (cp >= 0x0980u && cp <= 0x1DFFu)) {
+        return UiBidiClass::L;
+    }
+    return UiBidiClass::ON;
+}
+
+[[nodiscard]] constexpr bool IsUiStrongRtlClass(UiBidiClass cls) noexcept {
+    return cls == UiBidiClass::R || cls == UiBidiClass::AL;
+}
+
+[[nodiscard]] constexpr bool IsUiExplicitIsolateOpen(UiBidiClass cls) noexcept {
+    return cls == UiBidiClass::LRI || cls == UiBidiClass::RLI || cls == UiBidiClass::FSI;
+}
+
+[[nodiscard]] constexpr bool IsUiExplicitBidiFormat(UiBidiClass cls) noexcept {
+    return IsUiExplicitIsolateOpen(cls) || cls == UiBidiClass::PDI || cls == UiBidiClass::LRE ||
+           cls == UiBidiClass::RLE || cls == UiBidiClass::LRO || cls == UiBidiClass::RLO ||
+           cls == UiBidiClass::PDF;
+}
+
+[[nodiscard]] constexpr uint8_t LeastUiGreaterOdd(uint8_t level) noexcept {
+    return static_cast<uint8_t>((level + 1u) | 1u);
+}
+
+[[nodiscard]] constexpr uint8_t LeastUiGreaterEven(uint8_t level) noexcept {
+    return static_cast<uint8_t>((level + 2u) & ~1u);
+}
+
+[[nodiscard]] UiTextDirection ResolveUiParagraphDirection(StringView utf8, UiTextDirection requested) noexcept {
+    if (requested == UiTextDirection::Ltr || requested == UiTextDirection::Rtl) {
+        return requested;
+    }
+    if (utf8.IsEmpty() || utf8.Data() == nullptr) {
+        return UiTextDirection::Ltr;
+    }
+    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(utf8.Data());
+    size_t offset = 0u;
+    uint32_t isolateDepth = 0u;
+    while (offset < utf8.Size()) {
+        const Utf8Decoded dec = DecodeUtf8(bytes, utf8.Size(), offset);
+        if (dec.error != Utf8Error::Ok) {
+            offset += 1u;
+            continue;
+        }
+        offset += dec.byteLength;
+        const UiBidiClass cls = ClassifyUiBidi(dec.codePoint);
+        if (IsUiExplicitIsolateOpen(cls)) {
+            ++isolateDepth;
+            continue;
+        }
+        if (cls == UiBidiClass::PDI) {
+            if (isolateDepth > 0u) {
+                --isolateDepth;
+            }
+            continue;
+        }
+        if (isolateDepth != 0u) {
+            continue;
+        }
+        if (cls == UiBidiClass::L) {
+            return UiTextDirection::Ltr;
+        }
+        if (IsUiStrongRtlClass(cls)) {
+            return UiTextDirection::Rtl;
+        }
+    }
+    return UiTextDirection::Ltr;
+}
+
 // Keep the inexpensive scalar path for ordinary Latin and CJK runs. For
 // combining sequences, emoji, joining scripts and bidirectional text, give
 // the *entire* string supplied by RmlUi to the platform layout engine.
@@ -27,34 +370,6 @@ struct RunPlan {
     bool whole = false;
     bool rtl = false;
 };
-
-#if defined(_WIN32)
-// Use the native bidirectional class for the first strong BMP character.
-// NLS assigns direction to individual surrogate halves, so stop before a
-// supplementary character or an unclassified control. Leave those paragraphs
-// to the existing fallback, without claiming Unicode paragraph conformance.
-[[nodiscard]] bool BmpBaseRtl(const uint8_t* bytes, size_t pos, size_t end, bool fallback) noexcept {
-    constexpr int capacity = 32;
-    while (pos < end) {
-        wchar_t text[capacity];
-        WORD classes[capacity];
-        int count = 0;
-        while (pos < end && count < capacity) {
-            const auto decoded = DecodeUtf8(bytes, end, pos);
-            if (decoded.error != Utf8Error::Ok || decoded.codePoint > 0xffffu) break;
-            text[count++] = static_cast<wchar_t>(decoded.codePoint);
-            pos += decoded.byteLength;
-        }
-        if (!count || !GetStringTypeW(CT_CTYPE2, text, count, classes)) return fallback;
-        for (int i = 0; i < count; ++i) {
-            if (classes[i] == C2_LEFTTORIGHT) return false;
-            if (classes[i] == C2_RIGHTTOLEFT) return true;
-            if (classes[i] == C2_NOTAPPLICABLE || classes[i] == C2_BLOCKSEPARATOR) return fallback;
-        }
-    }
-    return false;
-}
-#endif
 
 [[nodiscard]] RunPlan PlanRun(const uint8_t* bytes, size_t len, size_t start,
                                Rml::Style::Direction direction) noexcept {
@@ -68,9 +383,15 @@ struct RunPlan {
         ++plan.end;
         return plan;
     }
-    plan.rtl = direction == Rml::Style::Direction::Rtl;
+    if (direction == Rml::Style::Direction::Rtl) {
+        plan.rtl = true;
+    } else if (direction == Rml::Style::Direction::Ltr) {
+        plan.rtl = false;
+    } else {
+        const StringView lineSlice(reinterpret_cast<const char*>(bytes + start), plan.end - start);
+        plan.rtl = (ResolveUiParagraphDirection(lineSlice, UiTextDirection::Auto) == UiTextDirection::Rtl);
+    }
     plan.whole = plan.rtl;
-    bool needDirection = direction == Rml::Style::Direction::Auto;
     for (size_t pos = start; pos < plan.end;) {
         const Utf8Decoded dec = DecodeUtf8(bytes, plan.end, pos);
         if (dec.error != Utf8Error::Ok) {
@@ -81,15 +402,6 @@ struct RunPlan {
         }
         const auto cp = dec.codePoint;
         pos += dec.byteLength;
-        const bool rtl = (cp >= 0x590 && cp <= 0x8ff) || (cp >= 0xfb1d && cp <= 0xfdff) ||
-                         (cp >= 0xfe70 && cp <= 0xfeff) || (cp >= 0x10800 && cp <= 0x10fff) ||
-                         (cp >= 0x1e800 && cp <= 0x1eeff) || cp == 0x200f;
-        if (needDirection && (rtl || (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') ||
-                              (cp >= 0x370 && cp <= 0x52f) || (cp >= 0x900 && cp <= 0xdff) ||
-                              IsCjkCodepoint(cp) || cp == 0x200e)) {
-            plan.rtl = rtl;
-            needDirection = false;
-        }
         // Only fast-path ranges that do not include combining marks or
         // joining controls. Let the host handle unfamiliar scripts, enclosing
         // marks and new Unicode blocks without a brittle list of exceptions.
@@ -101,11 +413,6 @@ struct RunPlan {
                             (cp >= 0xff01 && cp <= 0xff5e) || cp == 0x200b;
         if (!scalar) plan.whole = true;
     }
-#if defined(_WIN32)
-    if (plan.rtl && direction == Rml::Style::Direction::Auto) {
-        plan.rtl = BmpBaseRtl(bytes, start, plan.end, plan.rtl);
-    }
-#endif
     return plan;
 }
 
@@ -961,36 +1268,15 @@ Result<UiTextMetrics> NovaRmlFontEngine::MeasureDetailed(StringView utf8, int32_
 
 namespace {
 
-enum class ClusterDirClass : uint8_t {
-    Neutral = 0,
-    Ltr = 1,
-    Rtl = 2,
-    Digit = 3,
+struct UiRawCluster {
+    uint32_t startByte = 0u;
+    uint32_t endByte = 0u;
+    uint32_t baseCodePoint = 0u;
+    float advancePx = 0.0f;
+    bool isLineBreak = false;
+    bool isZeroWidthControl = false;
+    bool breakableAfter = false;
 };
-
-[[nodiscard]] ClusterDirClass ClassifyClusterDirection(StringView clusterUtf8) noexcept {
-    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(clusterUtf8.Data());
-    const size_t len = clusterUtf8.Size();
-    size_t pos = 0u;
-    while (pos < len) {
-        const Utf8Decoded dec = DecodeUtf8(bytes, len, pos);
-        if (dec.error != Utf8Error::Ok) {
-            return ClusterDirClass::Neutral;
-        }
-        pos += dec.byteLength;
-        const uint32_t cp = dec.codePoint;
-        if (IsRtlStrongCodepoint(cp)) {
-            return ClusterDirClass::Rtl;
-        }
-        if (IsLtrStrongCodepoint(cp)) {
-            return ClusterDirClass::Ltr;
-        }
-        if (cp >= '0' && cp <= '9') {
-            return ClusterDirClass::Digit;
-        }
-    }
-    return ClusterDirClass::Neutral;
-}
 
 [[nodiscard]] bool IsScalarFastCluster(StringView clusterUtf8, uint32_t& outCp) noexcept {
     outCp = 0xFFFDu;
@@ -1011,17 +1297,552 @@ enum class ClusterDirClass : uint8_t {
            (cp >= 0xFF01u && cp <= 0xFF5Eu) || cp == 0x200Bu;
 }
 
-[[nodiscard]] bool IsClusterSoftBreakAfter(StringView clusterUtf8) noexcept {
-    if (clusterUtf8.IsEmpty()) {
+// UAX #29 extended grapheme cluster stepper (parity with engine/localization/complex_text.cpp).
+// Gracefully advances 1 byte on malformed UTF-8 so callers can preserve hasUtf8Errors degradation.
+[[nodiscard]] UiRawCluster StepUiGraphemeCluster(const uint8_t* bytes, uint32_t len, uint32_t startPos) noexcept {
+    UiRawCluster rc{};
+    rc.startByte = startPos;
+    if (startPos >= len) {
+        rc.endByte = len;
+        return rc;
+    }
+    const Utf8Decoded first = DecodeUtf8(bytes, len, startPos);
+    if (first.error != Utf8Error::Ok || first.byteLength == 0u) {
+        rc.endByte = startPos + 1u;
+        rc.baseCodePoint = 0xFFFDu;
+        return rc;
+    }
+    uint32_t cursor = startPos + first.byteLength;
+    uint32_t prevCp = first.codePoint;
+    rc.baseCodePoint = prevCp;
+    rc.isLineBreak = IsUiControlOrLineBreak(prevCp);
+    rc.isZeroWidthControl = IsUiBidiControlCodePoint(prevCp) || IsUiWordJoinerCodePoint(prevCp) ||
+                            IsZeroWidthWhitespace(prevCp);
+
+    // GB3: CR x LF
+    if (prevCp == 0x000Du) {
+        if (cursor < len && bytes[cursor] == 0x0Au) {
+            ++cursor;
+        }
+        rc.endByte = cursor;
+        rc.isLineBreak = true;
+        return rc;
+    }
+    // GB4: (Control | CR | LF) ÷
+    if (rc.isLineBreak || IsUiGraphemeControl(prevCp)) {
+        rc.endByte = cursor;
+        return rc;
+    }
+
+    enum class Gb11State : uint8_t { None = 0, ExtPict = 1, ExtPictZwj = 2 };
+    enum class Gb9cState : uint8_t { None = 0, Consonant = 1, ConsonantLinker = 2 };
+
+    Gb11State gb11State = IsUiExtendedPictographic(prevCp) ? Gb11State::ExtPict : Gb11State::None;
+    Gb9cState gb9cState = IsUiIndicConjunctConsonant(prevCp) ? Gb9cState::Consonant : Gb9cState::None;
+    uint32_t riCount = IsUiRegionalIndicator(prevCp) ? 1u : 0u;
+
+    while (cursor < len) {
+        const Utf8Decoded next = DecodeUtf8(bytes, len, cursor);
+        if (next.error != Utf8Error::Ok || next.byteLength == 0u) {
+            break;
+        }
+        const uint32_t cp = next.codePoint;
+
+        // GB5: ÷ (Control | CR | LF)
+        if (IsUiControlOrLineBreak(cp) || IsUiGraphemeControl(cp)) {
+            break;
+        }
+
+        bool join = false;
+        // GB6, GB7, GB8: Hangul syllable sequences
+        if (IsUiHangulL(prevCp) &&
+            (IsUiHangulL(cp) || IsUiHangulV(cp) || IsUiHangulLV(cp) || IsUiHangulLVT(cp))) {
+            join = true;
+        } else if ((IsUiHangulLV(prevCp) || IsUiHangulV(prevCp)) && (IsUiHangulV(cp) || IsUiHangulT(cp))) {
+            join = true;
+        } else if ((IsUiHangulLVT(prevCp) || IsUiHangulT(prevCp)) && IsUiHangulT(cp)) {
+            join = true;
+        }
+        // GB9: x (Extend | ZWJ)
+        else if (IsUiGraphemeExtend(cp) || cp == 0x200Du) {
+            join = true;
+        }
+        // GB9b: Prepend x
+        else if (IsUiGraphemePrepend(prevCp)) {
+            join = true;
+        }
+        // GB9c: Indic conjunct Consonant [Extend Linker]* Linker [Extend Linker]* x Consonant
+        else if (gb9cState == Gb9cState::ConsonantLinker && IsUiIndicConjunctConsonant(cp)) {
+            join = true;
+        }
+        // GB11: Extended_Pictographic Extend* ZWJ x Extended_Pictographic
+        else if (gb11State == Gb11State::ExtPictZwj && IsUiExtendedPictographic(cp)) {
+            join = true;
+        }
+        // GB12/GB13: Regional indicator pairs
+        else if (IsUiRegionalIndicator(cp) && riCount == 1u && IsUiRegionalIndicator(prevCp)) {
+            join = true;
+        }
+
+        if (!join) {
+            break;
+        }
+
+        cursor += next.byteLength;
+        rc.isZeroWidthControl = false;
+
+        if (IsUiExtendedPictographic(cp)) {
+            gb11State = Gb11State::ExtPict;
+        } else if (cp == 0x200Du) {
+            gb11State = (gb11State == Gb11State::ExtPict) ? Gb11State::ExtPictZwj : Gb11State::None;
+        } else if (IsUiGraphemeExtend(cp)) {
+            gb11State = (gb11State == Gb11State::ExtPict) ? Gb11State::ExtPict : Gb11State::None;
+        } else {
+            gb11State = Gb11State::None;
+        }
+
+        if (IsUiIndicConjunctConsonant(cp)) {
+            gb9cState = Gb9cState::Consonant;
+        } else if (IsUiIndicConjunctLinker(cp)) {
+            gb9cState = (gb9cState != Gb9cState::None) ? Gb9cState::ConsonantLinker : Gb9cState::None;
+        } else if (IsUiIndicConjunctExtend(cp)) {
+            // Preserve GB9c state across InCB=Extend (combining marks, ZWNJ, ZWJ).
+        } else {
+            gb9cState = Gb9cState::None;
+        }
+
+        if (IsUiRegionalIndicator(cp)) {
+            riCount = (riCount == 1u && IsUiRegionalIndicator(prevCp)) ? 2u : 1u;
+        } else {
+            riCount = 0u;
+        }
+        prevCp = cp;
+    }
+
+    rc.endByte = cursor;
+    return rc;
+}
+
+[[nodiscard]] bool SegmentUiGraphemeClusters(StringView utf8, Array<UiRawCluster>& outClusters) noexcept {
+    outClusters.Clear();
+    if (utf8.IsEmpty() || utf8.Data() == nullptr) {
+        return true;
+    }
+    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(utf8.Data());
+    const uint32_t len = static_cast<uint32_t>(utf8.Size());
+    if (!outClusters.Reserve(len < 256u ? len : 256u)) {
         return false;
     }
-    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(clusterUtf8.Data());
-    const Utf8Decoded dec = DecodeUtf8(bytes, clusterUtf8.Size(), 0u);
-    if (dec.error != Utf8Error::Ok) {
+    uint32_t pos = 0u;
+    while (pos < len) {
+        const UiRawCluster rc = StepUiGraphemeCluster(bytes, len, pos);
+        if (outClusters.Size() >= outClusters.Capacity() &&
+            !outClusters.Reserve(outClusters.Capacity() * 2u + 32u)) {
+            return false;
+        }
+        if (!outClusters.TryPushBack(rc)) {
+            return false;
+        }
+        pos = rc.endByte > pos ? rc.endByte : (pos + 1u);
+    }
+    return true;
+}
+
+// UAX #14 line-break opportunities (parity with engine/localization/complex_text.cpp ScanLineBreaksFromClusters).
+void MarkUiLineBreakOpportunities(Array<UiRawCluster>& clusters) noexcept {
+    const size_t count = clusters.Size();
+    for (size_t i = 0u; i < count; ++i) {
+        UiRawCluster& cur = clusters.Data()[i];
+        cur.breakableAfter = false;
+        if (cur.isLineBreak) {
+            continue;
+        }
+        if (i + 1u >= count) {
+            continue;
+        }
+        const UiRawCluster& next = clusters.Data()[i + 1u];
+        if (next.isLineBreak) {
+            continue;
+        }
+        const uint32_t cp = cur.baseCodePoint;
+        const uint32_t nextCp = next.baseCodePoint;
+        // LB11/LB12/LB12a: Never break before or after Word Joiner or no-break glue.
+        if (IsUiWordJoinerCodePoint(cp) || IsUiWordJoinerCodePoint(nextCp)) {
+            continue;
+        }
+        if (IsUiNoBreakGlueCodePoint(cp) || IsUiNoBreakGlueCodePoint(nextCp)) {
+            continue;
+        }
+        if (IsUiBreakableWhitespaceCodePoint(cp)) {
+            if (!IsUiBreakableWhitespaceCodePoint(nextCp)) {
+                cur.breakableAfter = true;
+            }
+            continue;
+        }
+        if (IsUiHyphenBreakChar(cp) && !IsUiCjkNoBreakBefore(nextCp)) {
+            cur.breakableAfter = true;
+            continue;
+        }
+        const bool curCjk = IsUiCjkCodePoint(cp);
+        const bool nextCjk = IsUiCjkCodePoint(nextCp);
+        if ((curCjk || nextCjk) && !IsUiCjkNoBreakAfter(cp) && !IsUiCjkNoBreakBefore(nextCp) &&
+            !IsUiBreakableWhitespaceCodePoint(nextCp)) {
+            cur.breakableAfter = true;
+        }
+    }
+}
+
+[[nodiscard]] UiTextDirection DetectUiFirstStrongDirectionInRange(Span<const UiRawCluster> clusters,
+                                                                  uint32_t startIndex, uint32_t endIndex) noexcept {
+    uint32_t isolateDepth = 0u;
+    for (uint32_t i = startIndex; i < endIndex; ++i) {
+        const UiBidiClass cls = ClassifyUiBidi(clusters[i].baseCodePoint);
+        if (IsUiExplicitIsolateOpen(cls)) {
+            ++isolateDepth;
+            continue;
+        }
+        if (cls == UiBidiClass::PDI) {
+            if (isolateDepth == 0u) {
+                break;
+            }
+            --isolateDepth;
+            continue;
+        }
+        if (isolateDepth != 0u) {
+            continue;
+        }
+        if (cls == UiBidiClass::L) {
+            return UiTextDirection::Ltr;
+        }
+        if (IsUiStrongRtlClass(cls)) {
+            return UiTextDirection::Rtl;
+        }
+    }
+    return UiTextDirection::Ltr;
+}
+
+// UAX #9 BiDi level resolution (parity with engine/localization/complex_text.cpp ResolveBidiLevels).
+[[nodiscard]] bool ResolveUiBidiLevels(Span<const UiRawCluster> clusters, bool baseRtl, AllocatorContext allocator,
+                                       Array<uint8_t>& outLevels) noexcept {
+    outLevels.Clear();
+    const size_t count = clusters.Size();
+    if (count == 0u) {
+        return true;
+    }
+    if (!outLevels.Reserve(count)) {
         return false;
     }
-    const uint32_t cp = dec.codePoint;
-    return cp == ' ' || cp == '\t' || cp == '-' || IsLineBreakableAfter(cp);
+    Array<UiBidiClass> types(allocator);
+    if (!types.Reserve(count)) {
+        return false;
+    }
+
+    const uint8_t paragraphLevel = baseRtl ? 1u : 0u;
+    struct StatusEntry {
+        uint8_t level = 0u;
+        uint8_t overrideDir = 0u;
+        bool isolate = false;
+    };
+    FixedArray<StatusEntry, kUiMaxBidiDepth + 2u> stack{};
+    uint32_t stackTop = 0u;
+    stack[0] = StatusEntry{paragraphLevel, 0u, false};
+    uint32_t overflowIsolateCount = 0u;
+    uint32_t overflowEmbeddingCount = 0u;
+    uint32_t validIsolateCount = 0u;
+
+    // Pass 1: Explicit embeddings, overrides, and isolates (UAX #9 X1..X8).
+    for (size_t i = 0u; i < count; ++i) {
+        const UiBidiClass raw = clusters[i].isLineBreak ? UiBidiClass::B : ClassifyUiBidi(clusters[i].baseCodePoint);
+        uint8_t level = stack[stackTop].level;
+        UiBidiClass effective = raw;
+
+        if (raw == UiBidiClass::B) {
+            stackTop = 0u;
+            stack[0] = StatusEntry{paragraphLevel, 0u, false};
+            overflowIsolateCount = 0u;
+            overflowEmbeddingCount = 0u;
+            validIsolateCount = 0u;
+            level = paragraphLevel;
+            effective = UiBidiClass::B;
+        } else if (raw == UiBidiClass::LRE || raw == UiBidiClass::RLE || raw == UiBidiClass::LRO ||
+                   raw == UiBidiClass::RLO) {
+            const bool rtl = (raw == UiBidiClass::RLE || raw == UiBidiClass::RLO);
+            const uint8_t nextLevel = rtl ? LeastUiGreaterOdd(level) : LeastUiGreaterEven(level);
+            if (nextLevel <= kUiMaxBidiDepth && overflowIsolateCount == 0u && overflowEmbeddingCount == 0u) {
+                ++stackTop;
+                const uint8_t overrideDir = (raw == UiBidiClass::LRO) ? 1u : (raw == UiBidiClass::RLO ? 2u : 0u);
+                stack[stackTop] = StatusEntry{nextLevel, overrideDir, false};
+                level = nextLevel;
+            } else if (overflowIsolateCount == 0u) {
+                ++overflowEmbeddingCount;
+            }
+            effective = UiBidiClass::ON;
+        } else if (IsUiExplicitIsolateOpen(raw)) {
+            if (stack[stackTop].overrideDir == 1u) {
+                effective = UiBidiClass::L;
+            } else if (stack[stackTop].overrideDir == 2u) {
+                effective = UiBidiClass::R;
+            } else {
+                effective = UiBidiClass::ON;
+            }
+            bool rtl = (raw == UiBidiClass::RLI);
+            if (raw == UiBidiClass::FSI) {
+                rtl = DetectUiFirstStrongDirectionInRange(clusters, static_cast<uint32_t>(i + 1u),
+                                                          static_cast<uint32_t>(count)) == UiTextDirection::Rtl;
+            }
+            const uint8_t nextLevel = rtl ? LeastUiGreaterOdd(level) : LeastUiGreaterEven(level);
+            if (nextLevel <= kUiMaxBidiDepth && overflowIsolateCount == 0u && overflowEmbeddingCount == 0u) {
+                ++validIsolateCount;
+                ++stackTop;
+                stack[stackTop] = StatusEntry{nextLevel, 0u, true};
+            } else {
+                ++overflowIsolateCount;
+            }
+        } else if (raw == UiBidiClass::PDI) {
+            if (overflowIsolateCount > 0u) {
+                --overflowIsolateCount;
+            } else if (validIsolateCount > 0u) {
+                overflowEmbeddingCount = 0u;
+                while (stackTop > 0u && !stack[stackTop].isolate) {
+                    --stackTop;
+                }
+                if (stackTop > 0u) {
+                    --stackTop;
+                }
+                --validIsolateCount;
+            }
+            level = stack[stackTop].level;
+            effective = stack[stackTop].overrideDir == 1u
+                            ? UiBidiClass::L
+                            : (stack[stackTop].overrideDir == 2u ? UiBidiClass::R : UiBidiClass::ON);
+        } else if (raw == UiBidiClass::PDF) {
+            if (overflowIsolateCount == 0u) {
+                if (overflowEmbeddingCount > 0u) {
+                    --overflowEmbeddingCount;
+                } else if (stackTop > 0u && !stack[stackTop].isolate) {
+                    --stackTop;
+                }
+            }
+            level = stack[stackTop].level;
+            effective = UiBidiClass::ON;
+        } else {
+            if (stack[stackTop].overrideDir == 1u) {
+                effective = UiBidiClass::L;
+            } else if (stack[stackTop].overrideDir == 2u) {
+                effective = UiBidiClass::R;
+            }
+        }
+
+        if (!outLevels.TryPushBack(level) || !types.TryPushBack(effective)) {
+            outLevels.Clear();
+            return false;
+        }
+    }
+
+    // Pass 2: Weak & Neutral resolution per contiguous embedding-level run (W2..W7, N1..N2, I1..I2).
+    size_t runStart = 0u;
+    while (runStart < count) {
+        if (types[runStart] == UiBidiClass::B) {
+            ++runStart;
+            continue;
+        }
+        const uint8_t runLevel = outLevels[runStart];
+        const UiBidiClass embedDir = (runLevel & 1u) != 0u ? UiBidiClass::R : UiBidiClass::L;
+        size_t runEnd = runStart + 1u;
+        while (runEnd < count && outLevels[runEnd] == runLevel && types[runEnd] != UiBidiClass::B) {
+            ++runEnd;
+        }
+
+        // W2/W3: Convert EN to AN after AL; convert AL to R.
+        UiBidiClass prevStrong = embedDir;
+        for (size_t i = runStart; i < runEnd; ++i) {
+            if (types[i] == UiBidiClass::L || types[i] == UiBidiClass::R || types[i] == UiBidiClass::AL) {
+                prevStrong = types[i];
+            } else if (types[i] == UiBidiClass::EN && prevStrong == UiBidiClass::AL) {
+                types[i] = UiBidiClass::AN;
+            }
+        }
+        for (size_t i = runStart; i < runEnd; ++i) {
+            if (types[i] == UiBidiClass::AL) {
+                types[i] = UiBidiClass::R;
+            }
+        }
+
+        // W4: Single ES between EN/EN; single CS between same numeric types.
+        for (size_t i = runStart + 1u; i + 1u < runEnd; ++i) {
+            if (types[i] == UiBidiClass::ES && types[i - 1u] == UiBidiClass::EN && types[i + 1u] == UiBidiClass::EN) {
+                types[i] = UiBidiClass::EN;
+            } else if (types[i] == UiBidiClass::CS &&
+                       ((types[i - 1u] == UiBidiClass::EN && types[i + 1u] == UiBidiClass::EN) ||
+                        (types[i - 1u] == UiBidiClass::AN && types[i + 1u] == UiBidiClass::AN))) {
+                types[i] = types[i - 1u];
+            }
+        }
+
+        // W5: ET adjacent to EN becomes EN.
+        for (size_t i = runStart; i < runEnd; ++i) {
+            if (types[i] != UiBidiClass::ET) {
+                continue;
+            }
+            size_t etEnd = i + 1u;
+            while (etEnd < runEnd && types[etEnd] == UiBidiClass::ET) {
+                ++etEnd;
+            }
+            const bool prevEn = i > runStart && types[i - 1u] == UiBidiClass::EN;
+            const bool nextEn = etEnd < runEnd && types[etEnd] == UiBidiClass::EN;
+            if (prevEn || nextEn) {
+                for (size_t j = i; j < etEnd; ++j) {
+                    types[j] = UiBidiClass::EN;
+                }
+            }
+            i = etEnd - 1u;
+        }
+
+        // W6: Remaining ES/ET/CS become ON.
+        for (size_t i = runStart; i < runEnd; ++i) {
+            if (types[i] == UiBidiClass::ES || types[i] == UiBidiClass::ET || types[i] == UiBidiClass::CS) {
+                types[i] = UiBidiClass::ON;
+            }
+        }
+
+        // W7: EN after strong L becomes L.
+        prevStrong = embedDir;
+        for (size_t i = runStart; i < runEnd; ++i) {
+            if (types[i] == UiBidiClass::L || types[i] == UiBidiClass::R) {
+                prevStrong = types[i];
+            } else if (types[i] == UiBidiClass::EN && prevStrong == UiBidiClass::L) {
+                types[i] = UiBidiClass::L;
+            }
+        }
+
+        // N1/N2: Resolve neutrals (WS / ON) with EN/AN counting as R for N1.
+        for (size_t i = runStart; i < runEnd; ++i) {
+            if (types[i] != UiBidiClass::WS && types[i] != UiBidiClass::ON) {
+                continue;
+            }
+            size_t nEnd = i + 1u;
+            while (nEnd < runEnd && (types[nEnd] == UiBidiClass::WS || types[nEnd] == UiBidiClass::ON)) {
+                ++nEnd;
+            }
+            UiBidiClass leftDir = embedDir;
+            if (i > runStart) {
+                const UiBidiClass p = types[i - 1u];
+                leftDir = (p == UiBidiClass::L) ? UiBidiClass::L : UiBidiClass::R;
+            }
+            UiBidiClass rightDir = embedDir;
+            if (nEnd < runEnd) {
+                const UiBidiClass n = types[nEnd];
+                rightDir = (n == UiBidiClass::L) ? UiBidiClass::L : UiBidiClass::R;
+            }
+            const UiBidiClass resolved = (leftDir == rightDir) ? leftDir : embedDir;
+            for (size_t j = i; j < nEnd; ++j) {
+                types[j] = resolved;
+            }
+            i = nEnd - 1u;
+        }
+
+        // I1/I2: Resolve implicit levels.
+        for (size_t i = runStart; i < runEnd; ++i) {
+            if ((runLevel & 1u) == 0u) {
+                if (types[i] == UiBidiClass::R) {
+                    outLevels[i] = static_cast<uint8_t>(runLevel + 1u);
+                } else if (types[i] == UiBidiClass::AN || types[i] == UiBidiClass::EN) {
+                    outLevels[i] = static_cast<uint8_t>(runLevel + 2u);
+                }
+            } else {
+                if (types[i] == UiBidiClass::L || types[i] == UiBidiClass::EN || types[i] == UiBidiClass::AN) {
+                    outLevels[i] = static_cast<uint8_t>(runLevel + 1u);
+                }
+            }
+        }
+
+        runStart = runEnd;
+    }
+    return true;
+}
+
+// UAX #9 L1 + L2 visual reordering for one line slice [startCluster .. startCluster + count).
+// Outputs local logical indices [0..count) in visual left-to-right order and L1-synced logical levels.
+[[nodiscard]] bool OrderUiVisualClusters(Span<const uint8_t> levels, Span<const UiRawCluster> clusters,
+                                         size_t startCluster, size_t count, bool baseRtl, AllocatorContext allocator,
+                                         Array<uint32_t>& outVisualToLocal, Array<uint8_t>& outLocalLevels) noexcept {
+    outVisualToLocal.Clear();
+    outLocalLevels.Clear();
+    if (count == 0u) {
+        return true;
+    }
+    if (!outVisualToLocal.Reserve(count) || !outLocalLevels.Reserve(count)) {
+        return false;
+    }
+    Array<uint8_t> workLevels(allocator);
+    if (!workLevels.Reserve(count)) {
+        return false;
+    }
+    const uint8_t paragraphLevel = baseRtl ? 1u : 0u;
+    for (size_t i = 0u; i < count; ++i) {
+        const uint8_t lv = levels[startCluster + i];
+        if (!outVisualToLocal.TryPushBack(static_cast<uint32_t>(i)) || !outLocalLevels.TryPushBack(lv) ||
+            !workLevels.TryPushBack(lv)) {
+            return false;
+        }
+    }
+
+    // UAX #9 L1: Reset trailing WS / B / explicit format controls to paragraphLevel (preserving CS like NBSP/NNBSP).
+    for (size_t i = count; i > 0u; --i) {
+        const UiRawCluster& cl = clusters[startCluster + i - 1u];
+        const UiBidiClass cls = ClassifyUiBidi(cl.baseCodePoint);
+        if (cl.isLineBreak || cls == UiBidiClass::WS || IsUiExplicitBidiFormat(cls)) {
+            outLocalLevels.Data()[i - 1u] = paragraphLevel;
+            workLevels.Data()[i - 1u] = paragraphLevel;
+        } else {
+            break;
+        }
+    }
+
+    // UAX #9 L2: Reverse contiguous spans from maxLevel down to minOddLevel.
+    uint8_t maxLevel = 0u;
+    uint8_t minOddLevel = 255u;
+    for (size_t i = 0u; i < count; ++i) {
+        const uint8_t lv = workLevels.Data()[i];
+        if (lv > maxLevel) {
+            maxLevel = lv;
+        }
+        if ((lv & 1u) != 0u && lv < minOddLevel) {
+            minOddLevel = lv;
+        }
+    }
+    if (minOddLevel <= maxLevel) {
+        for (uint32_t lv = maxLevel; lv >= minOddLevel; --lv) {
+            size_t i = 0u;
+            while (i < count) {
+                if (workLevels.Data()[i] < lv) {
+                    ++i;
+                    continue;
+                }
+                size_t end = i + 1u;
+                while (end < count && workLevels.Data()[end] >= lv) {
+                    ++end;
+                }
+                size_t left = i;
+                size_t right = end - 1u;
+                while (left < right) {
+                    const uint32_t tmpIdx = outVisualToLocal.Data()[left];
+                    outVisualToLocal.Data()[left] = outVisualToLocal.Data()[right];
+                    outVisualToLocal.Data()[right] = tmpIdx;
+                    const uint8_t tmpLv = workLevels.Data()[left];
+                    workLevels.Data()[left] = workLevels.Data()[right];
+                    workLevels.Data()[right] = tmpLv;
+                    ++left;
+                    --right;
+                }
+                i = end;
+            }
+            if (lv == 0u) {
+                break;
+            }
+        }
+    }
+    return true;
 }
 
 [[nodiscard]] bool CopyLayoutToOutput(const Array<UiTextRunInfo>& srcRuns,
@@ -1127,29 +1948,8 @@ Result<void> NovaRmlFontEngine::QueryParagraphLayout(StringView utf8, const UiTe
     const float ascentPx = fm.ascent > 0.0f ? fm.ascent : static_cast<float>(clampedSize) * 0.8f;
     const float descentPx = fm.descent >= 0.0f ? fm.descent : static_cast<float>(clampedSize) * 0.2f;
 
-    // Resolve paragraph base direction.
-    bool baseRtl = (request.direction == UiTextDirection::Rtl);
-    if (request.direction == UiTextDirection::Auto && !utf8.IsEmpty()) {
-        const uint8_t* bytes = reinterpret_cast<const uint8_t*>(utf8.Data());
-        const size_t len = utf8.Size();
-        size_t pos = 0u;
-        while (pos < len) {
-            const Utf8Decoded dec = DecodeUtf8(bytes, len, pos);
-            if (dec.error != Utf8Error::Ok) {
-                pos += 1u;
-                continue;
-            }
-            pos += dec.byteLength;
-            if (IsRtlStrongCodepoint(dec.codePoint)) {
-                baseRtl = true;
-                break;
-            }
-            if (IsLtrStrongCodepoint(dec.codePoint)) {
-                baseRtl = false;
-                break;
-            }
-        }
-    }
+    // Resolve paragraph base direction via UAX #9 first-strong (isolate-aware; excludes Arabic-Indic digits & marks).
+    const bool baseRtl = (ResolveUiParagraphDirection(utf8, request.direction) == UiTextDirection::Rtl);
 
     const bool hasUtf8Errors = !utf8.IsEmpty() && !ValidateUtf8(utf8.Data(), utf8.Size()).IsValid();
 #if defined(_WIN32)
@@ -1186,27 +1986,125 @@ Result<void> NovaRmlFontEngine::QueryParagraphLayout(StringView utf8, const UiTe
         return Result<void>::Failure(MakeUiError(ErrorCode::OutOfMemory, "paragraph layout array reserve OOM", 6));
     }
 
-    // Working buffers for hard-line cluster advances & visual line building.
-    struct RawCluster {
-        uint32_t startByte = 0u;
-        uint32_t endByte = 0u;
-        float advancePx = 0.0f;
-        ClusterDirClass dirClass = ClusterDirClass::Neutral;
-        bool isLineBreak = false;
-        bool breakableAfter = false;
-    };
-    Array<RawCluster> rawClusters(allocator);
+    // 1. Segment the entire paragraph into UAX #29 extended grapheme clusters.
+    Array<UiRawCluster> rawClusters(allocator);
+    if (!SegmentUiGraphemeClusters(utf8, rawClusters)) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::OutOfMemory, "cluster buffer OOM", 7));
+    }
+
+    // 2. Resolve UAX #9 BiDi levels across the paragraph (with BidiClass::B isolation across hard breaks).
+    Array<uint8_t> bidiLevels(allocator);
+    if (!ResolveUiBidiLevels(rawClusters.AsSpan(), baseRtl, allocator, bidiLevels)) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::OutOfMemory, "bidi levels OOM", 8));
+    }
+
+    // 3. Measure cluster advances per hard line (WebCanvas TextMetrics when attached, else atlas metrics).
     Array<uint32_t> webEnds(allocator);
     Array<float> webLeading(allocator);
     Array<float> webTrailing(allocator);
-    Array<uint8_t> clusterLevels(allocator);
-    Array<uint32_t> visualIndices(allocator);
+    for (size_t segStart = 0u; segStart < rawClusters.Size();) {
+        if (rawClusters.Data()[segStart].isLineBreak) {
+            rawClusters.Data()[segStart].advancePx = 0.0f;
+            ++segStart;
+            continue;
+        }
+        size_t segEnd = segStart;
+        while (segEnd < rawClusters.Size() && !rawClusters.Data()[segEnd].isLineBreak) {
+            ++segEnd;
+        }
+        const uint32_t lineStartByte = rawClusters.Data()[segStart].startByte;
+        const uint32_t lineEndByte = rawClusters.Data()[segEnd - 1u].endByte;
+        const StringView lineSlice(utf8.Data() + lineStartByte, lineEndByte - lineStartByte);
+        const size_t segCount = segEnd - segStart;
 
+        bool measuredViaWeb = false;
+        if (isWebRasterizer && webHostAvailable && segCount > 0u && lineSlice.Size() <= 4096u && !hasUtf8Errors) {
+            webEnds.Clear();
+            webLeading.Clear();
+            webTrailing.Clear();
+            if (webEnds.Reserve(segCount) && webLeading.Reserve(segCount) && webTrailing.Reserve(segCount)) {
+                for (size_t k = 0u; k < segCount; ++k) {
+                    (void)webEnds.TryPushBack(rawClusters.Data()[segStart + k].endByte - lineStartByte);
+                    (void)webLeading.TryPushBack(0.0f);
+                    (void)webTrailing.TryPushBack(0.0f);
+                }
+                bool usedNative = false;
+                if (MeasureWebCanvasLineClusters(family, static_cast<uint16_t>(clampedSize), 400u, 0u, fm.scale,
+                                                 baseRtl, lineSlice, webEnds.AsSpan(), webLeading.AsSpan(),
+                                                 webTrailing.AsSpan(), usedNative)) {
+                    measuredViaWeb = true;
+                    if (usedNative) {
+                        anyWebNativeClusterApi = true;
+                    } else {
+                        anyWebFallback = true;
+                    }
+                    for (size_t k = 0u; k < segCount; ++k) {
+                        UiRawCluster& rc = rawClusters.Data()[segStart + k];
+                        rc.advancePx = rc.isZeroWidthControl
+                                           ? 0.0f
+                                           : fabsf(webTrailing.Data()[k] - webLeading.Data()[k]);
+                    }
+                }
+            }
+        }
+
+        if (!measuredViaWeb) {
+            for (size_t i = segStart; i < segEnd; ++i) {
+                UiRawCluster& rc = rawClusters.Data()[i];
+                if (rc.isZeroWidthControl) {
+                    rc.advancePx = 0.0f;
+                    continue;
+                }
+                const StringView cView(utf8.Data() + rc.startByte, rc.endByte - rc.startByte);
+                uint32_t scalarCp = 0xFFFDu;
+                const bool scalar = IsScalarFastCluster(cView, scalarCp);
+                if (scalar && IsZeroWidthWhitespace(scalarCp)) {
+                    rc.advancePx = 0.0f;
+                    continue;
+                }
+                GlyphKey key{};
+                key.fontFamilyHash = familyHash;
+                key.codepoint = scalar ? scalarCp : 0xFFFCu;
+                key.pixelSize = static_cast<uint16_t>(clampedSize);
+                key.weight = 400u;
+                key.scaleMilli = static_cast<uint16_t>(RoundToInt32(fm.scale * 1000.0f));
+                key.style = 0u;
+                key.fontVersion = m_fontKeyVersion;
+                bool pageEvicted = false;
+                AtlasGlyphEntry entry{};
+                if (!scalar && m_rasterizer->SupportsTextRuns()) {
+                    const bool clusterRtl = (bidiLevels.Data()[i] & 1u) != 0u;
+                    entry = m_atlas->ResolveRunImpl(key, family, *m_rasterizer, cView, clusterRtl, &pageEvicted, 0,
+                                                    true, false);
+                } else {
+                    const uint8_t* cb = reinterpret_cast<const uint8_t*>(cView.Data());
+                    const Utf8Decoded dec = DecodeUtf8(cb, cView.Size(), 0u);
+                    key.codepoint = (dec.error == Utf8Error::Ok) ? dec.codePoint : 0xFFFDu;
+                    entry = m_atlas->ResolveImpl(key, family, *m_rasterizer, &pageEvicted, {}, false, 0, false, false);
+                }
+                if (pageEvicted) {
+                    evictedAny = true;
+                }
+                if (entry.isPlaceholder) {
+                    hasMissingGlyphs = true;
+                }
+                rc.advancePx = entry.advancePx > 0 ? static_cast<float>(entry.advancePx) : 0.0f;
+            }
+        }
+        segStart = segEnd;
+    }
+
+    // 4. Mark UAX #14 line-break opportunities (respecting NBSP/NNBSP/WJ glue & CJK kinsoku).
+    MarkUiLineBreakOpportunities(rawClusters);
+
+    Array<uint32_t> lineVisualOrder(allocator);
+    Array<uint8_t> lineFinalLevels(allocator);
     uint32_t currentLineIndex = 0u;
     float maxObservedLineWidth = 0.0f;
+    const uint8_t baseLevel = baseRtl ? 1u : 0u;
 
-    auto finalizeVisualLine = [&](const RawCluster* lineClusters, size_t count, bool hasTrailingBreak,
-                                  const RawCluster* breakCluster) noexcept -> bool {
+    auto finalizeVisualLine = [&](size_t lineClusterStart, size_t count, bool hasTrailingBreak,
+                                  const UiRawCluster* breakCluster) noexcept -> bool {
         const float lineY = static_cast<float>(currentLineIndex) * lineHeightPx;
         if (count == 0u) {
             if (hasTrailingBreak && breakCluster != nullptr) {
@@ -1215,7 +2113,7 @@ Result<void> NovaRmlFontEngine::QueryParagraphLayout(StringView utf8, const UiTe
                 brk.logicalEndByte = breakCluster->endByte;
                 brk.lineIndex = currentLineIndex;
                 brk.visualOrder = 0u;
-                brk.bidiLevel = baseRtl ? 1u : 0u;
+                brk.bidiLevel = baseLevel;
                 brk.isRtl = baseRtl;
                 brk.isLineBreak = true;
                 brk.leadingX = 0.0f;
@@ -1235,102 +2133,11 @@ Result<void> NovaRmlFontEngine::QueryParagraphLayout(StringView utf8, const UiTe
             return true;
         }
 
-        clusterLevels.Clear();
-        if (!clusterLevels.Reserve(count)) {
+        if (!OrderUiVisualClusters(bidiLevels.AsSpan(), rawClusters.AsSpan(), lineClusterStart, count, baseRtl,
+                                   allocator, lineVisualOrder, lineFinalLevels)) {
             return false;
         }
-        const uint8_t baseLevel = baseRtl ? 1u : 0u;
-        for (size_t i = 0u; i < count; ++i) {
-            const ClusterDirClass dc = lineClusters[i].dirClass;
-            uint8_t lvl = baseLevel;
-            if (dc == ClusterDirClass::Rtl) {
-                lvl = 1u;
-            } else if (dc == ClusterDirClass::Ltr) {
-                lvl = 0u;
-            } else if (dc == ClusterDirClass::Digit) {
-                // Digits always read LTR (even inside RTL base paragraphs, level 2 -> even).
-                lvl = baseRtl ? 2u : 0u;
-            } else {
-                lvl = 0xFFu; // Neutral resolved in second pass
-            }
-            if (!clusterLevels.TryPushBack(lvl)) {
-                return false;
-            }
-        }
-        // Resolve neutrals between strong/digit runs against neighboring direction or base direction.
-        for (size_t i = 0u; i < count; ++i) {
-            if (clusterLevels.Data()[i] != 0xFFu) {
-                continue;
-            }
-            uint8_t prevLvl = baseLevel;
-            for (size_t p = i; p > 0u; --p) {
-                if (clusterLevels.Data()[p - 1u] != 0xFFu) {
-                    prevLvl = clusterLevels.Data()[p - 1u];
-                    break;
-                }
-            }
-            uint8_t nextLvl = baseLevel;
-            for (size_t n = i + 1u; n < count; ++n) {
-                if (clusterLevels.Data()[n] != 0xFFu) {
-                    nextLvl = clusterLevels.Data()[n];
-                    break;
-                }
-            }
-            clusterLevels.Data()[i] = ((prevLvl & 1u) == (nextLvl & 1u)) ? ((prevLvl & 1u) ? 1u : 0u) : baseLevel;
-        }
 
-        // Partition line clusters into contiguous directional runs by level parity (LTR vs RTL).
-        struct TempRun {
-            size_t startIdx = 0u;
-            size_t count = 0u;
-            uint8_t level = 0u;
-            bool isRtl = false;
-            float width = 0.0f;
-            float x = 0.0f;
-        };
-        Array<TempRun> lineRuns(allocator);
-        if (!lineRuns.Reserve(8u)) {
-            return false;
-        }
-        for (size_t i = 0u; i < count;) {
-            const uint8_t lvl = clusterLevels.Data()[i];
-            const bool rtlRun = (lvl & 1u) != 0u;
-            size_t j = i + 1u;
-            float w = lineClusters[i].advancePx;
-            while (j < count && ((clusterLevels.Data()[j] & 1u) != 0u) == rtlRun) {
-                w += lineClusters[j].advancePx;
-                ++j;
-            }
-            TempRun tr{};
-            tr.startIdx = i;
-            tr.count = j - i;
-            tr.level = lvl;
-            tr.isRtl = rtlRun;
-            tr.width = w;
-            if (lineRuns.Size() >= lineRuns.Capacity() && !lineRuns.Reserve(lineRuns.Capacity() * 2u + 8u)) {
-                return false;
-            }
-            if (!lineRuns.TryPushBack(tr)) {
-                return false;
-            }
-            i = j;
-        }
-
-        // Compute visual left-to-right run ordering:
-        // - LTR base: runs placed left-to-right in logical order [0 .. numRuns-1].
-        // - RTL base: runs placed left-to-right in reversed logical order [numRuns-1 .. 0].
-        const size_t numRuns = lineRuns.Size();
-        float penX = 0.0f;
-        for (size_t v = 0u; v < numRuns; ++v) {
-            const size_t rIdx = baseRtl ? (numRuns - 1u - v) : v;
-            lineRuns.Data()[rIdx].x = penX;
-            penX += lineRuns.Data()[rIdx].width;
-        }
-        if (penX > maxObservedLineWidth) {
-            maxObservedLineWidth = penX;
-        }
-
-        // Emit UiTextClusterInfo in logical order with exact visualOrder, leadingX, trailingX, minX, maxX.
         const uint32_t clusterBaseIdx = static_cast<uint32_t>(clusters.Size());
         if (clusters.Size() + count + (hasTrailingBreak ? 1u : 0u) > clusters.Capacity()) {
             if (!clusters.Reserve(clusters.Size() + count + 16u)) {
@@ -1338,11 +2145,12 @@ Result<void> NovaRmlFontEngine::QueryParagraphLayout(StringView utf8, const UiTe
             }
         }
         for (size_t i = 0u; i < count; ++i) {
+            const UiRawCluster& rc = rawClusters.Data()[lineClusterStart + i];
             UiTextClusterInfo ci{};
-            ci.logicalStartByte = lineClusters[i].startByte;
-            ci.logicalEndByte = lineClusters[i].endByte;
+            ci.logicalStartByte = rc.startByte;
+            ci.logicalEndByte = rc.endByte;
             ci.lineIndex = currentLineIndex;
-            ci.bidiLevel = clusterLevels.Data()[i];
+            ci.bidiLevel = lineFinalLevels.Data()[i];
             ci.isRtl = (ci.bidiLevel & 1u) != 0u;
             ci.y = lineY;
             ci.height = lineHeightPx;
@@ -1351,39 +2159,94 @@ Result<void> NovaRmlFontEngine::QueryParagraphLayout(StringView utf8, const UiTe
             }
         }
 
-        uint32_t nextVisualOrder = 0u;
-        for (size_t v = 0u; v < numRuns; ++v) {
-            const size_t rIdx = baseRtl ? (numRuns - 1u - v) : v;
-            const TempRun& tr = lineRuns.Data()[rIdx];
-            if (!tr.isRtl) {
-                float cx = tr.x;
-                for (size_t k = 0u; k < tr.count; ++k) {
-                    const size_t li = tr.startIdx + k;
-                    UiTextClusterInfo& ci = clusters.Data()[clusterBaseIdx + li];
-                    const float adv = lineClusters[li].advancePx;
-                    ci.visualOrder = nextVisualOrder++;
-                    ci.minX = cx;
-                    ci.maxX = cx + adv;
-                    ci.leadingX = ci.minX;
-                    ci.trailingX = ci.maxX;
-                    cx += adv;
-                }
-            } else {
-                // Inside an RTL run, visual left-to-right order is reversed from logical order:
-                // logical last cluster is leftmost, logical first cluster is rightmost (leadingX > trailingX).
-                float cx = tr.x;
-                for (size_t k = tr.count; k > 0u; --k) {
-                    const size_t li = tr.startIdx + (k - 1u);
-                    UiTextClusterInfo& ci = clusters.Data()[clusterBaseIdx + li];
-                    const float adv = lineClusters[li].advancePx;
-                    ci.visualOrder = nextVisualOrder++;
-                    ci.minX = cx;
-                    ci.maxX = cx + adv;
-                    ci.leadingX = ci.maxX;
-                    ci.trailingX = ci.minX;
-                    cx += adv;
-                }
+        // Lay out clusters in UAX #9 L2 visual left-to-right order and group contiguous runs.
+        const size_t lineRunsStart = runs.Size();
+        float penX = 0.0f;
+        bool hasOpenRun = false;
+        UiTextRunInfo currentRun{};
+        uint32_t runMinLocal = 0u;
+        uint32_t runMaxLocal = 0u;
+        uint32_t nextRunVisualOrder = 0u;
+
+        auto flushRun = [&]() noexcept -> bool {
+            if (!hasOpenRun) {
+                return true;
             }
+            currentRun.clusterStart = clusterBaseIdx + runMinLocal;
+            currentRun.clusterCount = (runMaxLocal - runMinLocal) + 1u;
+            currentRun.logicalStartByte = clusters.Data()[currentRun.clusterStart].logicalStartByte;
+            currentRun.logicalEndByte =
+                clusters.Data()[currentRun.clusterStart + currentRun.clusterCount - 1u].logicalEndByte;
+            if (runs.Size() >= runs.Capacity() && !runs.Reserve(runs.Capacity() * 2u + 8u)) {
+                return false;
+            }
+            if (!runs.TryPushBack(currentRun)) {
+                return false;
+            }
+            ++nextRunVisualOrder;
+            hasOpenRun = false;
+            return true;
+        };
+
+        for (size_t v = 0u; v < count; ++v) {
+            const uint32_t li = lineVisualOrder.Data()[v];
+            UiTextClusterInfo& ci = clusters.Data()[clusterBaseIdx + li];
+            const float adv = rawClusters.Data()[lineClusterStart + li].advancePx;
+            const float startX = penX;
+            const float endX = penX + adv;
+            ci.visualOrder = static_cast<uint32_t>(v);
+            ci.minX = startX;
+            ci.maxX = endX;
+            if (ci.isRtl) {
+                ci.leadingX = endX;
+                ci.trailingX = startX;
+            } else {
+                ci.leadingX = startX;
+                ci.trailingX = endX;
+            }
+            penX = endX;
+
+            const bool canMerge =
+                hasOpenRun && ci.bidiLevel == currentRun.bidiLevel &&
+                ((!ci.isRtl && li == runMaxLocal + 1u) || (ci.isRtl && runMinLocal > 0u && li == runMinLocal - 1u));
+            if (canMerge) {
+                if (li < runMinLocal) runMinLocal = li;
+                if (li > runMaxLocal) runMaxLocal = li;
+                currentRun.width = endX - currentRun.x;
+            } else {
+                if (!flushRun()) {
+                    return false;
+                }
+                currentRun = UiTextRunInfo{};
+                currentRun.lineIndex = currentLineIndex;
+                currentRun.visualOrder = nextRunVisualOrder;
+                currentRun.bidiLevel = ci.bidiLevel;
+                currentRun.isRtl = ci.isRtl;
+                currentRun.x = startX;
+                currentRun.y = lineY;
+                currentRun.width = adv;
+                currentRun.height = lineHeightPx;
+                runMinLocal = li;
+                runMaxLocal = li;
+                hasOpenRun = true;
+            }
+        }
+        if (!flushRun()) {
+            return false;
+        }
+        if (penX > maxObservedLineWidth) {
+            maxObservedLineWidth = penX;
+        }
+
+        // Sort this line's emitted runs into logicalStartByte order while preserving visualOrder.
+        for (size_t i = lineRunsStart + 1u; i < runs.Size(); ++i) {
+            const UiTextRunInfo keyRun = runs.Data()[i];
+            size_t j = i;
+            while (j > lineRunsStart && keyRun.logicalStartByte < runs.Data()[j - 1u].logicalStartByte) {
+                runs.Data()[j] = runs.Data()[j - 1u];
+                --j;
+            }
+            runs.Data()[j] = keyRun;
         }
 
         if (hasTrailingBreak && breakCluster != nullptr) {
@@ -1391,7 +2254,7 @@ Result<void> NovaRmlFontEngine::QueryParagraphLayout(StringView utf8, const UiTe
             brk.logicalStartByte = breakCluster->startByte;
             brk.logicalEndByte = breakCluster->endByte;
             brk.lineIndex = currentLineIndex;
-            brk.visualOrder = nextVisualOrder;
+            brk.visualOrder = static_cast<uint32_t>(count);
             brk.bidiLevel = baseLevel;
             brk.isRtl = baseRtl;
             brk.isLineBreak = true;
@@ -1405,190 +2268,53 @@ Result<void> NovaRmlFontEngine::QueryParagraphLayout(StringView utf8, const UiTe
                 return false;
             }
         }
-
-        // Emit UiTextRunInfo in logical order with explicit visualOrder.
-        if (runs.Size() + numRuns > runs.Capacity()) {
-            if (!runs.Reserve(runs.Size() + numRuns + 8u)) {
-                return false;
-            }
-        }
-        for (size_t r = 0u; r < numRuns; ++r) {
-            const TempRun& tr = lineRuns.Data()[r];
-            UiTextRunInfo ri{};
-            ri.logicalStartByte = lineClusters[tr.startIdx].startByte;
-            ri.logicalEndByte = lineClusters[tr.startIdx + tr.count - 1u].endByte;
-            ri.lineIndex = currentLineIndex;
-            ri.visualOrder = static_cast<uint32_t>(baseRtl ? (numRuns - 1u - r) : r);
-            ri.clusterStart = clusterBaseIdx + static_cast<uint32_t>(tr.startIdx);
-            ri.clusterCount = static_cast<uint32_t>(tr.count);
-            ri.bidiLevel = tr.level;
-            ri.isRtl = tr.isRtl;
-            ri.x = tr.x;
-            ri.y = lineY;
-            ri.width = tr.width;
-            ri.height = lineHeightPx;
-            if (!runs.TryPushBack(ri)) {
-                return false;
-            }
-        }
         return true;
     };
 
-    // Walk hard lines split on \r\n, \n, or \r.
+    // 5. Greedy UAX #14 line wrapping (never splitting inside a grapheme cluster or across no-break glue/WJ).
     const uint32_t totalLen = static_cast<uint32_t>(utf8.Size());
-    uint32_t pos = 0u;
+    const bool wrapping = maxWidth > 0.0f;
+    size_t lineStart = 0u;
     bool endedWithHardBreak = false;
-    while (pos < totalLen) {
-        const uint32_t lineStart = pos;
-        uint32_t lineEnd = pos;
-        while (lineEnd < totalLen && utf8.Data()[lineEnd] != '\n' && utf8.Data()[lineEnd] != '\r') {
-            ++lineEnd;
-        }
-        uint32_t breakEnd = lineEnd;
-        if (breakEnd < totalLen) {
-            if (utf8.Data()[breakEnd] == '\r' && breakEnd + 1u < totalLen && utf8.Data()[breakEnd + 1u] == '\n') {
-                breakEnd += 2u;
-            } else {
-                breakEnd += 1u;
+    while (lineStart < rawClusters.Size()) {
+        float accumW = 0.0f;
+        size_t cursor = lineStart;
+        size_t lastOpportunityEnd = lineStart;
+        bool hasBreak = false;
+        const UiRawCluster* breakCluster = nullptr;
+
+        while (cursor < rawClusters.Size()) {
+            const UiRawCluster& rc = rawClusters.Data()[cursor];
+            if (rc.isLineBreak) {
+                hasBreak = true;
+                breakCluster = &rc;
+                break;
+            }
+            const float nextW = accumW + rc.advancePx;
+            if (wrapping && cursor > lineStart && !IsUiBreakableWhitespaceCodePoint(rc.baseCodePoint) &&
+                nextW > maxWidth) {
+                if (lastOpportunityEnd > lineStart) {
+                    cursor = lastOpportunityEnd;
+                }
+                break;
+            }
+            accumW = nextW;
+            ++cursor;
+            if (rc.breakableAfter) {
+                lastOpportunityEnd = cursor;
             }
         }
-        const bool hasBreak = (breakEnd > lineEnd);
+
+        const size_t visCount = cursor - lineStart;
+        if (!hasBreak && visCount == 0u && cursor < rawClusters.Size()) {
+            ++cursor;
+        }
+        if (!finalizeVisualLine(lineStart, cursor - lineStart, hasBreak, breakCluster)) {
+            return Result<void>::Failure(MakeUiError(ErrorCode::OutOfMemory, "visual line build OOM", 9));
+        }
+        ++currentLineIndex;
         endedWithHardBreak = hasBreak;
-
-        rawClusters.Clear();
-        const StringView lineSlice(utf8.Data() + lineStart, lineEnd - lineStart);
-        uint32_t relPos = 0u;
-        while (relPos < lineSlice.Size()) {
-            const uint32_t nextRel = FindNextClusterBoundary(lineSlice, relPos);
-            const uint32_t cLen = nextRel > relPos ? (nextRel - relPos) : 1u;
-            const StringView clusterView(lineSlice.Data() + relPos, cLen);
-            RawCluster rc{};
-            rc.startByte = lineStart + relPos;
-            rc.endByte = lineStart + relPos + cLen;
-            rc.dirClass = ClassifyClusterDirection(clusterView);
-            rc.breakableAfter = IsClusterSoftBreakAfter(clusterView);
-            if (rawClusters.Size() >= rawClusters.Capacity() &&
-                !rawClusters.Reserve(rawClusters.Capacity() * 2u + 32u)) {
-                return Result<void>::Failure(MakeUiError(ErrorCode::OutOfMemory, "cluster buffer OOM", 7));
-            }
-            if (!rawClusters.TryPushBack(rc)) {
-                return Result<void>::Failure(MakeUiError(ErrorCode::OutOfMemory, "cluster push OOM", 8));
-            }
-            relPos += cLen;
-        }
-
-        // Measure cluster advances for this hard line.
-        bool measuredViaWeb = false;
-        if (isWebRasterizer && webHostAvailable && !rawClusters.IsEmpty() && lineSlice.Size() <= 4096u &&
-            !hasUtf8Errors) {
-            webEnds.Clear();
-            webLeading.Clear();
-            webTrailing.Clear();
-            if (webEnds.Reserve(rawClusters.Size()) && webLeading.Reserve(rawClusters.Size()) &&
-                webTrailing.Reserve(rawClusters.Size())) {
-                for (size_t i = 0u; i < rawClusters.Size(); ++i) {
-                    (void)webEnds.TryPushBack(rawClusters.Data()[i].endByte - lineStart);
-                    (void)webLeading.TryPushBack(0.0f);
-                    (void)webTrailing.TryPushBack(0.0f);
-                }
-                bool usedNative = false;
-                if (MeasureWebCanvasLineClusters(family, static_cast<uint16_t>(clampedSize), 400u, 0u, fm.scale,
-                                                 baseRtl, lineSlice, webEnds.AsSpan(), webLeading.AsSpan(),
-                                                 webTrailing.AsSpan(), usedNative)) {
-                    measuredViaWeb = true;
-                    if (usedNative) {
-                        anyWebNativeClusterApi = true;
-                    } else {
-                        anyWebFallback = true;
-                    }
-                    for (size_t i = 0u; i < rawClusters.Size(); ++i) {
-                        const float spanW = fabsf(webTrailing.Data()[i] - webLeading.Data()[i]);
-                        rawClusters.Data()[i].advancePx = spanW;
-                    }
-                }
-            }
-        }
-
-        if (!measuredViaWeb) {
-            for (size_t i = 0u; i < rawClusters.Size(); ++i) {
-                RawCluster& rc = rawClusters.Data()[i];
-                const StringView cView(utf8.Data() + rc.startByte, rc.endByte - rc.startByte);
-                uint32_t scalarCp = 0xFFFDu;
-                const bool scalar = IsScalarFastCluster(cView, scalarCp);
-                if (scalar && IsZeroWidthWhitespace(scalarCp)) {
-                    rc.advancePx = 0.0f;
-                    continue;
-                }
-                GlyphKey key{};
-                key.fontFamilyHash = familyHash;
-                key.codepoint = scalar ? scalarCp : 0xFFFCu;
-                key.pixelSize = static_cast<uint16_t>(clampedSize);
-                key.weight = 400u;
-                key.scaleMilli = static_cast<uint16_t>(RoundToInt32(fm.scale * 1000.0f));
-                key.style = 0u;
-                key.fontVersion = m_fontKeyVersion;
-                bool pageEvicted = false;
-                AtlasGlyphEntry entry{};
-                if (!scalar && m_rasterizer->SupportsTextRuns()) {
-                    entry = m_atlas->ResolveRunImpl(key, family, *m_rasterizer, cView,
-                                                    rc.dirClass == ClusterDirClass::Rtl, &pageEvicted, 0, true, false);
-                } else {
-                    const uint8_t* cb = reinterpret_cast<const uint8_t*>(cView.Data());
-                    const Utf8Decoded dec = DecodeUtf8(cb, cView.Size(), 0u);
-                    key.codepoint = (dec.error == Utf8Error::Ok) ? dec.codePoint : 0xFFFDu;
-                    entry = m_atlas->ResolveImpl(key, family, *m_rasterizer, &pageEvicted, {}, false, 0, false, false);
-                }
-                if (pageEvicted) {
-                    evictedAny = true;
-                }
-                if (entry.isPlaceholder) {
-                    hasMissingGlyphs = true;
-                }
-                rc.advancePx = entry.advancePx > 0 ? static_cast<float>(entry.advancePx) : 0.0f;
-            }
-        }
-
-        RawCluster brkCluster{};
-        brkCluster.startByte = lineEnd;
-        brkCluster.endByte = breakEnd;
-        brkCluster.isLineBreak = true;
-
-        // Soft wrap into visual lines if maxWidth > 0, never splitting inside a grapheme cluster.
-        if (maxWidth > 0.0f && !rawClusters.IsEmpty()) {
-            size_t segStart = 0u;
-            while (segStart < rawClusters.Size()) {
-                float accumW = 0.0f;
-                size_t segEnd = segStart;
-                size_t lastBreakOpportunity = segStart;
-                while (segEnd < rawClusters.Size()) {
-                    const float nextW = accumW + rawClusters.Data()[segEnd].advancePx;
-                    if (segEnd > segStart && nextW > maxWidth) {
-                        break;
-                    }
-                    accumW = nextW;
-                    ++segEnd;
-                    if (rawClusters.Data()[segEnd - 1u].breakableAfter) {
-                        lastBreakOpportunity = segEnd;
-                    }
-                }
-                if (segEnd < rawClusters.Size() && lastBreakOpportunity > segStart) {
-                    segEnd = lastBreakOpportunity;
-                }
-                const bool isLastSegment = (segEnd >= rawClusters.Size());
-                if (!finalizeVisualLine(rawClusters.Data() + segStart, segEnd - segStart,
-                                        isLastSegment && hasBreak, &brkCluster)) {
-                    return Result<void>::Failure(MakeUiError(ErrorCode::OutOfMemory, "visual line build OOM", 9));
-                }
-                ++currentLineIndex;
-                segStart = segEnd;
-            }
-        } else {
-            if (!finalizeVisualLine(rawClusters.Data(), rawClusters.Size(), hasBreak, &brkCluster)) {
-                return Result<void>::Failure(MakeUiError(ErrorCode::OutOfMemory, "hard line build OOM", 10));
-            }
-            ++currentLineIndex;
-        }
-        pos = breakEnd;
+        lineStart = hasBreak ? (cursor + 1u) : cursor;
     }
 
     if (totalLen == 0u || endedWithHardBreak) {
