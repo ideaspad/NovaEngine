@@ -244,3 +244,25 @@
 - **C 组（`rev-r11-c` 5/5 PASS）**：
   - `b4b3422`（`r11-ai-probe-diag` + `R11-FIX-PROFILES-STRIP`）：修复 Round 7 `304ffb8` 在 `profiles.py` 引入的 `stripPolicy` 优先级回归，使 `harden_export/verify.py` 全三阶段 **1,095/1,095 恢复通过** + `test_target_profiles.py` 11/11 + `ai_probe` 96+23（0 Shipping 符号）+ `harden_diag` 2,357/2,312（严守 7 公共头与 0 Shipping 符号）。
   - `9ee89f0`、`0ed5db6`、`4a8784c`、`51285c8`：`web_host`/`device`（25/25 + 真机 Chrome `device/verify.py` 14/14 诚实标注 `performance=blocked`）、`blind` 纯度/模式/Shipping 夹具（仅引擎夹具加固，无盲测外推）、以及 `vulkan_android` 2 路主机契约合并验证（342+653 项，严格标注仅 Windows 主机离线契约，无真机 Android 运行声称）。
+
+---
+
+## 十一、Round 12 跨后端真机像素一致、CMake 工具链隔离、剩余引擎头与 Post-R11 主线联合验证收口（`fc59941..3f98134`，15/15 + 4/4 全过）
+
+### 11.1 Post-R11 主线 `fc59941` 整仓联合构建与双真机 GPU 验证（`r12-main-verify`，4 大组全过，0 失败 0 泄漏）
+- **MSVC VS 17 2022 x64 Release（RmlUi `rmlui-58c75153`，0 `LNK4044`）**：`nova_verify_foundation_links`（36/36 单头、46 C++、321 includes、0 违规）、`nova_foundation_tests`（68/9,136）、`nova_runtime_2d_tests`（35 套件）、`nova_runtime_ui_components_tests`、`nova_runtime_gameplay_w10_tests`、`nova_wave_integration_tests`（12,940）、`nova_runtime_telemetry_tests`（96）、`nova_runtime_2d_purity_probe`、`nova_headless_tests`（18 组）、Win32 `win32_*` 5/5、`tests/authoring`（0 `LNK4044`，`nova_qa_runner` + `nova_qa_purity_probe` 0 泄漏）。
+- **真机双 GPU（RTX 3060 Ti D3D12 + Chrome ANGLE WebGL 2.0）与核心模块**：真机 D3D12 `run_d3d12_hardening.py`（`passed_hardware_d3d12`，Debug+GBV+DRED 0 错 0 警 0 泄漏，epoch 1→2→3 设备丢失恢复，perf p50 1.01x）、真机 Chrome ANGLE `webgl2/verify.py`（22/22 `GL-01..18` / 982 项 0 失败 + `WEBGL_lose_context` 恢复 + Shipping 0 符号）、`rhi`（56/6,807 + 15/809 双端一致）、`reflection`（28/1,645 + 12/1,005 + 18/18）、`asset`（96,382）、`scene`（43/43）。
+- **Post-R11 专项回归与工具链**：`harden_export`（3 阶段 1,095/1,095 同指纹 `83c53b0bb6c9d309`）、`harden_diag`（4 配置 2,357/2,312 0 泄漏）、`P17`（11 套件）、`P19`（MSVC 15+7 & Slang 7 SPIR-V + 7 DXIL）、`industrial_budget`（121/121）、`reload_dascript`（881 项）、`stress_hot_reload`（50 轮 4,855 项 0 泄漏）、`project_builder`（302，6 跳过）、`shader_compiler`（88，16 跳过）、`asset_baker`（35/35）、`scripts`（176/176）、`check_docs.py`（211 文档）。
+
+### 11.2 Round 12 15 组独立复核通过合入主线（65 文件，`+15,852 / -2,724` 行）
+- **A 组（`rev-r12-a` 5/5 PASS）**：
+  - `2097d64`（`r12-gpu-pixel-parity`）：修复 `parity_scenes.hpp` `RunSceneV06` 聚合初始化基线编译断裂（缺失 `childYSortRange`）与部分初始化/提前返回 GPU 句柄泄漏；**RTX 3060 Ti 真机 D3D12 vs 真机 Chrome ANGLE WebGL 2.0 像素一致性 12/12 场景全过**（冻结 P00 容差未放宽，0 错误 0 警告 0 泄漏，含 3 项负例精准拦截与 2 项设备重建零差恢复）。
+  - `668abfc`（`r12-cmake-platform`）：加固 `NovaPlatform.cmake` / `NovaDasNano.cmake` 跨工具链标志隔离、退役平台与后端拒绝、协议摘要校验，回归测试 `3 -> 12` 全过 + `ci/test_nova_das_nano.py` + 实跑 MSVC/Emscripten 配置通过。
+  - `abb1dc2`（`r12-last-engine-hdrs`）：加固最后 6 份未改引擎公共头（`callback.hpp`、`fixed_array.hpp`、`ui_presentation_rmlui_host.hpp`、`ui.hpp`、`debug_draw.hpp`、`diagnostics.hpp`，零 STL/RmlUi 泄漏，严守 7 诊断头与 0 Shipping 符号）。
+  - `6680c58` & `9fb2caf`：补强 `asset_stress`（165,470 + 23,367，含 Round 9 纹理水合器 34 步 OOM 回滚）、`memory_domains`（4,272 + 成本探针 0 堆分配）、`vfx2d` 画布适配器与纯度探针、`harden_input_adapter`（114 -> 1,569 项 0 泄漏 3 档一致）。
+- **B 组（`rev-r12-b` 5/5 PASS）**：`b13cc74`（修复 `sust04_bench.cpp` `CrashMarkerRecord` 校验和未重算缺陷与 `sust04_crash_proc` 子串误命中，加固 `plugin_rec06_ok_c99.c` 严格 ISO C99，55/55 全过）、`493f754`（`wire07` 严格 JSON/NTFS 联接防护/零 STL 句柄代次表，376 项 + 10/10）、`00391cc`（`abi_compat` 214/214 公共头零泄漏 + 严格 C99 布局冻结 + ASan/UBSan 377 项）、`98a7dee`（Android 主机套件 35/36 1 项诚实缺 `JAVA_HOME` 跳过 + `render2d_gpu/test_indexed.py` 纯 stdlib 13/13）、`9b32710`（`bundle` 真机 Chrome 49/49 + `bud02` 溢出/负值防护 8/8，诚实标注主机缺 Pillow 与 Chrome 版本白名单边界）。
+- **C 组（`rev-r12-c` 5/5 PASS）**：`48f7ff7`（真机 Chrome `dascript_aot` 80 步双帧 0 像素差 + `data03_ui_autobind` 115/115 0 GL 错误 0 泄漏）、`a30d234`（`entity_handle_compat` 半零 `WorldKey` 拒绝 2,162 项 + `shader_runtime` NVSH v2/MTLB 10,221 项x3）、`7fb6b21`（`c41_swap` 3 份 Node/Chrome 驱动安全边界加固 + 29/29）、`d0fbe88`（`diagnostics/bench_overhead` Shipping 0 符号 + `data01` 1,301x3 + `scene_stress` 1,000 步x3）、`3f98134`（`stress_wasm_oom` 2,730x2 + `stress_multiworld` 46,077x3 + `soak_2d_lifecycle` 478,609x3 + 10/10）。
+
+### 11.3 Round 12 新暴露的未占用引擎缺陷（排入 Round 13 直接修复）
+- `engine/ui/presentation_rmlui_element.cpp:269-275, 353-394`（未占用）：`NovaViewElement::OnRender()` 在 `RenderSlotInPlace()` 返回后未重新校验 `g_activeScope.bridge != nullptr`（重入注销可触发空指针解引用）；`UnregisterNovaViewRmlUiElementScope()` 直接清零 `g_scopeDepth` 缺少作用域代次令牌导致活跃 `ScopedRmlUiPresentationRenderFrame` 错弹；`bindings.Size() > kMaxDocuments` 静默截断且空 `bridge` 压栈会遮蔽外层作用域。
+- `engine/diagnostics/debug_draw.cpp:252, 326, 395`（未占用）：`PushRect2D` / `DebugDraw2D::Rect` / `DebugDraw2D::Grid` 仅校验 `rect.IsFinite()` 未校验 `rect.End().IsFinite()`（`FLT_MAX + FLT_MAX` 溢出）；`Push*2D` 未拒绝越界 `DebugDrawSpace` 枚举值。
