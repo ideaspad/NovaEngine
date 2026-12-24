@@ -1441,6 +1441,781 @@ Scenario3Metrics RunScenario3Corruption(AllocatorContext alloc) {
          metrics.dimOverflowRejects + metrics.budgetOomRejects);
     return metrics;
 }
+
+// ---------------------------------------------------------------------------
+// Round 12 Additions:
+//   - Round 9 TextureHydrator active view / reader-lease / fence / retired-CPU
+//     teardown & healthy-device detach guards (commits 8aab38a & cdf09ab)
+//   - Corrupt NRG1 / NBL1 / NAT2 / NPF1 rejection across AssetManager &
+//     TextureHydrator without polluting live assets
+//   - Point-by-point N-th OOM rollback sweep on AssetManager & TextureHydrator
+//     with strict 0-leak verification
+// ---------------------------------------------------------------------------
+class StressFailingAllocator final : public IAllocator {
+public:
+    StressFailingAllocator() noexcept = default;
+    ~StressFailingAllocator() override = default;
+
+    [[nodiscard]] uint64_t InstanceId() const noexcept override {
+        return m_heap.InstanceId();
+    }
+
+    [[nodiscard]] void* Allocate(size_t bytes, size_t alignment) noexcept override {
+        ++m_attempts;
+        if (m_failAll || (m_failOnAttempt != 0u && m_attempts == m_failOnAttempt)) {
+            ++m_failures;
+            return nullptr;
+        }
+        return m_heap.Allocate(bytes, alignment);
+    }
+
+    [[nodiscard]] bool Deallocate(void* ptr, size_t bytes, size_t alignment) noexcept override {
+        return m_heap.Deallocate(ptr, bytes, alignment);
+    }
+
+    void FailOnAttempt(uint64_t attempt) noexcept {
+        m_failOnAttempt = attempt;
+    }
+    void FailNext() noexcept {
+        FailOnAttempt(m_attempts + 1u);
+    }
+    void FailAll() noexcept {
+        m_failAll = true;
+    }
+    void AllowAll() noexcept {
+        m_failAll = false;
+        m_failOnAttempt = 0u;
+    }
+    void ResetCounters() noexcept {
+        m_attempts = 0u;
+        m_failures = 0u;
+    }
+    [[nodiscard]] uint64_t Attempts() const noexcept {
+        return m_attempts;
+    }
+    [[nodiscard]] uint64_t Failures() const noexcept {
+        return m_failures;
+    }
+    [[nodiscard]] uint64_t ActiveCount() const noexcept {
+        return m_heap.ActiveCount();
+    }
+    [[nodiscard]] uint64_t ActiveBytes() const noexcept {
+        return m_heap.ActiveBytes();
+    }
+    [[nodiscard]] bool IsClean() const noexcept {
+        return m_heap.ActiveCount() == 0u && m_heap.ActiveBytes() == 0u &&
+               m_heap.InvalidDeallocationCount() == 0u && m_heap.CrossContextDeallocationCount() == 0u;
+    }
+    [[nodiscard]] AllocatorContext Context() noexcept {
+        return MakeAllocatorContext(*this);
+    }
+
+private:
+    HeapAllocator m_heap;
+    uint64_t m_attempts = 0u;
+    uint64_t m_failures = 0u;
+    uint64_t m_failOnAttempt = 0u;
+    bool m_failAll = false;
+};
+
+void PushU16Le(Array<uint8_t>& out, uint16_t v) {
+    STRESS_CHECK(out.TryPushBack(uint8_t(v & 0xffu)));
+    STRESS_CHECK(out.TryPushBack(uint8_t((v >> 8u) & 0xffu)));
+}
+
+void PushU32Le(Array<uint8_t>& out, uint32_t v) {
+    for (unsigned i = 0u; i < 4u; ++i) {
+        STRESS_CHECK(out.TryPushBack(uint8_t((v >> (8u * i)) & 0xffu)));
+    }
+}
+
+void PushU64Le(Array<uint8_t>& out, uint64_t v) {
+    for (unsigned i = 0u; i < 8u; ++i) {
+        STRESS_CHECK(out.TryPushBack(uint8_t((v >> (8u * i)) & 0xffu)));
+    }
+}
+
+void WriteU16LeAt(Array<uint8_t>& buf, size_t off, uint16_t v) {
+    buf.Data()[off + 0u] = uint8_t(v & 0xffu);
+    buf.Data()[off + 1u] = uint8_t((v >> 8u) & 0xffu);
+}
+
+void WriteU32LeAt(Array<uint8_t>& buf, size_t off, uint32_t v) {
+    for (unsigned i = 0u; i < 4u; ++i) {
+        buf.Data()[off + i] = uint8_t((v >> (8u * i)) & 0xffu);
+    }
+}
+
+void WriteU64LeAt(Array<uint8_t>& buf, size_t off, uint64_t v) {
+    for (unsigned i = 0u; i < 8u; ++i) {
+        buf.Data()[off + i] = uint8_t((v >> (8u * i)) & 0xffu);
+    }
+}
+
+Array<uint8_t> MakeValidNat2TwoPage(AllocatorContext alloc, uint8_t seed) {
+    // 2 pages: page 0 = 8x8 (256B), page 1 = 10x10 (400B).
+    // 2 tiles: tile 0 (guid=1, page 0, (1,1,2,2)), tile 1 (guid=2, page 1, (2,2,3,3)).
+    const uint32_t page0Bytes = 8u * 8u * 4u;
+    const uint32_t page1Bytes = 10u * 10u * 4u;
+    const uint32_t pixelStart = 20u + 2u * 16u + 2u * 20u; // 92
+    const size_t total = size_t(pixelStart) + page0Bytes + page1Bytes;
+    Array<uint8_t> out(alloc);
+    STRESS_CHECK(out.Reserve(total));
+    const uint8_t magic[4] = {'N', 'A', 'T', '2'};
+    for (uint8_t b : magic) {
+        STRESS_CHECK(out.TryPushBack(b));
+    }
+    PushU32Le(out, 3u); // flags: premultiplied + extruded
+    PushU32Le(out, 2u); // pageCount
+    PushU32Le(out, 2u); // tileCount
+    PushU32Le(out, 0u); // reserved
+    // Page 0 desc
+    PushU16Le(out, 8u);
+    PushU16Le(out, 8u);
+    PushU32Le(out, pixelStart);
+    PushU32Le(out, page0Bytes);
+    PushU32Le(out, 0u);
+    // Page 1 desc
+    PushU16Le(out, 10u);
+    PushU16Le(out, 10u);
+    PushU32Le(out, pixelStart + page0Bytes);
+    PushU32Le(out, page1Bytes);
+    PushU32Le(out, 0u);
+    // Tile 0 (page 0)
+    PushU64Le(out, 1ull);
+    PushU16Le(out, 1u);
+    PushU16Le(out, 1u);
+    PushU16Le(out, 2u);
+    PushU16Le(out, 2u);
+    PushU16Le(out, 0u);
+    PushU16Le(out, 0u);
+    // Tile 1 (page 1)
+    PushU64Le(out, 2ull);
+    PushU16Le(out, 2u);
+    PushU16Le(out, 2u);
+    PushU16Le(out, 3u);
+    PushU16Le(out, 3u);
+    PushU16Le(out, 1u);
+    PushU16Le(out, 0u);
+    for (uint32_t i = 0u; i < page0Bytes + page1Bytes; ++i) {
+        STRESS_CHECK(out.TryPushBack(uint8_t((seed + i * 13u) & 0xffu)));
+    }
+    return out;
+}
+
+Array<uint8_t> MakeValidNpf1(AllocatorContext alloc, uint64_t baseGuid) {
+    // 2 fields: field 10 (Integer = 42), field 20 (Text = "ok", overridden if baseGuid != 0).
+    Array<uint8_t> out(alloc);
+    STRESS_CHECK(out.Reserve(20u + (14u + 8u) + (14u + 2u)));
+    const uint8_t magic[4] = {'N', 'P', 'F', '1'};
+    for (uint8_t b : magic) {
+        STRESS_CHECK(out.TryPushBack(b));
+    }
+    PushU64Le(out, baseGuid);
+    PushU32Le(out, 1u); // version
+    PushU32Le(out, 2u); // count
+    // Field 1: Integer (tag 2, len 8)
+    PushU64Le(out, 10ull);
+    STRESS_CHECK(out.TryPushBack(2u));
+    STRESS_CHECK(out.TryPushBack(0u));
+    PushU32Le(out, 8u);
+    PushU64Le(out, 42ull);
+    // Field 2: Text (tag 4, len 2)
+    PushU64Le(out, 20ull);
+    STRESS_CHECK(out.TryPushBack(4u));
+    STRESS_CHECK(out.TryPushBack(baseGuid != 0u ? 1u : 0u));
+    PushU32Le(out, 2u);
+    STRESS_CHECK(out.TryPushBack(uint8_t('o')));
+    STRESS_CHECK(out.TryPushBack(uint8_t('k')));
+    return out;
+}
+
+Array<uint8_t> CloneBytes(AllocatorContext alloc, Span<const uint8_t> src) {
+    Array<uint8_t> copy(alloc);
+    STRESS_CHECK(copy.Reserve(src.Size()));
+    for (size_t i = 0u; i < src.Size(); ++i) {
+        STRESS_CHECK(copy.TryPushBack(src[i]));
+    }
+    return copy;
+}
+
+rhi::SubmissionToken SubmitPendingFence(rhi::NullDevice& device, AllocatorContext alloc) {
+    rhi::CommandEncoder enc;
+    STRESS_CHECK(enc.Initialize(device, alloc));
+    auto cmd = STRESS_GET(enc.Finish());
+    return STRESS_GET(device.Submit(cmd));
+}
+
+struct Round9HydratorMetrics {
+    uint32_t detachGuardsChecked = 0;
+    uint32_t viewRetireHandoffs = 0;
+    uint32_t corruptFormatRejects = 0;
+    uint32_t oomSweepsPassed = 0;
+};
+
+Round9HydratorMetrics RunRound9HydratorAndOomStress(AllocatorContext alloc) {
+    Round9HydratorMetrics metrics{};
+
+    // -----------------------------------------------------------------------
+    // Part A: Round 9 TextureHydrator active reader-lease, GPU fence,
+    //         external retired CPU ReadLease, and external TextureView
+    //         teardown / healthy-device detach guards (8aab38a & cdf09ab)
+    // -----------------------------------------------------------------------
+    {
+        rhi::DeviceDesc desc{};
+        desc.uploadRingBytes = 4096u;
+        auto dev1Storage = STRESS_GET(rhi::NullDevice::Create(alloc, desc));
+        auto dev2Storage = STRESS_GET(rhi::NullDevice::Create(alloc, desc));
+        rhi::NullDevice& dev1 = *dev1Storage;
+        rhi::NullDevice& dev2 = *dev2Storage;
+
+        auto mgrStorage = MakeUnique<AssetManager>(alloc, alloc, Domain{901, 1, PackWorld(1, 901)});
+        STRESS_CHECK(mgrStorage && mgrStorage->IsValid());
+        AssetManager& mgr = *mgrStorage;
+
+        const AssetKey kTex{0x9101, AssetType::Texture};
+        auto texV1 = MakeTexturePayload(alloc, 4, 4, 0x11);
+        auto texV2 = MakeTexturePayload(alloc, 4, 4, 0x22);
+        auto texV3 = MakeTexturePayload(alloc, 2, 2, 0x33);
+        auto texV4 = MakeTexturePayload(alloc, 2, 2, 0x44);
+
+        // A1. Active reader-lease gate blocks immediate GPU destruction AND blocks healthy Rebuild(dev2).
+        {
+            TextureHydrator hyd(alloc, mgr);
+            STRESS_CHECK(hyd.Rebuild(dev1));
+            auto req1 = STRESS_GET(hyd.RequestTexture(kTex, MakeSpec(1, texV1.AsSpan())));
+            PublishBytes(mgr, req1.request.subscription.ticket, texV1.AsSpan());
+            dev1.CompleteAllSubmissions();
+            auto up1 = STRESS_GET(hyd.Upload(kTex));
+            dev1.CompleteAllSubmissions();
+            STRESS_CHECK(hyd.Finish(up1));
+            const rhi::TextureHandle v1Gpu = hyd.Visual(kTex).texture;
+            STRESS_CHECK(v1Gpu.IsValid() && dev1.GetTextureDesc(v1Gpu).IsOk());
+
+            hyd.AcquireReaderLease();
+            STRESS_CHECK(hyd.ActiveReaderLeaseCount() == 1u);
+
+            auto req2 = STRESS_GET(hyd.RequestTexture(kTex, MakeSpec(2, texV2.AsSpan())));
+            PublishBytes(mgr, req2.request.subscription.ticket, texV2.AsSpan());
+            auto up2 = STRESS_GET(hyd.Upload(kTex));
+            dev1.CompleteAllSubmissions();
+            STRESS_CHECK(hyd.Finish(up2));
+            const rhi::TextureHandle v2Gpu = hyd.Visual(kTex).texture;
+            STRESS_CHECK(v2Gpu.IsValid() && v2Gpu != v1Gpu);
+
+            // v1Gpu MUST remain alive on dev1 while reader lease is active.
+            STRESS_CHECK(hyd.PendingRetiredCount() == 1u);
+            STRESS_CHECK(hyd.PendingRetiredBytes() == 4u * 4u * 4u);
+            STRESS_CHECK(dev1.GetTextureDesc(v1Gpu).IsOk());
+            STRESS_CHECK(hyd.DrainRetired().IsOk());
+            STRESS_CHECK(hyd.PendingRetiredCount() == 1u);
+
+            // Healthy-device Rebuild(dev2) MUST fail while reader lease is held and leave dev2 untouched.
+            STRESS_CHECK(hyd.Rebuild(dev2).Code() == ErrorCode::InvalidState);
+            STRESS_CHECK(hyd.Visual(kTex).texture == v2Gpu);
+            STRESS_CHECK(dev2.LiveTextureCount() == 0u && dev2.LiveTextureViewCount() == 0u);
+            ++metrics.detachGuardsChecked;
+
+            // Releasing reader lease drains retired v1Gpu and unblocks Rebuild(dev2).
+            hyd.ReleaseReaderLease();
+            STRESS_CHECK(hyd.ActiveReaderLeaseCount() == 0u);
+            STRESS_CHECK(hyd.PendingRetiredCount() == 0u && hyd.PendingRetiredBytes() == 0u);
+            STRESS_CHECK(!dev1.GetTextureDesc(v1Gpu).IsOk());
+
+            // A2. Pending GPU fence gate in Finish(up, retireFence) blocks DrainRetired and Rebuild(dev2).
+            auto req3 = STRESS_GET(hyd.RequestTexture(kTex, MakeSpec(3, texV3.AsSpan())));
+            PublishBytes(mgr, req3.request.subscription.ticket, texV3.AsSpan());
+            auto up3 = STRESS_GET(hyd.Upload(kTex));
+            const rhi::SubmissionToken retireFence = SubmitPendingFence(dev1, alloc);
+            dev1.CompleteSubmissionsUpTo(up3.gpu.value);
+            STRESS_CHECK(dev1.IsComplete(up3.gpu) && !dev1.IsComplete(retireFence));
+            STRESS_CHECK(hyd.Finish(up3, retireFence));
+            const rhi::TextureHandle v3Gpu = hyd.Visual(kTex).texture;
+            STRESS_CHECK(v3Gpu.IsValid() && v3Gpu != v2Gpu);
+
+            // v2Gpu must remain alive while retireFence is incomplete, blocking healthy Rebuild(dev2).
+            STRESS_CHECK(hyd.PendingRetiredCount() == 1u);
+            STRESS_CHECK(hyd.PendingRetiredBytes() == 4u * 4u * 4u);
+            STRESS_CHECK(dev1.GetTextureDesc(v2Gpu).IsOk());
+            STRESS_CHECK(hyd.Rebuild(dev2).Code() == ErrorCode::InvalidState);
+            STRESS_CHECK(dev2.LiveTextureCount() == 0u);
+            ++metrics.detachGuardsChecked;
+
+            dev1.CompleteSubmissionsUpTo(retireFence.value);
+            STRESS_CHECK(hyd.DrainRetired().IsOk());
+            STRESS_CHECK(hyd.PendingRetiredCount() == 0u && hyd.PendingRetiredBytes() == 0u);
+            STRESS_CHECK(!dev1.GetTextureDesc(v2Gpu).IsOk());
+
+            // A3. External retired CPU ReadLease pinning: both live-slot Rebuild guard and Upload/Cancel deferral.
+            ReadLease extCpuV3 = STRESS_GET(mgr.Acquire(req3.request.handle));
+            auto req4Cpu = STRESS_GET(mgr.Load<Texture>(kTex, MakeSpec(4, texV4.AsSpan())));
+            PublishBytes(mgr, req4Cpu.subscription.ticket, texV4.AsSpan());
+            STRESS_CHECK(mgr.InspectMemory().retiredLeaseBytes >= texV3.Size());
+
+            // Live slot's displayed visual (v3) is now pinned by extCpuV3 -> healthy Rebuild(dev2) MUST fail!
+            STRESS_CHECK(hyd.Rebuild(dev2).Code() == ErrorCode::InvalidState);
+            STRESS_CHECK(hyd.Visual(kTex).texture == v3Gpu);
+            STRESS_CHECK(dev2.LiveTextureCount() == 0u);
+            ++metrics.detachGuardsChecked;
+
+            // Cancel(kTex) while extCpuV3 is held MUST defer v3Gpu destruction into m_retiredPairs!
+            STRESS_CHECK(hyd.Cancel(kTex));
+            STRESS_CHECK(hyd.PendingRetiredCount() == 1u);
+            STRESS_CHECK(dev1.GetTextureDesc(v3Gpu).IsOk());
+            STRESS_CHECK(hyd.Rebuild(dev2).Code() == ErrorCode::InvalidState);
+            ++metrics.detachGuardsChecked;
+
+            // Dropping external CPU lease allows DrainRetired to destroy v3Gpu cleanly.
+            extCpuV3 = {};
+            STRESS_CHECK(hyd.DrainRetired().IsOk());
+            STRESS_CHECK(hyd.PendingRetiredCount() == 0u && hyd.PendingRetiredBytes() == 0u);
+            STRESS_CHECK(!dev1.GetTextureDesc(v3Gpu).IsOk());
+
+            // A4. External TextureView on a retired pair blocks DrainRetired & Rebuild(dev2),
+            //     and clears once the external view is destroyed.
+            auto texV5 = MakeTexturePayload(alloc, 2, 2, 0x55);
+            auto texV6 = MakeTexturePayload(alloc, 2, 2, 0x66);
+            auto req5 = STRESS_GET(hyd.RequestTexture(kTex, MakeSpec(5, texV5.AsSpan())));
+            PublishBytes(mgr, req5.request.subscription.ticket, texV5.AsSpan());
+            auto up5 = STRESS_GET(hyd.Upload(kTex));
+            dev1.CompleteAllSubmissions();
+            STRESS_CHECK(hyd.Finish(up5));
+            const rhi::TextureHandle v5Gpu = hyd.Visual(kTex).texture;
+            rhi::TextureViewDesc extDesc{};
+            extDesc.viewType = rhi::TextureViewType::D2;
+            const rhi::TextureViewHandle extViewRetired = STRESS_GET(dev1.CreateTextureView(v5Gpu, extDesc));
+
+            auto req6 = STRESS_GET(hyd.RequestTexture(kTex, MakeSpec(6, texV6.AsSpan())));
+            PublishBytes(mgr, req6.request.subscription.ticket, texV6.AsSpan());
+            auto up6 = STRESS_GET(hyd.Upload(kTex));
+            dev1.CompleteAllSubmissions();
+            STRESS_CHECK(hyd.Finish(up6));
+            STRESS_CHECK(hyd.PendingRetiredCount() == 1u);
+            STRESS_CHECK(hyd.DestroyErrorCount() >= 1u);
+            STRESS_CHECK(dev1.GetTextureDesc(v5Gpu).IsOk());
+
+            // Healthy Rebuild(dev2) MUST fail while extViewRetired blocks DrainRetired!
+            STRESS_CHECK(!hyd.Rebuild(dev2));
+            STRESS_CHECK(dev2.LiveTextureCount() == 0u);
+            ++metrics.detachGuardsChecked;
+
+            STRESS_CHECK(dev1.DestroyTextureView(extViewRetired));
+            STRESS_CHECK(hyd.DrainRetired().IsOk());
+            STRESS_CHECK(hyd.PendingRetiredCount() == 0u && hyd.PendingRetiredBytes() == 0u);
+            STRESS_CHECK(!dev1.GetTextureDesc(v5Gpu).IsOk());
+
+            // A5. External TextureView on LIVE visual during healthy Rebuild(dev2):
+            //     ReleasePairForRebuild hands off via dev1.RetireTexture so Rebuild succeeds
+            //     and v6Gpu remains alive on dev1 until extViewLive is destroyed!
+            const rhi::TextureHandle v6Gpu = hyd.Visual(kTex).texture;
+            const rhi::TextureViewHandle extViewLive = STRESS_GET(dev1.CreateTextureView(v6Gpu, extDesc));
+            STRESS_CHECK(hyd.Rebuild(dev2));
+            STRESS_CHECK(dev2.LiveTextureCount() == 1u); // placeholder on dev2
+            STRESS_CHECK(dev1.GetTextureDesc(v6Gpu).IsOk());
+            STRESS_CHECK(dev1.GetTextureViewTexture(extViewLive).Value() == v6Gpu);
+            STRESS_CHECK(dev1.DestroyTextureView(extViewLive));
+            dev1.CompleteAllSubmissions();
+            dev1.CollectGarbage();
+            STRESS_CHECK(dev1.LiveTextureCount() == 0u && dev1.LiveTextureViewCount() == 0u &&
+                         dev1.PendingDeferredCount() == 0u);
+            ++metrics.viewRetireHandoffs;
+        }
+        dev2.CompleteAllSubmissions();
+        STRESS_CHECK(dev2.LiveTextureCount() == 0u && dev2.LiveTextureViewCount() == 0u &&
+                     dev2.PendingDeferredCount() == 0u);
+
+        // A6. Destructor (~TextureHydrator) with external TextureView held on live visual:
+        //     ReleaseDeviceForShutdown hands off via dev1.RetireTexture with zero leaks.
+        {
+            rhi::TextureHandle leakedCandidate{};
+            rhi::TextureViewHandle extViewShutdown{};
+            {
+                TextureHydrator hydShutdown(alloc, mgr);
+                STRESS_CHECK(hydShutdown.Rebuild(dev1));
+                const AssetKey kShutdownTex{0x9102, AssetType::Texture};
+                auto payload = MakeTexturePayload(alloc, 2, 2, 0x77);
+                auto req = STRESS_GET(hydShutdown.RequestTexture(kShutdownTex, MakeSpec(1, payload.AsSpan())));
+                PublishBytes(mgr, req.request.subscription.ticket, payload.AsSpan());
+                auto up = STRESS_GET(hydShutdown.Upload(kShutdownTex));
+                dev1.CompleteAllSubmissions();
+                STRESS_CHECK(hydShutdown.Finish(up));
+                leakedCandidate = hydShutdown.Visual(kShutdownTex).texture;
+                rhi::TextureViewDesc extDesc{};
+                extDesc.viewType = rhi::TextureViewType::D2;
+                extViewShutdown = STRESS_GET(dev1.CreateTextureView(leakedCandidate, extDesc));
+            }
+            // Hydrator is destroyed; texture must remain alive for extViewShutdown, then reclaim cleanly!
+            STRESS_CHECK(dev1.GetTextureDesc(leakedCandidate).IsOk());
+            STRESS_CHECK(dev1.DestroyTextureView(extViewShutdown));
+            dev1.CompleteAllSubmissions();
+            dev1.CollectGarbage();
+            STRESS_CHECK(dev1.LiveTextureCount() == 0u && dev1.LiveTextureViewCount() == 0u &&
+                         dev1.PendingDeferredCount() == 0u);
+            ++metrics.viewRetireHandoffs;
+        }
+
+        // A7. Lost device bypasses healthy-device detach guards so recovery onto dev2 always succeeds.
+        {
+            auto devLostStorage = STRESS_GET(rhi::NullDevice::Create(alloc, desc));
+            rhi::NullDevice& devLost = *devLostStorage;
+            TextureHydrator hydLost(alloc, mgr);
+            STRESS_CHECK(hydLost.Rebuild(devLost));
+            const AssetKey kLostTex{0x9103, AssetType::Texture};
+            auto p1 = MakeTexturePayload(alloc, 2, 2, 0x81);
+            auto req = STRESS_GET(hydLost.RequestTexture(kLostTex, MakeSpec(1, p1.AsSpan())));
+            PublishBytes(mgr, req.request.subscription.ticket, p1.AsSpan());
+            auto up = STRESS_GET(hydLost.Upload(kLostTex));
+            devLost.CompleteAllSubmissions();
+            STRESS_CHECK(hydLost.Finish(up));
+
+            hydLost.AcquireReaderLease();
+            devLost.SimulateDeviceLost();
+            STRESS_CHECK(hydLost.Rebuild(dev2));
+            hydLost.ReleaseReaderLease();
+            STRESS_CHECK(hydLost.NeedsUpload(kLostTex));
+            auto upRecovered = STRESS_GET(hydLost.Upload(kLostTex));
+            dev2.CompleteAllSubmissions();
+            STRESS_CHECK(hydLost.Finish(upRecovered));
+            STRESS_CHECK(hydLost.Visual(kLostTex).deviceEpoch == dev2.GetEpoch());
+            ++metrics.detachGuardsChecked;
+        }
+        dev2.CompleteAllSubmissions();
+        STRESS_CHECK(dev2.LiveTextureCount() == 0u && dev2.LiveTextureViewCount() == 0u &&
+                     dev2.PendingDeferredCount() == 0u);
+    }
+
+    // -----------------------------------------------------------------------
+    // Part B: Corrupt NRG1 / NBL1 / NAT2 / NPF1 rejection through AssetManager
+    //         and TextureHydrator multi-page NAT2 hydration
+    // -----------------------------------------------------------------------
+    {
+        auto mgrStorage = MakeUnique<AssetManager>(alloc, alloc, Domain{902, 1, PackWorld(1, 902)});
+        STRESS_CHECK(mgrStorage && mgrStorage->IsValid());
+        AssetManager& mgr = *mgrStorage;
+
+        rhi::DeviceDesc desc{};
+        desc.uploadRingBytes = 8192u;
+        auto devStorage = STRESS_GET(rhi::NullDevice::Create(alloc, desc));
+        rhi::NullDevice& dev = *devStorage;
+
+        // Publish valid baseline NAT2 (Texture), NPF1 (Blob), and NBL1 (Blob) so we verify live assets stay intact.
+        const AssetKey kNat2Key{0x9201, AssetType::Texture};
+        const AssetKey kNpf1Key{0x9202, AssetType::Blob};
+        const AssetKey kNbl1Key{0x9203, AssetType::Blob};
+
+        auto goodNat2 = MakeValidNat2TwoPage(alloc, 0x41);
+        auto goodNpf1 = MakeValidNpf1(alloc, 0x30ull);
+        auto goodNbl1 = MakeTaggedPayload(alloc, "NBL1", 16u, 0x51);
+
+        TextureHydrator hyd(alloc, mgr);
+        STRESS_CHECK(hyd.Rebuild(dev));
+        auto rNat2P0 = STRESS_GET(hyd.RequestTexture(kNat2Key, MakeSpec(1, goodNat2.AsSpan()), 0u));
+        auto rNat2P1 = STRESS_GET(hyd.RequestTexture(kNat2Key, MakeSpec(1, goodNat2.AsSpan()), 1u));
+        STRESS_CHECK(rNat2P1.request.handle == rNat2P0.request.handle);
+        PublishBytes(mgr, rNat2P0.request.subscription.ticket, goodNat2.AsSpan());
+        auto upP0 = STRESS_GET(hyd.Upload(kNat2Key, 0u));
+        auto upP1 = STRESS_GET(hyd.Upload(kNat2Key, 1u));
+        dev.CompleteAllSubmissions();
+        STRESS_CHECK(hyd.Finish(upP0));
+        STRESS_CHECK(hyd.Finish(upP1));
+        STRESS_CHECK(hyd.Visual(kNat2Key, 0u).width == 8u && hyd.Visual(kNat2Key, 0u).height == 8u);
+        STRESS_CHECK(hyd.Visual(kNat2Key, 1u).width == 10u && hyd.Visual(kNat2Key, 1u).height == 10u);
+        // Out-of-range page index 2 must fail DecodeTexturePixelSpan cleanly on Upload.
+        auto rNat2BadPage = STRESS_GET(hyd.RequestTexture(kNat2Key, MakeSpec(1, goodNat2.AsSpan()), 2u));
+        (void)rNat2BadPage;
+        STRESS_CHECK(hyd.Upload(kNat2Key, 2u).Code() == ErrorCode::IncompatibleContent);
+        STRESS_CHECK(hyd.Cancel(kNat2Key, 2u));
+        ++metrics.corruptFormatRejects;
+
+        auto rNpf = STRESS_GET(mgr.Load<Blob>(kNpf1Key, MakeSpec(1, goodNpf1.AsSpan())));
+        PublishBytes(mgr, rNpf.subscription.ticket, goodNpf1.AsSpan());
+        auto rNbl = STRESS_GET(mgr.Load<Blob>(kNbl1Key, MakeSpec(1, goodNbl1.AsSpan())));
+        PublishBytes(mgr, rNbl.subscription.ticket, goodNbl1.AsSpan());
+
+        AssetVersion ver = 2u;
+        auto rejectTex = [&](Span<const uint8_t> bad) {
+            auto req = STRESS_GET(mgr.Load<Texture>(kNat2Key, MakeSpec(ver++, bad)));
+            STRESS_CHECK(mgr.Complete(req.subscription.ticket, bad).Code() == ErrorCode::IncompatibleContent);
+            STRESS_CHECK(mgr.Publish(req.subscription.ticket).Code() == ErrorCode::StaleLease);
+            STRESS_CHECK(BytesEqual(STRESS_GET(mgr.Acquire(rNat2P0.request.handle)).Bytes(), goodNat2.AsSpan()));
+            ++metrics.corruptFormatRejects;
+        };
+        auto rejectBlob = [&](AssetKey key, AssetHandle<Blob> handle, Span<const uint8_t> liveGood,
+                              Span<const uint8_t> bad) {
+            auto req = STRESS_GET(mgr.Load<Blob>(key, MakeSpec(ver++, bad)));
+            STRESS_CHECK(mgr.Complete(req.subscription.ticket, bad).Code() == ErrorCode::IncompatibleContent);
+            STRESS_CHECK(mgr.Publish(req.subscription.ticket).Code() == ErrorCode::StaleLease);
+            STRESS_CHECK(BytesEqual(STRESS_GET(mgr.Acquire(handle)).Bytes(), liveGood));
+            ++metrics.corruptFormatRejects;
+        };
+
+        // Corrupt NAT2 variants (with matching recomputed digest so validator itself rejects each one).
+        {
+            auto b = CloneBytes(alloc, goodNat2.AsSpan());
+            WriteU32LeAt(b, 4u, 4u); // invalid flags bit
+            rejectTex(b.AsSpan());
+        }
+        {
+            auto b = CloneBytes(alloc, goodNat2.AsSpan());
+            WriteU32LeAt(b, 16u, 1u); // non-zero header reserved
+            rejectTex(b.AsSpan());
+        }
+        {
+            auto b = CloneBytes(alloc, goodNat2.AsSpan());
+            WriteU32LeAt(b, 8u, 0u); // pageCount == 0
+            rejectTex(b.AsSpan());
+        }
+        {
+            auto b = CloneBytes(alloc, goodNat2.AsSpan());
+            WriteU32LeAt(b, 20u + 12u, 1u); // page 0 non-zero reserved
+            rejectTex(b.AsSpan());
+        }
+        {
+            auto b = CloneBytes(alloc, goodNat2.AsSpan());
+            WriteU16LeAt(b, 20u, 2u); // page 0 width < 3
+            rejectTex(b.AsSpan());
+        }
+        {
+            auto b = CloneBytes(alloc, goodNat2.AsSpan());
+            WriteU32LeAt(b, 20u + 4u, 96u); // page 0 offset mismatch
+            rejectTex(b.AsSpan());
+        }
+        {
+            auto b = CloneBytes(alloc, goodNat2.AsSpan());
+            WriteU16LeAt(b, 52u + 16u, 2u); // tile 0 pageIdx >= pageCount
+            rejectTex(b.AsSpan());
+        }
+        {
+            auto b = CloneBytes(alloc, goodNat2.AsSpan());
+            WriteU16LeAt(b, 52u + 18u, 1u); // tile 0 non-zero reserved
+            rejectTex(b.AsSpan());
+        }
+        {
+            auto b = CloneBytes(alloc, goodNat2.AsSpan());
+            WriteU64LeAt(b, 72u, 1ull); // duplicate tile GUID (not strictly ascending)
+            rejectTex(b.AsSpan());
+        }
+        {
+            // Two tiles on page 0 violating 2px inter-tile padding
+            auto b = CloneBytes(alloc, goodNat2.AsSpan());
+            WriteU16LeAt(b, 72u + 8u, 3u);  // tx=3 (tile 0 is x=1, w=2 -> x+w+2=5 > 3)
+            WriteU16LeAt(b, 72u + 10u, 1u); // ty=1
+            WriteU16LeAt(b, 72u + 12u, 2u); // tw=2
+            WriteU16LeAt(b, 72u + 14u, 2u); // th=2
+            WriteU16LeAt(b, 72u + 16u, 0u); // same page 0
+            rejectTex(b.AsSpan());
+        }
+        {
+            // Trailing extra byte after valid NAT2
+            auto b = CloneBytes(alloc, goodNat2.AsSpan());
+            STRESS_CHECK(b.Reserve(b.Size() + 1u));
+            STRESS_CHECK(b.TryPushBack(0u));
+            rejectTex(b.AsSpan());
+        }
+
+        // Corrupt NPF1 variants (with matching recomputed digest).
+        {
+            auto b = CloneBytes(alloc, goodNpf1.AsSpan());
+            WriteU32LeAt(b, 12u, 0u); // version == 0
+            rejectBlob(kNpf1Key, rNpf.handle, goodNpf1.AsSpan(), b.AsSpan());
+        }
+        {
+            auto b = CloneBytes(alloc, goodNpf1.AsSpan());
+            WriteU64LeAt(b, 4u, 0ull); // base == 0 while field 2 has overridden == 1
+            rejectBlob(kNpf1Key, rNpf.handle, goodNpf1.AsSpan(), b.AsSpan());
+        }
+        {
+            auto b = CloneBytes(alloc, goodNpf1.AsSpan());
+            b.Data()[20u + 9u] = 2u; // overridden > 1
+            rejectBlob(kNpf1Key, rNpf.handle, goodNpf1.AsSpan(), b.AsSpan());
+        }
+        {
+            auto b = CloneBytes(alloc, goodNpf1.AsSpan());
+            b.Data()[20u + 8u] = 9u; // unknown field type tag
+            rejectBlob(kNpf1Key, rNpf.handle, goodNpf1.AsSpan(), b.AsSpan());
+        }
+        {
+            auto b = CloneBytes(alloc, goodNpf1.AsSpan());
+            WriteU64LeAt(b, 42u, 10ull); // duplicate stableFieldId
+            rejectBlob(kNpf1Key, rNpf.handle, goodNpf1.AsSpan(), b.AsSpan());
+        }
+        {
+            // Non-finite IEEE-754 double (+Inf) in Number field
+            auto b = CloneBytes(alloc, goodNpf1.AsSpan());
+            b.Data()[20u + 8u] = 3u; // FieldType::Number
+            WriteU64LeAt(b, 20u + 14u, 0x7FF0000000000000ull);
+            rejectBlob(kNpf1Key, rNpf.handle, goodNpf1.AsSpan(), b.AsSpan());
+        }
+        {
+            // Invalid UTF-8 in Text field
+            auto b = CloneBytes(alloc, goodNpf1.AsSpan());
+            b.Data()[42u + 14u] = 0xFFu;
+            b.Data()[42u + 15u] = 0xFEu;
+            rejectBlob(kNpf1Key, rNpf.handle, goodNpf1.AsSpan(), b.AsSpan());
+        }
+        {
+            // Trailing byte after valid NPF1
+            auto b = CloneBytes(alloc, goodNpf1.AsSpan());
+            STRESS_CHECK(b.Reserve(b.Size() + 1u));
+            STRESS_CHECK(b.TryPushBack(0u));
+            rejectBlob(kNpf1Key, rNpf.handle, goodNpf1.AsSpan(), b.AsSpan());
+        }
+
+        // Corrupt NBL1 variants (4-byte header-only and bad magic)
+        {
+            const uint8_t nblHdrOnly[4] = {'N', 'B', 'L', '1'};
+            rejectBlob(kNbl1Key, rNbl.handle, goodNbl1.AsSpan(), {nblHdrOnly, 4u});
+            auto badMagic = MakeTaggedPayload(alloc, "NBL2", 12u, 0x99);
+            rejectBlob(kNbl1Key, rNbl.handle, goodNbl1.AsSpan(), badMagic.AsSpan());
+        }
+
+        // Corrupt NRG1 variants (non-zero pageIndex on DecodeTexturePixelSpan)
+        {
+            auto goodNrg = MakeTexturePayload(alloc, 2, 2, 0x61);
+            uint32_t outW = 0u;
+            uint32_t outH = 0u;
+            Span<const uint8_t> outPx{};
+            STRESS_CHECK(nova::asset::detail::DecodeTexturePixelSpan(goodNrg.AsSpan(), 1u, outW, outH, outPx).Code() ==
+                         ErrorCode::InvalidArgument);
+            STRESS_CHECK(
+                nova::asset::detail::DecodeTexturePixelSpan({goodNrg.Data(), 7u}, 0u, outW, outH, outPx).Code() ==
+                ErrorCode::IncompatibleContent);
+            metrics.corruptFormatRejects += 2u;
+        }
+
+        dev.CompleteAllSubmissions();
+    }
+
+    // -----------------------------------------------------------------------
+    // Part C: Point-by-point N-th OOM rollback sweep on AssetManager and
+    //         TextureHydrator with strict 0-leak verification
+    // -----------------------------------------------------------------------
+    {
+        auto payloadV1 = MakeTexturePayload(alloc, 4, 4, 0xA1);
+        auto payloadV2 = MakeTexturePayload(alloc, 4, 4, 0xB2);
+        const AssetKey kOomTex{0x9301, AssetType::Texture};
+
+        // Measure total allocations needed for AssetManager + TextureHydrator lifecycle
+        StressFailingAllocator probeAlloc;
+        uint64_t totalAllocs = 0u;
+        {
+            rhi::DeviceDesc desc{};
+            desc.uploadRingBytes = 2048u;
+            auto dev = STRESS_GET(rhi::NullDevice::Create(alloc, desc));
+            probeAlloc.ResetCounters();
+            {
+                AssetManager mgr(probeAlloc.Context(), Domain{903, 1, PackWorld(1, 903)});
+                STRESS_CHECK(mgr.IsValid());
+                TextureHydrator hyd(probeAlloc.Context(), mgr);
+                STRESS_CHECK(hyd.Rebuild(*dev));
+                auto req1 = STRESS_GET(hyd.RequestTexture(kOomTex, MakeSpec(1, payloadV1.AsSpan())));
+                PublishBytes(mgr, req1.request.subscription.ticket, payloadV1.AsSpan());
+                auto up1 = STRESS_GET(hyd.Upload(kOomTex));
+                dev->CompleteAllSubmissions();
+                STRESS_CHECK(hyd.Finish(up1));
+                auto req2 = STRESS_GET(hyd.RequestTexture(kOomTex, MakeSpec(2, payloadV2.AsSpan())));
+                PublishBytes(mgr, req2.request.subscription.ticket, payloadV2.AsSpan());
+                auto up2 = STRESS_GET(hyd.Upload(kOomTex));
+                dev->CompleteAllSubmissions();
+                STRESS_CHECK(hyd.Finish(up2));
+            }
+            dev->CompleteAllSubmissions();
+            STRESS_CHECK(dev->LiveTextureCount() == 0u && dev->LiveBufferCount() == 0u &&
+                         dev->PendingDeferredCount() == 0u);
+            totalAllocs = probeAlloc.Attempts();
+        }
+        STRESS_CHECK(probeAlloc.IsClean() && totalAllocs >= 6u);
+
+        // Sweep failing EVERY single N-th allocation (1..totalAllocs): must fail cleanly or recover,
+        // never leak any heap blocks or RHI textures/buffers!
+        for (uint64_t failAt = 1u; failAt <= totalAllocs; ++failAt) {
+            StressFailingAllocator sweepAlloc;
+            rhi::DeviceDesc desc{};
+            desc.uploadRingBytes = 2048u;
+            auto dev = STRESS_GET(rhi::NullDevice::Create(alloc, desc));
+            sweepAlloc.FailOnAttempt(failAt);
+            bool hitOom = false;
+            {
+                AssetManager mgr(sweepAlloc.Context(), Domain{904, failAt, PackWorld(1, 904)});
+                if (!mgr.IsValid()) {
+                    hitOom = true;
+                } else {
+                    TextureHydrator hyd(sweepAlloc.Context(), mgr);
+                    if (!hyd.Rebuild(*dev)) {
+                        hitOom = true;
+                    } else {
+                        auto r1 = hyd.RequestTexture(kOomTex, MakeSpec(1, payloadV1.AsSpan()));
+                        if (!r1) {
+                            hitOom = true;
+                        } else if (!mgr.Complete(r1.Value().request.subscription.ticket, payloadV1.AsSpan()) ||
+                                   !mgr.Publish(r1.Value().request.subscription.ticket)) {
+                            hitOom = true;
+                        } else {
+                            auto up1 = hyd.Upload(kOomTex);
+                            if (!up1) {
+                                hitOom = true;
+                            } else {
+                                dev->CompleteAllSubmissions();
+                                if (!hyd.Finish(up1.Value())) {
+                                    hitOom = true;
+                                } else {
+                                    const rhi::TextureHandle liveV1 = hyd.Visual(kOomTex).texture;
+                                    auto r2 = hyd.RequestTexture(kOomTex, MakeSpec(2, payloadV2.AsSpan()));
+                                    if (!r2) {
+                                        hitOom = true;
+                                        STRESS_CHECK(hyd.Visual(kOomTex).texture == liveV1);
+                                    } else if (!mgr.Complete(r2.Value().request.subscription.ticket,
+                                                             payloadV2.AsSpan())) {
+                                        hitOom = true;
+                                        // Live v1 must remain intact on OOM during v2 Complete!
+                                        STRESS_CHECK(hyd.Visual(kOomTex).texture == liveV1);
+                                        STRESS_CHECK(BytesEqual(STRESS_GET(mgr.Acquire(r1.Value().request.handle)).Bytes(),
+                                                                payloadV1.AsSpan()));
+                                    } else if (!mgr.Publish(r2.Value().request.subscription.ticket)) {
+                                        hitOom = true;
+                                    } else {
+                                        auto up2 = hyd.Upload(kOomTex);
+                                        if (!up2) {
+                                            hitOom = true;
+                                            STRESS_CHECK(hyd.Visual(kOomTex).texture == liveV1);
+                                        } else {
+                                            dev->CompleteAllSubmissions();
+                                            if (!hyd.Finish(up2.Value())) {
+                                                hitOom = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // After clearing OOM on a valid manager, fresh recovery must succeed!
+                    sweepAlloc.AllowAll();
+                    if (hitOom) {
+                        STRESS_CHECK(hyd.Rebuild(*dev));
+                        auto recReq = STRESS_GET(hyd.RequestTexture(kOomTex, MakeSpec(3, payloadV2.AsSpan())));
+                        PublishBytes(mgr, recReq.request.subscription.ticket, payloadV2.AsSpan());
+                        auto recUp = STRESS_GET(hyd.Upload(kOomTex));
+                        dev->CompleteAllSubmissions();
+                        STRESS_CHECK(hyd.Finish(recUp));
+                        STRESS_CHECK(hyd.Visual(kOomTex).version == 3u);
+                    }
+                }
+            }
+            dev->CompleteAllSubmissions();
+            dev->CollectGarbage();
+            STRESS_CHECK(hitOom && sweepAlloc.Failures() >= 1u);
+            STRESS_CHECK(dev->LiveTextureCount() == 0u && dev->LiveTextureViewCount() == 0u &&
+                         dev->LiveBufferCount() == 0u && dev->PendingDeferredCount() == 0u);
+            STRESS_CHECK(sweepAlloc.IsClean());
+            ++metrics.oomSweepsPassed;
+        }
+    }
+
+    Fold(metrics.detachGuardsChecked * 97u + metrics.viewRetireHandoffs * 53u +
+         metrics.corruptFormatRejects * 29u + metrics.oomSweepsPassed * 17u);
+    return metrics;
+}
 } // namespace
 
 int main() {
@@ -1448,6 +2223,7 @@ int main() {
     const auto s1 = RunScenario1Concurrency(heap);
     const auto s2 = RunScenario2WorldSwitch(heap.Context());
     const auto s3 = RunScenario3Corruption(heap.Context());
+    const auto s4 = RunRound9HydratorAndOomStress(heap.Context());
 
     STRESS_CHECK(heap.ActiveCount() == 0);
     STRESS_CHECK(heap.ActiveBytes() == 0);
@@ -1463,6 +2239,8 @@ int main() {
     printf("S3_CORRUPTION bit_flips=%u digest_tamper=%u size_tamper=%u magic_tamper=%u dim_overflow=%u budget_oom=%u live_checks=%u\n",
            s3.bitFlipRejects, s3.digestTamperRejects, s3.sizeTamperRejects, s3.magicTamperRejects, s3.dimOverflowRejects,
            s3.budgetOomRejects, s3.liveIntegrityChecks);
+    printf("S4_R9_HYDRATOR_OOM detach_guards=%u view_handoffs=%u format_rej=%u oom_sweeps=%u\n",
+           s4.detachGuardsChecked, s4.viewRetireHandoffs, s4.corruptFormatRejects, s4.oomSweepsPassed);
     printf("ASSET_STRESS_PASS checks=%llu fingerprint=%016llx leaks=0 active_count=%llu active_bytes=%llu\n",
            static_cast<unsigned long long>(g_checks.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_fingerprint), static_cast<unsigned long long>(heap.ActiveCount()),

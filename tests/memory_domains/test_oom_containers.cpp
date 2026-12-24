@@ -2,10 +2,42 @@
 
 #include "components/component_pool.hpp"
 #include "hash/flat_hash_map.hpp"
+#include "sequence/queue.hpp"
 #include "sequence/small_vector.hpp"
+#include "text/string.hpp"
 #include "world/entity.hpp"
 
 namespace nova::memtest {
+
+// Move-only key for exercising FlatHashMap's 2-allocation RehashTo path
+// (newSlots + originIndices) under exhaustive N-th OOM and k-th relocation faults.
+struct MoveOnlyKey {
+    uint64_t id = 0;
+    uint64_t bucket = 0;
+
+    MoveOnlyKey() noexcept = default;
+    MoveOnlyKey(uint64_t keyId, uint64_t keyBucket) noexcept : id(keyId), bucket(keyBucket) {}
+    MoveOnlyKey(const MoveOnlyKey&) = delete;
+    MoveOnlyKey& operator=(const MoveOnlyKey&) = delete;
+    MoveOnlyKey(MoveOnlyKey&& other) noexcept : id(other.id), bucket(other.bucket) {
+        other.id = UINT64_MAX;
+        other.bucket = UINT64_MAX;
+    }
+    MoveOnlyKey& operator=(MoveOnlyKey&& other) noexcept {
+        if (this != &other) {
+            id = other.id;
+            bucket = other.bucket;
+            other.id = UINT64_MAX;
+            other.bucket = UINT64_MAX;
+        }
+        return *this;
+    }
+    bool operator==(const MoveOnlyKey& other) const noexcept {
+        return id == other.id && bucket == other.bucket;
+    }
+};
+
+inline uint64_t HashKey(const MoveOnlyKey& key) noexcept { return key.bucket; }
 
 // Forced-collision key: all keys with the same bucketGroup produce the exact
 // same HashKey(), guaranteeing arbitrarily long Robin Hood probe chains.
@@ -174,6 +206,321 @@ void ArrayAndSmallVectorPointByPointOom(TestContext& context) noexcept {
         NOVA_MCHECK(context, !small.IsInline() && small.Capacity() == 12 && small.Size() == 4);
         NOVA_MCHECK(context, alloc.ActiveBlocks() == 1 && TrackedElement::live == 4);
         NOVA_MCHECK(context, small.TryEmplaceBack(50) && small.Size() == 5);
+
+        // Heap -> heap k-th relocation failure rollback (k = 1..5)
+        const TrackedElement* heapPtr = small.Data();
+        const uint64_t heapGen = small.StorageGeneration();
+        for (int k = 1; k <= 5; ++k) {
+            TrackedElement::ResetFaultLog();
+            TrackedElement::failAtCall = k;
+            NOVA_MCHECK(context, !small.Reserve(24));
+            NOVA_MCHECK(context, !small.IsInline() && small.Data() == heapPtr && small.Capacity() == 12 &&
+                                     small.Size() == 5 && small.StorageGeneration() == heapGen);
+            NOVA_MCHECK(context, alloc.ActiveBlocks() == 1 && TrackedElement::live == 5);
+            NOVA_MCHECK(context, TrackedElement::destroyLogCount == k - 1);
+            for (int d = 0; d < k - 1; ++d) {
+                NOVA_MCHECK(context, TrackedElement::destroyLog[d] == (k - 1 - d) * 10);
+            }
+        }
+        TrackedElement::ResetFaultLog();
+        NOVA_MCHECK(context, small.Reserve(24));
+        NOVA_MCHECK(context, small.Capacity() == 24 && small.Size() == 5 &&
+                                 small.StorageGeneration() == heapGen + 1 && TrackedElement::live == 5);
+    }
+    NOVA_MCHECK(context, TrackedElement::live == 0 && alloc.IsClean());
+
+    // 4. Exhaustive N-th OOM sweep across multi-stage SmallVector growth (inline 4 -> 8 -> 16 -> 32)
+    {
+        uint64_t totalAllocs = 0;
+        {
+            FailingAllocator probe(accounting, arrDomain);
+            {
+                SmallVector<TrackedElement, 4> sv(probe.Context());
+                const size_t caps[3] = {8, 16, 32};
+                for (int i = 0; i < 4; ++i) {
+                    NOVA_MCHECK(context, sv.TryEmplaceBack(i + 1));
+                }
+                for (size_t c : caps) {
+                    NOVA_MCHECK(context, sv.Reserve(c));
+                    while (sv.Size() < c) {
+                        NOVA_MCHECK(context, sv.TryEmplaceBack(static_cast<int>(sv.Size() + 1)));
+                    }
+                }
+            }
+            NOVA_MCHECK(context, probe.IsClean() && TrackedElement::live == 0);
+            totalAllocs = probe.Attempts();
+        }
+        NOVA_MCHECK(context, totalAllocs == 3u);
+        for (uint64_t failAt = 1u; failAt <= totalAllocs; ++failAt) {
+            FailingAllocator sweep(accounting, arrDomain);
+            sweep.FailOnAttempt(failAt);
+            bool hitOom = false;
+            {
+                SmallVector<TrackedElement, 4> sv(sweep.Context());
+                for (int i = 0; i < 4; ++i) {
+                    NOVA_MCHECK(context, sv.TryEmplaceBack(i + 1));
+                }
+                const size_t caps[3] = {8, 16, 32};
+                for (size_t c : caps) {
+                    const TrackedElement* prevData = sv.Data();
+                    const size_t prevSize = sv.Size();
+                    const size_t prevCap = sv.Capacity();
+                    const uint64_t prevGen = sv.StorageGeneration();
+                    const bool prevInline = sv.IsInline();
+                    if (!sv.Reserve(c)) {
+                        hitOom = true;
+                        NOVA_MCHECK(context, sv.Data() == prevData && sv.Size() == prevSize &&
+                                                 sv.Capacity() == prevCap && sv.StorageGeneration() == prevGen &&
+                                                 sv.IsInline() == prevInline);
+                        for (size_t i = 0; i < prevSize; ++i) {
+                            NOVA_MCHECK(context, sv[i].value == static_cast<int>(i + 1));
+                        }
+                        sweep.AllowAll();
+                        NOVA_MCHECK(context, sv.Reserve(c));
+                        NOVA_MCHECK(context, sv.Capacity() == c && sv.StorageGeneration() == prevGen + 1);
+                    }
+                    while (sv.Size() < c) {
+                        NOVA_MCHECK(context, sv.TryEmplaceBack(static_cast<int>(sv.Size() + 1)));
+                    }
+                }
+            }
+            NOVA_MCHECK(context, hitOom && sweep.IsClean() && TrackedElement::live == 0);
+        }
+    }
+
+    // 5. Round 9 Array & SmallVector alignment rejection (over-aligned 64B type, initial + growth, 0 leaks)
+    {
+        struct alignas(64) OverAligned64 {
+            uint64_t value = 0;
+            uint64_t pad[7]{};
+            explicit OverAligned64(uint64_t v = 0) noexcept : value(v) {}
+        };
+        class MisalignedTestAllocator final : public IAllocator {
+        public:
+            MisalignedTestAllocator() noexcept = default;
+            ~MisalignedTestAllocator() override = default;
+
+            [[nodiscard]] uint64_t InstanceId() const noexcept override { return m_heap.InstanceId(); }
+            [[nodiscard]] void* Allocate(size_t bytes, size_t alignment) noexcept override {
+                ++m_attempts;
+                if (m_misalign && alignment >= 16u && m_slotCount < kMaxTracked) {
+                    const size_t shift = alignment / 2u;
+                    void* raw = m_heap.Allocate(bytes + alignment, alignment);
+                    if (!raw) {
+                        return nullptr;
+                    }
+                    void* skewed = static_cast<unsigned char*>(raw) + shift;
+                    m_tracked[m_slotCount++] = TrackedBlock{skewed, raw, bytes + alignment, alignment};
+                    return skewed;
+                }
+                return m_heap.Allocate(bytes, alignment);
+            }
+            [[nodiscard]] bool Deallocate(void* ptr, size_t bytes, size_t alignment) noexcept override {
+                for (size_t i = 0u; i < m_slotCount; ++i) {
+                    if (m_tracked[i].skewed == ptr) {
+                        const TrackedBlock blk = m_tracked[i];
+                        m_tracked[i] = m_tracked[--m_slotCount];
+                        ++m_misalignedFreed;
+                        return m_heap.Deallocate(blk.raw, blk.rawBytes, blk.alignment);
+                    }
+                }
+                return m_heap.Deallocate(ptr, bytes, alignment);
+            }
+            void SetMisalign(bool enable) noexcept { m_misalign = enable; }
+            [[nodiscard]] uint64_t MisalignedFreed() const noexcept { return m_misalignedFreed; }
+            [[nodiscard]] bool IsClean() const noexcept {
+                return m_slotCount == 0u && m_heap.ActiveCount() == 0u && m_heap.ActiveBytes() == 0u &&
+                       m_heap.InvalidDeallocationCount() == 0u;
+            }
+            [[nodiscard]] AllocatorContext Context() noexcept { return MakeAllocatorContext(*this); }
+
+        private:
+            struct TrackedBlock {
+                void* skewed = nullptr;
+                void* raw = nullptr;
+                size_t rawBytes = 0;
+                size_t alignment = 0;
+            };
+            enum : size_t { kMaxTracked = 8u };
+            HeapAllocator m_heap;
+            TrackedBlock m_tracked[kMaxTracked]{};
+            size_t m_slotCount = 0u;
+            uint64_t m_attempts = 0u;
+            uint64_t m_misalignedFreed = 0u;
+            bool m_misalign = false;
+        };
+
+        MisalignedTestAllocator misAlloc;
+        {
+            Array<OverAligned64> arr(misAlloc.Context());
+            misAlloc.SetMisalign(true);
+            NOVA_MCHECK(context, !arr.Reserve(4u));
+            NOVA_MCHECK(context, arr.Data() == nullptr && arr.Capacity() == 0u && arr.StorageGeneration() == 0u);
+            NOVA_MCHECK(context, misAlloc.MisalignedFreed() == 1u && misAlloc.IsClean());
+
+            misAlloc.SetMisalign(false);
+            NOVA_MCHECK(context, arr.Reserve(4u));
+            for (uint64_t i = 1u; i <= 4u; ++i) {
+                NOVA_MCHECK(context, arr.TryEmplaceBack(i * 11u));
+            }
+            const OverAligned64* goodPtr = arr.Data();
+            const uint64_t goodGen = arr.StorageGeneration();
+
+            misAlloc.SetMisalign(true);
+            NOVA_MCHECK(context, !arr.Reserve(8u));
+            NOVA_MCHECK(context, arr.Data() == goodPtr && arr.Capacity() == 4u && arr.Size() == 4u &&
+                                     arr.StorageGeneration() == goodGen && misAlloc.MisalignedFreed() == 2u);
+            for (uint64_t i = 0u; i < 4u; ++i) {
+                NOVA_MCHECK(context, arr[i].value == (i + 1u) * 11u);
+            }
+
+            misAlloc.SetMisalign(false);
+            NOVA_MCHECK(context, arr.Reserve(8u) && arr.Capacity() == 8u && arr.StorageGeneration() == goodGen + 1u);
+
+            // SmallVector inline -> heap misaligned rejection preserves inline items
+            SmallVector<OverAligned64, 2> sv(misAlloc.Context());
+            NOVA_MCHECK(context, sv.TryEmplaceBack(101u) && sv.TryEmplaceBack(202u) && sv.IsInline());
+            misAlloc.SetMisalign(true);
+            NOVA_MCHECK(context, !sv.Reserve(6u) && sv.IsInline() && sv.Size() == 2u && sv[0].value == 101u &&
+                                     sv[1].value == 202u && misAlloc.MisalignedFreed() == 3u);
+            misAlloc.SetMisalign(false);
+            NOVA_MCHECK(context, sv.Reserve(6u) && !sv.IsInline() && sv.Capacity() == 6u && sv[0].value == 101u &&
+                                     sv[1].value == 202u);
+        }
+        NOVA_MCHECK(context, misAlloc.IsClean());
+    }
+
+    // 6. Round 9 Array::Clear / Array::Reset / Array::TrySwapRemove re-entrancy guards (0 double-destroy)
+    {
+        enum class ReenterMode : uint8_t { None, Clear, Reset, ObserveSwapSize };
+        struct ReentrantItem {
+            Array<ReentrantItem>* owner = nullptr;
+            uint32_t* destroyCounter = nullptr;
+            size_t* observedSize = nullptr;
+            bool* observedResetEmpty = nullptr;
+            ReenterMode mode = ReenterMode::None;
+            int id = 0;
+
+            ReentrantItem() noexcept = default;
+            ReentrantItem(Array<ReentrantItem>* o, uint32_t* cnt, size_t* obsSz, bool* obsEmpty, ReenterMode m,
+                          int i) noexcept
+                : owner(o), destroyCounter(cnt), observedSize(obsSz), observedResetEmpty(obsEmpty), mode(m), id(i) {}
+            ReentrantItem(const ReentrantItem&) = default;
+            ReentrantItem& operator=(const ReentrantItem&) = default;
+            ~ReentrantItem() {
+                if (destroyCounter) {
+                    ++(*destroyCounter);
+                }
+                if (!owner) {
+                    return;
+                }
+                if (mode == ReenterMode::Clear) {
+                    if (observedSize) {
+                        *observedSize = owner->Size();
+                    }
+                    owner->Clear();
+                } else if (mode == ReenterMode::Reset) {
+                    if (observedResetEmpty) {
+                        *observedResetEmpty = (owner->Data() == nullptr && owner->Size() == 0u &&
+                                               owner->Capacity() == 0u && owner->StorageGeneration() == 0u);
+                    }
+                    owner->Reset();
+                } else if (mode == ReenterMode::ObserveSwapSize) {
+                    if (observedSize) {
+                        *observedSize = owner->Size();
+                    }
+                }
+            }
+        };
+
+        // 6a. Re-entrant Clear()
+        {
+            uint32_t destroys = 0u;
+            size_t obsSize = 99u;
+            {
+                Array<ReentrantItem> arr(alloc.Context());
+                NOVA_MCHECK(context, arr.Reserve(3u));
+                NOVA_MCHECK(context, arr.TryEmplaceBack(&arr, &destroys, nullptr, nullptr, ReenterMode::None, 1));
+                NOVA_MCHECK(context, arr.TryEmplaceBack(&arr, &destroys, nullptr, nullptr, ReenterMode::None, 2));
+                NOVA_MCHECK(context, arr.TryEmplaceBack(&arr, &destroys, &obsSize, nullptr, ReenterMode::Clear, 3));
+                arr.Clear();
+                NOVA_MCHECK(context, arr.IsEmpty() && destroys == 3u && obsSize == 2u);
+            }
+            NOVA_MCHECK(context, destroys == 3u && alloc.IsClean());
+        }
+        // 6b. Re-entrant Reset()
+        {
+            uint32_t destroys = 0u;
+            bool obsEmpty = false;
+            {
+                Array<ReentrantItem> arr(alloc.Context());
+                NOVA_MCHECK(context, arr.Reserve(3u));
+                NOVA_MCHECK(context, arr.TryEmplaceBack(&arr, &destroys, nullptr, nullptr, ReenterMode::None, 1));
+                NOVA_MCHECK(context, arr.TryEmplaceBack(&arr, &destroys, nullptr, nullptr, ReenterMode::None, 2));
+                NOVA_MCHECK(context, arr.TryEmplaceBack(&arr, &destroys, nullptr, &obsEmpty, ReenterMode::Reset, 3));
+                arr.Reset();
+                NOVA_MCHECK(context, arr.Data() == nullptr && arr.Capacity() == 0u && destroys == 3u && obsEmpty);
+            }
+            NOVA_MCHECK(context, destroys == 3u && alloc.IsClean());
+        }
+        // 6c. TrySwapRemove decrements m_size BEFORE destroying moved-from tail element
+        {
+            uint32_t destroys = 0u;
+            size_t obsSize = 99u;
+            {
+                Array<ReentrantItem> arr(alloc.Context());
+                NOVA_MCHECK(context, arr.Reserve(3u));
+                NOVA_MCHECK(context, arr.TryEmplaceBack(&arr, &destroys, nullptr, nullptr, ReenterMode::None, 1));
+                NOVA_MCHECK(context, arr.TryEmplaceBack(&arr, &destroys, nullptr, nullptr, ReenterMode::None, 2));
+                NOVA_MCHECK(context,
+                            arr.TryEmplaceBack(&arr, &destroys, &obsSize, nullptr, ReenterMode::ObserveSwapSize, 3));
+                SwapRemoveResult sr{};
+                NOVA_MCHECK(context, arr.TrySwapRemove(0u, sr) && sr.moved && sr.movedFrom == 2u && sr.movedTo == 0u);
+                NOVA_MCHECK(context, arr.Size() == 2u && destroys == 1u && obsSize == 2u);
+                arr.Clear();
+            }
+            NOVA_MCHECK(context, destroys == 3u && alloc.IsClean());
+        }
+    }
+
+    // 7. Round 9 immovable trivially-copyable guard on Array & SmallVector (0 allocation attempts when populated)
+    {
+        struct ImmovableTrivial {
+            int value = 0;
+            ImmovableTrivial() = default;
+            explicit ImmovableTrivial(int v) noexcept : value(v) {}
+            ImmovableTrivial(const ImmovableTrivial&) = delete;
+            ImmovableTrivial(ImmovableTrivial&&) = delete;
+            ImmovableTrivial& operator=(const ImmovableTrivial&) = default;
+            ImmovableTrivial& operator=(ImmovableTrivial&&) = delete;
+            ~ImmovableTrivial() = default;
+        };
+        static_assert(std::is_trivially_copyable_v<ImmovableTrivial>);
+        static_assert(!std::is_move_constructible_v<ImmovableTrivial> &&
+                      !std::is_copy_constructible_v<ImmovableTrivial>);
+
+        {
+            Array<ImmovableTrivial> arr(alloc.Context());
+            NOVA_MCHECK(context, arr.Reserve(2u) && arr.TryEmplaceBack(11) && arr.TryEmplaceBack(22));
+            const ImmovableTrivial* origPtr = arr.Data();
+            const uint64_t attemptsBefore = alloc.Attempts();
+            NOVA_MCHECK(context, !arr.Reserve(4u));
+            NOVA_MCHECK(context, alloc.Attempts() == attemptsBefore && arr.Data() == origPtr && arr.Capacity() == 2u &&
+                                     arr.Size() == 2u && arr.StorageGeneration() == 1u && arr[0].value == 11 &&
+                                     arr[1].value == 22);
+            arr.Clear();
+            NOVA_MCHECK(context, arr.Reserve(4u) && arr.Capacity() == 4u && arr.StorageGeneration() == 2u);
+        }
+        {
+            SmallVector<ImmovableTrivial, 2> sv(alloc.Context());
+            NOVA_MCHECK(context, sv.TryEmplaceBack(33) && sv.TryEmplaceBack(44) && sv.IsInline());
+            const uint64_t attemptsBefore = alloc.Attempts();
+            NOVA_MCHECK(context, !sv.Reserve(6u) && alloc.Attempts() == attemptsBefore && sv.IsInline() &&
+                                     sv.Size() == 2u && sv[0].value == 33 && sv[1].value == 44);
+            sv.Clear();
+            NOVA_MCHECK(context, sv.Reserve(6u) && !sv.IsInline() && sv.Capacity() == 6u);
+        }
+        NOVA_MCHECK(context, alloc.IsClean());
     }
 
     NOVA_MCHECK(context, TrackedElement::live == 0 && alloc.IsClean());
@@ -329,6 +676,236 @@ void SparseSetAndComponentPoolPointByPointOom(TestContext& context) noexcept {
         NOVA_MCHECK(context, sparseSet.TrySwapRemove(50) && sparseSet.VerifyBijection());
         NOVA_MCHECK(context, !sparseSet.TrySwapRemove(2)); // double remove rejected
         NOVA_MCHECK(context, sparseSet.Size() == 6 && TrackedElement::live == 6);
+    }
+
+    // 3. Queue<TrackedElement, 6> wrap-around batch k-th failure rollback, re-entrant Clear, and Queue<String, 4> OOM sweep
+    {
+        Queue<TrackedElement, 6> q;
+        NOVA_MCHECK(context, q.Capacity() == 6u && q.PhysicalSlots() == 8u && q.IsEmpty());
+
+        // Advance head to index 3 so a 5-element batch wraps around physical slots 4,5,6,7,0.
+        for (int i = 1; i <= 4; ++i) {
+            NOVA_MCHECK(context, q.TryWrite(TrackedElement(i * 10)));
+        }
+        for (int i = 1; i <= 3; ++i) {
+            TrackedElement popped;
+            NOVA_MCHECK(context, q.TryRead(popped) && popped.value == i * 10);
+        }
+        NOVA_MCHECK(context, q.Size() == 1u && TrackedElement::live == 1);
+
+        const TrackedElement batch[5] = {TrackedElement(100), TrackedElement(200), TrackedElement(300),
+                                         TrackedElement(400), TrackedElement(500)};
+        // k-th CopyConstruct failure across wrap-around boundary (k = 1..5): strict reverse rollback!
+        for (int k = 1; k <= 5; ++k) {
+            TrackedElement::ResetFaultLog();
+            TrackedElement::failAtCall = k;
+            NOVA_MCHECK(context, !q.TryWrite(batch, 5u));
+            NOVA_MCHECK(context, q.Size() == 1u && TrackedElement::live == 6); // 1 in queue + 5 in batch
+            NOVA_MCHECK(context, TrackedElement::destroyLogCount == k - 1);
+            for (int d = 0; d < k - 1; ++d) {
+                NOVA_MCHECK(context, TrackedElement::destroyLog[d] == (k - 1 - d) * 100);
+            }
+        }
+        // Reject oversized batch cleanly without touching relocator
+        TrackedElement::ResetFaultLog();
+        NOVA_MCHECK(context, !q.TryWrite(batch, 6u) && q.Size() == 1u);
+
+        // Retry valid 5-element batch across wrap-around -> fills queue to capacity 6
+        NOVA_MCHECK(context, q.TryWrite(Span<const TrackedElement>(batch, 5u)));
+        NOVA_MCHECK(context, q.Size() == 6u && q.IsFull());
+        // Full queue rejects move-write cleanly
+        TrackedElement extra(999);
+        NOVA_MCHECK(context, !q.TryWrite(std::move(extra)) && extra.value == 999);
+
+        // Drain all 6 elements in exact FIFO order across wrap-around
+        const int expectedFifo[6] = {40, 100, 200, 300, 400, 500};
+        for (int i = 0; i < 6; ++i) {
+            TrackedElement out;
+            NOVA_MCHECK(context, q.TryRead(out) && out.value == expectedFifo[i]);
+        }
+        NOVA_MCHECK(context, q.IsEmpty());
+        TrackedElement untouched(777);
+        NOVA_MCHECK(context, !q.TryRead(untouched) && untouched.value == 777);
+
+        // Single-element move-write failure leaves queue empty
+        TrackedElement::ResetFaultLog();
+        TrackedElement::failAtCall = 1;
+        TrackedElement moveFail(888);
+        NOVA_MCHECK(context, !q.TryWrite(std::move(moveFail)) && q.IsEmpty());
+        TrackedElement::ResetFaultLog();
+    }
+    NOVA_MCHECK(context, TrackedElement::live == 0);
+
+    // Queue re-entrant Clear() guard (no double-destroy)
+    {
+        struct ReentrantQItem {
+            Queue<ReentrantQItem, 4>* owner = nullptr;
+            uint32_t* destroys = nullptr;
+            bool reenter = false;
+            bool* sawEmpty = nullptr;
+            ~ReentrantQItem() {
+                if (destroys) {
+                    ++(*destroys);
+                }
+                if (reenter && owner) {
+                    if (sawEmpty) {
+                        *sawEmpty = owner->IsEmpty();
+                    }
+                    owner->Clear();
+                }
+            }
+        };
+        uint32_t destroys = 0u;
+        bool sawEmpty = false;
+        {
+            Queue<ReentrantQItem, 4> rq;
+            {
+                ReentrantQItem a{&rq, &destroys, true, &sawEmpty};
+                ReentrantQItem b{&rq, &destroys, false, nullptr};
+                NOVA_MCHECK(context, rq.TryWrite(a) && rq.TryWrite(b));
+                a.destroys = nullptr;
+                a.reenter = false;
+                b.destroys = nullptr;
+            }
+            rq.Clear();
+            NOVA_MCHECK(context, rq.IsEmpty() && destroys == 2u && sawEmpty);
+        }
+        NOVA_MCHECK(context, destroys == 2u);
+    }
+
+    // Queue<String, 4> N-th OOM sweep + wrap-around move-enqueue/drain (0 leaks)
+    {
+        const MemoryDomainId strDomain = accounting.CreateDomain("containers.string_queue", root);
+        const char* words[6] = {"alpha_item_0", "beta_item_1", "gamma_item_2", "delta_item_3",
+                                "epsilon_item_4", "zeta_item_5"};
+        for (uint64_t failAt = 1u; failAt <= 6u; ++failAt) {
+            FailingAllocator qAlloc(accounting, strDomain);
+            qAlloc.FailOnAttempt(failAt);
+            bool hitOom = false;
+            {
+                Queue<String, 4> sq;
+                for (uint32_t i = 0u; i < 6u; ++i) {
+                    if (sq.IsFull()) {
+                        String popped;
+                        NOVA_MCHECK(context, sq.TryRead(popped));
+                        NOVA_MCHECK(context, popped.View() == words[i - 4u]);
+                    }
+                    String s(qAlloc.Context());
+                    if (!s.TryAssign(words[i])) {
+                        hitOom = true;
+                        qAlloc.AllowAll();
+                        NOVA_MCHECK(context, s.TryAssign(words[i]));
+                    }
+                    NOVA_MCHECK(context, sq.TryWrite(std::move(s)));
+                }
+                for (uint32_t i = 2u; i < 6u; ++i) {
+                    String popped;
+                    NOVA_MCHECK(context, sq.TryRead(popped) && popped.View() == words[i]);
+                }
+                NOVA_MCHECK(context, sq.IsEmpty());
+            }
+            NOVA_MCHECK(context, hitOom && qAlloc.IsClean());
+        }
+
+        // 4. String exhaustive N-th OOM sweep + self-aliasing under OOM + embedded-NUL rejection + move-assign cleanup
+        uint64_t totalStrAllocs = 0u;
+        {
+            FailingAllocator probe(accounting, strDomain);
+            {
+                String s(probe.Context());
+                NOVA_MCHECK(context, s.Reserve(8u));
+                NOVA_MCHECK(context, s.TryAssign("hello"));
+                NOVA_MCHECK(context, s.TryAppend("_world_12345")); // grows past 8
+                NOVA_MCHECK(context, s.TryAppend(s.View()));       // self-alias growth
+                NOVA_MCHECK(context, s.Reserve(128u));             // explicit growth
+                String copy(probe.Context());
+                NOVA_MCHECK(context, copy.TryCopyFrom(s));
+                NOVA_MCHECK(context, copy == s);
+            }
+            NOVA_MCHECK(context, probe.IsClean());
+            totalStrAllocs = probe.Attempts();
+        }
+        NOVA_MCHECK(context, totalStrAllocs >= 5u);
+
+        for (uint64_t failAt = 1u; failAt <= totalStrAllocs; ++failAt) {
+            FailingAllocator sweep(accounting, strDomain);
+            sweep.FailOnAttempt(failAt);
+            bool hitOom = false;
+            {
+                String s(sweep.Context());
+                if (!s.Reserve(8u)) {
+                    hitOom = true;
+                    NOVA_MCHECK(context, s.IsEmpty() && s.Capacity() == 0u && s.StorageGeneration() == 0u);
+                    sweep.AllowAll();
+                    NOVA_MCHECK(context, s.Reserve(8u));
+                }
+                NOVA_MCHECK(context, s.TryAssign("hello"));
+                const uint64_t genBeforeAppend = s.StorageGeneration();
+                if (!s.TryAppend("_world_12345")) {
+                    hitOom = true;
+                    NOVA_MCHECK(context, s.View() == "hello" && s.StorageGeneration() == genBeforeAppend &&
+                                             s.TryCStr() != nullptr && strcmp(s.TryCStr(), "hello") == 0);
+                    sweep.AllowAll();
+                    NOVA_MCHECK(context, s.TryAppend("_world_12345"));
+                }
+                const size_t lenBeforeSelf = s.Size();
+                const uint64_t genBeforeSelf = s.StorageGeneration();
+                if (!s.TryAppend(s.View())) {
+                    hitOom = true;
+                    NOVA_MCHECK(context, s.Size() == lenBeforeSelf && s.View() == "hello_world_12345" &&
+                                             s.StorageGeneration() == genBeforeSelf);
+                    sweep.AllowAll();
+                    NOVA_MCHECK(context, s.TryAppend(s.View()));
+                }
+                NOVA_MCHECK(context, s.View() == "hello_world_12345hello_world_12345");
+                const uint64_t genBeforeRes = s.StorageGeneration();
+                if (!s.Reserve(128u)) {
+                    hitOom = true;
+                    NOVA_MCHECK(context, s.View() == "hello_world_12345hello_world_12345" &&
+                                             s.StorageGeneration() == genBeforeRes);
+                    sweep.AllowAll();
+                    NOVA_MCHECK(context, s.Reserve(128u));
+                }
+                String copy(sweep.Context());
+                if (!copy.TryCopyFrom(s)) {
+                    hitOom = true;
+                    NOVA_MCHECK(context, copy.IsEmpty() && copy.Capacity() == 0u);
+                    sweep.AllowAll();
+                    NOVA_MCHECK(context, copy.TryCopyFrom(s));
+                }
+                NOVA_MCHECK(context, copy == s);
+            }
+            NOVA_MCHECK(context, hitOom && sweep.IsClean());
+        }
+
+        // Embedded-NUL C-string guards, self-aliased substring assign, and move-assignment cleanup
+        {
+            FailingAllocator sAlloc(accounting, strDomain);
+            {
+                String s(sAlloc.Context());
+                NOVA_MCHECK(context, s.TryAssignCString("clean_text"));
+                const char rawWithNul[5] = {'a', 'b', '\0', 'c', 'd'};
+                const StringView nulView(rawWithNul, 5u);
+                const uint64_t attemptsBefore = sAlloc.Attempts();
+                NOVA_MCHECK(context, !s.TryAssignCString(nulView));
+                NOVA_MCHECK(context, !s.TryAppendCString(nulView));
+                NOVA_MCHECK(context, sAlloc.Attempts() == attemptsBefore && s.View() == "clean_text");
+
+                // Raw TryAssign accepts embedded NUL, and TryCStr() returns nullptr
+                NOVA_MCHECK(context, s.TryAssign(nulView) && s.ContainsEmbeddedNul() && s.TryCStr() == nullptr);
+                // Self-aliased substring assign clears NUL
+                NOVA_MCHECK(context, s.TryAssign(s.View().Substr(3u, 2u)) && s.View() == "cd" &&
+                                         !s.ContainsEmbeddedNul() && strcmp(s.TryCStr(), "cd") == 0);
+
+                String target(sAlloc.Context());
+                NOVA_MCHECK(context, target.TryAssign("previous_allocation_must_free"));
+                NOVA_MCHECK(context, sAlloc.ActiveBlocks() == 2u);
+                target = std::move(s);
+                NOVA_MCHECK(context, sAlloc.ActiveBlocks() == 1u && target.View() == "cd" && s.IsEmpty() &&
+                                         s.Capacity() == 0u);
+            }
+            NOVA_MCHECK(context, sAlloc.IsClean());
+        }
     }
 
     NOVA_MCHECK(context, TrackedElement::live == 0 && alloc.IsClean());
@@ -551,6 +1128,112 @@ void FlatHashMapPointByPointOomAndCollisionChains(TestContext& context) noexcept
             }
         }
         NOVA_MCHECK(context, finalIntact);
+    }
+    NOVA_MCHECK(context, TrackedElement::live == 0 && alloc.IsClean());
+
+    // 3. Exhaustive N-th OOM sweep on move-only key FlatHashMap<MoveOnlyKey, TrackedElement>:
+    //    covers BOTH allocations inside RehashTo (newSlots #1 AND originIndices #2) with 0 leaks!
+    {
+        using MoveMap = FlatHashMap<MoveOnlyKey, TrackedElement>;
+        uint64_t totalMoveAllocs = 0u;
+        {
+            FailingAllocator probe(accounting, hashDomain);
+            {
+                MoveMap mm(probe.Context());
+                for (uint64_t id = 0u; id < 20u; ++id) {
+                    NOVA_MCHECK(context, mm.TryInsert(MoveOnlyKey(id, id % 2u),
+                                                      TrackedElement(static_cast<int>(id * 13u + 5u))) ==
+                                                 MoveMap::MapStatus::Ok);
+                }
+                NOVA_MCHECK(context, mm.Size() == 20u && mm.Capacity() == 32u);
+            }
+            NOVA_MCHECK(context, probe.IsClean() && TrackedElement::live == 0);
+            totalMoveAllocs = probe.Attempts();
+        }
+        // cap 0->8 (1 alloc, empty), 8->16 (2 allocs: slots + originIndices), 16->32 (2 allocs) = 5 allocs!
+        NOVA_MCHECK(context, totalMoveAllocs >= 5u);
+
+        for (uint64_t failAt = 1u; failAt <= totalMoveAllocs; ++failAt) {
+            FailingAllocator sweep(accounting, hashDomain);
+            sweep.FailOnAttempt(failAt);
+            bool hitOom = false;
+            {
+                MoveMap mm(sweep.Context());
+                for (uint64_t id = 0u; id < 20u; ++id) {
+                    const size_t prevSize = mm.Size();
+                    const size_t prevCap = mm.Capacity();
+                    const uint64_t prevGen = mm.RehashGeneration();
+                    const uint64_t prevBlocks = sweep.ActiveBlocks();
+                    const MoveMap::MapStatus st =
+                            mm.TryInsert(MoveOnlyKey(id, id % 2u), TrackedElement(static_cast<int>(id * 13u + 5u)));
+                    if (st == MoveMap::MapStatus::OutOfMemory) {
+                        hitOom = true;
+                        NOVA_MCHECK(context, mm.Size() == prevSize && mm.Capacity() == prevCap &&
+                                                 mm.RehashGeneration() == prevGen &&
+                                                 sweep.ActiveBlocks() == prevBlocks);
+                        // All previously inserted move-only keys remain queryable and uncorrupted!
+                        for (uint64_t k = 0u; k < id; ++k) {
+                            const TrackedElement* v = mm.Find(MoveOnlyKey(k, k % 2u));
+                            NOVA_MCHECK(context, v != nullptr && v->value == static_cast<int>(k * 13u + 5u));
+                        }
+                        sweep.AllowAll();
+                        NOVA_MCHECK(context, mm.TryInsert(MoveOnlyKey(id, id % 2u),
+                                                          TrackedElement(static_cast<int>(id * 13u + 5u))) ==
+                                                     MoveMap::MapStatus::Ok);
+                    } else {
+                        NOVA_MCHECK(context, st == MoveMap::MapStatus::Ok);
+                    }
+                }
+                NOVA_MCHECK(context, mm.Size() == 20u);
+                for (uint64_t k = 0u; k < 20u; ++k) {
+                    const TrackedElement* v = mm.Find(MoveOnlyKey(k, k % 2u));
+                    NOVA_MCHECK(context, v != nullptr && v->value == static_cast<int>(k * 13u + 5u));
+                }
+            }
+            NOVA_MCHECK(context, hitOom && sweep.IsClean() && TrackedElement::live == 0);
+        }
+    }
+
+    // 4. FlatHashMap k-th relocation failure rollback during Reserve + self-referencing insert across rehash & OOM
+    {
+        using Map = FlatHashMap<ChainKey, TrackedElement>;
+        Map map(alloc.Context());
+        for (uint64_t id = 0u; id < 6u; ++id) {
+            NOVA_MCHECK(context, map.TryInsert(ChainKey{id, id % 2u},
+                                               TrackedElement(static_cast<int>((id + 1u) * 100u))) ==
+                                         Map::MapStatus::Ok);
+        }
+        NOVA_MCHECK(context, map.Size() == 6u && map.Capacity() == 8u);
+        const uint64_t genBefore = map.RehashGeneration();
+        const uint64_t blocksBefore = alloc.ActiveBlocks();
+
+        for (int k = 1; k <= 6; ++k) {
+            TrackedElement::ResetFaultLog();
+            TrackedElement::failAtCall = k;
+            NOVA_MCHECK(context, !map.Reserve(16u));
+            NOVA_MCHECK(context, map.Size() == 6u && map.Capacity() == 8u && map.RehashGeneration() == genBefore);
+            NOVA_MCHECK(context, alloc.ActiveBlocks() == blocksBefore && TrackedElement::live == 6);
+            for (uint64_t id = 0u; id < 6u; ++id) {
+                const TrackedElement* v = map.Find(ChainKey{id, id % 2u});
+                NOVA_MCHECK(context, v != nullptr && v->value == static_cast<int>((id + 1u) * 100u));
+            }
+        }
+        TrackedElement::ResetFaultLog();
+
+        // Self-referencing TryInsert(newKey, *map.Find(existingKey)) triggering rehash:
+        // first under OOM (old table untouched), then retry succeeds without UAF!
+        const TrackedElement* existingRef = map.Find(ChainKey{2u, 0u});
+        NOVA_MCHECK(context, existingRef != nullptr && existingRef->value == 300);
+        alloc.FailNext();
+        NOVA_MCHECK(context, map.TryInsert(ChainKey{99u, 0u}, *existingRef) == Map::MapStatus::OutOfMemory);
+        NOVA_MCHECK(context, map.Size() == 6u && map.Capacity() == 8u && map.Find(ChainKey{99u, 0u}) == nullptr);
+        NOVA_MCHECK(context, map.Find(ChainKey{2u, 0u}) == existingRef && existingRef->value == 300);
+
+        alloc.AllowAll();
+        NOVA_MCHECK(context, map.TryInsert(ChainKey{99u, 0u}, *existingRef) == Map::MapStatus::Ok);
+        NOVA_MCHECK(context, map.Size() == 7u && map.Capacity() == 16u);
+        NOVA_MCHECK(context, map.Find(ChainKey{99u, 0u}) != nullptr && map.Find(ChainKey{99u, 0u})->value == 300);
+        NOVA_MCHECK(context, map.Find(ChainKey{2u, 0u}) != nullptr && map.Find(ChainKey{2u, 0u})->value == 300);
     }
 
     NOVA_MCHECK(context, TrackedElement::live == 0 && alloc.IsClean());
