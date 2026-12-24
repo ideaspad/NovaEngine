@@ -2260,6 +2260,56 @@ void TextureEnvelopeAndBudgetSync(AllocatorContext a) {
                        .Code() == ErrorCode::OutOfCapacity);
         NOVA_CHECK(mgr.RollbackAssetReload(txOpen));
         NOVA_CHECK(mgr.PendingBytes() == 0u);
+
+        // 4) CORE-04 public-header AssetKey Acquire/Inspect & DecodeNrg1View zero-copy view checks.
+        const AssetKey keyA{9510, AssetType::Texture, 0u};
+        const Status stA = NOVA_GET(mgr.Inspect(keyA));
+        NOVA_CHECK(stA.state == State::Loaded && stA.published == 1u && stA.lastError == ErrorCode::Ok && !stA.queued);
+        NOVA_CHECK(mgr.Inspect(AssetKey{9510, AssetType::Blob, 0u}).Code() == ErrorCode::IncompatibleContent);
+        NOVA_CHECK(mgr.Inspect(AssetKey{999999u, AssetType::Texture, 0u}).Code() == ErrorCode::InvalidHandle);
+        NOVA_CHECK(mgr.Acquire(AssetKey{9510, AssetType::Blob, 0u}).Code() == ErrorCode::IncompatibleContent);
+        NOVA_CHECK(mgr.Acquire(AssetKey{999999u, AssetType::Texture, 0u}).Code() == ErrorCode::InvalidHandle);
+
+        auto keyLeaseV1 = NOVA_GET(mgr.Acquire(keyA));
+        auto viewV1 = NOVA_GET(DecodeNrg1View(keyLeaseV1.Bytes()));
+        NOVA_CHECK(viewV1.IsValid() && viewV1.width == kSmallW && viewV1.height == kSmallH &&
+                   viewV1.rgbaPixels.Size() == size_t(kSmallW) * size_t(kSmallH) * 4u &&
+                   viewV1.rgbaPixels[0] == 0x11u &&
+                   viewV1.rgbaPixels[viewV1.rgbaPixels.Size() - 1u] == 0x11u);
+
+        // DecodeNrg1View negative bounds / magic / truncation / dimension checks.
+        NOVA_CHECK(DecodeNrg1View({}).Code() == ErrorCode::IncompatibleContent);
+        constexpr uint8_t kBadMagic[12] = {'B', 'A', 'D', '1', 1u, 0u, 1u, 0u, 1u, 2u, 3u, 4u};
+        NOVA_CHECK(DecodeNrg1View({kBadMagic, sizeof(kBadMagic)}).Code() == ErrorCode::IncompatibleContent);
+        constexpr uint8_t kZeroDim[8] = {'N', 'R', 'G', '1', 0u, 0u, 1u, 0u};
+        NOVA_CHECK(DecodeNrg1View({kZeroDim, sizeof(kZeroDim)}).Code() == ErrorCode::IncompatibleContent);
+        constexpr uint8_t kShortBody[11] = {'N', 'R', 'G', '1', 1u, 0u, 1u, 0u, 1u, 2u, 3u};
+        NOVA_CHECK(DecodeNrg1View({kShortBody, sizeof(kShortBody)}).Code() == ErrorCode::IncompatibleContent);
+        NOVA_CHECK(DecodeNrg1View(keyLeaseV1.Bytes(), kSmallW - 1u).Code() == ErrorCode::IncompatibleContent);
+
+        // Key-based reload rollback -> commit -> stale rejection -> retirement to zero while holding old lease.
+        auto txRb = NOVA_GET(mgr.BeginAssetReload(keyA, texB.AsSpan()));
+        NOVA_CHECK(NOVA_GET(mgr.Inspect(keyA)).queued);
+        NOVA_CHECK(mgr.RollbackAssetReload(txRb));
+        NOVA_CHECK(mgr.RollbackAssetReload(txRb).Code() == ErrorCode::StaleLease);
+        NOVA_CHECK(mgr.CommitAssetReload(txRb).Code() == ErrorCode::StaleLease);
+        NOVA_CHECK(!NOVA_GET(mgr.Inspect(keyA)).queued && NOVA_GET(mgr.Inspect(keyA)).published == 1u);
+        NOVA_CHECK(NOVA_GET(DecodeNrg1View(keyLeaseV1.Bytes())).rgbaPixels[0] == 0x11u);
+
+        auto txCommit = NOVA_GET(mgr.BeginAssetReload(keyA, texB.AsSpan()));
+        const AssetVersion committedVer = NOVA_GET(mgr.CommitAssetReload(txCommit));
+        NOVA_CHECK(committedVer == 2u);
+        NOVA_CHECK(mgr.CommitAssetReload(txCommit).Code() == ErrorCode::StaleLease);
+        NOVA_CHECK(mgr.RollbackAssetReload(txCommit).Code() == ErrorCode::StaleLease);
+        NOVA_CHECK(NOVA_GET(mgr.Inspect(keyA)).published == 2u);
+        NOVA_CHECK(mgr.InspectMemory().retiredLeaseBytes == kSmallNrgBytes);
+        NOVA_CHECK(NOVA_GET(DecodeNrg1View(keyLeaseV1.Bytes())).rgbaPixels[0] == 0x11u);
+        auto keyLeaseV2 = NOVA_GET(mgr.Acquire(keyA));
+        NOVA_CHECK(NOVA_GET(DecodeNrg1View(keyLeaseV2.Bytes())).rgbaPixels[0] == 0x22u);
+        keyLeaseV1 = {};
+        NOVA_CHECK(mgr.InspectMemory().retiredLeaseBytes == 0u);
+        NOVA_CHECK(NOVA_GET(DecodeNrg1View(keyLeaseV2.Bytes())).rgbaPixels[0] == 0x22u);
+        keyLeaseV2 = {};
     }
     printf("ASSET_ENVELOPE_BUDGET maxBytes=%u pendingBytes=%u sync=1 leaks=0\n", kDefaultMaxAssetBytes,
            kDefaultPendingBytes);

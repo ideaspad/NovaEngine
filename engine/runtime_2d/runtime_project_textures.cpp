@@ -1,4 +1,5 @@
 #include "runtime_app_internal.hpp"
+#include "runtime_asset_api.hpp"
 
 #include "accounting/host_memory_trim.hpp"
 #include "accounting/memory_residency.hpp"
@@ -1779,6 +1780,7 @@ Result<void> RollbackRuntime2DProjectTextureReload(Runtime2DApp& app, const asse
     return rb;
 }
 
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
 Result<void> RegisterRuntime2DCacheAsset(Runtime2DApp& app, asset::AssetKey key, Span<const uint8_t> payloadBytes,
                                          asset::AssetResidencyTier tier) noexcept {
     RuntimeAssetMemoryState* state = LookupAssetMemoryStateByApp(app);
@@ -1804,5 +1806,6 @@ Result<void> SetRuntime2DAssetPoolPinned(Runtime2DApp& app, bool pinned) noexcep
     }
     return Result<void>::Success();
 }
+#endif
 
 } // namespace nova::runtime2d

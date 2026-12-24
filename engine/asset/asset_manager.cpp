@@ -913,6 +913,28 @@ Result<ReadLease> AssetManager::Read(uint32_t index, uint32_t generation, AssetT
     return lease;
 }
 
+Result<ReadLease> AssetManager::Acquire(AssetKey key) {
+    Guard guard(m_lock);
+    if (!m_storage || !key.guid || key.type > AssetType::UIStyle) {
+        return Bad(ErrorCode::InvalidHandle, "unknown asset key");
+    }
+    const auto* found = m_storage->lookup.Find({key.guid, key.variant});
+    if (!found) {
+        return Bad(ErrorCode::InvalidHandle, "unknown asset key");
+    }
+    Slot& s = m_storage->At(*found);
+    if (s.request.key.type != key.type) {
+        return Bad(ErrorCode::IncompatibleContent, "wrong asset type");
+    }
+    if (!s.live) {
+        return Bad(ErrorCode::InvalidState, "not published");
+    }
+    Touch(*m_storage, *found);
+    ReadLease lease;
+    lease.m_payload = s.live;
+    return lease;
+}
+
 Result<Status> AssetManager::InspectSlot(uint32_t index, uint32_t generation, AssetType type) {
     Guard guard(m_lock);
     auto check = Check(index, generation, type);
@@ -920,6 +942,23 @@ Result<Status> AssetManager::InspectSlot(uint32_t index, uint32_t generation, As
         return check;
     }
     const auto& s = m_storage->At(index);
+    return Status{s.live ? State::Loaded : (s.loading ? State::Loading : State::Failed), s.published.version, s.error,
+                  bool(s.candidate) || bool(s.reloadCandidate)};
+}
+
+Result<Status> AssetManager::Inspect(AssetKey key) {
+    Guard guard(m_lock);
+    if (!m_storage || !key.guid || key.type > AssetType::UIStyle) {
+        return Bad(ErrorCode::InvalidHandle, "unknown asset key");
+    }
+    const auto* found = m_storage->lookup.Find({key.guid, key.variant});
+    if (!found) {
+        return Bad(ErrorCode::InvalidHandle, "unknown asset key");
+    }
+    const Slot& s = m_storage->At(*found);
+    if (s.request.key.type != key.type) {
+        return Bad(ErrorCode::IncompatibleContent, "wrong asset type");
+    }
     return Status{s.live ? State::Loaded : (s.loading ? State::Loading : State::Failed), s.published.version, s.error,
                   bool(s.candidate) || bool(s.reloadCandidate)};
 }

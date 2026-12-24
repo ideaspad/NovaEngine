@@ -185,6 +185,7 @@ target_include_directories(nova_runtime_2d
 target_link_libraries(nova_runtime_2d
     PUBLIC
         nova_foundation
+        nova_asset
         nova_rhi
         nova_renderer_2d
         nova_input
@@ -199,7 +200,6 @@ target_link_libraries(nova_runtime_2d
         nova_localization
         nova_render_core
         nova_shader_runtime
-        nova_asset
         nova_cook_reader
         nova_presentation_contract
         nova_presentation_time

@@ -62,6 +62,8 @@ static_assert(std::is_trivially_copyable_v<Limits> && std::is_standard_layout_v<
 static_assert(std::is_trivially_copyable_v<ReloadTransaction> && std::is_standard_layout_v<ReloadTransaction> &&
                   sizeof(ReloadTransaction) == 88u && alignof(ReloadTransaction) == alignof(uint64_t),
               "ReloadTransaction ABI layout invariant");
+static_assert(std::is_trivially_copyable_v<Nrg1View> && std::is_standard_layout_v<Nrg1View>,
+              "Nrg1View ABI layout invariant");
 static_assert(std::is_trivially_copyable_v<ReadSource> && std::is_standard_layout_v<ReadSource> &&
                   std::is_trivially_copyable_v<ContentValidator> && std::is_standard_layout_v<ContentValidator>,
               "Asset callback structs must remain trivially copyable");

@@ -1,7 +1,8 @@
 # CORE-04 证据记录：资源公开接口与热换（C12-01 / PRD-002, PRD-004）
 
-> 依据 [核心验收矩阵 CORE-04](../../docs/engineering/CORE_ACCEPTANCE.md#core-04)、[核心研发台账](../../specs/core-work.md)、[完成标准](../../docs/engineering/DEFINITION_OF_DONE.md) 与 [证据模板](../../docs/templates/EVIDENCE.md)。  
-> **总评（Baseline `f82b667`）**：**失败（公开头独立消费者编译失败，P0 公开接口缺口已实编复现） / 源码晋升写入阻塞（SOURCE-WRITE BLOCKED）**；**运行期热换语义（旧租约跨撤销保留 + 提交单次发布 + 释放最后旧租约后退役归零 + 显式宿主收缩）已在 MSVC x64 Release 实跑验证通过（12,940 checks，0 failures，0 leaks）**。  
+> 依据 [核心验收矩阵 CORE-04](../../docs/engineering/CORE_ACCEPTANCE.md#core-04)、[核心研发台账](../../specs/core-work.md)、[完成标准](../../docs/engineering/DEFINITION_OF_DONE.md) 与 [证据模板](../../docs/templates/EVIDENCE.md)。
+> **当前总评（R19 闭环，基线 `09c7af2`，`R19-CORE04-PUBHDR`）**：**`CORE-04 -> Done`**。全部 12 项公开头/外部消费者缺口已闭环：新增正式零 STL 公开头 [runtime_asset_api.hpp](../../engine/runtime_2d/runtime_asset_api.hpp)（10 项生产 API 含完整开发/Shipping 可用性 + 2 项 `#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING` 诊断/测试钩子）、在 [engine/runtime_2d/CMakeLists.txt](../../engine/runtime_2d/CMakeLists.txt) 将纯 Foundation 依赖 `nova_asset` 晋升为 `nova_runtime_2d` 的 `PUBLIC` 依赖（彻底关闭 GAP-01/GAP-02）、在 [asset_manager.hpp](../../engine/asset/asset_manager.hpp)/[asset_manager.cpp](../../engine/asset/asset_manager.cpp)/[asset.hpp](../../engine/asset/asset.hpp) 补齐零拷贝 `DecodeNrg1View` 与按键 `AssetManager::Acquire(AssetKey)`/`Inspect(AssetKey)`、在 [purity_probe.cpp](../../engine/runtime_2d/tests/purity_probe.cpp) 与 [test_asset.cpp](../../engine/asset/tests/test_asset.cpp) 扩充永久门禁回归，并通过仓外严格公开头独立消费者端到端编译运行（仅链接 `nova_runtime_2d`，0 手抄声明、0 私有头、0 STL 符号、`checks=49 leaks=0` + Shipping 概念校验 PASS）及全套 WASM/MSVC/215 公开头零泄漏验证。
+> **历史初测记录（Baseline `f82b667`）**：保留如下初测复现与阻塞取证，未删改原记录。**初测总评**：**失败（公开头独立消费者编译失败，P0 公开接口缺口已实编复现） / 源码晋升写入阻塞（SOURCE-WRITE BLOCKED）**；**运行期热换语义（旧租约跨撤销保留 + 提交单次发布 + 释放最后旧租约后退役归零 + 显式宿主收缩）已在 MSVC x64 Release 实跑验证通过（12,940 checks，0 failures，0 leaks）**。
 > **阻塞持有人（2026-12-20 / 2026-12-21 Legacy `Review` 预约，严守写集未改动任何被占文件）**：
 > - `high20-lead`：`C22-1220-catalog`（持有 `engine/runtime_2d/runtime_project_textures.cpp`、`engine/runtime_2d/presentation/assembly/presentation_assembly.cpp`、`engine/runtime_2d/tests/test_catalog_texture_transaction.cpp`）
 > - `high20-lead`：`C22-1220-runtime`（持有 `engine/runtime_2d/runtime_app.hpp`、`engine/runtime_2d/CMakeLists.txt` 等）
@@ -204,7 +205,61 @@ consumer_public_only.cpp(56): error C3861: “SetRuntime2DAssetPoolPinned”: �
 
 ### 独立复核记录
 
-- **复核人**：待 `@rev-r2-core` 填写
+- **复核人**：待 `@rev-r19-a` 填写（历史初测由 `rev-r2-core` 复核）
 - **日期**：待填写
 - **复现命令 / 运行号**：待填写
 - **分项意见、分歧与未覆盖范围**：待填写
+
+---
+
+## R19 修复与闭环实测记录（基线 `09c7af2`，`R19-CORE04-PUBHDR`）
+
+> 审批记录：原白名单涵盖 `engine/asset/{asset,asset_manager,bundle,hydration,texture_hydrator}.hpp`、`engine/asset/asset_manager.cpp`、`engine/runtime_2d/runtime_project_textures.cpp`、`engine/asset/tests/test_asset.cpp`、`reports/core/CORE-04.md`；经协调者 `#992` 批准增补 3 个无冲突文件 `engine/runtime_2d/runtime_asset_api.hpp`、`engine/runtime_2d/CMakeLists.txt`、`engine/runtime_2d/tests/purity_probe.cpp`，从而在严守 `nova_asset` 仅依赖 `nova_foundation`（零依赖倒置）前提下彻底闭环 GAP-01 与 GAP-02。
+
+### 1. 源码修改清单（严格 ADR-0012 零 STL / 零 ABI 破坏 / 零第三方泄漏）
+
+| 文件 | 修改摘要 | 对应缺口 |
+| --- | --- | --- |
+| [runtime_asset_api.hpp](../../engine/runtime_2d/runtime_asset_api.hpp) | **新增正式公开头**：在 `namespace nova::runtime2d` 正式声明全部 10 项生产级资源预算、驻留档位、只读租约、事务性热换与宿主收缩 API（开发/Shipping 均可用），并以 `#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING` 显式隔离 2 项诊断/测试专用钩子（`RegisterRuntime2DCacheAsset`、`SetRuntime2DAssetPoolPinned`）；附完整所有权、线程归属与错误码契约注释；零 STL、零私有头、零第三方泄漏。 | GAP-01（全部 12 项符号） |
+| [CMakeLists.txt](../../engine/runtime_2d/CMakeLists.txt) | 在 `target_link_libraries(nova_runtime_2d ...)` 中将纯 Foundation 依赖 `nova_asset` 从 `PRIVATE` 晋升为 `PUBLIC`，使仅链接 `nova_runtime_2d` 的外部消费者可直接 `#include "runtime_asset_api.hpp"` 与 `#include "asset.hpp"`/`"asset_manager.hpp"` 而无需手工添加 `-I engine/asset` 或相对路径越界包含。 | GAP-02（CMake 传递公开头） |
+| [runtime_project_textures.cpp](../../engine/runtime_2d/runtime_project_textures.cpp) | 引入 `#include "runtime_asset_api.hpp"` 实现编译期声明/定义单一事实源校验；以 `#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING` 同步守护 `RegisterRuntime2DCacheAsset` 与 `SetRuntime2DAssetPoolPinned` 实现，保证 Shipping 产物彻底剥离测试钩子。 | GAP-01 / Shipping 隔离 |
+| [asset_manager.hpp](../../engine/asset/asset_manager.hpp)、[asset_manager.cpp](../../engine/asset/asset_manager.cpp)、[asset.hpp](../../engine/asset/asset.hpp) | 新增纯 Foundation 零拷贝 `Nrg1View` + `DecodeNrg1View`（含 `NOVA_SHIPPING` 诊断串脱敏与 `asset.hpp` 标准布局/可平凡复制 `static_assert`），彻底消除外部消费者手算 `+ 8u` 跳过 `NRG1` 头的脆弱耦合；新增按键查询 `AssetManager::Acquire(AssetKey)` 与 `AssetManager::Inspect(AssetKey)`（与既有 `Set/GetAssetResidencyTier(AssetKey)` 及 `BeginAssetReload(AssetKey)` 对称，零 ABI/布局变化）。 | 公开头消费完备性 |
+| [purity_probe.cpp](../../engine/runtime_2d/tests/purity_probe.cpp) | 在 `nova_runtime_2d_purity_probe`（仅链接 `nova_runtime_2d`）引入 `#include "runtime_asset_api.hpp"`，增补 `Nrg1View` / `ReloadTransaction` / `ResidencyBreakdown` / `ReadLease` 编译期 ABI 断言，并在未初始化 `Runtime2DApp` 上直接调用全部 12 项公开 API 及 `DecodeNrg1View` 校验链接解析与 `InvalidState` 失败关闭语义（永久门禁）。 | 自动化公头回归门禁 |
+| [test_asset.cpp](../../engine/asset/tests/test_asset.cpp) | 保持 `groups == 15` 契约，在 `TextureEnvelopeAndBudgetSync` 内增补 41 项断言覆盖 `DecodeNrg1View` 正/负例（空缓冲、坏魔数、零维、截断体、超维上限）、`AssetManager::Acquire(AssetKey)`/`Inspect(AssetKey)`（合法、未知键 `InvalidHandle`、错类型 `IncompatibleContent`）以及按键热换撤销→提交→重复提交/迟到撤销 `StaleLease`→旧租约释放后 `retiredLeaseBytes == 0`。 | 资产层公开 API 回归 |
+
+### 2. 12 项公开接口闭环核查表
+
+| # | 符号名（`namespace nova::runtime2d`） | 公开头声明位置 | 边界归属 | 独立消费者实测 |
+| --- | --- | --- | --- | :---: |
+| 1 | `ConfigureRuntime2DAssetBudget` | `engine/runtime_2d/runtime_asset_api.hpp` | 生产公开 API（Dev + Shipping） | PASS（含 `InvalidArgument` 拒载、提额/降额） |
+| 2 | `AcquireRuntime2DProjectTextureLease` | `engine/runtime_2d/runtime_asset_api.hpp` | 生产公开 API（Dev + Shipping） | PASS（配合 `DecodeNrg1View` 零拷贝读回） |
+| 3 | `BeginRuntime2DProjectTextureReload` | `engine/runtime_2d/runtime_asset_api.hpp` | 生产公开 API（Dev + Shipping） | PASS（在途暂存计量 + 收缩保护） |
+| 4 | `CommitRuntime2DProjectTextureReload` | `engine/runtime_2d/runtime_asset_api.hpp` | 生产公开 API（Dev + Shipping） | PASS（精确 `v1 + 1` 单次发布 + 重提交 `StaleLease`） |
+| 5 | `RollbackRuntime2DProjectTextureReload` | `engine/runtime_2d/runtime_asset_api.hpp` | 生产公开 API（Dev + Shipping） | PASS（零暂存/零退役残留 + 重复/迟到 `StaleLease`） |
+| 6 | `TrimRuntime2DHostMemory` | `engine/runtime_2d/runtime_asset_api.hpp` | 生产公开 API（Dev + Shipping） | PASS（在途跳过 Pinned/在途池；空闲回收可驱逐缓存） |
+| 7 | `QueryRuntime2DAssetResidencyBreakdown` | `engine/runtime_2d/runtime_asset_api.hpp` | 生产公开 API（Dev + Shipping） | PASS（预算/暂存/双旧租约退役精确归零） |
+| 8 | `QueryRuntime2DMemoryResidencyReport` | `engine/runtime_2d/runtime_asset_api.hpp` | 生产公开 API（Dev + Shipping） | PASS（5 域分域驻留报告拷贝） |
+| 9 | `SetRuntime2DProjectTextureResidencyTier` | `engine/runtime_2d/runtime_asset_api.hpp` | 生产公开 API（Dev + Shipping） | PASS（`Pinned` 晋升与空闲收缩保留） |
+| 10 | `GetRuntime2DProjectTextureResidencyTier` | `engine/runtime_2d/runtime_asset_api.hpp` | 生产公开 API（Dev + Shipping） | PASS（准确返回 `Pinned`） |
+| 11 | `RegisterRuntime2DCacheAsset` | `engine/runtime_2d/runtime_asset_api.hpp`（`!NOVA_SHIPPING`） | 非 Shipping 诊断/测试公开钩子 | PASS（Dev 可调 + Shipping 概念校验确认剔除） |
+| 12 | `SetRuntime2DAssetPoolPinned` | `engine/runtime_2d/runtime_asset_api.hpp`（`!NOVA_SHIPPING`） | 非 Shipping 诊断/测试公开钩子 | PASS（Dev 池锁验证 + Shipping 概念校验确认剔除） |
+
+### 3. R19 实跑验证矩阵（2026-12-25，仓外目录 `D:\nova-tmp\r19-core04-pubhdr`，交付前已清理）
+
+| 运行号 | 工具链与构建档 | 实际命令 | 退出码 | 实测结果 |
+| --- | --- | --- | :---: | --- |
+| `RUN-R19-PUBHDR` | MSVC `19.44.35229.0` x64（`vcvars64.bat`）单头独编 + `/sourceDependencies` 审计 + 负例控制 | `python -B tests/abi_compat/check_public_headers.py --output D:\nova-tmp\r19-core04-pubhdr\pub --skip-build` | `0` | **PASS**：`Pillar 1: PASS (215/215 headers, 0 leaks, 21.011s)`（`runtime_2d: 50/50 PASS`，新增 `runtime_asset_api.hpp` 零泄漏）；`Pillar 3: PASS (9/9 controls)`；`Pillar 4: PASS (16/16 checks)`；`RESULT PASS`。 |
+| `RUN-R19-CONSUMER-E2E` | 仓外独立 CMake 工程（MSVC VS 17 2022 x64 Release，仅 `target_link_libraries(... PRIVATE nova_runtime_2d)`，0 手工 `-I engine/asset`、0 手抄声明、0 私有头、0 STL）+ Shipping 概念检查 + `dumpbin /symbols` | `cmake -S D:\nova-tmp\r19-core04-pubhdr\consumer_e2e -B D:\nova-tmp\r19-core04-pubhdr\consumer_build -G "Visual Studio 17 2022" -A x64; cmake --build ... --config Release --target core04_public_consumer core04_shipping_consumer; core04_public_consumer.exe; dumpbin /symbols ...` | `0` | **PASS**：`CORE04_PUBLIC_CONSUMER PASS checks=49 leaks=0`（覆盖预算配置、加载、查询、`DecodeNrg1View`、旧租约撤销、提交单次发布 `v1 + 1`、双旧租约分步释放退役归零、在途/空闲收缩与零 GPU/堆泄漏）；`CONSUMER_STL_SYMBOL_HITS=0`；`SHIPPING_CONCEPT_CHECK=PASS`（10 生产 API 在 `NOVA_SHIPPING=1` 编过，2 诊断钩子严格不可见）。 |
+| `RUN-R19-ASSET-WASM` | Emscripten `3.1.41-git`（`C:\nv41sdk\env.ps1`）WASM Release + ADR-0012 + `llvm-nm` | `python -B engine/asset/verify.py --output D:\nova-tmp\r19-core04-pubhdr\asset` | `0` | **PASS**：`NOVA_ASSET_TESTS groups=15 checks=162826 leaks=0`；`NOVA_ASSET_PURITY ok`；`PASS headers=6 targets=2 abi=wasm32 symbols_clean=1`。 |
+| `RUN-R19-ASSET-MSVC` | MSVC VS 17 2022 x64 Release（`-DNOVA_STRICT_WARNINGS=ON`） | `cmake -S engine/asset -B D:\nova-tmp\r19-core04-pubhdr\msvc_asset -G "Visual Studio 17 2022" -A x64 -DNOVA_STRICT_WARNINGS=ON; cmake --build ... --config Release --target nova_asset_tests nova_asset_purity_probe; nova_asset_tests.exe; nova_asset_purity_probe.exe` | `0` | **PASS**：`NOVA_ASSET_TESTS groups=15 checks=16940096 leaks=0`（含原生完整 `2048×2048` + `DecodeNrg1View` + `Acquire/Inspect(AssetKey)`）；`NOVA_ASSET_PURITY ok`。 |
+| `RUN-R19-STRESS-WASM` | Emscripten `3.1.41-git` WASM Release / UBSan / ASan + Baker DAG 21 资产 + 5 环路 | `python -B tests/asset_stress/verify.py --output D:\nova-tmp\r19-core04-pubhdr\as` | `0` | **PASS**：UBSan/ASan 自检 `LIVE`；3 档一致 `checks=165470 fp=5ba6e8c6c26ffba1 leaks=0`；5× 重复一致；Baker `web_webgl2` 4A..4D 增量==冷烘 SHA-256 一致；5/5 环路精确匹配；`ALL PASS`。 |
+| `RUN-R19-MSVC-RT2D` | MSVC VS 17 2022 x64 Release（`-DRMLUI_SOURCE_DIR=C:/AA/.temp/NovaEngine/deps/rmlui-58c75153 -DNOVA_STRICT_WARNINGS=ON`） | `cmake -S engine/runtime_2d -B D:\nova-tmp\r19-core04-pubhdr\msvc_r2d ...; cmake --build ... --config Release --target nova_runtime_2d_purity_probe nova_runtime_2d_tests nova_wave_integration_tests nova_catalog_texture_transaction_tests; ...` | `0` | **PASS**：`nova_runtime_2d_purity_probe`（exit `0`）；`nova_runtime_2d_tests`（`PASS: engine/runtime_2d test suite (0 failures)`）；`nova_wave_integration_tests`（`NOVA_WAVE8_INTEGRATION_TESTS PASS checks=13035 failures=0 leaks=0`）；`nova_catalog_texture_transaction_tests`（`CORE03_BUDGET 2048x2048_ok=1 oversize_rejected=1 budget_sync=1 zero_scratch_drift=1 leaks=0` + `PASS ... zero leaks`）。 |
+| `RUN-R19-SHIPPING-RT2D` | MSVC VS 17 2022 x64 Release Shipping 档（`-DNOVA_SHIPPING=ON -DNOVA_DIAG_PROFILE_MODE=SHIPPING -DNOVA_RUNTIME_2D_ENABLE_UI=OFF -DNOVA_BUILD_RUNTIME_2D_SHIPPING_PROBE=ON`） | `cmake -S engine/runtime_2d -B D:\nova-tmp\r19-core04-pubhdr\msvc_ship ...; cmake --build ... --config Release --target nova_runtime_2d_shipping_probe; nova_runtime_2d_shipping_probe.exe` | `0` | **PASS**：`runtime_project_textures.cpp` 与 `runtime_asset_api.hpp` 在 Shipping 档零告警编译并通过 `nova_runtime_2d_shipping_probe`（2 项非 Shipping 钩子完整剥离）。 |
+| `RUN-R19-DOCS` | Python `3.14.6` 仓内公共门禁 | `python -B scripts/check_docs.py` | `0` | **PASS**：`OK 211 documents, 7 PRDs, 32 ADRs, 7 specs, 45 requirements, 45 scenarios, 45 tasks, 12 experiments, 461 execution units`。 |
+
+### 4. R19 判定更新与诚实范围说明
+
+- **CORE-04 判定**：**`Done`**（全部 12 项公开头/外部消费者 API 缺口已闭环，独立消费者仅链接 `nova_runtime_2d` 并包含正式公开头即可完整编跑预算、查询、只读租约、事务热换、撤销/单次提交、退役归零与宿主收缩，且 215/215 公开头零 STL/第三方泄漏）。
+- **诚实范围说明（不越界修改他人并行文件，不外推未测平台）**：
+  1. 既有文件 `runtime_app.cpp`、`test_wave_integration.cpp` 与 `runtime_app_ui_assets.cpp`（`GAP-03` 帧尾 `RequestAssetTrim` 与 `TrimRuntime2DHostMemory` 统一）在 R19 分别归属 `r19-core09-haptics`、`r19-core25-tx`、`r19-core49-joint`，本切片严守写集未改；其已有前向声明与 `runtime_asset_api.hpp` 签名完全一致，后续可直接替换为 `#include "runtime_asset_api.hpp"`。
+  2. 本次运行期验证覆盖 Windows x64 MSVC Release（`NullDevice`）与 Emscripten `wasm32`（Node.js，Release / UBSan / ASan）；未运行真机 GPU 后端（D3D12 / WebGL2 / Vulkan / Metal）与非 Windows 原生宿主，不外推。

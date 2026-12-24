@@ -148,6 +148,46 @@ static constexpr uint32_t kDefaultMaxTexturePixelBytes = 2048u * 2048u * 4u;
 static constexpr uint32_t kDefaultMaxAssetBytes = kDefaultMaxTexturePixelBytes + kNrg1HeaderBytes;
 static constexpr uint32_t kDefaultPendingBytes = 2u * kDefaultMaxAssetBytes;
 
+// Zero-copy decoded view over an NRG1 RGBA8 texture payload inside ReadLease::Bytes().
+struct Nrg1View {
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+    Span<const uint8_t> rgbaPixels{};
+
+    [[nodiscard]] bool IsValid() const noexcept {
+        return width > 0u && height > 0u && rgbaPixels.Data() != nullptr &&
+               uint64_t(width) * uint64_t(height) * 4ull == uint64_t(rgbaPixels.Size());
+    }
+};
+
+// Decodes an NRG1 RGBA8 payload into a zero-copy pixel span without manual +8B header offsets.
+[[nodiscard]] inline Result<Nrg1View> DecodeNrg1View(
+    Span<const uint8_t> bytes, uint32_t maxDimension = kDefaultMaxTextureDimension) noexcept {
+    auto fail = [](const char* reason) noexcept -> Error {
+#if defined(NOVA_SHIPPING) && NOVA_SHIPPING
+        (void)reason;
+        return Error{ErrorCode::IncompatibleContent, "", ""};
+#else
+        return Error{ErrorCode::IncompatibleContent, "Asset", reason};
+#endif
+    };
+    if (!bytes.Data() || bytes.Size() < kNrg1HeaderBytes) {
+        return fail("nrg1 header");
+    }
+    const uint8_t* p = bytes.Data();
+    if (p[0] != 'N' || p[1] != 'R' || p[2] != 'G' || p[3] != '1') {
+        return fail("nrg1 magic");
+    }
+    const uint32_t w = uint32_t(p[4]) | (uint32_t(p[5]) << 8u);
+    const uint32_t h = uint32_t(p[6]) | (uint32_t(p[7]) << 8u);
+    const uint64_t pixelBytes = uint64_t(w) * uint64_t(h) * 4ull;
+    if (w == 0u || h == 0u || w > maxDimension || h > maxDimension ||
+        pixelBytes != uint64_t(bytes.Size() - kNrg1HeaderBytes)) {
+        return fail("nrg1 bounds");
+    }
+    return Nrg1View{w, h, Span<const uint8_t>(p + kNrg1HeaderBytes, size_t(pixelBytes))};
+}
+
 struct Limits {
     uint32_t maxBytes = kDefaultMaxAssetBytes;
     uint32_t pendingBytes = kDefaultPendingBytes;
@@ -210,9 +250,11 @@ public:
     template <class T> [[nodiscard]] Result<ReadLease> Acquire(AssetHandle<T> h) {
         return Read(h.index, h.generation, T::kType);
     }
+    [[nodiscard]] Result<ReadLease> Acquire(AssetKey key);
     template <class T> [[nodiscard]] Result<Status> Inspect(AssetHandle<T> h) {
         return InspectSlot(h.index, h.generation, T::kType);
     }
+    [[nodiscard]] Result<Status> Inspect(AssetKey key);
     [[nodiscard]] Result<void> Cancel(Subscription subscription);
     // Owner thread. Retry a snapshot of canceled staging buffers once, without
     // restarting subscriptions. A rejected return remains charged to PendingBytes.

@@ -6,6 +6,7 @@
 #include "renderer_2d.hpp"
 #include "runtime2d_types.hpp"
 #include "runtime_app.hpp"
+#include "runtime_asset_api.hpp"
 #include "script_host_2d.hpp"
 #include "script_world_api.hpp"
 #include "vfx_canvas_output.hpp"
@@ -198,6 +199,12 @@ static_assert(std::is_standard_layout_v<ExtractedFrameSnapshotInfo> &&
 static_assert(std::is_standard_layout_v<RenderGraphTelemetry> && std::is_trivially_copyable_v<RenderGraphTelemetry>);
 static_assert(std::is_standard_layout_v<AssetTrimReport> && std::is_trivially_copyable_v<AssetTrimReport>);
 static_assert(std::is_standard_layout_v<AssetTextureStateInfo> && std::is_trivially_copyable_v<AssetTextureStateInfo>);
+static_assert(std::is_standard_layout_v<nova::asset::Nrg1View> && std::is_trivially_copyable_v<nova::asset::Nrg1View>);
+static_assert(std::is_standard_layout_v<nova::asset::ReloadTransaction> &&
+              std::is_trivially_copyable_v<nova::asset::ReloadTransaction>);
+static_assert(std::is_trivially_copyable_v<nova::asset::AssetManager::ResidencyBreakdown>);
+static_assert(std::is_copy_constructible_v<nova::asset::ReadLease> &&
+              std::is_move_constructible_v<nova::asset::ReadLease>);
 static_assert(std::is_standard_layout_v<ShaderWarmupStats> && std::is_trivially_copyable_v<ShaderWarmupStats>);
 static_assert(std::is_standard_layout_v<VfxRenderStats> && std::is_trivially_copyable_v<VfxRenderStats>);
 static_assert(std::is_standard_layout_v<ActiveSceneEntityInfo> && std::is_trivially_copyable_v<ActiveSceneEntityInfo>);
@@ -404,6 +411,36 @@ int main() {
     const nova::runtime2d::FramePathTelemetry framePath = nova::runtime2d::QueryRuntimeFramePathTelemetry(app);
     const nova::runtime2d::OffscreenRecoveryReport offscreenRep =
         nova::runtime2d::QueryRuntimeOffscreenRecoveryReport(app);
+    // CORE-04 formal public-header asset residency / reload / trim API link & fail-closed checks.
+    const nova::MemoryTrimResult trimRes = nova::runtime2d::TrimRuntime2DHostMemory(app, 0u);
+    const nova::asset::AssetManager::ResidencyBreakdown assetBreakdown =
+        nova::runtime2d::QueryRuntime2DAssetResidencyBreakdown(app);
+    nova::MemoryDomainResidencyReport residencyRep{};
+    const bool hasResidency = nova::runtime2d::QueryRuntime2DMemoryResidencyReport(app, residencyRep);
+    const nova::Result<void> budgetRes = nova::runtime2d::ConfigureRuntime2DAssetBudget(app, 0u, 0u);
+    const nova::Result<void> setTierRes = nova::runtime2d::SetRuntime2DProjectTextureResidencyTier(
+        app, 1u, nova::asset::AssetResidencyTier::Pinned);
+    const nova::Result<nova::asset::AssetResidencyTier> getTierRes =
+        nova::runtime2d::GetRuntime2DProjectTextureResidencyTier(app, 1u);
+    const nova::Result<nova::asset::ReadLease> leaseRes = nova::runtime2d::AcquireRuntime2DProjectTextureLease(app, 1u);
+    constexpr uint8_t kProbePixel[4] = {1u, 2u, 3u, 255u};
+    const nova::Result<nova::asset::ReloadTransaction> beginReloadRes =
+        nova::runtime2d::BeginRuntime2DProjectTextureReload(app, 1u, 1u, 1u, {kProbePixel, 4u}, false);
+    const nova::asset::ReloadTransaction emptyTx{};
+    const nova::Result<nova::asset::AssetVersion> commitReloadRes =
+        nova::runtime2d::CommitRuntime2DProjectTextureReload(app, emptyTx);
+    const nova::Result<void> rollbackReloadRes = nova::runtime2d::RollbackRuntime2DProjectTextureReload(app, emptyTx);
+    constexpr uint8_t kValidNrg1[12] = {'N', 'R', 'G', '1', 1u, 0u, 1u, 0u, 10u, 20u, 30u, 255u};
+    const auto decodedNrg1 = nova::asset::DecodeNrg1View({kValidNrg1, sizeof(kValidNrg1)});
+    bool nonShippingAssetHooksOk = true;
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
+    constexpr uint8_t kBlobBytes[5] = {'N', 'B', 'L', '1', 1u};
+    const nova::Result<void> regCacheRes = nova::runtime2d::RegisterRuntime2DCacheAsset(
+        app, nova::asset::AssetKey{99u, nova::asset::AssetType::Blob, 0u}, {kBlobBytes, sizeof(kBlobBytes)});
+    const nova::Result<void> pinPoolRes = nova::runtime2d::SetRuntime2DAssetPoolPinned(app, true);
+    nonShippingAssetHooksOk = (regCacheRes.Code() == nova::ErrorCode::InvalidState) &&
+                              (pinPoolRes.Code() == nova::ErrorCode::InvalidState);
+#endif
     nova::TrackedMemorySnapshot memSnap{};
     const bool ok = VerifyWireAndPolicyContracts() && defaultIsExplicit &&
                     (inspected.status == nova::runtime2d::DriverSelectionStatus::UndeclaredSimulationMode) &&
@@ -425,6 +462,17 @@ int main() {
                     !mountRep.initialized && (timingRep.sampleCount == 0u) && (dispMetrics.metricsGeneration == 0u) &&
                     !app.IsGameplayHitstopActive() && (app.GameplayTimeScale() == 1.0) &&
                     (app.ActiveGamepadRumbleCount() == 0u) && (framePath.logicalPassCount == 0u) &&
-                    offscreenRep.allRecovered;
+                    offscreenRep.allRecovered && (trimRes.reclaimedBytes == 0u) &&
+                    (assetBreakdown.totalResidentBytes == 0u) && !hasResidency &&
+                    (budgetRes.Code() == nova::ErrorCode::InvalidState) &&
+                    (setTierRes.Code() == nova::ErrorCode::InvalidState) &&
+                    (getTierRes.Code() == nova::ErrorCode::InvalidState) &&
+                    (leaseRes.Code() == nova::ErrorCode::InvalidState) &&
+                    (beginReloadRes.Code() == nova::ErrorCode::InvalidState) &&
+                    (commitReloadRes.Code() == nova::ErrorCode::InvalidState) &&
+                    (rollbackReloadRes.Code() == nova::ErrorCode::InvalidState) && decodedNrg1.IsOk() &&
+                    decodedNrg1.Value().IsValid() && (decodedNrg1.Value().width == 1u) &&
+                    (decodedNrg1.Value().height == 1u) && (decodedNrg1.Value().rgbaPixels.Size() == 4u) &&
+                    (decodedNrg1.Value().rgbaPixels[0] == 10u) && nonShippingAssetHooksOk;
     return ok ? 0 : 1;
 }
