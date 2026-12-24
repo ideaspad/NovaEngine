@@ -43,6 +43,9 @@ add_executable(nova_p19_integration_tests
     "${NOVA_ROOT}/engine/runtime_2d/vfx_canvas_output.cpp"
     "${NOVA_ROOT}/engine/vfx/particle_buffer.cpp"
     "${NOVA_ROOT}/engine/vfx/emitter.cpp"
+    "${NOVA_ROOT}/engine/vfx/data/nef1_reader.cpp"
+    "${NOVA_ROOT}/engine/vfx/vfx_plan.cpp"
+    "${NOVA_ROOT}/engine/vfx/vfx_cpu_runtime.cpp"
     "${NOVA_ROOT}/engine/vfx/vfx_system.cpp"
 )
 target_compile_definitions(nova_p19_integration_tests PRIVATE NOVA_VFX_SEPARATE_DATA_LOADER_TU=1)
@@ -73,6 +76,7 @@ if(EMSCRIPTEN)
             -sENVIRONMENT=node
             -sWASM_ASYNC_COMPILATION=0
             -sEXIT_RUNTIME=1
+            -sSTACK_SIZE=262144
             -sSTACK_OVERFLOW_CHECK=2
             -sALLOW_MEMORY_GROWTH=1
         )

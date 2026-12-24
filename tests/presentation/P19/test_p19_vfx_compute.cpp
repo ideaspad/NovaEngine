@@ -1128,6 +1128,738 @@ void TestDrawPreflightBarriersAndFaultRecovery(AllocatorContext alloc) noexcept 
     CHECK(PreflightComputeIndirectDraw(badInd, directOnlyGen2, expectedDigest).Code() == ErrorCode::UnsupportedPlatform);
 }
 
+// ============================================================================
+// Test 11: Backend Parity Matrix, Tampered Capability Rejection & Budget Saturation
+// ============================================================================
+void CheckBackendParityAuto(const ComputeGroupGraphResult& graph, uint64_t& outDigest) noexcept {
+    const Result<ComputeBackendParityMatrix> autoMat = EvaluateDefaultBackendParityMatrix(
+        graph, SimMode::Auto, ComputeRecoveryPolicy::Continuous, ComputeEffectBudgetLimits{}, 1u);
+    CHECK(autoMat.IsOk());
+    if (autoMat.IsOk()) {
+        const ComputeBackendParityMatrix& m = autoMat.Value();
+        outDigest = m.matrixDigest;
+        CHECK(m.entryCount == 5u);
+        CHECK(ValidateBackendParityMatrix(m).IsOk());
+        CHECK(m.computeBackendsPathParity);
+        CHECK(m.vulkanClassicDirectOnlyVerified);
+        CHECK(m.webgl2ComputeExcludedVerified);
+
+        const ComputeBackendMatrixEntry* d3d = m.FindTarget(ComputeBackendTarget::D3D12);
+        const ComputeBackendMatrixEntry* vkClassic = m.FindTarget(ComputeBackendTarget::VulkanClassic);
+        const ComputeBackendMatrixEntry* vkEnh = m.FindTarget(ComputeBackendTarget::VulkanEnhanced);
+        const ComputeBackendMatrixEntry* mtl = m.FindTarget(ComputeBackendTarget::Metal);
+        const ComputeBackendMatrixEntry* webgl = m.FindTarget(ComputeBackendTarget::WebGL2);
+        CHECK(d3d != nullptr && vkClassic != nullptr && vkEnh != nullptr && mtl != nullptr && webgl != nullptr);
+        if (d3d != nullptr && vkClassic != nullptr && vkEnh != nullptr && mtl != nullptr && webgl != nullptr) {
+            CHECK(d3d->schedule.valid && d3d->schedule.planReport.groupDecisions[1u].drawMode ==
+                                             ComputeDrawMode::SingleIndexedIndirect);
+            CHECK(vkEnh->schedule.valid && vkEnh->schedule.planReport.groupDecisions[1u].drawMode ==
+                                               ComputeDrawMode::SingleIndexedIndirect);
+            CHECK(mtl->schedule.valid && mtl->schedule.planReport.groupDecisions[1u].drawMode ==
+                                             ComputeDrawMode::SingleIndexedIndirect);
+            CHECK(vkClassic->schedule.valid && vkClassic->schedule.planReport.groupDecisions[1u].drawMode ==
+                                                   ComputeDrawMode::DirectInstanced);
+            CHECK(vkClassic->schedule.planReport.groupDecisions[1u].indirectExclusion ==
+                  ComputeExclusionReason::SingleIndirectNotSupported);
+            CHECK(webgl->schedule.valid && webgl->schedule.isHybrid);
+            CHECK(webgl->schedule.planReport.groupDecisions[0u].selectedPath == ComputeExecutionPath::AnalyticGpu);
+            CHECK(webgl->schedule.planReport.groupDecisions[1u].selectedPath == ComputeExecutionPath::Cpu);
+            CHECK(webgl->schedule.planReport.groupDecisions[1u].computeExclusion ==
+                  ComputeExclusionReason::UnsupportedBackend);
+            CHECK(webgl->schedule.planReport.groupDecisions[2u].selectedPath == ComputeExecutionPath::Cpu);
+        }
+    }
+}
+
+void CheckBackendParityForceGpu(const ComputeGroupGraphResult& graph) noexcept {
+    const Result<ComputeBackendParityMatrix> forceMat = EvaluateDefaultBackendParityMatrix(
+        graph, SimMode::ForceGpu, ComputeRecoveryPolicy::Continuous, ComputeEffectBudgetLimits{}, 1u);
+    CHECK(forceMat.IsOk());
+    if (forceMat.IsOk()) {
+        const ComputeBackendParityMatrix& fm = forceMat.Value();
+        CHECK(ValidateBackendParityMatrix(fm).IsOk());
+        CHECK(fm.forceGpuFailClosedVerified);
+        const ComputeBackendMatrixEntry* webgl = fm.FindTarget(ComputeBackendTarget::WebGL2);
+        CHECK(webgl != nullptr && !webgl->schedule.valid && !webgl->schedule.planReport.supported);
+        if (webgl != nullptr) {
+            // Zero partial publish under ForceGpu rejection.
+            CHECK(webgl->schedule.planReport.groupDecisions[0u].selectedPath == ComputeExecutionPath::None);
+            CHECK(webgl->schedule.planReport.groupDecisions[1u].selectedPath == ComputeExecutionPath::None);
+            CHECK(webgl->schedule.planReport.groupDecisions[2u].selectedPath == ComputeExecutionPath::None);
+        }
+    }
+}
+
+void CheckBudgetSaturationAuto(const ComputeGroupGraphResult& graph, const ComputeDeviceCapabilities& d3dCaps,
+                               uint64_t& outDigest) noexcept {
+    ComputeEffectBudgetLimits tightStorage{};
+    tightStorage.maxTotalStorageBytes = 512u;
+    const Result<ComputeHybridExecutionSchedule> autoSat =
+        BuildHybridExecutionSchedule(graph, d3dCaps, SimMode::Auto, ComputeRecoveryPolicy::Continuous, tightStorage);
+    CHECK(autoSat.IsOk());
+    if (autoSat.IsOk()) {
+        outDigest = autoSat.Value().scheduleDigest;
+        CHECK(autoSat.Value().isHybrid);
+        CHECK(autoSat.Value().budget.totalAnalyticGpuGroups == 1u);
+        CHECK(autoSat.Value().budget.totalCpuFallbackGroups >= 2u);
+        CHECK(autoSat.Value().planReport.diagnostic == CapabilityDiagnosticCode::FallbackToCpu);
+        CHECK(autoSat.Value().planReport.groupDecisions[1u].computeExclusion ==
+              ComputeExclusionReason::EffectStorageBudgetExceeded);
+    }
+}
+
+void TestBackendParityMatrixAndBudgetSaturation() noexcept {
+    FixedArray<ComputeEmitterRuntimeDesc, 4> descs{};
+    FillCanonicalFourNodeEffectDescs(descs);
+    FixedArray<ComputeEmitterPlanInput, 4> inputs{};
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        inputs[i].emitterId = descs[i].emitterId;
+        inputs[i].maxParticles = descs[i].maxParticles;
+        inputs[i].deathParentEmitterId = descs[i].deathParentEmitterId;
+        inputs[i].analyticEligible = descs[i].analyticEligible;
+        inputs[i].requiresStatefulHistory = descs[i].requiresStatefulHistory || descs[i].hasTrail;
+        inputs[i].hasTrailHistory = descs[i].hasTrail;
+        inputs[i].cpuEquivalentAvailable = true;
+        inputs[i].deathSpawnCount = descs[i].deathSpawnCount;
+        inputs[i].trailCapacity = descs[i].hasTrail ? descs[i].trailConfig.capacity : 0u;
+    }
+
+    const Result<ComputeGroupGraphResult> graphRes =
+        BuildComputeDependencyGroups(Span<const ComputeEmitterPlanInput>(inputs.Data(), 4u));
+    CHECK(graphRes.IsOk());
+    const ComputeGroupGraphResult& graph = graphRes.Value();
+
+    // 11a: Canonical 5-target parity matrix under Auto (determinism) & ForceGpu.
+    uint64_t matDigestA = 0u;
+    uint64_t matDigestB = 0u;
+    CheckBackendParityAuto(graph, matDigestA);
+    CheckBackendParityAuto(graph, matDigestB);
+    CHECK(matDigestA != 0u && matDigestA == matDigestB);
+    CheckBackendParityForceGpu(graph);
+
+    // 11b: Tampered / spoofed capabilities must fail integrity check cleanly.
+    {
+        ComputeDeviceCapabilities spoofWebgl = MakeReferenceBackendCapabilities(ComputeBackendTarget::WebGL2);
+        spoofWebgl.features = rhi::Feature::Compute;
+        CHECK(ValidateComputeCapabilitiesIntegrity(spoofWebgl).IsErr());
+        CHECK(BuildHybridExecutionSchedule(graph, spoofWebgl, SimMode::Auto).IsErr());
+
+        ComputeDeviceCapabilities mismatchProfile = MakeReferenceBackendCapabilities(ComputeBackendTarget::D3D12);
+        mismatchProfile.profile = rhi::GraphicsProfile::WebWebGL2;
+        CHECK(ValidateComputeCapabilitiesIntegrity(mismatchProfile).IsErr());
+
+        ComputeDeviceCapabilities badIndirect = MakeReferenceBackendCapabilities(ComputeBackendTarget::D3D12);
+        badIndirect.supportsDirectInstancedComputeDraw = false;
+        badIndirect.supportsSingleDrawIndexedIndirect = true;
+        CHECK(ValidateComputeCapabilitiesIntegrity(badIndirect).IsErr());
+
+        ComputeDeviceCapabilities badAlign = MakeReferenceBackendCapabilities(ComputeBackendTarget::D3D12);
+        badAlign.minStorageBufferOffsetAlignment = 48u; // non-power-of-two
+        const ComputeEffectPlanReport badAlignEval = EvaluateComputeEffectPlan(graph, badAlign, SimMode::ForceGpu);
+        CHECK(!badAlignEval.supported &&
+              badAlignEval.groupDecisions[1u].computeExclusion == ComputeExclusionReason::InvalidOffsetAlignment);
+    }
+
+    // 11c: Cross-group budget saturation: Auto degrades cleanly; ForceGpu fails closed with zero partial publish.
+    {
+        const ComputeDeviceCapabilities d3dCaps = MakeReferenceBackendCapabilities(ComputeBackendTarget::D3D12);
+        {
+            const Result<ComputeHybridExecutionSchedule> unlimRes =
+                BuildHybridExecutionSchedule(graph, d3dCaps, SimMode::Auto);
+            CHECK(unlimRes.IsOk() && unlimRes.Value().budget.totalGpuStorageBytes > 0u);
+        }
+
+        uint64_t satDigestA = 0u;
+        uint64_t satDigestB = 0u;
+        CheckBudgetSaturationAuto(graph, d3dCaps, satDigestA);
+        CheckBudgetSaturationAuto(graph, d3dCaps, satDigestB);
+        CHECK(satDigestA != 0u && satDigestA == satDigestB);
+
+        // Same tight storage budget under ForceGpu -> fails closed with UnsupportedPlatform & zero partial publish!
+        ComputeEffectBudgetLimits tightStorage{};
+        tightStorage.maxTotalStorageBytes = 512u;
+        {
+            const Result<ComputeHybridExecutionSchedule> forceSat = BuildHybridExecutionSchedule(
+                graph, d3dCaps, SimMode::ForceGpu, ComputeRecoveryPolicy::Continuous, tightStorage);
+            CHECK(forceSat.Code() == ErrorCode::UnsupportedPlatform);
+        }
+        {
+            const ComputeHybridExecutionSchedule forceEval = EvaluateHybridExecutionSchedule(
+                graph, d3dCaps, SimMode::ForceGpu, ComputeRecoveryPolicy::Continuous, tightStorage);
+            CHECK(!forceEval.valid && !forceEval.planReport.supported);
+            CHECK(forceEval.planReport.groupDecisions[0u].selectedPath == ComputeExecutionPath::None);
+            CHECK(forceEval.planReport.groupDecisions[1u].computeExclusion ==
+                  ComputeExclusionReason::EffectStorageBudgetExceeded);
+        }
+
+        // Indirect draw budget cap == 1 -> group with 2 indirect draws downgrades cleanly to DirectInstanced!
+        ComputeEffectBudgetLimits tightInd{};
+        tightInd.maxTotalIndirectDraws = 1u;
+        const Result<ComputeHybridExecutionSchedule> indDowngrade = BuildHybridExecutionSchedule(
+            graph, d3dCaps, SimMode::ForceGpu, ComputeRecoveryPolicy::Continuous, tightInd);
+        CHECK(indDowngrade.IsOk());
+        if (indDowngrade.IsOk()) {
+            CHECK(indDowngrade.Value().planReport.groupDecisions[1u].selectedPath == ComputeExecutionPath::ComputeGpu);
+            CHECK(indDowngrade.Value().planReport.groupDecisions[1u].drawMode == ComputeDrawMode::DirectInstanced);
+            CHECK(indDowngrade.Value().planReport.groupDecisions[1u].indirectExclusion ==
+                  ComputeExclusionReason::IndirectDrawBudgetExceeded);
+            CHECK(indDowngrade.Value().budget.totalIndirectDrawCalls <= 1u);
+        }
+    }
+}
+
+// ============================================================================
+// Test 12: Transactional Dynamic Overrides, Stretch Billboard, Flipbook & Packed Uniforms
+// ============================================================================
+void TestTransactionalOverridesStretchFlipbookAndUniforms(AllocatorContext alloc) noexcept {
+    FixedArray<ComputeEmitterRuntimeDesc, 4> descs{};
+    FillCanonicalFourNodeEffectDescs(descs);
+    ComputeEffectRuntimeDesc effDesc{};
+    effDesc.assetGuid = UINT64_C(0xab00000000000012);
+    effDesc.worldKey = 400u;
+    effDesc.instanceId = 12u;
+    effDesc.playGeneration = 1u;
+    effDesc.stepHz = 120u;
+    effDesc.requestedMode = SimMode::ForceGpu;
+    effDesc.emitters = Span<const ComputeEmitterRuntimeDesc>(descs.Data(), 4u);
+
+    ComputeParticleRuntime rt;
+    CHECK(rt.Initialize(alloc, effDesc, MakeCapableComputeDevice()).IsOk());
+    CHECK(rt.InitializeStepZero(Vec2(0.0f, 0.0f)).IsOk());
+
+    const uint64_t initialRev = rt.InstanceConfigRevision();
+    CHECK(!rt.HasStagedInstanceConfig());
+
+    // 12a: Invalid override / stretch / flipbook inputs must reject without mutating staged or committed state.
+    const float nanVal = static_cast<float>(NAN);
+    const float infVal = static_cast<float>(INFINITY);
+    {
+        ComputeDynamicOverrides badOv{};
+        badOv.uniformScale = -1.0f;
+        CHECK(rt.SetInstanceDynamicOverrides(badOv).IsErr());
+        badOv = ComputeDynamicOverrides{};
+        badOv.uniformScale = nanVal;
+        CHECK(rt.SetInstanceDynamicOverrides(badOv).IsErr());
+        badOv = ComputeDynamicOverrides{};
+        badOv.emissionRateScale = -0.25f;
+        CHECK(rt.SetInstanceDynamicOverrides(badOv).IsErr());
+        badOv = ComputeDynamicOverrides{};
+        badOv.emissionRateScale = infVal;
+        CHECK(rt.SetInstanceDynamicOverrides(badOv).IsErr());
+        badOv = ComputeDynamicOverrides{};
+        badOv.simSpaceFlags = 0x80000000u; // unknown flag bit
+        CHECK(rt.SetInstanceDynamicOverrides(badOv).IsErr());
+
+        ComputeStretchBillboardConfig badStretch{};
+        badStretch.enabled = true;
+        badStretch.lengthScale = -0.5f;
+        CHECK(rt.SetInstanceStretchBillboard(badStretch).IsErr());
+        badStretch = ComputeStretchBillboardConfig{};
+        badStretch.enabled = true;
+        badStretch.speedScale = nanVal;
+        CHECK(rt.SetInstanceStretchBillboard(badStretch).IsErr());
+        badStretch = ComputeStretchBillboardConfig{};
+        badStretch.enabled = true;
+        badStretch.maxStretch = -2.0f;
+        CHECK(rt.SetInstanceStretchBillboard(badStretch).IsErr());
+
+        ComputeFlipbookConfig badFb{};
+        badFb.cols = 0u;
+        badFb.rows = 2u;
+        CHECK(rt.SetInstanceFlipbook(badFb).IsErr());
+        badFb = ComputeFlipbookConfig{};
+        badFb.cols = 2u;
+        badFb.rows = 0u;
+        CHECK(rt.SetInstanceFlipbook(badFb).IsErr());
+        badFb = ComputeFlipbookConfig{};
+        badFb.cols = 2u;
+        badFb.rows = 2u;
+        badFb.fps = -5.0f;
+        CHECK(rt.SetInstanceFlipbook(badFb).IsErr());
+        badFb.fps = nanVal;
+        CHECK(rt.SetInstanceFlipbook(badFb).IsErr());
+
+        CHECK(!rt.HasStagedInstanceConfig());
+        CHECK(rt.InstanceConfigRevision() == initialRev);
+    }
+
+    // 12b: Stage valid overrides + stretch + flipbook -> invisible to committed & zero-step until commit; rollback cleanly!
+    ComputeDynamicOverrides ov{};
+    ov.tintColorRGBA = 0x80C0E0FFu;
+    ov.uniformScale = 2.5f;
+    ov.emissionRateScale = 1.5f;
+    ov.simSpaceFlags = ComputeSimSpace_Local | ComputeSimFlag_TintOverride | ComputeSimFlag_UniformScaleOverride |
+                       ComputeSimFlag_EmissionRateScaleOverride;
+    ov.localSpaceOrigin = Vec2(12.0f, -4.0f);
+
+    ComputeStretchBillboardConfig stretch{};
+    stretch.enabled = true;
+    stretch.lengthScale = 1.25f;
+    stretch.speedScale = 0.5f;
+    stretch.maxStretch = 4.0f;
+
+    ComputeFlipbookConfig flipbook{};
+    flipbook.cols = 4u;
+    flipbook.rows = 2u;
+    flipbook.frameCount = 8u;
+    flipbook.startFrame = 0u;
+    flipbook.fps = 12.0f;
+    flipbook.loop = true;
+    flipbook.randomStartFrame = true;
+
+    CHECK(rt.SetInstanceDynamicOverrides(ov).IsOk());
+    CHECK(rt.SetInstanceStretchBillboard(stretch).IsOk());
+    CHECK(rt.SetInstanceFlipbook(flipbook).IsOk());
+    CHECK(rt.HasStagedInstanceConfig());
+    CHECK(rt.CommittedDynamicOverrides().IsDefault());
+    CHECK(rt.InstanceConfigRevision() == initialRev);
+
+    // Zero-step redraw MUST NOT publish staged config!
+    CHECK(rt.AdvanceSubsteps(0u, Span<const ComputeAnchorSample>{}).IsOk());
+    CHECK(rt.HasStagedInstanceConfig());
+    CHECK(rt.CommittedDynamicOverrides().IsDefault());
+
+    // Rollback discards staged mutations cleanly.
+    rt.RollbackInstanceConfig();
+    CHECK(!rt.HasStagedInstanceConfig());
+    CHECK(rt.InstanceConfigRevision() == initialRev);
+    CHECK(rt.CommittedDynamicOverrides().IsDefault());
+
+    // Re-stage and inject pre-submit step failure -> committed step & config remain untouched!
+    CHECK(rt.SetInstanceDynamicOverrides(ov).IsOk());
+    CHECK(rt.SetInstanceStretchBillboard(stretch).IsOk());
+    CHECK(rt.SetInstanceFlipbook(flipbook).IsOk());
+    const ComputeAnchorSample anc1{1u, Vec2(1.0f, 0.0f)};
+    ComputeRoundFaultInjection fPre{};
+    fPre.failBeforeSubmit = true;
+    CHECK(rt.AdvanceSubsteps(1u, Span<const ComputeAnchorSample>(&anc1, 1u), fPre).IsErr());
+    CHECK(rt.CommittedStep() == 0u);
+    CHECK(rt.CommittedDynamicOverrides().IsDefault());
+
+    // Explicit commit publishes overrides and bumps revision; packed uniform snapshots reflect values!
+    CHECK(rt.CommitInstanceConfig().IsOk());
+    CHECK(!rt.HasStagedInstanceConfig());
+    CHECK(rt.InstanceConfigRevision() == initialRev + 1u);
+    CHECK(rt.CommittedDynamicOverrides().tintColorRGBA == 0x80C0E0FFu);
+    CHECK(NearF32(rt.CommittedDynamicOverrides().uniformScale, 2.5f));
+    CHECK(rt.CommittedStretchBillboard().enabled);
+    CHECK(rt.CommittedFlipbook().cols == 4u && rt.CommittedFlipbook().rows == 2u);
+
+    CHECK(rt.AdvanceSubsteps(1u, Span<const ComputeAnchorSample>(&anc1, 1u)).IsOk());
+    const ComputeEmitterUniformSnapshot* emSnap = rt.TryGetEmitterUniformSnapshot(20u);
+    CHECK(emSnap != nullptr);
+    if (emSnap != nullptr) {
+        CHECK(emSnap->simUniforms.tintColorRGBA == 0x80C0E0FFu);
+        CHECK(NearF32(emSnap->simUniforms.uniformScale, 2.5f));
+        CHECK(NearF32(emSnap->simUniforms.emissionRateScale, 1.5f));
+        CHECK(emSnap->drawUniforms.tintColorRGBA == 0x80C0E0FFu);
+        CHECK((emSnap->drawUniforms.drawFeatureFlags & ComputeDrawFeature_VelocityStretch) != 0u);
+        CHECK((emSnap->drawUniforms.drawFeatureFlags & ComputeDrawFeature_Flipbook) != 0u);
+        CHECK((emSnap->drawUniforms.drawFeatureFlags & ComputeDrawFeature_FlipbookLoop) != 0u);
+        CHECK((emSnap->drawUniforms.drawFeatureFlags & ComputeDrawFeature_FlipbookUseFps) != 0u);
+        CHECK((emSnap->drawUniforms.drawFeatureFlags & ComputeDrawFeature_FlipbookRandomStart) != 0u);
+        CHECK(NearF32(emSnap->drawUniforms.stretchLengthScale, 1.25f));
+    }
+    ComputeGroupUniformSnapshot grpSnap{};
+    ComputeViewportRequest vpReq{};
+    vpReq.viewport = ComputeViewportRect2D{-50.0f, -25.0f, 150.0f, 75.0f, true};
+    CHECK(rt.PackGroupDrawUniformsForViewport(1u, vpReq, grpSnap).IsOk());
+    CHECK(grpSnap.memberCount == 2u);
+    CHECK(NearF32(grpSnap.drawUniforms[0u].viewportOriginX, -50.0f));
+    CHECK(NearF32(grpSnap.drawUniforms[0u].viewportSizeX, 200.0f));
+
+    // 12c: Reference math evaluators for Stretch Billboard & Flipbook (bounds, clamping, determinism).
+    {
+        ComputeStretchBillboardConfig dis{};
+        dis.enabled = false;
+        const ComputeStretchEvalResult rDis =
+            EvaluateComputeStretchBillboard(Vec2(4.0f, 2.0f), Vec2(10.0f, 0.0f), 0.0f, 2.0f, dis);
+        CHECK(!rDis.velocityAligned && NearF32(rDis.stretchFactor, 1.0f));
+        CHECK(NearF32(rDis.effectiveSize.x, 8.0f) && NearF32(rDis.effectiveSize.y, 4.0f));
+
+        // Speed = 5 -> stretch = 1.25 + 5*0.5 = 3.75 <= maxStretch(4.0), velocity (3,4) -> cos=0.6, sin=0.8.
+        const ComputeStretchEvalResult rVel =
+            EvaluateComputeStretchBillboard(Vec2(4.0f, 2.0f), Vec2(3.0f, 4.0f), 0.0f, 1.0f, stretch);
+        CHECK(rVel.velocityAligned && NearF32(rVel.stretchFactor, 3.75f));
+        CHECK(NearF32(rVel.axisCos, 0.6f) && NearF32(rVel.axisSin, 0.8f));
+        CHECK(NearF32(rVel.effectiveSize.x, 15.0f) && NearF32(rVel.effectiveSize.y, 2.0f));
+
+        // High speed clamped to maxStretch = 4.0.
+        const ComputeStretchEvalResult rClamp =
+            EvaluateComputeStretchBillboard(Vec2(4.0f, 2.0f), Vec2(100.0f, 0.0f), 0.0f, 1.0f, stretch);
+        CHECK(NearF32(rClamp.stretchFactor, 4.0f) && NearF32(rClamp.effectiveSize.x, 16.0f));
+
+        // Zero speed falls back to fallbackRotationRad without NaN.
+        const ComputeStretchEvalResult rZero =
+            EvaluateComputeStretchBillboard(Vec2(4.0f, 2.0f), Vec2(0.0f, 0.0f), 0.0f, 1.0f, stretch);
+        CHECK(!rZero.velocityAligned && NearF32(rZero.axisCos, 1.0f) && NearF32(rZero.axisSin, 0.0f));
+
+        // Flipbook invalid/1x1 fail-closed & loop vs non-loop & deterministic randomStartFrame & UV clamping.
+        ComputeFlipbookConfig fb1x1{};
+        CHECK(!EvaluateComputeFlipbook(fb1x1, 0.5f, 0.5f, 1u, 1u, 0u).active);
+        ComputeFlipbookConfig fbZero{};
+        fbZero.cols = 0u;
+        CHECK(!EvaluateComputeFlipbook(fbZero, 0.5f, 0.5f, 1u, 1u, 0u).active);
+
+        ComputeFlipbookConfig fbNoLoop{};
+        fbNoLoop.cols = 4u;
+        fbNoLoop.rows = 2u;
+        fbNoLoop.frameCount = 6u;
+        fbNoLoop.startFrame = 1u;
+        fbNoLoop.fps = 10.0f;
+        fbNoLoop.loop = false;
+        const ComputeFlipbookEvalResult fPast = EvaluateComputeFlipbook(fbNoLoop, 5.0f, 1.0f, 1u, 20u, 3u);
+        CHECK(fPast.active && fPast.frameIndex == 5u && fPast.cellIndex == 6u && fPast.col == 2u && fPast.row == 1u);
+
+        const ComputeFlipbookEvalResult fRndA = EvaluateComputeFlipbook(flipbook, 0.25f, 0.25f, 777u, 20u, 9u);
+        const ComputeFlipbookEvalResult fRndB = EvaluateComputeFlipbook(flipbook, 0.25f, 0.25f, 777u, 20u, 9u);
+        CHECK(fRndA.active && fRndA.cellIndex == fRndB.cellIndex);
+        const Vec2 uvLow = ApplyComputeFlipbookUv(fRndA, Vec2(-0.5f, -0.5f));
+        const Vec2 uvHigh = ApplyComputeFlipbookUv(fRndA, Vec2(1.5f, 1.5f));
+        CHECK(NearF32(uvLow.x, fRndA.uvMin.x) && NearF32(uvLow.y, fRndA.uvMin.y));
+        CHECK(NearF32(uvHigh.x, fRndA.uvMax.x) && NearF32(uvHigh.y, fRndA.uvMax.y));
+        CHECK(uvLow.x >= 0.0f && uvHigh.x <= 1.0f && uvLow.y >= 0.0f && uvHigh.y <= 1.0f);
+    }
+}
+
+// ============================================================================
+// Test 13: 2-Level Cascade Dispatch Plan Bounds & Invalid Input Rejections
+// ============================================================================
+void TestTwoLevelCascadeDispatchPlanAndBounds(AllocatorContext alloc) noexcept {
+    // Valid 2-level cascade (depth 1: 10->20, depth 2: 20->30) exercising queue cap, fan-out cap & pool cap.
+    ComputeCascadeLevelInput levels[2]{};
+    levels[0u].cascadeDepth = 1u;
+    levels[0u].parentEmitterId = 10u;
+    levels[0u].childEmitterId = 20u;
+    levels[0u].incomingDeathEventCount = 80u; // > maxQueueEventsPerLevel (64) -> drops 16 events
+    levels[0u].spawnCountPerDeath = 4u;       // 64 * 4 = 256 -> clamped by maxFanOutPerLevel (100)
+    levels[0u].childRemainingCapacity = 90u;  // 100 -> clamped to 90 by pool capacity (drops 10 pool)
+    levels[0u].inheritVelocity = 0.5f;
+
+    levels[1u].cascadeDepth = 2u;
+    levels[1u].parentEmitterId = 20u;
+    levels[1u].childEmitterId = 30u;
+    levels[1u].incomingDeathEventCount = 30u;
+    levels[1u].spawnCountPerDeath = 3u;       // 90 requested, remaining total fan-out = 120 - 100 = 20
+    levels[1u].childRemainingCapacity = 64u;
+    levels[1u].inheritVelocity = 0.25f;
+
+    ComputeCascadeDispatchLimits lim{};
+    lim.maxDepth = 2u;
+    lim.maxQueueEventsPerLevel = 64u;
+    lim.maxFanOutPerLevel = 100u;
+    lim.maxTotalFanOutPerStep = 120u;
+    lim.workgroupSizeX = 64u;
+
+    ComputeCascadeDispatchPlan plan{};
+    CHECK(BuildTwoLevelCascadeDispatchPlan(Span<const ComputeCascadeLevelInput>(levels, 2u), lim, plan).IsOk());
+    CHECK(plan.levelCount == 2u && plan.anyLevelClamped);
+    CHECK(plan.levels[0u].boundedDeathEventCount == 64u && plan.levels[0u].droppedQueueEvents == 16u);
+    CHECK(plan.levels[0u].fanOutClampedChildren == 100u && plan.levels[0u].droppedFanOutChildren == 156u);
+    CHECK(plan.levels[0u].acceptedChildren == 90u && plan.levels[0u].droppedPoolFullChildren == 10u);
+    CHECK(plan.levels[0u].dispatchGroupsX == 2u); // ceil(90/64) == 2
+    CHECK(plan.levels[1u].fanOutClampedChildren == 20u && plan.levels[1u].acceptedChildren == 20u);
+    CHECK(plan.levels[1u].dispatchGroupsX == 1u);
+    CHECK(plan.totalAcceptedChildren == 110u && plan.totalDispatchGroups == 3u);
+
+    const ComputeDispatchRecord rec = BuildCascadeLevelDispatchRecord(plan.levels[0u], 1u, 32u);
+    CHECK(rec.passKind == ComputeKernelPassKind::CascadeEmit && rec.outsideRenderPass);
+    CHECK(rec.emitterId == 20u && rec.activeItems == 90u && rec.dispatchGroupsX == 2u);
+
+    // Empty input produces clean 0-level plan; invalid cascade level inputs & limits rejected cleanly.
+    {
+        ComputeCascadeDispatchPlan badPlan{};
+        CHECK(BuildTwoLevelCascadeDispatchPlan(Span<const ComputeCascadeLevelInput>{}, lim, badPlan).IsOk());
+        CHECK(badPlan.levelCount == 0u && badPlan.totalAcceptedChildren == 0u);
+
+        ComputeCascadeDispatchLimits badWgLim = lim;
+        badWgLim.workgroupSizeX = 48u;
+        CHECK(BuildTwoLevelCascadeDispatchPlan(Span<const ComputeCascadeLevelInput>(levels, 1u), badWgLim, badPlan)
+                  .Code() == ErrorCode::InvalidArgument);
+
+        ComputeCascadeLevelInput badDepth0 = levels[0u];
+        badDepth0.cascadeDepth = 0u;
+        CHECK(BuildTwoLevelCascadeDispatchPlan(Span<const ComputeCascadeLevelInput>(&badDepth0, 1u), lim, badPlan)
+                  .Code() == ErrorCode::InvalidArgument);
+
+        ComputeCascadeLevelInput badDepth3 = levels[0u];
+        badDepth3.cascadeDepth = 3u;
+        CHECK(BuildTwoLevelCascadeDispatchPlan(Span<const ComputeCascadeLevelInput>(&badDepth3, 1u), lim, badPlan)
+                  .Code() == ErrorCode::QuotaExceeded);
+
+        ComputeCascadeLevelInput nonIncreasing[2] = {levels[0u], levels[0u]};
+        CHECK(BuildTwoLevelCascadeDispatchPlan(Span<const ComputeCascadeLevelInput>(nonIncreasing, 2u), lim, badPlan)
+                  .Code() == ErrorCode::InvalidArgument);
+
+        ComputeCascadeLevelInput selfParent = levels[0u];
+        selfParent.childEmitterId = selfParent.parentEmitterId;
+        CHECK(BuildTwoLevelCascadeDispatchPlan(Span<const ComputeCascadeLevelInput>(&selfParent, 1u), lim, badPlan)
+                  .Code() == ErrorCode::InvalidArgument);
+
+        ComputeCascadeLevelInput nanInherit = levels[0u];
+        nanInherit.inheritVelocity = static_cast<float>(NAN);
+        CHECK(BuildTwoLevelCascadeDispatchPlan(Span<const ComputeCascadeLevelInput>(&nanInherit, 1u), lim, badPlan)
+                  .Code() == ErrorCode::InvalidArgument);
+    }
+
+    // Runtime SetCascadeDispatchLimits validation preserves existing limits on failure.
+    FixedArray<ComputeEmitterRuntimeDesc, 4> descs{};
+    FillCanonicalFourNodeEffectDescs(descs);
+    ComputeEffectRuntimeDesc effDesc{};
+    effDesc.assetGuid = UINT64_C(0xab00000000000013);
+    effDesc.worldKey = 410u;
+    effDesc.instanceId = 13u;
+    effDesc.playGeneration = 1u;
+    effDesc.stepHz = 120u;
+    effDesc.requestedMode = SimMode::ForceGpu;
+    effDesc.emitters = Span<const ComputeEmitterRuntimeDesc>(descs.Data(), 4u);
+
+    ComputeParticleRuntime rt;
+    CHECK(rt.Initialize(alloc, effDesc, MakeCapableComputeDevice()).IsOk());
+    CHECK(rt.SetCascadeDispatchLimits(lim).IsOk());
+    CHECK(rt.CascadeDispatchLimits().maxTotalFanOutPerStep == 120u);
+    ComputeCascadeDispatchLimits badLim = lim;
+    badLim.maxDepth = 3u;
+    CHECK(rt.SetCascadeDispatchLimits(badLim).IsErr());
+    badLim = lim;
+    badLim.maxQueueEventsPerLevel = 0u;
+    CHECK(rt.SetCascadeDispatchLimits(badLim).IsErr());
+    badLim = lim;
+    badLim.workgroupSizeX = 48u;
+    CHECK(rt.SetCascadeDispatchLimits(badLim).IsErr());
+    CHECK(rt.CascadeDispatchLimits().maxTotalFanOutPerStep == 120u);
+}
+
+// ============================================================================
+// Test 14: Slot Reuse Safety, Quality Tiers & Cross-Instance Bit-Exact Determinism
+// ============================================================================
+void TestSlotReuseSafetyQualityTiersAndDeterminism(AllocatorContext alloc) noexcept {
+    FixedArray<ComputeEmitterRuntimeDesc, 4> descs{};
+    FillCanonicalFourNodeEffectDescs(descs);
+    ComputeEffectRuntimeDesc effDesc{};
+    effDesc.assetGuid = UINT64_C(0xab00000000000014);
+    effDesc.worldKey = 420u;
+    effDesc.instanceId = 14u;
+    effDesc.playGeneration = 1u;
+    effDesc.seed = 424242u;
+    effDesc.stepHz = 120u;
+    effDesc.requestedMode = SimMode::ForceGpu;
+    effDesc.emitters = Span<const ComputeEmitterRuntimeDesc>(descs.Data(), 4u);
+
+    const ComputeDeviceCapabilities caps = MakeCapableComputeDevice();
+
+    // 14a: Cross-instance bit-exact determinism across 45 substeps.
+    {
+        ComputeParticleRuntime rtA;
+        ComputeParticleRuntime rtB;
+        CHECK(rtA.Initialize(alloc, effDesc, caps).IsOk());
+        CHECK(rtB.Initialize(alloc, effDesc, caps).IsOk());
+        CHECK(rtA.InitializeStepZero(Vec2(0.0f, 0.0f)).IsOk());
+        CHECK(rtB.InitializeStepZero(Vec2(0.0f, 0.0f)).IsOk());
+        CHECK(rtA.ComputeCommittedStateDigest() == rtB.ComputeCommittedStateDigest());
+        for (uint64_t s = 1u; s <= 45u; ++s) {
+            const ComputeAnchorSample anc{s, Vec2(static_cast<float>(s), 0.0f)};
+            CHECK(rtA.AdvanceSubsteps(1u, Span<const ComputeAnchorSample>(&anc, 1u)).IsOk());
+            CHECK(rtB.AdvanceSubsteps(1u, Span<const ComputeAnchorSample>(&anc, 1u)).IsOk());
+            if (s == 2u || s == 32u || s == 33u || s == 45u) {
+                CHECK(rtA.ComputeCommittedStateDigest() == rtB.ComputeCommittedStateDigest());
+            }
+        }
+    }
+
+    // 14b: Guarded slot reuse across running, in-flight summary, completed, PresentPending, DeviceLost & Cancel.
+    {
+        ComputeParticleRuntime rt;
+        CHECK(rt.Initialize(alloc, effDesc, caps).IsOk());
+        CHECK(rt.InitializeStepZero(Vec2(0.0f, 0.0f)).IsOk());
+
+        // Still running -> unsafe to reuse!
+        const SlotReuseSafetyReport runRep = rt.CheckSlotReuseSafety(1000u);
+        CHECK(!runRep.safeToReuse && runRep.blockReason == SlotReuseBlockReason::GroupStillRunning);
+        CHECK(rt.TryReuseSlotWithFenceCheck(2u, 1000u, 3u).Code() == ErrorCode::InvalidState);
+
+        // Advance to step 92 (all drained), keep fence below submitId so summary stays in-flight!
+        uint64_t lastSubmitId = 0u;
+        for (uint64_t s = 1u; s <= 92u; ++s) {
+            const ComputeAnchorSample anc{s, Vec2(static_cast<float>(s), 0.0f)};
+            const Result<ComputeRoundResult> rr = rt.AdvanceSubsteps(1u, Span<const ComputeAnchorSample>(&anc, 1u));
+            CHECK(rr.IsOk());
+            if (rr.IsOk()) {
+                lastSubmitId = rr.Value().submitId;
+            }
+        }
+        const SlotReuseSafetyReport inflightRep = rt.CheckSlotReuseSafety(0u);
+        CHECK(!inflightRep.safeToReuse);
+        CHECK(rt.TryReuseSlotWithFenceCheck(2u, 0u, 2u).Code() == ErrorCode::InvalidState);
+
+        // Complete fence & poll completion -> transitions once to Completed at step 92!
+        uint64_t compStep = 0u;
+        const uint64_t retiredFence = lastSubmitId + 100u;
+        bool notified = false;
+        for (uint32_t tries = 0u; tries < 4u && !notified; ++tries) {
+            notified = rt.PollDrainCompletion(retiredFence, compStep, true);
+        }
+        CHECK(notified && compStep == 92u);
+
+        const SlotReuseSafetyReport readyRep = rt.CheckSlotReuseSafety(retiredFence);
+        CHECK(readyRep.safeToReuse && readyRep.blockReason == SlotReuseBlockReason::Safe);
+
+        // Reuse slot with playGeneration=2 and qualityTier=1 (Low = 50% emission scale).
+        CHECK(rt.TryReuseSlotWithFenceCheck(2u, retiredFence, 1u).IsOk());
+        CHECK(rt.ActiveQualityTier() == 1u);
+        CHECK(rt.CommittedStep() == 0u);
+        CHECK(rt.DrainCoordinator().ActivePlayGeneration() == 2u);
+
+        // Late summary ticket from playGeneration=1 must be rejected cleanly with 0 extra notifications!
+        AsyncSummaryTicket staleOldPlay{};
+        staleOldPlay.deviceGeneration = 1u;
+        staleOldPlay.worldKey = effDesc.worldKey;
+        staleOldPlay.instanceId = effDesc.instanceId;
+        staleOldPlay.playGeneration = 1u;
+        staleOldPlay.payload = ComputeCompletionSummary{0u, 1u, 1u, 1u, 1u, 0u, 92u};
+        uint64_t ignoredStep = 0u;
+        CHECK(!rt.MutableDrainCoordinator().ConsumeSummaryTicket(staleOldPlay, ignoredStep));
+        CHECK(rt.DrainCoordinator().Counters().stalePlayGenRejected >= 1u);
+
+        // PresentPending & DeviceLost must refuse replay/reuse!
+        CHECK(rt.InitializeStepZero(Vec2(0.0f, 0.0f)).IsOk());
+        const ComputeAnchorSample anc1{1u, Vec2(1.0f, 0.0f)};
+        ComputeRoundFaultInjection fPres{};
+        fPres.failPresentAfterSubmit = true;
+        CHECK(rt.AdvanceSubsteps(1u, Span<const ComputeAnchorSample>(&anc1, 1u), fPres).IsOk());
+        CHECK(rt.DeviceState() == ComputeRuntimeDeviceState::PresentPending);
+        CHECK(!rt.CheckSlotReuseSafety(retiredFence + 100u).safeToReuse);
+        CHECK(rt.ReplayWithNewPlayGeneration(3u, 3u).Code() == ErrorCode::InvalidState);
+        CHECK(rt.RetryPresentationOnly().IsOk());
+
+        rt.MarkDeviceLost();
+        CHECK(!rt.CheckSlotReuseSafety(retiredFence + 100u).safeToReuse);
+        CHECK(rt.ReplayWithNewPlayGeneration(3u, 3u).Code() == ErrorCode::DeviceLost);
+        CHECK(rt.RebuildAndRecover(MakeCapableComputeDevice(rhi::BackendType::D3D12, rhi::GraphicsProfile::WindowsD3D12,
+                                                            true, 2u),
+                                   false)
+                  .IsOk());
+
+        // Cancel before drain allows safe slot reuse once fence retires, with 0 extra notifications.
+        const uint64_t notifsBeforeCancel = rt.DrainCoordinator().Counters().completionNotificationsDispatched;
+        rt.Cancel();
+        CHECK(rt.CheckSlotReuseSafety(retiredFence + 1000u).safeToReuse);
+        CHECK(rt.TryReuseSlotWithFenceCheck(3u, retiredFence + 1000u, 0u).IsOk());
+        CHECK(rt.ActiveQualityTier() == 0u);
+        CHECK(rt.DrainCoordinator().Counters().completionNotificationsDispatched == notifsBeforeCancel);
+    }
+}
+
+// ============================================================================
+// Test 15: Multi-Emitter / PlayGen Trail Isolation, Eviction, Breaks & Invalid Inputs
+// ============================================================================
+void TestTrailMultiEmitterIsolationEvictionAndInvalidInputs(AllocatorContext alloc) noexcept {
+    // 15a: Multi-emitter & playGeneration isolation + stale playGen purge.
+    ComputeTrailConfig cfg{};
+    cfg.mode = ComputeTrailMode::TrailPerParticle;
+    cfg.uvMode = ComputeTrailUvMode::TileArcLength;
+    cfg.capacity = 16u;
+    cfg.minSpacing = 1.0f;
+    cfg.pointLifetimeSeconds = 1.0f;
+    cfg.defaultWidth = 2.0f;
+    cfg.uvTilePeriod = 2.0f;
+    cfg.allowRollingEviction = true;
+
+    ComputeTrailHistoryPage page;
+    CHECK(page.Initialize(alloc, cfg, 1.0f / 60.0f).IsOk());
+    // Emitter 40, playGen 1 (2 points -> 1 segment = 2 tris)
+    CHECK(page.AppendTrailSample(1u, 1u, 40u, 10u, 0u, Vec2(0.0f, 0.0f), 2.0f, 0xFFFFFFFFu).IsOk());
+    CHECK(page.AppendTrailSample(1u, 1u, 40u, 10u, 1u, Vec2(3.0f, 0.0f), 2.0f, 0xFFFFFFFFu).IsOk());
+    // Emitter 41, playGen 1 (3 points -> 2 segments = 4 tris)
+    CHECK(page.AppendTrailSample(1u, 1u, 41u, 20u, 0u, Vec2(0.0f, 10.0f), 2.0f, 0xFFFFFFFFu).IsOk());
+    CHECK(page.AppendTrailSample(1u, 1u, 41u, 20u, 1u, Vec2(3.0f, 10.0f), 2.0f, 0xFFFFFFFFu).IsOk());
+    CHECK(page.AppendTrailSample(1u, 1u, 41u, 20u, 2u, Vec2(6.0f, 10.0f), 2.0f, 0xFFFFFFFFu).IsOk());
+    // Emitter 40, playGen 2 (2 points -> 1 segment = 2 tris)
+    CHECK(page.AppendTrailSample(1u, 2u, 40u, 10u, 3u, Vec2(0.0f, 20.0f), 2.0f, 0xFFFFFFFFu).IsOk());
+    CHECK(page.AppendTrailSample(1u, 2u, 40u, 10u, 4u, Vec2(3.0f, 20.0f), 2.0f, 0xFFFFFFFFu).IsOk());
+
+    CHECK(page.LivePointCountForEmitter(40u) == 4u);
+    CHECK(page.LivePointCountForEmitter(41u) == 3u);
+    CHECK(page.LivePointCountForPlayGeneration(1u) == 5u);
+    CHECK(page.LivePointCountForPlayGeneration(2u) == 2u);
+    CHECK(page.HasStalePlayGenerationRecords(2u));
+
+    ComputeTrailStripOutput out40;
+    ComputeTrailStripOutput out41;
+    CHECK(out40.Initialize(alloc).IsOk() && out41.Initialize(alloc).IsOk());
+    CHECK(page.BuildStripForEmitterViewport(40u, ComputeViewportRect2D{}, 100u, out40).IsOk());
+    CHECK(page.BuildStripForEmitterViewport(41u, ComputeViewportRect2D{}, 100u, out41).IsOk());
+    // PlayGen 1 (2 pts -> 1 seg) and PlayGen 2 (2 pts -> 1 seg) on emitter 40 must NOT cross-link -> 2 segs = 4 tris!
+    CHECK(out40.qualifiedSegmentCount == 2u && out40.triangleCount == 4u);
+    CHECK(out41.qualifiedSegmentCount == 2u && out41.triangleCount == 4u);
+
+    // Purge stale playGen != 2 -> removes 5 records, leaves only emitter 40 playGen 2!
+    CHECK(page.PurgeStalePlayGenerations(2u) == 5u);
+    CHECK(!page.HasStalePlayGenerationRecords(2u));
+    CHECK(page.LivePointCount() == 2u && page.LivePointCountForEmitter(41u) == 0u);
+
+    // 15b: Non-finite coords rejected, below-minSpacing skipped, MarkBreakAll prevents teleport bridge.
+    const Result<bool> nanRes =
+        page.AppendTrailSample(1u, 2u, 40u, 10u, 5u, Vec2(static_cast<float>(NAN), 0.0f), 2.0f, 0xFFFFFFFFu);
+    CHECK(nanRes.IsErr() && page.Counters().nonFiniteRejected == 1u);
+    const Result<bool> infRes =
+        page.AppendTrailSample(1u, 2u, 40u, 10u, 5u, Vec2(static_cast<float>(INFINITY), 0.0f), 2.0f, 0xFFFFFFFFu);
+    CHECK(infRes.IsErr() && page.Counters().nonFiniteRejected == 2u);
+
+    // Exact zero-length duplicate point skipped with zeroLengthSkipped; below-minSpacing skipped cleanly.
+    const Result<bool> dupZeroRes =
+        page.AppendTrailSample(1u, 2u, 40u, 10u, 5u, Vec2(3.0f, 20.0f), 2.0f, 0xFFFFFFFFu);
+    CHECK(dupZeroRes.IsOk() && !dupZeroRes.Value() && page.Counters().zeroLengthSkipped == 1u);
+    const Result<bool> tinyRes =
+        page.AppendTrailSample(1u, 2u, 40u, 10u, 5u, Vec2(3.2f, 20.0f), 2.0f, 0xFFFFFFFFu);
+    CHECK(tinyRes.IsOk() && !tinyRes.Value() && page.LivePointCount() == 2u);
+
+    // Teleport with MarkBreakAll -> starts new disconnected segment!
+    page.MarkBreakAll();
+    CHECK(page.AppendTrailSample(1u, 2u, 40u, 10u, 6u, Vec2(100.0f, 20.0f), 2.0f, 0xFFFFFFFFu).IsOk());
+    CHECK(page.AppendTrailSample(1u, 2u, 40u, 10u, 7u, Vec2(103.0f, 20.0f), 2.0f, 0xFFFFFFFFu).IsOk());
+    CHECK(page.BuildStripForEmitterViewport(40u, ComputeViewportRect2D{}, 100u, out40).IsOk());
+    CHECK(out40.qualifiedSegmentCount == 2u && out40.triangleCount == 4u); // (0..3) and (100..103), NEVER 3->100!
+
+    // CopyFrom + ComputeDigest parity.
+    ComputeTrailHistoryPage pageCopy;
+    CHECK(pageCopy.Initialize(alloc, cfg, 1.0f / 60.0f).IsOk());
+    CHECK(pageCopy.CopyFrom(page).IsOk());
+    CHECK(pageCopy.ComputeDigest() == page.ComputeDigest());
+
+    // 15c: Rolling eviction vs non-evicting capacity overflow.
+    {
+        ComputeTrailConfig evCfg = cfg;
+        evCfg.capacity = 4u;
+        evCfg.allowRollingEviction = true;
+        ComputeTrailHistoryPage evPage;
+        CHECK(evPage.Initialize(alloc, evCfg, 1.0f / 60.0f).IsOk());
+        for (uint32_t i = 0u; i < 6u; ++i) {
+            CHECK(evPage.AppendTrailSample(1u, 1u, 40u, 1u, i, Vec2(static_cast<float>(i * 2u), 0.0f), 2.0f,
+                                           0xFFFFFFFFu)
+                      .IsOk());
+        }
+        CHECK(evPage.LivePointCount() == 4u && evPage.Counters().samplesEvicted == 2u);
+        ComputeTrailStripOutput evOut;
+        CHECK(evOut.Initialize(alloc).IsOk());
+        CHECK(evPage.BuildStripForViewport(ComputeViewportRect2D{}, 100u, evOut).IsOk());
+        CHECK(evOut.triangleCount == 6u); // 4 points -> 3 segments -> 6 tris
+
+        ComputeTrailConfig capCfg = evCfg;
+        capCfg.allowRollingEviction = false;
+        ComputeTrailHistoryPage capPage;
+        CHECK(capPage.Initialize(alloc, capCfg, 1.0f / 60.0f).IsOk());
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            CHECK(capPage.AppendTrailSample(1u, 1u, 40u, 1u, i, Vec2(static_cast<float>(i * 2u), 0.0f), 2.0f,
+                                            0xFFFFFFFFu)
+                      .IsOk());
+        }
+        const Result<bool> ovRes = capPage.AppendTrailSample(1u, 1u, 40u, 1u, 4u, Vec2(8.0f, 0.0f), 2.0f, 0xFFFFFFFFu);
+        CHECK(ovRes.Code() == ErrorCode::OutOfCapacity);
+        CHECK(capPage.LivePointCount() == 4u && capPage.Counters().capacityOverflowCount == 1u);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1145,13 +1877,18 @@ int main() {
         TestTrailRibbonAndP15StripIntegration(alloc);
         TestDrainLatchDelayedConfirmationAndDedup(alloc);
         TestDrawPreflightBarriersAndFaultRecovery(alloc);
+        TestBackendParityMatrixAndBudgetSaturation();
+        TestTransactionalOverridesStretchFlipbookAndUniforms(alloc);
+        TestTwoLevelCascadeDispatchPlanAndBounds(alloc);
+        TestSlotReuseSafetyQualityTiersAndDeterminism(alloc);
+        TestTrailMultiEmitterIsolationEvictionAndInvalidInputs(alloc);
     }
-    CHECK(heap.ActiveBytes() == 0u);
+    CHECK(heap.ActiveBytes() == 0u && heap.ActiveCount() == 0u);
 
     if (gFailures != 0) {
         printf("P19 VFX COMPUTE TESTS FAILED: %d failure(s)\n", gFailures);
         return 1;
     }
-    printf("P19 VFX COMPUTE TESTS PASSED (10/10 suites, 0 failures)\n");
+    printf("P19 VFX COMPUTE TESTS PASSED (15/15 suites, 0 failures, 0 leaks)\n");
     return 0;
 }
