@@ -84,12 +84,14 @@ struct GraphPreflightReport {
 };
 
 // Validates ALL enabled passes in frozen order before liveness culling:
-// - Rejects invalid/empty handles, epoch mismatch, missing declared usage flags.
+// - Rejects invalid/empty/partially-initialized handles, stale/conflicting handle generations,
+//   epoch mismatch, invalid enum/bitmask values, and missing declared usage flags.
 // - Rejects same-pass feedback loops by logical handle OR physical allocation aliasing.
-// - Rejects cross-pass cycles and forward references without reordering passes.
-// - Rejects uninitialized first-frame Load, reading discarded StoreOp::DontCare content,
-//   and reading full image after partial-only uninitialized write.
-// - Preserves readback and persistent-output producer chains via reverse liveness analysis.
+// - Rejects cross-pass cycles, multi-hop cycles, and partial/full forward references without reordering passes.
+// - Rejects uninitialized first-frame Load, reading/loading discarded StoreOp::DontCare content,
+//   reading clobbered/stale contentVersion or mismatched physical allocations, and reading full image
+//   after partial-only uninitialized write.
+// - Preserves full multi-subresource readback and persistent-output producer chains via reverse liveness analysis.
 [[nodiscard]] Result<GraphPreflightReport> PreflightTargetGraph(Span<const TargetPassDecl> passes,
                                                                 uint32_t currentDeviceEpoch) noexcept;
 

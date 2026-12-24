@@ -140,3 +140,28 @@
   python -B scripts/check_docs.py
   python -B -m unittest discover -s scripts -p "test_*.py"
   ```
+
+---
+
+## Round 5 硬化记录：`target_graph_preflight.{hpp,cpp}` 环路/反馈与边界审计（基线 `670cb16`）
+
+**结论摘要（Round 5 / `r5-core36-targ`）**：在基线 `670cb16` 上对 [target_graph_preflight.hpp](../../engine/runtime_2d/presentation/targets/target_graph_preflight.hpp) 与 [target_graph_preflight.cpp](../../engine/runtime_2d/presentation/targets/target_graph_preflight.cpp) 执行全量边界与依赖图审计，定位并修复 **7 类真实边界/代次/版本/子资源缺陷**（严格遵守 [ADR-0012](../../docs/adr/0012-stl-boundary.md) 零 STL、零动态堆分配、零公共 API/ABI 破坏）。仓外目录 `%TEMP%\nova-r5-core36\` 实跑 **P13 双端（MSVC x64 + Emscripten wasm32 + 7 公开头独立编译）**、**TD-030 MSVC 5 维度正式消费链（`--skip-wasm`）**、**仓外零 STL 边界探针 `probe_target_graph_preflight` 双端（MSVC x64 + Emscripten wasm32，9 组用例 / 387 项断言，0 失败、0 泄漏、0 STL 违规）** 与 **`scripts/check_docs.py`** 全部 PASS。上游跨文件构建阻塞 [engine/runtime_2d/runtime_project_textures.cpp](../../engine/runtime_2d/runtime_project_textures.cpp#L949)（Emscripten `-Werror,-Wunused-but-set-variable`）位于本轮写集之外，仍按实保持阻塞记录、未触碰亦未放宽 `-Werror`。
+
+### 发现与修复清单（零 ABI 破坏）
+
+1. **半初始化句柄与同帧陈旧代次句柄漏检（`ErrorCode::InvalidHandle`）**：此前当 `physicalAllocId` 有效时，半初始化逻辑句柄（如 `{worldKey=1, slot=1, generation=0}`）会被静默放行，且同一 `(worldKey, slot)` 在同帧/同 Pass 内混用不同 `generation`（甚至共享同一 `physicalAllocId`）也会漏检。现严格区分纯瞬态全零逻辑句柄 `{0,0,0}` 与半初始化非法句柄，并在 Pass 1 拒绝同 `(worldKey, slot)` 的跨代次/同 Pass 代次冲突。
+2. **被后续覆盖破坏的陈旧 `contentVersion` 读取漏检（`ErrorCode::VersionMismatch`）**：此前若 Pass 0 写 `(hA, physA, v1)`、Pass 1 覆写 `(hA, physA, v2)`、Pass 2 读 `(hA, physA, v1)`（或 Pass 0 覆写 `v2` 后 Pass 1 读导入 `v1`），Pass 2 会跳过 Pass 1 并误命中 Pass 0 返回成功。现按物理后备（`SamePhysicalBacking`）逆序追踪覆盖区间，精准以 `VersionMismatch` 拒绝已被覆写的旧版本读，同时完整保留不同物理后备的 `HistoryDoubleBuffered` 合法场景。
+3. **同 `(logicalHandle, non-zero contentVersion)` 物理分配失配漏检（`ErrorCode::StaleLease`）**：此前若写入端绑定 `physA` 而读取端同逻辑句柄同非零版本却绑定 `physB`，因 `ResourcesAlias` 仅按逻辑句柄命中而被静默放行。现对同逻辑句柄同非零版本但不同物理分配 ID 返回 `StaleLease`。
+4. **`LoadOp::Load` 越过中间 `StoreOp::DontCare` 与跨物理分配加载漏检（`ErrorCode::InvalidState`）**：此前 `LoadOp::Load` 扫描只匹配 `storeOp == Store`，当中间 Pass 以 `StoreOp::DontCare` 丢弃目标内容时仍误判更早的 `Store` 有效；且在目标切换新物理分配（`physA → physB`）后仍误判 `physB` 已有前置内容。现按 `SamePhysicalBacking` 逆序做精确子资源覆盖，拦截被 `DontCare` 丢弃或未初始化新物理槽的 `LoadOp::Load`。
+5. **多子资源分离生产漏保活与部分子资源前向引用漏检（`ErrorCode::CyclicDependency` / `MissingDependency` / `InvalidState`）**：此前读端仅记录单个 `lastEarlierProducerIdx`，导致多 mip/多 layer/多 aspect 分离写入时较早生产者被误裁剪、部分 mip 的 `StoreOp::DontCare` 或缺失生产者被漏检、以及“先写 mip 0 → 读 `[0,2)` → 后写 mip 1”的部分子资源前向环被 `foundEarlierProducer` 掩盖。现使用零堆分配的固定缓冲半开盒减法（`UncoveredSubresources`，上限 128 盒、溢出显式返回 `OutOfCapacity`）精确追踪完整子资源覆盖与全部活生产者边，并优先拦截同非零版本后向写入前向环（确保 `P0:write v1 → P1:read v2 → P2:write v2` 精确返回 `CyclicDependency`）。
+6. **非法枚举值与未知位掩码未拦截（`ErrorCode::InvalidArgument`）**：新增对 `PassResourceAccess`、`AttachmentLoadOp`、`AttachmentStoreOp` 及 `SubresourceAspect` / `TargetUsageFlags` 未知高位的显式校验。
+7. **物理通道拆分计数（`physicalPassSplits`）漏计切写目标与不兼容 Load/Store**：补齐 `PassesHaveCompatibleWriteTargets`，在菱形 DAG 切换不同写目标（如 `B → C`）、拷贝 Pass 或不兼容 `Clear`/`DontCare` 时准确累加 `physicalPassSplits`，同时在错误返回中将 `offendingPassId` 写入 `Error::position` 提升可观测性。
+
+### Round 5 实测记录（仓外 `%TEMP%\nova-r5-core36\`）
+
+| 运行号与套件 | 命令与构建档 | 实测结果与制品摘要 | 判定 |
+| --- | --- | --- | :---: |
+| `RUN-R5-CORE36-P13` (`tests/presentation/P13/verify.py`) | `python -B tests/presentation/P13/verify.py --output "$env:TEMP\nova-r5-core36\p13"`（MSVC x64 Release + Emscripten wasm32 Release + 7 公开头独立编译 + `check_docs.py`） | 退出码 **`0`**（`RESULT PASS`）：<br>- `nova_p13_tests`（MSVC + WASM 双端一致）：`cases=9 checks=509 failures=0 failed_cases=0`（`nova_p13_tests.exe` `220,672 B` SHA-256 `3178988FF7EF943A0F9A3DD52FCF3F2E71C05BC1F16907111C9C5F08A628A713`；`nova_p13_tests.wasm` `217,820 B` SHA-256 `614705A23499E0DD0935266C2E2CEE296192611A8DC264688518B263F384DBE7`）；<br>- `nova_camera_2d_tests`（MSVC + WASM 双端一致）：`cases=22 checks=8172 failures=0 failed_cases=0`；<br>- `nova_camera_2d_purity_probe`（MSVC + WASM）与 7/7 公开头独立编译全通。 | 通过 |
+| `RUN-R5-CORE36-TD030` (`tests/presentation/td030_offscreen_blur/run_tests.py --skip-wasm`) | `python -B tests/presentation/td030_offscreen_blur/run_tests.py --output "$env:TEMP\nova-r5-core36\td030" --skip-wasm`（MSVC x64 Release `Runtime2DApp + RmlUi 6.1 + NullDevice`） | 退出码 **`0`**：`zeroStl` 5/5 文件 0 违规；`PASS nova_td030_offscreen_blur_tests (5/5 dimensions verified, 0 failures)`；`nova_td030_offscreen_blur_tests.exe` `7,126,528 B` SHA-256 `08C9B6A0500211A22EAFAB6B771E67512F69E9FC5EE39A2752B52B03909D1AFF`。（WASM/WebGL2 腿仍受上游 `runtime_project_textures.cpp:949` `-Werror,-Wunused-but-set-variable` 阻塞，详见上文运行 4。） | 通过（MSVC）；WASM 腿仍受上游阻塞 |
+| `RUN-R5-CORE36-PROBE`（零 STL 边界探针 `%TEMP%\nova-r5-core36\probe\probe_target_graph_preflight.cpp`） | MSVC x64 Release + Emscripten wasm32 Release（`nova_apply_own_target_options`，Node `v26.13.0`）+ `scripts/check_docs.py::cpp_violations` + `.map` 符号审计 | 双端退出码 **`0`** 且逐项一致：<br>- `PROBE_TARGET_GRAPH_PREFLIGHT summary cases=9 checks=387 failures=0 failed_cases=0 leaks=0`（覆盖直接自反馈环、2/3 跳跨 Pass 与物理别名/部分子资源环、单层/双层菱形 DAG 与死分支裁剪及物理通道拆分、重复 Pass/写 ID、零/越界/溢出子资源与纹理尺寸及非法枚举、半初始化/陈旧代次/覆写版本/物理失配/`LoadOp::Load` 边界、多子资源分离生产与部分写传播、0/32/33 Pass 与 16/17 Resource 精确与超限容量、拒绝后零局部状态变更与 0 堆泄漏）；<br>- `STL_VIOLATIONS=0`、`MAP_STL_CONTAINER_HITS=0`；<br>- 制品：`probe_target_graph_preflight.cpp` `55,680 B`（SHA-256 `73CCDBD97E8CC8BBCBC05E7A475C0A9274156CEDEB73DC433ED8F8058D6C6823`）、`probe_target_graph_preflight.exe` `122,880 B`（SHA-256 `F06486ADA32B5D22FE794989D1CA5FBDD3BEB46FB115EF27B6656F56290BD812`）、`probe_target_graph_preflight.wasm` `111,679 B`（SHA-256 `83A3B1E0EF87836744774619952EB5354C981E1FC3C8D683DDD61A04C0DD7C78`）。 | 通过 |
+| `RUN-R5-CORE36-DOCS` (`scripts/check_docs.py`) | `python -B scripts/check_docs.py` | 退出码 **`0`**（0 断链、0 ADR-0012 STL 违规）。 | 通过 |
