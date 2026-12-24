@@ -1,10 +1,14 @@
 """Exercise the gate with a disposable project, independent of live task states."""
 
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from check_docs import check
+import check_docs
+from check_docs import check, cpp_violations
 
 SPEC = "specs/999-fixture/"
 TASKS = SPEC + "tasks.md"
@@ -187,6 +191,120 @@ class DocsTests(unittest.TestCase):
         self.replace(TASKS, "| - | B", "| TASK-999-01 | B")
         self.replace(TASKS, "engine/ui2/", "engine/ui/")
         self.assertEqual(check(self.root)[0], [])
+
+    def test_unclosed_fenced_code_block_fails_closed(self):
+        self.write("README.md", "# Bad\n```cpp\n#include <vector>\n")
+        errors, _ = check(self.root)
+        joined = "\n".join(errors)
+        self.assertIn("README.md:2: unclosed fenced code block", joined)
+        self.assertIn("README.md:3: STL forbidden by ADR-0012", joined)
+
+    def test_four_backtick_fence_and_cpp_info_attributes(self):
+        self.write("README.md", "````text\n```\n[not-a-link](absent.md)\n```\n````\n")
+        self.assertEqual(check(self.root)[0], [])
+        self.write("README.md", '# Leak\n```cpp title="bypass"\n#include <vector>\n```\n')
+        self.expect_error("README.md:3: STL forbidden by ADR-0012")
+
+    def test_malformed_and_corrupt_local_links_fail_closed(self):
+        self.write("engine/CaseCheck.txt", "ok\n")
+        for bad_link in ("[empty]()", "[space](docs/HANDOFF.md extra)", r"[win](docs\HANDOFF.md)",
+                         "[nul](AGENTS.md%00)", "[dir](docs)", "[case](engine/casecheck.txt)"):
+            with self.subTest(bad_link=bad_link):
+                self.write("README.md", f"# Fixture\n{bad_link}\n")
+                self.expect_error("README.md:2: invalid local link")
+
+    def test_malformed_markdown_tables_fail_closed(self):
+        self.write("docs/product/PRD.md", "| 需求 | user | goal | evidence |\n| PRD-001 | u | g | e")
+        self.expect_error("docs/product/PRD.md:2: malformed table row")
+
+        self.write("docs/product/PRD.md",
+                   "| 需求 | user | goal |\n| --- | --- | --- |\n| PRD-001 | u | g | e |")
+        self.expect_error("docs/product/PRD.md:1: expected 4 nonempty cells")
+
+        self.write("docs/product/PRD.md",
+                   "| 需求 | user | goal | evidence |\n| --- | corrupt | --- | --- |\n| PRD-001 | u | g | e |")
+        self.expect_error("docs/product/PRD.md:2: malformed table separator")
+
+    def test_duplicate_requirement_malformed_deps_and_del_scope(self):
+        self.replace(SCENARIOS, "FR-999-02", "FR-999-01")
+        self.expect_error("duplicate FR-999-01")
+
+        self.setUp()
+        self.replace(TASKS, "Active | Alice | -", "Done | Alice | " + EVIDENCE)
+        self.replace(TASKS, "| - | B", "| TASK-999-01,TASK-999-01 | B")
+        self.expect_error("duplicate dependency TASK-999-01")
+
+        self.setUp()
+        self.replace(TASKS, "| - | B", "| TASK-999-01, TASK-999-02 | B")
+        self.expect_error("malformed dependency list")
+
+        self.setUp()
+        self.replace(TASKS, "engine/ui2/", "engine/\x7fui/")
+        self.expect_error("invalid scope")
+
+    def test_corrupt_utf8_and_non_file_markdown_and_cpp_fail_closed(self):
+        (self.root / "docs" / "corrupt.md").write_bytes(b"\xff\xfe\x00bad")
+        self.expect_error("docs/corrupt.md: registry check failed: unreadable UTF-8")
+        (self.root / "docs" / "corrupt.md").unlink()
+
+        (self.root / "docs" / "dir.md").mkdir()
+        self.expect_error("docs/dir.md: registry check failed: markdown path is not a regular file")
+        (self.root / "docs" / "dir.md").rmdir()
+
+        bad_cpp = self.root / "engine" / "corrupt.cpp"
+        bad_cpp.parent.mkdir(parents=True, exist_ok=True)
+        bad_cpp.write_bytes(b"\x80\x81\x82")
+        self.expect_error("engine/corrupt.cpp: registry check failed: unreadable C++ source")
+        bad_cpp.unlink()
+
+        escaped_cpp = self.root / "engine" / "escape.cpp"
+        escaped_cpp.write_text("int ok = 1;\n", encoding="utf-8")
+        real_resolve = Path.resolve
+        outside = self.root.parent / "outside_escape.cpp"
+
+        def fake_resolve(path_obj, *args, **kwargs):
+            if path_obj == escaped_cpp:
+                return outside
+            return real_resolve(path_obj, *args, **kwargs)
+
+        with patch.object(Path, "resolve", fake_resolve):
+            self.expect_error("engine/escape.cpp: registry check failed: C++ path escapes repository root")
+
+    def test_cpp_adr0012_hardening_edge_cases(self):
+        crlf_hits = list(cpp_violations("engine/crlf.hpp", "#include <str\\\r\ning>\r\n"))
+        self.assertEqual(len(crlf_hits), 1)
+        self.assertIn("engine/crlf.hpp:1: STL forbidden by ADR-0012", crlf_hits[0])
+
+        for snippet in ("# /*bypass*/ include <vector>\n",
+                        "#include <bits/basic_string.h>\n",
+                        "#include <ext/hash_map>\n",
+                        "using namespace std::string_literals;\n",
+                        "auto x = std::valarray<int>{};\n",
+                        "auto s = std::stacktrace::current();\n",
+                        "auto m = std::regex_match;\n",
+                        "auto n = std::stoi;\n",
+                        "auto r = std::mt19937_64{};\n",
+                        "auto e = std::endl;\n"):
+            with self.subTest(snippet=snippet.strip()):
+                self.write("tools/edge.HPP.IN", snippet)
+                self.expect_error("tools/edge.HPP.IN:1: STL forbidden by ADR-0012")
+
+    def test_deterministic_sorted_errors_and_zero_pycache(self):
+        self.write("docs/z_orphan.md", "# Z\n")
+        self.write("docs/a_orphan.md", "# A\n")
+        self.write("engine/z.cpp", "#include <vector>\n")
+        self.write("engine/a.cpp", "#include <string>\n")
+        errors_first, _ = check(self.root)
+        errors_second, _ = check(self.root)
+        self.assertEqual(errors_first, errors_second)
+        self.assertEqual(errors_first, sorted(errors_first))
+        self.assertTrue(check_docs.sys.dont_write_bytecode)
+        pycache = Path(check_docs.__file__).resolve().parent / "__pycache__"
+        self.assertFalse(pycache.exists())
+        proc = subprocess.run([sys.executable, str(Path(check_docs.__file__).resolve())],
+                              capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(pycache.exists())
 
 
 if __name__ == "__main__":
