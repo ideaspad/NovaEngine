@@ -22,7 +22,43 @@ inline constexpr u32 kDefaultMaxSharedMemoryBytes = 65536u;
 inline constexpr u32 kIndirectArgsAlignment = 4u;
 inline constexpr u32 kDrawIndexedIndirectArgsSize = 20u;
 
-// Checked 64-bit arithmetic helpers (particle-compute.md §3, CPP_STYLE.md §4).
+// Checked 32/64-bit arithmetic helpers (particle-compute.md §3, CPP_STYLE.md §4).
+[[nodiscard]] constexpr bool IsPow2U32(u32 value) noexcept {
+    return value != 0u && (value & (value - 1u)) == 0u;
+}
+
+[[nodiscard]] constexpr bool IsPow2U64(u64 value) noexcept {
+    return value != 0u && (value & (value - 1u)) == 0u;
+}
+
+[[nodiscard]] constexpr bool CheckedAddU32(u32 a, u32 b, u32& out) noexcept {
+    if (b > UINT32_MAX - a) {
+        return false;
+    }
+    out = a + b;
+    return true;
+}
+
+[[nodiscard]] constexpr bool CheckedMulU32(u32 a, u32 b, u32& out) noexcept {
+    if (a != 0u && b > UINT32_MAX / a) {
+        return false;
+    }
+    out = a * b;
+    return true;
+}
+
+[[nodiscard]] constexpr bool CheckedAlignUpU32(u32 value, u32 alignment, u32& out) noexcept {
+    if (!IsPow2U32(alignment)) {
+        return false;
+    }
+    const u32 mask = alignment - 1u;
+    if (value > UINT32_MAX - mask) {
+        return false;
+    }
+    out = (value + mask) & ~mask;
+    return true;
+}
+
 [[nodiscard]] constexpr bool CheckedAddU64(u64 a, u64 b, u64& out) noexcept {
     if (b > UINT64_MAX - a) {
         return false;
@@ -48,7 +84,7 @@ inline constexpr u32 kDrawIndexedIndirectArgsSize = 20u;
 }
 
 [[nodiscard]] constexpr bool CheckedAlignUpU64(u64 value, u64 alignment, u64& out) noexcept {
-    if (alignment == 0u || (alignment & (alignment - 1u)) != 0u) {
+    if (!IsPow2U64(alignment)) {
         return false;
     }
     const u64 mask = alignment - 1u;
@@ -66,6 +102,20 @@ inline constexpr u32 kDrawIndexedIndirectArgsSize = 20u;
     return count <= capacity - offset;
 }
 
+[[nodiscard]] constexpr bool CheckTextureSubresourceBounds(u32 mipLevels, u32 arrayLayers,
+                                                           const SubresourceRange& range) noexcept {
+    if (mipLevels == 0u || arrayLayers == 0u || range.mipLevelCount == 0u || range.layerCount == 0u) {
+        return false;
+    }
+    if (range.baseMipLevel >= mipLevels || range.mipLevelCount > mipLevels - range.baseMipLevel) {
+        return false;
+    }
+    if (range.baseArrayLayer >= arrayLayers || range.layerCount > arrayLayers - range.baseArrayLayer) {
+        return false;
+    }
+    return IsKnownTextureAspect(range.aspect);
+}
+
 [[nodiscard]] constexpr u32 CeilDivU32(u32 value, u32 divisor) noexcept {
     if (divisor == 0u || value == 0u) {
         return 0u;
@@ -73,12 +123,24 @@ inline constexpr u32 kDrawIndexedIndirectArgsSize = 20u;
     return ((value - 1u) / divisor) + 1u;
 }
 
+[[nodiscard]] constexpr u64 CeilDivU64(u64 value, u64 divisor) noexcept {
+    if (divisor == 0u || value == 0u) {
+        return 0u;
+    }
+    return ((value - 1u) / divisor) + 1u;
+}
+
+static_assert(IsPow2U32(1u) && IsPow2U32(256u) && !IsPow2U32(0u) && !IsPow2U32(3u));
+static_assert(IsPow2U64(1u) && IsPow2U64(UINT64_C(1) << 63) && !IsPow2U64(0u) && !IsPow2U64(6u));
 static_assert(CheckByteRangeU64(64u, 44u, 20u));
 static_assert(!CheckByteRangeU64(64u, 45u, 20u));
 static_assert(!CheckByteRangeU64(64u, UINT64_MAX - 8u, 20u));
 static_assert(CeilDivU32(65u, 64u) == 2u);
 static_assert(CeilDivU32(64u, 64u) == 1u);
 static_assert(CeilDivU32(130u, 64u) == 3u);
+static_assert(CeilDivU32(UINT32_MAX, 1u) == UINT32_MAX);
+static_assert(CeilDivU64(UINT64_MAX, 1u) == UINT64_MAX);
+static_assert(CeilDivU64(65u, 64u) == 2u && CeilDivU64(0u, 64u) == 0u && CeilDivU64(64u, 0u) == 0u);
 
 // Extended pipeline stage bitmask compatible with rhi::PipelineStage (bits 0..8)
 // plus bit 9 for independent DrawIndirect argument consumption (particle-compute.md §1, §5).
@@ -97,6 +159,8 @@ enum class ComputeStageMask : u64 {
     AllCommands = static_cast<u64>(PipelineStage::AllCommands) | (UINT64_C(1) << 9),
 };
 
+inline constexpr u64 kAllComputeStageBits = static_cast<u64>(ComputeStageMask::AllCommands);
+
 [[nodiscard]] constexpr ComputeStageMask operator|(ComputeStageMask a, ComputeStageMask b) noexcept {
     return static_cast<ComputeStageMask>(static_cast<u64>(a) | static_cast<u64>(b));
 }
@@ -107,8 +171,19 @@ constexpr ComputeStageMask& operator|=(ComputeStageMask& a, ComputeStageMask b) 
     a = a | b;
     return a;
 }
+constexpr ComputeStageMask& operator&=(ComputeStageMask& a, ComputeStageMask b) noexcept {
+    a = a & b;
+    return a;
+}
 [[nodiscard]] constexpr bool HasStageMask(ComputeStageMask set, ComputeStageMask bit) noexcept {
     return (static_cast<u64>(set) & static_cast<u64>(bit)) != 0u;
+}
+[[nodiscard]] constexpr bool HasAllComputeStageMask(ComputeStageMask set, ComputeStageMask required) noexcept {
+    const u64 req = static_cast<u64>(required);
+    return req != 0u && (static_cast<u64>(set) & req) == req;
+}
+[[nodiscard]] constexpr bool IsValidComputeStageMask(ComputeStageMask mask) noexcept {
+    return (static_cast<u64>(mask) & ~kAllComputeStageBits) == 0u;
 }
 [[nodiscard]] constexpr ComputeStageMask FromRhiStage(PipelineStage stage) noexcept {
     return static_cast<ComputeStageMask>(static_cast<u64>(stage));
@@ -146,16 +221,42 @@ constexpr ComputeAccessMask& operator|=(ComputeAccessMask& a, ComputeAccessMask 
     a = a | b;
     return a;
 }
+constexpr ComputeAccessMask& operator&=(ComputeAccessMask& a, ComputeAccessMask b) noexcept {
+    a = a & b;
+    return a;
+}
 [[nodiscard]] constexpr bool HasAccessMask(ComputeAccessMask set, ComputeAccessMask bit) noexcept {
     return (static_cast<u64>(set) & static_cast<u64>(bit)) != 0u;
+}
+[[nodiscard]] constexpr bool HasAllComputeAccessMask(ComputeAccessMask set, ComputeAccessMask required) noexcept {
+    const u64 req = static_cast<u64>(required);
+    return req != 0u && (static_cast<u64>(set) & req) == req;
 }
 [[nodiscard]] constexpr ComputeAccessMask AllComputeWriteAccess() noexcept {
     return ComputeAccessMask::StorageWrite | ComputeAccessMask::ColorAttachmentWrite |
            ComputeAccessMask::DepthStencilWrite | ComputeAccessMask::TransferWrite |
            ComputeAccessMask::MemoryWrite;
 }
+[[nodiscard]] constexpr ComputeAccessMask AllComputeReadAccess() noexcept {
+    return ComputeAccessMask::VertexBufferRead | ComputeAccessMask::IndexBufferRead |
+           ComputeAccessMask::UniformRead | ComputeAccessMask::SampledTextureRead |
+           ComputeAccessMask::StorageRead | ComputeAccessMask::ColorAttachmentRead |
+           ComputeAccessMask::DepthStencilRead | ComputeAccessMask::TransferRead |
+           ComputeAccessMask::IndirectRead | ComputeAccessMask::MemoryRead | ComputeAccessMask::HostRead;
+}
+[[nodiscard]] constexpr ComputeAccessMask AllKnownComputeAccess() noexcept {
+    return AllComputeReadAccess() | AllComputeWriteAccess();
+}
+inline constexpr u64 kAllComputeAccessBits = static_cast<u64>(AllKnownComputeAccess());
+
 [[nodiscard]] constexpr bool IsWriteAccess(ComputeAccessMask access) noexcept {
     return (static_cast<u64>(access) & static_cast<u64>(AllComputeWriteAccess())) != 0u;
+}
+[[nodiscard]] constexpr bool IsValidComputeAccessMask(ComputeAccessMask mask) noexcept {
+    return (static_cast<u64>(mask) & ~kAllComputeAccessBits) == 0u;
+}
+[[nodiscard]] constexpr ComputeAccessMask FromRhiAccess(AccessFlags access) noexcept {
+    return static_cast<ComputeAccessMask>(static_cast<u64>(access));
 }
 
 // Compute-specific capability flags (aligned with P02/P08 manifest requiredCapabilities).
@@ -174,8 +275,34 @@ enum class ComputeCapabilityBits : u32 {
 [[nodiscard]] constexpr ComputeCapabilityBits operator&(ComputeCapabilityBits a, ComputeCapabilityBits b) noexcept {
     return static_cast<ComputeCapabilityBits>(static_cast<u32>(a) & static_cast<u32>(b));
 }
+constexpr ComputeCapabilityBits& operator|=(ComputeCapabilityBits& a, ComputeCapabilityBits b) noexcept {
+    a = a | b;
+    return a;
+}
+constexpr ComputeCapabilityBits& operator&=(ComputeCapabilityBits& a, ComputeCapabilityBits b) noexcept {
+    a = a & b;
+    return a;
+}
+[[nodiscard]] constexpr ComputeCapabilityBits AllComputeCapabilityBits() noexcept {
+    return ComputeCapabilityBits::Compute | ComputeCapabilityBits::StorageBuffer |
+           ComputeCapabilityBits::StorageTexture | ComputeCapabilityBits::IndirectIndexed |
+           ComputeCapabilityBits::Subgroup;
+}
+inline constexpr u32 kAllComputeCapabilityBits = static_cast<u32>(AllComputeCapabilityBits());
+
 [[nodiscard]] constexpr bool HasCapabilityBit(ComputeCapabilityBits set, ComputeCapabilityBits bit) noexcept {
     return (static_cast<u32>(set) & static_cast<u32>(bit)) != 0u;
+}
+[[nodiscard]] constexpr bool HasOnlyKnownComputeCapabilities(ComputeCapabilityBits bits) noexcept {
+    return (static_cast<u32>(bits) & ~kAllComputeCapabilityBits) == 0u;
+}
+
+inline constexpr u32 kAllComputeShaderStageBits =
+        static_cast<u32>(ShaderStage::Vertex) | static_cast<u32>(ShaderStage::Fragment) |
+        static_cast<u32>(ShaderStage::Compute);
+
+[[nodiscard]] constexpr bool HasOnlyKnownComputeShaderStages(ShaderStage stages) noexcept {
+    return (static_cast<u32>(stages) & ~kAllComputeShaderStageBits) == 0u;
 }
 
 // Per-device, per-epoch compute capability profile (particle-compute.md §1).
@@ -208,11 +335,11 @@ struct ComputeCapabilities {
     u32 maxDirectInstanceCount = 0;
 };
 
-[[nodiscard]] inline bool IsBaseNonComputeProfile(GraphicsProfile profile) noexcept {
+[[nodiscard]] constexpr bool IsBaseNonComputeProfile(GraphicsProfile profile) noexcept {
     return profile == GraphicsProfile::WebWebGL2 || profile == GraphicsProfile::AndroidGLES3;
 }
 
-[[nodiscard]] inline ComputeCapabilities BuildComputeCapabilities(
+[[nodiscard]] constexpr ComputeCapabilities BuildComputeCapabilities(
         GraphicsProfile profile, const DeviceCaps& deviceCaps, u32 deviceEpoch,
         bool probedSingleDrawIndexedIndirect, u32 maxWorkgroupInvocations = 256u,
         u32 maxSharedMemoryBytes = 16384u, u32 maxDispatchGroups = 65535u,
@@ -269,7 +396,7 @@ struct ComputeEligibilityReport {
     const char* rejectionReason = "";
 };
 
-[[nodiscard]] inline ComputeEligibilityReport EvaluateComputeEligibility(
+[[nodiscard]] constexpr ComputeEligibilityReport EvaluateComputeEligibility(
         const ComputeCapabilities& caps, u32 requiredWorkgroupX, u32 requiredWorkgroupY,
         u32 requiredWorkgroupZ, u32 requiredSharedMemoryBytes, u32 requiredStorageWriteBuffers,
         u32 requiredVertexStorageReadBuffers, u64 requiredStorageRangeBytes) noexcept {
@@ -345,6 +472,10 @@ enum class ComputeAccessMode : u8 {
     ReadWrite = 2,
 };
 
+[[nodiscard]] constexpr bool IsKnownComputeAccessMode(ComputeAccessMode mode) noexcept {
+    return static_cast<u8>(mode) <= static_cast<u8>(ComputeAccessMode::ReadWrite);
+}
+
 [[nodiscard]] constexpr bool AccessModeAllowsRead(ComputeAccessMode mode) noexcept {
     return mode == ComputeAccessMode::ReadOnly || mode == ComputeAccessMode::ReadWrite;
 }
@@ -394,7 +525,7 @@ struct ComputeBarrier {
     ResourceLayout newLayout = ResourceLayout::Undefined;
 };
 
-[[nodiscard]] inline ComputeBarrier MakeComputeBufferBarrier(
+[[nodiscard]] constexpr ComputeBarrier MakeComputeBufferBarrier(
         BufferHandle buffer, u64 offset, u64 sizeBytes, ComputeStageMask srcStage, ComputeAccessMask srcAccess,
         ComputeStageMask dstStage, ComputeAccessMask dstAccess) noexcept {
     ComputeBarrier b{};
@@ -409,7 +540,7 @@ struct ComputeBarrier {
     return b;
 }
 
-[[nodiscard]] inline ComputeBarrier MakeComputeTextureBarrier(
+[[nodiscard]] constexpr ComputeBarrier MakeComputeTextureBarrier(
         TextureHandle texture, const SubresourceRange& range, ComputeStageMask srcStage, ComputeAccessMask srcAccess,
         ResourceLayout oldLayout, ComputeStageMask dstStage, ComputeAccessMask dstAccess,
         ResourceLayout newLayout) noexcept {
@@ -437,8 +568,17 @@ struct DrawIndexedIndirectArgs {
 };
 static_assert(sizeof(DrawIndexedIndirectArgs) == kDrawIndexedIndirectArgsSize,
               "DrawIndexedIndirectArgs must be exactly 20 bytes");
+static_assert(alignof(DrawIndexedIndirectArgs) == 4u, "DrawIndexedIndirectArgs must be 4-byte aligned");
 static_assert(std::is_trivially_copyable_v<DrawIndexedIndirectArgs>,
               "DrawIndexedIndirectArgs must be trivially copyable");
+static_assert(std::is_standard_layout_v<DrawIndexedIndirectArgs>,
+              "DrawIndexedIndirectArgs must be standard layout");
+static_assert(offsetof(DrawIndexedIndirectArgs, indexCount) == 0u, "DrawIndexedIndirectArgs::indexCount offset");
+static_assert(offsetof(DrawIndexedIndirectArgs, instanceCount) == 4u, "DrawIndexedIndirectArgs::instanceCount offset");
+static_assert(offsetof(DrawIndexedIndirectArgs, firstIndex) == 8u, "DrawIndexedIndirectArgs::firstIndex offset");
+static_assert(offsetof(DrawIndexedIndirectArgs, baseVertex) == 12u, "DrawIndexedIndirectArgs::baseVertex offset");
+static_assert(offsetof(DrawIndexedIndirectArgs, firstInstance) == 16u,
+              "DrawIndexedIndirectArgs::firstInstance offset");
 
 // Direct instanced draw descriptor (particle-compute.md §5).
 // VS checks instanceId < validCount from visibleCountBuffer BEFORE indexing visible/state buffers.
@@ -568,10 +708,15 @@ struct ComputeSoAPageLayout {
                 Error{ErrorCode::InvalidState, StringView("RHI.Compute"),
                       StringView("buffer lacks BufferUsage::Storage"), 3});
     }
-    if (desc.stages == ShaderStage::None) {
+    if (!IsKnownComputeAccessMode(desc.access)) {
         return Result<void>::Failure(
                 Error{ErrorCode::InvalidArgument, StringView("RHI.Compute"),
-                      StringView("storage buffer access declares no shader stages"), 4});
+                      StringView("storage buffer access declares invalid ComputeAccessMode"), 4});
+    }
+    if (desc.stages == ShaderStage::None || !HasOnlyKnownComputeShaderStages(desc.stages)) {
+        return Result<void>::Failure(
+                Error{ErrorCode::InvalidArgument, StringView("RHI.Compute"),
+                      StringView("storage buffer access declares no or invalid shader stages"), 4});
     }
     // Storage write access is strictly compute-only (particle-compute.md §2, P02 #42).
     if (AccessModeAllowsWrite(desc.access) &&
@@ -581,9 +726,13 @@ struct ComputeSoAPageLayout {
                       StringView("writable storage buffer cannot be bound to vertex or fragment stages"), 5});
     }
     const u32 minAlign = caps.minStorageBufferOffsetAlignment != 0u ? caps.minStorageBufferOffsetAlignment : 4u;
+    if (!IsPow2U32(minAlign) || (desc.requiredAlignment != 0u && !IsPow2U32(desc.requiredAlignment))) {
+        return Result<void>::Failure(
+                Error{ErrorCode::InvalidAlignment, StringView("RHI.Compute"),
+                      StringView("storage buffer alignment requirement must be a power of two"), 6});
+    }
     const u32 effectiveAlign = desc.requiredAlignment > minAlign ? desc.requiredAlignment : minAlign;
-    if (effectiveAlign == 0u || (effectiveAlign & (effectiveAlign - 1u)) != 0u ||
-        (desc.byteOffset % effectiveAlign) != 0u) {
+    if ((desc.byteOffset % effectiveAlign) != 0u) {
         return Result<void>::Failure(
                 Error{ErrorCode::InvalidAlignment, StringView("RHI.Compute"),
                       StringView("storage buffer byte offset violates alignment requirement"), 6});
@@ -655,6 +804,16 @@ struct ComputeSoAPageLayout {
                 Error{ErrorCode::IncompatibleContent, StringView("RHI.Compute"),
                       StringView("storage texture access format does not match texture format"), 6});
     }
+    if (!IsKnownComputeAccessMode(desc.access)) {
+        return Result<void>::Failure(
+                Error{ErrorCode::InvalidArgument, StringView("RHI.Compute"),
+                      StringView("storage texture access declares invalid ComputeAccessMode"), 7});
+    }
+    if (desc.stages == ShaderStage::None || !HasOnlyKnownComputeShaderStages(desc.stages)) {
+        return Result<void>::Failure(
+                Error{ErrorCode::InvalidArgument, StringView("RHI.Compute"),
+                      StringView("storage texture access declares no or invalid shader stages"), 7});
+    }
     if (AccessModeAllowsWrite(desc.access) &&
         (HasStage(desc.stages, ShaderStage::Vertex) || HasStage(desc.stages, ShaderStage::Fragment))) {
         return Result<void>::Failure(
@@ -666,11 +825,7 @@ struct ComputeSoAPageLayout {
                 Error{ErrorCode::InvalidArgument, StringView("RHI.Compute"),
                       StringView("storage texture access requires ResourceLayout::General"), 8});
     }
-    if (desc.range.mipLevelCount == 0u || desc.range.layerCount == 0u ||
-        desc.range.baseMipLevel >= textureDesc.mipLevels ||
-        desc.range.mipLevelCount > textureDesc.mipLevels - desc.range.baseMipLevel ||
-        desc.range.baseArrayLayer >= textureDesc.arrayLayers ||
-        desc.range.layerCount > textureDesc.arrayLayers - desc.range.baseArrayLayer) {
+    if (!CheckTextureSubresourceBounds(textureDesc.mipLevels, textureDesc.arrayLayers, desc.range)) {
         return Result<void>::Failure(
                 Error{ErrorCode::OutOfCapacity, StringView("RHI.Compute"),
                       StringView("storage texture subresource range exceeds texture dimensions"), 9});
@@ -833,7 +988,7 @@ struct ComputeSoAPageLayout {
 
 // Helper for compute-side clamping of visible instance count into a fresh DrawIndexedIndirectArgs.
 // Guarantees zero visible writes explicit 0 (never reuses stale non-zero frame value) and reports overflow.
-[[nodiscard]] inline DrawIndexedIndirectArgs BuildClampedIndirectArgs(
+[[nodiscard]] constexpr DrawIndexedIndirectArgs BuildClampedIndirectArgs(
         u32 indexCount, u32 rawVisibleCount, u32 maxVisibleCapacity, u32& outOverflowCount) noexcept {
     DrawIndexedIndirectArgs args{};
     args.indexCount = indexCount;
@@ -856,16 +1011,43 @@ struct ComputeSoAPageLayout {
                 Error{ErrorCode::InvalidHandle, StringView("RHI.Compute"),
                       StringView("compute barrier has null resource handle"), 1});
     }
-    if (barrier.srcStageMask == ComputeStageMask::None || barrier.dstStageMask == ComputeStageMask::None ||
-        barrier.srcAccessMask == ComputeAccessMask::None || barrier.dstAccessMask == ComputeAccessMask::None) {
+    if (barrier.kind != ResourceKind::Buffer && barrier.kind != ResourceKind::Texture) {
         return Result<void>::Failure(
                 Error{ErrorCode::InvalidArgument, StringView("RHI.Compute"),
-                      StringView("compute barrier requires non-empty src/dst stages and access masks"), 2});
+                      StringView("compute barrier resource kind must be Buffer or Texture"), 1});
     }
-    if (barrier.kind == ResourceKind::Texture && barrier.newLayout == ResourceLayout::Undefined) {
+    if (barrier.srcStageMask == ComputeStageMask::None || barrier.dstStageMask == ComputeStageMask::None ||
+        barrier.srcAccessMask == ComputeAccessMask::None || barrier.dstAccessMask == ComputeAccessMask::None ||
+        !IsValidComputeStageMask(barrier.srcStageMask) || !IsValidComputeStageMask(barrier.dstStageMask) ||
+        !IsValidComputeAccessMask(barrier.srcAccessMask) || !IsValidComputeAccessMask(barrier.dstAccessMask)) {
         return Result<void>::Failure(
                 Error{ErrorCode::InvalidArgument, StringView("RHI.Compute"),
-                      StringView("texture compute barrier requires a valid newLayout"), 3});
+                      StringView("compute barrier requires valid non-empty src/dst stages and access masks"), 2});
+    }
+    if (!IsKnownResourceLayout(barrier.oldLayout) || !IsKnownResourceLayout(barrier.newLayout)) {
+        return Result<void>::Failure(
+                Error{ErrorCode::InvalidArgument, StringView("RHI.Compute"),
+                      StringView("compute barrier references unknown resource layout"), 3});
+    }
+    if (barrier.kind == ResourceKind::Buffer) {
+        if (barrier.bufferSize != 0u && barrier.bufferOffset > UINT64_MAX - barrier.bufferSize) {
+            return Result<void>::Failure(
+                    Error{ErrorCode::SizeOverflow, StringView("RHI.Compute"),
+                          StringView("buffer compute barrier offset + size overflows u64"), 3});
+        }
+    } else {
+        if (barrier.newLayout == ResourceLayout::Undefined) {
+            return Result<void>::Failure(
+                    Error{ErrorCode::InvalidArgument, StringView("RHI.Compute"),
+                          StringView("texture compute barrier requires a valid newLayout"), 3});
+        }
+        if (!IsKnownTextureAspect(barrier.textureRange.aspect) ||
+            !HasValidTextureSubresourceRange(barrier.textureRange.baseMipLevel, barrier.textureRange.mipLevelCount,
+                                             barrier.textureRange.baseArrayLayer, barrier.textureRange.layerCount)) {
+            return Result<void>::Failure(
+                    Error{ErrorCode::InvalidArgument, StringView("RHI.Compute"),
+                          StringView("texture compute barrier has invalid subresource range or aspect"), 3});
+        }
     }
     if (HasAccessMask(barrier.dstAccessMask, ComputeAccessMask::IndirectRead) &&
         !HasStageMask(barrier.dstStageMask, ComputeStageMask::DrawIndirect)) {
@@ -881,5 +1063,60 @@ struct ComputeSoAPageLayout {
     }
     return Result<void>::Success();
 }
+
+// ABI / layout and bitmask parity invariants.
+static_assert(sizeof(ComputePipelineHandle) == sizeof(u64) && alignof(ComputePipelineHandle) == alignof(u64),
+              "ComputePipelineHandle must remain packed 64-bit handle");
+static_assert(std::is_trivially_copyable_v<ComputePipelineHandle> && std::is_standard_layout_v<ComputePipelineHandle>,
+              "ComputePipelineHandle must remain trivially copyable and standard layout");
+static_assert(sizeof(ComputeStageMask) == sizeof(u64) &&
+                      std::is_same_v<std::underlying_type_t<ComputeStageMask>, u64>,
+              "ComputeStageMask must remain 64-bit");
+static_assert(kAllComputeStageBits == kAllPipelineStageBits,
+              "ComputeStageMask::AllCommands must match PipelineStage::AllCommands");
+static_assert(sizeof(ComputeAccessMask) == sizeof(u64) &&
+                      std::is_same_v<std::underlying_type_t<ComputeAccessMask>, u64>,
+              "ComputeAccessMask must remain 64-bit");
+static_assert((AllComputeReadAccess() & AllComputeWriteAccess()) == ComputeAccessMask::None,
+              "Compute read and write access bits must be disjoint");
+static_assert(kAllComputeAccessBits == kAllAccessFlagBits,
+              "AllKnownComputeAccess must match AccessFlags bit layout");
+static_assert(sizeof(ComputeCapabilityBits) == sizeof(u32) &&
+                      std::is_same_v<std::underlying_type_t<ComputeCapabilityBits>, u32>,
+              "ComputeCapabilityBits must remain 32-bit");
+static_assert(kAllComputeCapabilityBits == ((1u << 5) - 1u), "ComputeCapabilityBits must cover bits 0..4");
+static_assert(sizeof(ComputeAccessMode) == sizeof(u8) &&
+                      std::is_same_v<std::underlying_type_t<ComputeAccessMode>, u8>,
+              "ComputeAccessMode must remain 8-bit");
+static_assert(std::is_trivially_copyable_v<ComputeCapabilities> && std::is_standard_layout_v<ComputeCapabilities>,
+              "ComputeCapabilities must remain trivially copyable and standard layout");
+static_assert(std::is_trivially_copyable_v<StorageBufferAccessDesc> &&
+                      std::is_standard_layout_v<StorageBufferAccessDesc>,
+              "StorageBufferAccessDesc must remain trivially copyable and standard layout");
+static_assert(std::is_trivially_copyable_v<StorageTextureAccessDesc> &&
+                      std::is_standard_layout_v<StorageTextureAccessDesc>,
+              "StorageTextureAccessDesc must remain trivially copyable and standard layout");
+static_assert(std::is_trivially_copyable_v<ComputeBarrier> && std::is_standard_layout_v<ComputeBarrier>,
+              "ComputeBarrier must remain trivially copyable and standard layout");
+static_assert(std::is_trivially_copyable_v<DirectInstancedDrawDesc> &&
+                      std::is_standard_layout_v<DirectInstancedDrawDesc>,
+              "DirectInstancedDrawDesc must remain trivially copyable and standard layout");
+static_assert(std::is_trivially_copyable_v<SingleIndirectDrawDesc> &&
+                      std::is_standard_layout_v<SingleIndirectDrawDesc>,
+              "SingleIndirectDrawDesc must remain trivially copyable and standard layout");
+static_assert(std::is_trivially_copyable_v<ComputeSoAPageLayout> && std::is_standard_layout_v<ComputeSoAPageLayout>,
+              "ComputeSoAPageLayout must remain trivially copyable and standard layout");
+
+static_assert(IsValidComputeStageMask(ComputeStageMask::AllCommands));
+static_assert(!IsValidComputeStageMask(static_cast<ComputeStageMask>(UINT64_C(1) << 10)));
+static_assert(IsValidComputeAccessMask(AllKnownComputeAccess()));
+static_assert(!IsValidComputeAccessMask(static_cast<ComputeAccessMask>(UINT64_C(1) << 16)));
+static_assert(HasOnlyKnownComputeCapabilities(AllComputeCapabilityBits()));
+static_assert(!HasOnlyKnownComputeCapabilities(static_cast<ComputeCapabilityBits>(1u << 5)));
+static_assert(IsKnownComputeAccessMode(ComputeAccessMode::ReadOnly) &&
+              IsKnownComputeAccessMode(ComputeAccessMode::ReadWrite) &&
+              !IsKnownComputeAccessMode(static_cast<ComputeAccessMode>(3u)));
+static_assert(HasOnlyKnownComputeShaderStages(ShaderStage::Vertex | ShaderStage::Fragment | ShaderStage::Compute));
+static_assert(!HasOnlyKnownComputeShaderStages(static_cast<ShaderStage>(1u << 3)));
 
 } // namespace nova::rhi::compute

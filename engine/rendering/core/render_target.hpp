@@ -1,13 +1,31 @@
 #pragma once
 
+#include <stddef.h>
+#include <stdint.h>
+#include <type_traits>
+
 #include "device/device.hpp"
 #include "device/handles.hpp"
 #include "device/rhi_types.hpp"
 #include "memory/allocator.hpp"
+#include "resources/format.hpp"
 #include "sequence/array.hpp"
 #include "sequence/error.hpp"
+#include "sync/resource_state.hpp"
 
 namespace nova::render {
+
+inline constexpr rhi::u32 kMaxRenderTargetSampleCount = 8u;
+inline constexpr rhi::u32 kDefaultTransientPoolMaxEntries = 16u;
+inline constexpr rhi::u64 kDefaultTransientPoolMaxResidentBytes = UINT64_C(64) * 1024u * 1024u;
+inline constexpr rhi::u32 kAllRenderTargetTextureUsageBits =
+        static_cast<rhi::u32>(rhi::TextureUsage::Sampled) |
+        static_cast<rhi::u32>(rhi::TextureUsage::ColorAttachment) |
+        static_cast<rhi::u32>(rhi::TextureUsage::DepthStencilAttachment) |
+        static_cast<rhi::u32>(rhi::TextureUsage::Storage) |
+        static_cast<rhi::u32>(rhi::TextureUsage::CopySrc) |
+        static_cast<rhi::u32>(rhi::TextureUsage::CopyDst) |
+        static_cast<rhi::u32>(rhi::TextureUsage::Present);
 
 struct RenderTargetDesc {
     rhi::Extent2D extent{0, 0};
@@ -21,21 +39,132 @@ struct RenderTargetDesc {
     rhi::TextureAspect depthViewAspect = rhi::TextureAspect::Depth;
     bool hasStencilView = false;
 
-    [[nodiscard]] bool operator==(const RenderTargetDesc& other) const noexcept {
+    [[nodiscard]] constexpr bool operator==(const RenderTargetDesc& other) const noexcept {
         return extent.width == other.extent.width && extent.height == other.extent.height &&
                colorFormat == other.colorFormat && hasDepth == other.hasDepth &&
                (!hasDepth || (depthFormat == other.depthFormat && depthUsage == other.depthUsage &&
                               depthViewAspect == other.depthViewAspect && hasStencilView == other.hasStencilView)) &&
                sampleCount == other.sampleCount && colorUsage == other.colorUsage;
     }
-    [[nodiscard]] bool operator!=(const RenderTargetDesc& other) const noexcept { return !(*this == other); }
+    [[nodiscard]] constexpr bool operator!=(const RenderTargetDesc& other) const noexcept { return !(*this == other); }
 };
+
+[[nodiscard]] constexpr bool IsValidRenderTargetSampleCount(rhi::u32 sampleCount) noexcept {
+    return sampleCount != 0u && sampleCount <= kMaxRenderTargetSampleCount && (sampleCount & (sampleCount - 1u)) == 0u;
+}
+
+[[nodiscard]] constexpr rhi::u8 RenderTargetSampleCountBit(rhi::u32 sampleCount) noexcept {
+    switch (sampleCount) {
+        case 1u: return 0x01u;
+        case 2u: return 0x02u;
+        case 4u: return 0x04u;
+        case 8u: return 0x08u;
+        default: return 0u;
+    }
+}
+
+[[nodiscard]] constexpr bool HasOnlyKnownRenderTargetTextureUsage(rhi::TextureUsage usage) noexcept {
+    return (static_cast<rhi::u32>(usage) & ~kAllRenderTargetTextureUsageBits) == 0u;
+}
+
+[[nodiscard]] constexpr bool IsValidRenderTargetDepthViewAspect(rhi::Format depthFormat,
+                                                                rhi::TextureAspect aspect) noexcept {
+    switch (aspect) {
+        case rhi::TextureAspect::Depth: return rhi::IsDepthFormatEnum(depthFormat);
+        case rhi::TextureAspect::Stencil: return rhi::IsStencilFormatEnum(depthFormat);
+        case rhi::TextureAspect::All: return rhi::IsDepthFormatEnum(depthFormat) || rhi::IsStencilFormatEnum(depthFormat);
+        case rhi::TextureAspect::Color:
+        default: return false;
+    }
+}
+
+[[nodiscard]] constexpr bool IsValidRenderTargetDescBasic(const RenderTargetDesc& desc) noexcept {
+    if (desc.extent.width == 0u || desc.extent.height == 0u) {
+        return false;
+    }
+    if (!IsValidRenderTargetSampleCount(desc.sampleCount)) {
+        return false;
+    }
+    if (!rhi::IsColorFormatEnum(desc.colorFormat)) {
+        return false;
+    }
+    if (desc.colorUsage != rhi::TextureUsage::None) {
+        if (!HasOnlyKnownRenderTargetTextureUsage(desc.colorUsage) ||
+            !rhi::HasUsage(desc.colorUsage, rhi::TextureUsage::ColorAttachment) ||
+            rhi::HasUsage(desc.colorUsage, rhi::TextureUsage::DepthStencilAttachment)) {
+            return false;
+        }
+        if (desc.sampleCount > 1u &&
+            (rhi::HasUsage(desc.colorUsage, rhi::TextureUsage::Sampled) ||
+             rhi::HasUsage(desc.colorUsage, rhi::TextureUsage::Storage) ||
+             rhi::HasUsage(desc.colorUsage, rhi::TextureUsage::CopyDst) ||
+             rhi::HasUsage(desc.colorUsage, rhi::TextureUsage::Present))) {
+            return false;
+        }
+    }
+    if (desc.hasDepth) {
+        if (!rhi::IsDepthFormatEnum(desc.depthFormat) && !rhi::IsStencilFormatEnum(desc.depthFormat)) {
+            return false;
+        }
+        if (!IsValidRenderTargetDepthViewAspect(desc.depthFormat, desc.depthViewAspect)) {
+            return false;
+        }
+        if (desc.hasStencilView && !rhi::IsStencilFormatEnum(desc.depthFormat)) {
+            return false;
+        }
+        if (desc.depthUsage != rhi::TextureUsage::None) {
+            if (!HasOnlyKnownRenderTargetTextureUsage(desc.depthUsage) ||
+                !rhi::HasUsage(desc.depthUsage, rhi::TextureUsage::DepthStencilAttachment) ||
+                rhi::HasUsage(desc.depthUsage, rhi::TextureUsage::ColorAttachment) ||
+                rhi::HasUsage(desc.depthUsage, rhi::TextureUsage::Present)) {
+                return false;
+            }
+            if (desc.sampleCount > 1u &&
+                (rhi::HasUsage(desc.depthUsage, rhi::TextureUsage::Sampled) ||
+                 rhi::HasUsage(desc.depthUsage, rhi::TextureUsage::Storage) ||
+                 rhi::HasUsage(desc.depthUsage, rhi::TextureUsage::CopyDst))) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] constexpr bool CheckedRenderTargetPixelCountU64(rhi::Extent2D extent, rhi::u64& outPixels) noexcept {
+    if (extent.width == 0u || extent.height == 0u) {
+        outPixels = 0u;
+        return false;
+    }
+    outPixels = static_cast<rhi::u64>(extent.width) * static_cast<rhi::u64>(extent.height);
+    return true;
+}
+
+[[nodiscard]] constexpr bool CheckedRenderTargetSampleCountU64(rhi::Extent2D extent, rhi::u32 sampleCount,
+                                                               rhi::u64& outSamples) noexcept {
+    if (!IsValidRenderTargetSampleCount(sampleCount)) {
+        return false;
+    }
+    rhi::u64 pixels = 0u;
+    if (!CheckedRenderTargetPixelCountU64(extent, pixels)) {
+        return false;
+    }
+    const rhi::u64 samples = static_cast<rhi::u64>(sampleCount);
+    if (pixels > UINT64_MAX / samples) {
+        return false;
+    }
+    outSamples = pixels * samples;
+    return true;
+}
 
 enum class OutputTargetRoute : rhi::u8 {
     SuspendedZeroArea = 0,
     DirectDefaultFramebuffer = 1,
     ManagedOffscreenTarget = 2,
 };
+
+[[nodiscard]] constexpr bool IsKnownOutputTargetRoute(OutputTargetRoute route) noexcept {
+    return static_cast<rhi::u8>(route) <= static_cast<rhi::u8>(OutputTargetRoute::ManagedOffscreenTarget);
+}
 
 [[nodiscard]] const char* OutputTargetRouteName(OutputTargetRoute route) noexcept;
 
@@ -54,14 +183,33 @@ enum class DirectOutputBlocker : rhi::u32 {
     SampleCountMismatch = 1u << 10,
 };
 
+inline constexpr rhi::u32 kAllDirectOutputBlockerBits = (1u << 11) - 1u;
+
 [[nodiscard]] constexpr DirectOutputBlocker operator|(DirectOutputBlocker a, DirectOutputBlocker b) noexcept {
     return static_cast<DirectOutputBlocker>(static_cast<rhi::u32>(a) | static_cast<rhi::u32>(b));
 }
 [[nodiscard]] constexpr DirectOutputBlocker operator&(DirectOutputBlocker a, DirectOutputBlocker b) noexcept {
     return static_cast<DirectOutputBlocker>(static_cast<rhi::u32>(a) & static_cast<rhi::u32>(b));
 }
+constexpr DirectOutputBlocker& operator|=(DirectOutputBlocker& a, DirectOutputBlocker b) noexcept {
+    a = a | b;
+    return a;
+}
+constexpr DirectOutputBlocker& operator&=(DirectOutputBlocker& a, DirectOutputBlocker b) noexcept {
+    a = a & b;
+    return a;
+}
+[[nodiscard]] constexpr DirectOutputBlocker AllDirectOutputBlockers() noexcept {
+    return static_cast<DirectOutputBlocker>(kAllDirectOutputBlockerBits);
+}
 [[nodiscard]] constexpr bool HasDirectOutputBlocker(DirectOutputBlocker set, DirectOutputBlocker flag) noexcept {
     return (static_cast<rhi::u32>(set) & static_cast<rhi::u32>(flag)) != 0u;
+}
+[[nodiscard]] constexpr bool HasAnyDirectOutputBlocker(DirectOutputBlocker blockers) noexcept {
+    return blockers != DirectOutputBlocker::None;
+}
+[[nodiscard]] constexpr bool IsValidDirectOutputBlockerMask(DirectOutputBlocker blockers) noexcept {
+    return (static_cast<rhi::u32>(blockers) & ~kAllDirectOutputBlockerBits) == 0u;
 }
 [[nodiscard]] const char* PrimaryDirectOutputBlockerName(DirectOutputBlocker blockers) noexcept;
 
@@ -85,6 +233,21 @@ struct OutputTargetDecision {
     DirectOutputBlocker blockers = DirectOutputBlocker::None;
     bool singlePresenterConfirmed = true;
 };
+
+[[nodiscard]] constexpr bool IsValidOutputTargetDecision(const OutputTargetDecision& decision) noexcept {
+    if (!IsKnownOutputTargetRoute(decision.route) || !IsValidDirectOutputBlockerMask(decision.blockers)) {
+        return false;
+    }
+    switch (decision.route) {
+        case OutputTargetRoute::SuspendedZeroArea:
+            return HasDirectOutputBlocker(decision.blockers, DirectOutputBlocker::ZeroExtent);
+        case OutputTargetRoute::DirectDefaultFramebuffer:
+            return decision.blockers == DirectOutputBlocker::None && decision.singlePresenterConfirmed;
+        case OutputTargetRoute::ManagedOffscreenTarget:
+            return decision.blockers != DirectOutputBlocker::None;
+    }
+    return false;
+}
 
 // Selects between zero-area pause, safe direct FBO 0 output, or managed offscreen target
 // + single final present (RFC-0013 §04 / §07). Never allows dual presenters when hostBlitActive.
@@ -219,5 +382,55 @@ private:
     rhi::u64 m_generation = 0;
     rhi::u32 m_resizeCount = 0;
 };
+
+// ABI / layout, ownership, and constexpr validator invariants.
+static_assert(sizeof(OutputTargetRoute) == sizeof(rhi::u8) &&
+                      std::is_same_v<std::underlying_type_t<OutputTargetRoute>, rhi::u8>,
+              "OutputTargetRoute must remain 8-bit");
+static_assert(sizeof(DirectOutputBlocker) == sizeof(rhi::u32) &&
+                      std::is_same_v<std::underlying_type_t<DirectOutputBlocker>, rhi::u32>,
+              "DirectOutputBlocker must remain 32-bit");
+static_assert(std::is_trivially_copyable_v<RenderTargetDesc> && std::is_standard_layout_v<RenderTargetDesc>,
+              "RenderTargetDesc must remain trivially copyable and standard layout");
+static_assert(sizeof(RenderTargetDesc) == 32u && alignof(RenderTargetDesc) == 4u, "RenderTargetDesc ABI layout mismatch");
+static_assert(std::is_trivially_copyable_v<OutputTargetRequest> && std::is_standard_layout_v<OutputTargetRequest>,
+              "OutputTargetRequest must remain trivially copyable and standard layout");
+static_assert(sizeof(OutputTargetRequest) == 32u && alignof(OutputTargetRequest) == 4u,
+              "OutputTargetRequest ABI layout mismatch");
+static_assert(std::is_trivially_copyable_v<OutputTargetDecision> && std::is_standard_layout_v<OutputTargetDecision>,
+              "OutputTargetDecision must remain trivially copyable and standard layout");
+static_assert(sizeof(OutputTargetDecision) == 12u && alignof(OutputTargetDecision) == 4u,
+              "OutputTargetDecision ABI layout mismatch");
+static_assert(!std::is_copy_constructible_v<RenderTarget> && !std::is_copy_assignable_v<RenderTarget> &&
+                      std::is_nothrow_move_constructible_v<RenderTarget> &&
+                      std::is_nothrow_move_assignable_v<RenderTarget>,
+              "RenderTarget must be non-copyable and nothrow movable");
+static_assert(!std::is_copy_constructible_v<TransientRenderTargetPool> &&
+                      !std::is_copy_assignable_v<TransientRenderTargetPool> &&
+                      !std::is_move_constructible_v<TransientRenderTargetPool> &&
+                      !std::is_move_assignable_v<TransientRenderTargetPool>,
+              "TransientRenderTargetPool must be non-copyable and non-movable");
+static_assert(!std::is_copy_constructible_v<WindowRenderTargets> && !std::is_copy_assignable_v<WindowRenderTargets> &&
+                      !std::is_move_constructible_v<WindowRenderTargets> &&
+                      !std::is_move_assignable_v<WindowRenderTargets>,
+              "WindowRenderTargets must be non-copyable and non-movable");
+
+static_assert(IsValidRenderTargetSampleCount(1u) && IsValidRenderTargetSampleCount(2u) &&
+              IsValidRenderTargetSampleCount(4u) && IsValidRenderTargetSampleCount(8u));
+static_assert(!IsValidRenderTargetSampleCount(0u) && !IsValidRenderTargetSampleCount(3u) &&
+              !IsValidRenderTargetSampleCount(16u));
+static_assert(RenderTargetSampleCountBit(1u) == 0x01u && RenderTargetSampleCountBit(4u) == 0x04u &&
+              RenderTargetSampleCountBit(8u) == 0x08u && RenderTargetSampleCountBit(3u) == 0u);
+static_assert(IsKnownOutputTargetRoute(OutputTargetRoute::SuspendedZeroArea) &&
+              IsKnownOutputTargetRoute(OutputTargetRoute::ManagedOffscreenTarget) &&
+              !IsKnownOutputTargetRoute(static_cast<OutputTargetRoute>(3u)));
+static_assert(IsValidDirectOutputBlockerMask(AllDirectOutputBlockers()));
+static_assert(!IsValidDirectOutputBlockerMask(static_cast<DirectOutputBlocker>(1u << 11)));
+static_assert(IsValidOutputTargetDecision(
+        OutputTargetDecision{OutputTargetRoute::DirectDefaultFramebuffer, DirectOutputBlocker::None, true}));
+static_assert(!IsValidOutputTargetDecision(
+        OutputTargetDecision{OutputTargetRoute::DirectDefaultFramebuffer, DirectOutputBlocker::HostBlitActive, true}));
+static_assert(!IsValidOutputTargetDecision(
+        OutputTargetDecision{OutputTargetRoute::ManagedOffscreenTarget, DirectOutputBlocker::None, true}));
 
 } // namespace nova::render
