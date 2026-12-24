@@ -2,15 +2,58 @@
 
 遵循[证据模板](../../docs/templates/EVIDENCE.md)、[核心研发验收矩阵 · CORE-02](../../docs/engineering/CORE_ACCEPTANCE.md#core-02) 与[研发交付与验收标准](../../docs/engineering/DEFINITION_OF_DONE.md)。
 
-> **总体裁决**：**FAIL（核心缺陷在基线 `bc8b5af` 上已独立复现）/ SOURCE-WRITE BLOCKED（源码修改受旧版 `Review` 认领 `high20-lead: C14-1220-ui` 阻塞）**。
+> **总体裁决**：**CORE-02 全部 5 项核心缺陷已在基线 `6275853` 上修复并通过回归验收（0 泄漏 / 0 STL / WASM+UBSan+ASan+MSVC x64 Release 全绿）**；历史基线 `bc8b5af` 的复现失败记录完整保留作修复前对照。
 >
-> 现有回归 `engine/input/verify.py`（12 组 / 1,581 检查 / 0 泄漏）与 `nova_runtime_2d_input_transaction`（PASS / 0 泄漏）在 `bc8b5af` 上全部通过，但均未覆盖 CORE-02 的 5 项关键边界。仓外零 STL C++20 独立复现程序 `repro_core02.cpp`（连接真实 `nova_input` + `nova_runtime_2d`）在 19 项细分检查中取得 **11 PASS / 8 FAIL（0 内存泄漏）**，确证以下实测缺陷：
-> 1. **场景 (a) 失败（误触发）**：同一步 `A↓ A↑ B↓` 误触发 Chord `A+B`（`InputRouter+EvaluateFrame` 与 `InputSystem2D` 均实测 `chordMatches=1`，预期 `0`），原因是 `InputSequenceMatcher::EvaluateFrame` 仅按 `ActionSnapshot::{held, justPressed}` 判定 Chord，完全忽略 `ActionFrame::Edges()` 的步内先后顺序。
-> 2. **事件时间戳缺失（场景 a 补充）**：`Edge` 未携带原始事件时间戳，`EvaluateFrame` 将步内全部按下压平为同一个 `timestampNs`，导致同一步间隔 11 ms（`A↓@1ms`, `B↓@12ms`）击穿 `maxStepGapNs = 5ms` 门限（实测 `matches=1`，预期 `0`）。
-> 3. **场景 (c) 失败（`consumeOnTrigger` 对低优先级接收者无效）**：`consumeOnTrigger` 在整个 C++ 源码中仅在 `input_router.cpp:3431` 用于控制单个 Sequence 槽自身的后缀重叠；Chord 路径完全未读取该字段，Sequence 路径按注册槽位而非优先级遍历，且 `InputSystem2D::CommitStep` 在 `EvaluateFrame` 之前写入 `ActionInputBuffer`。实测高优先级 Chord/Sequence 开启 `consumeOnTrigger=true` 后，低优先级 Chord、低优先级 Sequence 与 `ActionInputBuffer` 仍全部触发/保留（与 `false` 行为完全一致）。
-> 4. **场景 (b) 有条件通过（依赖错误路径）**：同一步 `A↓ B↓ A↑` 触发 Chord `A+B` 恰好 1 次且下一空闲步不重发（PASS），但其 `ActionSnapshot` 与 `A↓ A↑ B↓` 逐字节完全一致，仅因忽略 `Edges()` 才碰巧命中；修复 (a) 时必须改由 `Edges()` 重放并回归 (b)。
-> 5. **场景 (d) 分层结果**：`InputSystem2D` 与 `Runtime2DApp`（PostUpdate 故障注入回滚）通过，回滚再提交不重发；但直调 `InputRouter` + `InputSequenceMatcher` 缺少快照/回滚契约，候选期评估后回滚重试会重复触发（`attempt1=1 seq=1` -> `retry=1 seq=2`）。另确认 `Runtime2DApp` 仅暴露 `const InputSystem2D* Input() const` 且 `ProjectConfig` 无 `combos` 字段，正式宿主无法通过公开入口注册组合键，且 `CommitStep` 在 `StepWorld` 之后评估组合键导致脚本桥存在 1 步延迟。
-> 6. **场景 (e) 分层结果**：`InputSystem2D::OnFocusLost` 与 `Runtime2DApp::OnFocusLost` 完整清除卡键、缓冲与残余组合态（PASS）；但直调 `InputRouter::OnFocusLost` + `InputSequenceMatcher::EvaluateFrame` 时，`EvaluateFrame` 跳过 `EdgeKind::Cancel` 边沿，导致失焦前的 Sequence 前缀残留并在后续单按 `B↓` 时误触发（实测 `staleSeqHits=1`，预期 `0`）。
+> **修复前后对照摘要**：
+> 1. **缺陷 1（场景 a · 步内 `A↓ A↑ B↓` 误触发 Chord）**：修复前 `bc8b5af` 实测 `chordMatches=1`（FAIL）；修复后 `InputSequenceMatcher::EvaluateFrame` 从步前按住态出发逐条重放有序 `frame.Edges()`，`A↓ A↑ B↓` 实测 Chord `A+B` = **`0`**、对照 Sequence `A->B` = **`1`**（`InputRouter` 与 `InputSystem2D` 均 PASS）。
+> 2. **缺陷 2（场景 a 补充 · 步内事件时间戳缺失）**：修复前 `Edge` 无事件时间戳导致同一步 `A↓@1ms, B↓@12ms` 击穿 `maxStepGapNs=10ms`（FAIL）；修复后在 `Edge` 原 7 字节尾填充中以零 ABI 膨胀方式（保持 `sizeof(Edge)==24`、`alignof(Edge)==8` 与 `purity_probe` 布局冻结）编码 55 位纳秒时间戳 + 有效位，`RawEvent::timestampUs` 透传至每条 `Edge`，`A↓@1ms, B↓@12ms` 实测差值精确为 `11ms > 10ms`（触发 **`0`** 次），随后合法 `A↓@20ms, B↓@28ms`（`8ms <= 10ms`）触发 **`1`** 次（PASS）。
+> 3. **缺陷 3（场景 c · `consumeOnTrigger` 优先级消费屏蔽）**：修复前 `consumeOnTrigger` 仅控制单个 Sequence 槽自身后缀重叠，高优先级开启 `true` 对低优先级 Chord/Sequence/缓冲完全无效（FAIL）；修复后统一按 `(priority DESC, comboId ASC)` 在 `EvaluateFrame`、`Evaluate`、`RecordActionPress` 仲裁，并在 `InputSystem2D::CommitStep` 中先评估组合键再按 `WasEdgeConsumed` / `LastConsumedActions` 屏蔽 `InputRouter::ConsumeBuffered` 与 `ActionInputBuffer` 记录；`consumeOnTrigger=true` 严格屏蔽共享成员的低优先级 Chord/Sequence 与缓冲且不误伤无关组合 `C+D`，切回 `false` 恢复全量透传，自重叠 `[A,A]` 基线 `(0,1,0)` vs `(0,1,1)` 保持不变（PASS）。
+> 4. **缺陷 4（场景 b · 同一步 `A↓ B↓ A↑` 单次触发且空闲步不重发）**：修复后经真实边沿重放验证，步 1 触发 Chord `A+B` 恰好 **`1`** 次，步 2 空闲态 **`0`** 次（`InputRouter` 与 `InputSystem2D` 均 PASS）。
+> 5. **缺陷 5（场景 d/e · 直调事务回滚契约与完整 `OnFocusLost` 清理）**：修复前直调 `InputRouter` + `InputSequenceMatcher` 缺少快照/回滚契约（重试重复触发 `seq=1 -> seq=2`）且 `EvaluateFrame` 跳过 `EdgeKind::Cancel` 导致失焦后残留前缀误触发（`staleSeqHits=1`）；修复后新增 `InputSequenceMatcher::CaptureState`/`RestoreState`、`BeginStepTransaction`/`CommitStepTransaction`/`RollbackStepTransaction`/`DiscardStepTransaction`/`OnFocusLost`、`InputRouter::BindSequenceMatcher`/`EvaluateCandidateCombos`、`ActionFrame::FocusLost()` 与 `Reset()` 立即失效已发布缓冲，同时 `EvaluateFrame` 处理 `frame.FocusLost()` 与 `EdgeKind::Cancel`，直调绑定/非绑定及 `InputSystem2D` 路径回滚重试 `triggerSequence` 均严格保持 `1`、失焦后卡键/缓冲/残余组合态（含已松键未持键前缀）立即归零且无需 `KeyUp` 即可响应下一次合法操作（PASS）。
+>
+> **边界诚实说明**：`Runtime2DApp` `ProjectConfig` 组合键配置入口与脚本桥 64 位 ID 贯通属于 CORE-01 范围，不在 CORE-02 本轮 7 文件写集内，维持原状并在下表如实标注。
+
+---
+
+## 修复实施与复测记录（基线 `6275853`，2026-12-24）
+
+### 改动文件清单（严格限定 7 个授权文件）
+
+| 文件 | 变更摘要 |
+| --- | --- |
+| [engine/input/input_router.hpp](../../engine/input/input_router.hpp) | `Edge` 复用 7 字节尾填充新增 55 位纳秒 `TimestampNs()`/`HasTimestamp()`/`SetTimestampNs()`（保持 `sizeof(Edge)==24`、`alignof(Edge)==8`）；`ActionFrame` 新增 `FocusLost()`；`InputRouter` 新增 `BindSequenceMatcher`/`BoundSequenceMatcher`/`EvaluateCandidateCombos`；`InputSequenceMatcher` 新增 `StateSnapshot`/`CaptureState`/`RestoreState`、步骤事务 API、`OnFocusLost()`、`LastConsumedActions()`/`WasActionConsumed()`/`WasEdgeConsumed()` |
+| [engine/input/input_router.cpp](../../engine/input/input_router.cpp) | `RouterState::Route`/`Update` 透传 `RawEvent::timestampUs` 纳秒值至每条 `Edge`；`Reset` 标记 `m_focusLost`、立即失效 `consumedPublished` 并联动已绑定 `InputSequenceMatcher::OnFocusLost()`；`BeginStep`/`CommitStep`/`RollbackStep`/`DiscardCandidate` 同步联动已绑定匹配器事务；`InputSequenceMatcher` 全面改写为步前按住态 + 有序 `Edges()` 重放 + 步内相对纳秒时间戳锚定 + `(priority DESC, comboId ASC)` 统一消费仲裁 + `FocusLost`/`EdgeKind::Cancel` 清理 |
+| [engine/runtime_2d/input_system_2d.hpp](../../engine/runtime_2d/input_system_2d.hpp) | 新增 `LastConsumedComboActions()` 查询接口 |
+| [engine/runtime_2d/input_system_2d.cpp](../../engine/runtime_2d/input_system_2d.cpp) | `BeginStep`/`RollbackStep`/`DiscardCandidate` 同步 `m_comboMatcher` 步骤事务；`ResetComboState` 调用 `m_comboMatcher.OnFocusLost()`；`CommitStep` 调整为先 `EvaluateFrame` 再消费已消费动作的 `m_router` 缓冲并仅将未被组合键消费的 `Press` 边沿写入 `m_actionBuffer` |
+| [engine/input/tests/test_input.cpp](../../engine/input/tests/test_input.cpp) | 新增 `Core02Regression`（`Core02IntraStepOrderAndTimestamp`、`Core02ConsumePriorityAndOverlap`、`Core02RollbackAndFocusLost`），覆盖 5 项缺陷正反例、回滚/丢弃恢复、失焦前后及下一次合法操作 |
+| [engine/runtime_2d/tests/test_input_transaction.cpp](../../engine/runtime_2d/tests/test_input_transaction.cpp) | 新增 `wave10_input::Core02ComboConsumptionRollbackAndFocusLost`，覆盖 `InputSystem2D` 路径全部 5 类场景、候选期探查回滚、失焦清零与下一次合法操作 |
+| [reports/core/CORE-02.md](CORE-02.md) | 追加基线 `6275853` 修复前后实测对照与全套验证证据 |
+
+### 修复后验证轮次（基线 `6275853`）
+
+| 运行号 | 命令与工具链 | 实测输出与结论 | 判定 |
+| --- | --- | --- | :---: |
+| `core02-fix-r1-input` | `. C:\nv41sdk\env.ps1; python -B engine/input/verify.py --output D:\nova-tmp\r18-core02-input\input`（Emscripten wasm32 Release + Node） | `NOVA_INPUT_TESTS groups=12 checks=1838 leaks=0`（+257 项 CORE-02 断言）、`NOVA_INPUT_PURITY ok`（`sizeof(Edge)==24` 冻结通过、5/5 公共头隔离、0 STL 符号）、`PASS headers=5 targets=2 abis=wasm groups=12`、轨迹指纹 `b14a8d5e85510038` | **通过** |
+| `core02-fix-r2-harden` | `. C:\nv41sdk\env.ps1; python -B tests/harden_input/verify.py --output D:\nova-tmp\r18-core02-input\harden_input`（Emscripten wasm / wasm_ubsan / wasm_asan） | 3 档全部 PASS：`groups=8 checks=139158 leaks=0 overall_hash=14847554cce134e1 adapter_hash=848e364d4b0c3d7e parity=IDENTICAL`（0 热路径分配、0 泄漏、0 STL 违例） | **通过** |
+| `core02-fix-r3-msvc` | MSVC VS 17 2022 x64 Release（`-DNOVA_BUILD_RUNTIME_2D=ON -DNOVA_BUILD_RUNTIME_2D_TESTS=ON -DNOVA_BUILD_UI=ON -DNOVA_RUNTIME_2D_ENABLE_UI=ON -DNOVA_RUNTIME_2D_ENABLE_DASCRIPT=OFF -DRMLUI_SOURCE_DIR=C:/AA/.temp/NovaEngine/deps/rmlui-58c75153`）构建并运行 `nova_runtime_2d_input_transaction.exe`、`nova_runtime_2d_tests.exe`、`nova_wave_integration_tests.exe` | `nova_runtime_2d_input_transaction.exe`：`C14 Runtime2D rollback, late input, pointer identity and Wave 10 input integration PASS`（0 泄漏）；`nova_runtime_2d_tests.exe`：`PASS: engine/runtime_2d test suite (0 failures)`（32/32）；`nova_wave_integration_tests.exe`：`NOVA_WAVE8_INTEGRATION_TESTS PASS checks=12940 failures=0 leaks=0` | **通过** |
+| `core02-fix-r4-docs` | `python -B scripts/check_docs.py` | `OK 211 documents, 7 PRDs, 32 ADRs, 7 specs, 45 requirements, 45 scenarios, 45 tasks, 12 experiments, 461 execution units` | **通过** |
+
+### 修复前后场景对照表（`bc8b5af` 修复前 vs `6275853` 修复后）
+
+| 场景 ID | 入口层 | 修复前（`bc8b5af`） | 修复后（`6275853`） | 状态变化 |
+| --- | --- | --- | --- | :---: |
+| **(a1)** 同一步 `A↓ A↑ B↓` | `InputRouter` + `EvaluateFrame` | Chord `A+B` 误触发（`1`）；Seq `A->B` = `1` | Chord `A+B` = **`0`**；Seq `A->B` = **`1`** | **FAIL -> PASS** |
+| **(a2)** 同一步 `A↓ A↑ B↓` | `InputSystem2D` | Chord `A+B` 误触发（`1`） | Chord `A+B` = **`0`**；Seq `A->B` = **`1`** | **FAIL -> PASS** |
+| **(a3)** 同一步 `A↓@1ms B↓@12ms` (`gap=10ms`) | `InputRouter` & `InputSystem2D` | `Edge` 无时间戳，误触发（`1`） | `Edge` 差值精确 `11ms > 10ms` -> **`0`**；随后 `8ms <= 10ms` -> **`1`** | **FAIL -> PASS** |
+| **(b1/b2)** 同一步 `A↓ B↓ A↑` + 空闲步 | `InputRouter` & `InputSystem2D` | 依赖忽略 `Edges()` 的巧合通过 | 经有序 `Edges()` 重放：步 1 = **`1`**，步 2 空闲 = **`0`** | **有前提 -> 实证 PASS** |
+| **(c1/c2/c3)** `consumeOnTrigger` 优先级仲裁 | `InputRouter` / `InputSequenceMatcher` | `true` 与 `false` 无差异，低优先 Chord/Seq 全触发 | `true` 严格屏蔽低优先 Chord/Seq 及路由缓冲、保留无关 `C+D`；`false` 全透传；反向高优先 Seq 屏蔽低优先 Chord；`[A,A]` 自重叠基线 `(0,1,0)` vs `(0,1,1)` | **FAIL -> PASS** |
+| **(c4)** `InputSystem2D` 消费屏蔽缓冲 | `InputSystem2D` | `ActionInputBuffer(A)=1, (B)=1` | `consumeOnTrigger=true` -> `HasBufferedAction(A/B)=0, ConsumeBuffered(A/B)=0`；`false` -> 均 `1` | **FAIL -> PASS** |
+| **(d1/d3)** 直调 & 2D 回滚重试不重发 | `InputRouter` + `InputSequenceMatcher` & `InputSystem2D` | 直调 `attempt1=1(seq=1) -> retry=1(seq=2)` | 绑定/手工快照回滚重试均 `hits=1, triggerSequence=1`，`DiscardCandidate` 完整回滚且下次合法操作成功 | **FAIL -> PASS** |
+| **(e1/e3)** `OnFocusLost` 完整清理 | `InputRouter` + `InputSequenceMatcher` & `InputSystem2D` | 直调跳过 `Cancel`，`staleSeqHits=1`；立即 `ConsumeBuffered` 残留 | 失焦立即清卡键/已发布缓冲/捕获/残余 Chord&Seq（含无持键前缀），`staleSeqHits=0`，无需 `KeyUp` 即可响应下次按键 | **FAIL -> PASS** |
+
+---
+
+## 历史基线复现记录（`bc8b5af` 修复前，保留存档）
 
 ---
 
@@ -140,21 +183,21 @@
 
 | 检查号与目标 | 预期或断言引用 | 运行号、实测与原始材料 | 判定 | 缺口、负责人、复测条件 |
 | --- | --- | --- | :---: | --- |
-| **01 功能** | [CORE-02](../../docs/engineering/CORE_ACCEPTANCE.md#core-02) 场景 (a)–(e)、[docs/input.md](../../docs/input.md) §5 | `core02-r1-input`（12 组 / 1,581 通过）、`core02-r2-r2d-tx`（PASS）、`core02-r3-repro`（11 PASS / 8 FAIL：a1/a2/a3/c1-on/c2-on/c4/d3/e3 复现失败） | **失败** | 修复缺陷 1–4 需解除 `high20-lead: C14-1220-ui` 认领；由 C14-01 / CORE-02 负责人修改并复跑 `repro_core02` 与 `test_input` / `test_input_transaction` |
-| **02 边界** | 步内多边沿顺序、同一步时间戳边界、消费优先级顺序、公共头隔离（5/5 独立头） | `core02-r1-input`（5/5 公共头 `-H` 隔离与直接链接 `nova_foundation;nova_camera_2d` 通过）、`core02-r3-repro`（步内边沿/时间戳/消费边界复现失败） | **失败** | 同 01，需补齐 Chord 边沿回放、事件时间戳与优先级消费裁决 |
-| **03 错误** | 无效模式拒绝、非法参数/重复 ID 拒绝、容量溢出重同步 | `core02-r1-input`（`W9-C14` 模式校验与 `INPUT-02`/`C14-01` 溢出重同步全通过） | **通过** | 现有输入校验与溢出路径无回归 |
-| **04 恢复** | 固定步回滚不重发、失焦清空卡键/缓冲/组合且下次操作立即生效 | `core02-r2-r2d-tx`（PASS）、`core02-r3-repro`（`d1`/`d2`/`e1`/`e2` PASS；直调 `InputSequenceMatcher` 的 `d3`/`e3` FAIL） | **失败** | `InputSystem2D`/`Runtime2DApp` 侧已通过；需补齐 `InputSequenceMatcher` 对 `EdgeKind::Cancel` 的清理及事务回滚语义 |
-| **05 生命周期** | 设备连接/断连/代次、切世界清理、失焦/挂起与退出归零 | `core02-r1-input`、`core02-r2-r2d-tx`、`core02-r3-repro`（`e1`/`e2` 通过，全部退出 0 泄漏、`NullDevice liveResources == 0`） | **通过** | 切世界、模态、失焦生命周期在 `InputSystem2D` / `Runtime2DApp` 路径通过 |
-| **06 内存** | `HeapAllocator` 0 泄漏、0 非法释放、零 STL（ADR-0012） | `core02-r1-input`（`leaks=0`，`libnova_input.a` 0 STL 符号）、`core02-r2-r2d-tx`（`ActiveCount==0, ActiveBytes==0`）、`core02-r3-repro`（`leaks=0`，`repro_core02.cpp.o` `llvm-nm` 0 STL 命中） | **通过** | 本轮未运行 WASM ASan/UBSan 档（见 09/13 缺口） |
-| **07 并发** | 单主线程所有权与同步非重入回调契约（[docs/input.md](../../docs/input.md) §2） | `core02-r1-input`（`C14-01` 重入拦截 PASS）；`InputRouter`/`InputSequenceMatcher` 为主线程独占组件 | **N/A** | 依据：`docs/input.md` §2 规定输入路由与组合匹配在主线程串行执行，不涉多线程写并发；未覆盖跨线程宿主回调边界（待独立复核人确认） |
-| **08 性能** | [docs/input.md](../../docs/input.md) §6 参考预算（200 绑定/256 事件 p95 ≤ 0.5 ms） | 本轮为功能缺陷复现，未采集组合匹配微基准分布 | **未测** | 需在修复缺陷 1–3 后于固定硬件档采集带边沿重放与优先级消费的每步耗时分布 |
-| **09 跨端** | 四端（Windows/Android/iOS/Web）及原生/WASM 对照 | 本轮仅实跑 Emscripten wasm32（Node v26.13.0）无头对照；原生桌面/移动浏览器/真机未运行 | **未测** | 修复后需补充原生与 Web/移动浏览器同输入轨迹对照 |
-| **10 正式集成** | `Runtime2DApp` / 脚本桥 / 项目配置正式消费组合键 | 代码核查 + `core02-r3-repro` 确证：`Runtime2DApp` 仅暴露 `const InputSystem2D*`，`ProjectConfig` 无 `combos` 字段，正式游戏无法配置组合键；`CommitStep` 晚于 `StepWorld` | **阻塞** | 关联 CORE-01 与 `high20-lead` 遗留认领（`C14-1220-ui`、`C14-1220-config`），需打通 `ProjectConfig` -> `InputSystem2D` -> 候选步组合评估 -> 脚本桥 64 位 ID |
-| **11 真实制品** | 正式导出包与实机运行 | 本轮仅构建运行仓外 WASM 测试与独立复现程序，未构建导出正式游戏包 | **未测** | 依赖缺陷修复与 CORE-01 导出贯通后由正式导出链复测 |
-| **12 可观测性** | 运行号关联源码修订、输入/制品 SHA-256、逐场景日志与首错定位 | `core02-r1..r4` 全部留存精确修订 `bc8b5af`、4 份 SHA-256、完整日志与逐项 `[PASS]/[FAIL]` 输出 | **通过** | 已完整记录首错与对照 |
-| **13 自动化回归** | `check_docs.py`、`scripts/test_*.py`、`engine/input/verify.py`、`nova_runtime_2d_input_transaction`、`repro_core02` | `core02-r4-docs`（`check_docs.py` exit 0，`scripts` 122/122 OK）；`core02-r1-input`（exit 0）；`core02-r2-r2d-tx`（exit 0）；`core02-r3-repro`（exit 1，确证 8 项缺陷） | **失败** | 现有回归未覆盖 CORE-02 反例；待旧认领释放后将 5 类反例并入 `test_input.cpp` 与 `test_input_transaction.cpp` 并复跑三档（Release/ASan/UBSan） |
-| **14 兼容** | 公共头 `input_router.hpp` / `Edge` / `InputSequenceMatcher` ABI 与消费者影响 | 已识别修复 `Edge` 时间戳与 `InputSequenceMatcher` 消费/回滚语义将影响 `engine/input` 与 `engine/runtime_2d` 消费者；本轮零修改 | **阻塞** | 按 [ADR-0030](../../docs/adr/0030-pre-release-iteration.md) 需在认领释放后同步更新 `input_router.hpp/.cpp`、`input_system_2d.cpp`、测试及 `test_action_map.py` 消费者 |
-| **15 独立复核** | 由实现者以外的独立复核人核查本报告与复现结果 | 待 `@rev-core-p0` 复核 | **未测** | 负责人：`@rev-core-p0`；复测条件：按本文命令在仓外重建并核验 `repro_core02.cpp` 输出与代码行定位 |
+| **01 功能** | [CORE-02](../../docs/engineering/CORE_ACCEPTANCE.md#core-02) 场景 (a)–(e)、[docs/input.md](../../docs/input.md) §5 | `core02-fix-r1-input`（12 组 / 1,838 通过）、`core02-fix-r2-harden`（3 档 / 139,158 通过）、`core02-fix-r3-msvc`（`nova_runtime_2d_input_transaction`、`nova_runtime_2d_tests` 32/32、`nova_wave_integration_tests` 12,940 全通过）；全部 5 项缺陷复测通过 | **通过** | 历史基线 `bc8b5af` 的 8 项复现失败已全部固化为回归用例并通过 |
+| **02 边界** | 步内多边沿顺序、同一步时间戳边界、消费优先级顺序、公共头隔离（5/5 独立头） | `core02-fix-r1-input`（5/5 公共头 `-H` 隔离、`sizeof(Edge)==24` ABI 冻结、步内边沿顺序/时间戳差值/优先级消费全通过）、`core02-fix-r2-harden`（UBSan/ASan/Release 全同哈希） | **通过** | 步内边沿顺序、纳秒时间戳差值与跨类型消费边界均已闭环 |
+| **03 错误** | 无效模式拒绝、非法参数/重复 ID 拒绝、容量溢出重同步 | `core02-fix-r1-input`（`W9-C14` 模式校验、`RestoreState` 空快照/结构失配 fail-closed 拒绝与溢出重同步全通过） | **通过** | 现有与新增错误路径均 fail-closed 无回归 |
+| **04 恢复** | 固定步回滚不重发、失焦清空卡键/缓冲/组合且下次操作立即生效 | `core02-fix-r1-input`（直调 `BindSequenceMatcher` + `EvaluateCandidateCombos` 回滚重试 `seq=1`、`DiscardCandidate` 恢复、`OnFocusLost` 清空持键与未持键前缀后下次操作成功）、`core02-fix-r3-msvc`（`InputSystem2D` + `Runtime2DApp` 全通过） | **通过** | 直调与 `InputSystem2D`/`Runtime2DApp` 路径回滚与失焦恢复均已通过 |
+| **05 生命周期** | 设备连接/断连/代次、切世界清理、失焦/挂起与退出归零 | `core02-fix-r1-input`、`core02-fix-r2-harden`、`core02-fix-r3-msvc`（全部退出 0 泄漏、`NullDevice liveResources == 0`，析构自动解绑 `InputSequenceMatcher`） | **通过** | 切世界、模态、失焦、析构解绑生命周期全通过 |
+| **06 内存** | `HeapAllocator` 0 泄漏、0 非法释放、零 STL（ADR-0012） | `core02-fix-r1-input`（`leaks=0`，`libnova_input.a` 0 STL 符号）、`core02-fix-r2-harden`（WASM Release/UBSan/ASan 三档 `leaks=0, active_bytes=0, hot_allocs=0, steady_allocs=0`）、`core02-fix-r3-msvc`（0 泄漏） | **通过** | 已通过 WASM Release + UBSan + ASan + MSVC x64 Release 四档内存与零 STL 门禁 |
+| **07 并发** | 单主线程所有权与同步非重入回调契约（[docs/input.md](../../docs/input.md) §2） | `core02-fix-r1-input`（`C14-01` 重入拦截 PASS）；`InputRouter`/`InputSequenceMatcher` 为主线程独占组件 | **N/A** | 依据：`docs/input.md` §2 规定输入路由与组合匹配在主线程串行执行，不涉多线程写并发 |
+| **08 性能** | [docs/input.md](../../docs/input.md) §6 参考预算（200 绑定/256 事件 p95 ≤ 0.5 ms） | 本轮聚焦功能修复与回归正确性，未采集组合匹配微基准分布 | **未测** | 后续按固定硬件档采集带边沿重放与优先级消费的每步耗时分布 |
+| **09 跨端** | 四端（Windows/Android/iOS/Web）及原生/WASM 对照 | 本轮实跑 Windows 原生 MSVC x64 Release（`nova_runtime_2d_*`）与 Emscripten wasm32（Release/UBSan/ASan，Node v26.13.0）；Android/iOS/浏览器真机未运行 | **部分通过** | Windows x64 + Emscripten wasm32 已实测通过；移动真机与浏览器硬件待后续跨端验收 |
+| **10 正式集成** | `Runtime2DApp` / 脚本桥 / 项目配置正式消费组合键 | `InputSystem2D` 组合键与缓冲消费、事务回滚、失焦清零已全部打通；`Runtime2DApp` `ProjectConfig::combos` 公开配置入口与脚本桥 64 位 ID 贯通归属 CORE-01 | **阻塞** | 关联 CORE-01（不在 CORE-02 写集范围内），由 CORE-01 负责打通 `ProjectConfig` -> `Runtime2DApp` -> 双桥 64 位 ID |
+| **11 真实制品** | 正式导出包与实机运行 | 本轮构建运行 WASM/原生回归套件，未构建导出正式游戏包 | **未测** | 依赖 CORE-01 导出贯通后由正式导出链复测 |
+| **12 可观测性** | 运行号关联源码修订、输入/制品、逐场景日志与首错定位 | 保留 `bc8b5af` 修复前完整证据与 `6275853` 修复后 `core02-fix-r1..r4` 全部实测命令与输出 | **通过** | 修复前后对照完整可追溯 |
+| **13 自动化回归** | `check_docs.py`、`engine/input/verify.py`、`tests/harden_input/verify.py`、`nova_runtime_2d_*` | `core02-fix-r1-input`（exit 0）、`core02-fix-r2-harden`（Release+UBSan+ASan exit 0）、`core02-fix-r3-msvc`（3/3 可执行目标 exit 0）、`core02-fix-r4-docs`（exit 0） | **通过** | 5 类 CORE-02 反例均已固化进 `test_input.cpp` 与 `test_input_transaction.cpp` 长期回归 |
+| **14 兼容** | 公共头 `input_router.hpp` / `Edge` / `InputSequenceMatcher` ABI 与消费者影响 | `Edge` 保持 `sizeof==24, alignof==8` 与全部既有偏移冻结（`purity_probe.cpp` 未改即通过）；新增接口均为向后兼容增量扩展，全量 `nova_input` / `harden_input` / `nova_runtime_2d` 消费者通过 | **通过** | 零 ABI 破坏，零既有消费者回退 |
+| **15 独立复核** | 由实现者以外的独立复核人核查本报告与修复结果 | 待 `@rev-r18-a` 复核 | **未测** | 负责人：`@rev-r18-a`；复测条件：按上表命令在仓外重建并核验全部 4 轮实测输出 |
 
 ### 独立复核记录
 

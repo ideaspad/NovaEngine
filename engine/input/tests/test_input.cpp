@@ -1641,9 +1641,11 @@ void Wave9InputUpgrades(AllocatorContext a) {
         NOVA_CHECK(matcher.RegisterPattern(upUpAttack));
 
         // Register strict Up, Up, Attack sequence (higher priority 30, cancelled by intervening unrelated action).
+        // Set consumeOnTrigger=false here to verify deterministic priority sorting across overlapping matches.
         ComboPattern strictSeq = upUpAttack;
         strictSeq.comboId = kComboStrictUpUpAttack;
         strictSeq.strictOrder = true;
+        strictSeq.consumeOnTrigger = false;
         strictSeq.priority = 30;
         NOVA_CHECK(matcher.RegisterPattern(strictSeq));
         NOVA_CHECK(matcher.PatternCount() == 4u && matcher.HasPattern(kComboShiftDash));
@@ -1748,6 +1750,475 @@ void Wave9InputUpgrades(AllocatorContext a) {
 
     Pass("W9-C14");
 }
+
+#if defined(__clang__) || defined(__GNUC__)
+#define NOVA_TEST_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define NOVA_TEST_NOINLINE __declspec(noinline)
+#else
+#define NOVA_TEST_NOINLINE
+#endif
+
+NOVA_TEST_NOINLINE void Core02IntraStepOrderAndTimestamp(AllocatorContext a, const ActionMap& c2Map) {
+    constexpr uint64_t kMs = 1000000ULL;
+    constexpr ActionId kActA = 701u;
+    constexpr ActionId kActB = 702u;
+    constexpr ComboId kChordHigh = 3001u;
+    constexpr ComboId kSeqLow = 3003u;
+
+    // (a1 + b1) Same-step A↓ A↑ B↓ must NOT trigger Chord A+B (but DOES trigger Sequence A->B);
+    //           same-step A↓ B↓ A↑ triggers Chord A+B exactly once and NOT on the next idle step.
+    {
+        InputRouter r;
+        NOVA_CHECK(r.Initialize(a, kScope, c2Map));
+        const DeviceId kb = NOVA_GET(r.Connect(DeviceKind::Keyboard, 0));
+
+        auto chordOnly = MakeUnique<InputSequenceMatcher>(a);
+        auto seqOnly = MakeUnique<InputSequenceMatcher>(a);
+        NOVA_CHECK(chordOnly && seqOnly);
+        ComboPattern chordAB{};
+        chordAB.comboId = kChordHigh;
+        chordAB.kind = ComboKind::Chord;
+        chordAB.stepCount = 2u;
+        chordAB.steps[0] = kActA;
+        chordAB.steps[1] = kActB;
+        chordAB.maxStepGapNs = 50u * kMs;
+        chordAB.priority = 30;
+        NOVA_CHECK(chordOnly->RegisterPattern(chordAB));
+
+        ComboPattern seqAB{};
+        seqAB.comboId = kSeqLow;
+        seqAB.kind = ComboKind::Sequence;
+        seqAB.stepCount = 2u;
+        seqAB.steps[0] = kActA;
+        seqAB.steps[1] = kActB;
+        seqAB.maxStepGapNs = 50u * kMs;
+        seqAB.maxTotalWindowNs = 100u * kMs;
+        seqAB.priority = 10;
+        NOVA_CHECK(seqOnly->RegisterPattern(seqAB));
+
+        NOVA_CHECK(r.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::KeyJ)}, 1000u));
+        NOVA_CHECK(r.Collect({kb, EventKind::Up, ControlCode(PhysicalKey::KeyJ)}, 2000u));
+        NOVA_CHECK(r.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::KeyK)}, 3000u));
+        const ActionFrame* f1 = NOVA_GET(r.Step(1));
+        NOVA_CHECK(f1->Edges().Size() == 3u);
+        NOVA_CHECK(f1->Edges()[0].kind == EdgeKind::Press && f1->Edges()[0].HasTimestamp());
+        NOVA_CHECK(f1->Edges()[1].kind == EdgeKind::Release && f1->Edges()[1].HasTimestamp());
+        NOVA_CHECK(f1->Edges()[2].kind == EdgeKind::Press && f1->Edges()[2].HasTimestamp());
+        NOVA_CHECK(f1->Edges()[1].TimestampNs() - f1->Edges()[0].TimestampNs() == 1u * kMs);
+        NOVA_CHECK(f1->Edges()[2].TimestampNs() - f1->Edges()[1].TimestampNs() == 1u * kMs);
+
+        ComboMatch out[8]{};
+        NOVA_CHECK(chordOnly->EvaluateFrame(*f1, 16666667ULL, {out, 8}) == 0u);
+        NOVA_CHECK(seqOnly->EvaluateFrame(*f1, 16666667ULL, {out, 8}) == 1u && out[0].comboId == kSeqLow);
+
+        NOVA_CHECK(r.Collect({kb, EventKind::Up, ControlCode(PhysicalKey::KeyK)}, 10000u));
+        const ActionFrame* f2 = NOVA_GET(r.Step(2));
+        NOVA_CHECK(chordOnly->EvaluateFrame(*f2, 33333334ULL, {out, 8}) == 0u);
+
+        NOVA_CHECK(r.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::KeyJ)}, 20000u));
+        NOVA_CHECK(r.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::KeyK)}, 21000u));
+        NOVA_CHECK(r.Collect({kb, EventKind::Up, ControlCode(PhysicalKey::KeyJ)}, 22000u));
+        const ActionFrame* f3 = NOVA_GET(r.Step(3));
+        NOVA_CHECK(chordOnly->EvaluateFrame(*f3, 50000001ULL, {out, 8}) == 1u && out[0].comboId == kChordHigh);
+
+        const ActionFrame* f4 = NOVA_GET(r.Step(4));
+        NOVA_CHECK(chordOnly->EvaluateFrame(*f4, 66666668ULL, {out, 8}) == 0u);
+    }
+
+    // (a3) Per-edge timestampNs: same-step A↓@1ms, B↓@12ms (11ms gap) MUST NOT bypass maxStepGapNs=10ms;
+    //      next valid A↓@20ms, B↓@28ms (8ms gap) triggers once.
+    {
+        InputRouter r;
+        NOVA_CHECK(r.Initialize(a, kScope, c2Map));
+        const DeviceId kb = NOVA_GET(r.Connect(DeviceKind::Keyboard, 0));
+
+        auto m = MakeUnique<InputSequenceMatcher>(a);
+        NOVA_CHECK(m);
+        ComboPattern tightChord{};
+        tightChord.comboId = kChordHigh;
+        tightChord.kind = ComboKind::Chord;
+        tightChord.stepCount = 2u;
+        tightChord.steps[0] = kActA;
+        tightChord.steps[1] = kActB;
+        tightChord.maxStepGapNs = 10u * kMs;
+        NOVA_CHECK(m->RegisterPattern(tightChord));
+
+        NOVA_CHECK(r.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::KeyJ)}, 1000u));
+        NOVA_CHECK(r.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::KeyK)}, 12000u));
+        const ActionFrame* f1 = NOVA_GET(r.Step(1));
+        NOVA_CHECK(f1->Edges().Size() == 2u);
+        NOVA_CHECK(f1->Edges()[1].TimestampNs() - f1->Edges()[0].TimestampNs() == 11u * kMs);
+        ComboMatch out[8]{};
+        NOVA_CHECK(m->EvaluateFrame(*f1, 16666667ULL, {out, 8}) == 0u);
+        const ActionFrame* f2 = NOVA_GET(r.Step(2));
+        NOVA_CHECK(m->EvaluateFrame(*f2, 33333334ULL, {out, 8}) == 0u);
+
+        NOVA_CHECK(r.Collect({kb, EventKind::Up, ControlCode(PhysicalKey::KeyJ)}, 15000u));
+        NOVA_CHECK(r.Collect({kb, EventKind::Up, ControlCode(PhysicalKey::KeyK)}, 16000u));
+        const ActionFrame* f3 = NOVA_GET(r.Step(3));
+        NOVA_CHECK(m->EvaluateFrame(*f3, 50000001ULL, {out, 8}) == 0u);
+
+        NOVA_CHECK(r.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::KeyJ)}, 20000u));
+        NOVA_CHECK(r.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::KeyK)}, 28000u));
+        const ActionFrame* f4 = NOVA_GET(r.Step(4));
+        NOVA_CHECK(f4->Edges()[1].TimestampNs() - f4->Edges()[0].TimestampNs() == 8u * kMs);
+        NOVA_CHECK(m->EvaluateFrame(*f4, 66666668ULL, {out, 8}) == 1u && out[0].comboId == kChordHigh);
+    }
+}
+
+NOVA_TEST_NOINLINE void Core02ConsumePriorityAndOverlap(AllocatorContext a, const ActionMap& c2Map) {
+    constexpr uint64_t kMs = 1000000ULL;
+    constexpr ActionId kActA = 701u;
+    constexpr ActionId kActB = 702u;
+    constexpr ActionId kActC = 703u;
+    constexpr ActionId kActD = 704u;
+    constexpr ComboId kChordHigh = 3001u;
+    constexpr ComboId kChordLow = 3002u;
+    constexpr ComboId kSeqLow = 3003u;
+    constexpr ComboId kChordUnrelated = 3004u;
+    constexpr ComboId kSeqHigh = 3101u;
+    constexpr ComboId kSeqSelfOverlap = 3201u;
+
+    for (int mode = 0; mode < 3; ++mode) {
+        InputRouter r;
+        NOVA_CHECK(r.Initialize(a, kScope, c2Map));
+        const DeviceId kb = NOVA_GET(r.Connect(DeviceKind::Keyboard, 0));
+
+        auto m = MakeUnique<InputSequenceMatcher>(a);
+        NOVA_CHECK(m);
+        ComboPattern lowSeq{};
+        lowSeq.comboId = kSeqLow;
+        lowSeq.kind = ComboKind::Sequence;
+        lowSeq.stepCount = 2u;
+        lowSeq.steps[0] = kActA;
+        lowSeq.steps[1] = kActB;
+        lowSeq.maxStepGapNs = 100u * kMs;
+        lowSeq.maxTotalWindowNs = 200u * kMs;
+        lowSeq.consumeOnTrigger = false;
+        lowSeq.priority = 5;
+        NOVA_CHECK(m->RegisterPattern(lowSeq));
+
+        ComboPattern lowChord{};
+        lowChord.comboId = kChordLow;
+        lowChord.kind = ComboKind::Chord;
+        lowChord.stepCount = 2u;
+        lowChord.steps[0] = kActA;
+        lowChord.steps[1] = kActB;
+        lowChord.maxStepGapNs = 100u * kMs;
+        lowChord.consumeOnTrigger = (mode == 2);
+        lowChord.priority = 10;
+        NOVA_CHECK(m->RegisterPattern(lowChord));
+
+        ComboPattern highChord = lowChord;
+        highChord.comboId = kChordHigh;
+        highChord.consumeOnTrigger = (mode == 0);
+        highChord.priority = 30;
+        NOVA_CHECK(m->RegisterPattern(highChord));
+
+        ComboPattern unrelated{};
+        unrelated.comboId = kChordUnrelated;
+        unrelated.kind = ComboKind::Chord;
+        unrelated.stepCount = 2u;
+        unrelated.steps[0] = kActC;
+        unrelated.steps[1] = kActD;
+        unrelated.maxStepGapNs = 100u * kMs;
+        unrelated.consumeOnTrigger = false;
+        unrelated.priority = 1;
+        NOVA_CHECK(m->RegisterPattern(unrelated));
+
+        NOVA_CHECK(r.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::KeyJ)}, 1000u));
+        NOVA_CHECK(r.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::KeyK)}, 2000u));
+        NOVA_CHECK(r.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::KeyL)}, 3000u));
+        NOVA_CHECK(r.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::KeyU)}, 4000u));
+        NOVA_CHECK(r.BeginStep(1));
+
+        ComboMatch out[8]{};
+        const uint32_t hits = NOVA_GET(r.EvaluateCandidateCombos(*m, 16666667ULL, {out, 8}));
+        if (mode == 0) {
+            NOVA_CHECK(hits == 2u && out[0].comboId == kChordHigh && out[1].comboId == kChordUnrelated);
+            NOVA_CHECK(m->WasActionConsumed(kActA) && m->WasActionConsumed(kActB));
+            NOVA_CHECK(!m->WasActionConsumed(kActC) && !m->WasActionConsumed(kActD));
+            NOVA_CHECK(m->WasEdgeConsumed(0u) && m->WasEdgeConsumed(1u));
+            NOVA_CHECK(!m->WasEdgeConsumed(2u) && !m->WasEdgeConsumed(3u));
+            NOVA_CHECK(!r.ConsumeBuffered(kActA) && !r.ConsumeBuffered(kActB));
+            NOVA_CHECK(r.ConsumeBuffered(kActC) && r.ConsumeBuffered(kActD));
+        } else if (mode == 1) {
+            NOVA_CHECK(hits == 4u && out[0].comboId == kChordHigh && out[1].comboId == kChordLow &&
+                       out[2].comboId == kSeqLow && out[3].comboId == kChordUnrelated);
+            NOVA_CHECK(m->LastConsumedActions().IsEmpty());
+            NOVA_CHECK(r.ConsumeBuffered(kActA) && r.ConsumeBuffered(kActB));
+        } else {
+            NOVA_CHECK(hits == 3u && out[0].comboId == kChordHigh && out[1].comboId == kChordLow &&
+                       out[2].comboId == kChordUnrelated);
+            NOVA_CHECK(!r.ConsumeBuffered(kActA) && !r.ConsumeBuffered(kActB));
+        }
+        NOVA_CHECK(r.CommitStep(1));
+        const ActionFrame* idle = NOVA_GET(r.Step(2));
+        NOVA_CHECK(m->EvaluateFrame(*idle, 33333334ULL, {out, 8}) == 0u);
+    }
+
+    // Reverse priority: High Sequence (p=30, consume=true) suppresses Low Chord (p=10).
+    {
+        InputRouter r;
+        NOVA_CHECK(r.Initialize(a, kScope, c2Map));
+        const DeviceId kb = NOVA_GET(r.Connect(DeviceKind::Keyboard, 0));
+        auto m = MakeUnique<InputSequenceMatcher>(a);
+        NOVA_CHECK(m);
+        ComboPattern lowChord{};
+        lowChord.comboId = kChordLow;
+        lowChord.kind = ComboKind::Chord;
+        lowChord.stepCount = 2u;
+        lowChord.steps[0] = kActA;
+        lowChord.steps[1] = kActB;
+        lowChord.maxStepGapNs = 100u * kMs;
+        lowChord.priority = 10;
+        NOVA_CHECK(m->RegisterPattern(lowChord));
+
+        ComboPattern highSeq{};
+        highSeq.comboId = kSeqHigh;
+        highSeq.kind = ComboKind::Sequence;
+        highSeq.stepCount = 2u;
+        highSeq.steps[0] = kActA;
+        highSeq.steps[1] = kActB;
+        highSeq.maxStepGapNs = 100u * kMs;
+        highSeq.maxTotalWindowNs = 200u * kMs;
+        highSeq.consumeOnTrigger = true;
+        highSeq.priority = 30;
+        NOVA_CHECK(m->RegisterPattern(highSeq));
+
+        NOVA_CHECK(r.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::KeyJ)}, 1000u));
+        NOVA_CHECK(r.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::KeyK)}, 2000u));
+        const ActionFrame* f1 = NOVA_GET(r.Step(1));
+        ComboMatch out[8]{};
+        NOVA_CHECK(m->EvaluateFrame(*f1, 16666667ULL, {out, 8}) == 1u && out[0].comboId == kSeqHigh);
+        NOVA_CHECK(m->WasActionConsumed(kActA) && m->WasActionConsumed(kActB));
+    }
+
+    // c2-on / c2-off via RecordActionPress + c3 self-overlap [A, A] on A, A, A.
+    for (int consumeHigh = 0; consumeHigh < 2; ++consumeHigh) {
+        auto m = MakeUnique<InputSequenceMatcher>(a);
+        NOVA_CHECK(m);
+        ComboPattern lowSeq{};
+        lowSeq.comboId = kSeqLow;
+        lowSeq.kind = ComboKind::Sequence;
+        lowSeq.stepCount = 2u;
+        lowSeq.steps[0] = kActA;
+        lowSeq.steps[1] = kActB;
+        lowSeq.maxStepGapNs = 100u * kMs;
+        lowSeq.maxTotalWindowNs = 200u * kMs;
+        lowSeq.consumeOnTrigger = false;
+        lowSeq.priority = 10;
+        NOVA_CHECK(m->RegisterPattern(lowSeq));
+
+        ComboPattern highSeq = lowSeq;
+        highSeq.comboId = kSeqHigh;
+        highSeq.consumeOnTrigger = (consumeHigh != 0);
+        highSeq.priority = 30;
+        NOVA_CHECK(m->RegisterPattern(highSeq));
+
+        ComboMatch out[8]{};
+        NOVA_CHECK(m->RecordActionPress(kActA, kModNone, 10u * kMs, 1u, {out, 8}) == 0u);
+        const uint32_t hits = m->RecordActionPress(kActB, kModNone, 20u * kMs, 2u, {out, 8});
+        if (consumeHigh) {
+            NOVA_CHECK(hits == 1u && out[0].comboId == kSeqHigh);
+        } else {
+            NOVA_CHECK(hits == 2u && out[0].comboId == kSeqHigh && out[1].comboId == kSeqLow);
+        }
+    }
+
+    for (int consumeSelf = 0; consumeSelf < 2; ++consumeSelf) {
+        auto m = MakeUnique<InputSequenceMatcher>(a);
+        NOVA_CHECK(m);
+        ComboPattern selfPat{};
+        selfPat.comboId = kSeqSelfOverlap;
+        selfPat.kind = ComboKind::Sequence;
+        selfPat.stepCount = 2u;
+        selfPat.steps[0] = kActA;
+        selfPat.steps[1] = kActA;
+        selfPat.maxStepGapNs = 100u * kMs;
+        selfPat.maxTotalWindowNs = 200u * kMs;
+        selfPat.consumeOnTrigger = (consumeSelf != 0);
+        NOVA_CHECK(m->RegisterPattern(selfPat));
+        ComboMatch out[4]{};
+        NOVA_CHECK(m->RecordActionPress(kActA, kModNone, 10u * kMs, 1u, {out, 4}) == 0u);
+        NOVA_CHECK(m->RecordActionPress(kActA, kModNone, 20u * kMs, 2u, {out, 4}) == 1u);
+        NOVA_CHECK(m->RecordActionPress(kActA, kModNone, 30u * kMs, 3u, {out, 4}) == (consumeSelf ? 0u : 1u));
+    }
+}
+
+NOVA_TEST_NOINLINE void Core02RollbackAndFocusLost(AllocatorContext a, const ActionMap& c2Map) {
+    constexpr uint64_t kMs = 1000000ULL;
+    constexpr ActionId kActA = 701u;
+    constexpr ActionId kActB = 702u;
+    constexpr ComboId kChordHigh = 3001u;
+    constexpr ComboId kSeqLow = 3003u;
+
+    // (d3) Direct InputRouter + InputSequenceMatcher snapshot/rollback & DiscardCandidate contract.
+    {
+        InputRouter r;
+        NOVA_CHECK(r.Initialize(a, kScope, c2Map));
+        const DeviceId kb = NOVA_GET(r.Connect(DeviceKind::Keyboard, 0));
+
+        auto m = MakeUnique<InputSequenceMatcher>(a);
+        NOVA_CHECK(m);
+        ComboPattern chordAB{};
+        chordAB.comboId = kChordHigh;
+        chordAB.kind = ComboKind::Chord;
+        chordAB.stepCount = 2u;
+        chordAB.steps[0] = kActA;
+        chordAB.steps[1] = kActB;
+        chordAB.maxStepGapNs = 50u * kMs;
+        chordAB.consumeOnTrigger = true;
+        chordAB.priority = 30;
+        NOVA_CHECK(m->RegisterPattern(chordAB));
+
+        InputSequenceMatcher::StateSnapshot emptySnap{};
+        NOVA_CHECK(!m->RestoreState(emptySnap));
+        const auto preSnap = m->CaptureState();
+        NOVA_CHECK(preSnap.valid && m->RestoreState(preSnap));
+
+        NOVA_CHECK(r.BindSequenceMatcher(m.Get()) && r.BoundSequenceMatcher() == m.Get());
+        NOVA_CHECK(r.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::KeyJ)}, 1000u));
+        NOVA_CHECK(r.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::KeyK)}, 2000u));
+        NOVA_CHECK(r.Collect({kb, EventKind::Up, ControlCode(PhysicalKey::KeyJ)}, 3000u));
+
+        NOVA_CHECK(r.BeginStep(1));
+        NOVA_CHECK(m->HasOpenStepTransaction() && m->OpenStepTransactionTick() == 1u);
+        ComboMatch attempt1[8]{};
+        const uint32_t hits1 = NOVA_GET(r.EvaluateCandidateCombos(*m, 16666667ULL, {attempt1, 8}));
+        NOVA_CHECK(hits1 == 1u && attempt1[0].comboId == kChordHigh && attempt1[0].triggerSequence == 1u);
+        NOVA_CHECK(!r.ConsumeBuffered(kActA) && !r.ConsumeBuffered(kActB));
+
+        NOVA_CHECK(r.RollbackStep(1));
+        NOVA_CHECK(!m->HasOpenStepTransaction());
+
+        NOVA_CHECK(r.BeginStep(1));
+        ComboMatch retry[8]{};
+        const uint32_t hitsRetry = NOVA_GET(r.EvaluateCandidateCombos(*m, 16666667ULL, {retry, 8}));
+        NOVA_CHECK(hitsRetry == 1u && retry[0].comboId == kChordHigh && retry[0].triggerSequence == 1u);
+        NOVA_CHECK(r.CommitStep(1));
+        NOVA_CHECK(!m->HasOpenStepTransaction());
+
+        const ActionFrame* f2 = NOVA_GET(r.Step(2));
+        NOVA_CHECK(m->EvaluateFrame(*f2, 33333334ULL, {retry, 8}) == 0u);
+
+        NOVA_CHECK(r.Collect({kb, EventKind::Up, ControlCode(PhysicalKey::KeyK)}, 10000u));
+        NOVA_CHECK(r.Step(3));
+        NOVA_CHECK(r.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::KeyJ)}, 12000u));
+        NOVA_CHECK(r.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::KeyK)}, 13000u));
+        NOVA_CHECK(r.BeginStep(4));
+        NOVA_CHECK(NOVA_GET(r.EvaluateCandidateCombos(*m, 66666668ULL, {retry, 8})) == 1u &&
+                   retry[0].triggerSequence == 2u);
+        NOVA_CHECK(r.DiscardCandidate());
+        NOVA_CHECK(!m->HasOpenStepTransaction());
+        NOVA_CHECK(r.Collect({kb, EventKind::Up, ControlCode(PhysicalKey::KeyJ)}, 14000u));
+        NOVA_CHECK(r.Collect({kb, EventKind::Up, ControlCode(PhysicalKey::KeyK)}, 15000u));
+        NOVA_CHECK(r.Step(4));
+        NOVA_CHECK(r.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::KeyJ)}, 20000u));
+        NOVA_CHECK(r.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::KeyK)}, 21000u));
+        NOVA_CHECK(r.BeginStep(5));
+        NOVA_CHECK(NOVA_GET(r.EvaluateCandidateCombos(*m, 83333335ULL, {retry, 8})) == 1u &&
+                   retry[0].triggerSequence == 2u);
+        NOVA_CHECK(r.CommitStep(5));
+        NOVA_CHECK(r.BindSequenceMatcher(nullptr) && r.BoundSequenceMatcher() == nullptr);
+    }
+
+    // (e3) Complete OnFocusLost clearing (both unbound EvaluateFrame and bound matcher).
+    for (int bound = 0; bound < 2; ++bound) {
+        InputRouter r;
+        NOVA_CHECK(r.Initialize(a, kScope, c2Map));
+        const DeviceId kb = NOVA_GET(r.Connect(DeviceKind::Keyboard, 0));
+
+        auto m = MakeUnique<InputSequenceMatcher>(a);
+        NOVA_CHECK(m);
+        ComboPattern seqAB{};
+        seqAB.comboId = kSeqLow;
+        seqAB.kind = ComboKind::Sequence;
+        seqAB.stepCount = 2u;
+        seqAB.steps[0] = kActA;
+        seqAB.steps[1] = kActB;
+        seqAB.maxStepGapNs = 500u * kMs;
+        seqAB.maxTotalWindowNs = 1000u * kMs;
+        NOVA_CHECK(m->RegisterPattern(seqAB));
+
+        ComboPattern chordAB{};
+        chordAB.comboId = kChordHigh;
+        chordAB.kind = ComboKind::Chord;
+        chordAB.stepCount = 2u;
+        chordAB.steps[0] = kActA;
+        chordAB.steps[1] = kActB;
+        chordAB.maxStepGapNs = 500u * kMs;
+        NOVA_CHECK(m->RegisterPattern(chordAB));
+
+        if (bound) {
+            NOVA_CHECK(r.BindSequenceMatcher(m.Get()));
+        }
+
+        NOVA_CHECK(r.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::KeyJ)}, 1000u));
+        const ActionFrame* f1 = NOVA_GET(r.Step(1));
+        ComboMatch out[8]{};
+        NOVA_CHECK(m->EvaluateFrame(*f1, 16666667ULL, {out, 8}) == 0u);
+        NOVA_CHECK(r.KeyDown(kb, ControlCode(PhysicalKey::KeyJ)));
+
+        NOVA_CHECK(r.OnFocusLost(2000u));
+        NOVA_CHECK(!r.KeyDown(kb, ControlCode(PhysicalKey::KeyJ)));
+        NOVA_CHECK(!r.ConsumeBuffered(kActA));
+
+        const ActionFrame* f2 = NOVA_GET(r.Step(2));
+        NOVA_CHECK(f2->FocusLost() && f2->Edges().Size() == 1u && f2->Edges()[0].kind == EdgeKind::Cancel);
+        NOVA_CHECK(m->EvaluateFrame(*f2, 33333334ULL, {out, 8}) == 0u);
+
+        NOVA_CHECK(r.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::KeyK)}, 3000u));
+        const ActionFrame* f3 = NOVA_GET(r.Step(3));
+        NOVA_CHECK(m->EvaluateFrame(*f3, 50000001ULL, {out, 8}) == 0u);
+
+        NOVA_CHECK(r.Collect({kb, EventKind::Up, ControlCode(PhysicalKey::KeyK)}, 4000u));
+        NOVA_CHECK(r.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::KeyJ)}, 5000u));
+        NOVA_CHECK(r.Collect({kb, EventKind::Up, ControlCode(PhysicalKey::KeyJ)}, 6000u));
+        const ActionFrame* f4 = NOVA_GET(r.Step(4));
+        NOVA_CHECK(m->EvaluateFrame(*f4, 66666668ULL, {out, 8}) == 0u);
+        NOVA_CHECK(r.OnFocusLost(7000u));
+        const ActionFrame* f5 = NOVA_GET(r.Step(5));
+        NOVA_CHECK(f5->FocusLost() && f5->Edges().IsEmpty());
+        NOVA_CHECK(m->EvaluateFrame(*f5, 83333335ULL, {out, 8}) == 0u);
+        NOVA_CHECK(r.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::KeyK)}, 8000u));
+        const ActionFrame* f6 = NOVA_GET(r.Step(6));
+        NOVA_CHECK(m->EvaluateFrame(*f6, 100000002ULL, {out, 8}) == 0u);
+
+        NOVA_CHECK(r.Collect({kb, EventKind::Up, ControlCode(PhysicalKey::KeyK)}, 9000u));
+        const ActionFrame* f7 = NOVA_GET(r.Step(7));
+        NOVA_CHECK(m->EvaluateFrame(*f7, 116666669ULL, {out, 8}) == 0u);
+        NOVA_CHECK(r.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::KeyJ)}, 10000u));
+        NOVA_CHECK(r.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::KeyK)}, 11000u));
+        const ActionFrame* f8 = NOVA_GET(r.Step(8));
+        NOVA_CHECK(m->EvaluateFrame(*f8, 133333336ULL, {out, 8}) == 1u && out[0].comboId == kChordHigh);
+    }
+}
+
+NOVA_TEST_NOINLINE void Core02Regression(AllocatorContext a) {
+    constexpr ActionId kActA = 701u;
+    constexpr ActionId kActB = 702u;
+    constexpr ActionId kActC = 703u;
+    constexpr ActionId kActD = 704u;
+    ActionDef acts[] = {
+        {kActA, ActionValueType::Button, AggregateMode::MaxMagnitude, 4u},
+        {kActB, ActionValueType::Button, AggregateMode::MaxMagnitude, 4u},
+        {kActC, ActionValueType::Button, AggregateMode::MaxMagnitude, 4u},
+        {kActD, ActionValueType::Button, AggregateMode::MaxMagnitude, 4u},
+    };
+    InputBinding binds[] = {
+        {701u, kActA, DeviceKind::Keyboard, ControlCode(PhysicalKey::KeyJ)},
+        {702u, kActB, DeviceKind::Keyboard, ControlCode(PhysicalKey::KeyK)},
+        {703u, kActC, DeviceKind::Keyboard, ControlCode(PhysicalKey::KeyL)},
+        {704u, kActD, DeviceKind::Keyboard, ControlCode(PhysicalKey::KeyU)},
+    };
+    ActionMap c2Map;
+    NOVA_CHECK(c2Map.Load(a, {acts, 4}, {binds, 4}));
+    Core02IntraStepOrderAndTimestamp(a, c2Map);
+    Core02ConsumePriorityAndOverlap(a, c2Map);
+    Core02RollbackAndFocusLost(a, c2Map);
+}
 } // namespace
 int main() {
     HeapAllocator heap;
@@ -1766,6 +2237,7 @@ int main() {
         C14Contract(a, map);
         Wp05FullInput(a);
         Wave9InputUpgrades(a);
+        Core02Regression(a);
     }
     NOVA_CHECK(!heap.ActiveBytes() && !heap.ActiveCount() && !heap.InvalidDeallocationCount() &&
                !heap.CrossContextDeallocationCount());

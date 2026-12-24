@@ -1780,6 +1780,227 @@ bool AnalogStickShapingAndSnapshotRouting(HeapAllocator& heap) noexcept {
     return true;
 }
 
+bool Core02ComboConsumptionRollbackAndFocusLost(HeapAllocator& heap) noexcept {
+    using namespace nova::input;
+    constexpr uint64_t kMs = 1000000ULL;
+    constexpr ComboId kChordHigh = 6101u;
+    constexpr ComboId kChordLow = 6102u;
+    constexpr ComboId kSeqLow = 6103u;
+    constexpr ComboId kChordTight = 6104u;
+
+    static constexpr ActionDef actions[] = {
+        {kActionPrimary, ActionValueType::Button, AggregateMode::MaxMagnitude, 4u},
+        {kActionSecondary, ActionValueType::Button, AggregateMode::MaxMagnitude, 4u},
+        {kActionJump, ActionValueType::Button, AggregateMode::MaxMagnitude, 4u},
+    };
+    static constexpr InputBinding bindings[] = {
+        {601u, kActionPrimary, DeviceKind::Keyboard, KeyJ},
+        {602u, kActionSecondary, DeviceKind::Keyboard, KeyK},
+        {603u, kActionJump, DeviceKind::Keyboard, KeySpace},
+    };
+
+    // 1. Scenarios (a2, a3, b2): same-step A↓ A↑ B↓ must NOT fire Chord (only Sequence);
+    //    same-step A↓@1ms B↓@12ms must NOT bypass maxStepGapNs=10ms; A↓ B↓ A↑ fires once & not on idle.
+    {
+        InputSystem2D io;
+        InputSystemConfig cfg{};
+        cfg.allocator = heap.Context();
+        cfg.customActions = {actions, 3u};
+        cfg.customBindings = {bindings, 3u};
+        cfg.mappingPolicy = InputMappingPolicy::ExplicitRequired;
+        cfg.stepDurationNs = 16666667ULL;
+        CHECK(io.Initialize(cfg));
+
+        ComboPattern chord{};
+        chord.comboId = kChordTight;
+        chord.kind = ComboKind::Chord;
+        chord.stepCount = 2u;
+        chord.steps[0] = kActionPrimary;
+        chord.steps[1] = kActionSecondary;
+        chord.maxStepGapNs = 10u * kMs;
+        chord.consumeOnTrigger = true;
+        chord.priority = 30;
+        CHECK(io.RegisterComboPattern(chord));
+
+        ComboPattern seq{};
+        seq.comboId = kSeqLow;
+        seq.kind = ComboKind::Sequence;
+        seq.stepCount = 2u;
+        seq.steps[0] = kActionPrimary;
+        seq.steps[1] = kActionSecondary;
+        seq.maxStepGapNs = 50u * kMs;
+        seq.maxTotalWindowNs = 100u * kMs;
+        seq.consumeOnTrigger = false;
+        seq.priority = 5;
+        CHECK(io.RegisterComboPattern(seq));
+
+        // Same-step A↓ A↑ B↓: Chord MUST NOT fire; Sequence A->B fires once.
+        CHECK(io.FeedKey(KeyJ, true, false, 1000u));
+        CHECK(io.FeedKey(KeyJ, false, false, 2000u));
+        CHECK(io.FeedKey(KeyK, true, false, 3000u));
+        CHECK(io.PumpAndStep(1u));
+        CHECK(!io.HasComboMatch(kChordTight));
+        CHECK(io.HasComboMatch(kSeqLow) && io.LastComboMatches().Size() == 1u);
+
+        // Release K, then same-step A↓@10ms B↓@21ms (11ms > 10ms): Chord MUST NOT fire.
+        CHECK(io.FeedKey(KeyK, false, false, 5000u) && io.PumpAndStep(2u));
+        CHECK(io.FeedKey(KeyJ, true, false, 10000u));
+        CHECK(io.FeedKey(KeyK, true, false, 21000u));
+        CHECK(io.PumpAndStep(3u));
+        CHECK(!io.HasComboMatch(kChordTight));
+        CHECK(io.HasComboMatch(kSeqLow));
+        CHECK(io.PumpAndStep(4u) && !io.HasComboMatch(kChordTight));
+
+        // Release both, then same-step A↓@30ms B↓@36ms A↑@37ms (6ms <= 10ms): Chord fires ONCE, idle step = 0.
+        CHECK(io.FeedKey(KeyJ, false, false, 25000u) && io.FeedKey(KeyK, false, false, 26000u) && io.PumpAndStep(5u));
+        CHECK(io.FeedKey(KeyJ, true, false, 30000u));
+        CHECK(io.FeedKey(KeyK, true, false, 36000u));
+        CHECK(io.FeedKey(KeyJ, false, false, 37000u));
+        CHECK(io.PumpAndStep(6u));
+        CHECK(io.HasComboMatch(kChordTight) && io.LastComboMatches().Size() == 1u);
+        CHECK(!io.HasComboMatch(kSeqLow)); // Suppressed by consumeOnTrigger=true on high-priority chord!
+        CHECK(io.PumpAndStep(7u) && io.LastComboMatches().IsEmpty());
+
+        io.Shutdown();
+    }
+
+    // 2. Scenario (c4): consumeOnTrigger=true vs false suppresses/preserves low-priority combos & ActionInputBuffer.
+    for (int consumeHigh = 0; consumeHigh < 2; ++consumeHigh) {
+        InputSystem2D io;
+        InputSystemConfig cfg{};
+        cfg.allocator = heap.Context();
+        cfg.customActions = {actions, 3u};
+        cfg.customBindings = {bindings, 3u};
+        cfg.mappingPolicy = InputMappingPolicy::ExplicitRequired;
+        cfg.stepDurationNs = 16666667ULL;
+        CHECK(io.Initialize(cfg));
+
+        ComboPattern lowSeq{};
+        lowSeq.comboId = kSeqLow;
+        lowSeq.kind = ComboKind::Sequence;
+        lowSeq.stepCount = 2u;
+        lowSeq.steps[0] = kActionPrimary;
+        lowSeq.steps[1] = kActionSecondary;
+        lowSeq.maxStepGapNs = 50u * kMs;
+        lowSeq.maxTotalWindowNs = 100u * kMs;
+        lowSeq.consumeOnTrigger = false;
+        lowSeq.priority = 5;
+        CHECK(io.RegisterComboPattern(lowSeq));
+
+        ComboPattern lowChord{};
+        lowChord.comboId = kChordLow;
+        lowChord.kind = ComboKind::Chord;
+        lowChord.stepCount = 2u;
+        lowChord.steps[0] = kActionPrimary;
+        lowChord.steps[1] = kActionSecondary;
+        lowChord.maxStepGapNs = 50u * kMs;
+        lowChord.consumeOnTrigger = false;
+        lowChord.priority = 10;
+        CHECK(io.RegisterComboPattern(lowChord));
+
+        ComboPattern highChord = lowChord;
+        highChord.comboId = kChordHigh;
+        highChord.consumeOnTrigger = (consumeHigh != 0);
+        highChord.priority = 30;
+        CHECK(io.RegisterComboPattern(highChord));
+
+        CHECK(io.FeedKey(KeyJ, true, false, 1000u));
+        CHECK(io.FeedKey(KeyK, true, false, 2000u));
+        CHECK(io.PumpAndStep(1u));
+        if (consumeHigh) {
+            CHECK(io.LastComboMatches().Size() == 1u && io.LastComboMatches()[0].comboId == kChordHigh);
+            CHECK(!io.HasComboMatch(kChordLow) && !io.HasComboMatch(kSeqLow));
+            CHECK(!io.HasBufferedAction(kActionPrimary) && !io.HasBufferedAction(kActionSecondary));
+            CHECK(!io.ConsumeBuffered(kActionPrimary) && !io.ConsumeBuffered(kActionSecondary));
+            CHECK(io.LastConsumedComboActions().Size() == 2u);
+        } else {
+            CHECK(io.LastComboMatches().Size() == 3u && io.LastComboMatches()[0].comboId == kChordHigh &&
+                  io.LastComboMatches()[1].comboId == kChordLow && io.LastComboMatches()[2].comboId == kSeqLow);
+            CHECK(io.HasBufferedAction(kActionPrimary) && io.HasBufferedAction(kActionSecondary));
+            CHECK(io.ConsumeBuffered(kActionPrimary) && io.ConsumeBuffered(kActionSecondary));
+            CHECK(io.LastConsumedComboActions().IsEmpty());
+        }
+        io.Shutdown();
+    }
+
+    // 3. Scenarios (d1, d3, e1): transactional rollback/retry for Chord & Sequence (including candidate probe),
+    //    DiscardCandidate rollback, and complete OnFocusLost clearing + immediate recovery without KeyUp.
+    {
+        InputSystem2D io;
+        InputSystemConfig cfg{};
+        cfg.allocator = heap.Context();
+        cfg.customActions = {actions, 3u};
+        cfg.customBindings = {bindings, 3u};
+        cfg.mappingPolicy = InputMappingPolicy::ExplicitRequired;
+        cfg.stepDurationNs = 16666667ULL;
+        CHECK(io.Initialize(cfg));
+
+        ComboPattern chord{};
+        chord.comboId = kChordHigh;
+        chord.kind = ComboKind::Chord;
+        chord.stepCount = 2u;
+        chord.steps[0] = kActionPrimary;
+        chord.steps[1] = kActionSecondary;
+        chord.maxStepGapNs = 50u * kMs;
+        chord.consumeOnTrigger = true;
+        chord.priority = 30;
+        CHECK(io.RegisterComboPattern(chord));
+
+        ComboPattern seq{};
+        seq.comboId = kSeqLow;
+        seq.kind = ComboKind::Sequence;
+        seq.stepCount = 2u;
+        seq.steps[0] = kActionPrimary;
+        seq.steps[1] = kActionJump;
+        seq.maxStepGapNs = 200u * kMs;
+        seq.maxTotalWindowNs = 400u * kMs;
+        seq.consumeOnTrigger = true;
+        seq.priority = 10;
+        CHECK(io.RegisterComboPattern(seq));
+
+        // Chord A↓ B↓ A↑ with rollback + retry -> triggers ONCE with triggerSequence=1, idle step = 0.
+        CHECK(io.FeedKey(KeyJ, true, false, 1000u));
+        CHECK(io.FeedKey(KeyK, true, false, 2000u));
+        CHECK(io.FeedKey(KeyJ, false, false, 3000u));
+        auto c1 = io.BeginStep(1u);
+        CHECK(c1);
+        // Simulate candidate-phase direct matcher evaluation before rollback!
+        ComboMatch probe[4]{};
+        CHECK(io.ComboMatcher().EvaluateFrame(*c1.Value(), 16666667ULL, {probe, 4}) == 1u &&
+              probe[0].triggerSequence == 1u);
+        CHECK(io.RollbackStep(1u));
+        CHECK(io.LastComboMatches().IsEmpty());
+        CHECK(io.BeginStep(1u) && io.CommitStep(1u));
+        CHECK(io.LastComboMatches().Size() == 1u && io.LastComboMatches()[0].comboId == kChordHigh &&
+              io.LastComboMatches()[0].triggerSequence == 1u);
+        CHECK(io.PumpAndStep(2u) && io.LastComboMatches().IsEmpty());
+
+        // FocusLost while holding Primary (advances seq Primary->Jump) clears stuck key, buffer, & combo state.
+        CHECK(io.FeedKey(KeyK, false, false, 5000u) && io.PumpAndStep(3u));
+        CHECK(io.FeedKey(KeyJ, true, false, 6000u) && io.PumpAndStep(4u));
+        CHECK(io.IsKeyCurrentlyHeld(KeyJ) && io.HasBufferedAction(kActionPrimary));
+        CHECK(io.OnFocusLost(7000u));
+        CHECK(!io.IsKeyCurrentlyHeld(KeyJ) && !io.HasBufferedAction(kActionPrimary) &&
+              !io.ConsumeBuffered(kActionPrimary) && io.LastComboMatches().IsEmpty());
+        auto f5 = io.PumpAndStep(5u);
+        CHECK(f5 && f5.Value()->FocusLost() && f5.Value()->Edges().Size() == 1u &&
+              f5.Value()->Edges()[0].kind == EdgeKind::Cancel);
+        // Pressing Jump alone after focus loss must NOT complete stale Primary->Jump sequence!
+        CHECK(io.FeedKey(KeySpace, true, false, 8000u) && io.PumpAndStep(6u));
+        CHECK(!io.HasComboMatch(kSeqLow));
+        CHECK(io.ConsumeBufferedAction(kActionJump));
+        // Pressing Primary directly (without prior KeyUp!) + Jump triggers fresh sequence cleanly!
+        CHECK(io.FeedKey(KeySpace, false, false, 9000u) && io.PumpAndStep(7u));
+        CHECK(io.FeedKey(KeyJ, true, false, 10000u) && io.PumpAndStep(8u));
+        CHECK(io.FeedKey(KeySpace, true, false, 11000u) && io.PumpAndStep(9u));
+        CHECK(io.HasComboMatch(kSeqLow) && !io.HasBufferedAction(kActionJump));
+
+        io.Shutdown();
+    }
+
+    return true;
+}
+
 } // namespace wave10_input
 } // namespace
 
@@ -1790,7 +2011,8 @@ int main() {
         !wave10_input::NamedProfileSwitching(heap) ||
         !wave10_input::InputBufferOneShotAndWorldSwitchClearing(heap) ||
         !wave10_input::ComboChordMatchingAndModalClearing(heap) ||
-        !wave10_input::AnalogStickShapingAndSnapshotRouting(heap) || heap.ActiveCount() != 0u ||
+        !wave10_input::AnalogStickShapingAndSnapshotRouting(heap) ||
+        !wave10_input::Core02ComboConsumptionRollbackAndFocusLost(heap) || heap.ActiveCount() != 0u ||
         heap.ActiveBytes() != 0u || heap.InvalidDeallocationCount() != 0u) {
         printf("heap blocks=%zu bytes=%zu invalid=%zu\n", static_cast<size_t>(heap.ActiveCount()),
                static_cast<size_t>(heap.ActiveBytes()), static_cast<size_t>(heap.InvalidDeallocationCount()));

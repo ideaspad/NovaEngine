@@ -986,7 +986,7 @@ void InputSystem2D::ClearComboPatterns() noexcept {
 }
 
 void InputSystem2D::ResetComboState() noexcept {
-    m_comboMatcher.ResetState();
+    m_comboMatcher.OnFocusLost();
     m_lastComboMatchCount = 0u;
 }
 
@@ -1123,6 +1123,7 @@ Result<const input::ActionFrame*> InputSystem2D::BeginStep(uint64_t simTick) noe
             m_actionBufferSnapshot = m_actionBuffer;
             m_hasActionBufferSnapshot = true;
         }
+        (void)m_comboMatcher.BeginStepTransaction(simTick);
     }
     return begun;
 }
@@ -1150,11 +1151,26 @@ Result<const input::ActionFrame*> InputSystem2D::CommitStep(uint64_t simTick) no
             ClearInputBuffer();
             ResetComboState();
         } else {
-            (void)m_actionBuffer.RecordFromFrame(*m_lastFrame, m_lastCommittedTimestampNs);
+            // Evaluate combos FIRST so consumeOnTrigger=true suppresses lower-priority
+            // router buffer & ActionInputBuffer consumers for consumed step edges.
             m_lastComboMatchCount = m_comboMatcher.EvaluateFrame(
                 *m_lastFrame, m_lastCommittedTimestampNs,
                 Span<input::ComboMatch>(m_lastComboMatches, input::kMaxComboMatchesPerStep));
+            (void)m_comboMatcher.CommitStepTransaction(simTick);
+            const Span<const input::ActionId> consumed = m_comboMatcher.LastConsumedActions();
+            for (size_t i = 0u; i < consumed.Size(); ++i) {
+                (void)m_router.ConsumeBuffered(consumed[i]);
+            }
+            const Span<const input::Edge> edges = m_lastFrame->Edges();
+            for (size_t i = 0u; i < edges.Size(); ++i) {
+                if (edges[i].kind == input::EdgeKind::Press &&
+                    !m_comboMatcher.WasEdgeConsumed(static_cast<uint32_t>(i))) {
+                    (void)m_actionBuffer.RecordPress(edges[i].action, m_lastCommittedTimestampNs, m_lastCommittedTick);
+                }
+            }
         }
+    } else {
+        (void)m_comboMatcher.CommitStepTransaction(simTick);
     }
     return committed;
 }
@@ -1168,8 +1184,11 @@ Result<void> InputSystem2D::RollbackStep(uint64_t simTick) noexcept {
     Result<void> res = m_router.RollbackStep(simTick);
     if (res.IsErr()) {
         RecordError(res.GetError());
-    } else if (m_hasActionBufferSnapshot) {
-        m_actionBuffer = m_actionBufferSnapshot;
+    } else {
+        if (m_hasActionBufferSnapshot) {
+            m_actionBuffer = m_actionBufferSnapshot;
+        }
+        (void)m_comboMatcher.RollbackStepTransaction(simTick);
     }
     return res;
 }
@@ -1187,6 +1206,7 @@ Result<void> InputSystem2D::DiscardCandidate() noexcept {
             m_actionBuffer = m_actionBufferSnapshot;
             m_hasActionBufferSnapshot = false;
         }
+        m_comboMatcher.DiscardStepTransaction();
     }
     if (res.IsErr()) {
         RecordError(res.GetError());

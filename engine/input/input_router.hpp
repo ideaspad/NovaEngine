@@ -22,7 +22,25 @@ struct Edge {
     ActionId action = 0;
     uint64_t sequence = 0;
     EdgeKind kind{};
+    uint8_t timestampNsTop8 = 0;
+    uint16_t timestampNsMid16 = 0;
+    uint32_t timestampNsLo32 = 0;
     bool operator==(const Edge&) const = default;
+
+    [[nodiscard]] constexpr bool HasTimestamp() const noexcept {
+        return (timestampNsTop8 & 0x80u) != 0u;
+    }
+    [[nodiscard]] constexpr uint64_t TimestampNs() const noexcept {
+        return (static_cast<uint64_t>(timestampNsTop8 & 0x7Fu) << 48u) |
+               (static_cast<uint64_t>(timestampNsMid16) << 32u) | static_cast<uint64_t>(timestampNsLo32);
+    }
+    constexpr void SetTimestampNs(uint64_t ns) noexcept {
+        constexpr uint64_t kMax55 = (UINT64_C(1) << 55u) - 1u;
+        const uint64_t clamped = ns > kMax55 ? kMax55 : ns;
+        timestampNsTop8 = static_cast<uint8_t>(0x80u | ((clamped >> 48u) & 0x7Fu));
+        timestampNsMid16 = static_cast<uint16_t>((clamped >> 32u) & 0xFFFFu);
+        timestampNsLo32 = static_cast<uint32_t>(clamped & 0xFFFFFFFFu);
+    }
 };
 // Pure value-type candidate UI business command staged without linking RmlUi or engine/ui.
 struct UiCommandRecord {
@@ -160,6 +178,9 @@ public:
     uint64_t HoverTarget() const noexcept {
         return m_hoverTarget;
     }
+    bool FocusLost() const noexcept {
+        return m_focusLost;
+    }
     const ActionSnapshot* Find(ActionId id) const;
 
 private:
@@ -175,6 +196,7 @@ private:
     uint64_t m_hoverTarget = 0;
     uint8_t m_modifiers = kModNone;
     bool m_hasHover = false;
+    bool m_focusLost = false;
     ActionSnapshot m_actions[kMaxActions]{};
     TouchPoint m_touches[kMaxTouchPoints]{};
     Array<Edge> m_edges;
@@ -210,6 +232,8 @@ struct InputContext {
     ContextGroupId contextGroup = kGlobalContextGroup;
 };
 class InputRouter;
+class InputSequenceMatcher;
+struct ComboMatch;
 struct TokenOwner {
     InputRouter* router = nullptr;
 };
@@ -298,6 +322,14 @@ public:
     [[nodiscard]] const ActionFrame* CandidateFrame() const;
     [[nodiscard]] const ActionFrame* PublishedFrame() const;
     [[nodiscard]] StepPhase Phase() const;
+    // Direct transactional binding to an InputSequenceMatcher so BeginStep / CommitStep /
+    // RollbackStep / DiscardCandidate / OnFocusLost / OnHostSuspend / EnterWorld stay in lockstep.
+    [[nodiscard]] Result<void> BindSequenceMatcher(InputSequenceMatcher* matcher);
+    [[nodiscard]] InputSequenceMatcher* BoundSequenceMatcher() const noexcept;
+    // Evaluates a sequence matcher against the open candidate frame and consumes router buffers
+    // for any actions consumed by higher-priority consumeOnTrigger matches.
+    [[nodiscard]] Result<uint32_t> EvaluateCandidateCombos(InputSequenceMatcher& matcher, uint64_t timestampNs,
+                                                           Span<ComboMatch> outMatches);
     [[nodiscard]] Result<void> BeginRebind(BindingId id, uint32_t escapeCode = 27, uint32_t timeoutTicks = 300);
     // Transactional runtime action rebinding without corrupting active held-key edges.
     [[nodiscard]] Result<void> BeginRebind();
@@ -325,6 +357,8 @@ public:
     uint64_t Tick() const;
 
 private:
+    friend class InputSequenceMatcher;
+    void DetachSequenceMatcher(InputSequenceMatcher* matcher) noexcept;
     Unique<RouterState> m_state;
     Shared<TokenOwner> m_owner;
 };
@@ -438,11 +472,52 @@ public:
     static constexpr uint32_t kMaxPatterns = kMaxComboPatterns;
     static constexpr uint32_t kMaxSteps = kMaxComboSteps;
     static constexpr uint32_t kMaxMatches = kMaxComboMatchesPerStep;
+    static constexpr uint32_t kMaxConsumedEdges = 64u;
+
+    struct StateSnapshot {
+        struct SlotState {
+            ComboId comboId = 0;
+            uint64_t timesNs[kMaxComboSteps]{};
+            uint64_t modSatisfiedNs = 0;
+            uint32_t progress = 0;
+            bool active = false;
+            bool chordActive = false;
+            bool prevModsSatisfied = false;
+        };
+        SlotState slots[kMaxPatterns]{};
+        uint64_t triggerSequence = 0;
+        uint64_t lastStepEndNs = 0;
+        ActionId lastConsumedActions[kMaxComboMatchesPerStep * 2u]{};
+        uint16_t lastConsumedEdgeIndices[kMaxConsumedEdges]{};
+        uint8_t lastConsumedActionCount = 0;
+        uint8_t lastConsumedEdgeCount = 0;
+        bool valid = false;
+    };
 
     InputSequenceMatcher() noexcept = default;
+    ~InputSequenceMatcher() noexcept;
+    InputSequenceMatcher(const InputSequenceMatcher& other) noexcept;
+    InputSequenceMatcher& operator=(const InputSequenceMatcher& other) noexcept;
+    InputSequenceMatcher(InputSequenceMatcher&& other) noexcept;
+    InputSequenceMatcher& operator=(InputSequenceMatcher&& other) noexcept;
 
     void Clear() noexcept;
     void ResetState() noexcept;
+    void OnFocusLost() noexcept;
+
+    [[nodiscard]] StateSnapshot CaptureState() const noexcept;
+    [[nodiscard]] bool RestoreState(const StateSnapshot& snapshot) noexcept;
+
+    [[nodiscard]] Result<void> BeginStepTransaction(uint64_t simTick) noexcept;
+    [[nodiscard]] Result<void> CommitStepTransaction(uint64_t simTick) noexcept;
+    [[nodiscard]] Result<void> RollbackStepTransaction(uint64_t simTick) noexcept;
+    void DiscardStepTransaction() noexcept;
+    [[nodiscard]] bool HasOpenStepTransaction() const noexcept {
+        return m_txActive;
+    }
+    [[nodiscard]] uint64_t OpenStepTransactionTick() const noexcept {
+        return m_txTick;
+    }
 
     [[nodiscard]] Result<void> RegisterPattern(const ComboPattern& pattern) noexcept;
     [[nodiscard]] bool UnregisterPattern(ComboId comboId) noexcept;
@@ -456,21 +531,43 @@ public:
     [[nodiscard]] uint32_t RecordActionPress(ActionId actionId, uint8_t activeModifiers, uint64_t timestampNs,
                                              uint64_t tick, Span<ComboMatch> outMatches) noexcept;
 
+    [[nodiscard]] Span<const ActionId> LastConsumedActions() const noexcept {
+        return {m_lastConsumedActions, m_lastConsumedActionCount};
+    }
+    [[nodiscard]] bool WasActionConsumed(ActionId actionId) const noexcept;
+    [[nodiscard]] bool WasEdgeConsumed(uint32_t edgeIndex) const noexcept;
+
 private:
+    friend class InputRouter;
+    friend struct RouterState;
+
     struct PatternSlot {
         ComboPattern pattern{};
-        bool active = false;
-        // Sequence runtime state
+        // Shared per-step/per-member press timestamps (Sequence uses step times; Chord uses member press times).
+        uint64_t timesNs[kMaxComboSteps]{};
+        uint64_t modSatisfiedNs = 0;
         uint32_t progress = 0;
-        uint64_t stepTimesNs[kMaxComboSteps]{};
-        // Chord runtime state
+        bool active = false;
         bool chordActive = false;
         bool prevModsSatisfied = false;
-        uint64_t modSatisfiedNs = 0;
-        uint64_t memberPressNs[kMaxComboSteps]{};
     };
+
+    void CopyStateFrom(const InputSequenceMatcher& other) noexcept;
+    uint32_t BuildPriorityOrder(uint32_t (&outOrder)[kMaxPatterns]) const noexcept;
+    void RecordConsumedAction(ActionId actionId) noexcept;
+    void RecordConsumedEdge(uint32_t edgeIndex) noexcept;
 
     PatternSlot m_slots[kMaxPatterns]{};
     uint64_t m_triggerSequence = 0;
+    uint64_t m_lastStepEndNs = 0;
+    ActionId m_lastConsumedActions[kMaxComboMatchesPerStep * 2u]{};
+    uint16_t m_lastConsumedEdgeIndices[kMaxConsumedEdges]{};
+    uint8_t m_lastConsumedActionCount = 0;
+    uint8_t m_lastConsumedEdgeCount = 0;
+    StateSnapshot m_txSnapshot{};
+    uint64_t m_txTick = 0;
+    bool m_txActive = false;
+    bool m_txPendingRetry = false;
+    InputRouter* m_boundRouter = nullptr;
 };
 } // namespace nova::input

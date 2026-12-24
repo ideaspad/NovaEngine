@@ -166,6 +166,9 @@ public:
         return {m_lastComboMatches, m_lastComboMatchCount};
     }
     [[nodiscard]] bool HasComboMatch(input::ComboId comboId) const noexcept;
+    [[nodiscard]] Span<const input::ActionId> LastConsumedComboActions() const noexcept {
+        return m_comboMatcher.LastConsumedActions();
+    }
     [[nodiscard]] const input::InputSequenceMatcher& ComboMatcher() const noexcept { return m_comboMatcher; }
     [[nodiscard]] input::InputSequenceMatcher& ComboMatcher() noexcept { return m_comboMatcher; }
 
