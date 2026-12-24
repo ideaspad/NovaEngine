@@ -131,9 +131,10 @@ def wrap_nbl1(body: bytes) -> bytes:
 
 def unwrap_nbl1(payload: bytes, *, guid_hex: str = "") -> bytes:
     """Strip and validate a single NBL1 prefix, requiring non-empty body."""
-    if len(payload) <= 4 or payload[:4] != NBL1_MAGIC:
-        raise CookError("invalid_nbl1_envelope", guid=guid_hex, size=len(payload))
-    return payload[4:]
+    if not isinstance(payload, (bytes, bytearray, memoryview)) or len(payload) <= 4 or bytes(payload[:4]) != NBL1_MAGIC:
+        raise CookError("invalid_nbl1_envelope", guid=guid_hex,
+                        size=len(payload) if isinstance(payload, (bytes, bytearray, memoryview)) else -1)
+    return bytes(payload[4:])
 
 
 @dataclass(frozen=True)
@@ -302,7 +303,8 @@ def compute_closure_digests(
         h.update(U32_STRUCT.pack(len(rec.dependencies)))
         for dep_idx in rec.dependencies:
             dep_digest = digests_by_idx[dep_idx]
-            assert dep_digest is not None
+            if dep_digest is None:
+                raise CookError("invalid_topo_order", index=idx, dependency=dep_idx)
             h.update(dep_digest)
         digests_by_idx[idx] = h.digest()
     return {records[i].key: digests_by_idx[i] for i in range(len(records)) if digests_by_idx[i] is not None}
@@ -346,12 +348,19 @@ def encode_catalog(
         if key in seen_keys:
             raise CookError("duplicate_catalog_key", guid=f"{g:016x}", variant=v)
         seen_keys.add(key)
+        if not isinstance(entry.payload, (bytes, bytearray, memoryview)):
+            raise CookError("invalid_payload", guid=f"{g:016x}")
         payload = bytes(entry.payload)
         if not 1 <= len(payload) <= MAX_PAYLOAD_BYTES:
             raise CookError("payload_size", guid=f"{g:016x}", size=len(payload), limit=MAX_PAYLOAD_BYTES)
         if k in NBL1_KINDS:
             unwrap_nbl1(payload, guid_hex=f"{g:016x}")
-        deps = tuple((parse_guid_u64(dg), _validate_u32(dv, "depVariant")) for dg, dv in entry.dependencies)
+        parsed_deps: list[tuple[int, int]] = []
+        for dep in entry.dependencies:
+            if not isinstance(dep, (tuple, list)) or len(dep) != 2:
+                raise CookError("invalid_dependency", guid=f"{g:016x}")
+            parsed_deps.append((parse_guid_u64(dep[0]), _validate_u32(dep[1], "depVariant")))
+        deps = tuple(parsed_deps)
         validated.append(CatalogInput(g, v, k, bv, cv, payload, deps))
 
     # Strict ascending order by (guid, variant).
@@ -396,6 +405,8 @@ def encode_catalog(
     # Roots: strictly ascending unique indices, all records reachable from roots.
     root_set: set[int] = set()
     for rk in root_keys:
+        if not isinstance(rk, (tuple, list)) or len(rk) != 2:
+            raise CookError("invalid_roots", reason="root key must be a (guid, variant) pair")
         rk_norm = (parse_guid_u64(rk[0]), _validate_u32(rk[1], "rootVariant"))
         if rk_norm not in key_to_idx:
             raise CookError("unknown_root", guid=f"{rk_norm[0]:016x}", variant=rk_norm[1])
@@ -499,6 +510,8 @@ def decode_and_validate_catalog(
     Order: header length -> version/flags -> counts -> total length -> records ->
     cross-table indices -> DAG & reachability -> payload hashes & NBL1 envelope -> closure digests.
     """
+    if not isinstance(catalog_bytes, (bytes, bytearray, memoryview)) or not isinstance(payload_blob, (bytes, bytearray, memoryview)):
+        raise CookError("invalid_catalog_buffer")
     if len(catalog_bytes) < HEADER_STRUCT.size:
         raise CookError("catalog_truncated_header", size=len(catalog_bytes))
     if len(catalog_bytes) > MAX_CATALOG_BYTES:

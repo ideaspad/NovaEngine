@@ -3,6 +3,7 @@ from dataclasses import dataclass
 import hashlib
 import os
 from pathlib import Path
+import shutil
 import tempfile
 
 from .atlas import atlas, texture
@@ -50,6 +51,41 @@ def _utf8_text(asset, code):
     return raw
 
 
+def _validate_raw_path(value):
+    raw = os.fspath(value)
+    if not isinstance(raw, str) or not raw or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise CookError("invalid_path", path=repr(value))
+    return Path(raw)
+
+
+def _validate_relative_path(name):
+    if (not isinstance(name, str) or not name or "\\" in name
+            or name.startswith("/") or any(ord(ch) < 32 or ord(ch) == 127 for ch in name)):
+        raise CookError("invalid_path", path=str(name))
+    parts = name.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise CookError("invalid_path", path=name)
+    # Reject Windows drive-letter prefix (e.g. "C:foo").
+    if ":" in parts[0]:
+        raise CookError("invalid_path", path=name)
+    return parts
+
+
+def _validate_source_asset_path(source_root, name):
+    parts = _validate_relative_path(name)
+    cur = source_root
+    for part in parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise CookError("invalid_path", path=name)
+    meta = cur.with_name(cur.name + ".meta")
+    if meta.is_symlink():
+        raise CookError("invalid_path", path=name)
+    resolved = cur.resolve()
+    if not resolved.is_relative_to(source_root) or resolved.relative_to(source_root).as_posix() != name:
+        raise CookError("invalid_path", path=name)
+
+
 def _build(asset, assets, outputs, check_size):
     if asset.kind == "Texture":
         return texture(asset)
@@ -71,15 +107,20 @@ def _build(asset, assets, outputs, check_size):
         if not asset.data:
             raise CookError("empty_blob", path=asset.name)
         return asset.data
+    if asset.kind not in KIND_FORMATS:
+        raise CookError("unsupported_kind", path=asset.name, type=asset.kind)
     return canonical(document(asset.data, asset.name))
 
 
 def tree_hash(directory):
     """SHA-256 over ordered relative names, lengths and bytes, excluding timestamps."""
+    root = Path(directory)
     h = hashlib.sha256()
-    for path in sorted(directory.rglob("*")):
+    for path in sorted(root.rglob("*"), key=lambda p: p.relative_to(root).as_posix()):
+        if path.is_symlink():
+            raise CookError("invalid_path", path=path.relative_to(root).as_posix())
         if path.is_file():
-            h.update(path.relative_to(directory).as_posix().encode("utf-8") + b"\0")
+            h.update(path.relative_to(root).as_posix().encode("utf-8") + b"\0")
             h.update(path.stat().st_size.to_bytes(8, "little"))
             with path.open("rb") as stream:
                 while block := stream.read(65536):
@@ -88,13 +129,17 @@ def tree_hash(directory):
 
 
 def cook(source, output, cache, profile, *, version=VERSION, fail_last=False, clean=False):
-    source, output, cache = (Path(p).resolve() for p in (source, output, cache))
-    if profile not in TARGETS or not version:
+    source, output, cache = (_validate_raw_path(p).resolve() for p in (source, output, cache))
+    if profile not in TARGETS or type(version) is not str or not version:
         raise CookError("bad_target", profile=profile)
+    if not source.is_dir():
+        raise CookError("invalid_path", path=str(source))
     if any(a.is_relative_to(b) or b.is_relative_to(a)
            for a, b in ((source, output), (source, cache), (cache, output))):
         raise CookError("overlapping_directories")
     assets = scan(source)
+    for asset in assets.values():
+        _validate_source_asset_path(source, asset.name)
     order = plan(assets)
     output.mkdir(parents=True, exist_ok=True)
     keys, outputs = {}, {}
@@ -123,11 +168,16 @@ def cook(source, output, cache, profile, *, version=VERSION, fail_last=False, cl
             keys[identity] = key
             path = cache / (key + ".cache")
             cached = b""
-            if not clean and path.is_file():
-                with path.open("rb") as stream:
-                    size = os.fstat(stream.fileno()).st_size
-                    if size <= MAX_FILE_BYTES + 32:
-                        cached = stream.read(size + 1)
+            if not clean and path.is_file() and not path.is_symlink():
+                try:
+                    with path.open("rb") as stream:
+                        size = os.fstat(stream.fileno()).st_size
+                        if 32 < size <= MAX_FILE_BYTES + 32:
+                            raw = stream.read(size + 1)
+                            if len(raw) == size:
+                                cached = raw
+                except OSError:
+                    cached = b""
             hit = len(cached) > 32 and hashlib.sha256(key.encode() + cached[32:]).digest() == cached[:32]
             if hit:
                 data = cached[32:]
@@ -157,12 +207,26 @@ def cook(source, output, cache, profile, *, version=VERSION, fail_last=False, cl
         encoded = canonical(manifest) + b"\n"
         if len(encoded) > MAX_MANIFEST_BYTES:
             raise CookError("manifest_budget", limit=MAX_MANIFEST_BYTES)
-        final = output / "versions" / tree
-        final.parent.mkdir(exist_ok=True)
-        if final.exists():
-            if tree_hash(final) != tree:
+        versions_dir = output / "versions"
+        if versions_dir.is_symlink():
+            raise CookError("corrupt_version", tree=tree)
+        versions_dir.mkdir(exist_ok=True)
+        final = versions_dir / tree
+        created_final = False
+        if final.exists() or final.is_symlink():
+            if final.is_symlink() or not final.is_dir() or tree_hash(final) != tree:
                 raise CookError("corrupt_version", tree=tree)
         else:
-            os.replace(staging, final)
-        atomic_write(output / "cooked_manifest.json", encoded)
+            try:
+                os.replace(staging, final)
+                created_final = True
+            except OSError:
+                if final.is_symlink() or not final.is_dir() or tree_hash(final) != tree:
+                    raise
+        try:
+            atomic_write(output / "cooked_manifest.json", encoded)
+        except BaseException:
+            if created_final:
+                shutil.rmtree(final, ignore_errors=True)
+            raise
     return Report(manifest, tuple(rebuilt), tuple(hits))

@@ -86,10 +86,16 @@ def _parse_field_id(key: str, **ctx) -> int:
 def _clean_f32(v: Any, field: str, **ctx) -> float:
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         raise CookError("invalid_float", field=field, value=v, **ctx)
-    f = float(v)
+    try:
+        f = float(v)
+    except OverflowError as exc:
+        raise CookError("non_finite_float", field=field, value=v, **ctx) from exc
     if not math.isfinite(f):
         raise CookError("non_finite_float", field=field, value=v, **ctx)
-    f32 = struct.unpack("<f", struct.pack("<f", f))[0]
+    try:
+        f32 = struct.unpack("<f", struct.pack("<f", f))[0]
+    except OverflowError as exc:
+        raise CookError("non_finite_float", field=field, value=v, **ctx) from exc
     if not math.isfinite(f32):
         raise CookError("non_finite_float", field=field, value=v, **ctx)
     return 0.0 if f32 == 0.0 else f32
@@ -98,7 +104,10 @@ def _clean_f32(v: Any, field: str, **ctx) -> float:
 def _clean_f64(v: Any, field: str, **ctx) -> float:
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         raise CookError("invalid_float", field=field, value=v, **ctx)
-    f = float(v)
+    try:
+        f = float(v)
+    except OverflowError as exc:
+        raise CookError("non_finite_float", field=field, value=v, **ctx) from exc
     if not math.isfinite(f):
         raise CookError("non_finite_float", field=field, value=v, **ctx)
     return 0.0 if f == 0.0 else f
@@ -139,7 +148,7 @@ def _parse_typed_value(raw: Any, site_prefix: tuple[tuple[int, int], ...], **ctx
             if "node" not in raw or (set(raw) - {"sites", "node", "component"}):
                 raise CookError("invalid_ref_field", value=raw, **ctx)
             raw_sites = raw.get("sites", [])
-            if not isinstance(raw_sites, list):
+            if not isinstance(raw_sites, list) or len(raw_sites) > MAX_SITE_CHAIN_LEN:
                 raise CookError("invalid_ref_sites", **ctx)
             rel_sites = tuple(parse_uuid128(s, field="sites", **ctx) for s in raw_sites)
             target_node = parse_uuid128(raw["node"], field="node", **ctx)
@@ -228,23 +237,35 @@ def _expand_prefab_doc(
     asset_guid: int,
     docs_by_guid: dict[int, dict],
     active_stack: list[int],
+    *,
+    base_depth: int = 0,
+    include_depth: int = 0,
+    memo: dict[int, tuple[dict[tuple[tuple[tuple[int, int], ...], tuple[int, int]], _ExpandedNode], set[tuple[int, int]]]] | None = None,
 ) -> tuple[dict[tuple[tuple[tuple[int, int], ...], tuple[int, int]], _ExpandedNode], set[tuple[int, int]]]:
     """Recursively expand a PrefabTree document, returning (nodes_by_full_key, prefab_asset_deps)."""
     if asset_guid in active_stack:
         cycle = [format_guid(g) for g in active_stack[active_stack.index(asset_guid):]] + [format_guid(asset_guid)]
         raise CookError("prefab_cycle", guids=cycle, chain=" -> ".join(cycle))
+    ctx = {"asset": format_guid(asset_guid)}
+    if include_depth > MAX_SITE_CHAIN_LEN:
+        raise CookError("site_chain_limit", depth=include_depth, limit=MAX_SITE_CHAIN_LEN, **ctx)
+    if base_depth > MAX_PREFAB_DEPTH:
+        raise CookError("prefab_depth_limit", depth=base_depth, limit=MAX_PREFAB_DEPTH, **ctx)
+    if memo is not None and asset_guid in memo:
+        return memo[asset_guid]
     if asset_guid not in docs_by_guid:
         raise CookError("missing_prefab_dependency", guid=format_guid(asset_guid))
 
     doc = docs_by_guid[asset_guid]
-    ctx = {"asset": format_guid(asset_guid)}
+    if not isinstance(doc, dict):
+        raise CookError("prefab_invalid_document", **ctx)
     allowed_top = {"asset", "schema", "base", "nodes", "includes", "overrides"}
     if set(doc) - allowed_top:
         raise CookError("prefab_unknown_fields", fields=sorted(set(doc) - allowed_top), **ctx)
     declared_asset = parse_guid_u64(doc.get("asset"))
     if declared_asset != asset_guid:
         raise CookError("prefab_guid_mismatch", declared=format_guid(declared_asset), **ctx)
-    if doc.get("schema") != 1:
+    if type(doc.get("schema")) is not int or doc.get("schema") != 1:
         raise CookError("prefab_unsupported_schema", schema=doc.get("schema"), **ctx)
 
     active_stack.append(asset_guid)
@@ -255,7 +276,14 @@ def _expand_prefab_doc(
         if "base" in doc and doc["base"] is not None:
             base_guid = parse_guid_u64(doc["base"])
             direct_prefab_deps.add((base_guid, 0))
-            base_nodes, _ = _expand_prefab_doc(base_guid, docs_by_guid, active_stack)
+            base_nodes, _ = _expand_prefab_doc(
+                base_guid,
+                docs_by_guid,
+                active_stack,
+                base_depth=base_depth + 1,
+                include_depth=include_depth,
+                memo=memo,
+            )
             # Deep-clone base nodes so base cache/expansion is never mutated.
             for k, bn in base_nodes.items():
                 cloned_comps = [
@@ -271,7 +299,7 @@ def _expand_prefab_doc(
         raw_nodes = doc.get("nodes", [])
         if not isinstance(raw_nodes, list):
             raise CookError("prefab_invalid_nodes", **ctx)
-        if not raw_nodes and "base" not in doc:
+        if not raw_nodes and doc.get("base") is None:
             raise CookError("prefab_empty_nodes", **ctx)
 
         allowed_node = {"id", "parent", "order", "matrix", "active", "visible", "components"}
@@ -308,15 +336,38 @@ def _expand_prefab_doc(
                 comps.append(comp)
             full_key = ((), nu)
             nodes[full_key] = _ExpandedNode((), nu, None, order, matrix, active, visible, comps)
+            if len(nodes) > MAX_PREFAB_NODES:
+                raise CookError("prefab_node_limit", limit=MAX_PREFAB_NODES, **ctx)
             pending_parents.append((full_key, parent_uuid))
 
         for full_key, p_uuid in pending_parents:
             if p_uuid is not None:
                 p_key = ((), p_uuid)
+                if p_key == full_key:
+                    raise CookError("prefab_hierarchy_cycle", node=format_uuid128(*full_key[1]), **ctx)
                 if p_key not in nodes:
                     raise CookError("missing_parent_node", node=format_uuid128(*full_key[1]),
                                     parent=format_uuid128(*p_uuid), **ctx)
                 nodes[full_key].parent_key = p_key
+
+        # Detect any cycle in the parent-pointer graph before expanding includes.
+        parent_state: dict[tuple, int] = {}
+        for k in nodes:
+            if k in parent_state:
+                continue
+            walk: list[tuple] = []
+            cur: tuple | None = k
+            while cur is not None:
+                st = parent_state.get(cur, 0)
+                if st == 1:
+                    raise CookError("prefab_hierarchy_cycle", node=format_uuid128(*cur[1]), **ctx)
+                if st == 2:
+                    break
+                parent_state[cur] = 1
+                walk.append(cur)
+                cur = nodes[cur].parent_key if cur in nodes else None
+            for w in walk:
+                parent_state[w] = 2
 
         # Process nested includes.
         raw_includes = doc.get("includes", [])
@@ -341,7 +392,14 @@ def _expand_prefab_doc(
                 raise CookError("invalid_include_order", site=format_uuid128(*site_uuid), order=order, **ctx)
             inc_guid = parse_guid_u64(inc.get("asset"))
             direct_prefab_deps.add((inc_guid, 0))
-            sub_nodes, _ = _expand_prefab_doc(inc_guid, docs_by_guid, active_stack)
+            sub_nodes, _ = _expand_prefab_doc(
+                inc_guid,
+                docs_by_guid,
+                active_stack,
+                base_depth=base_depth,
+                include_depth=include_depth + 1,
+                memo=memo,
+            )
 
             sub_roots = [k for k, sn in sub_nodes.items() if sn.parent_key is None]
             if len(sub_roots) != 1:
@@ -399,10 +457,16 @@ def _expand_prefab_doc(
         seen_struct_targets: set[tuple] = set()
 
         for ov_idx, op, ov in structural_ops:
-            sites = tuple(parse_uuid128(s, field="overrides.sites", **ctx) for s in ov.get("sites", []))
+            raw_sites = ov.get("sites", [])
+            if not isinstance(raw_sites, list) or len(raw_sites) > MAX_SITE_CHAIN_LEN:
+                raise CookError("invalid_override_sites", index=ov_idx, **ctx)
+            sites = tuple(parse_uuid128(s, field="overrides.sites", **ctx) for s in raw_sites)
             nu = parse_uuid128(ov.get("node"), field="overrides.node", **ctx)
             target_key = (sites, nu)
             if op == "remove_node":
+                if set(ov) - {"op", "sites", "node"}:
+                    raise CookError("invalid_override_keys", index=ov_idx,
+                                    fields=sorted(set(ov) - {"op", "sites", "node"}), **ctx)
                 t_id = ("remove_node", target_key)
                 if t_id in seen_struct_targets:
                     raise CookError("duplicate_override", index=ov_idx, op=op, **ctx)
@@ -424,6 +488,9 @@ def _expand_prefab_doc(
                 for rk in removed_nodes:
                     nodes.pop(rk, None)
             elif op == "remove_component":
+                if set(ov) - {"op", "sites", "node", "component"}:
+                    raise CookError("invalid_override_keys", index=ov_idx,
+                                    fields=sorted(set(ov) - {"op", "sites", "node", "component"}), **ctx)
                 c_key = parse_guid_u64(ov.get("component"))
                 t_id = ("remove_component", target_key, c_key)
                 if t_id in seen_struct_targets:
@@ -437,6 +504,9 @@ def _expand_prefab_doc(
                 if len(node_obj.components) == before:
                     raise CookError("override_missing_component", index=ov_idx, component=format_guid(c_key), **ctx)
             elif op == "add_component":
+                if set(ov) - {"op", "sites", "node", "component"}:
+                    raise CookError("invalid_override_keys", index=ov_idx,
+                                    fields=sorted(set(ov) - {"op", "sites", "node", "component"}), **ctx)
                 if target_key in removed_nodes or target_key not in nodes:
                     raise CookError("override_missing_node", index=ov_idx, node=format_uuid128(*nu), **ctx)
                 node_obj = nodes[target_key]
@@ -453,7 +523,7 @@ def _expand_prefab_doc(
         seen_field_targets: set[tuple] = set()
         for ov_idx, op, ov in field_ops:
             raw_sites = ov.get("sites", [])
-            if not isinstance(raw_sites, list):
+            if not isinstance(raw_sites, list) or len(raw_sites) > MAX_SITE_CHAIN_LEN:
                 raise CookError("invalid_override_sites", index=ov_idx, **ctx)
             sites = tuple(parse_uuid128(s, field="overrides.sites", **ctx) for s in raw_sites)
             nu = parse_uuid128(ov.get("node"), field="overrides.node", **ctx)
@@ -465,6 +535,10 @@ def _expand_prefab_doc(
             node_obj = nodes[target_key]
 
             if op == "set_node":
+                allowed_set_node = {"op", "sites", "node", "active", "visible", "matrix", "order"}
+                if set(ov) - allowed_set_node:
+                    raise CookError("invalid_override_keys", index=ov_idx,
+                                    fields=sorted(set(ov) - allowed_set_node), **ctx)
                 t_id = ("set_node", target_key)
                 if t_id in seen_field_targets:
                     raise CookError("duplicate_override", index=ov_idx, op=op, **ctx)
@@ -484,6 +558,9 @@ def _expand_prefab_doc(
                         raise CookError("invalid_override_value", index=ov_idx, field="order", **ctx)
                     node_obj.sibling_order = ov["order"]
             elif op == "set_enabled":
+                if set(ov) - {"op", "sites", "node", "component", "enabled"}:
+                    raise CookError("invalid_override_keys", index=ov_idx,
+                                    fields=sorted(set(ov) - {"op", "sites", "node", "component", "enabled"}), **ctx)
                 c_key = parse_guid_u64(ov.get("component"))
                 t_id = ("set_enabled", target_key, c_key)
                 if t_id in seen_field_targets:
@@ -534,7 +611,10 @@ def _expand_prefab_doc(
                     )
                 comp.fields[fid] = (new_vt, new_vv)
 
-        return nodes, direct_prefab_deps
+        result = (nodes, direct_prefab_deps)
+        if memo is not None:
+            memo[asset_guid] = result
+        return result
     finally:
         active_stack.pop()
 
@@ -557,8 +637,11 @@ def bake_prefab_tree(
 ) -> PrefabTreeBakeResult:
     """Expand and encode a PrefabTree (NPTR v1) binary body."""
     root_guid = parse_guid_u64(root_guid)
-    nodes_map, source_prefab_deps = _expand_prefab_doc(root_guid, docs_by_guid, [])
+    memo: dict[int, tuple[dict[tuple[tuple[tuple[int, int], ...], tuple[int, int]], _ExpandedNode], set[tuple[int, int]]]] = {}
+    nodes_map, source_prefab_deps = _expand_prefab_doc(root_guid, docs_by_guid, [], memo=memo)
     ctx = {"asset": format_guid(root_guid)}
+    if len(nodes_map) > MAX_PREFAB_NODES:
+        raise CookError("prefab_node_limit", limit=MAX_PREFAB_NODES, **ctx)
 
     roots = [k for k, n in nodes_map.items() if n.parent_key is None]
     if len(roots) != 1:
@@ -749,6 +832,8 @@ def bake_prefab_tree(
 
 def decode_and_validate_nptr(body: bytes) -> dict:
     """Strictly decode and validate an NPTR v1 PrefabTree body per components.md."""
+    if not isinstance(body, (bytes, bytearray, memoryview)):
+        raise CookError("nptr_invalid_buffer")
     if len(body) < NPTR_HEADER_SIZE:
         raise CookError("nptr_truncated_header", size=len(body))
     unpacked = HEADER_STRUCT.unpack_from(body, 0)
@@ -786,6 +871,16 @@ def decode_and_validate_nptr(body: bytes) -> dict:
 
     if node_cnt == 0:
         raise CookError("nptr_empty_nodes")
+    if node_cnt > MAX_PREFAB_NODES:
+        raise CookError("prefab_node_limit", count=node_cnt, limit=MAX_PREFAB_NODES)
+    if comp_cnt > MAX_PREFAB_COMPONENTS:
+        raise CookError("prefab_component_limit", count=comp_cnt, limit=MAX_PREFAB_COMPONENTS)
+    if field_cnt > MAX_PREFAB_FIELDS:
+        raise CookError("prefab_field_limit", count=field_cnt, limit=MAX_PREFAB_FIELDS)
+    if ref_cnt > MAX_PREFAB_REFS:
+        raise CookError("prefab_ref_limit", count=ref_cnt, limit=MAX_PREFAB_REFS)
+    if val_cnt > MAX_VALUE_BLOB_BYTES:
+        raise CookError("prefab_value_blob_limit", count=val_cnt, limit=MAX_VALUE_BLOB_BYTES)
 
     sites = []
     for i in range(site_cnt):
@@ -795,6 +890,8 @@ def decode_and_validate_nptr(body: bytes) -> dict:
         sites.append((hi, lo))
 
     nodes = []
+    node_depths: list[int] = []
+    seen_node_keys: set[tuple[tuple[tuple[int, int], ...], tuple[int, int]]] = set()
     root_count = 0
     consumed_sites = 0
     for i in range(node_cnt):
@@ -804,6 +901,8 @@ def decode_and_validate_nptr(body: bytes) -> dict:
             raise CookError("nptr_invalid_node", index=i)
         if not all(math.isfinite(m) for m in (m0, m1, m2, m3, m4, m5)):
             raise CookError("nptr_non_finite_matrix", index=i)
+        if sc_cnt > MAX_SITE_CHAIN_LEN:
+            raise CookError("site_chain_limit", index=i, count=sc_cnt, limit=MAX_SITE_CHAIN_LEN)
         if sc_cnt > 0:
             if sc_start != consumed_sites or sc_start + sc_cnt > site_cnt:
                 raise CookError("nptr_site_span_invalid", index=i, start=sc_start, count=sc_cnt)
@@ -812,11 +911,22 @@ def decode_and_validate_nptr(body: bytes) -> dict:
             raise CookError("nptr_site_span_invalid", index=i, start=sc_start, count=sc_cnt)
         if parent_idx == NPTR_NO_PARENT:
             root_count += 1
+            depth = 0
         elif parent_idx >= i:
             raise CookError("nptr_forward_parent", index=i, parent=parent_idx)
+        else:
+            depth = node_depths[parent_idx] + 1
+            if depth > MAX_PREFAB_DEPTH:
+                raise CookError("prefab_depth_limit", index=i, depth=depth, limit=MAX_PREFAB_DEPTH)
+        node_depths.append(depth)
+        node_sites = tuple(sites[sc_start:sc_start + sc_cnt])
+        node_key = (node_sites, (u_hi, u_lo))
+        if node_key in seen_node_keys:
+            raise CookError("nptr_duplicate_node_key", index=i, node=format_uuid128(u_hi, u_lo))
+        seen_node_keys.add(node_key)
         nodes.append({
             "uuid": (u_hi, u_lo),
-            "sites": tuple(sites[sc_start:sc_start + sc_cnt]),
+            "sites": node_sites,
             "parent": None if parent_idx == NPTR_NO_PARENT else parent_idx,
             "order": sib_order,
             "matrix": (m0, m1, m2, m3, m4, m5),
@@ -867,9 +977,11 @@ def decode_and_validate_nptr(body: bytes) -> dict:
                 raise CookError("nptr_non_finite_f64", index=i)
         elif vtype == FIELD_TYPE_STRING:
             try:
-                parsed = raw_v.decode("utf-8")
+                parsed = bytes(raw_v).decode("utf-8")
             except UnicodeDecodeError as exc:
                 raise CookError("nptr_invalid_utf8", index=i) from exc
+            if "\x00" in parsed:
+                raise CookError("nptr_nul_in_string", index=i)
         elif vtype == FIELD_TYPE_VEC4:
             if v_len != 16:
                 raise CookError("nptr_invalid_vec4", index=i)
@@ -926,6 +1038,16 @@ def decode_and_validate_nptr(body: bytes) -> dict:
         })
     if field_cursor != field_cnt:
         raise CookError("nptr_unconsumed_fields", consumed=field_cursor, total=field_cnt)
+
+    for ri, ref in enumerate(refs):
+        if ref["domain"] == REF_DOMAIN_INTERNAL and ref["component"] != 0:
+            if ref["component"] not in keys_per_node[ref["node"]]:
+                raise CookError(
+                    "nptr_dangling_internal_component_ref",
+                    index=ri,
+                    targetNode=ref["node"],
+                    targetComponent=format_guid(ref["component"]),
+                )
 
     return {"nodes": nodes, "components": components, "refs": refs}
 

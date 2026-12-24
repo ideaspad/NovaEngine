@@ -64,6 +64,8 @@ def texture(asset):
     compressed = bytearray()
     while offset + 12 <= len(data):
         size, kind = struct.unpack_from(">I4s", data, offset)
+        if any(not (65 <= b <= 90 or 97 <= b <= 122) for b in kind):
+            raise CookError("invalid_png_chunk", path=asset.name)
         end = offset + 8 + size
         if end + 4 > len(data) or zlib.crc32(data[offset+4:end]) != int.from_bytes(data[end:end+4], "big"):
             raise CookError("invalid_png_chunk", path=asset.name)
@@ -198,14 +200,21 @@ def atlas(asset, assets, outputs, check_size):
             or type(max_pages) is not int or not 1 <= max_pages <= MAX_PAGES
             or not isinstance(crops, dict) or not asset.deps or len(asset.deps) > MAX_TILES):
         raise CookError("atlas_parameters", path=asset.name)
+    if len(set(asset.deps)) != len(asset.deps):
+        raise CookError("duplicate_dependency", path=asset.name)
     normalized = {guid(key): value for key, value in crops.items()}
     if len(normalized) != len(crops) or normalized.keys() - set(asset.deps):
         raise CookError("unknown_crop", path=asset.name)
     tiles = []
     for key in asset.deps:
-        if assets[key].kind != "Texture":
+        if key not in assets or assets[key].kind != "Texture" or key not in outputs:
             raise CookError("expected_texture", path=asset.name, guid=key)
-        sw, sh = struct.unpack_from("<HH", outputs[key], 4)
+        src = outputs[key]
+        if not isinstance(src, (bytes, bytearray, memoryview)) or len(src) < 8 or bytes(src[:4]) != b"NRG1":
+            raise CookError("invalid_texture_output", path=asset.name, guid=key)
+        sw, sh = struct.unpack_from("<HH", src, 4)
+        if not (0 < sw <= MAX_DIMENSION and 0 < sh <= MAX_DIMENSION) or len(src) != 8 + sw * sh * 4:
+            raise CookError("invalid_texture_output", path=asset.name, guid=key, width=sw, height=sh, size=len(src))
         rect = normalized.get(key, [0, 0, sw, sh])
         if not isinstance(rect, list) or len(rect) != 4 or any(type(v) is not int for v in rect):
             raise CookError("crop_format", guid=key)
@@ -241,6 +250,8 @@ def atlas(asset, assets, outputs, check_size):
     tile_offset = 16 if legacy else 20 + page_count * 16
     pixel_offset = tile_offset + tile_count * (16 if legacy else 20)
     total = pixel_offset + sum(w * h * 4 for w, h, _ in pages)
+    if total > 0xFFFFFFFF:
+        raise CookError("artifact_size", path=asset.name, size=total, limit=0xFFFFFFFF)
     check_size(total)
     result = bytearray(total)
     if legacy:

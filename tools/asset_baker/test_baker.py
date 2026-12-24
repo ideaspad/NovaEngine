@@ -1,4 +1,5 @@
 import json
+import math
 import os
 from pathlib import Path
 import struct
@@ -9,10 +10,19 @@ import unittest
 import zlib
 from unittest.mock import patch
 
+_BAKER_DIR = str(Path(__file__).resolve().parent)
+if _BAKER_DIR not in sys.path:
+    sys.path.insert(0, _BAKER_DIR)
+
 from fixtures.demo import base, chunk, image, populate, update
-from nova_baker.cook import cook, tree_hash
-from nova_baker.prefab import decode, resolve
-from nova_baker.registry import (MAX_ASSETS, TARGETS, Asset, CookError, canonical, guid, move,
+from nova_baker.atlas import MAX_DIMENSION, atlas as pack_atlas, texture as decode_png
+from nova_baker.catalog import (KIND_MATERIAL, KIND_TEXTURE, CatalogInput, compute_closure_digests,
+                                decode_and_validate_catalog, encode_catalog, wrap_nbl1)
+from nova_baker.cook import _validate_relative_path, cook, tree_hash
+from nova_baker.prefab import decode, prefab as build_prefab, resolve
+from nova_baker.prefab_tree import (MAX_PREFAB_DEPTH, MAX_PREFAB_NODES, MAX_SITE_CHAIN_LEN,
+                                    bake_prefab_tree, decode_and_validate_nptr)
+from nova_baker.registry import (MAX_ASSETS, TARGETS, Asset, CookError, canonical, digest, guid, move,
                                  plan, register, register_batch, scan)
 
 OUTPUT = Path(os.environ.get("NOVA_COOK_TEST_ROOT", str(Path(tempfile.gettempdir()) / "nova-asset-baker-tests")))
@@ -546,6 +556,332 @@ class BakerTests(unittest.TestCase):
         self.assertEqual(reg_cli.returncode, 0, reg_cli.stderr)
         meta = json.loads((self.source / "extra.atlas.meta").read_text(encoding="utf-8"))
         self.assertEqual(meta["import"], {"extrude": True, "maxPages": 2})
+
+    def test_determinism_repeated_cold_and_incremental_sha256(self):
+        cold1 = cook(self.source, self.root / "c1", self.root / "cc1", DEFAULT, clean=True)
+        cold2 = cook(self.source, self.root / "c2", self.root / "cc2", DEFAULT, clean=True)
+        inc_out, inc_cache = self.root / "inc", self.root / "inc_cache"
+        inc1 = cook(self.source, inc_out, inc_cache, DEFAULT)
+        inc2 = cook(self.source, inc_out, inc_cache, DEFAULT)
+        self.assertEqual(len(inc2.hits), 8)
+        m_c1 = (self.root / "c1" / "cooked_manifest.json").read_bytes()
+        m_c2 = (self.root / "c2" / "cooked_manifest.json").read_bytes()
+        m_inc = (inc_out / "cooked_manifest.json").read_bytes()
+        self.assertEqual(digest(m_c1), digest(m_c2))
+        self.assertEqual(digest(m_c1), digest(m_inc))
+        self.assertEqual(cold1.manifest["tree"], cold2.manifest["tree"])
+        self.assertEqual(cold1.manifest["tree"], inc1.manifest["tree"])
+        self.assertEqual(cold1.manifest["tree"], inc2.manifest["tree"])
+        t = cold1.manifest["tree"]
+        self.assertEqual(tree_hash(self.root / "c1" / "versions" / t),
+                         tree_hash(inc_out / "versions" / t))
+
+    def test_path_traversal_control_chars_and_symlink_rejection(self):
+        for bad in ("", "/etc/passwd", "../escape.png", "a/../b.png", "a/./b.png",
+                    "a\\b.png", "a\x00b.png", "a\x7fb.png", "a\nb.png", "C:drive.png", "a//b.png"):
+            with self.subTest(bad=bad), self.assertRaises(CookError) as exc:
+                _validate_relative_path(bad)
+            self.assertEqual(exc.exception.diagnostic["code"], "invalid_path")
+
+        for bad_dir in ("src\x00bad", "src\x7fbad", "src\nbad"):
+            with self.subTest(bad_dir=bad_dir), self.assertRaises(CookError) as exc:
+                cook(bad_dir, self.out, self.cache, DEFAULT)
+            self.assertEqual(exc.exception.diagnostic["code"], "invalid_path")
+
+        with self.assertRaises(CookError) as exc:
+            cook(self.source, self.out, self.cache, DEFAULT, version=True)
+        self.assertEqual(exc.exception.diagnostic["code"], "bad_target")
+
+        # Symlink in output/cache/source must fail closed (skip symlink creation if OS denies privilege).
+        self.build()
+        sym_target = self.root / "outside.bin"
+        sym_target.write_bytes(b"SECRET")
+        probe = self.root / "probe_link"
+        try:
+            os.symlink(sym_target, probe)
+            probe.unlink()
+            can_symlink = True
+        except (OSError, NotImplementedError):
+            can_symlink = False
+
+        if can_symlink:
+            # Symlink inside hashed directory rejected by tree_hash.
+            sym_dir = self.root / "sym_tree"
+            sym_dir.mkdir()
+            os.symlink(sym_target, sym_dir / "leak.bin")
+            with self.assertRaises(CookError) as exc:
+                tree_hash(sym_dir)
+            self.assertEqual(exc.exception.diagnostic["code"], "invalid_path")
+
+            # Symlinked cache entry must not be trusted on hit; cook rebuilds and replaces it.
+            manifest = json.loads((self.out / "cooked_manifest.json").read_text(encoding="utf-8"))
+            key0 = manifest["assets"][0]["key"]
+            cache_entry = self.cache / (key0 + ".cache")
+            real_cache = self.root / "real_cache_blob"
+            real_cache.write_bytes(cache_entry.read_bytes())
+            cache_entry.unlink()
+            os.symlink(real_cache, cache_entry)
+            rep = self.build()
+            self.assertIn(manifest["assets"][0]["guid"], rep.rebuilt)
+            self.assertFalse(cache_entry.is_symlink())
+
+    def test_atomic_manifest_write_failure_cleans_up_new_version_dir(self):
+        first = self.build()
+        before_hash = tree_hash(self.out)
+        before_manifest = (self.out / "cooked_manifest.json").read_bytes()
+        (self.source / "hero.png").write_bytes(image([9, 8, 7, 255]))
+
+        from nova_baker import cook as cook_mod
+        real_atomic_write = cook_mod.atomic_write
+
+        def fail_manifest(path, data):
+            if Path(path).name == "cooked_manifest.json":
+                raise OSError("injected manifest disk full")
+            return real_atomic_write(path, data)
+
+        with patch.object(cook_mod, "atomic_write", side_effect=fail_manifest):
+            with self.assertRaisesRegex(OSError, "injected manifest disk full"):
+                self.build()
+
+        self.assertEqual(tree_hash(self.out), before_hash)
+        self.assertEqual((self.out / "cooked_manifest.json").read_bytes(), before_manifest)
+        self.assertEqual(sorted(p.name for p in (self.out / "versions").iterdir()), [first.manifest["tree"]])
+
+    def test_legacy_cook_rejects_unsupported_presentation_kind(self):
+        self.build()
+        before = tree_hash(self.out)
+        (self.source / "tree.prefabtree").write_bytes(canonical({"asset": "0000000000000099", "schema": 1, "nodes": []}))
+        register(self.source, "tree.prefabtree", "PrefabTree", asset_id="0x99")
+        self.error("unsupported_kind")
+        self.assertEqual(tree_hash(self.out), before)
+
+    def test_atlas_png_chunk_and_input_hardening(self):
+        # Non-ASCII PNG chunk type with high bit set must be rejected (not ignored as ancillary).
+        ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0)
+        bad_png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+                   + chunk(b"\x80BAD", b"oops")
+                   + chunk(b"IDAT", zlib.compress(b"\x00\x01\x02\x03\xff", 0))
+                   + chunk(b"IEND", b""))
+        with self.assertRaises(CookError) as exc:
+            decode_png(Asset(guid("1"), "bad.png", "Texture", bad_png, (), {}))
+        self.assertEqual(exc.exception.diagnostic["code"], "invalid_png_chunk")
+
+        # Duplicate dependencies & corrupted NRG1 texture outputs rejected in atlas().
+        tex_id = guid("1")
+        tex_asset = Asset(tex_id, "t.png", "Texture", b"", (), {})
+        atl_dup = Asset(guid("2"), "a.atlas", "Atlas", canonical({"maxSize": 8}), (tex_id, tex_id), {})
+        with self.assertRaises(CookError) as exc:
+            pack_atlas(atl_dup, {tex_id: tex_asset}, {tex_id: struct.pack("<4sHH", b"NRG1", 1, 1) + b"\0\0\0\xff"}, lambda s: None)
+        self.assertEqual(exc.exception.diagnostic["code"], "duplicate_dependency")
+
+        atl_ok = Asset(guid("2"), "a.atlas", "Atlas", canonical({"maxSize": 8}), (tex_id,), {})
+        for bad_nrg1 in (b"NOPE1234", struct.pack("<4sHH", b"NRG1", 0, 1),
+                         struct.pack("<4sHH", b"NRG1", MAX_DIMENSION + 1, 1),
+                         struct.pack("<4sHH", b"NRG1", 2, 2) + b"\0" * 4):
+            with self.subTest(bad_nrg1=bad_nrg1[:8]), self.assertRaises(CookError) as exc:
+                pack_atlas(atl_ok, {tex_id: tex_asset}, {tex_id: bad_nrg1}, lambda s: None)
+            self.assertEqual(exc.exception.diagnostic["code"], "invalid_texture_output")
+
+        # Non-finite JSON (NaN/Inf) in atlas config rejected.
+        (self.source / "sprites.atlas").write_bytes(b'{"maxSize": NaN}')
+        self.error("invalid_json")
+
+    def test_prefab_v1_validation_and_binary_decode_hardening(self):
+        # NaN, Inf, NUL string, huge int, non-dict base rejected.
+        for bad_val in (float("nan"), float("inf"), float("-inf"), "a\x00b", 1 << 63, -(1 << 63) - 1, [1, 2]):
+            with self.subTest(bad_val=bad_val), self.assertRaises(CookError) as exc:
+                resolve({"version": 1, "fields": {"1": bad_val}}, {})
+            self.assertEqual(exc.exception.diagnostic["code"], "invalid_prefab_value")
+
+        with self.assertRaises(CookError) as exc:
+            resolve("not-a-dict", {})
+        self.assertEqual(exc.exception.diagnostic["code"], "invalid_prefab")
+
+        # -0.0 canonicalizes to +0.0 byte-for-byte.
+        p_neg = build_prefab(Asset(guid("1"), "p.prefab", "Prefab", canonical({"version": 1, "fields": {"1": -0.0}}), (), {}), {}, {})
+        p_pos = build_prefab(Asset(guid("1"), "p.prefab", "Prefab", canonical({"version": 1, "fields": {"1": 0.0}}), (), {}), {}, {})
+        self.assertEqual(p_neg, p_pos)
+
+        # Self-inheritance cycle rejected.
+        self_asset = Asset(guid("5"), "self.prefab", "Prefab", canonical({"base": "5", "overrides": {}}), (guid("5"),), {})
+        with self.assertRaises(CookError) as exc:
+            build_prefab(self_asset, {guid("5"): self_asset}, {})
+        self.assertEqual(exc.exception.diagnostic["code"], "prefab_cycle")
+
+        # Malformed NPF1 binaries rejected cleanly (no raw struct.error / KeyError / UnicodeDecodeError).
+        good = p_pos
+        bad_binaries = [
+            b"NPF",  # truncated header
+            struct.pack("<4sQII", b"NPF1", 0, 0, 0),  # version == 0
+            struct.pack("<4sQII", b"NPF1", 0, 1, 5000),  # count > MAX_FIELDS
+            good + b"\x00",  # trailing byte
+            struct.pack("<4sQII", b"NPF1", 0, 1, 1) + struct.pack("<QBBI", 1, 9, 0, 1) + b"\x00",  # bad tag
+            struct.pack("<4sQII", b"NPF1", 0, 1, 1) + struct.pack("<QBBI", 1, 1, 0, 1) + b"\x02",  # bad bool
+            struct.pack("<4sQII", b"NPF1", 0, 1, 1) + struct.pack("<QBBI", 1, 1, 2, 1) + b"\x01",  # bad patched
+            struct.pack("<4sQII", b"NPF1", 0, 1, 1) + struct.pack("<QBBI", 1, 3, 0, 8) + struct.pack("<d", float("nan")),
+            struct.pack("<4sQII", b"NPF1", 0, 1, 1) + struct.pack("<QBBI", 1, 4, 0, 2) + b"\xff\xfe",  # bad utf8
+            struct.pack("<4sQII", b"NPF1", 0, 1, 1) + struct.pack("<QBBI", 1, 4, 0, 3) + b"a\x00b",  # nul str
+            struct.pack("<4sQII", b"NPF1", 0, 1, 2)
+            + struct.pack("<QBBI", 1, 1, 0, 1) + b"\x01"
+            + struct.pack("<QBBI", 1, 1, 0, 1) + b"\x00",  # duplicate key
+            struct.pack("<4sQII", b"NPF1", 0, 1, 2)
+            + struct.pack("<QBBI", 2, 1, 0, 1) + b"\x01"
+            + struct.pack("<QBBI", 1, 1, 0, 1) + b"\x00",  # unsorted keys
+        ]
+        for idx, blob in enumerate(bad_binaries):
+            with self.subTest(case=idx), self.assertRaises(CookError) as exc:
+                decode(blob)
+            self.assertEqual(exc.exception.diagnostic["code"], "invalid_prefab_binary")
+
+    def test_catalog_hardening_invalid_types_and_topo(self):
+        # Non-bytes payload (e.g. int) must fail closed without allocating huge memory.
+        with self.assertRaises(CookError) as exc:
+            encode_catalog([CatalogInput(1, 0, KIND_TEXTURE, 1, 1, 10_000_000)], [(1, 0)])
+        self.assertEqual(exc.exception.diagnostic["code"], "invalid_payload")
+
+        # Malformed dependency & root shapes rejected with CookError.
+        with self.assertRaises(CookError) as exc:
+            encode_catalog([CatalogInput(1, 0, KIND_MATERIAL, 1, 1, wrap_nbl1(b"x"), ("bad",))], [(1, 0)])
+        self.assertEqual(exc.exception.diagnostic["code"], "invalid_dependency")
+
+        with self.assertRaises(CookError) as exc:
+            encode_catalog([CatalogInput(1, 0, KIND_MATERIAL, 1, 1, wrap_nbl1(b"x"))], ["bad_root"])
+        self.assertEqual(exc.exception.diagnostic["code"], "invalid_roots")
+
+        # Invalid topo_order in compute_closure_digests raises CookError (not AssertionError).
+        cat, pay, _ = encode_catalog([
+            CatalogInput(1, 0, KIND_MATERIAL, 1, 1, wrap_nbl1(b"a")),
+            CatalogInput(2, 0, KIND_MATERIAL, 1, 1, wrap_nbl1(b"b"), ((1, 0),)),
+        ], [(2, 0)])
+        dec = decode_and_validate_catalog(cat, pay)
+        with self.assertRaises(CookError) as exc:
+            compute_closure_digests(dec.records, [1, 0])
+        self.assertEqual(exc.exception.diagnostic["code"], "invalid_topo_order")
+
+    def test_prefab_tree_depth_cycle_overflow_and_decoder_hardening(self):
+        def uid(n):
+            return f"00000000-0000-0000-0000-{n:012x}"
+
+        # 1. Float32 overflow (1e39) and huge int overflow (10**400) raise CookError, not OverflowError.
+        for bad_mat in ([1e39, 0, 0, 0, 1, 0], [float("nan"), 0, 0, 0, 1, 0], [10**400, 0, 0, 0, 1, 0]):
+            docs = {1: {"asset": guid("1"), "schema": 1, "nodes": [{"id": uid(1), "matrix": bad_mat}]}}
+            with self.subTest(bad_mat=bad_mat[0]), self.assertRaises(CookError) as exc:
+                bake_prefab_tree(1, docs)
+            self.assertEqual(exc.exception.diagnostic["code"], "non_finite_float")
+
+        # 2. schema: true rejected (bool is not int 1).
+        with self.assertRaises(CookError) as exc:
+            bake_prefab_tree(1, {1: {"asset": guid("1"), "schema": True, "nodes": [{"id": uid(1)}]}})
+        self.assertEqual(exc.exception.diagnostic["code"], "prefab_unsupported_schema")
+
+        # 3. Deep base inheritance chain (> MAX_PREFAB_DEPTH) fails with CookError, not RecursionError.
+        deep_base = {
+            i: {"asset": f"{i:016x}", "schema": 1,
+                **({"base": f"{i + 1:016x}"} if i <= MAX_PREFAB_DEPTH + 10 else {"nodes": [{"id": uid(1)}]})}
+            for i in range(1, MAX_PREFAB_DEPTH + 12)
+        }
+        with self.assertRaises(CookError) as exc:
+            bake_prefab_tree(1, deep_base)
+        self.assertEqual(exc.exception.diagnostic["code"], "prefab_depth_limit")
+
+        # 4. Deep include chain (> MAX_SITE_CHAIN_LEN) fails cleanly with site_chain_limit, not RecursionError.
+        deep_inc = {}
+        for i in range(1, MAX_SITE_CHAIN_LEN + 12):
+            doc = {"asset": f"{i:016x}", "schema": 1, "nodes": [{"id": uid(1)}]}
+            if i <= MAX_SITE_CHAIN_LEN + 10:
+                doc["includes"] = [{"site": uid(1000 + i), "parent": uid(1), "order": 0, "asset": f"{i + 1:016x}"}]
+            deep_inc[i] = doc
+        with self.assertRaises(CookError) as exc:
+            bake_prefab_tree(1, deep_inc)
+        self.assertEqual(exc.exception.diagnostic["code"], "site_chain_limit")
+
+        # 5. Exponential diamond DAG include bomb fails fast via memoization + node limit.
+        bomb = {
+            25: {"asset": f"{25:016x}", "schema": 1, "nodes": [{"id": uid(1)}]},
+        }
+        for i in range(1, 25):
+            bomb[i] = {
+                "asset": f"{i:016x}", "schema": 1,
+                "nodes": [{"id": uid(1)}],
+                "includes": [
+                    {"site": uid(100 + i), "parent": uid(1), "order": 0, "asset": f"{i + 1:016x}"},
+                    {"site": uid(200 + i), "parent": uid(1), "order": 1, "asset": f"{i + 1:016x}"},
+                ],
+            }
+        with self.assertRaises(CookError) as exc:
+            bake_prefab_tree(1, bomb)
+        self.assertEqual(exc.exception.diagnostic["code"], "prefab_node_limit")
+
+        # 6. Self-parent and 2-node parent cycle rejected with prefab_hierarchy_cycle.
+        with self.assertRaises(CookError) as exc:
+            bake_prefab_tree(1, {1: {"asset": guid("1"), "schema": 1, "nodes": [{"id": uid(1), "parent": uid(1)}]}})
+        self.assertEqual(exc.exception.diagnostic["code"], "prefab_hierarchy_cycle")
+
+        with self.assertRaises(CookError) as exc:
+            bake_prefab_tree(1, {1: {"asset": guid("1"), "schema": 1, "nodes": [
+                {"id": uid(1)},
+                {"id": uid(2), "parent": uid(3)},
+                {"id": uid(3), "parent": uid(2)},
+            ]}})
+        self.assertEqual(exc.exception.diagnostic["code"], "prefab_hierarchy_cycle")
+
+        # 7. Non-list sites and unknown keys in structural overrides fail closed with CookError.
+        base_doc = {1: {"asset": guid("1"), "schema": 1, "nodes": [{"id": uid(1)}, {"id": uid(2), "parent": uid(1)}]}}
+        bad_ov_sites = dict(base_doc) | {2: {
+            "asset": guid("2"), "schema": 1, "base": guid("1"),
+            "overrides": [{"op": "remove_node", "sites": 123, "node": uid(2)}],
+        }}
+        with self.assertRaises(CookError) as exc:
+            bake_prefab_tree(2, bad_ov_sites)
+        self.assertEqual(exc.exception.diagnostic["code"], "invalid_override_sites")
+
+        bad_ov_key = dict(base_doc) | {2: {
+            "asset": guid("2"), "schema": 1, "base": guid("1"),
+            "overrides": [{"op": "set_node", "node": uid(2), "typo": True}],
+        }}
+        with self.assertRaises(CookError) as exc:
+            bake_prefab_tree(2, bad_ov_key)
+        self.assertEqual(exc.exception.diagnostic["code"], "invalid_override_keys")
+
+        # 8. NPTR decoder rejects duplicate node UUID, NUL string, and dangling internal component ref.
+        valid_res = bake_prefab_tree(1, {1: {
+            "asset": guid("1"), "schema": 1,
+            "nodes": [
+                {"id": uid(1), "components": [
+                    {"key": guid("10"), "type": guid("41"), "version": 1,
+                     "fields": {"1": "ok", "2": {"local": uid(2), "component": guid("20")}}},
+                ]},
+                {"id": uid(2), "parent": uid(1), "components": [
+                    {"key": guid("20"), "type": guid("41"), "version": 1, "fields": {}},
+                ]},
+            ],
+        }})
+        body = valid_res.nptr_body
+        decode_and_validate_nptr(body)
+
+        # Mutate node 1 UUID to duplicate node 0 UUID.
+        dup_node = bytearray(body)
+        node_off = struct.unpack_from("<I", dup_node, 24)[0]
+        dup_node[node_off + 64:node_off + 80] = dup_node[node_off:node_off + 16]
+        with self.assertRaises(CookError) as exc:
+            decode_and_validate_nptr(bytes(dup_node))
+        self.assertEqual(exc.exception.diagnostic["code"], "nptr_duplicate_node_key")
+
+        # Mutate string value byte to NUL.
+        nul_str = bytearray(body)
+        val_off = struct.unpack_from("<I", nul_str, 56)[0]
+        nul_str[val_off] = 0
+        with self.assertRaises(CookError) as exc:
+            decode_and_validate_nptr(bytes(nul_str))
+        self.assertEqual(exc.exception.diagnostic["code"], "nptr_nul_in_string")
+
+        # Mutate internal ref component key to non-existent component 0x99.
+        bad_ref = bytearray(body)
+        ref_off = struct.unpack_from("<I", bad_ref, 48)[0]
+        struct.pack_into("<Q", bad_ref, ref_off + 8, 0x99)
+        with self.assertRaises(CookError) as exc:
+            decode_and_validate_nptr(bytes(bad_ref))
+        self.assertEqual(exc.exception.diagnostic["code"], "nptr_dangling_internal_component_ref")
 
 
 if __name__ == "__main__":
