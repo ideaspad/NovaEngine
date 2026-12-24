@@ -863,21 +863,31 @@ struct InternalRunPoint {
                 }
                 DeferredJoinTri tri{};
                 tri.a = MakeStripVertex(innerAnchor, col, uCorner, vInner, postXform);
-                tri.b = MakeStripVertex(prevPt, col, uCorner, vOuter, postXform);
-                tri.c = MakeStripVertex(curPt, col, uCorner, vOuter, postXform);
+                if (plusIsInner) {
+                    tri.b = MakeStripVertex(prevPt, col, uCorner, vOuter, postXform);
+                    tri.c = MakeStripVertex(curPt, col, uCorner, vOuter, postXform);
+                } else {
+                    tri.b = MakeStripVertex(curPt, col, uCorner, vOuter, postXform);
+                    tri.c = MakeStripVertex(prevPt, col, uCorner, vOuter, postXform);
+                }
                 (void)joinTris.TryPushBack(tri);
                 prevPt = curPt;
             }
         } else {
-            // Bevel triangle: (innerAnchor, outer0, outer1) inheriting corner U.
+            // Bevel triangle: positive signed area for both left (plusIsInner) and right (!plusIsInner) turns.
             if (!EnsureArraySpace(joinTris, 1u)) {
                 return SetTrailReject(outReject, GeometryRejectKind::CapacityExceeded, ErrorCode::OutOfMemory,
                                       "bevel join triangle allocation failed", 116u);
             }
             DeferredJoinTri tri{};
             tri.a = MakeStripVertex(innerAnchor, col, uCorner, vInner, postXform);
-            tri.b = MakeStripVertex(outer0, col, uCorner, vOuter, postXform);
-            tri.c = MakeStripVertex(outer1, col, uCorner, vOuter, postXform);
+            if (plusIsInner) {
+                tri.b = MakeStripVertex(outer0, col, uCorner, vOuter, postXform);
+                tri.c = MakeStripVertex(outer1, col, uCorner, vOuter, postXform);
+            } else {
+                tri.b = MakeStripVertex(outer1, col, uCorner, vOuter, postXform);
+                tri.c = MakeStripVertex(outer0, col, uCorner, vOuter, postXform);
+            }
             (void)joinTris.TryPushBack(tri);
         }
     }

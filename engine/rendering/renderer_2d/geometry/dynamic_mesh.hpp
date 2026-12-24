@@ -53,6 +53,36 @@ struct ExternalGpuMeshRef {
 [[nodiscard]] Result<void> ValidateExternalGpuMeshRef(const ExternalGpuMeshRef& ref, uint32_t activeDeviceGeneration,
                                                       GeometryRejectInfo* outReject = nullptr) noexcept;
 
+// 9-slice panel border margins (left, top, right, bottom).
+struct NineSliceMargins {
+    float left = 0.0f;
+    float top = 0.0f;
+    float right = 0.0f;
+    float bottom = 0.0f;
+};
+
+// Descriptor for building an exact 9-slice panel mesh (16 vertices, 54 indices).
+struct NineSliceDesc {
+    Rect2 targetRect{};
+    Rect2 uvRect = Rect2(Vec2(0.0f, 0.0f), Vec2(1.0f, 1.0f));
+    NineSliceMargins margins{};   // Target-space border margins (left, top, right, bottom).
+    NineSliceMargins uvMargins{}; // Explicit UV-space margins; if all 0, derived from margins & sourceSize (or targetRect).
+    Vec2 sourceSize{};            // Optional source texture/sprite size used when uvMargins are all 0.
+    uint32_t colorRGBA = 0xFFFFFFFFu;
+    uint32_t materialSlot = 0u;
+    uint32_t localOrder = 0u;
+};
+
+inline constexpr uint32_t kNineSliceVertexCount = 16u;
+inline constexpr uint32_t kNineSliceIndexCount = 54u;
+
+// Splits targetRect + uvRect by (left, top, right, bottom) margins into exact 9 non-overlapping quads
+// (4x4 vertex grid = 16 vertices, 18 triangles = 54 indices with positive signed-area winding).
+// Safely clamps margins proportionally when target size is smaller than margin sums; rejects NaN/Inf/negative inputs.
+[[nodiscard]] Result<void> BuildNineSliceMesh(const NineSliceDesc& desc, FixedArray<Vertex2D, 16>& outVertices,
+                                              FixedArray<uint16_t, 54>& outIndices,
+                                              GeometryRejectInfo* outReject = nullptr) noexcept;
+
 // Static / dynamic 2D mesh holder with atomic validation, partial vertex replacement,
 // AABB recomputation, negative-determinant winding fixup, and counted batch extraction (geometry.md §2).
 class DynamicMesh2D {
@@ -74,6 +104,10 @@ public:
                                            Span<const uint16_t> indices16, Span<const uint32_t> indices32,
                                            Span<const SubMeshRange> subMeshes, uint32_t availableMaterialSlots,
                                            GeometryRejectInfo* outReject = nullptr) noexcept;
+
+    // Atomically populates this DynamicMesh2D with an exact 9-slice panel mesh (16 vertices, 54 uint16 indices).
+    [[nodiscard]] Result<void> BuildNineSliceMesh(const NineSliceDesc& desc, uint32_t availableMaterialSlots = 1u,
+                                                  GeometryRejectInfo* outReject = nullptr) noexcept;
 
     // Atomically applies version-checked partial vertex range patches (and optional topology update).
     // Later patches overwrite earlier ones; failure leaves prior version and buffers intact.

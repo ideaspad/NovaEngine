@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "dynamic_mesh.hpp"
 #include "geometry_types.hpp"
 #include "trail_ribbon.hpp"
 
@@ -63,6 +64,15 @@ struct StrokeStyle2D {
     AAMode2D aaMode = AAMode2D::None;
     AAFallbackPolicy aaFallback = AAFallbackPolicy::FallbackToNone;
     uint64_t styleVersion = 1u;
+};
+
+// Alternating [dash0, gap0, dash1, gap1, ...] pattern with arc-length phase offset.
+// If count is odd, the pattern repeats doubled (standard SVG/Canvas2D dash semantics).
+struct DashPattern2D {
+    static constexpr size_t kMaxEntries = 8u;
+    FixedArray<float, kMaxEntries> lengths{};
+    uint32_t count = 0u;
+    float phaseOffset = 0.0f;
 };
 
 struct PainterStats {
@@ -181,6 +191,67 @@ public:
                                                 AAFallbackPolicy aaFallback = AAFallbackPolicy::FallbackToNone,
                                                 GeometryRejectInfo* outReject = nullptr) noexcept;
 
+    // ---- Procedural Game Shapes (AA Rounded Rects, Radial Cooldown / Annular Sectors, Beziers, Dashes, 9-Slice) ----
+    // Anti-aliased filled rounded rectangle with 1px (default) alpha-feathered fringe skirt.
+    // Corner radii are clamped to min(r, min(w, h) / 2); non-finite or negative dimensions/radii fail closed.
+    [[nodiscard]] Result<void> FillRoundedRectAA(Rect2 rect, float cornerRadius, const FillStyle2D& style,
+                                                 float fringeWidthPx = 1.0f,
+                                                 GeometryRejectInfo* outReject = nullptr) noexcept;
+    [[nodiscard]] Result<void> FillRoundedRectAA(Rect2 rect, const FixedArray<float, 4>& cornerRadii,
+                                                 const FillStyle2D& style, float fringeWidthPx = 1.0f,
+                                                 GeometryRejectInfo* outReject = nullptr) noexcept;
+
+    // Anti-aliased stroked rounded rectangle with alpha-feathered outer (and inner hole) fringe skirts.
+    [[nodiscard]] Result<void> StrokeRoundedRectAA(Rect2 rect, float cornerRadius, const StrokeStyle2D& style,
+                                                   float fringeWidthPx = 1.0f,
+                                                   GeometryRejectInfo* outReject = nullptr) noexcept;
+    [[nodiscard]] Result<void> StrokeRoundedRectAA(Rect2 rect, const FixedArray<float, 4>& cornerRadii,
+                                                   const StrokeStyle2D& style, float fringeWidthPx = 1.0f,
+                                                   GeometryRejectInfo* outReject = nullptr) noexcept;
+    [[nodiscard]] Result<void> StrokeRoundedRectAA(Rect2 rect, float cornerRadius, float strokeWidth,
+                                                   const FillStyle2D& style, float fringeWidthPx = 1.0f,
+                                                   GeometryRejectInfo* outReject = nullptr) noexcept;
+    [[nodiscard]] Result<void> StrokeRoundedRectAA(Rect2 rect, const FixedArray<float, 4>& cornerRadii,
+                                                   float strokeWidth, const FillStyle2D& style,
+                                                   float fringeWidthPx = 1.0f,
+                                                   GeometryRejectInfo* outReject = nullptr) noexcept;
+
+    // Unified pie (innerRadius == 0) / annular ring sector (0 < innerRadius < outerRadius) fill
+    // with deterministic segmentCount (0 = adaptive via ComputeArcSegments) and clean polar/disc UV mapping.
+    [[nodiscard]] Result<void> FillAnnularSector(Vec2 center, float innerRadius, float outerRadius,
+                                                 float startAngleRad, float sweepAngleRad, const FillStyle2D& style,
+                                                 uint32_t segmentCount = 0u,
+                                                 GeometryRejectInfo* outReject = nullptr) noexcept;
+
+    // Radial cooldown / circular progress sweep (progress01 in [0, 1]).
+    // In Y-down 2D screen space, startAngleRad = -kHalfPiF is 12 o'clock and clockwise=true sweeps +2*pi*progress.
+    [[nodiscard]] Result<void> FillRadialCooldown(Vec2 center, float innerRadius, float outerRadius, float progress01,
+                                                  const FillStyle2D& style, float startAngleRad = -kHalfPiF,
+                                                  bool clockwise = true, uint32_t segmentCount = 0u,
+                                                  GeometryRejectInfo* outReject = nullptr) noexcept;
+
+    // Quadratic & Cubic Bezier curve strokes (fixedSegments == 0 uses adaptive de Casteljau subdivision;
+    // fixedSegments > 0 uses deterministic bounded uniform subdivision; joins/caps follow style.strip).
+    [[nodiscard]] Result<void> StrokeQuadraticBezier(Vec2 p0, Vec2 control, Vec2 p1, const StrokeStyle2D& style,
+                                                     uint32_t fixedSegments = 0u,
+                                                     GeometryRejectInfo* outReject = nullptr) noexcept;
+    [[nodiscard]] Result<void> StrokeCubicBezier(Vec2 p0, Vec2 control1, Vec2 control2, Vec2 p1,
+                                                 const StrokeStyle2D& style, uint32_t fixedSegments = 0u,
+                                                 GeometryRejectInfo* outReject = nullptr) noexcept;
+
+    // Dashed open or closed polyline with alternating dash/gap pattern and phase offset.
+    // Dashes spanning polyline corners emit multi-point subpaths so miter/bevel/round joins stay intact.
+    [[nodiscard]] Result<void> StrokeDashedPolyline(Span<const Vec2> points, bool closed,
+                                                    const DashPattern2D& pattern, const StrokeStyle2D& style,
+                                                    GeometryRejectInfo* outReject = nullptr) noexcept;
+    [[nodiscard]] Result<void> StrokeDashedPolyline(Span<const Vec2> points, bool closed, float dashLength,
+                                                    float gapLength, float phaseOffset, const StrokeStyle2D& style,
+                                                    GeometryRejectInfo* outReject = nullptr) noexcept;
+
+    // Records a 9-slice panel mesh (16 vertices, 54 indices) directly into the Painter2D command stream.
+    [[nodiscard]] Result<void> DrawNineSlice(const NineSliceDesc& desc,
+                                             GeometryRejectInfo* outReject = nullptr) noexcept;
+
     // Validate & tessellate entire recorded packet and submit atomically to sink.
     // Fails if an unconsumed active path remains, or if ANY command/capacity check fails (zero partial commits).
     [[nodiscard]] Result<PainterStats> Submit(IGeometryReservationSink& sink, const GeometrySubmitMeta& baseMeta,
@@ -213,6 +284,9 @@ private:
         SectorFill = 3,
         RingFill = 4,
         GradientRect = 5,
+        RoundedRectFillAA = 6,
+        RoundedRectStrokeAA = 7,
+        NineSlice = 8,
     };
 
     struct RecordedCommand {
@@ -223,7 +297,7 @@ private:
         uint32_t opCount = 0u;
         FillStyle2D fillStyle{};
         StrokeStyle2D strokeStyle{};
-        // Primitive parameters (Arc / Sector / Ring / GradientRect).
+        // Primitive parameters (Arc / Sector / Ring / GradientRect / RoundedRectAA / NineSlice).
         Vec2 centerOrMin{};
         Vec2 sizeOrAxisStart{};
         Vec2 axisEnd{};
@@ -233,6 +307,11 @@ private:
         float sweepAngle = 0.0f;
         uint32_t colorStartRGBA = 0xFFFFFFFFu;
         uint32_t colorEndRGBA = 0xFFFFFFFFu;
+        uint32_t explicitSegments = 0u;
+        FixedArray<float, 4> cornerRadii{};
+        float fringeWidthPx = 1.0f;
+        float strokeWidth = 0.0f;
+        NineSliceDesc nineSlice{};
     };
 
     [[nodiscard]] Result<void> PushActiveOp(PathOpKind kind, Span<const Vec2> pts,

@@ -454,9 +454,10 @@ private:
 // apply whole-path fallback or strict rejection, never skipping a single edge).
 [[nodiscard]] bool TryAppendAAFringeClosedContour(AllocatorContext allocator, Array<Vertex2D>& ioVerts,
                                                   Array<uint32_t>& ioIndices, Span<const uint32_t> contourVertIndices,
-                                                  double outwardSign, double maxMiterPx = 4.0) noexcept {
+                                                  double outwardSign, double maxMiterPx = 4.0,
+                                                  double fringeWidthPx = 1.0) noexcept {
     const size_t n = contourVertIndices.Size();
-    if (n < 3u) {
+    if (n < 3u || !IsFiniteDouble(fringeWidthPx) || !(fringeWidthPx > 0.0)) {
         return false;
     }
 
@@ -477,13 +478,13 @@ private:
             return false;
         }
         const Vec2D dir{dx / len, dy / len};
-        // For positive winding (CCW), outward normal is (+dir.y, -dir.x) * outwardSign.
-        const Vec2D nrm{dir.y * outwardSign, -dir.x * outwardSign};
+        // For positive winding (CCW), outward normal is (+dir.y, -dir.x) * outwardSign * fringeWidthPx.
+        const Vec2D nrm{dir.y * outwardSign * fringeWidthPx, -dir.x * outwardSign * fringeWidthPx};
         (void)edgeDirs.TryPushBack(dir);
         (void)edgeNormals.TryPushBack(nrm);
     }
 
-    // Intersect adjacent 1px-offset lines at each contour vertex.
+    // Intersect adjacent fringe-offset lines at each contour vertex.
     for (size_t i = 0u; i < n; ++i) {
         const size_t prev = (i + n - 1u) % n;
         const Vertex2D& vp = ioVerts[contourVertIndices[i]];
@@ -497,7 +498,7 @@ private:
         Vec2D outP{};
         if (std::fabs(det) < 1e-6) {
             const double dotN = n0.x * n1.x + n0.y * n1.y;
-            if (dotN < -0.5) {
+            if (dotN < -0.5 * fringeWidthPx * fringeWidthPx) {
                 return false; // 180° hairpin spike cannot expand cleanly
             }
             outP = Vec2D{p.x + n1.x, p.y + n1.y};
@@ -512,7 +513,7 @@ private:
             return false;
         }
         const double offsetDist = DistD(p, outP);
-        if (offsetDist > maxMiterPx || offsetDist < 0.25) {
+        if (offsetDist > maxMiterPx * fringeWidthPx || offsetDist < 0.25 * fringeWidthPx) {
             return false; // Excessive spike or collapsed inward self-penetration
         }
         (void)outerPts.TryPushBack(outP);
@@ -1811,6 +1812,684 @@ Result<void> Painter2D::DrawGradientRect(Rect2 rect, uint32_t colorStartRGBA, ui
     return Result<void>::Success();
 }
 
+Result<void> Painter2D::FillRoundedRectAA(Rect2 rect, float cornerRadius, const FillStyle2D& style,
+                                          float fringeWidthPx, GeometryRejectInfo* outReject) noexcept {
+    const FixedArray<float, 4> radii = {cornerRadius, cornerRadius, cornerRadius, cornerRadius};
+    return FillRoundedRectAA(rect, radii, style, fringeWidthPx, outReject);
+}
+
+Result<void> Painter2D::FillRoundedRectAA(Rect2 rect, const FixedArray<float, 4>& cornerRadii,
+                                          const FillStyle2D& style, float fringeWidthPx,
+                                          GeometryRejectInfo* outReject) noexcept {
+    if (!m_initialized) {
+        return SetPainterReject(outReject, GeometryRejectKind::InvalidInput, ErrorCode::InvalidState,
+                                "Painter2D not initialized", 140u);
+    }
+    if (!rect.IsFinite() || !IsFiniteFloat(fringeWidthPx) || !IsFiniteTransform2D(m_targetTransform) ||
+        !IsFiniteFloat(m_ancestorOpacity)) {
+        return SetPainterReject(outReject, GeometryRejectKind::NonFiniteValue, ErrorCode::InvalidArgument,
+                                "FillRoundedRectAA requires finite rect, fringe width, transform, and opacity", 141u);
+    }
+    if (!(rect.size.x > 0.0f) || !(rect.size.y > 0.0f) || !(fringeWidthPx > 0.0f)) {
+        return SetPainterReject(outReject, GeometryRejectKind::InvalidInput, ErrorCode::InvalidArgument,
+                                "FillRoundedRectAA requires positive dimensions and fringe width", 142u);
+    }
+    for (size_t i = 0u; i < 4u; ++i) {
+        if (!IsFiniteFloat(cornerRadii[i])) {
+            return SetPainterReject(outReject, GeometryRejectKind::NonFiniteValue, ErrorCode::InvalidArgument,
+                                    "FillRoundedRectAA corner radius must be finite", 143u, 0u,
+                                    static_cast<uint32_t>(i));
+        }
+        if (cornerRadii[i] < 0.0f) {
+            return SetPainterReject(outReject, GeometryRejectKind::InvalidInput, ErrorCode::InvalidArgument,
+                                    "FillRoundedRectAA corner radius must be non-negative", 144u, 0u,
+                                    static_cast<uint32_t>(i));
+        }
+    }
+    if (!EnsureSpace(m_commands, 1u)) {
+        return SetPainterReject(outReject, GeometryRejectKind::CapacityExceeded, ErrorCode::OutOfMemory,
+                                "FillRoundedRectAA command allocation failed", 145u);
+    }
+
+    RecordedCommand cmd{};
+    cmd.kind = DrawCmdKind::RoundedRectFillAA;
+    cmd.targetTransform = m_targetTransform;
+    cmd.ancestorOpacity = m_ancestorOpacity;
+    cmd.fillStyle = style;
+    cmd.fillStyle.aaMode = AAMode2D::Fringe1Px;
+    cmd.centerOrMin = rect.position;
+    cmd.sizeOrAxisStart = rect.size;
+    cmd.cornerRadii = cornerRadii;
+    cmd.fringeWidthPx = fringeWidthPx;
+    (void)m_commands.TryPushBack(cmd);
+    return Result<void>::Success();
+}
+
+Result<void> Painter2D::StrokeRoundedRectAA(Rect2 rect, float cornerRadius, const StrokeStyle2D& style,
+                                            float fringeWidthPx, GeometryRejectInfo* outReject) noexcept {
+    const FixedArray<float, 4> radii = {cornerRadius, cornerRadius, cornerRadius, cornerRadius};
+    return StrokeRoundedRectAA(rect, radii, style, fringeWidthPx, outReject);
+}
+
+Result<void> Painter2D::StrokeRoundedRectAA(Rect2 rect, const FixedArray<float, 4>& cornerRadii,
+                                            const StrokeStyle2D& style, float fringeWidthPx,
+                                            GeometryRejectInfo* outReject) noexcept {
+    if (!m_initialized) {
+        return SetPainterReject(outReject, GeometryRejectKind::InvalidInput, ErrorCode::InvalidState,
+                                "Painter2D not initialized", 146u);
+    }
+    if (!IsFiniteFloat(style.strip.widthStart)) {
+        return SetPainterReject(outReject, GeometryRejectKind::NonFiniteValue, ErrorCode::InvalidArgument,
+                                "StrokeRoundedRectAA requires finite stroke width", 147u);
+    }
+    if (!(style.strip.widthStart > 0.0f)) {
+        return SetPainterReject(outReject, GeometryRejectKind::InvalidInput, ErrorCode::InvalidArgument,
+                                "StrokeRoundedRectAA requires positive stroke width", 148u);
+    }
+    FillStyle2D fill{};
+    fill.colorRGBA = style.strip.colorStartRGBA;
+    fill.aaMode = AAMode2D::Fringe1Px;
+    fill.aaFallback = style.aaFallback;
+    fill.premultipliedColor = style.strip.premultipliedColor;
+    fill.styleVersion = style.styleVersion;
+    const Result<void> rec = StrokeRoundedRectAA(rect, cornerRadii, style.strip.widthStart, fill, fringeWidthPx,
+                                                 outReject);
+    if (rec.IsOk() && !m_commands.IsEmpty()) {
+        m_commands[m_commands.Size() - 1u].strokeStyle = style;
+    }
+    return rec;
+}
+
+Result<void> Painter2D::StrokeRoundedRectAA(Rect2 rect, float cornerRadius, float strokeWidth,
+                                            const FillStyle2D& style, float fringeWidthPx,
+                                            GeometryRejectInfo* outReject) noexcept {
+    const FixedArray<float, 4> radii = {cornerRadius, cornerRadius, cornerRadius, cornerRadius};
+    return StrokeRoundedRectAA(rect, radii, strokeWidth, style, fringeWidthPx, outReject);
+}
+
+Result<void> Painter2D::StrokeRoundedRectAA(Rect2 rect, const FixedArray<float, 4>& cornerRadii, float strokeWidth,
+                                            const FillStyle2D& style, float fringeWidthPx,
+                                            GeometryRejectInfo* outReject) noexcept {
+    if (!m_initialized) {
+        return SetPainterReject(outReject, GeometryRejectKind::InvalidInput, ErrorCode::InvalidState,
+                                "Painter2D not initialized", 149u);
+    }
+    if (!rect.IsFinite() || !IsFiniteFloat(strokeWidth) || !IsFiniteFloat(fringeWidthPx) ||
+        !IsFiniteTransform2D(m_targetTransform) || !IsFiniteFloat(m_ancestorOpacity)) {
+        return SetPainterReject(outReject, GeometryRejectKind::NonFiniteValue, ErrorCode::InvalidArgument,
+                                "StrokeRoundedRectAA requires finite rect, stroke width, fringe width, and transform",
+                                150u);
+    }
+    if (!(rect.size.x > 0.0f) || !(rect.size.y > 0.0f) || !(strokeWidth > 0.0f) || !(fringeWidthPx > 0.0f)) {
+        return SetPainterReject(outReject, GeometryRejectKind::InvalidInput, ErrorCode::InvalidArgument,
+                                "StrokeRoundedRectAA requires positive dimensions, stroke width, and fringe width",
+                                151u);
+    }
+    for (size_t i = 0u; i < 4u; ++i) {
+        if (!IsFiniteFloat(cornerRadii[i])) {
+            return SetPainterReject(outReject, GeometryRejectKind::NonFiniteValue, ErrorCode::InvalidArgument,
+                                    "StrokeRoundedRectAA corner radius must be finite", 152u, 0u,
+                                    static_cast<uint32_t>(i));
+        }
+        if (cornerRadii[i] < 0.0f) {
+            return SetPainterReject(outReject, GeometryRejectKind::InvalidInput, ErrorCode::InvalidArgument,
+                                    "StrokeRoundedRectAA corner radius must be non-negative", 153u, 0u,
+                                    static_cast<uint32_t>(i));
+        }
+    }
+    if (!EnsureSpace(m_commands, 1u)) {
+        return SetPainterReject(outReject, GeometryRejectKind::CapacityExceeded, ErrorCode::OutOfMemory,
+                                "StrokeRoundedRectAA command allocation failed", 154u);
+    }
+
+    RecordedCommand cmd{};
+    cmd.kind = DrawCmdKind::RoundedRectStrokeAA;
+    cmd.targetTransform = m_targetTransform;
+    cmd.ancestorOpacity = m_ancestorOpacity;
+    cmd.fillStyle = style;
+    cmd.fillStyle.aaMode = AAMode2D::Fringe1Px;
+    cmd.strokeStyle.strip.widthSpace = StripWidthSpace::WorldUnits;
+    cmd.centerOrMin = rect.position;
+    cmd.sizeOrAxisStart = rect.size;
+    cmd.cornerRadii = cornerRadii;
+    cmd.strokeWidth = strokeWidth;
+    cmd.fringeWidthPx = fringeWidthPx;
+    (void)m_commands.TryPushBack(cmd);
+    return Result<void>::Success();
+}
+
+Result<void> Painter2D::FillAnnularSector(Vec2 center, float innerRadius, float outerRadius, float startAngleRad,
+                                          float sweepAngleRad, const FillStyle2D& style, uint32_t segmentCount,
+                                          GeometryRejectInfo* outReject) noexcept {
+    if (!m_initialized) {
+        return SetPainterReject(outReject, GeometryRejectKind::InvalidInput, ErrorCode::InvalidState,
+                                "Painter2D not initialized", 155u);
+    }
+    if (!center.IsFinite() || !IsFiniteFloat(innerRadius) || !IsFiniteFloat(outerRadius) ||
+        !IsFiniteFloat(startAngleRad) || !IsFiniteFloat(sweepAngleRad) || !IsFiniteTransform2D(m_targetTransform) ||
+        !IsFiniteFloat(m_ancestorOpacity)) {
+        return SetPainterReject(outReject, GeometryRejectKind::NonFiniteValue, ErrorCode::InvalidArgument,
+                                "FillAnnularSector requires finite parameters", 156u);
+    }
+    const double absSweep = std::fabs(static_cast<double>(sweepAngleRad));
+    if (innerRadius < 0.0f || !(outerRadius > innerRadius) || absSweep > kTwoPiD + 1e-4) {
+        return SetPainterReject(outReject, GeometryRejectKind::InvalidInput, ErrorCode::InvalidArgument,
+                                "FillAnnularSector requires 0 <= innerRadius < outerRadius and |sweep| <= 2*pi", 157u);
+    }
+    if (segmentCount > m_budget.maxArcSegments) {
+        return SetPainterReject(outReject, GeometryRejectKind::QuotaExceeded, ErrorCode::QuotaExceeded,
+                                "FillAnnularSector segmentCount exceeds maxArcSegments", 158u, 0u, 0u, segmentCount,
+                                m_budget.maxArcSegments);
+    }
+    if (sweepAngleRad == 0.0f) {
+        return Result<void>::Success();
+    }
+    const bool isFullCircle = (absSweep >= kTwoPiD - 1e-4);
+    if (segmentCount > 0u && isFullCircle && segmentCount < 3u) {
+        return SetPainterReject(outReject, GeometryRejectKind::DegenerateTopology, ErrorCode::InvalidArgument,
+                                "FillAnnularSector full circle requires at least 3 segments", 159u);
+    }
+    if (!EnsureSpace(m_commands, 1u)) {
+        return SetPainterReject(outReject, GeometryRejectKind::CapacityExceeded, ErrorCode::OutOfMemory,
+                                "FillAnnularSector command allocation failed", 160u);
+    }
+
+    RecordedCommand cmd{};
+    cmd.kind = (innerRadius == 0.0f) ? DrawCmdKind::SectorFill : DrawCmdKind::RingFill;
+    cmd.targetTransform = m_targetTransform;
+    cmd.ancestorOpacity = m_ancestorOpacity;
+    cmd.fillStyle = style;
+    cmd.centerOrMin = center;
+    cmd.innerRadius = innerRadius;
+    cmd.outerRadius = outerRadius;
+    cmd.startAngle = startAngleRad;
+    cmd.sweepAngle = sweepAngleRad;
+    cmd.explicitSegments = segmentCount;
+    (void)m_commands.TryPushBack(cmd);
+    return Result<void>::Success();
+}
+
+Result<void> Painter2D::FillRadialCooldown(Vec2 center, float innerRadius, float outerRadius, float progress01,
+                                           const FillStyle2D& style, float startAngleRad, bool clockwise,
+                                           uint32_t segmentCount, GeometryRejectInfo* outReject) noexcept {
+    if (!m_initialized) {
+        return SetPainterReject(outReject, GeometryRejectKind::InvalidInput, ErrorCode::InvalidState,
+                                "Painter2D not initialized", 161u);
+    }
+    if (!IsFiniteFloat(progress01)) {
+        return SetPainterReject(outReject, GeometryRejectKind::NonFiniteValue, ErrorCode::InvalidArgument,
+                                "FillRadialCooldown progress01 must be finite", 162u);
+    }
+    if (!center.IsFinite() || !IsFiniteFloat(innerRadius) || !IsFiniteFloat(outerRadius) ||
+        !IsFiniteFloat(startAngleRad)) {
+        return SetPainterReject(outReject, GeometryRejectKind::NonFiniteValue, ErrorCode::InvalidArgument,
+                                "FillRadialCooldown requires finite geometry parameters", 163u);
+    }
+    if (innerRadius < 0.0f || !(outerRadius > innerRadius)) {
+        return SetPainterReject(outReject, GeometryRejectKind::InvalidInput, ErrorCode::InvalidArgument,
+                                "FillRadialCooldown requires 0 <= innerRadius < outerRadius", 164u);
+    }
+    float clamped = progress01;
+    if (clamped <= 0.0f) {
+        return Result<void>::Success();
+    }
+    if (clamped > 1.0f) {
+        clamped = 1.0f;
+    }
+    const float sweep = (clockwise ? 1.0f : -1.0f) * kTwoPiF * clamped;
+    return FillAnnularSector(center, innerRadius, outerRadius, startAngleRad, sweep, style, segmentCount, outReject);
+}
+
+Result<void> Painter2D::StrokeQuadraticBezier(Vec2 p0, Vec2 control, Vec2 p1, const StrokeStyle2D& style,
+                                              uint32_t fixedSegments, GeometryRejectInfo* outReject) noexcept {
+    if (!m_initialized) {
+        return SetPainterReject(outReject, GeometryRejectKind::InvalidInput, ErrorCode::InvalidState,
+                                "Painter2D not initialized", 165u);
+    }
+    if (!p0.IsFinite() || !control.IsFinite() || !p1.IsFinite() || !IsFiniteTransform2D(m_targetTransform) ||
+        !IsFiniteFloat(m_ancestorOpacity) || !IsFiniteFloat(style.strip.widthStart) ||
+        !IsFiniteFloat(style.strip.widthEnd)) {
+        return SetPainterReject(outReject, GeometryRejectKind::NonFiniteValue, ErrorCode::InvalidArgument,
+                                "StrokeQuadraticBezier requires finite control points, transform, and widths", 166u);
+    }
+    if (style.strip.widthStart < 0.0f || style.strip.widthEnd < 0.0f) {
+        return SetPainterReject(outReject, GeometryRejectKind::InvalidInput, ErrorCode::InvalidArgument,
+                                "StrokeQuadraticBezier requires non-negative stroke widths", 167u);
+    }
+    if (fixedSegments > m_budget.maxCurveSegments) {
+        return SetPainterReject(outReject, GeometryRejectKind::QuotaExceeded, ErrorCode::QuotaExceeded,
+                                "StrokeQuadraticBezier fixedSegments exceeds maxCurveSegments", 168u, 0u, 0u,
+                                fixedSegments, m_budget.maxCurveSegments);
+    }
+
+    const uint32_t baseOp = static_cast<uint32_t>(m_frozenOps.Size());
+    if (fixedSegments == 0u) {
+        if (!EnsureSpace(m_frozenOps, 2u) || !EnsureSpace(m_frozenPoints, 3u) || !EnsureSpace(m_commands, 1u)) {
+            return SetPainterReject(outReject, GeometryRejectKind::CapacityExceeded, ErrorCode::OutOfMemory,
+                                    "StrokeQuadraticBezier buffer allocation failed", 169u);
+        }
+        const uint32_t ptBase = static_cast<uint32_t>(m_frozenPoints.Size());
+        (void)m_frozenPoints.TryPushBack(p0);
+        (void)m_frozenPoints.TryPushBack(control);
+        (void)m_frozenPoints.TryPushBack(p1);
+        (void)m_frozenOps.TryPushBack(PathOp{PathOpKind::MoveTo, ptBase, 1u});
+        (void)m_frozenOps.TryPushBack(PathOp{PathOpKind::QuadTo, ptBase + 1u, 2u});
+    } else {
+        const size_t ptCount = static_cast<size_t>(fixedSegments) + 1u;
+        if (!EnsureSpace(m_frozenOps, ptCount) || !EnsureSpace(m_frozenPoints, ptCount) ||
+            !EnsureSpace(m_commands, 1u)) {
+            return SetPainterReject(outReject, GeometryRejectKind::CapacityExceeded, ErrorCode::OutOfMemory,
+                                    "StrokeQuadraticBezier fixed buffer allocation failed", 170u);
+        }
+        for (uint32_t k = 0u; k <= fixedSegments; ++k) {
+            const double t = static_cast<double>(k) / static_cast<double>(fixedSegments);
+            const double u = 1.0 - t;
+            const double x = u * u * p0.x + 2.0 * u * t * control.x + t * t * p1.x;
+            const double y = u * u * p0.y + 2.0 * u * t * control.y + t * t * p1.y;
+            const uint32_t ptIdx = static_cast<uint32_t>(m_frozenPoints.Size());
+            (void)m_frozenPoints.TryPushBack(Vec2(static_cast<float>(x), static_cast<float>(y)));
+            (void)m_frozenOps.TryPushBack(PathOp{k == 0u ? PathOpKind::MoveTo : PathOpKind::LineTo, ptIdx, 1u});
+        }
+    }
+
+    RecordedCommand cmd{};
+    cmd.kind = DrawCmdKind::PathStroke;
+    cmd.targetTransform = m_targetTransform;
+    cmd.ancestorOpacity = m_ancestorOpacity;
+    cmd.firstOp = baseOp;
+    cmd.opCount = static_cast<uint32_t>(m_frozenOps.Size()) - baseOp;
+    cmd.strokeStyle = style;
+    (void)m_commands.TryPushBack(cmd);
+    return Result<void>::Success();
+}
+
+Result<void> Painter2D::StrokeCubicBezier(Vec2 p0, Vec2 control1, Vec2 control2, Vec2 p1, const StrokeStyle2D& style,
+                                          uint32_t fixedSegments, GeometryRejectInfo* outReject) noexcept {
+    if (!m_initialized) {
+        return SetPainterReject(outReject, GeometryRejectKind::InvalidInput, ErrorCode::InvalidState,
+                                "Painter2D not initialized", 171u);
+    }
+    if (!p0.IsFinite() || !control1.IsFinite() || !control2.IsFinite() || !p1.IsFinite() ||
+        !IsFiniteTransform2D(m_targetTransform) || !IsFiniteFloat(m_ancestorOpacity) ||
+        !IsFiniteFloat(style.strip.widthStart) || !IsFiniteFloat(style.strip.widthEnd)) {
+        return SetPainterReject(outReject, GeometryRejectKind::NonFiniteValue, ErrorCode::InvalidArgument,
+                                "StrokeCubicBezier requires finite control points, transform, and widths", 172u);
+    }
+    if (style.strip.widthStart < 0.0f || style.strip.widthEnd < 0.0f) {
+        return SetPainterReject(outReject, GeometryRejectKind::InvalidInput, ErrorCode::InvalidArgument,
+                                "StrokeCubicBezier requires non-negative stroke widths", 173u);
+    }
+    if (fixedSegments > m_budget.maxCurveSegments) {
+        return SetPainterReject(outReject, GeometryRejectKind::QuotaExceeded, ErrorCode::QuotaExceeded,
+                                "StrokeCubicBezier fixedSegments exceeds maxCurveSegments", 174u, 0u, 0u,
+                                fixedSegments, m_budget.maxCurveSegments);
+    }
+
+    const uint32_t baseOp = static_cast<uint32_t>(m_frozenOps.Size());
+    if (fixedSegments == 0u) {
+        if (!EnsureSpace(m_frozenOps, 2u) || !EnsureSpace(m_frozenPoints, 4u) || !EnsureSpace(m_commands, 1u)) {
+            return SetPainterReject(outReject, GeometryRejectKind::CapacityExceeded, ErrorCode::OutOfMemory,
+                                    "StrokeCubicBezier buffer allocation failed", 175u);
+        }
+        const uint32_t ptBase = static_cast<uint32_t>(m_frozenPoints.Size());
+        (void)m_frozenPoints.TryPushBack(p0);
+        (void)m_frozenPoints.TryPushBack(control1);
+        (void)m_frozenPoints.TryPushBack(control2);
+        (void)m_frozenPoints.TryPushBack(p1);
+        (void)m_frozenOps.TryPushBack(PathOp{PathOpKind::MoveTo, ptBase, 1u});
+        (void)m_frozenOps.TryPushBack(PathOp{PathOpKind::CubicTo, ptBase + 1u, 3u});
+    } else {
+        const size_t ptCount = static_cast<size_t>(fixedSegments) + 1u;
+        if (!EnsureSpace(m_frozenOps, ptCount) || !EnsureSpace(m_frozenPoints, ptCount) ||
+            !EnsureSpace(m_commands, 1u)) {
+            return SetPainterReject(outReject, GeometryRejectKind::CapacityExceeded, ErrorCode::OutOfMemory,
+                                    "StrokeCubicBezier fixed buffer allocation failed", 176u);
+        }
+        for (uint32_t k = 0u; k <= fixedSegments; ++k) {
+            const double t = static_cast<double>(k) / static_cast<double>(fixedSegments);
+            const double u = 1.0 - t;
+            const double u2 = u * u;
+            const double t2 = t * t;
+            const double x = u2 * u * p0.x + 3.0 * u2 * t * control1.x + 3.0 * u * t2 * control2.x + t2 * t * p1.x;
+            const double y = u2 * u * p0.y + 3.0 * u2 * t * control1.y + 3.0 * u * t2 * control2.y + t2 * t * p1.y;
+            const uint32_t ptIdx = static_cast<uint32_t>(m_frozenPoints.Size());
+            (void)m_frozenPoints.TryPushBack(Vec2(static_cast<float>(x), static_cast<float>(y)));
+            (void)m_frozenOps.TryPushBack(PathOp{k == 0u ? PathOpKind::MoveTo : PathOpKind::LineTo, ptIdx, 1u});
+        }
+    }
+
+    RecordedCommand cmd{};
+    cmd.kind = DrawCmdKind::PathStroke;
+    cmd.targetTransform = m_targetTransform;
+    cmd.ancestorOpacity = m_ancestorOpacity;
+    cmd.firstOp = baseOp;
+    cmd.opCount = static_cast<uint32_t>(m_frozenOps.Size()) - baseOp;
+    cmd.strokeStyle = style;
+    (void)m_commands.TryPushBack(cmd);
+    return Result<void>::Success();
+}
+
+Result<void> Painter2D::StrokeDashedPolyline(Span<const Vec2> points, bool closed, float dashLength, float gapLength,
+                                             float phaseOffset, const StrokeStyle2D& style,
+                                             GeometryRejectInfo* outReject) noexcept {
+    DashPattern2D pattern{};
+    pattern.lengths[0] = dashLength;
+    pattern.lengths[1] = gapLength;
+    pattern.count = 2u;
+    pattern.phaseOffset = phaseOffset;
+    return StrokeDashedPolyline(points, closed, pattern, style, outReject);
+}
+
+Result<void> Painter2D::StrokeDashedPolyline(Span<const Vec2> points, bool closed, const DashPattern2D& pattern,
+                                             const StrokeStyle2D& style, GeometryRejectInfo* outReject) noexcept {
+    if (!m_initialized) {
+        return SetPainterReject(outReject, GeometryRejectKind::InvalidInput, ErrorCode::InvalidState,
+                                "Painter2D not initialized", 177u);
+    }
+    if (points.Size() < 2u) {
+        return SetPainterReject(outReject, GeometryRejectKind::DegenerateTopology, ErrorCode::InvalidArgument,
+                                "StrokeDashedPolyline requires at least 2 points", 178u);
+    }
+    if (!IsFiniteTransform2D(m_targetTransform) || !IsFiniteFloat(m_ancestorOpacity) ||
+        !IsFiniteFloat(pattern.phaseOffset) || !IsFiniteFloat(style.strip.widthStart) ||
+        !IsFiniteFloat(style.strip.widthEnd)) {
+        return SetPainterReject(outReject, GeometryRejectKind::NonFiniteValue, ErrorCode::InvalidArgument,
+                                "StrokeDashedPolyline requires finite transform, opacity, phase, and widths", 179u);
+    }
+    if (style.strip.widthStart < 0.0f || style.strip.widthEnd < 0.0f) {
+        return SetPainterReject(outReject, GeometryRejectKind::InvalidInput, ErrorCode::InvalidArgument,
+                                "StrokeDashedPolyline requires non-negative stroke widths", 180u);
+    }
+    for (size_t i = 0u; i < points.Size(); ++i) {
+        if (!points[i].IsFinite()) {
+            return SetPainterReject(outReject, GeometryRejectKind::NonFiniteValue, ErrorCode::InvalidArgument,
+                                    "StrokeDashedPolyline contains non-finite vertex", 181u, 0u,
+                                    static_cast<uint32_t>(i));
+        }
+    }
+    if (pattern.count == 0u || pattern.count > DashPattern2D::kMaxEntries) {
+        return SetPainterReject(outReject, GeometryRejectKind::InvalidInput, ErrorCode::InvalidArgument,
+                                "StrokeDashedPolyline requires 1..8 dash pattern entries", 182u);
+    }
+
+    double eff[DashPattern2D::kMaxEntries * 2u] = {};
+    uint32_t effCount = pattern.count;
+    double period = 0.0;
+    for (uint32_t i = 0u; i < pattern.count; ++i) {
+        const float v = pattern.lengths[i];
+        if (!IsFiniteFloat(v) || v < 0.0f) {
+            return SetPainterReject(outReject, GeometryRejectKind::InvalidInput, ErrorCode::InvalidArgument,
+                                    "StrokeDashedPolyline pattern entries must be finite and non-negative", 183u, 0u,
+                                    i);
+        }
+        eff[i] = static_cast<double>(v);
+        period += eff[i];
+    }
+    if ((pattern.count % 2u) != 0u) {
+        for (uint32_t i = 0u; i < pattern.count; ++i) {
+            eff[pattern.count + i] = eff[i];
+        }
+        effCount = pattern.count * 2u;
+        period *= 2.0;
+    }
+    if (!(period > 1e-6)) {
+        return SetPainterReject(outReject, GeometryRejectKind::InvalidInput, ErrorCode::InvalidArgument,
+                                "StrokeDashedPolyline pattern total length must be positive", 184u);
+    }
+
+    // Check if there is any positive dash entry at all (e.g., dash=0, gap=10 -> empty output).
+    bool hasAnyDash = false;
+    bool hasAnyGap = false;
+    for (uint32_t i = 0u; i < effCount; ++i) {
+        if ((i % 2u) == 0u && eff[i] > 1e-9) hasAnyDash = true;
+        if ((i % 2u) == 1u && eff[i] > 1e-9) hasAnyGap = true;
+    }
+    if (!hasAnyDash) {
+        return Result<void>::Success();
+    }
+
+    // Solid fallback when no positive gap exists: preserve full polyline/closed loop cleanly.
+    if (!hasAnyGap) {
+        const uint32_t baseOp = static_cast<uint32_t>(m_frozenOps.Size());
+        const size_t opExtra = points.Size() + (closed ? 1u : 0u);
+        if (!EnsureSpace(m_frozenOps, opExtra) || !EnsureSpace(m_frozenPoints, points.Size()) ||
+            !EnsureSpace(m_commands, 1u)) {
+            return SetPainterReject(outReject, GeometryRejectKind::CapacityExceeded, ErrorCode::OutOfMemory,
+                                    "StrokeDashedPolyline solid allocation failed", 185u);
+        }
+        for (size_t i = 0u; i < points.Size(); ++i) {
+            const uint32_t ptIdx = static_cast<uint32_t>(m_frozenPoints.Size());
+            (void)m_frozenPoints.TryPushBack(points[i]);
+            (void)m_frozenOps.TryPushBack(PathOp{i == 0u ? PathOpKind::MoveTo : PathOpKind::LineTo, ptIdx, 1u});
+        }
+        if (closed) {
+            (void)m_frozenOps.TryPushBack(PathOp{PathOpKind::Close, 0u, 0u});
+        }
+        RecordedCommand cmd{};
+        cmd.kind = DrawCmdKind::PathStroke;
+        cmd.targetTransform = m_targetTransform;
+        cmd.ancestorOpacity = m_ancestorOpacity;
+        cmd.firstOp = baseOp;
+        cmd.opCount = static_cast<uint32_t>(m_frozenOps.Size()) - baseOp;
+        cmd.strokeStyle = style;
+        (void)m_commands.TryPushBack(cmd);
+        return Result<void>::Success();
+    }
+
+    // Normalize phase into [0, period) and advance pattern cursor.
+    double phase = std::fmod(static_cast<double>(pattern.phaseOffset), period);
+    if (phase < 0.0) {
+        phase += period;
+    }
+    uint32_t patIdx = 0u;
+    while (eff[patIdx] <= 1e-12) {
+        patIdx = (patIdx + 1u) % effCount;
+    }
+    double patRem = eff[patIdx];
+    double remPhase = phase;
+    while (remPhase >= patRem - 1e-12) {
+        remPhase -= patRem;
+        if (remPhase < 0.0) remPhase = 0.0;
+        patIdx = (patIdx + 1u) % effCount;
+        while (eff[patIdx] <= 1e-12) {
+            patIdx = (patIdx + 1u) % effCount;
+        }
+        patRem = eff[patIdx];
+        if (remPhase <= 1e-12) {
+            remPhase = 0.0;
+            break;
+        }
+    }
+    patRem -= remPhase;
+
+    // Stage dash sub-polylines first so quota/OOM failures remain 100% atomic.
+    Array<Array<Vec2>> dashes(m_allocator);
+    Array<Vec2> curDash(m_allocator);
+    uint32_t stepBudget = m_budget.maxTotalWorkQuota;
+    const size_t edgeCount = closed ? points.Size() : (points.Size() - 1u);
+
+    auto pushDashPoint = [&](Vec2 p) noexcept -> bool {
+        if (!curDash.IsEmpty()) {
+            const Vec2& last = curDash[curDash.Size() - 1u];
+            if (DistD(Vec2D{last.x, last.y}, Vec2D{p.x, p.y}) <= 1e-6) {
+                return true;
+            }
+        }
+        if (!EnsureSpace(curDash, 1u)) {
+            return false;
+        }
+        (void)curDash.TryPushBack(p);
+        return true;
+    };
+
+    auto flushCurrentDash = [&]() noexcept -> bool {
+        if (curDash.Size() >= 2u) {
+            if (!EnsureSpace(dashes, 1u)) {
+                return false;
+            }
+            Array<Vec2> copy(m_allocator);
+            if (!copy.Reserve(curDash.Size())) {
+                return false;
+            }
+            for (size_t k = 0u; k < curDash.Size(); ++k) {
+                (void)copy.TryPushBack(curDash[k]);
+            }
+            (void)dashes.TryPushBack(std::move(copy));
+        }
+        curDash.Clear();
+        return true;
+    };
+
+    for (size_t e = 0u; e < edgeCount; ++e) {
+        const Vec2 a = points[e];
+        const Vec2 b = points[(e + 1u) % points.Size()];
+        const double segLen = DistD(Vec2D{a.x, a.y}, Vec2D{b.x, b.y});
+        if (!(segLen > 1e-9)) {
+            continue;
+        }
+        double cursor = 0.0;
+        if ((patIdx % 2u) == 0u) {
+            if (!pushDashPoint(a)) {
+                return SetPainterReject(outReject, GeometryRejectKind::CapacityExceeded, ErrorCode::OutOfMemory,
+                                        "StrokeDashedPolyline dash point allocation failed", 186u);
+            }
+        }
+        while (cursor < segLen - 1e-9) {
+            if (stepBudget == 0u) {
+                return SetPainterReject(outReject, GeometryRejectKind::QuotaExceeded, ErrorCode::QuotaExceeded,
+                                        "StrokeDashedPolyline exceeded work quota (dash pattern too fine)", 187u);
+            }
+            --stepBudget;
+
+            const double remainingEdge = segLen - cursor;
+            const double step = (patRem < remainingEdge) ? patRem : remainingEdge;
+            const double nextCursor = cursor + step;
+            const double t = nextCursor / segLen;
+            const Vec2 pt(static_cast<float>(static_cast<double>(a.x) + (static_cast<double>(b.x) - a.x) * t),
+                          static_cast<float>(static_cast<double>(a.y) + (static_cast<double>(b.y) - a.y) * t));
+
+            if ((patIdx % 2u) == 0u) {
+                if (!pushDashPoint(pt)) {
+                    return SetPainterReject(outReject, GeometryRejectKind::CapacityExceeded, ErrorCode::OutOfMemory,
+                                            "StrokeDashedPolyline dash point allocation failed", 188u);
+                }
+            }
+
+            cursor = nextCursor;
+            patRem -= step;
+
+            if (patRem <= 1e-9) {
+                const bool wasDash = ((patIdx % 2u) == 0u);
+                patIdx = (patIdx + 1u) % effCount;
+                while (eff[patIdx] <= 1e-12) {
+                    patIdx = (patIdx + 1u) % effCount;
+                }
+                patRem = eff[patIdx];
+                const bool isDashNow = ((patIdx % 2u) == 0u);
+                if (wasDash && !isDashNow) {
+                    if (!flushCurrentDash()) {
+                        return SetPainterReject(outReject, GeometryRejectKind::CapacityExceeded,
+                                                ErrorCode::OutOfMemory, "StrokeDashedPolyline dash commit failed",
+                                                189u);
+                    }
+                } else if (!wasDash && isDashNow && cursor < segLen - 1e-9) {
+                    if (!pushDashPoint(pt)) {
+                        return SetPainterReject(outReject, GeometryRejectKind::CapacityExceeded,
+                                                ErrorCode::OutOfMemory, "StrokeDashedPolyline dash start failed",
+                                                190u);
+                    }
+                }
+            }
+        }
+    }
+
+    if (!flushCurrentDash()) {
+        return SetPainterReject(outReject, GeometryRejectKind::CapacityExceeded, ErrorCode::OutOfMemory,
+                                "StrokeDashedPolyline final dash flush failed", 191u);
+    }
+
+    if (dashes.IsEmpty()) {
+        return Result<void>::Success();
+    }
+
+    // If closed polyline has a dash wrapping across points[0], merge last dash + first dash to preserve join!
+    if (closed && dashes.Size() >= 2u) {
+        const Array<Vec2>& first = dashes[0];
+        const Array<Vec2>& last = dashes[dashes.Size() - 1u];
+        const Vec2& lastEnd = last[last.Size() - 1u];
+        const Vec2& firstStart = first[0];
+        if (DistD(Vec2D{lastEnd.x, lastEnd.y}, Vec2D{firstStart.x, firstStart.y}) <= 1e-5) {
+            Array<Vec2> merged(m_allocator);
+            if (!merged.Reserve(last.Size() + first.Size())) {
+                return SetPainterReject(outReject, GeometryRejectKind::CapacityExceeded, ErrorCode::OutOfMemory,
+                                        "StrokeDashedPolyline wrap merge allocation failed", 192u);
+            }
+            for (size_t k = 0u; k < last.Size(); ++k) (void)merged.TryPushBack(last[k]);
+            for (size_t k = 1u; k < first.Size(); ++k) (void)merged.TryPushBack(first[k]);
+            dashes[0] = std::move(merged);
+            dashes.PopBack();
+        }
+    }
+
+    size_t totalOps = 0u;
+    for (size_t d = 0u; d < dashes.Size(); ++d) {
+        totalOps += dashes[d].Size();
+    }
+    if (!EnsureSpace(m_frozenOps, totalOps) || !EnsureSpace(m_frozenPoints, totalOps) || !EnsureSpace(m_commands, 1u)) {
+        return SetPainterReject(outReject, GeometryRejectKind::CapacityExceeded, ErrorCode::OutOfMemory,
+                                "StrokeDashedPolyline frozen path allocation failed", 193u);
+    }
+
+    const uint32_t baseOp = static_cast<uint32_t>(m_frozenOps.Size());
+    for (size_t d = 0u; d < dashes.Size(); ++d) {
+        const Array<Vec2>& sp = dashes[d];
+        for (size_t k = 0u; k < sp.Size(); ++k) {
+            const uint32_t ptIdx = static_cast<uint32_t>(m_frozenPoints.Size());
+            (void)m_frozenPoints.TryPushBack(sp[k]);
+            (void)m_frozenOps.TryPushBack(PathOp{k == 0u ? PathOpKind::MoveTo : PathOpKind::LineTo, ptIdx, 1u});
+        }
+    }
+
+    RecordedCommand cmd{};
+    cmd.kind = DrawCmdKind::PathStroke;
+    cmd.targetTransform = m_targetTransform;
+    cmd.ancestorOpacity = m_ancestorOpacity;
+    cmd.firstOp = baseOp;
+    cmd.opCount = static_cast<uint32_t>(m_frozenOps.Size()) - baseOp;
+    cmd.strokeStyle = style;
+    (void)m_commands.TryPushBack(cmd);
+    return Result<void>::Success();
+}
+
+Result<void> Painter2D::DrawNineSlice(const NineSliceDesc& desc, GeometryRejectInfo* outReject) noexcept {
+    if (!m_initialized) {
+        return SetPainterReject(outReject, GeometryRejectKind::InvalidInput, ErrorCode::InvalidState,
+                                "Painter2D not initialized", 194u);
+    }
+    if (!IsFiniteTransform2D(m_targetTransform) || !IsFiniteFloat(m_ancestorOpacity)) {
+        return SetPainterReject(outReject, GeometryRejectKind::NonFiniteValue, ErrorCode::InvalidArgument,
+                                "DrawNineSlice requires finite transform and opacity", 195u);
+    }
+    // Validate descriptor eagerly so invalid calls fail closed immediately at record time.
+    FixedArray<Vertex2D, 16> probeVerts{};
+    FixedArray<uint16_t, 54> probeIdx{};
+    const Result<void> valid = BuildNineSliceMesh(desc, probeVerts, probeIdx, outReject);
+    if (valid.IsErr()) {
+        return valid;
+    }
+    if (!EnsureSpace(m_commands, 1u)) {
+        return SetPainterReject(outReject, GeometryRejectKind::CapacityExceeded, ErrorCode::OutOfMemory,
+                                "DrawNineSlice command allocation failed", 196u);
+    }
+    RecordedCommand cmd{};
+    cmd.kind = DrawCmdKind::NineSlice;
+    cmd.targetTransform = m_targetTransform;
+    cmd.ancestorOpacity = m_ancestorOpacity;
+    cmd.nineSlice = desc;
+    (void)m_commands.TryPushBack(cmd);
+    return Result<void>::Success();
+}
+
 Result<PainterStats> Painter2D::Submit(IGeometryReservationSink& sink, const GeometrySubmitMeta& baseMeta,
                                        const GeometryBatchLimits& limits, GeometryRejectInfo* outReject) noexcept {
     if (!m_initialized) {
@@ -2162,17 +2841,24 @@ Result<PainterStats> Painter2D::Submit(IGeometryReservationSink& sink, const Geo
                 uint32_t segs = 0u;
                 double sagitta = 0.0;
                 uint32_t tier = 0u;
-                const Result<void> arRes = runWithToleranceFallback(
-                    [&](double tol) noexcept -> Result<void> {
-                        const Result<uint32_t> sr = GeometryTessellator2D::ComputeArcSegments(
-                            static_cast<double>(cmd.outerRadius), absSweep, cmd.targetTransform, tol,
-                            m_budget.maxArcSegments, &sagitta, outReject);
-                        if (sr.IsErr()) return Result<void>::Failure(sr.GetError());
-                        segs = sr.Value();
-                        return Result<void>::Success();
-                    },
-                    tier);
-                if (arRes.IsErr()) return Result<PainterStats>::Failure(arRes.GetError());
+                if (cmd.explicitSegments > 0u) {
+                    segs = cmd.explicitSegments;
+                    const double R = static_cast<double>(cmd.outerRadius) * MaxSingularValue2x2(cmd.targetTransform);
+                    const double halfAngle = absSweep / (2.0 * static_cast<double>(segs));
+                    sagitta = R * (1.0 - std::cos(halfAngle));
+                } else {
+                    const Result<void> arRes = runWithToleranceFallback(
+                        [&](double tol) noexcept -> Result<void> {
+                            const Result<uint32_t> sr = GeometryTessellator2D::ComputeArcSegments(
+                                static_cast<double>(cmd.outerRadius), absSweep, cmd.targetTransform, tol,
+                                m_budget.maxArcSegments, &sagitta, outReject);
+                            if (sr.IsErr()) return Result<void>::Failure(sr.GetError());
+                            segs = sr.Value();
+                            return Result<void>::Success();
+                        },
+                        tier);
+                    if (arRes.IsErr()) return Result<PainterStats>::Failure(arRes.GetError());
+                }
                 if (tier > stats.actualToleranceTier) stats.actualToleranceTier = tier;
                 if (sagitta > stats.maxArcSagittaPx) stats.maxArcSagittaPx = sagitta;
                 if (segs == 0u) break;
@@ -2267,18 +2953,25 @@ Result<PainterStats> Painter2D::Submit(IGeometryReservationSink& sink, const Geo
                 uint32_t segs = 0u;
                 double sagitta = 0.0;
                 uint32_t tier = 0u;
-                // Ring uniformly uses outer radius for subdivision count (geometry.md §5.2).
-                const Result<void> arRes = runWithToleranceFallback(
-                    [&](double tol) noexcept -> Result<void> {
-                        const Result<uint32_t> sr = GeometryTessellator2D::ComputeArcSegments(
-                            static_cast<double>(cmd.outerRadius), absSweep, cmd.targetTransform, tol,
-                            m_budget.maxArcSegments, &sagitta, outReject);
-                        if (sr.IsErr()) return Result<void>::Failure(sr.GetError());
-                        segs = sr.Value();
-                        return Result<void>::Success();
-                    },
-                    tier);
-                if (arRes.IsErr()) return Result<PainterStats>::Failure(arRes.GetError());
+                if (cmd.explicitSegments > 0u) {
+                    segs = cmd.explicitSegments;
+                    const double R = static_cast<double>(cmd.outerRadius) * MaxSingularValue2x2(cmd.targetTransform);
+                    const double halfAngle = absSweep / (2.0 * static_cast<double>(segs));
+                    sagitta = R * (1.0 - std::cos(halfAngle));
+                } else {
+                    // Ring uniformly uses outer radius for subdivision count (geometry.md §5.2).
+                    const Result<void> arRes = runWithToleranceFallback(
+                        [&](double tol) noexcept -> Result<void> {
+                            const Result<uint32_t> sr = GeometryTessellator2D::ComputeArcSegments(
+                                static_cast<double>(cmd.outerRadius), absSweep, cmd.targetTransform, tol,
+                                m_budget.maxArcSegments, &sagitta, outReject);
+                            if (sr.IsErr()) return Result<void>::Failure(sr.GetError());
+                            segs = sr.Value();
+                            return Result<void>::Success();
+                        },
+                        tier);
+                    if (arRes.IsErr()) return Result<PainterStats>::Failure(arRes.GetError());
+                }
                 if (tier > stats.actualToleranceTier) stats.actualToleranceTier = tier;
                 if (sagitta > stats.maxArcSagittaPx) stats.maxArcSagittaPx = sagitta;
                 if (segs == 0u) break;
@@ -2489,6 +3182,515 @@ Result<PainterStats> Painter2D::Submit(IGeometryReservationSink& sink, const Geo
                         builder.AppendIndexedMesh(verts.AsSpan(), indices.AsSpan(), negDet, outReject);
                     if (am.IsErr()) return Result<PainterStats>::Failure(am.GetError());
                 }
+                break;
+            }
+
+            case DrawCmdKind::RoundedRectFillAA: {
+                auto emitFilledRoundedRectAA = [&](double rx0, double ry0, double rw, double rh,
+                                                   const double clampedR[4], const FillStyle2D& fillStyle,
+                                                   double fringePx) noexcept -> Result<void> {
+                    const double rx1 = rx0 + rw;
+                    const double ry1 = ry0 + rh;
+                    const double cx[4] = {rx0 + clampedR[0], rx1 - clampedR[1], rx1 - clampedR[2], rx0 + clampedR[3]};
+                    const double cy[4] = {ry0 + clampedR[0], ry0 + clampedR[1], ry1 - clampedR[2], ry1 - clampedR[3]};
+                    const double startA[4] = {kPiD, 1.5 * kPiD, 0.0, 0.5 * kPiD};
+
+                    Array<Vec2> localPts(m_allocator);
+                    if (!localPts.Reserve(32u)) {
+                        return SetPainterReject(outReject, GeometryRejectKind::CapacityExceeded, ErrorCode::OutOfMemory,
+                                                "RoundedRectFillAA contour allocation failed", 210u, cmdIdx);
+                    }
+                    for (size_t c = 0u; c < 4u; ++c) {
+                        if (clampedR[c] <= 1e-6) {
+                            if (!EnsureSpace(localPts, 1u)) {
+                                return SetPainterReject(outReject, GeometryRejectKind::CapacityExceeded,
+                                                        ErrorCode::OutOfMemory, "RoundedRectFillAA point alloc failed",
+                                                        211u, cmdIdx);
+                            }
+                            (void)localPts.TryPushBack(Vec2(static_cast<float>(cx[c]), static_cast<float>(cy[c])));
+                        } else {
+                            uint32_t segs = 0u;
+                            double sagitta = 0.0;
+                            uint32_t tier = 0u;
+                            const Result<void> arRes = runWithToleranceFallback(
+                                [&](double tol) noexcept -> Result<void> {
+                                    const Result<uint32_t> sr = GeometryTessellator2D::ComputeArcSegments(
+                                        clampedR[c], kHalfPiD, cmd.targetTransform, tol, m_budget.maxArcSegments,
+                                        &sagitta, outReject);
+                                    if (sr.IsErr()) return Result<void>::Failure(sr.GetError());
+                                    segs = sr.Value();
+                                    return Result<void>::Success();
+                                },
+                                tier);
+                            if (arRes.IsErr()) return arRes;
+                            if (tier > stats.actualToleranceTier) stats.actualToleranceTier = tier;
+                            if (sagitta > stats.maxArcSagittaPx) stats.maxArcSagittaPx = sagitta;
+                            if (segs == 0u) segs = 1u;
+                            if (!EnsureSpace(localPts, static_cast<size_t>(segs) + 1u)) {
+                                return SetPainterReject(outReject, GeometryRejectKind::CapacityExceeded,
+                                                        ErrorCode::OutOfMemory, "RoundedRectFillAA arc alloc failed",
+                                                        212u, cmdIdx);
+                            }
+                            for (uint32_t k = 0u; k <= segs; ++k) {
+                                const double a =
+                                    startA[c] + kHalfPiD * (static_cast<double>(k) / static_cast<double>(segs));
+                                (void)localPts.TryPushBack(
+                                    Vec2(static_cast<float>(cx[c] + std::cos(a) * clampedR[c]),
+                                         static_cast<float>(cy[c] + std::sin(a) * clampedR[c])));
+                            }
+                        }
+                    }
+
+                    // Transform to target space and deduplicate coincident seam vertices.
+                    const uint32_t colPremul = ToPremulWithOpacity(fillStyle.colorRGBA, cmd.ancestorOpacity,
+                                                                   fillStyle.premultipliedColor);
+                    Array<Vertex2D> verts(m_allocator);
+                    if (!verts.Reserve(localPts.Size() * 2u)) {
+                        return SetPainterReject(outReject, GeometryRejectKind::CapacityExceeded, ErrorCode::OutOfMemory,
+                                                "RoundedRectFillAA vertex alloc failed", 213u, cmdIdx);
+                    }
+                    for (size_t i = 0u; i < localPts.Size(); ++i) {
+                        const size_t srcIdx = negDet ? (localPts.Size() - 1u - i) : i;
+                        const Vec2 lp = localPts[srcIdx];
+                        const Vec2 tp = cmd.targetTransform.Apply(lp);
+                        if (!tp.IsFinite()) {
+                            return SetPainterReject(outReject, GeometryRejectKind::NonFiniteValue,
+                                                    ErrorCode::InvalidArgument,
+                                                    "RoundedRectFillAA transformed vertex non-finite", 214u, cmdIdx);
+                        }
+                        if (!verts.IsEmpty()) {
+                            const Vertex2D& prev = verts[verts.Size() - 1u];
+                            if (DistD(Vec2D{prev.x, prev.y}, Vec2D{tp.x, tp.y}) <= 1e-4) {
+                                continue;
+                            }
+                        }
+                        const float u = static_cast<float>((static_cast<double>(lp.x) - rx0) / rw);
+                        const float v = static_cast<float>((static_cast<double>(lp.y) - ry0) / rh);
+                        (void)verts.TryPushBack(Vertex2D{tp.x, tp.y, colPremul, u, v});
+                    }
+                    if (verts.Size() >= 2u && DistD(Vec2D{verts[0].x, verts[0].y},
+                                                    Vec2D{verts[verts.Size() - 1u].x, verts[verts.Size() - 1u].y}) <=
+                                                  1e-4) {
+                        verts.PopBack();
+                    }
+                    const size_t n = verts.Size();
+                    if (n < 3u) {
+                        return SetPainterReject(outReject, GeometryRejectKind::SingularTransform,
+                                                ErrorCode::InvalidArgument,
+                                                "RoundedRectFillAA collapsed under singular transform", 215u, cmdIdx);
+                    }
+
+                    Array<uint32_t> indices(m_allocator);
+                    Array<uint32_t> contour(m_allocator);
+                    if (!indices.Reserve((n - 2u) * 3u + n * 6u) || !contour.Reserve(n)) {
+                        return SetPainterReject(outReject, GeometryRejectKind::CapacityExceeded, ErrorCode::OutOfMemory,
+                                                "RoundedRectFillAA index alloc failed", 216u, cmdIdx);
+                    }
+                    for (size_t k = 1u; k + 1u < n; ++k) {
+                        (void)indices.TryPushBack(0u);
+                        (void)indices.TryPushBack(static_cast<uint32_t>(k));
+                        (void)indices.TryPushBack(static_cast<uint32_t>(k + 1u));
+                    }
+                    for (size_t i = 0u; i < n; ++i) {
+                        (void)contour.TryPushBack(static_cast<uint32_t>(i));
+                    }
+
+                    AAMode2D resolvedAA = AAMode2D::Fringe1Px;
+                    if (!TryAppendAAFringeClosedContour(m_allocator, verts, indices, contour.AsSpan(), 1.0, 4.0,
+                                                        fringePx)) {
+                        if (fillStyle.aaFallback == AAFallbackPolicy::StrictReject) {
+                            return SetPainterReject(outReject, GeometryRejectKind::DegenerateTopology,
+                                                    ErrorCode::InvalidState,
+                                                    "RoundedRectFillAA fringe failed under StrictReject", 217u, cmdIdx);
+                        }
+                        resolvedAA = (fillStyle.aaFallback == AAFallbackPolicy::FallbackToMsaa)
+                                         ? AAMode2D::MsaaFallback
+                                         : AAMode2D::None;
+                        const uint32_t fallbackCol = EffectiveColorRGBA8(fillStyle.colorRGBA, cmd.ancestorOpacity,
+                                                                         fillStyle.premultipliedColor);
+                        for (size_t i = 0u; i < n; ++i) {
+                            verts[i].colorRGBA = fallbackCol;
+                        }
+                    }
+                    stats.actualAAMode = resolvedAA;
+                    return builder.AppendIndexedMesh(verts.AsSpan(), indices.AsSpan(), false, outReject);
+                };
+
+                const double rw = static_cast<double>(cmd.sizeOrAxisStart.x);
+                const double rh = static_cast<double>(cmd.sizeOrAxisStart.y);
+                const double maxR = 0.5 * (rw < rh ? rw : rh);
+                double clampedR[4];
+                for (size_t i = 0u; i < 4u; ++i) {
+                    const double ri = static_cast<double>(cmd.cornerRadii[i]);
+                    clampedR[i] = ri > maxR ? maxR : ri;
+                }
+                const Result<void> rr = emitFilledRoundedRectAA(
+                    static_cast<double>(cmd.centerOrMin.x), static_cast<double>(cmd.centerOrMin.y), rw, rh, clampedR,
+                    cmd.fillStyle, static_cast<double>(cmd.fringeWidthPx));
+                if (rr.IsErr()) return Result<PainterStats>::Failure(rr.GetError());
+                break;
+            }
+
+            case DrawCmdKind::RoundedRectStrokeAA: {
+                const double x0 = static_cast<double>(cmd.centerOrMin.x);
+                const double y0 = static_cast<double>(cmd.centerOrMin.y);
+                const double rw = static_cast<double>(cmd.sizeOrAxisStart.x);
+                const double rh = static_cast<double>(cmd.sizeOrAxisStart.y);
+                const double x1 = x0 + rw;
+                const double y1 = y0 + rh;
+                double strokeW = static_cast<double>(cmd.strokeWidth);
+                if (cmd.strokeStyle.strip.widthSpace == StripWidthSpace::TargetPixels) {
+                    const double sv = MaxSingularValue2x2(cmd.targetTransform);
+                    if (!(sv > 1e-6)) {
+                        const Result<void> err = SetPainterReject(
+                            outReject, GeometryRejectKind::SingularTransform, ErrorCode::InvalidArgument,
+                            "RoundedRectStrokeAA singular transform for TargetPixels width", 220u, cmdIdx);
+                        return Result<PainterStats>::Failure(err.GetError());
+                    }
+                    strokeW /= sv;
+                }
+                const double minDim = rw < rh ? rw : rh;
+                const double maxR = 0.5 * minDim;
+                double r[4];
+                for (size_t i = 0u; i < 4u; ++i) {
+                    const double ri = static_cast<double>(cmd.cornerRadii[i]);
+                    r[i] = ri > maxR ? maxR : ri;
+                }
+                const double hw = 0.5 * strokeW;
+                const double ox0 = x0 - hw;
+                const double oy0 = y0 - hw;
+                const double ow = rw + strokeW;
+                const double oh = rh + strokeW;
+                const double cxOut[4] = {x0 + r[0], x1 - r[1], x1 - r[2], x0 + r[3]};
+                const double cyOut[4] = {y0 + r[0], y0 + r[1], y1 - r[2], y1 - r[3]};
+                const double startA[4] = {kPiD, 1.5 * kPiD, 0.0, 0.5 * kPiD};
+                const uint32_t colPremul = ToPremulWithOpacity(cmd.fillStyle.colorRGBA, cmd.ancestorOpacity,
+                                                               cmd.fillStyle.premultipliedColor);
+
+                if (strokeW >= minDim - 1e-5) {
+                    // Inner hole collapses completely: emit solid expanded outer rounded rect + outer AA fringe.
+                    Array<Vec2> localPts(m_allocator);
+                    if (!localPts.Reserve(32u)) {
+                        return Result<PainterStats>::Failure(Error{ErrorCode::OutOfMemory,
+                                                                   StringView("Geometry.Painter"),
+                                                                   StringView("RoundedRectStrokeAA solid alloc failed"),
+                                                                   221u});
+                    }
+                    for (size_t c = 0u; c < 4u; ++c) {
+                        const double ro = r[c] + hw;
+                        uint32_t segs = 0u;
+                        double sagitta = 0.0;
+                        uint32_t tier = 0u;
+                        const Result<void> arRes = runWithToleranceFallback(
+                            [&](double tol) noexcept -> Result<void> {
+                                const Result<uint32_t> sr = GeometryTessellator2D::ComputeArcSegments(
+                                    ro, kHalfPiD, cmd.targetTransform, tol, m_budget.maxArcSegments, &sagitta,
+                                    outReject);
+                                if (sr.IsErr()) return Result<void>::Failure(sr.GetError());
+                                segs = sr.Value();
+                                return Result<void>::Success();
+                            },
+                            tier);
+                        if (arRes.IsErr()) return Result<PainterStats>::Failure(arRes.GetError());
+                        if (tier > stats.actualToleranceTier) stats.actualToleranceTier = tier;
+                        if (sagitta > stats.maxArcSagittaPx) stats.maxArcSagittaPx = sagitta;
+                        if (segs == 0u) segs = 1u;
+                        if (!EnsureSpace(localPts, static_cast<size_t>(segs) + 1u)) {
+                            return Result<PainterStats>::Failure(Error{ErrorCode::OutOfMemory,
+                                                                       StringView("Geometry.Painter"),
+                                                                       StringView("RoundedRectStrokeAA arc alloc"),
+                                                                       222u});
+                        }
+                        for (uint32_t k = 0u; k <= segs; ++k) {
+                            const double a =
+                                startA[c] + kHalfPiD * (static_cast<double>(k) / static_cast<double>(segs));
+                            (void)localPts.TryPushBack(Vec2(static_cast<float>(cxOut[c] + std::cos(a) * ro),
+                                                            static_cast<float>(cyOut[c] + std::sin(a) * ro)));
+                        }
+                    }
+
+                    Array<Vertex2D> verts(m_allocator);
+                    if (!verts.Reserve(localPts.Size() * 2u)) {
+                        return Result<PainterStats>::Failure(Error{ErrorCode::OutOfMemory,
+                                                                   StringView("Geometry.Painter"),
+                                                                   StringView("RoundedRectStrokeAA vert alloc"), 223u});
+                    }
+                    for (size_t i = 0u; i < localPts.Size(); ++i) {
+                        const size_t srcIdx = negDet ? (localPts.Size() - 1u - i) : i;
+                        const Vec2 lp = localPts[srcIdx];
+                        const Vec2 tp = cmd.targetTransform.Apply(lp);
+                        if (!verts.IsEmpty()) {
+                            const Vertex2D& prev = verts[verts.Size() - 1u];
+                            if (DistD(Vec2D{prev.x, prev.y}, Vec2D{tp.x, tp.y}) <= 1e-4) continue;
+                        }
+                        const float u = static_cast<float>((static_cast<double>(lp.x) - ox0) / ow);
+                        const float v = static_cast<float>((static_cast<double>(lp.y) - oy0) / oh);
+                        (void)verts.TryPushBack(Vertex2D{tp.x, tp.y, colPremul, u, v});
+                    }
+                    if (verts.Size() >= 2u && DistD(Vec2D{verts[0].x, verts[0].y},
+                                                    Vec2D{verts[verts.Size() - 1u].x, verts[verts.Size() - 1u].y}) <=
+                                                  1e-4) {
+                        verts.PopBack();
+                    }
+                    const size_t n = verts.Size();
+                    if (n < 3u) {
+                        const Result<void> err = SetPainterReject(
+                            outReject, GeometryRejectKind::SingularTransform, ErrorCode::InvalidArgument,
+                            "RoundedRectStrokeAA collapsed under singular transform", 224u, cmdIdx);
+                        return Result<PainterStats>::Failure(err.GetError());
+                    }
+                    Array<uint32_t> indices(m_allocator);
+                    Array<uint32_t> contour(m_allocator);
+                    if (!indices.Reserve((n - 2u) * 3u + n * 6u) || !contour.Reserve(n)) {
+                        return Result<PainterStats>::Failure(Error{ErrorCode::OutOfMemory,
+                                                                   StringView("Geometry.Painter"),
+                                                                   StringView("RoundedRectStrokeAA idx alloc"), 225u});
+                    }
+                    for (size_t k = 1u; k + 1u < n; ++k) {
+                        (void)indices.TryPushBack(0u);
+                        (void)indices.TryPushBack(static_cast<uint32_t>(k));
+                        (void)indices.TryPushBack(static_cast<uint32_t>(k + 1u));
+                    }
+                    for (size_t i = 0u; i < n; ++i) (void)contour.TryPushBack(static_cast<uint32_t>(i));
+
+                    AAMode2D resolvedAA = AAMode2D::Fringe1Px;
+                    if (!TryAppendAAFringeClosedContour(m_allocator, verts, indices, contour.AsSpan(), 1.0, 4.0,
+                                                        static_cast<double>(cmd.fringeWidthPx))) {
+                        if (cmd.fillStyle.aaFallback == AAFallbackPolicy::StrictReject) {
+                            const Result<void> err = SetPainterReject(
+                                outReject, GeometryRejectKind::DegenerateTopology, ErrorCode::InvalidState,
+                                "RoundedRectStrokeAA solid fringe failed under StrictReject", 226u, cmdIdx);
+                            return Result<PainterStats>::Failure(err.GetError());
+                        }
+                        resolvedAA = (cmd.fillStyle.aaFallback == AAFallbackPolicy::FallbackToMsaa)
+                                         ? AAMode2D::MsaaFallback
+                                         : AAMode2D::None;
+                    }
+                    stats.actualAAMode = resolvedAA;
+                    const Result<void> am =
+                        builder.AppendIndexedMesh(verts.AsSpan(), indices.AsSpan(), false, outReject);
+                    if (am.IsErr()) return Result<PainterStats>::Failure(am.GetError());
+                    break;
+                }
+
+                // Annular rounded-rect stroke: paired outer & inner rings + outer and inner AA fringes.
+                const double sharpInX[4] = {x0 + hw, x1 - hw, x1 - hw, x0 + hw};
+                const double sharpInY[4] = {y0 + hw, y0 + hw, y1 - hw, y1 - hw};
+
+                Array<Vec2> localOuter(m_allocator);
+                Array<Vec2> localInner(m_allocator);
+                if (!localOuter.Reserve(32u) || !localInner.Reserve(32u)) {
+                    return Result<PainterStats>::Failure(Error{ErrorCode::OutOfMemory, StringView("Geometry.Painter"),
+                                                               StringView("RoundedRectStrokeAA pair alloc failed"),
+                                                               227u});
+                }
+
+                for (size_t c = 0u; c < 4u; ++c) {
+                    const double ro = r[c] + hw;
+                    const bool hasInnerArc = (r[c] > hw + 1e-6);
+                    const double ri = hasInnerArc ? (r[c] - hw) : 0.0;
+                    const double cxIn = hasInnerArc ? cxOut[c] : sharpInX[c];
+                    const double cyIn = hasInnerArc ? cyOut[c] : sharpInY[c];
+
+                    uint32_t segs = 0u;
+                    double sagitta = 0.0;
+                    uint32_t tier = 0u;
+                    const Result<void> arRes = runWithToleranceFallback(
+                        [&](double tol) noexcept -> Result<void> {
+                            const Result<uint32_t> sr = GeometryTessellator2D::ComputeArcSegments(
+                                ro, kHalfPiD, cmd.targetTransform, tol, m_budget.maxArcSegments, &sagitta, outReject);
+                            if (sr.IsErr()) return Result<void>::Failure(sr.GetError());
+                            segs = sr.Value();
+                            return Result<void>::Success();
+                        },
+                        tier);
+                    if (arRes.IsErr()) return Result<PainterStats>::Failure(arRes.GetError());
+                    if (tier > stats.actualToleranceTier) stats.actualToleranceTier = tier;
+                    if (sagitta > stats.maxArcSagittaPx) stats.maxArcSagittaPx = sagitta;
+                    if (segs == 0u) segs = 1u;
+
+                    if (!EnsureSpace(localOuter, static_cast<size_t>(segs) + 1u) ||
+                        !EnsureSpace(localInner, static_cast<size_t>(segs) + 1u)) {
+                        return Result<PainterStats>::Failure(Error{ErrorCode::OutOfMemory,
+                                                                   StringView("Geometry.Painter"),
+                                                                   StringView("RoundedRectStrokeAA arc grow failed"),
+                                                                   228u});
+                    }
+                    for (uint32_t k = 0u; k <= segs; ++k) {
+                        const double a = startA[c] + kHalfPiD * (static_cast<double>(k) / static_cast<double>(segs));
+                        const double cs = std::cos(a);
+                        const double sn = std::sin(a);
+                        (void)localOuter.TryPushBack(
+                            Vec2(static_cast<float>(cxOut[c] + cs * ro), static_cast<float>(cyOut[c] + sn * ro)));
+                        (void)localInner.TryPushBack(
+                            Vec2(static_cast<float>(cxIn + cs * ri), static_cast<float>(cyIn + sn * ri)));
+                    }
+                }
+
+                // Deduplicate outer and inner rings into unique target-space vertices while keeping exact pairing.
+                const size_t pairCount = localOuter.Size();
+                Array<Vertex2D> verts(m_allocator);
+                Array<uint32_t> outerContour(m_allocator);
+                Array<uint32_t> innerContour(m_allocator);
+                Array<uint32_t> pairOutIdx(m_allocator);
+                Array<uint32_t> pairInIdx(m_allocator);
+                if (!verts.Reserve(pairCount * 4u) || !outerContour.Reserve(pairCount) ||
+                    !innerContour.Reserve(pairCount) || !pairOutIdx.Reserve(pairCount) ||
+                    !pairInIdx.Reserve(pairCount)) {
+                    return Result<PainterStats>::Failure(Error{ErrorCode::OutOfMemory, StringView("Geometry.Painter"),
+                                                               StringView("RoundedRectStrokeAA ring alloc failed"),
+                                                               229u});
+                }
+
+                auto internRingVert = [&](Vec2 lp, Array<uint32_t>& ringContour, uint32_t& outIndex) noexcept -> bool {
+                    const Vec2 tp = cmd.targetTransform.Apply(lp);
+                    if (!tp.IsFinite()) return false;
+                    if (!ringContour.IsEmpty()) {
+                        const Vertex2D& lastV = verts[ringContour[ringContour.Size() - 1u]];
+                        if (DistD(Vec2D{lastV.x, lastV.y}, Vec2D{tp.x, tp.y}) <= 1e-4) {
+                            outIndex = ringContour[ringContour.Size() - 1u];
+                            return true;
+                        }
+                        const Vertex2D& firstV = verts[ringContour[0]];
+                        if (ringContour.Size() >= 2u && DistD(Vec2D{firstV.x, firstV.y}, Vec2D{tp.x, tp.y}) <= 1e-4) {
+                            outIndex = ringContour[0];
+                            return true;
+                        }
+                    }
+                    const uint32_t idx = static_cast<uint32_t>(verts.Size());
+                    const float u = static_cast<float>((static_cast<double>(lp.x) - ox0) / ow);
+                    const float v = static_cast<float>((static_cast<double>(lp.y) - oy0) / oh);
+                    if (!EnsureSpace(verts, 1u) || !EnsureSpace(ringContour, 1u)) return false;
+                    (void)verts.TryPushBack(Vertex2D{tp.x, tp.y, colPremul, u, v});
+                    (void)ringContour.TryPushBack(idx);
+                    outIndex = idx;
+                    return true;
+                };
+
+                for (size_t k = 0u; k < pairCount; ++k) {
+                    uint32_t oIdx = 0u;
+                    uint32_t iIdx = 0u;
+                    if (!internRingVert(localOuter[k], outerContour, oIdx) ||
+                        !internRingVert(localInner[k], innerContour, iIdx)) {
+                        const Result<void> err = SetPainterReject(
+                            outReject, GeometryRejectKind::NonFiniteValue, ErrorCode::InvalidArgument,
+                            "RoundedRectStrokeAA transformed vertex invalid", 230u, cmdIdx);
+                        return Result<PainterStats>::Failure(err.GetError());
+                    }
+                    (void)pairOutIdx.TryPushBack(oIdx);
+                    (void)pairInIdx.TryPushBack(iIdx);
+                }
+
+                if (outerContour.Size() < 3u || innerContour.Size() < 3u) {
+                    const Result<void> err = SetPainterReject(
+                        outReject, GeometryRejectKind::SingularTransform, ErrorCode::InvalidArgument,
+                        "RoundedRectStrokeAA contour collapsed under singular transform", 231u, cmdIdx);
+                    return Result<PainterStats>::Failure(err.GetError());
+                }
+
+                Array<uint32_t> indices(m_allocator);
+                if (!indices.Reserve(pairCount * 6u + (outerContour.Size() + innerContour.Size()) * 6u)) {
+                    return Result<PainterStats>::Failure(Error{ErrorCode::OutOfMemory, StringView("Geometry.Painter"),
+                                                               StringView("RoundedRectStrokeAA indices alloc failed"),
+                                                               232u});
+                }
+
+                for (size_t k = 0u; k < pairCount; ++k) {
+                    const size_t kNext = (k + 1u) % pairCount;
+                    const uint32_t o0 = pairOutIdx[k];
+                    const uint32_t o1 = pairOutIdx[kNext];
+                    const uint32_t i0 = pairInIdx[k];
+                    const uint32_t i1 = pairInIdx[kNext];
+                    if (o0 != o1) {
+                        if (!negDet) {
+                            (void)indices.TryPushBack(i0);
+                            (void)indices.TryPushBack(o0);
+                            (void)indices.TryPushBack(o1);
+                        } else {
+                            (void)indices.TryPushBack(i0);
+                            (void)indices.TryPushBack(o1);
+                            (void)indices.TryPushBack(o0);
+                        }
+                    }
+                    if (i0 != i1) {
+                        if (!negDet) {
+                            (void)indices.TryPushBack(i0);
+                            (void)indices.TryPushBack(o1);
+                            (void)indices.TryPushBack(i1);
+                        } else {
+                            (void)indices.TryPushBack(i0);
+                            (void)indices.TryPushBack(i1);
+                            (void)indices.TryPushBack(o1);
+                        }
+                    }
+                }
+
+                if (negDet) {
+                    for (size_t a = 0u, b = outerContour.Size() - 1u; a < b; ++a, --b) {
+                        const uint32_t tmp = outerContour[a];
+                        outerContour[a] = outerContour[b];
+                        outerContour[b] = tmp;
+                    }
+                    for (size_t a = 0u, b = innerContour.Size() - 1u; a < b; ++a, --b) {
+                        const uint32_t tmp = innerContour[a];
+                        innerContour[a] = innerContour[b];
+                        innerContour[b] = tmp;
+                    }
+                }
+
+                const size_t savedVerts = verts.Size();
+                const size_t savedIndices = indices.Size();
+                const double fringePx = static_cast<double>(cmd.fringeWidthPx);
+                const bool aaOk =
+                    TryAppendAAFringeClosedContour(m_allocator, verts, indices, outerContour.AsSpan(), 1.0, 4.0,
+                                                   fringePx) &&
+                    TryAppendAAFringeClosedContour(m_allocator, verts, indices, innerContour.AsSpan(), -1.0, 4.0,
+                                                   fringePx);
+                AAMode2D resolvedAA = AAMode2D::Fringe1Px;
+                if (!aaOk) {
+                    while (verts.Size() > savedVerts) verts.PopBack();
+                    while (indices.Size() > savedIndices) indices.PopBack();
+                    if (cmd.fillStyle.aaFallback == AAFallbackPolicy::StrictReject) {
+                        const Result<void> err = SetPainterReject(
+                            outReject, GeometryRejectKind::DegenerateTopology, ErrorCode::InvalidState,
+                            "RoundedRectStrokeAA fringe failed under StrictReject", 233u, cmdIdx);
+                        return Result<PainterStats>::Failure(err.GetError());
+                    }
+                    resolvedAA = (cmd.fillStyle.aaFallback == AAFallbackPolicy::FallbackToMsaa)
+                                     ? AAMode2D::MsaaFallback
+                                     : AAMode2D::None;
+                }
+                stats.actualAAMode = resolvedAA;
+                const Result<void> am = builder.AppendIndexedMesh(verts.AsSpan(), indices.AsSpan(), false, outReject);
+                if (am.IsErr()) return Result<PainterStats>::Failure(am.GetError());
+                break;
+            }
+
+            case DrawCmdKind::NineSlice: {
+                FixedArray<Vertex2D, 16> nsVerts{};
+                FixedArray<uint16_t, 54> nsIdx16{};
+                const Result<void> built = BuildNineSliceMesh(cmd.nineSlice, nsVerts, nsIdx16, outReject);
+                if (built.IsErr()) return Result<PainterStats>::Failure(built.GetError());
+
+                FixedArray<uint32_t, 54> nsIdx32{};
+                for (size_t i = 0u; i < kNineSliceVertexCount; ++i) {
+                    const Vec2 tp = cmd.targetTransform.Apply(Vec2(nsVerts[i].x, nsVerts[i].y));
+                    if (!tp.IsFinite()) {
+                        const Result<void> err = SetPainterReject(
+                            outReject, GeometryRejectKind::NonFiniteValue, ErrorCode::InvalidArgument,
+                            "NineSlice transformed vertex is non-finite", 235u, cmdIdx, static_cast<uint32_t>(i));
+                        return Result<PainterStats>::Failure(err.GetError());
+                    }
+                    nsVerts[i].x = tp.x;
+                    nsVerts[i].y = tp.y;
+                    nsVerts[i].colorRGBA = ApplyOpacityToRGBA8(nsVerts[i].colorRGBA, cmd.ancestorOpacity);
+                }
+                for (size_t i = 0u; i < kNineSliceIndexCount; ++i) {
+                    nsIdx32[i] = static_cast<uint32_t>(nsIdx16[i]);
+                }
+                const Result<void> am =
+                    builder.AppendIndexedMesh(nsVerts.AsSpan(), nsIdx32.AsSpan(), negDet, outReject);
+                if (am.IsErr()) return Result<PainterStats>::Failure(am.GetError());
                 break;
             }
         }

@@ -164,6 +164,135 @@ Result<void> ValidateExternalGpuMeshRef(const ExternalGpuMeshRef& ref, uint32_t 
     return Result<void>::Success();
 }
 
+Result<void> BuildNineSliceMesh(const NineSliceDesc& desc, FixedArray<Vertex2D, 16>& outVertices,
+                                FixedArray<uint16_t, 54>& outIndices, GeometryRejectInfo* outReject) noexcept {
+    if (!desc.targetRect.IsFinite() || !desc.uvRect.IsFinite() || !desc.sourceSize.IsFinite() ||
+        !IsFiniteFloat(desc.margins.left) || !IsFiniteFloat(desc.margins.top) ||
+        !IsFiniteFloat(desc.margins.right) || !IsFiniteFloat(desc.margins.bottom) ||
+        !IsFiniteFloat(desc.uvMargins.left) || !IsFiniteFloat(desc.uvMargins.top) ||
+        !IsFiniteFloat(desc.uvMargins.right) || !IsFiniteFloat(desc.uvMargins.bottom)) {
+        return SetReject(outReject, GeometryRejectKind::NonFiniteValue, ErrorCode::InvalidArgument,
+                         "BuildNineSliceMesh requires finite rect, UV, and margin values", 50u);
+    }
+    if (!(desc.targetRect.size.x > 0.0f) || !(desc.targetRect.size.y > 0.0f) || desc.uvRect.size.x < 0.0f ||
+        desc.uvRect.size.y < 0.0f || desc.sourceSize.x < 0.0f || desc.sourceSize.y < 0.0f ||
+        desc.margins.left < 0.0f || desc.margins.top < 0.0f || desc.margins.right < 0.0f ||
+        desc.margins.bottom < 0.0f || desc.uvMargins.left < 0.0f || desc.uvMargins.top < 0.0f ||
+        desc.uvMargins.right < 0.0f || desc.uvMargins.bottom < 0.0f) {
+        return SetReject(outReject, GeometryRejectKind::InvalidInput, ErrorCode::InvalidArgument,
+                         "BuildNineSliceMesh requires positive target dimensions and non-negative margins", 51u);
+    }
+
+    const double x0 = static_cast<double>(desc.targetRect.position.x);
+    const double y0 = static_cast<double>(desc.targetRect.position.y);
+    const double w = static_cast<double>(desc.targetRect.size.x);
+    const double h = static_cast<double>(desc.targetRect.size.y);
+
+    double mL = static_cast<double>(desc.margins.left);
+    double mR = static_cast<double>(desc.margins.right);
+    double mT = static_cast<double>(desc.margins.top);
+    double mB = static_cast<double>(desc.margins.bottom);
+
+    // Proportionally clamp margins when target size is smaller than margin sums so quads never overlap.
+    if (mL + mR > w && (mL + mR) > 0.0) {
+        const double sx = w / (mL + mR);
+        mL *= sx;
+        mR *= sx;
+    }
+    if (mT + mB > h && (mT + mB) > 0.0) {
+        const double sy = h / (mT + mB);
+        mT *= sy;
+        mB *= sy;
+    }
+
+    double xs[4] = {x0, x0 + mL, x0 + w - mR, x0 + w};
+    double ys[4] = {y0, y0 + mT, y0 + h - mB, y0 + h};
+    if (xs[1] < xs[0]) xs[1] = xs[0];
+    if (xs[2] < xs[1]) xs[2] = xs[1];
+    if (xs[2] > xs[3]) xs[2] = xs[3];
+    if (ys[1] < ys[0]) ys[1] = ys[0];
+    if (ys[2] < ys[1]) ys[2] = ys[1];
+    if (ys[2] > ys[3]) ys[2] = ys[3];
+
+    const double u0 = static_cast<double>(desc.uvRect.position.x);
+    const double v0 = static_cast<double>(desc.uvRect.position.y);
+    const double uvW = static_cast<double>(desc.uvRect.size.x);
+    const double uvH = static_cast<double>(desc.uvRect.size.y);
+
+    double uL = static_cast<double>(desc.uvMargins.left);
+    double uR = static_cast<double>(desc.uvMargins.right);
+    double uT = static_cast<double>(desc.uvMargins.top);
+    double uB = static_cast<double>(desc.uvMargins.bottom);
+    const bool hasExplicitUvMargins = (uL > 0.0 || uR > 0.0 || uT > 0.0 || uB > 0.0);
+
+    if (!hasExplicitUvMargins) {
+        if (desc.sourceSize.x > 0.0f && desc.sourceSize.y > 0.0f) {
+            uL = uvW * (static_cast<double>(desc.margins.left) / static_cast<double>(desc.sourceSize.x));
+            uR = uvW * (static_cast<double>(desc.margins.right) / static_cast<double>(desc.sourceSize.x));
+            uT = uvH * (static_cast<double>(desc.margins.top) / static_cast<double>(desc.sourceSize.y));
+            uB = uvH * (static_cast<double>(desc.margins.bottom) / static_cast<double>(desc.sourceSize.y));
+        } else {
+            uL = uvW * (mL / w);
+            uR = uvW * (mR / w);
+            uT = uvH * (mT / h);
+            uB = uvH * (mB / h);
+        }
+    }
+
+    if (uL + uR > uvW && (uL + uR) > 0.0) {
+        const double su = uvW / (uL + uR);
+        uL *= su;
+        uR *= su;
+    }
+    if (uT + uB > uvH && (uT + uB) > 0.0) {
+        const double sv = uvH / (uT + uB);
+        uT *= sv;
+        uB *= sv;
+    }
+
+    double us[4] = {u0, u0 + uL, u0 + uvW - uR, u0 + uvW};
+    double vs[4] = {v0, v0 + uT, v0 + uvH - uB, v0 + uvH};
+    if (us[1] < us[0]) us[1] = us[0];
+    if (us[2] < us[1]) us[2] = us[1];
+    if (us[2] > us[3]) us[2] = us[3];
+    if (vs[1] < vs[0]) vs[1] = vs[0];
+    if (vs[2] < vs[1]) vs[2] = vs[1];
+    if (vs[2] > vs[3]) vs[2] = vs[3];
+
+    for (uint32_t row = 0u; row < 4u; ++row) {
+        for (uint32_t col = 0u; col < 4u; ++col) {
+            Vertex2D v{};
+            v.x = static_cast<float>(xs[col]);
+            v.y = static_cast<float>(ys[row]);
+            v.colorRGBA = desc.colorRGBA;
+            v.u = static_cast<float>(us[col]);
+            v.v = static_cast<float>(vs[row]);
+            if (!IsFiniteVertex2D(v)) {
+                return SetReject(outReject, GeometryRejectKind::NonFiniteValue, ErrorCode::InvalidArgument,
+                                 "BuildNineSliceMesh produced non-finite vertex", 52u, row * 4u + col);
+            }
+            outVertices[row * 4u + col] = v;
+        }
+    }
+
+    uint32_t idxPos = 0u;
+    for (uint32_t row = 0u; row < 3u; ++row) {
+        for (uint32_t col = 0u; col < 3u; ++col) {
+            const uint16_t tl = static_cast<uint16_t>(row * 4u + col);
+            const uint16_t tr = static_cast<uint16_t>(tl + 1u);
+            const uint16_t bl = static_cast<uint16_t>((row + 1u) * 4u + col);
+            const uint16_t br = static_cast<uint16_t>(bl + 1u);
+            outIndices[idxPos++] = tl;
+            outIndices[idxPos++] = tr;
+            outIndices[idxPos++] = br;
+            outIndices[idxPos++] = tl;
+            outIndices[idxPos++] = br;
+            outIndices[idxPos++] = bl;
+        }
+    }
+    return Result<void>::Success();
+}
+
 Result<void> DynamicMesh2D::Initialize(AllocatorContext allocator, uint32_t layoutId) noexcept {
     if (!allocator.IsValid() || layoutId == 0u) {
         return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("Geometry.Mesh"),
@@ -279,6 +408,19 @@ Result<void> DynamicMesh2D::SetMeshData(Span<const Vertex2D> vertices, rhi::Inde
     m_lastRewriteBytes = rewriteBytes;
     ++m_contentVersion;
     return Result<void>::Success();
+}
+
+Result<void> DynamicMesh2D::BuildNineSliceMesh(const NineSliceDesc& desc, uint32_t availableMaterialSlots,
+                                               GeometryRejectInfo* outReject) noexcept {
+    FixedArray<Vertex2D, 16> verts{};
+    FixedArray<uint16_t, 54> indices{};
+    const Result<void> built = ::nova::render::geometry::BuildNineSliceMesh(desc, verts, indices, outReject);
+    if (built.IsErr()) {
+        return built;
+    }
+    const SubMeshRange subMesh{0u, kNineSliceIndexCount, desc.materialSlot, desc.localOrder};
+    return SetMeshData(verts.AsSpan(), rhi::IndexFormat::Uint16, indices.AsSpan(), Span<const uint32_t>{},
+                       Span<const SubMeshRange>(&subMesh, 1u), availableMaterialSlots, outReject);
 }
 
 Result<void> DynamicMesh2D::ApplyPartialUpdate(const DynamicMeshUpdate& update, uint32_t availableMaterialSlots,
