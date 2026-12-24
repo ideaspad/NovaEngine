@@ -130,6 +130,24 @@ void Utf8RejectionsReportOffsets(TestContext& context) {
     NOVA_CHECK(context, maxValidation.IsValid() && maxValidation.codePointCount == 1);
     const Utf8Decoded maxDecoded = DecodeUtf8(maxCodePoint, 4, 0);
     NOVA_CHECK(context, maxDecoded.error == Utf8Error::Ok && maxDecoded.codePoint == 0x10FFFFu);
+
+    // R7 UTF-8 boundary hardening: overlong boundaries, surrogate boundaries, >U+10FFFF & invalid leads.
+    const uint8_t overlong2Max[] = {0xC1u, 0xBFu};
+    expect(overlong2Max, 2, Utf8Error::OverlongEncoding, 0, 0);
+    const uint8_t overlong3Max[] = {0xE0u, 0x9Fu, 0xBFu};
+    expect(overlong3Max, 3, Utf8Error::OverlongEncoding, 0, 0);
+    const uint8_t overlong4Max[] = {0xF0u, 0x8Fu, 0xBFu, 0xBFu};
+    expect(overlong4Max, 4, Utf8Error::OverlongEncoding, 0, 0);
+    const uint8_t beforeSurrogate[] = {0xEDu, 0x9Fu, 0xBFu};
+    const Utf8Decoded beforeSurrDec = DecodeUtf8(beforeSurrogate, 3, 0);
+    NOVA_CHECK(context, beforeSurrDec.error == Utf8Error::Ok && beforeSurrDec.codePoint == 0xD7FFu);
+    const uint8_t afterSurrogate[] = {0xEEu, 0x80u, 0x80u};
+    const Utf8Decoded afterSurrDec = DecodeUtf8(afterSurrogate, 3, 0);
+    NOVA_CHECK(context, afterSurrDec.error == Utf8Error::Ok && afterSurrDec.codePoint == 0xE000u);
+    const uint8_t invalidLeadF5[] = {0xF5u, 0x80u, 0x80u, 0x80u};
+    expect(invalidLeadF5, 4, Utf8Error::InvalidLeadByte, 0, 0);
+    const uint8_t validNonEmpty[] = {'A', 'B'};
+    NOVA_CHECK(context, DecodeUtf8(validNonEmpty, 2, static_cast<size_t>(-1)).error == Utf8Error::TruncatedSequence);
 }
 
 void StringViewAndStringOwning(TestContext& context) {
@@ -237,6 +255,46 @@ void StringViewAndStringOwning(TestContext& context) {
         NOVA_CHECK(context, aliasStr.View() == StringView("NovavaNo"));
         NOVA_CHECK(context, aliasStr.TryAssign(aliasStr.View().Substr(1, 5)));
         NOVA_CHECK(context, aliasStr.View() == StringView("ovava"));
+
+        // R7 String/StringView hardening: self-copy, self-move, embedded-NUL self-alias + realloc,
+        // SIZE_MAX bounds, self-aliasing TrySubstr, and OOM rollback on self-append.
+        NOVA_CHECK(context, aliasStr.TryCopyFrom(aliasStr));
+        NOVA_CHECK(context, aliasStr.View() == StringView("ovava"));
+        String* selfPtr = &aliasStr;
+        aliasStr = std::move(*selfPtr);
+        NOVA_CHECK(context, aliasStr.View() == StringView("ovava"));
+
+        String nulAlias(allocator.Context());
+        NOVA_CHECK(context, nulAlias.TryAssign(StringView("a\0bc", 4)));
+        NOVA_CHECK(context, nulAlias.TryAppend(nulAlias.View()));
+        NOVA_CHECK(context, nulAlias.Size() == 8 && nulAlias.View() == StringView("a\0bca\0bc", 8));
+        NOVA_CHECK(context, nulAlias.ContainsEmbeddedNul() && nulAlias.TryCStr() == nullptr);
+        NOVA_CHECK(context, nulAlias.TryAssign(nulAlias.View().Substr(1, 4)));
+        NOVA_CHECK(context, nulAlias.Size() == 4 && nulAlias.View() == StringView("\0bca", 4));
+
+        // Self-append OOM rollback preserves exact buffer, size, capacity, and generation.
+        String oomSelf(allocator.Context());
+        NOVA_CHECK(context, oomSelf.TryAssign(StringView("exact4")));
+        const char* oomPtr = oomSelf.Data();
+        const size_t oomCap = oomSelf.Capacity();
+        const uint64_t oomGen = oomSelf.StorageGeneration();
+        allocator.FailNext();
+        NOVA_CHECK(context, !oomSelf.TryAppend(oomSelf.View()));
+        allocator.AllowAll();
+        NOVA_CHECK(context, oomSelf.View() == StringView("exact4") && oomSelf.Data() == oomPtr &&
+                                oomSelf.Capacity() == oomCap && oomSelf.StorageGeneration() == oomGen);
+
+        // StringView SIZE_MAX bounds, self-aliasing TrySubstr, and embedded-NUL prefix/suffix.
+        const size_t maxSz = static_cast<size_t>(-1);
+        StringView sv("abcdef");
+        StringView svOut = sv;
+        NOVA_CHECK(context, !sv.TrySubstr(1, maxSz, svOut) && svOut == sv);
+        NOVA_CHECK(context, !sv.TrySubstr(maxSz, 0, svOut) && svOut == sv);
+        NOVA_CHECK(context, sv.First(maxSz).IsEmpty() && sv.Last(maxSz).IsEmpty());
+        NOVA_CHECK(context, sv.TrySubstr(2, 3, sv) && sv == StringView("cde"));
+        const StringView nulFull("x\0yz\0w", 6);
+        NOVA_CHECK(context, nulFull.StartsWith(StringView("x\0y", 3)) && !nulFull.StartsWith(StringView("x\0z", 3)));
+        NOVA_CHECK(context, nulFull.EndsWith(StringView("z\0w", 3)) && !nulFull.EndsWith(StringView("z\0v", 3)));
     }
     NOVA_CHECK(context, allocator.ActiveBlocks() == 0 && allocator.ActiveBytes() == 0);
 }
@@ -402,6 +460,28 @@ void StringInternInstanceScoped(TestContext& context) {
         NOVA_CHECK(context, growOomAlloc.Attempts() == attemptsBeforeRetry + 1);
         NOVA_CHECK(context, table.Count() == 7 && table.BucketCount() == 16 && n6.Index() == 7 &&
                                 n6.View() == StringView("n6_after_grow"));
+
+        // R7 StringInternTable hardening: empty string StringView() vs StringView("") identity & hash stability,
+        // Release() followed by reuse invalidating pre-Release handles, and GrowEntries OOM rollback.
+        StringName emptyNull;
+        StringName emptyLit;
+        NOVA_CHECK(context, table.TryIntern(StringView(), emptyNull));
+        NOVA_CHECK(context, table.TryIntern(StringView(""), emptyLit));
+        NOVA_CHECK(context, emptyNull == emptyLit && emptyNull.IsValid() && emptyNull.View().IsEmpty());
+        NOVA_CHECK(context, emptyNull.Hash() == (Fnv1a64(nullptr, 0) ^ StringInternTable::kDefaultSeed));
+        NOVA_CHECK(context, table.Find(StringView()) == emptyNull && table.Find(StringView("")) == emptyNull);
+
+        table.Release();
+        NOVA_CHECK(context, table.Count() == 0 && table.BucketCount() == 0);
+        NOVA_CHECK(context, emptyNull.View().IsEmpty() && emptyNull.Hash() == 0);
+        // Fail GrowEntries (2nd alloc after GrowBuckets succeeds) on empty table, then retry cleanly.
+        growOomAlloc.FailOnAttempt(growOomAlloc.Attempts() + 2);
+        StringName reborn = emptyNull;
+        NOVA_CHECK(context, !table.TryIntern(StringView("reborn"), reborn) && reborn == emptyNull);
+        growOomAlloc.AllowAll();
+        NOVA_CHECK(context, table.Count() == 0 && !table.Find(StringView("reborn")).IsValid());
+        NOVA_CHECK(context, table.TryIntern(StringView("reborn"), reborn));
+        NOVA_CHECK(context, reborn.IsValid() && reborn != emptyNull && reborn.View() == StringView("reborn"));
     }
     NOVA_CHECK(context, growOomAlloc.ActiveBlocks() == 0 && growOomAlloc.ActiveBytes() == 0);
 }

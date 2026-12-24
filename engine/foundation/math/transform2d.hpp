@@ -86,7 +86,7 @@ struct Transform2D {
     }
 
     [[nodiscard]] constexpr bool ApproxEquals(const Transform2D& other, float epsilon = 1e-5f) const noexcept {
-        return AbsFloat(m00 - other.m00) <= epsilon && AbsFloat(m01 - other.m01) <= epsilon &&
+        return IsFiniteFloat(epsilon) && AbsFloat(m00 - other.m00) <= epsilon && AbsFloat(m01 - other.m01) <= epsilon &&
                AbsFloat(m02 - other.m02) <= epsilon && AbsFloat(m10 - other.m10) <= epsilon &&
                AbsFloat(m11 - other.m11) <= epsilon && AbsFloat(m12 - other.m12) <= epsilon;
     }
@@ -178,6 +178,9 @@ struct Mat3 {
     }
 
     [[nodiscard]] bool ApproxEquals(const Mat3& other, float epsilon = 1e-5f) const noexcept {
+        if (!IsFiniteFloat(epsilon)) {
+            return false;
+        }
         for (int row = 0; row < 3; ++row) {
             for (int column = 0; column < 3; ++column) {
                 if (!(AbsFloat(m[row][column] - other.m[row][column]) <= epsilon)) {

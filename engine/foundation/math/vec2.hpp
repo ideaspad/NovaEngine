@@ -5,7 +5,9 @@
 
 namespace nova {
 
-[[nodiscard]] inline constexpr float AbsFloat(float value) noexcept { return value < 0.0f ? -value : value; }
+[[nodiscard]] inline constexpr float AbsFloat(float value) noexcept {
+    return value < 0.0f ? -value : (value == 0.0f ? 0.0f : value);
+}
 
 [[nodiscard]] inline constexpr bool IsFiniteFloat(float value) noexcept {
     return value >= -std::numeric_limits<float>::max() && value <= std::numeric_limits<float>::max();
@@ -46,7 +48,7 @@ struct Vec2 {
             return sqrtf(LengthSquared());
         }
         const float lengthSquared = LengthSquared();
-        if (IsFiniteFloat(lengthSquared) && lengthSquared > 0.0f) {
+        if (IsFiniteFloat(lengthSquared) && lengthSquared >= std::numeric_limits<float>::min()) {
             return sqrtf(lengthSquared);
         }
         const float absX = AbsFloat(x);
@@ -74,13 +76,9 @@ struct Vec2 {
             return false;
         }
         const float lengthSquared = LengthSquared();
-        const float epsSquared = epsilon * epsilon;
-        if (IsFiniteFloat(lengthSquared) && lengthSquared > 0.0f && IsFiniteFloat(epsSquared)) {
-            if (!(lengthSquared > epsSquared)) {
-                return false;
-            }
+        if (IsFiniteFloat(lengthSquared) && lengthSquared >= std::numeric_limits<float>::min()) {
             const float length = sqrtf(lengthSquared);
-            if (!IsFiniteFloat(length) || !(length > 0.0f)) {
+            if (!IsFiniteFloat(length) || !(length > epsilon)) {
                 return false;
             }
             const float nx = x / length;
@@ -116,7 +114,7 @@ struct Vec2 {
     }
 
     [[nodiscard]] constexpr bool ApproxEquals(Vec2 other, float epsilon = 1e-5f) const noexcept {
-        return AbsFloat(x - other.x) <= epsilon && AbsFloat(y - other.y) <= epsilon;
+        return IsFiniteFloat(epsilon) && AbsFloat(x - other.x) <= epsilon && AbsFloat(y - other.y) <= epsilon;
     }
 };
 

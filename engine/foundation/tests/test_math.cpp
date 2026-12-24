@@ -2,6 +2,7 @@
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "test_harness.hpp"
 #include "../math/color.hpp"
@@ -492,6 +493,80 @@ void Vec2Rect2NanInfNegativeRegressions(TestContext& context) {
         NOVA_CHECK(context, !Mat3::Identity().ApproxEquals(Mat3::Identity(), -1.0f));
     }
 
+    // R7 regressions: AbsFloat(-0.0f) sign bit, subnormal Length/TryNormalize accuracy,
+    // epsSquared underflow, +Inf epsilon ApproxEquals, and Rect2::Area() on empty/negative/NaN rects.
+    {
+        volatile float negZero = -0.0f;
+        const float absNegZero = AbsFloat(negZero);
+        uint32_t absNegZeroBits = 0u;
+        memcpy(&absNegZeroBits, &absNegZero, sizeof(absNegZeroBits));
+        NOVA_CHECK(context, absNegZeroBits == 0u);
+        NOVA_CHECK(context, (1.0f / absNegZero) > 0.0f);
+
+        // Subnormal lengthSquared (0 < |v|^2 < FLT_MIN) must rescale rather than lose precision.
+        const Vec2 tinyAxis(2.65e-23f, 0.0f);
+        NOVA_CHECK(context, AbsFloat(tinyAxis.Length() - 2.65e-23f) <= 1e-28f);
+        Vec2 tinyUnit;
+        NOVA_CHECK(context, tinyAxis.TryNormalize(tinyUnit, 0.0f));
+        NOVA_CHECK(context, tinyUnit.ApproxEquals(Vec2(1.0f, 0.0f), 1e-6f));
+
+        const Vec2 tiny34(3.0e-23f, 4.0e-23f);
+        NOVA_CHECK(context, AbsFloat(tiny34.Length() - 5.0e-23f) <= 1e-28f);
+        NOVA_CHECK(context, tiny34.TryNormalize(tinyUnit, 0.0f));
+        NOVA_CHECK(context, tinyUnit.ApproxEquals(Vec2(0.6f, 0.8f), 1e-5f));
+        NOVA_CHECK(context, AbsFloat(tinyUnit.Length() - 1.0f) <= 1e-5f);
+
+        // Tiny epsilon comparison must not falsely reject due to epsSquared subnormal quantization.
+        NOVA_CHECK(context, Vec2(4.0e-23f, 0.0f).TryNormalize(tinyUnit, 3.8e-23f));
+        NOVA_CHECK(context, tinyUnit.ApproxEquals(Vec2(1.0f, 0.0f), 1e-6f));
+        Vec2 tinyRejected = sentinel;
+        NOVA_CHECK(context, !Vec2(3.8e-23f, 0.0f).TryNormalize(tinyRejected, 4.0e-23f));
+        NOVA_CHECK(context, tinyRejected.x == sentinel.x && tinyRejected.y == sentinel.y);
+
+        // True subnormal input vector normalizes cleanly when epsilon == 0.
+        const float trueMin = std::numeric_limits<float>::denorm_min();
+        const Vec2 subVec(trueMin, trueMin);
+        NOVA_CHECK(context, IsFiniteFloat(subVec.Length()) && subVec.Length() > 0.0f);
+        NOVA_CHECK(context, subVec.TryNormalize(tinyUnit, 0.0f));
+        NOVA_CHECK(context, tinyUnit.ApproxEquals(Vec2(0.70710678f, 0.70710678f), 1e-5f));
+
+        // Self-aliasing TryNormalize / TryIntersect / TryMerge / TryInverse.
+        Vec2 selfNorm(3.0f, 4.0f);
+        NOVA_CHECK(context, selfNorm.TryNormalize(selfNorm));
+        NOVA_CHECK(context, selfNorm.ApproxEquals(Vec2(0.6f, 0.8f), 1e-5f));
+        Rect2 selfRect(Vec2(1.0f, 2.0f), Vec2(6.0f, 8.0f));
+        NOVA_CHECK(context, selfRect.TryIntersect(Rect2(Vec2(3.0f, 4.0f), Vec2(10.0f, 10.0f)), selfRect));
+        NOVA_CHECK(context, selfRect.ApproxEquals(Rect2(Vec2(3.0f, 4.0f), Vec2(4.0f, 6.0f)), 1e-5f));
+        NOVA_CHECK(context, selfRect.TryMerge(Rect2(Vec2(0.0f, 1.0f), Vec2(2.0f, 2.0f)), selfRect));
+        NOVA_CHECK(context, selfRect.ApproxEquals(Rect2(Vec2(0.0f, 1.0f), Vec2(7.0f, 9.0f)), 1e-5f));
+        Transform2D selfTr = Transform2D::Translation(Vec2(4.0f, -6.0f)).Compose(Transform2D::Scaling(Vec2(2.0f, 0.5f)));
+        const Transform2D origTr = selfTr;
+        NOVA_CHECK(context, selfTr.TryInverse(selfTr));
+        NOVA_CHECK(context, origTr.Compose(selfTr).ApproxEquals(Transform2D::Identity(), 1e-5f));
+        Mat3 selfM3 = Mat3::FromTransform2D(origTr);
+        NOVA_CHECK(context, selfM3.TryInverse(selfM3));
+        NOVA_CHECK(context, Mat3::FromTransform2D(origTr).Multiply(selfM3).ApproxEquals(Mat3::Identity(), 1e-5f));
+
+        // +Inf epsilon must be rejected by ApproxEquals on all math types.
+        NOVA_CHECK(context, !Vec2(pinf, 0.0f).ApproxEquals(Vec2(0.0f, 0.0f), pinf));
+        NOVA_CHECK(context, !Vec2(1.0f, 2.0f).ApproxEquals(Vec2(99.0f, -99.0f), pinf));
+        NOVA_CHECK(context, !Rect2(Vec2(pinf, 0.0f), Vec2(1.0f, 1.0f)).ApproxEquals(Rect2(), pinf));
+        NOVA_CHECK(context, !Transform2D(pinf, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f).ApproxEquals(Transform2D::Identity(), pinf));
+        Mat3 infMat3 = Mat3::Identity();
+        infMat3.m[0][0] = pinf;
+        NOVA_CHECK(context, !infMat3.ApproxEquals(Mat3::Identity(), pinf));
+        Mat4 infMat4 = Mat4::Identity();
+        infMat4.m[0][0] = pinf;
+        NOVA_CHECK(context, !infMat4.ApproxEquals(Mat4::Identity(), pinf));
+
+        // Rect2::Area() must return 0.0f for empty, negative-extent, inverted, zero*Inf, and NaN-extent rects.
+        NOVA_CHECK(context, Rect2(Vec2(0.0f, 0.0f), Vec2(-5.0f, -4.0f)).Area() == 0.0f);
+        NOVA_CHECK(context, Rect2::FromMinMax(Vec2(10.0f, 10.0f), Vec2(2.0f, 4.0f)).Area() == 0.0f);
+        NOVA_CHECK(context, Rect2(Vec2(0.0f, 0.0f), Vec2(-5.0f, 4.0f)).Area() == 0.0f);
+        NOVA_CHECK(context, Rect2(Vec2(0.0f, 0.0f), Vec2(0.0f, pinf)).Area() == 0.0f);
+        NOVA_CHECK(context, Rect2(Vec2(0.0f, 0.0f), Vec2(qnan, 4.0f)).Area() == 0.0f);
+    }
+
     // Pcg32::TryRestore rejects even increment; Restore forces odd increment so NextBound never loops.
     {
         Pcg32 rng(42, 7);
@@ -586,6 +661,9 @@ void ColorRgba8AndMat4Ortho2D(TestContext& context) {
     NOVA_CHECK(context, largeOrtho.IsFinite());
     NOVA_CHECK(context, AbsFloat(largeOrtho.m[0][3] - (-5.0f)) <= 1e-4f);
     NOVA_CHECK(context, AbsFloat(largeOrtho.m[1][3] - 5.0f) <= 1e-4f);
+
+    // R7: ToColumnMajor(nullptr) must be a safe no-op without null dereference.
+    orthoYDown.ToColumnMajor(nullptr);
 }
 
 } // namespace

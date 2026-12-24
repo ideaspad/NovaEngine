@@ -121,6 +121,9 @@ struct Mat4 {
 
     // Writes 16 floats in column-major order for std140 UBO upload.
     constexpr void ToColumnMajor(float out[16]) const noexcept {
+        if (out == nullptr) {
+            return;
+        }
         for (int col = 0; col < 4; ++col) {
             for (int row = 0; row < 4; ++row) {
                 out[col * 4 + row] = m[row][col];
@@ -151,6 +154,9 @@ struct Mat4 {
     }
 
     [[nodiscard]] constexpr bool ApproxEquals(const Mat4& other, float epsilon = 1e-5f) const noexcept {
+        if (!IsFiniteFloat(epsilon)) {
+            return false;
+        }
         for (int row = 0; row < 4; ++row) {
             for (int col = 0; col < 4; ++col) {
                 if (!(AbsFloat(m[row][col] - other.m[row][col]) <= epsilon)) {

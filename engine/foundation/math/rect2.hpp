@@ -23,7 +23,7 @@ struct Rect2 {
 
     [[nodiscard]] constexpr Vec2 End() const noexcept { return position + size; }
     [[nodiscard]] constexpr Vec2 Center() const noexcept { return position + size * 0.5f; }
-    [[nodiscard]] constexpr float Area() const noexcept { return size.x * size.y; }
+    [[nodiscard]] constexpr float Area() const noexcept { return IsEmpty() ? 0.0f : (size.x * size.y); }
     [[nodiscard]] constexpr bool IsEmpty() const noexcept { return !(size.x > 0.0f) || !(size.y > 0.0f); }
     [[nodiscard]] constexpr bool IsFinite() const noexcept {
         return position.IsFinite() && size.IsFinite() && End().IsFinite();
@@ -57,12 +57,11 @@ struct Rect2 {
         const float top = position.y > other.position.y ? position.y : other.position.y;
         const float right = end.x < otherEnd.x ? end.x : otherEnd.x;
         const float bottom = end.y < otherEnd.y ? end.y : otherEnd.y;
-        const float width = right - left;
-        const float height = bottom - top;
-        if (!(width > 0.0f) || !(height > 0.0f) || !IsFiniteFloat(width) || !IsFiniteFloat(height)) {
+        const Rect2 candidate(Vec2(left, top), Vec2(right - left, bottom - top));
+        if (!candidate.IsFinite() || candidate.IsEmpty()) {
             return false;
         }
-        out = Rect2(Vec2(left, top), Vec2(width, height));
+        out = candidate;
         return true;
     }
 
