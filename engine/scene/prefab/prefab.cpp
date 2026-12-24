@@ -484,6 +484,8 @@ struct ExpandFrame {
     frame.mountNode = mountNode;
     frame.mountOwnerPrefabId = mountOwnerPrefabId;
     if (!pathPrefix.IsEmpty() && !frame.pathPrefix.TryAssign(pathPrefix)) {
+        RecordConflict(report, PrefabConflictReason::OutOfMemory, ErrorCode::OutOfMemory, UINT32_MAX, prefabId, 0u, 0u,
+                       PrefabValueType::None, PrefabValueType::None, pathPrefix, "prefab prefix");
         return Fail(ErrorCode::OutOfMemory, "prefab prefix");
     }
 
@@ -496,6 +498,8 @@ struct ExpandFrame {
     Array<DfsItem> dfs(allocator);
     if (!frame.order.Reserve(n) || !PrepareColumn(visited, static_cast<uint32_t>(n), uint8_t{0}) || !dfs.Reserve(n) ||
         !PrepareColumn(frame.localToExpanded, static_cast<uint32_t>(n), kNoExpandedIndex)) {
+        RecordConflict(report, PrefabConflictReason::OutOfMemory, ErrorCode::OutOfMemory, UINT32_MAX, prefabId, 0u, 0u,
+                       PrefabValueType::None, PrefabValueType::None, pathPrefix, "prefab traversal");
         return Fail(ErrorCode::OutOfMemory, "prefab traversal");
     }
     for (uint32_t i = 0; i < static_cast<uint32_t>(n); ++i) {
@@ -570,15 +574,24 @@ struct ExpandFrame {
             if (parentExpanded == kNoExpandedIndex) {
                 if (!top.pathPrefix.IsEmpty()) {
                     if (!nodePath.TryAppend(top.pathPrefix.View()) || !nodePath.TryAppend("/")) {
+                        RecordConflict(report, PrefabConflictReason::OutOfMemory, ErrorCode::OutOfMemory, UINT32_MAX,
+                                       top.prefabId, src.nodeId, 0u, PrefabValueType::None, PrefabValueType::None,
+                                       src.name.View(), "node path");
                         return Fail(ErrorCode::OutOfMemory, "node path");
                     }
                 }
                 if (!nodePath.TryAppend(src.name.View())) {
+                    RecordConflict(report, PrefabConflictReason::OutOfMemory, ErrorCode::OutOfMemory, UINT32_MAX,
+                                   top.prefabId, src.nodeId, 0u, PrefabValueType::None, PrefabValueType::None,
+                                   src.name.View(), "node path");
                     return Fail(ErrorCode::OutOfMemory, "node path");
                 }
             } else {
                 const StringView parentPath = outNodes.Data()[parentExpanded].path.View();
                 if (!nodePath.TryAppend(parentPath) || !nodePath.TryAppend("/") || !nodePath.TryAppend(src.name.View())) {
+                    RecordConflict(report, PrefabConflictReason::OutOfMemory, ErrorCode::OutOfMemory, UINT32_MAX,
+                                   top.prefabId, src.nodeId, 0u, PrefabValueType::None, PrefabValueType::None,
+                                   src.name.View(), "node path");
                     return Fail(ErrorCode::OutOfMemory, "node path");
                 }
             }
@@ -594,6 +607,9 @@ struct ExpandFrame {
             StagedNode staged(allocator);
             staged.path = std::move(nodePath);
             if (!staged.name.TryAssign(src.name.View()) || !staged.tag.TryAssign(src.tag.View())) {
+                RecordConflict(report, PrefabConflictReason::OutOfMemory, ErrorCode::OutOfMemory, UINT32_MAX,
+                               top.prefabId, src.nodeId, 0u, PrefabValueType::None, PrefabValueType::None,
+                               staged.path.View(), "staged node text");
                 return Fail(ErrorCode::OutOfMemory, "staged node text");
             }
             staged.sourcePrefabId = top.prefabId;
@@ -607,12 +623,18 @@ struct ExpandFrame {
             staged.isRootOfTopPrefab = (top.depth == 0u && src.parentNodeId == kInvalidNodeId);
             if (!src.fields.IsEmpty()) {
                 if (!staged.fields.Reserve(src.fields.Size())) {
+                    RecordConflict(report, PrefabConflictReason::OutOfMemory, ErrorCode::OutOfMemory, UINT32_MAX,
+                                   top.prefabId, src.nodeId, 0u, PrefabValueType::None, PrefabValueType::None,
+                                   staged.path.View(), "staged fields");
                     return Fail(ErrorCode::OutOfMemory, "staged fields");
                 }
                 for (size_t f = 0; f < src.fields.Size(); ++f) {
                     const PrefabField& srcField = src.fields.Data()[f];
                     Result<PrefabValue> clonedVal = srcField.value.Clone(allocator);
                     if (!clonedVal) {
+                        RecordConflict(report, PrefabConflictReason::OutOfMemory, clonedVal.Code(), UINT32_MAX,
+                                       top.prefabId, src.nodeId, srcField.stableFieldId, PrefabValueType::None,
+                                       srcField.value.type, staged.path.View(), clonedVal.GetError().message);
                         return clonedVal.GetError();
                     }
                     PrefabField copiedField;
@@ -624,6 +646,9 @@ struct ExpandFrame {
             }
 
             if (!GrowArray(outNodes, outNodes.Size() + 1u)) {
+                RecordConflict(report, PrefabConflictReason::OutOfMemory, ErrorCode::OutOfMemory, UINT32_MAX,
+                               top.prefabId, src.nodeId, 0u, PrefabValueType::None, PrefabValueType::None,
+                               staged.path.View(), "staged nodes");
                 return Fail(ErrorCode::OutOfMemory, "staged nodes");
             }
             const uint32_t expandedIdx = static_cast<uint32_t>(outNodes.Size());
@@ -633,6 +658,9 @@ struct ExpandFrame {
             if (src.nestedPrefabId != 0u) {
                 String mountPrefix(allocator);
                 if (!mountPrefix.TryAssign(outNodes.Data()[expandedIdx].path.View())) {
+                    RecordConflict(report, PrefabConflictReason::OutOfMemory, ErrorCode::OutOfMemory, UINT32_MAX,
+                                   top.prefabId, src.nodeId, 0u, PrefabValueType::None, PrefabValueType::None,
+                                   outNodes.Data()[expandedIdx].path.View(), "nested prefix");
                     return Fail(ErrorCode::OutOfMemory, "nested prefix");
                 }
                 const uint32_t childDepth = top.depth + 1u;
@@ -665,6 +693,9 @@ struct ExpandFrame {
         if (top.mountNode != nullptr && !top.mountNode->nestedOverrides.IsEmpty()) {
             String stripPrefix(allocator);
             if (!stripPrefix.TryAppend(top.pathPrefix.View()) || !stripPrefix.TryAppend("/")) {
+                RecordConflict(report, PrefabConflictReason::OutOfMemory, ErrorCode::OutOfMemory, UINT32_MAX,
+                               top.mountOwnerPrefabId, top.mountNode->nodeId, 0u, PrefabValueType::None,
+                               PrefabValueType::None, top.pathPrefix.View(), "nested override prefix");
                 return Fail(ErrorCode::OutOfMemory, "nested override prefix");
             }
             Result<void> applied = ApplyOverridesToRange(outNodes, top.subStart, outNodes.Size(), stripPrefix.View(),
@@ -1280,6 +1311,9 @@ Result<Array<uint8_t>> EncodeCookedPrefabFields(uint64_t basePrefabId, uint32_t 
         }
     }
 
+    if (totalBytes > UINT32_MAX) {
+        return Fail(ErrorCode::Overflow, "npf1 size");
+    }
     Array<uint8_t> out(allocator);
     if (!PrepareColumn(out, static_cast<uint32_t>(totalBytes), uint8_t{0})) {
         return Fail(ErrorCode::OutOfMemory, "npf1 buffer");
@@ -1523,7 +1557,7 @@ Result<PrefabInstance> InstantiatePrefab(SceneWorld& world, const PrefabLibrary&
         outReport->Clear();
     }
     const AllocatorContext alloc = world.Allocator();
-    if (!world.CanReplace() || !world.Pending().IsEmpty()) {
+    if (!world.CanReplace() || !world.Pending().IsEmpty() || !world.Entities().Capacity()) {
         RecordConflict(outReport, PrefabConflictReason::WorldStateInvalid, ErrorCode::InvalidState, UINT32_MAX,
                        prefabId, 0u, 0u, PrefabValueType::None, PrefabValueType::None, {},
                        "world not at structural boundary");
@@ -1826,7 +1860,7 @@ Result<Array<PrefabInstance>> SpawnPrefabBatch(SceneWorld& world, const PrefabLi
 }
 
 Result<void> UnloadSceneWorld(SceneWorld& world) noexcept {
-    if (!world.CanReplace() || !world.Pending().IsEmpty()) {
+    if (!world.CanReplace() || !world.Pending().IsEmpty() || !world.Entities().Capacity()) {
         return Fail(ErrorCode::InvalidState, "scene unload barrier");
     }
     const WorldKey key = world.Key();
@@ -1896,7 +1930,7 @@ Result<SceneInstance> SwitchScene(SceneWorld& world, const PrefabLibrary& librar
         outReport->Clear();
     }
     const AllocatorContext alloc = world.Allocator();
-    if (!world.CanReplace() || !world.Pending().IsEmpty()) {
+    if (!world.CanReplace() || !world.Pending().IsEmpty() || !world.Entities().Capacity()) {
         RecordConflict(outReport, PrefabConflictReason::WorldStateInvalid, ErrorCode::InvalidState, UINT32_MAX, 0u, 0u,
                        0u, PrefabValueType::None, PrefabValueType::None, {}, "world not at structural boundary");
         if (outReport) {
@@ -1930,11 +1964,29 @@ Result<SceneInstance> SwitchScene(SceneWorld& world, const PrefabLibrary& librar
     const size_t entryCount = nextScene.entries.Size();
     Array<StagedEntry> stagedEntries(alloc);
     if (entryCount > 0u && !stagedEntries.Reserve(entryCount)) {
+        RecordConflict(outReport, PrefabConflictReason::OutOfMemory, ErrorCode::OutOfMemory, UINT32_MAX, 0u, 0u, 0u,
+                       PrefabValueType::None, PrefabValueType::None, nextScene.name.View(), "scene switch stage");
         if (outReport) {
             outReport->oldScenePreserved = true;
         }
         return Fail(ErrorCode::OutOfMemory, "scene switch stage");
     }
+
+    // Account for live entities at kMaxGeneration that will permanently retire upon UnloadSceneWorld.
+    uint32_t willRetireOnUnload = 0u;
+    const uint32_t preHigh = world.Entities().HighWaterMark();
+    for (uint32_t i = 0u; i < preHigh; ++i) {
+        const EntityHandle h = world.Entities().At(i);
+        if (h.IsValid() && world.Entities().WillRetireOnDestroy(h)) {
+            ++willRetireOnUnload;
+        }
+    }
+    const uint32_t postUnloadEntitiesCap =
+        world.Entities().Capacity() - world.Entities().RetiredCount() - willRetireOnUnload;
+    const uint32_t postUnloadAttributesCap =
+        PrefabWorldTransaction::AttributesAvailable(world) + world.Entities().AliveCount();
+    const uint32_t postUnloadCap =
+        postUnloadEntitiesCap < postUnloadAttributesCap ? postUnloadEntitiesCap : postUnloadAttributesCap;
 
     uint32_t totalEnabled = 0u;
     for (size_t e = 0; e < entryCount; ++e) {
@@ -1989,7 +2041,6 @@ Result<SceneInstance> SwitchScene(SceneWorld& world, const PrefabLibrary& librar
             return finalized.GetError();
         }
         staged.enabledCount = finalized.Value();
-        const uint32_t postUnloadCap = world.Entities().Capacity() - world.Entities().RetiredCount();
         if (staged.enabledCount > postUnloadCap || totalEnabled > postUnloadCap - staged.enabledCount) {
             RecordConflict(outReport, PrefabConflictReason::CapacityExceeded, ErrorCode::OutOfCapacity,
                            static_cast<uint32_t>(e), entry.prefabId, 0u, 0u, PrefabValueType::None,
@@ -2003,6 +2054,56 @@ Result<SceneInstance> SwitchScene(SceneWorld& world, const PrefabLibrary& librar
         (void)stagedEntries.TryPushBack(std::move(staged));
     }
 
+    // 1b. Verify derived UUID uniqueness across all staged entries BEFORE unloading the old scene.
+    if (totalEnabled > 0u) {
+        uint32_t bucketCount = 8u;
+        const uint32_t targetBuckets = totalEnabled * 2u;
+        while (bucketCount < targetBuckets) {
+            bucketCount <<= 1u;
+        }
+        constexpr uint32_t kEmptyBucket = UINT32_MAX;
+        Array<uint32_t> seenBuckets(alloc);
+        Array<EntityUUID> seenUuids(alloc);
+        if (!PrepareColumn(seenBuckets, bucketCount, kEmptyBucket) || !seenUuids.Reserve(totalEnabled)) {
+            RecordConflict(outReport, PrefabConflictReason::OutOfMemory, ErrorCode::OutOfMemory, UINT32_MAX, 0u, 0u, 0u,
+                           PrefabValueType::None, PrefabValueType::None, nextScene.name.View(),
+                           "scene switch uuid index");
+            if (outReport) {
+                outReport->oldScenePreserved = true;
+            }
+            return Fail(ErrorCode::OutOfMemory, "scene switch uuid index");
+        }
+        const uint32_t mask = bucketCount - 1u;
+        for (size_t e = 0u; e < entryCount; ++e) {
+            const StagedEntry& staged = stagedEntries.Data()[e];
+            const uint32_t entryPos = static_cast<uint32_t>(e);
+            for (size_t n = 0u; n < staged.nodes.Size(); ++n) {
+                const StagedNode& node = staged.nodes.Data()[n];
+                if (!node.effectiveEnabled) {
+                    continue;
+                }
+                uint32_t bucket = static_cast<uint32_t>(HashKey(node.assignedUuid)) & mask;
+                while (seenBuckets.Data()[bucket] != kEmptyBucket) {
+                    const uint32_t existing = seenBuckets.Data()[bucket];
+                    if (seenUuids.Data()[existing] == node.assignedUuid) {
+                        RecordConflict(outReport, PrefabConflictReason::DuplicateUuid, ErrorCode::DuplicateKey,
+                                       entryPos, node.sourcePrefabId, node.localNodeId, 0u, PrefabValueType::None,
+                                       PrefabValueType::None, node.path.View(),
+                                       "duplicate derived uuid within next scene");
+                        if (outReport) {
+                            outReport->oldScenePreserved = true;
+                        }
+                        return Fail(ErrorCode::DuplicateKey, "duplicate scene uuid", entryPos);
+                    }
+                    bucket = (bucket + 1u) & mask;
+                }
+                const uint32_t seenIdx = static_cast<uint32_t>(seenUuids.Size());
+                (void)seenUuids.TryPushBack(node.assignedUuid);
+                seenBuckets.Data()[bucket] = seenIdx;
+            }
+        }
+    }
+
     // 2. Pre-reserve output SceneInstance and rollback log before unloading Scene A.
     SceneInstance result(alloc);
     result.m_sceneId = nextScene.sceneId;
@@ -2011,6 +2112,8 @@ Result<SceneInstance> SwitchScene(SceneWorld& world, const PrefabLibrary& librar
     Array<EntityHandle> allSpawned(alloc);
     if ((entryCount > 0u && !result.m_instances.Reserve(entryCount)) ||
         (totalEnabled > 0u && !allSpawned.Reserve(totalEnabled))) {
+        RecordConflict(outReport, PrefabConflictReason::OutOfMemory, ErrorCode::OutOfMemory, UINT32_MAX, 0u, 0u, 0u,
+                       PrefabValueType::None, PrefabValueType::None, nextScene.name.View(), "scene instance reserve");
         if (outReport) {
             outReport->oldScenePreserved = true;
         }
@@ -2019,6 +2122,9 @@ Result<SceneInstance> SwitchScene(SceneWorld& world, const PrefabLibrary& librar
     for (size_t e = 0; e < entryCount; ++e) {
         PrefabInstance inst(alloc);
         if (!stagedEntries.Data()[e].nodes.IsEmpty() && !inst.m_nodes.Reserve(stagedEntries.Data()[e].nodes.Size())) {
+            RecordConflict(outReport, PrefabConflictReason::OutOfMemory, ErrorCode::OutOfMemory,
+                           static_cast<uint32_t>(e), stagedEntries.Data()[e].prefabId, 0u, 0u, PrefabValueType::None,
+                           PrefabValueType::None, nextScene.name.View(), "scene prefab reserve");
             if (outReport) {
                 outReport->oldScenePreserved = true;
             }
@@ -2030,6 +2136,8 @@ Result<SceneInstance> SwitchScene(SceneWorld& world, const PrefabLibrary& librar
     // 3. Cleanly unload all entities of the old scene (bumping every slot's generation).
     Result<void> unloaded = UnloadSceneWorld(world);
     if (!unloaded) {
+        RecordConflict(outReport, PrefabConflictReason::WorldStateInvalid, unloaded.Code(), UINT32_MAX, 0u, 0u, 0u,
+                       PrefabValueType::None, PrefabValueType::None, nextScene.name.View(), unloaded.GetError().message);
         if (outReport) {
             outReport->oldScenePreserved = (world.Entities().AliveCount() > 0u);
         }
