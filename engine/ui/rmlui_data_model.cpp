@@ -238,16 +238,79 @@ NOVA_UI_NOINLINE void CommitModelFieldSlot(DataModelSlot& model, ModelFieldSlot&
     return Result<ModelFieldSlot*>::Success(field);
 }
 
+struct DataModelAccessTag {};
+
+void ReleaseSingleDataModel(ContextSlot& ctx, DataModelSlot& model) noexcept {
+    if (!model.used) {
+        return;
+    }
+    ModelFieldSlot** pendingPtr = &ctx.pendingFields;
+    while (*pendingPtr != nullptr) {
+        if ((*pendingPtr)->owner == &model) {
+            (*pendingPtr)->pending = false;
+            *pendingPtr = (*pendingPtr)->nextPending;
+        } else {
+            pendingPtr = &(*pendingPtr)->nextPending;
+        }
+    }
+    if (model.declared) {
+        for (size_t bucket = 0u; bucket < ctx.sources.Size(); ++bucket) {
+            ModelFieldSlot** srcPtr = &ctx.sources[bucket];
+            while (*srcPtr != nullptr) {
+                if ((*srcPtr)->owner == &model) {
+                    *srcPtr = (*srcPtr)->nextSource;
+                } else {
+                    srcPtr = &(*srcPtr)->nextSource;
+                }
+            }
+        }
+    }
+    if (ctx.rmlContext != nullptr) {
+        (void)ctx.rmlContext->RemoveDataModel(Rml::String(model.name.CStr(), model.name.length));
+    }
+    model.constructor = Rml::DataModelConstructor{};
+    model.handle = Rml::DataModelHandle{};
+    model.fields.Reset();
+    model.byName.Fill(nullptr);
+    model.name.Clear();
+    model.declared = false;
+    model.fieldCount = 0u;
+    model.actionCount = 0u;
+    model.used = false;
+}
+
 void ReleaseBoundModels(ContextSlot& ctx) noexcept {
     ctx.sources.Fill(nullptr);
     for (size_t i = 0; i < kMaxDataModelsPerContext; ++i) {
-        auto& model = ctx.dataModels[i];
-        if (!model.used) {
-            continue;
-        }
-        ctx.rmlContext->RemoveDataModel(Rml::String(model.name.CStr(), model.name.length));
-        model.used = false;
-        model.fields.Reset();
+        ReleaseSingleDataModel(ctx, ctx.dataModels[i]);
+    }
+}
+
+} // namespace
+
+template <>
+class UiLocaleConsumer<DataModelAccessTag, DataModelAccessTag> {
+public:
+    [[nodiscard]] static UiSystemImpl* GetImpl(UiSystem& ui) noexcept { return ui.m_impl; }
+};
+
+namespace {
+
+void RemoveDataModelByName(UiSystem& ui, UiContextHandle context, StringView modelName) noexcept {
+    if (modelName.IsEmpty()) {
+        return;
+    }
+    UiSystemImpl* impl = UiLocaleConsumer<DataModelAccessTag, DataModelAccessTag>::GetImpl(ui);
+    if (impl == nullptr || !impl->initialized) {
+        return;
+    }
+    ContextSlot* ctx = impl->ResolveContext(context);
+    if (ctx == nullptr) {
+        return;
+    }
+    DataModelSlot* model = impl->FindDataModel(*ctx, modelName);
+    if (model != nullptr) {
+        ReleaseSingleDataModel(*ctx, *model);
     }
 }
 
@@ -577,6 +640,7 @@ Result<void> UiSystem::CreateDataModel(UiContextHandle context, StringView model
     }
     Rml::DataModelConstructor ctor = ctx->rmlContext->CreateDataModel(Rml::String(modelName.Data(), modelName.Size()));
     if (!ctor) {
+        slot.fields.Reset();
         return Result<void>::Failure(MakeUiError(ErrorCode::InternalError, "Rml CreateDataModel failed", 6));
     }
 
@@ -891,6 +955,9 @@ struct UiVirtualizedListImpl {
         UiFixedText<128> secondaryText{};
         int32_t badgeValue = 0;
         bool dataDirty = true;
+        bool hasAsyncOverride = false;
+        uint64_t asyncOverrideGeneration = 0u;
+        UiVirtualListItemData asyncOverride{};
     };
 
     AllocatorContext allocator{};
@@ -954,6 +1021,24 @@ struct UiVirtualizedListImpl {
             }
         }
         return static_cast<uint64_t>(itemIndex) + 1u;
+    }
+
+    void DeactivateSlot(uint32_t slotIndex) noexcept {
+        UiVirtualListRowBinding& b = poolBindings.Data()[slotIndex];
+        b.active = false;
+        b.selected = false;
+        b.isOverscan = false;
+        b.itemIndex = 0u;
+        b.itemKey = 0u;
+        b.offsetPx = 0.0f;
+        ++b.bindGeneration;
+        if (b.bindGeneration == 0u) {
+            b.bindGeneration = 1u;
+        }
+        CachedSlotMirror& m = mirrors.Data()[slotIndex];
+        m.hasAsyncOverride = false;
+        m.asyncOverrideGeneration = 0u;
+        m.dataDirty = true;
     }
 
     void RecomputeWindow(bool markScrollUpdate) noexcept {
@@ -1020,13 +1105,7 @@ struct UiVirtualizedListImpl {
             const bool stillInWindow =
                 b.active && (b.itemIndex >= renStart) && (b.itemIndex < renEnd) && ((b.itemIndex % poolCapacity) == s);
             if (!stillInWindow && b.active) {
-                b.active = false;
-                b.selected = false;
-                b.isOverscan = false;
-                b.itemIndex = 0u;
-                b.itemKey = 0u;
-                b.offsetPx = 0.0f;
-                mirrors.Data()[s].dataDirty = true;
+                DeactivateSlot(s);
             }
         }
 
@@ -1053,7 +1132,14 @@ struct UiVirtualizedListImpl {
                 b.active = true;
                 b.selected = isSel;
                 b.isOverscan = isOver;
-                mirrors.Data()[slot].dataDirty = true;
+                ++b.bindGeneration;
+                if (b.bindGeneration == 0u) {
+                    b.bindGeneration = 1u;
+                }
+                CachedSlotMirror& m = mirrors.Data()[slot];
+                m.hasAsyncOverride = false;
+                m.asyncOverrideGeneration = 0u;
+                m.dataDirty = true;
             }
         }
 
@@ -1155,6 +1241,7 @@ void UiVirtualizedListController::Shutdown() noexcept {
     if (m_impl == nullptr) {
         return;
     }
+    UnbindDataModel();
     UiVirtualizedListImpl* impl = m_impl;
     m_impl = nullptr;
     const AllocatorContext alloc = impl->allocator;
@@ -1190,20 +1277,25 @@ Result<void> UiVirtualizedListController::BindToDataModel(const UiVirtualListMod
         return createRes;
     }
 
+    auto abortBind = [&](const Error& err) noexcept -> Result<void> {
+        RemoveDataModelByName(ui, ctx, config.modelName);
+        return Result<void>::Failure(err);
+    };
+
     // Register 11 list-level summary fields.
     const char* intSummaryNames[] = {"total_count",  "visible_start", "visible_end",   "render_start",
                                      "render_end",   "active_slots",  "selected_index"};
     for (const char* name : intSummaryNames) {
         const Result<void> r = ui.RegisterFieldInt32(ctx, config.modelName, StringView(name), 0);
         if (r.IsErr()) {
-            return r;
+            return abortBind(r.GetError());
         }
     }
     const char* floatSummaryNames[] = {"scroll_offset_px", "total_height_px", "top_spacer_px", "bottom_spacer_px"};
     for (const char* name : floatSummaryNames) {
         const Result<void> r = ui.RegisterFieldFloat32(ctx, config.modelName, StringView(name), 0.0f);
         if (r.IsErr()) {
-            return r;
+            return abortBind(r.GetError());
         }
     }
 
@@ -1212,31 +1304,31 @@ Result<void> UiVirtualizedListController::BindToDataModel(const UiVirtualListMod
     for (uint32_t s = 0u; s < m_impl->poolCapacity; ++s) {
         int n = snprintf(fieldBuf, sizeof(fieldBuf), "slot_%u_active", static_cast<unsigned>(s));
         Result<void> r = ui.RegisterFieldBool(ctx, config.modelName, StringView(fieldBuf, static_cast<size_t>(n)), false);
-        if (r.IsErr()) return r;
+        if (r.IsErr()) return abortBind(r.GetError());
 
         n = snprintf(fieldBuf, sizeof(fieldBuf), "slot_%u_index", static_cast<unsigned>(s));
         r = ui.RegisterFieldInt32(ctx, config.modelName, StringView(fieldBuf, static_cast<size_t>(n)), -1);
-        if (r.IsErr()) return r;
+        if (r.IsErr()) return abortBind(r.GetError());
 
         n = snprintf(fieldBuf, sizeof(fieldBuf), "slot_%u_selected", static_cast<unsigned>(s));
         r = ui.RegisterFieldBool(ctx, config.modelName, StringView(fieldBuf, static_cast<size_t>(n)), false);
-        if (r.IsErr()) return r;
+        if (r.IsErr()) return abortBind(r.GetError());
 
         n = snprintf(fieldBuf, sizeof(fieldBuf), "slot_%u_offset_px", static_cast<unsigned>(s));
         r = ui.RegisterFieldFloat32(ctx, config.modelName, StringView(fieldBuf, static_cast<size_t>(n)), 0.0f);
-        if (r.IsErr()) return r;
+        if (r.IsErr()) return abortBind(r.GetError());
 
         n = snprintf(fieldBuf, sizeof(fieldBuf), "slot_%u_text", static_cast<unsigned>(s));
         r = ui.RegisterFieldText(ctx, config.modelName, StringView(fieldBuf, static_cast<size_t>(n)), StringView());
-        if (r.IsErr()) return r;
+        if (r.IsErr()) return abortBind(r.GetError());
 
         n = snprintf(fieldBuf, sizeof(fieldBuf), "slot_%u_subtext", static_cast<unsigned>(s));
         r = ui.RegisterFieldText(ctx, config.modelName, StringView(fieldBuf, static_cast<size_t>(n)), StringView());
-        if (r.IsErr()) return r;
+        if (r.IsErr()) return abortBind(r.GetError());
 
         n = snprintf(fieldBuf, sizeof(fieldBuf), "slot_%u_badge", static_cast<unsigned>(s));
         r = ui.RegisterFieldInt32(ctx, config.modelName, StringView(fieldBuf, static_cast<size_t>(n)), 0);
-        if (r.IsErr()) return r;
+        if (r.IsErr()) return abortBind(r.GetError());
     }
 
     m_impl->uiSystem = config.uiSystem;
@@ -1252,6 +1344,7 @@ Result<void> UiVirtualizedListController::BindToDataModel(const UiVirtualListMod
     }
     const Result<uint32_t> syncRes = SyncDataModel();
     if (syncRes.IsErr()) {
+        UnbindDataModel();
         return Result<void>::Failure(syncRes.GetError());
     }
     return Result<void>::Success();
@@ -1260,6 +1353,9 @@ Result<void> UiVirtualizedListController::BindToDataModel(const UiVirtualListMod
 void UiVirtualizedListController::UnbindDataModel() noexcept {
     if (!IsInitialized()) {
         return;
+    }
+    if (m_impl->modelBound && m_impl->uiSystem != nullptr && !m_impl->modelName.IsEmpty()) {
+        RemoveDataModelByName(*m_impl->uiSystem, m_impl->context, m_impl->modelName.View());
     }
     m_impl->uiSystem = nullptr;
     m_impl->context = UiContextHandle{};
@@ -1315,11 +1411,10 @@ Result<void> UiVirtualizedListController::NotifyItemsInserted(uint32_t insertInd
     if (m_impl->selectedItemIndex >= 0 && static_cast<uint32_t>(m_impl->selectedItemIndex) >= insertIndex) {
         m_impl->selectedItemIndex += static_cast<int32_t>(insertCount);
     }
-    // Invalidate slots at or after insertIndex because their item payloads shifted.
+    // Invalidate and cleanly reset slots at or after insertIndex because their item payloads shifted.
     for (uint32_t s = 0u; s < m_impl->poolCapacity; ++s) {
         if (m_impl->poolBindings.Data()[s].active && m_impl->poolBindings.Data()[s].itemIndex >= insertIndex) {
-            m_impl->poolBindings.Data()[s].active = false;
-            m_impl->mirrors.Data()[s].dataDirty = true;
+            m_impl->DeactivateSlot(s);
         }
     }
     ++m_impl->stats.itemCountChanges;
@@ -1348,10 +1443,10 @@ Result<void> UiVirtualizedListController::NotifyItemsRemoved(uint32_t removeInde
         }
     }
     m_impl->totalItemCount -= removeCount;
+    // Cleanly reset shifted/tail slots and bump per-slot bindGeneration (CORE-47 / G-02).
     for (uint32_t s = 0u; s < m_impl->poolCapacity; ++s) {
         if (m_impl->poolBindings.Data()[s].active && m_impl->poolBindings.Data()[s].itemIndex >= removeIndex) {
-            m_impl->poolBindings.Data()[s].active = false;
-            m_impl->mirrors.Data()[s].dataDirty = true;
+            m_impl->DeactivateSlot(s);
         }
     }
     ++m_impl->stats.itemCountChanges;
@@ -1498,7 +1593,10 @@ void UiVirtualizedListController::InvalidateItem(uint32_t itemIndex) noexcept {
     }
     const uint32_t slot = itemIndex % m_impl->poolCapacity;
     if (m_impl->poolBindings.Data()[slot].active && m_impl->poolBindings.Data()[slot].itemIndex == itemIndex) {
-        m_impl->mirrors.Data()[slot].dataDirty = true;
+        UiVirtualizedListImpl::CachedSlotMirror& m = m_impl->mirrors.Data()[slot];
+        m.hasAsyncOverride = false;
+        m.asyncOverrideGeneration = 0u;
+        m.dataDirty = true;
     }
 }
 
@@ -1507,8 +1605,51 @@ void UiVirtualizedListController::InvalidateAllItems() noexcept {
         return;
     }
     for (uint32_t s = 0u; s < m_impl->poolCapacity; ++s) {
-        m_impl->mirrors.Data()[s].dataDirty = true;
+        UiVirtualizedListImpl::CachedSlotMirror& m = m_impl->mirrors.Data()[s];
+        m.hasAsyncOverride = false;
+        m.asyncOverrideGeneration = 0u;
+        m.dataDirty = true;
     }
+}
+
+bool UiVirtualizedListController::TryCommitAsyncRowData(uint32_t slotIndex, uint64_t expectedBindGeneration,
+                                                        const UiVirtualListItemData& itemData,
+                                                        uint64_t expectedItemKey) noexcept {
+    if (!IsInitialized()) {
+        return false;
+    }
+    if (slotIndex >= m_impl->poolCapacity || expectedBindGeneration == 0u) {
+        ++m_impl->stats.staleAsyncCommitsRejected;
+        return false;
+    }
+    if (!ValidFieldText(itemData.primaryText.View()) || !ValidFieldText(itemData.secondaryText.View())) {
+        ++m_impl->stats.staleAsyncCommitsRejected;
+        return false;
+    }
+    UiVirtualListRowBinding& b = m_impl->poolBindings.Data()[slotIndex];
+    if (!b.active || b.bindGeneration != expectedBindGeneration) {
+        ++m_impl->stats.staleAsyncCommitsRejected;
+        return false;
+    }
+    if (expectedItemKey != 0u && b.itemKey != expectedItemKey) {
+        ++m_impl->stats.staleAsyncCommitsRejected;
+        return false;
+    }
+    if (itemData.stableKey != 0u && b.itemKey != 0u && itemData.stableKey != b.itemKey) {
+        ++m_impl->stats.staleAsyncCommitsRejected;
+        return false;
+    }
+
+    UiVirtualizedListImpl::CachedSlotMirror& m = m_impl->mirrors.Data()[slotIndex];
+    m.asyncOverride = itemData;
+    if (m.asyncOverride.stableKey == 0u) {
+        m.asyncOverride.stableKey = b.itemKey;
+    }
+    m.hasAsyncOverride = true;
+    m.asyncOverrideGeneration = b.bindGeneration;
+    m.dataDirty = true;
+    ++m_impl->stats.asyncCommitsAccepted;
+    return true;
 }
 
 Result<uint32_t> UiVirtualizedListController::SyncDataModel() noexcept {
@@ -1576,12 +1717,26 @@ Result<uint32_t> UiVirtualizedListController::SyncDataModel() noexcept {
         }
         UiVirtualListRowBinding& b = m_impl->poolBindings.Data()[s];
         UiVirtualListItemData item{};
-        if (b.active && m_impl->itemProvider != nullptr) {
-            if (!m_impl->itemProvider(m_impl->itemProviderUserData, b.itemIndex, item)) {
-                item = UiVirtualListItemData{};
-            } else if (item.stableKey != 0u) {
-                b.itemKey = item.stableKey;
+        if (b.active) {
+            if (m.hasAsyncOverride && m.asyncOverrideGeneration == b.bindGeneration) {
+                item = m.asyncOverride;
+                if (item.stableKey != 0u) {
+                    b.itemKey = item.stableKey;
+                }
+            } else {
+                m.hasAsyncOverride = false;
+                m.asyncOverrideGeneration = 0u;
+                if (m_impl->itemProvider != nullptr) {
+                    if (!m_impl->itemProvider(m_impl->itemProviderUserData, b.itemIndex, item)) {
+                        item = UiVirtualListItemData{};
+                    } else if (item.stableKey != 0u) {
+                        b.itemKey = item.stableKey;
+                    }
+                }
             }
+        } else {
+            m.hasAsyncOverride = false;
+            m.asyncOverrideGeneration = 0u;
         }
 
         const bool wantActive = b.active;

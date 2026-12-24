@@ -482,6 +482,7 @@ struct UiVirtualListRowBinding {
     uint32_t poolSlot = 0u;
     uint32_t itemIndex = 0u;
     uint64_t itemKey = 0u;
+    uint64_t bindGeneration = 0u;
     float offsetPx = 0.0f;
     bool active = false;
     bool selected = false;
@@ -528,6 +529,8 @@ struct UiVirtualListStats {
     uint64_t modelSyncCalls = 0u;
     uint64_t resizeEvents = 0u;
     uint64_t itemCountChanges = 0u;
+    uint64_t asyncCommitsAccepted = 0u;
+    uint64_t staleAsyncCommitsRejected = 0u;
     uint32_t peakActiveSlots = 0u;
     uint32_t poolCapacity = 0u;
 };
@@ -581,6 +584,14 @@ public:
     void ClearSelection() noexcept;
     void InvalidateItem(uint32_t itemIndex) noexcept;
     void InvalidateAllItems() noexcept;
+
+    // Guarded async row-data commit (CORE-47 / G-04): rejects stale completions when uninitialized,
+    // out of range, inactive, bindGeneration mismatched, itemKey mismatched (when expectedItemKey != 0),
+    // payload stableKey mismatched, or UTF-8 invalid. On match, stages the payload zero-alloc and
+    // marks the slot dirty for the next SyncDataModel().
+    [[nodiscard]] bool TryCommitAsyncRowData(uint32_t slotIndex, uint64_t expectedBindGeneration,
+                                             const UiVirtualListItemData& itemData,
+                                             uint64_t expectedItemKey = 0u) noexcept;
 
     // Pushes only changed summary/slot fields to the bound DataModel. Returns count of field updates queued.
     [[nodiscard]] Result<uint32_t> SyncDataModel() noexcept;

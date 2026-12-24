@@ -1418,11 +1418,16 @@ bool RunRuntimeUiComponentsTests(HeapAllocator& heap) noexcept {
         CHECK(postRestartFb.lastConfirmResult.requestTag == 777u);
         CHECK(postRestartFb.lastConfirmResult.outcome == ScriptUiConfirmOutcome::ClosedExternally);
 
-        // Re-create BOTH host & script-driven 10,000-item virtual list + toast after restart to verify full Shutdown
-        // tears down everything cleanly with 0 HeapAllocator leaks!
+        // Re-create BOTH host (with the SAME modelName "inv_vlist" freed by Restart! — CORE-47 / G-04) &
+        // script-driven 10,000-item virtual list + toast after restart to verify full Shutdown tears down cleanly
+        // with 0 HeapAllocator leaks!
         const Result<uint32_t> listId2 = CreateRuntimeUiVirtualList(
-            app, StringView("inv_vlist_2"), 320.0f, 32.0f, 1000u, 2u, 16u, &ProvideVirtualItem, &vlState, false);
+            app, StringView("inv_vlist"), 320.0f, 32.0f, 1000u, 2u, 16u, &ProvideVirtualItem, &vlState, false);
         CHECK(listId2.IsOk());
+        OK(DestroyRuntimeUiVirtualList(app, listId2.Value()));
+        const Result<uint32_t> listId3 = CreateRuntimeUiVirtualList(
+            app, StringView("inv_vlist"), 320.0f, 32.0f, 1000u, 2u, 16u, &ProvideVirtualItem, &vlState, false);
+        CHECK(listId3.IsOk());
         host.mode = UiScriptTestHost::Mode::VListCreate10K;
         host.payloadArg = StringView("post_restart_10k|320|32|10000|2|16");
         OK(app.StepFixedTicks(1u));
@@ -1787,26 +1792,42 @@ bool RunRuntimeUiComponentsTests(HeapAllocator& heap) noexcept {
         }
 
         // 8b. Stale async row isolation on fast-scroll slot reuse AND delete+shift same-index reuse
+        //     verified directly via engine-level per-slot bindGeneration + TryCommitAsyncRowData (CORE-47 / G-04)
         OK(vlist.ScrollToIndex(0u, ui::UiVirtualListScrollAlign::Top));
         CHECK(vlist.SyncDataModel().IsOk());
         const ui::UiVirtualListRowBinding* bind2 = vlist.FindBindingForItem(2u);
-        CHECK(bind2 != nullptr && bind2->poolSlot == 2u && bind2->itemKey == store.rows.Data()[2u].stableKey);
+        CHECK(bind2 != nullptr && bind2->poolSlot == 2u && bind2->itemKey == store.rows.Data()[2u].stableKey &&
+              bind2->bindGeneration > 0u);
+        const uint64_t staleFastGen = bind2->bindGeneration;
         const Core47AsyncTicket staleFastTicket{vlist.GetRange().revision, bind2->poolSlot, bind2->itemIndex,
                                                 bind2->itemKey};
 
-        // Jump to 5000 -> item 5010 (5010 % 16 == 2) reuses poolSlot 2
+        // Jump to 5000 -> item 5010 (5010 % 16 == 2) reuses poolSlot 2 with bumped bindGeneration
         OK(vlist.ScrollToIndex(5000u, ui::UiVirtualListScrollAlign::Top));
         CHECK(vlist.SyncDataModel().IsOk());
         const ui::UiVirtualListRowBinding* bind5010 = vlist.FindBindingForItem(5010u);
-        CHECK(bind5010 != nullptr && bind5010->poolSlot == 2u && bind5010->itemKey != staleFastTicket.itemKey);
+        CHECK(bind5010 != nullptr && bind5010->poolSlot == 2u && bind5010->itemKey != staleFastTicket.itemKey &&
+              bind5010->bindGeneration > staleFastGen);
+        {
+            ui::UiVirtualListItemData staleFastPayload{};
+            staleFastPayload.stableKey = staleFastTicket.itemKey;
+            staleFastPayload.primaryText.Assign(StringView("STALE_ENGINE_FAST_2"));
+            staleFastPayload.badgeValue = 999;
+            const uint64_t rejectedBefore = vlist.GetStats().staleAsyncCommitsRejected;
+            CHECK(!vlist.TryCommitAsyncRowData(2u, staleFastGen, staleFastPayload));
+            CHECK(!vlist.TryCommitAsyncRowData(2u, staleFastGen, staleFastPayload, staleFastTicket.itemKey));
+            CHECK(vlist.GetStats().staleAsyncCommitsRejected == rejectedBefore + 2u);
+        }
         CHECK(!tryCommitAsyncRow(vlist, store, staleFastTicket, StringView("STALE_CORRUPT_2")));
         OK(stack.Update(0.0));
         ui::UiFixedText<256> slot2Text{};
         OK(stack.GetWindowElementText(StringView("core47_vlist_win"), StringView("vl_row_2"), slot2Text));
         CHECK(strstr(slot2Text.CStr(), "Row#5010") != nullptr);
         CHECK(strstr(slot2Text.CStr(), "STALE_CORRUPT_2") == nullptr);
+        CHECK(strstr(slot2Text.CStr(), "STALE_ENGINE_FAST_2") == nullptr);
 
-        // Delete item 5010 -> surviving item 5011 shifts into SAME index 5010 & SAME poolSlot 2!
+        // Delete item 5010 -> surviving item 5011 shifts into SAME index 5010 & SAME poolSlot 2 with bumped bindGeneration!
+        const uint64_t staleDeletedGen = bind5010->bindGeneration;
         const Core47AsyncTicket staleDeletedTicket{vlist.GetRange().revision, bind5010->poolSlot, bind5010->itemIndex,
                                                    bind5010->itemKey};
         const uint64_t key5011 = store.rows.Data()[5011u].stableKey;
@@ -1815,8 +1836,58 @@ bool RunRuntimeUiComponentsTests(HeapAllocator& heap) noexcept {
         CHECK(vlist.SyncDataModel().IsOk());
         const ui::UiVirtualListRowBinding* bindNew5010 = vlist.FindBindingForItem(5010u);
         CHECK(bindNew5010 != nullptr && bindNew5010->poolSlot == 2u && bindNew5010->itemIndex == 5010u &&
-              bindNew5010->itemKey == key5011);
+              bindNew5010->itemKey == key5011 && bindNew5010->bindGeneration > staleDeletedGen);
+        {
+            ui::UiVirtualListItemData staleDelPayload{};
+            staleDelPayload.stableKey = staleDeletedTicket.itemKey;
+            staleDelPayload.primaryText.Assign(StringView("STALE_ENGINE_DEL_5010"));
+            // Engine rejects stale bindGeneration automatically even without passing expectedItemKey!
+            CHECK(!vlist.TryCommitAsyncRowData(2u, staleDeletedGen, staleDelPayload));
+            // Engine also rejects mismatched expectedItemKey, mismatched payload stableKey, zero gen, OOB slot, & bad UTF-8!
+            ui::UiVirtualListItemData goodShapePayload{};
+            goodShapePayload.primaryText.Assign(StringView("WRONG_KEY_REJECT"));
+            CHECK(!vlist.TryCommitAsyncRowData(2u, bindNew5010->bindGeneration, goodShapePayload,
+                                               staleDeletedTicket.itemKey));
+            CHECK(!vlist.TryCommitAsyncRowData(2u, bindNew5010->bindGeneration, staleDelPayload));
+            CHECK(!vlist.TryCommitAsyncRowData(2u, 0u, goodShapePayload));
+            CHECK(!vlist.TryCommitAsyncRowData(99u, bindNew5010->bindGeneration, goodShapePayload));
+            ui::UiVirtualListItemData badUtf8Payload{};
+            badUtf8Payload.stableKey = key5011;
+            const char badBytes[3] = {static_cast<char>(0xFF), static_cast<char>(0xFE), '\0'};
+            badUtf8Payload.primaryText.Assign(StringView(badBytes, 2u));
+            CHECK(!vlist.TryCommitAsyncRowData(2u, bindNew5010->bindGeneration, badUtf8Payload, key5011));
+        }
         CHECK(!tryCommitAsyncRow(vlist, store, staleDeletedTicket, StringView("STALE_DELETED_5010")));
+
+        // Engine-level guarded async commit succeeds zero-alloc for the current (slot, bindGeneration, itemKey)!
+        {
+            ui::UiVirtualListItemData freshPayload{};
+            freshPayload.stableKey = key5011;
+            freshPayload.primaryText.Assign(StringView("Row#5011[k=live]:ENGINE_ASYNC_OK_5011"));
+            freshPayload.secondaryText.Assign(StringView("loaded_5011"));
+            freshPayload.badgeValue = 47;
+            freshPayload.enabled = true;
+            const uint64_t allocsBeforeCommit = peakAlloc.AllocCalls();
+            const uint64_t acceptedBefore = vlist.GetStats().asyncCommitsAccepted;
+            CHECK(vlist.TryCommitAsyncRowData(2u, bindNew5010->bindGeneration, freshPayload, key5011));
+            CHECK(peakAlloc.AllocCalls() == allocsBeforeCommit);
+            CHECK(vlist.GetStats().asyncCommitsAccepted == acceptedBefore + 1u);
+            const Result<uint32_t> syncRes = vlist.SyncDataModel();
+            CHECK(syncRes.IsOk() && syncRes.Value() > 0u);
+            OK(stack.Update(0.0));
+            OK(stack.GetWindowElementText(StringView("core47_vlist_win"), StringView("vl_row_2"), slot2Text));
+            CHECK(strstr(slot2Text.CStr(), "Row#5011") != nullptr);
+            CHECK(strstr(slot2Text.CStr(), "ENGINE_ASYNC_OK_5011") != nullptr);
+            // Selecting the row preserves the committed async row payload rather than clobbering it!
+            OK(vlist.SelectIndex(5010, key5011));
+            CHECK(vlist.SyncDataModel().IsOk());
+            OK(stack.Update(0.0));
+            OK(stack.GetWindowElementText(StringView("core47_vlist_win"), StringView("vl_row_2"), slot2Text));
+            CHECK(strstr(slot2Text.CStr(), "ENGINE_ASYNC_OK_5011") != nullptr);
+            vlist.ClearSelection();
+        }
+
+        // Legacy backing-store invalidation path still works and replaces override with provider output!
         const Core47AsyncTicket freshTicket{vlist.GetRange().revision, bindNew5010->poolSlot, bindNew5010->itemIndex,
                                             bindNew5010->itemKey};
         CHECK(tryCommitAsyncRow(vlist, store, freshTicket, StringView("ASYNC_OK_5011")));
@@ -1825,7 +1896,8 @@ bool RunRuntimeUiComponentsTests(HeapAllocator& heap) noexcept {
         CHECK(strstr(slot2Text.CStr(), "Row#5011") != nullptr);
         CHECK(strstr(slot2Text.CStr(), "ASYNC_OK_5011") != nullptr);
 
-        // 8c. Item deletion shifting selection, delete-all -> re-insert recovery, & focus fallback on row removal
+        // 8c. Item deletion shifting selection, G-02 inactive tail slot reset + generation bump,
+        //     delete-all -> re-insert recovery, & focus fallback on row removal
         const uint64_t selKey = store.rows.Data()[5005u].stableKey;
         OK(vlist.SelectIndex(5005, selKey));
         CHECK(store.RemoveRange(100u, 3u));
@@ -1839,13 +1911,47 @@ bool RunRuntimeUiComponentsTests(HeapAllocator& heap) noexcept {
         OK(vlist.SelectIndex(5002, nextNeighborKey));
         CHECK(vlist.GetRange().selectedItemIndex == 5002 && vlist.GetRange().selectedItemKey == nextNeighborKey);
 
-        // Delete all items -> activeSlotCount == 0; re-insert 12 items -> clean recovery
+        // Delete all items -> activeSlotCount == 0 & ALL inactive slots have zeroed idx/sel/key!
         const uint32_t remCount = static_cast<uint32_t>(store.rows.Size());
         CHECK(store.RemoveRange(0u, remCount));
         OK(vlist.NotifyItemsRemoved(0u, remCount));
         CHECK(vlist.GetRange().totalItemCount == 0u && vlist.GetRange().activeSlotCount == 0u);
-        CHECK(store.InsertRange(0u, 12u));
-        OK(vlist.NotifyItemsInserted(0u, 12u));
+        {
+            const Span<const ui::UiVirtualListRowBinding> poolEmpty = vlist.GetPoolBindings();
+            for (size_t s = 0u; s < poolEmpty.Size(); ++s) {
+                CHECK(!poolEmpty[s].active && !poolEmpty[s].selected && !poolEmpty[s].isOverscan);
+                CHECK(poolEmpty[s].itemIndex == 0u && poolEmpty[s].itemKey == 0u && poolEmpty[s].offsetPx == 0.0f);
+            }
+        }
+        // Re-insert 10 items, select tail item 9 (slot 9), then delete item 5 -> shrink to 9 items (CORE-47 / G-02)!
+        CHECK(store.InsertRange(0u, 10u));
+        OK(vlist.NotifyItemsInserted(0u, 10u));
+        CHECK(vlist.SyncDataModel().IsOk());
+        CHECK(vlist.GetRange().totalItemCount == 10u && vlist.GetRange().activeSlotCount == 10u);
+        const uint64_t tailKey9 = store.rows.Data()[9u].stableKey;
+        OK(vlist.SelectIndex(9, tailKey9));
+        const ui::UiVirtualListRowBinding tailBefore = vlist.GetPoolBindings()[9u];
+        CHECK(tailBefore.active && tailBefore.selected && tailBefore.itemIndex == 9u &&
+              tailBefore.itemKey == tailKey9 && tailBefore.bindGeneration > 0u);
+        CHECK(store.RemoveRange(5u, 1u));
+        OK(vlist.NotifyItemsRemoved(5u, 1u));
+        CHECK(vlist.GetRange().totalItemCount == 9u && vlist.GetRange().activeSlotCount == 9u);
+        CHECK(vlist.GetRange().selectedItemIndex == 8 && vlist.GetRange().selectedItemKey == tailKey9);
+        {
+            // G-02 regression assertion: inactive tail slot 9 MUST reset idx/sel/key/offset & bump bindGeneration!
+            const ui::UiVirtualListRowBinding tailAfter = vlist.GetPoolBindings()[9u];
+            CHECK(!tailAfter.active && !tailAfter.selected && !tailAfter.isOverscan);
+            CHECK(tailAfter.itemIndex == 0u && tailAfter.itemKey == 0u && tailAfter.offsetPx == 0.0f);
+            CHECK(tailAfter.bindGeneration > tailBefore.bindGeneration);
+            // Both pre-removal and post-removal generations MUST be rejected on the now-inactive tail slot!
+            ui::UiVirtualListItemData tailPayload{};
+            tailPayload.primaryText.Assign(StringView("STALE_TAIL_SLOT_9"));
+            CHECK(!vlist.TryCommitAsyncRowData(9u, tailBefore.bindGeneration, tailPayload));
+            CHECK(!vlist.TryCommitAsyncRowData(9u, tailAfter.bindGeneration, tailPayload));
+        }
+        // Insert 3 more items -> total 12 items, clean recovery!
+        CHECK(store.InsertRange(9u, 3u));
+        OK(vlist.NotifyItemsInserted(9u, 3u));
         CHECK(vlist.SyncDataModel().IsOk());
         CHECK(vlist.GetRange().totalItemCount == 12u && vlist.GetRange().activeSlotCount == 12u);
 
@@ -1861,9 +1967,54 @@ bool RunRuntimeUiComponentsTests(HeapAllocator& heap) noexcept {
         CHECK(stAfter.peakActiveSlots <= 16u);
         CHECK(stAfter.slotRecycles > stBefore.slotRecycles);
         CHECK(stAfter.slotPreservedHits > stBefore.slotPreservedHits);
+        CHECK(stAfter.asyncCommitsAccepted >= 1u && stAfter.staleAsyncCommitsRejected >= 9u);
 
+        // 8c-2. G-04 same-context same-modelName live-duplicate rejection + clean destroy/recreate cycle (0 leaks)
+        {
+            // While `vlist` is live and bound to "core47_vl", duplicate bind on SAME context MUST still return AlreadyExists!
+            ui::UiVirtualizedListController dupVlist;
+            OK(dupVlist.Initialize(vCfg));
+            CHECK(dupVlist.BindToDataModel(bCfg).Code() == ErrorCode::AlreadyExists);
+            CHECK(!dupVlist.IsBoundToDataModel());
+            dupVlist.Shutdown();
+        }
         vlist.Shutdown();
         OK(stack.CloseWindow(StringView("core47_vlist_win")));
+
+        // Recreate with the EXACT same modelName "core47_vl" on the SAME uiCtx across 12 cycles (> kMaxDataModelsPerContext=8),
+        // exercising both UnbindDataModel()+rebind AND Shutdown()+new-instance recreate (including pending-field teardown!).
+        {
+            ui::UiVirtualListConfig recCfg = vCfg;
+            recCfg.totalItemCount = 12u;
+            for (uint32_t cycle = 0u; cycle < 12u; ++cycle) {
+                ui::UiVirtualizedListController recList;
+                OK(recList.Initialize(recCfg));
+                OK(recList.BindToDataModel(bCfg));
+                CHECK(recList.IsBoundToDataModel());
+                // Exercise UnbindDataModel() + immediate same-name rebind on even cycles.
+                if (cycle % 2u == 0u) {
+                    recList.UnbindDataModel();
+                    CHECK(!recList.IsBoundToDataModel());
+                    OK(recList.BindToDataModel(bCfg));
+                    CHECK(recList.IsBoundToDataModel());
+                }
+                // Queue pending DataModel writes right before Shutdown() (without UpdateContext) to verify pendingFields unlink!
+                OK(recList.SelectIndex(static_cast<int32_t>(cycle % 12u)));
+                CHECK(recList.SyncDataModel().IsOk());
+                if (cycle == 11u) {
+                    // Final cycle: mount a fresh window bound to recreated data-model="core47_vl" and verify live DOM!
+                    OK(stack.PushWindow(vlWin));
+                    OK(stack.Update(0.0));
+                    ui::UiFixedText<256> recRow0{};
+                    OK(stack.GetWindowElementText(StringView("core47_vlist_win"), StringView("vl_row_0"), recRow0));
+                    CHECK(strstr(recRow0.CStr(), "Row#800000") != nullptr);
+                    OK(stack.CloseWindow(StringView("core47_vlist_win")));
+                }
+                recList.Shutdown();
+            }
+            // Flush context after pending-field unlinking to prove zero dangling ModelFieldSlot pointers!
+            OK(stack.Update(0.0));
+        }
 
         // 8d. Nested scroll containers: inner wheel isolation, outer wheel independence, & non-finite rejection
         String nestedRml(allocCtx);
