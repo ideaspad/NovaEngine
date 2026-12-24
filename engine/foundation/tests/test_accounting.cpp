@@ -4,16 +4,8 @@
 #include <stdint.h>
 #include <string.h>
 
-#if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#elif !defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__)
-#include <pthread.h>
+#if !defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__)
+#include <thread>
 #endif
 
 #include "test_harness.hpp"
@@ -1146,13 +1138,14 @@ struct ConcurrentSyncSharedState {
     MemoryDomainId root = kInvalidMemoryDomain;
     MemoryDomainId left = kInvalidMemoryDomain;
     MemoryDomainId right = kInvalidMemoryDomain;
+    std::atomic<uint32_t> started{0};
     std::atomic<bool> stop{false};
     std::atomic<uint64_t> workerOps{0};
 };
 
-#if defined(_WIN32)
-DWORD WINAPI ConcurrentSyncWorkerProc(LPVOID param) noexcept {
-    auto* state = static_cast<ConcurrentSyncSharedState*>(param);
+#if !defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__)
+void ConcurrentSyncWorkerProc(ConcurrentSyncSharedState* state) noexcept {
+    state->started.fetch_add(1u, std::memory_order_acq_rel);
     while (!state->stop.load(std::memory_order_acquire)) {
         void* a = state->session->Allocate(state->left, 64u, 16u, 1u);
         void* b = state->session->Allocate(state->right, 128u, 16u, 2u);
@@ -1164,23 +1157,6 @@ DWORD WINAPI ConcurrentSyncWorkerProc(LPVOID param) noexcept {
         }
         state->workerOps.fetch_add(1u, std::memory_order_relaxed);
     }
-    return 0;
-}
-#elif !defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__)
-void* ConcurrentSyncWorkerProc(void* param) noexcept {
-    auto* state = static_cast<ConcurrentSyncSharedState*>(param);
-    while (!state->stop.load(std::memory_order_acquire)) {
-        void* a = state->session->Allocate(state->left, 64u, 16u, 1u);
-        void* b = state->session->Allocate(state->right, 128u, 16u, 2u);
-        if (a != nullptr) {
-            (void)state->session->Release(state->left, a, 64u, 16u, 3u);
-        }
-        if (b != nullptr) {
-            (void)state->session->Release(state->right, b, 128u, 16u, 4u);
-        }
-        state->workerOps.fetch_add(1u, std::memory_order_relaxed);
-    }
-    return nullptr;
 }
 #endif
 
@@ -1208,17 +1184,22 @@ void ResidencyConcurrentSyncZeroTearsD03(TestContext& context) {
 
     uint64_t tears = 0u;
 
-#if defined(_WIN32)
+#if !defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__)
     constexpr uint32_t kSyncIterations = 20000u;
-    HANDLE workers[4]{};
+    std::thread workers[4]{};
     bool allStarted = true;
     for (size_t i = 0; i < 4u; ++i) {
-        workers[i] = CreateThread(nullptr, 0, ConcurrentSyncWorkerProc, shared.Get(), 0, nullptr);
-        if (workers[i] == nullptr) {
+        workers[i] = std::thread(ConcurrentSyncWorkerProc, shared.Get());
+        if (!workers[i].joinable()) {
             allStarted = false;
         }
     }
     NOVA_CHECK(context, allStarted);
+    if (allStarted) {
+        while (shared->started.load(std::memory_order_acquire) < 4u) {
+            std::this_thread::yield();
+        }
+    }
     for (uint32_t i = 0; i < kSyncIterations; ++i) {
         report->SyncFromSession(shared->ledger, *session, *snap);
         const uint64_t ga = report->GlobalActiveBytes();
@@ -1232,44 +1213,15 @@ void ResidencyConcurrentSyncZeroTearsD03(TestContext& context) {
             ++tears;
         }
     }
-    shared->stop.store(true, std::memory_order_release);
-    for (size_t i = 0; i < 4u; ++i) {
-        if (workers[i] != nullptr) {
-            WaitForSingleObject(workers[i], INFINITE);
-            CloseHandle(workers[i]);
-        }
-    }
-    NOVA_CHECK(context, shared->workerOps.load(std::memory_order_acquire) > 0u);
-#elif !defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__)
-    constexpr uint32_t kSyncIterations = 20000u;
-    pthread_t workers[4]{};
-    bool started[4]{};
-    bool allStarted = true;
-    for (size_t i = 0; i < 4u; ++i) {
-        if (pthread_create(&workers[i], nullptr, ConcurrentSyncWorkerProc, shared.Get()) == 0) {
-            started[i] = true;
-        } else {
-            allStarted = false;
-        }
-    }
-    NOVA_CHECK(context, allStarted);
-    for (uint32_t i = 0; i < kSyncIterations; ++i) {
-        report->SyncFromSession(shared->ledger, *session, *snap);
-        const uint64_t ga = report->GlobalActiveBytes();
-        const MemoryDomainResidencyEntry rEntry = report->DomainEntry(shared->root);
-        const MemoryDomainResidencyEntry lEntry = report->DomainEntry(shared->left);
-        const MemoryDomainResidencyEntry riEntry = report->DomainEntry(shared->right);
-        if (ga != rEntry.activeBytes || rEntry.activeBytes != lEntry.activeBytes + riEntry.activeBytes ||
-            report->GlobalLiveAllocationCount() != rEntry.liveAllocationCount ||
-            rEntry.liveAllocationCount != lEntry.liveAllocationCount + riEntry.liveAllocationCount ||
-            report->GlobalPeakHighWatermarkBytes() < ga) {
-            ++tears;
+    if (allStarted) {
+        while (shared->workerOps.load(std::memory_order_acquire) == 0u) {
+            std::this_thread::yield();
         }
     }
     shared->stop.store(true, std::memory_order_release);
     for (size_t i = 0; i < 4u; ++i) {
-        if (started[i]) {
-            (void)pthread_join(workers[i], nullptr);
+        if (workers[i].joinable()) {
+            workers[i].join();
         }
     }
     NOVA_CHECK(context, shared->workerOps.load(std::memory_order_acquire) > 0u);
@@ -1425,30 +1377,22 @@ struct LedgerStressState {
     MemoryDomainId root = kInvalidMemoryDomain;
     MemoryDomainId left = kInvalidMemoryDomain;
     MemoryDomainId right = kInvalidMemoryDomain;
+    std::atomic<uint32_t> started{0u};
     std::atomic<bool> stop{false};
     std::atomic<uint64_t> leftOps{0u};
     std::atomic<uint64_t> rightOps{0u};
     std::atomic<uint64_t> failures{0u};
 };
 
-#if defined(_WIN32) || !defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__)
-struct LedgerStressWorkerArg {
-    LedgerStressState* state = nullptr;
-    uint32_t workerIndex = 0u;
-};
-
-#if defined(_WIN32)
-DWORD WINAPI LedgerStressWorkerProc(LPVOID param) noexcept {
-#else
-void* LedgerStressWorkerProc(void* param) noexcept {
-#endif
-    LedgerStressWorkerArg* arg = static_cast<LedgerStressWorkerArg*>(param);
-    LedgerStressState& state = *arg->state;
-    const bool isLeft = (arg->workerIndex & 1u) == 0u;
+#if !defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__)
+void LedgerStressWorkerProc(LedgerStressState* statePtr, uint32_t workerIndex) noexcept {
+    LedgerStressState& state = *statePtr;
+    const bool isLeft = (workerIndex & 1u) == 0u;
     const MemoryDomainId domain = isLeft ? state.left : state.right;
+    state.started.fetch_add(1u, std::memory_order_acq_rel);
     uint32_t iter = 0u;
     while (!state.stop.load(std::memory_order_acquire)) {
-        const uint64_t req = 16u + ((iter + arg->workerIndex * 7u) & 63u);
+        const uint64_t req = 16u + ((iter + workerIndex * 7u) & 63u);
         const uint64_t res = (req + 15u) & ~UINT64_C(15);
         if (!state.ledger.OnAllocate(domain, req, res)) {
             state.failures.fetch_add(1u, std::memory_order_relaxed);
@@ -1473,11 +1417,6 @@ void* LedgerStressWorkerProc(void* param) noexcept {
         }
         ++iter;
     }
-#if defined(_WIN32)
-    return 0;
-#else
-    return nullptr;
-#endif
 }
 #endif
 
@@ -1555,22 +1494,21 @@ void AccountingZeroByteUnderflowAndConcurrentCopy(TestContext& context) {
     };
 
     uint64_t tears = 0u;
-#if defined(_WIN32)
-    LedgerStressWorkerArg args[4]{
-        {state.Get(), 0u},
-        {state.Get(), 1u},
-        {state.Get(), 2u},
-        {state.Get(), 3u},
-    };
-    HANDLE workers[4]{};
+#if !defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__)
+    std::thread workers[4]{};
     bool allStarted = true;
     for (size_t i = 0; i < 4u; ++i) {
-        workers[i] = CreateThread(nullptr, 0, LedgerStressWorkerProc, &args[i], 0, nullptr);
-        if (workers[i] == nullptr) {
+        workers[i] = std::thread(LedgerStressWorkerProc, state.Get(), static_cast<uint32_t>(i));
+        if (!workers[i].joinable()) {
             allStarted = false;
         }
     }
     NOVA_CHECK(context, allStarted);
+    if (allStarted) {
+        while (state->started.load(std::memory_order_acquire) < 4u) {
+            std::this_thread::yield();
+        }
+    }
     for (uint32_t i = 0; i < 8000u; ++i) {
         MemoryAccounting copy(state->ledger);
         if (!checkSnapshotConsistent(copy)) {
@@ -1581,45 +1519,17 @@ void AccountingZeroByteUnderflowAndConcurrentCopy(TestContext& context) {
             ++tears;
         }
     }
-    state->stop.store(true, std::memory_order_release);
-    for (size_t i = 0; i < 4u; ++i) {
-        if (workers[i] != nullptr) {
-            WaitForSingleObject(workers[i], INFINITE);
-            CloseHandle(workers[i]);
-        }
-    }
-#elif !defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__)
-    LedgerStressWorkerArg args[4]{
-        {state.Get(), 0u},
-        {state.Get(), 1u},
-        {state.Get(), 2u},
-        {state.Get(), 3u},
-    };
-    pthread_t workers[4]{};
-    bool started[4]{};
-    bool allStarted = true;
-    for (size_t i = 0; i < 4u; ++i) {
-        if (pthread_create(&workers[i], nullptr, LedgerStressWorkerProc, &args[i]) == 0) {
-            started[i] = true;
-        } else {
-            allStarted = false;
-        }
-    }
-    NOVA_CHECK(context, allStarted);
-    for (uint32_t i = 0; i < 8000u; ++i) {
-        MemoryAccounting copy(state->ledger);
-        if (!checkSnapshotConsistent(copy)) {
-            ++tears;
-        }
-        *assigned = state->ledger;
-        if (!checkSnapshotConsistent(*assigned)) {
-            ++tears;
+    if (allStarted) {
+        while ((state->leftOps.load(std::memory_order_acquire) == 0u ||
+                state->rightOps.load(std::memory_order_acquire) == 0u) &&
+               state->failures.load(std::memory_order_acquire) == 0u) {
+            std::this_thread::yield();
         }
     }
     state->stop.store(true, std::memory_order_release);
     for (size_t i = 0; i < 4u; ++i) {
-        if (started[i]) {
-            (void)pthread_join(workers[i], nullptr);
+        if (workers[i].joinable()) {
+            workers[i].join();
         }
     }
 #else

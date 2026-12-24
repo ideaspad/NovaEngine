@@ -22,11 +22,17 @@ import sys
 import tempfile
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+
 ALLOWED_SYSTEM_HEADERS = {
     "stddef.h", "stdint.h", "limits", "type_traits", "utility",
     "initializer_list", "atomic", "new", "string.h", "cstring",
     "stdlib.h", "math.h", "cmath", "stdio.h", "assert.h",
 }
+
+# ADR-0012 permits C++20 thread primitives; keep production Foundation headers
+# strictly free of <thread> and allow it only in Foundation unit tests.
+ALLOWED_TEST_SYSTEM_HEADERS = ALLOWED_SYSTEM_HEADERS | {"thread"}
 
 FORBIDDEN_HEADERS = set("""
 algorithm any array bitset deque execution expected filesystem flat_map flat_set
@@ -182,11 +188,17 @@ def check_sources(root, errors, notes):
         p for p in foundation.rglob("*")
         if p.suffix.lower() in {".hpp", ".h", ".cpp", ".cc", ".cxx"}
     )
+    if not files:
+        errors.append("no C++ files found under engine/foundation")
+        return
     include_count = 0
     for path in files:
         raw = path.read_text(encoding="utf-8-sig")
         stripped = strip_comments_and_strings(raw)
         rel = path.relative_to(root).as_posix()
+        rel_foundation_parts = path.relative_to(foundation).parts
+        is_test_file = bool(rel_foundation_parts) and rel_foundation_parts[0] == "tests"
+        allowed_headers = ALLOWED_TEST_SYSTEM_HEADERS if is_test_file else ALLOWED_SYSTEM_HEADERS
         for match in COUPLING_TOKENS.finditer(stripped):
             line = stripped.count("\n", 0, match.start()) + 1
             errors.append(f"{rel}:{line}: forbidden Godot/global coupling token {match.group(0)}")
@@ -196,9 +208,9 @@ def check_sources(root, errors, notes):
             include_count += 1
             if delimiter == "<":
                 pause_intrinsic = rel == "engine/foundation/text/string_name.hpp" and target == "intrin.h"
-                if target not in ALLOWED_SYSTEM_HEADERS and not pause_intrinsic:
+                if target not in allowed_headers and not pause_intrinsic:
                     errors.append(f"{rel}:{line}: include <{target}> is outside the ADR-0012 support set")
-                if target.split("/")[-1].lower() in FORBIDDEN_HEADERS:
+                if target.replace("\\", "/").split("/")[-1].lower() in FORBIDDEN_HEADERS:
                     errors.append(f"{rel}:{line}: forbidden STL header <{target}>")
             else:
                 resolved = (path.parent / target).resolve()
@@ -213,25 +225,39 @@ def check_sources(root, errors, notes):
 
 
 def run_checker_self_test(errors, notes):
-    """Negative control: the checker must reject an injected forbidden header
-    even when it is only reached through another project header."""
+    """Negative control: the checker must reject injected forbidden headers,
+    <thread> in production headers, OS headers in tests, and Godot coupling."""
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
         foundation = root / "engine/foundation"
-        foundation.mkdir(parents=True)
+        tests_dir = foundation / "tests"
+        tests_dir.mkdir(parents=True)
         (foundation / "bad_base.hpp").write_text("#pragma once\n#include <vector>\n", encoding="ascii")
         (foundation / "bad_transitive.hpp").write_text('#pragma once\n#include "bad_base.hpp"\n', encoding="ascii")
         (foundation / "bad_coupling.hpp").write_text("#pragma once\nint value = godot::Object::cast;\n", encoding="ascii")
+        (foundation / "bad_thread.hpp").write_text("#pragma once\n#include <thread>\n", encoding="ascii")
+        (tests_dir / "bad_os.cpp").write_text("#include <windows.h>\n#include <pthread.h>\n", encoding="ascii")
+        (tests_dir / "good_thread.cpp").write_text("#include <thread>\n", encoding="ascii")
         synthetic_errors = []
         synthetic_notes = []
         check_sources(root, synthetic_errors, synthetic_notes)
         joined = "\n".join(synthetic_errors)
-        caught = ("forbidden STL header <vector>" in joined and "bad_base.hpp" in joined and
-                  "forbidden Godot" in joined)
+        caught = (
+            "forbidden STL header <vector>" in joined
+            and "bad_base.hpp" in joined
+            and "forbidden Godot" in joined
+            and "bad_thread.hpp:2: include <thread> is outside" in joined
+            and "bad_os.cpp:1: include <windows.h> is outside" in joined
+            and "bad_os.cpp:2: include <pthread.h> is outside" in joined
+            and "good_thread.cpp" not in joined
+        )
         if not caught:
             errors.append("checker self-test failed to reject synthetic forbidden include/coupling")
         else:
-            notes.append("checker self-test: synthetic transitive forbidden header and coupling token rejected")
+            notes.append(
+                "checker self-test: synthetic forbidden STL, production <thread>, test OS headers, "
+                "and coupling token rejected; test <thread> allowed"
+            )
 
 
 def run_compiler(compiler, args, timeout=120):
@@ -334,13 +360,19 @@ def parse_elf_needed(data):
         raise ValueError(f"unsupported ELF format class={elf_class} endian={endian}")
     is64 = elf_class == 2
     if is64:
+        if len(data) < 62:
+            raise ValueError("truncated ELF64 header")
         e_machine = struct.unpack_from("<H", data, 18)[0]
         e_shoff = struct.unpack_from("<Q", data, 40)[0]
         e_shentsize, e_shnum = struct.unpack_from("<HH", data, 58)
+        min_sh_size = 44
     else:
         e_machine = struct.unpack_from("<H", data, 18)[0]
         e_shoff = struct.unpack_from("<I", data, 32)[0]
         e_shentsize, e_shnum = struct.unpack_from("<HH", data, 46)
+        min_sh_size = 28
+    if e_shnum > 0 and (e_shentsize < min_sh_size or e_shoff + e_shnum * e_shentsize > len(data)):
+        raise ValueError("truncated or invalid ELF section table")
     sections = []
     for i in range(e_shnum):
         at = e_shoff + i * e_shentsize
@@ -355,17 +387,23 @@ def parse_elf_needed(data):
     for sh_type, sh_offset, sh_size, sh_link in sections:
         if sh_type != 6:  # SHT_DYNAMIC
             continue
+        if sh_offset + sh_size > len(data):
+            raise ValueError("truncated SHT_DYNAMIC section")
         if sh_link >= len(sections):
             raise ValueError("invalid SHT_DYNAMIC string table link")
         _, str_off, str_size, _ = sections[sh_link]
+        if str_off + str_size > len(data):
+            raise ValueError("truncated SHT_DYNAMIC string table")
         strtab = data[str_off:str_off + str_size]
         step = 16 if is64 else 8
         fmt = "<qQ" if is64 else "<iI"
-        for off in range(sh_offset, sh_offset + sh_size, step):
+        for off in range(sh_offset, sh_offset + sh_size - (step - 1), step):
             tag, val = struct.unpack_from(fmt, data, off)
             if tag == 0:  # DT_NULL
                 break
             if tag == 1:  # DT_NEEDED
+                if val >= len(strtab):
+                    raise ValueError("invalid DT_NEEDED string offset")
                 needed.append(read_cstr(strtab, val))
     return needed, e_machine, elf_class
 
@@ -376,6 +414,8 @@ class WasmReader:
         self.pos = 0
 
     def byte(self):
+        if self.pos >= len(self.data):
+            raise ValueError("truncated wasm binary")
         value = self.data[self.pos]
         self.pos += 1
         return value
@@ -389,16 +429,20 @@ class WasmReader:
             if not (value & 0x80):
                 return result
             shift += 7
+            if shift > 35:
+                raise ValueError("malformed wasm uleb128")
 
     def name(self):
         length = self.uleb()
+        if self.pos + length > len(self.data):
+            raise ValueError("truncated wasm name")
         value = self.data[self.pos:self.pos + length]
         self.pos += length
         return value.decode("utf-8", errors="replace")
 
 
 def parse_wasm_imports(data):
-    if data[:4] != b"\x00asm":
+    if len(data) < 8 or data[:4] != b"\x00asm":
         raise ValueError("not a wasm binary")
     reader = WasmReader(data)
     reader.pos = 8
@@ -407,6 +451,8 @@ def parse_wasm_imports(data):
         section_id = reader.byte()
         size = reader.uleb()
         end = reader.pos + size
+        if end > len(data):
+            raise ValueError("truncated wasm section")
         if section_id == 2:
             count = reader.uleb()
             for _ in range(count):
@@ -432,17 +478,26 @@ def parse_wasm_imports(data):
                 else:
                     raise ValueError(f"unknown wasm import kind {kind}")
                 imports.append((module, field, kind))
+            if reader.pos > end:
+                raise ValueError("wasm import section overrun")
         reader.pos = end
     return imports
 
 
-def windows_dependencies(binary):
+def windows_dependencies(binary, compiler=None):
     """The supported Windows toolchain provides dumpbin alongside cl.exe."""
     data = binary.read_bytes()
-    offset = struct.unpack_from("<I", data, 60)[0]
-    if data[:2] != b"MZ" or data[offset:offset + 6] != b"PE\0\0\x64\x86":
+    if len(data) < 64:
         raise ValueError("expected PE x64")
-    result = run_compiler("dumpbin", ["/nologo", "/dependents", str(binary)])
+    offset = struct.unpack_from("<I", data, 60)[0]
+    if data[:2] != b"MZ" or offset + 6 > len(data) or data[offset:offset + 6] != b"PE\0\0\x64\x86":
+        raise ValueError("expected PE x64")
+    dumpbin = "dumpbin"
+    if compiler and shutil.which("dumpbin") is None:
+        sibling = Path(compiler).with_name("dumpbin.exe")
+        if sibling.is_file():
+            dumpbin = str(sibling)
+    result = run_compiler(dumpbin, ["/nologo", "/dependents", str(binary)])
     if result.returncode or "warning" in result.stdout.lower():
         raise ValueError(f"dumpbin failed: {result.stdout} {result.stderr}")
     # Both ordinary and delay-load dependencies occur on indented lines.
@@ -552,7 +607,8 @@ def check_link_and_binary(args, errors, notes):
     notes.append(f"binary: {binary.name} sha256={sha256_file(binary)}")
     if platform in ("windows", "ios"):
         try:
-            libraries = (windows_dependencies(binary) if platform == "windows"
+            compiler = getattr(args, "compiler", None)
+            libraries = (windows_dependencies(binary, compiler) if platform == "windows"
                          else ios_dependencies(binary.read_bytes()))
         except (ValueError, struct.error, OSError, subprocess.SubprocessError) as exc:
             errors.append(f"{platform} inspection failed: {exc}")
