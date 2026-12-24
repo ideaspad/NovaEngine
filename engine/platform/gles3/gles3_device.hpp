@@ -1,5 +1,8 @@
 #pragma once
 
+#include <stddef.h>
+#include <stdint.h>
+
 #include "device/device.hpp"
 #include "device/device_base.hpp"
 #include "device/rhi_types.hpp"
@@ -11,6 +14,29 @@
 #include "text/string_view.hpp"
 
 namespace nova::rhi::gles3 {
+
+inline constexpr rhi::u32 kGles3HeaderAbiVersion = 1u;
+inline constexpr rhi::u32 kGles3DefaultSurfaceWidth = 128u;
+inline constexpr rhi::u32 kGles3DefaultSurfaceHeight = 128u;
+inline constexpr size_t kGles3DefaultUploadRingBytes = 256u * 1024u;
+inline constexpr rhi::u32 kGles3MaxTextureMipLevels = 32u;
+inline constexpr size_t kGles3InfoStringCapacity = 128u;
+inline constexpr size_t kGles3RendererStringCapacity = 256u;
+
+// OpenGL ES 3.0.6 guaranteed implementation minimums (Tables 6.28-6.30).
+inline constexpr rhi::i32 kGles3MinMaxTextureSize = 2048;
+inline constexpr rhi::i32 kGles3MinMax3DTextureSize = 256;
+inline constexpr rhi::i32 kGles3MinMaxArrayTextureLayers = 256;
+inline constexpr rhi::i32 kGles3MinMaxTextureImageUnits = 16;
+inline constexpr rhi::i32 kGles3MinMaxCombinedTextureImageUnits = 32;
+inline constexpr rhi::i32 kGles3MinMaxColorAttachments = 4;
+inline constexpr rhi::i32 kGles3MinMaxDrawBuffers = 4;
+inline constexpr rhi::i32 kGles3MinMaxVertexAttribs = 16;
+inline constexpr rhi::i32 kGles3MinMaxUniformBlockSize = 16384;
+inline constexpr rhi::i32 kGles3MinMaxUniformBufferBindings = 24;
+inline constexpr rhi::i32 kGles3MaxUniformBufferOffsetAlignment = 256;
+inline constexpr rhi::i32 kGles3MinMaxRenderbufferSize = 2048;
+inline constexpr rhi::i32 kGles3MinMaxSamples = 4;
 
 namespace detail {
 struct Impl;
@@ -159,5 +185,183 @@ private:
     detail::Impl* m_impl = nullptr;
     Gles3ContextInfo m_contextInfo{};
 };
+
+[[nodiscard]] constexpr bool IsValidGles3SurfaceExtent(rhi::u32 width, rhi::u32 height) noexcept {
+    constexpr rhi::u32 kMaxEglDim = static_cast<rhi::u32>(INT32_MAX);
+    return width > 0u && height > 0u && width <= kMaxEglDim && height <= kMaxEglDim;
+}
+
+[[nodiscard]] constexpr bool IsValidGles3DeviceDesc(const Gles3DeviceDesc& desc) noexcept {
+    constexpr rhi::u32 kMaxEglInt = static_cast<rhi::u32>(INT32_MAX);
+    return desc.width <= kMaxEglInt && desc.height <= kMaxEglInt && desc.swapInterval <= kMaxEglInt &&
+           desc.uploadRingBytes > 0u;
+}
+
+[[nodiscard]] constexpr bool MeetsGles3SpecMinimumLimits(const Gles3ContextInfo& info) noexcept {
+    const bool validUboAlign = info.uniformBufferOffsetAlignment > 0 &&
+                               info.uniformBufferOffsetAlignment <= kGles3MaxUniformBufferOffsetAlignment &&
+                               (info.uniformBufferOffsetAlignment & (info.uniformBufferOffsetAlignment - 1)) == 0;
+    return info.maxTextureSize >= kGles3MinMaxTextureSize &&
+           info.max3DTextureSize >= kGles3MinMax3DTextureSize &&
+           info.maxArrayTextureLayers >= kGles3MinMaxArrayTextureLayers &&
+           info.maxTextureImageUnits >= kGles3MinMaxTextureImageUnits &&
+           info.maxCombinedTextureImageUnits >= kGles3MinMaxCombinedTextureImageUnits &&
+           info.maxCombinedTextureImageUnits >= info.maxTextureImageUnits &&
+           info.maxColorAttachments >= kGles3MinMaxColorAttachments &&
+           info.maxDrawBuffers >= kGles3MinMaxDrawBuffers &&
+           info.maxVertexAttribs >= kGles3MinMaxVertexAttribs &&
+           info.maxUniformBlockSize >= kGles3MinMaxUniformBlockSize &&
+           info.maxUniformBufferBindings >= kGles3MinMaxUniformBufferBindings && validUboAlign &&
+           info.maxRenderbufferSize >= kGles3MinMaxRenderbufferSize && info.maxSamples >= kGles3MinMaxSamples;
+}
+
+[[nodiscard]] constexpr bool IsGles3ContextOperational(const Gles3ContextInfo& info) noexcept {
+    return info.contextGeneration != 0u && !info.contextLost && !info.surfaceSuspended &&
+           IsValidGles3SurfaceExtent(info.surfaceWidth, info.surfaceHeight);
+}
+
+[[nodiscard]] constexpr rhi::u32 ComputeGles3UnpackAlignment(rhi::u32 bytesPerRow) noexcept {
+    if ((bytesPerRow % 8u) == 0u) {
+        return 8u;
+    }
+    if ((bytesPerRow % 4u) == 0u) {
+        return 4u;
+    }
+    if ((bytesPerRow % 2u) == 0u) {
+        return 2u;
+    }
+    return 1u;
+}
+
+[[nodiscard]] constexpr bool IsValidGles3TextureUpload(const Gles3TextureUpload& upload, rhi::u32 texWidth,
+                                                       rhi::u32 texHeight, rhi::u32 texMipLevels,
+                                                       rhi::u32 bytesPerBlock, size_t dataBytes) noexcept {
+    constexpr rhi::u32 kMaxGlInt = static_cast<rhi::u32>(INT32_MAX);
+    if (!upload.texture.IsValid() || texWidth == 0u || texHeight == 0u || texWidth > kMaxGlInt ||
+        texHeight > kMaxGlInt || texMipLevels == 0u || bytesPerBlock == 0u) {
+        return false;
+    }
+    if (upload.mipLevel >= texMipLevels || upload.mipLevel >= kGles3MaxTextureMipLevels || upload.arrayLayer != 0u) {
+        return false;
+    }
+    const rhi::u32 mipW = texWidth >> upload.mipLevel;
+    const rhi::u32 mipH = texHeight >> upload.mipLevel;
+    const rhi::u32 extentW = mipW != 0u ? mipW : 1u;
+    const rhi::u32 extentH = mipH != 0u ? mipH : 1u;
+    const rhi::u32 w = upload.width > 0u ? upload.width : extentW;
+    const rhi::u32 h = upload.height > 0u ? upload.height : extentH;
+    if (upload.originX >= extentW || upload.originY >= extentH || upload.originX > kMaxGlInt ||
+        upload.originY > kMaxGlInt || w > kMaxGlInt || h > kMaxGlInt || w > extentW - upload.originX ||
+        h > extentH - upload.originY) {
+        return false;
+    }
+    const rhi::u64 tightRowBytes = static_cast<rhi::u64>(w) * static_cast<rhi::u64>(bytesPerBlock);
+    if (upload.bytesPerRow == 0u && tightRowBytes > static_cast<rhi::u64>(UINT32_MAX)) {
+        return false;
+    }
+    const rhi::u32 rowBytes = upload.bytesPerRow > 0u ? upload.bytesPerRow : static_cast<rhi::u32>(tightRowBytes);
+    if (static_cast<rhi::u64>(rowBytes) < tightRowBytes || (rowBytes % bytesPerBlock) != 0u ||
+        (rowBytes / bytesPerBlock) > kMaxGlInt) {
+        return false;
+    }
+    const rhi::u64 precedingRows = static_cast<rhi::u64>(h - 1u);
+    if (precedingRows > 0u && static_cast<rhi::u64>(rowBytes) > (UINT64_MAX - tightRowBytes) / precedingRows) {
+        return false;
+    }
+    const rhi::u64 neededBytes = static_cast<rhi::u64>(rowBytes) * precedingRows + tightRowBytes;
+    return static_cast<rhi::u64>(dataBytes) >= neededBytes;
+}
+
+// ABI-preserving layout, ownership, and GLES3 surface/device limit invariants.
+static_assert(kGles3HeaderAbiVersion == 1u && kGles3DefaultSurfaceWidth == 128u &&
+                  kGles3DefaultSurfaceHeight == 128u && kGles3DefaultUploadRingBytes == 256u * 1024u &&
+                  kGles3MaxTextureMipLevels == 32u,
+              "GLES3 header ABI constants must remain stable");
+static_assert(__is_standard_layout(Gles3DeviceDesc) && __is_trivially_copyable(Gles3DeviceDesc) &&
+                  offsetof(Gles3DeviceDesc, nativeWindow) == 0u &&
+                  sizeof(Gles3DeviceDesc) >= sizeof(void*) + sizeof(size_t) + 3u * sizeof(rhi::u32) + 4u,
+              "Gles3DeviceDesc ABI layout must remain stable");
+static_assert(__is_standard_layout(Gles3ContextInfo) && __is_trivially_copyable(Gles3ContextInfo) &&
+                  sizeof(Gles3ContextInfo) == 968u && alignof(Gles3ContextInfo) == 4u &&
+                  sizeof(Gles3ContextInfo::eglVendor) == kGles3InfoStringCapacity &&
+                  sizeof(Gles3ContextInfo::eglVersion) == kGles3InfoStringCapacity &&
+                  sizeof(Gles3ContextInfo::vendor) == kGles3InfoStringCapacity &&
+                  sizeof(Gles3ContextInfo::renderer) == kGles3RendererStringCapacity &&
+                  sizeof(Gles3ContextInfo::version) == kGles3InfoStringCapacity &&
+                  sizeof(Gles3ContextInfo::shadingLanguageVersion) == kGles3InfoStringCapacity,
+              "Gles3ContextInfo ABI layout must remain stable");
+static_assert(__is_standard_layout(Gles3TextureUpload) && __is_trivially_copyable(Gles3TextureUpload) &&
+                  sizeof(Gles3TextureUpload) == 40u && alignof(Gles3TextureUpload) == 8u &&
+                  offsetof(Gles3TextureUpload, texture) == 0u && offsetof(Gles3TextureUpload, mipLevel) == 8u &&
+                  offsetof(Gles3TextureUpload, bytesPerRow) == 32u,
+              "Gles3TextureUpload ABI layout must remain stable");
+static_assert(__is_standard_layout(Gles3StateCacheStats) && __is_trivially_copyable(Gles3StateCacheStats) &&
+                  sizeof(Gles3StateCacheStats) == 168u && alignof(Gles3StateCacheStats) == 8u,
+              "Gles3StateCacheStats ABI layout must remain stable");
+namespace detail {
+template <typename T>
+concept Gles3CopyConstructible = requires(const T& v) { T(v); };
+
+template <typename T>
+concept Gles3CopyAssignable = requires(T& a, const T& b) { a = b; };
+} // namespace detail
+
+static_assert(!detail::Gles3CopyConstructible<Gles3Device> && !detail::Gles3CopyAssignable<Gles3Device>,
+              "Gles3Device must remain non-copyable");
+static_assert(IsValidGles3DeviceDesc(Gles3DeviceDesc{}) &&
+                  !IsValidGles3DeviceDesc(Gles3DeviceDesc{nullptr, 128u, 128u, true, false, false, 1u, 0u, false}) &&
+                  !IsValidGles3DeviceDesc(
+                      Gles3DeviceDesc{nullptr, static_cast<rhi::u32>(INT32_MAX) + 1u, 128u, true, false, false, 1u,
+                                      kGles3DefaultUploadRingBytes, false}),
+              "IsValidGles3DeviceDesc must reject zero uploadRingBytes and EGLint overflow");
+static_assert(IsValidGles3SurfaceExtent(1u, 1u) && IsValidGles3SurfaceExtent(4096u, 4096u) &&
+                  !IsValidGles3SurfaceExtent(0u, 128u) && !IsValidGles3SurfaceExtent(128u, 0u) &&
+                  !IsValidGles3SurfaceExtent(static_cast<rhi::u32>(INT32_MAX) + 1u, 128u),
+              "IsValidGles3SurfaceExtent must enforce [1, INT32_MAX]");
+static_assert(ComputeGles3UnpackAlignment(1u) == 1u && ComputeGles3UnpackAlignment(2u) == 2u &&
+                  ComputeGles3UnpackAlignment(4u) == 4u && ComputeGles3UnpackAlignment(8u) == 8u &&
+                  ComputeGles3UnpackAlignment(65u) == 1u && ComputeGles3UnpackAlignment(130u) == 2u,
+              "ComputeGles3UnpackAlignment must match GL_UNPACK_ALIGNMENT rules");
+static_assert(!MeetsGles3SpecMinimumLimits(Gles3ContextInfo{}),
+              "Zero-initialized Gles3ContextInfo must not satisfy GLES3 minimum limits");
+static_assert(MeetsGles3SpecMinimumLimits(Gles3ContextInfo{
+                  false, true, false, false, 1u, 128u, 128u, true, kGles3MinMaxTextureSize,
+                  kGles3MinMax3DTextureSize, kGles3MinMaxArrayTextureLayers, kGles3MinMaxTextureImageUnits,
+                  kGles3MinMaxCombinedTextureImageUnits, kGles3MinMaxColorAttachments, kGles3MinMaxDrawBuffers,
+                  kGles3MinMaxVertexAttribs, kGles3MinMaxUniformBlockSize, kGles3MinMaxUniformBufferBindings,
+                  kGles3MaxUniformBufferOffsetAlignment, kGles3MinMaxRenderbufferSize, kGles3MinMaxSamples}),
+              "GLES3 minimum spec baseline must pass MeetsGles3SpecMinimumLimits");
+static_assert(!MeetsGles3SpecMinimumLimits(Gles3ContextInfo{
+                  false, true, false, false, 1u, 128u, 128u, true, kGles3MinMaxTextureSize,
+                  kGles3MinMax3DTextureSize, kGles3MinMaxArrayTextureLayers, kGles3MinMaxTextureImageUnits,
+                  kGles3MinMaxCombinedTextureImageUnits, kGles3MinMaxColorAttachments, kGles3MinMaxDrawBuffers,
+                  kGles3MinMaxVertexAttribs, kGles3MinMaxUniformBlockSize, kGles3MinMaxUniformBufferBindings,
+                  300, kGles3MinMaxRenderbufferSize, kGles3MinMaxSamples}),
+              "Non-power-of-two or >256 UBO alignment must fail MeetsGles3SpecMinimumLimits");
+static_assert(IsGles3ContextOperational(Gles3ContextInfo{false, true, false, false, 1u, 320u, 240u}) &&
+                  !IsGles3ContextOperational(Gles3ContextInfo{false, true, true, false, 1u, 320u, 240u}) &&
+                  !IsGles3ContextOperational(Gles3ContextInfo{false, true, false, true, 1u, 320u, 240u}) &&
+                  !IsGles3ContextOperational(Gles3ContextInfo{false, true, false, false, 0u, 320u, 240u}),
+              "IsGles3ContextOperational must reject lost, suspended, zero-generation, or zero-extent contexts");
+static_assert(IsValidGles3TextureUpload(Gles3TextureUpload{rhi::TextureHandle{1u}, 0u, 0u, 0u, 0u, 65u, 37u, 65u},
+                                        65u, 37u, 1u, 1u, 65u * 37u) &&
+                  !IsValidGles3TextureUpload(Gles3TextureUpload{rhi::TextureHandle{1u}, 0u, 0u, 0u, 0u, 65u, 37u, 65u},
+                                             65u, 37u, 1u, 1u, 65u * 37u - 1u) &&
+                  !IsValidGles3TextureUpload(Gles3TextureUpload{rhi::TextureHandle{0u}, 0u, 0u, 0u, 0u, 4u, 4u, 16u},
+                                             4u, 4u, 1u, 4u, 64u) &&
+                  !IsValidGles3TextureUpload(Gles3TextureUpload{rhi::TextureHandle{1u}, 1u, 0u, 0u, 0u, 4u, 4u, 16u},
+                                             4u, 4u, 1u, 4u, 64u) &&
+                  !IsValidGles3TextureUpload(Gles3TextureUpload{rhi::TextureHandle{1u}, 0u, 1u, 0u, 0u, 4u, 4u, 16u},
+                                             4u, 4u, 1u, 4u, 64u) &&
+                  !IsValidGles3TextureUpload(
+                      Gles3TextureUpload{rhi::TextureHandle{1u}, 0u, 0u, 0u, 0u, 1u, 0x80000000u, 1u}, 1u,
+                      0x80000000u, 1u, 1u, static_cast<size_t>(0x80000000u)) &&
+                  !IsValidGles3TextureUpload(
+                      Gles3TextureUpload{rhi::TextureHandle{1u}, 0u, 0u, 0x80000000u, 0u, 1u, 1u, 1u}, 0x80000001u, 1u,
+                      1u, 1u, 1u) &&
+                  !IsValidGles3TextureUpload(
+                      Gles3TextureUpload{rhi::TextureHandle{1u}, 0u, 0u, 0u, 0x80000000u, 1u, 1u, 1u}, 1u, 0x80000001u,
+                      1u, 1u, 1u),
+              "IsValidGles3TextureUpload must enforce handle, mip/layer, GLint/GLsizei bounds, and byte-size contracts");
 
 } // namespace nova::rhi::gles3

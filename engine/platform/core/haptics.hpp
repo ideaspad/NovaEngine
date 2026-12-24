@@ -1,11 +1,17 @@
 #pragma once
 
+#include <float.h>
+#include <stddef.h>
+
 #include <foundation.hpp>
 
 namespace nova::pal {
 
+inline constexpr uint32_t kHapticsHeaderAbiVersion = 1u;
 static constexpr uint32_t kMaxGamepadSlots = 4u;
 static constexpr uint32_t kMaxHapticsDurationMs = 5000u;
+inline constexpr float kMinHapticsMotorIntensity = 0.0f;
+inline constexpr float kMaxHapticsMotorIntensity = 1.0f;
 
 // Independent host lifecycle mute reasons that immediately mute and cancel active rumble
 // so hardware motors are never left spinning across focus loss, pause, occlusion, or background.
@@ -16,6 +22,45 @@ enum class HapticsMuteReason : uint32_t {
     Occluded = 1u << 2u,
     Background = 1u << 3u,
 };
+
+inline constexpr uint32_t kHapticsMuteReasonAllBits =
+    static_cast<uint32_t>(HapticsMuteReason::FocusLost) | static_cast<uint32_t>(HapticsMuteReason::Paused) |
+    static_cast<uint32_t>(HapticsMuteReason::Occluded) | static_cast<uint32_t>(HapticsMuteReason::Background);
+
+[[nodiscard]] constexpr bool IsValidHapticsSlotIndex(uint32_t slotIndex) noexcept {
+    return slotIndex < kMaxGamepadSlots;
+}
+
+[[nodiscard]] constexpr bool IsValidHapticsMuteReasonMask(uint32_t mask) noexcept {
+    return mask != 0u && (mask & kHapticsMuteReasonAllBits) == mask;
+}
+
+[[nodiscard]] constexpr bool IsValidHapticsMuteReason(HapticsMuteReason reason) noexcept {
+    return IsValidHapticsMuteReasonMask(static_cast<uint32_t>(reason));
+}
+
+[[nodiscard]] constexpr bool IsValidHapticsMotorValue(float intensity) noexcept {
+    return intensity >= kMinHapticsMotorIntensity && intensity <= FLT_MAX;
+}
+
+[[nodiscard]] constexpr bool IsNormalizedHapticsMotorValue(float intensity) noexcept {
+    return intensity >= kMinHapticsMotorIntensity && intensity <= kMaxHapticsMotorIntensity;
+}
+
+[[nodiscard]] constexpr float ClampHapticsMotorIntensity(float intensity) noexcept {
+    if (!(intensity > kMinHapticsMotorIntensity && intensity <= FLT_MAX)) {
+        return kMinHapticsMotorIntensity;
+    }
+    return intensity > kMaxHapticsMotorIntensity ? kMaxHapticsMotorIntensity : intensity;
+}
+
+[[nodiscard]] constexpr uint32_t ClampHapticsDurationMs(uint32_t durationMs) noexcept {
+    return durationMs > kMaxHapticsDurationMs ? kMaxHapticsDurationMs : durationMs;
+}
+
+[[nodiscard]] constexpr bool IsValidHapticsTickDt(double unscaledDtSeconds) noexcept {
+    return unscaledDtSeconds >= 0.0 && unscaledDtSeconds <= DBL_MAX;
+}
 
 struct HapticsMotorState {
     float lowFreqMotor = 0.0f;
@@ -142,5 +187,86 @@ private:
     FixedArray<GamepadSlotState, kMaxGamepadSlots> m_slots{};
     HapticsMetrics m_metrics{};
 };
+
+[[nodiscard]] constexpr bool IsValidHapticsPulseRequest(const HapticsPulseRequest& request) noexcept {
+    return IsValidHapticsSlotIndex(request.slotIndex) && IsValidHapticsMotorValue(request.lowFreqMotor) &&
+           IsValidHapticsMotorValue(request.highFreqMotor);
+}
+
+[[nodiscard]] constexpr bool IsHapticsPulseStopRequest(const HapticsPulseRequest& request) noexcept {
+    return IsValidHapticsPulseRequest(request) &&
+           (request.durationMs == 0u || (request.lowFreqMotor == 0.0f && request.highFreqMotor == 0.0f));
+}
+
+// ABI-preserving enum, layout, and range invariants.
+static_assert(kHapticsHeaderAbiVersion == 1u && kMaxGamepadSlots == 4u && kMaxHapticsDurationMs == 5000u,
+              "Haptics header ABI constants must remain stable");
+static_assert(sizeof(HapticsMuteReason) == 4u && static_cast<uint32_t>(HapticsMuteReason::None) == 0u &&
+                  static_cast<uint32_t>(HapticsMuteReason::FocusLost) == 1u &&
+                  static_cast<uint32_t>(HapticsMuteReason::Paused) == 2u &&
+                  static_cast<uint32_t>(HapticsMuteReason::Occluded) == 4u &&
+                  static_cast<uint32_t>(HapticsMuteReason::Background) == 8u && kHapticsMuteReasonAllBits == 0x0Fu,
+              "HapticsMuteReason bitmask values must remain stable");
+static_assert(IsValidHapticsMuteReason(HapticsMuteReason::FocusLost) &&
+                  IsValidHapticsMuteReason(HapticsMuteReason::Background) &&
+                  !IsValidHapticsMuteReason(HapticsMuteReason::None) &&
+                  !IsValidHapticsMuteReason(static_cast<HapticsMuteReason>(1u << 4u)) &&
+                  IsValidHapticsMuteReasonMask(kHapticsMuteReasonAllBits) && !IsValidHapticsMuteReasonMask(0u) &&
+                  !IsValidHapticsMuteReasonMask(0x10u),
+              "HapticsMuteReason validation must reject None and unknown high bits");
+static_assert(__is_standard_layout(HapticsMotorState) && __is_trivially_copyable(HapticsMotorState) &&
+                  sizeof(HapticsMotorState) == 8u && alignof(HapticsMotorState) == 4u &&
+                  offsetof(HapticsMotorState, lowFreqMotor) == 0u &&
+                  offsetof(HapticsMotorState, highFreqMotor) == 4u,
+              "HapticsMotorState ABI layout must remain stable");
+static_assert(__is_standard_layout(GamepadSlotState) && __is_trivially_copyable(GamepadSlotState) &&
+                  sizeof(GamepadSlotState) == 56u && alignof(GamepadSlotState) == 8u &&
+                  offsetof(GamepadSlotState, slotIndex) == 0u &&
+                  offsetof(GamepadSlotState, deviceGeneration) == 8u &&
+                  offsetof(GamepadSlotState, activeMotors) == 24u &&
+                  offsetof(GamepadSlotState, remainingMs) == 32u &&
+                  offsetof(GamepadSlotState, pulseSequence) == 48u,
+              "GamepadSlotState ABI layout must remain stable");
+static_assert(__is_standard_layout(HapticsPulseRequest) && __is_trivially_copyable(HapticsPulseRequest) &&
+                  sizeof(HapticsPulseRequest) == 24u && alignof(HapticsPulseRequest) == 8u &&
+                  offsetof(HapticsPulseRequest, slotIndex) == 0u &&
+                  offsetof(HapticsPulseRequest, lowFreqMotor) == 4u &&
+                  offsetof(HapticsPulseRequest, highFreqMotor) == 8u &&
+                  offsetof(HapticsPulseRequest, durationMs) == 12u &&
+                  offsetof(HapticsPulseRequest, expectedGeneration) == 16u,
+              "HapticsPulseRequest ABI layout must remain stable");
+static_assert(__is_standard_layout(HapticsMetrics) && __is_trivially_copyable(HapticsMetrics) &&
+                  sizeof(HapticsMetrics) == 136u && alignof(HapticsMetrics) == 8u,
+              "HapticsMetrics ABI layout must remain stable");
+static_assert(IsValidHapticsSlotIndex(0u) && IsValidHapticsSlotIndex(kMaxGamepadSlots - 1u) &&
+                  !IsValidHapticsSlotIndex(kMaxGamepadSlots),
+              "Gamepad slot range must be [0, kMaxGamepadSlots)");
+static_assert(IsValidHapticsMotorValue(0.0f) && IsValidHapticsMotorValue(1.0f) && IsValidHapticsMotorValue(2.5f) &&
+                  !IsValidHapticsMotorValue(-0.01f),
+              "IsValidHapticsMotorValue must reject negative intensities");
+static_assert(IsNormalizedHapticsMotorValue(0.0f) && IsNormalizedHapticsMotorValue(1.0f) &&
+                  !IsNormalizedHapticsMotorValue(-0.1f) && !IsNormalizedHapticsMotorValue(1.1f),
+              "IsNormalizedHapticsMotorValue must enforce [0, 1]");
+static_assert(ClampHapticsMotorIntensity(-0.5f) == 0.0f && ClampHapticsMotorIntensity(0.5f) == 0.5f &&
+                  ClampHapticsMotorIntensity(2.0f) == 1.0f,
+              "ClampHapticsMotorIntensity must bound to [0, 1]");
+static_assert(ClampHapticsDurationMs(0u) == 0u && ClampHapticsDurationMs(5000u) == 5000u &&
+                  ClampHapticsDurationMs(99999u) == kMaxHapticsDurationMs,
+              "ClampHapticsDurationMs must bound to kMaxHapticsDurationMs");
+static_assert(IsValidHapticsPulseRequest(HapticsPulseRequest{0u, 0.5f, 0.25f, 250u, 0u}) &&
+                  !IsValidHapticsPulseRequest(HapticsPulseRequest{kMaxGamepadSlots, 0.5f, 0.25f, 250u, 0u}) &&
+                  !IsValidHapticsPulseRequest(HapticsPulseRequest{0u, -0.1f, 0.0f, 250u, 0u}),
+              "IsValidHapticsPulseRequest must validate slot and non-negative motor intensities");
+static_assert(IsHapticsPulseStopRequest(HapticsPulseRequest{0u, 0.5f, 0.5f, 0u, 0u}) &&
+                  IsHapticsPulseStopRequest(HapticsPulseRequest{0u, 0.0f, 0.0f, 100u, 0u}) &&
+                  !IsHapticsPulseStopRequest(HapticsPulseRequest{0u, 0.5f, 0.0f, 100u, 0u}),
+              "IsHapticsPulseStopRequest must identify zero-duration or zero-motor pulses");
+static_assert(IsValidHapticsTickDt(0.0) && IsValidHapticsTickDt(0.016) && !IsValidHapticsTickDt(-0.001),
+              "IsValidHapticsTickDt must reject negative dt");
+static_assert(!HapticsMotorState{0.0f, 0.0f}.IsActive() && HapticsMotorState{0.1f, 0.0f}.IsActive() &&
+                  GamepadSlotState{0u, true, true, 1u, 1u, {0.5f, 0.0f}, 100.0, 100u, 1u}.IsRumbleActive() &&
+                  !GamepadSlotState{0u, false, true, 1u, 1u, {0.5f, 0.0f}, 100.0, 100u, 1u}.IsRumbleActive() &&
+                  GamepadSlotState{0u, true, true, 1u, 1u, {0.5f, 0.0f}, 500.0, 500u, 1u}.RemainingSeconds() == 0.5,
+              "HapticsMotorState and GamepadSlotState constexpr helpers must remain accurate");
 
 } // namespace nova::pal

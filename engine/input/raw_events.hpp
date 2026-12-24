@@ -1,14 +1,20 @@
 #pragma once
 
+#include <float.h>
+#include <stddef.h>
+
 #include <foundation.hpp>
 
 #include "key_codes.hpp"
 
 namespace nova::input {
+inline constexpr uint32_t kRawEventsHeaderAbiVersion = 1u;
 inline constexpr uint32_t kDeviceLimit = 16;
 inline constexpr uint32_t kPadLimit = 4;
 inline constexpr uint32_t kPressedPointerLimit = 32;
 inline constexpr uint32_t kNoSlot = UINT32_MAX;
+inline constexpr uint32_t kDefaultRawQueueCapacity = 4096u;
+inline constexpr uint32_t kMaxRawQueueCapacity = 65536u;
 
 [[nodiscard]] constexpr uint64_t ComposeHostUs(uint32_t hostUsHi, uint32_t hostUsLo) noexcept {
     return (static_cast<uint64_t>(hostUsHi) << 32u) | static_cast<uint64_t>(hostUsLo);
@@ -83,7 +89,7 @@ struct QueueStats {
 // explicit global Resync in place of the ambiguous backlog.
 class RawQueue {
 public:
-    [[nodiscard]] Result<void> Initialize(AllocatorContext allocator, uint32_t capacity = 4096);
+    [[nodiscard]] Result<void> Initialize(AllocatorContext allocator, uint32_t capacity = kDefaultRawQueueCapacity);
     [[nodiscard]] Result<DeviceId> Connect(DeviceKind kind, uint64_t hostUs, RouteStamp stamp);
     [[nodiscard]] Result<void> Push(HostEvent event, uint64_t hostUs, RouteStamp stamp);
     [[nodiscard]] Result<void> Replay(const RawEvent& record);
@@ -141,4 +147,148 @@ private:
     bool m_clockStarted = false;
     QueueStats m_stats{};
 };
+
+// Compile-time validators mirroring RawQueue bounds & event contracts (zero STL, C++20 constexpr).
+[[nodiscard]] constexpr bool IsValidDeviceKind(DeviceKind kind) noexcept {
+    return static_cast<uint8_t>(kind) <= static_cast<uint8_t>(DeviceKind::Virtual);
+}
+
+[[nodiscard]] constexpr bool IsValidEventKind(EventKind kind) noexcept {
+    return static_cast<uint8_t>(kind) <= static_cast<uint8_t>(EventKind::Wheel);
+}
+
+[[nodiscard]] constexpr bool IsHostPushableEventKind(EventKind kind) noexcept {
+    return IsValidEventKind(kind) && kind != EventKind::Connect && kind != EventKind::Resync;
+}
+
+[[nodiscard]] constexpr bool IsPointerMoveEventKind(EventKind kind) noexcept {
+    return kind == EventKind::MouseMove || kind == EventKind::TouchMove;
+}
+
+[[nodiscard]] constexpr bool IsValidDeviceId(DeviceId id) noexcept {
+    return id.index < kDeviceLimit && id.generation != 0u;
+}
+
+[[nodiscard]] constexpr bool IsValidPadSlot(uint32_t slot) noexcept {
+    return slot < kPadLimit;
+}
+
+[[nodiscard]] constexpr bool IsValidRawQueueCapacity(uint32_t capacity) noexcept {
+    return capacity > 0u && capacity <= kMaxRawQueueCapacity;
+}
+
+[[nodiscard]] constexpr bool IsFiniteHostSample(Vec2 value) noexcept {
+    return value.x >= -FLT_MAX && value.x <= FLT_MAX && value.y >= -FLT_MAX && value.y <= FLT_MAX;
+}
+
+[[nodiscard]] constexpr bool IsValidHostEventSample(const HostEvent& event, DeviceKind source) noexcept {
+    if (!IsValidDeviceKind(source) || !IsValidEventKind(event.kind) || !IsValidModifierMask(event.modifiers) ||
+        !IsFiniteHostSample(event.value)) {
+        return false;
+    }
+    if (event.repeat && (event.kind != EventKind::Down || source != DeviceKind::Keyboard)) {
+        return false;
+    }
+    if (event.kind == EventKind::Axis) {
+        const float ax = event.value.x < 0.0f ? -event.value.x : event.value.x;
+        const float ay = event.value.y < 0.0f ? -event.value.y : event.value.y;
+        return event.code != 0u && ax <= 1.0f && ay <= 1.0f;
+    }
+    if (event.kind == EventKind::MouseMove) {
+        return source == DeviceKind::Mouse;
+    }
+    if (event.kind == EventKind::TouchMove) {
+        return source == DeviceKind::Touch;
+    }
+    if (event.kind == EventKind::Wheel) {
+        return source == DeviceKind::Mouse || source == DeviceKind::Virtual;
+    }
+    if (event.kind == EventKind::Down || event.kind == EventKind::Up) {
+        return event.code != 0u;
+    }
+    return true;
+}
+
+// ABI-preserving layout, enum, and range invariants.
+static_assert(kRawEventsHeaderAbiVersion == 1u && kDeviceLimit == 16u && kPadLimit == 4u &&
+                  kPadLimit <= kDeviceLimit && kPressedPointerLimit == 32u && kNoSlot == UINT32_MAX &&
+                  kDefaultRawQueueCapacity == 4096u && kMaxRawQueueCapacity == 65536u,
+              "RawQueue limits must remain ABI-stable");
+static_assert(sizeof(DeviceKind) == 1u && static_cast<uint8_t>(DeviceKind::Keyboard) == 0u &&
+                  static_cast<uint8_t>(DeviceKind::Mouse) == 1u && static_cast<uint8_t>(DeviceKind::Touch) == 2u &&
+                  static_cast<uint8_t>(DeviceKind::Gamepad) == 3u && static_cast<uint8_t>(DeviceKind::Virtual) == 4u,
+              "DeviceKind wire values must remain stable");
+static_assert(sizeof(EventKind) == 1u && static_cast<uint8_t>(EventKind::Connect) == 0u &&
+                  static_cast<uint8_t>(EventKind::Down) == 2u && static_cast<uint8_t>(EventKind::Resync) == 8u &&
+                  static_cast<uint8_t>(EventKind::FocusLost) == 9u && static_cast<uint8_t>(EventKind::Wheel) == 10u,
+              "EventKind wire values must remain stable");
+static_assert(__is_standard_layout(DeviceId) && __is_trivially_copyable(DeviceId) && sizeof(DeviceId) == 8u &&
+                  alignof(DeviceId) == 4u && offsetof(DeviceId, index) == 0u && offsetof(DeviceId, generation) == 4u,
+              "DeviceId ABI layout must remain stable");
+static_assert(__is_standard_layout(InputScope) && __is_trivially_copyable(InputScope) && sizeof(InputScope) == 24u &&
+                  alignof(InputScope) == 8u && offsetof(InputScope, session) == 0u &&
+                  offsetof(InputScope, world) == 8u && offsetof(InputScope, player) == 16u,
+              "InputScope ABI layout must remain stable");
+static_assert(__is_standard_layout(RouteStamp) && __is_trivially_copyable(RouteStamp) && sizeof(RouteStamp) == 56u &&
+                  alignof(RouteStamp) == 8u && offsetof(RouteStamp, scope) == 0u &&
+                  offsetof(RouteStamp, targetTick) == 24u && offsetof(RouteStamp, mappingRevision) == 48u,
+              "RouteStamp ABI layout must remain stable");
+static_assert(__is_standard_layout(HostEvent) && __is_trivially_copyable(HostEvent) && sizeof(HostEvent) == 40u &&
+                  alignof(HostEvent) == 8u && offsetof(HostEvent, device) == 0u && offsetof(HostEvent, kind) == 8u &&
+                  offsetof(HostEvent, code) == 12u && offsetof(HostEvent, value) == 16u &&
+                  offsetof(HostEvent, pointer) == 24u && offsetof(HostEvent, repeat) == 32u &&
+                  offsetof(HostEvent, modifiers) == 33u,
+              "HostEvent ABI layout must remain stable");
+static_assert(__is_standard_layout(RawEvent) && __is_trivially_copyable(RawEvent) && sizeof(RawEvent) == 120u &&
+                  alignof(RawEvent) == 8u && offsetof(RawEvent, event) == 0u && offsetof(RawEvent, stamp) == 40u &&
+                  offsetof(RawEvent, source) == 96u && offsetof(RawEvent, padSlot) == 100u &&
+                  offsetof(RawEvent, sequence) == 104u && offsetof(RawEvent, timestampUs) == 112u,
+              "RawEvent ABI layout must remain stable");
+static_assert(__is_standard_layout(QueueStats) && __is_trivially_copyable(QueueStats) && sizeof(QueueStats) == 48u &&
+                  alignof(QueueStats) == 8u,
+              "QueueStats ABI layout must remain stable");
+static_assert(IsValidDeviceKind(DeviceKind::Keyboard) && IsValidDeviceKind(DeviceKind::Virtual) &&
+                  !IsValidDeviceKind(static_cast<DeviceKind>(5u)),
+              "IsValidDeviceKind must reject out-of-range values");
+static_assert(IsValidEventKind(EventKind::Connect) && IsValidEventKind(EventKind::Wheel) &&
+                  !IsValidEventKind(static_cast<EventKind>(11u)) && !IsHostPushableEventKind(EventKind::Connect) &&
+                  !IsHostPushableEventKind(EventKind::Resync) && IsHostPushableEventKind(EventKind::Down) &&
+                  IsHostPushableEventKind(EventKind::FocusLost) && IsHostPushableEventKind(EventKind::Wheel),
+              "EventKind classification must remain accurate");
+static_assert(IsPointerMoveEventKind(EventKind::MouseMove) && IsPointerMoveEventKind(EventKind::TouchMove) &&
+                  !IsPointerMoveEventKind(EventKind::Wheel),
+              "IsPointerMoveEventKind must match MouseMove and TouchMove");
+static_assert(!IsValidDeviceId(DeviceId{}) && !IsValidDeviceId(DeviceId{0u, 0u}) &&
+                  !IsValidDeviceId(DeviceId{kDeviceLimit, 1u}) && IsValidDeviceId(DeviceId{0u, 1u}) &&
+                  IsValidDeviceId(DeviceId{kDeviceLimit - 1u, 1u}),
+              "IsValidDeviceId must require index < kDeviceLimit and non-zero generation");
+static_assert(IsValidPadSlot(0u) && IsValidPadSlot(kPadLimit - 1u) && !IsValidPadSlot(kPadLimit) &&
+                  !IsValidPadSlot(kNoSlot),
+              "IsValidPadSlot must enforce [0, kPadLimit)");
+static_assert(!IsValidRawQueueCapacity(0u) && IsValidRawQueueCapacity(1u) &&
+                  IsValidRawQueueCapacity(kDefaultRawQueueCapacity) && IsValidRawQueueCapacity(kMaxRawQueueCapacity) &&
+                  !IsValidRawQueueCapacity(kMaxRawQueueCapacity + 1u),
+              "IsValidRawQueueCapacity must enforce [1, kMaxRawQueueCapacity]");
+static_assert(ComposeHostUs(0x12345678u, 0x9ABCDEF0u) == UINT64_C(0x123456789ABCDEF0),
+              "ComposeHostUs must assemble high/low 32-bit halves without sign extension");
+static_assert(IsValidHostEventSample(HostEvent{{0u, 1u}, EventKind::Down, ControlCode(PhysicalKey::Space), {}, 0u,
+                                               false, kModNone},
+                                     DeviceKind::Keyboard) &&
+                  !IsValidHostEventSample(HostEvent{{0u, 1u}, EventKind::Down, 0u, {}, 0u, false, kModNone},
+                                          DeviceKind::Keyboard) &&
+                  !IsValidHostEventSample(HostEvent{{0u, 1u}, EventKind::MouseMove, 0u, {10.0f, 20.0f}, 0u, false,
+                                                    kModNone},
+                                          DeviceKind::Touch) &&
+                  IsValidHostEventSample(HostEvent{{0u, 1u}, EventKind::TouchMove, 0u, {10.0f, 20.0f}, 1u, false,
+                                                   kModNone},
+                                         DeviceKind::Touch) &&
+                  IsValidHostEventSample(HostEvent{{0u, 1u}, EventKind::Wheel, 0u, {0.0f, -1.0f}, 0u, false, kModNone},
+                                         DeviceKind::Mouse) &&
+                  !IsValidHostEventSample(HostEvent{{0u, 1u}, EventKind::Wheel, 0u, {0.0f, -1.0f}, 0u, false, kModNone},
+                                          DeviceKind::Keyboard) &&
+                  IsValidHostEventSample(HostEvent{{0u, 1u}, EventKind::Axis, 1u, {-1.0f, 1.0f}, 0u, false, kModNone},
+                                         DeviceKind::Gamepad) &&
+                  !IsValidHostEventSample(HostEvent{{0u, 1u}, EventKind::Axis, 1u, {1.01f, 0.0f}, 0u, false, kModNone},
+                                          DeviceKind::Gamepad),
+              "IsValidHostEventSample must enforce RawQueue validation rules");
 } // namespace nova::input
