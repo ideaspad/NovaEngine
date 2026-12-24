@@ -2700,7 +2700,13 @@ Result<void> Runtime2DApp::RenderFrame(rhi::TextureViewHandle overrideColorView)
     }
     const rhi::TextureViewHandle target =
         overrideColorView.IsValid() ? overrideColorView : m_impl->overrideColorView;
-    return m_impl->ExtractAndRender(target);
+    const Result<void> result = m_impl->ExtractAndRender(target);
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+    if (result.IsOk()) {
+        PublishSubsystemTelemetry();
+    }
+#endif
+    return result;
 }
 
 RuntimeFrameResultCode Runtime2DApp::RenderFrameWithResult(rhi::TextureViewHandle overrideColorView) noexcept {

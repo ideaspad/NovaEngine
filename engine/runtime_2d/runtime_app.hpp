@@ -14,6 +14,7 @@
 
 namespace nova::diag {
 class FrameProfiler;
+class TelemetryCollector;
 }
 
 namespace nova::runtime2d {
@@ -580,6 +581,10 @@ public:
 #if NOVA_DIAG_ENABLE_HEAVY_TRACE
     // Borrowed until shutdown. Submit delayed samples on the runtime owner thread.
     [[nodiscard]] diag::FrameProfiler* DevFrameProfiler() noexcept;
+    // Optional non-owning C23 TelemetryCollector receiving live subsystem snapshots on fixed-step
+    // and render frame completion (strictly compiled out under NOVA_SHIPPING / NOVA_DIAG_SHIPPING).
+    void AttachTelemetryCollector(diag::TelemetryCollector* collector) noexcept;
+    [[nodiscard]] diag::TelemetryCollector* QueryTelemetryCollector() const noexcept;
     [[nodiscard]] Result<String> InspectDevSceneJson() noexcept;
     // True only for an exact match to the current presentation. Zero is a valid initial
     // watermark. This reports committed raw input, not a count of handled UI actions.
@@ -642,6 +647,9 @@ private:
     [[nodiscard]] Result<void> InitializeInternal(const ProjectConfig& config, PackageMount mount, void* context,
                                                   uint32_t visibilityChunkSize, uint32_t transformChunkSize) noexcept;
     [[nodiscard]] bool CanDriveWorld() const noexcept;
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+    void PublishSubsystemTelemetry() noexcept;
+#endif
 #if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
     // Exercise asynchronous stack delivery without exposing UI implementation headers.
     friend Result<uint64_t> BeginWindowForTest(Runtime2DApp&, StringView, StringView) noexcept;
@@ -656,6 +664,12 @@ private:
     void* m_retainedImplStorage = nullptr;
     size_t m_retainedImplBytes = 0u;
     size_t m_retainedImplAlign = 0u;
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+    diag::TelemetryCollector* m_telemetryCollector = nullptr;
+    uint64_t m_scriptReloadGeneration = 0u;
+    uint64_t m_lastScriptReloadDurationUs = 0u;
+    uint32_t m_scriptStructuredErrorCount = 0u;
+#endif
 };
 
 } // namespace nova::runtime2d

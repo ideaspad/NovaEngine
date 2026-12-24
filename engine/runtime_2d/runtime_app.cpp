@@ -1974,6 +1974,11 @@ Result<void> Runtime2DApp::InitializeInternal(const ProjectConfig& config, Packa
                              StringView(workerDiagMsg, msgLen));
         }
     }
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+    m_scriptReloadGeneration = 0u;
+    m_lastScriptReloadDurationUs = 0u;
+    m_scriptStructuredErrorCount = 0u;
+#endif
     return Result<void>::Success();
 }
 
@@ -2277,6 +2282,9 @@ Result<void> Runtime2DApp::AdvanceFrame(double realDeltaSeconds) noexcept {
     m_impl->frameProfiler.End(tickEndNs, {0u, m_impl->presentFrameId != beforePresent ? m_impl->presentFrameId : 0u,
                                          m_impl->activeWorldKey, m_impl->meta.simTick, m_impl->renderer.DeviceGeneration()},
                               m_impl->lastFrameReport.committedSteps);
+    if (r.IsOk() && !m_impl->hasStepError && !m_impl->hasRenderError) {
+        PublishSubsystemTelemetry();
+    }
 #endif
 
     if (r.IsOk() && (m_impl->hasStepError || m_impl->hasRenderError)) {
@@ -2357,6 +2365,11 @@ Result<void> Runtime2DApp::StepFixedTicks(uint32_t count) noexcept {
     if (r.IsOk() && (m_impl->hasStepError || m_impl->hasRenderError)) {
         return Result<void>::Failure(m_impl->lastStepError);
     }
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+    if (r.IsOk()) {
+        PublishSubsystemTelemetry();
+    }
+#endif
     return r;
 }
 
@@ -2675,6 +2688,21 @@ Result<void> Runtime2DApp::ExecuteStepBoundaryReload(const StepBoundaryReloadOps
             MakeRuntimeError(ErrorCode::InvalidArgument, "StepBoundaryReloadOps::publish is required", 92u));
     }
 
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+    const uint64_t reloadStartNs = m_impl->SampleMonotonicNs();
+    auto recordReloadTelemetry = [&](bool succeeded) noexcept {
+        const uint64_t reloadEndNs = m_impl->SampleMonotonicNs();
+        m_lastScriptReloadDurationUs =
+            (reloadEndNs >= reloadStartNs) ? ((reloadEndNs - reloadStartNs) / UINT64_C(1000)) : 0u;
+        if (succeeded) {
+            ++m_scriptReloadGeneration;
+        } else {
+            ++m_scriptStructuredErrorCount;
+        }
+        PublishSubsystemTelemetry();
+    };
+#endif
+
     const uint64_t baseline =
         (m_impl->activeWorldKey * UINT64_C(0x9E3779B97F4A7C15)) ^ (m_impl->meta.simTick << 16u) ^
         m_impl->worldDataVersion;
@@ -2686,12 +2714,20 @@ Result<void> Runtime2DApp::ExecuteStepBoundaryReload(const StepBoundaryReloadOps
         ScriptFieldKV prevScriptFields[kMaxScriptFields]{};
         uint32_t prevCount = 0u;
         auto exp = ExportCheckedScriptFields(*m_impl->scriptHost, prevScriptFields, prevCount);
-        if (exp.IsErr()) return exp;
+        if (exp.IsErr()) {
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+            recordReloadTelemetry(false);
+#endif
+            return exp;
+        }
     }
 
     if (ops.prepare != nullptr) {
         Result<void> pr = ops.prepare(ops.context, baseline);
         if (pr.IsErr()) {
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+            recordReloadTelemetry(false);
+#endif
             return pr;
         }
     }
@@ -2706,6 +2742,9 @@ Result<void> Runtime2DApp::ExecuteStepBoundaryReload(const StepBoundaryReloadOps
         Result<void> sr = ops.stop(ops.context);
         if (sr.IsErr()) {
             abortCandidate();
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+            recordReloadTelemetry(false);
+#endif
             return sr;
         }
     }
@@ -2713,6 +2752,9 @@ Result<void> Runtime2DApp::ExecuteStepBoundaryReload(const StepBoundaryReloadOps
         Result<void> jr = m_impl->kernel->Jobs().CancelAndDrain();
         if (jr.IsErr()) {
             abortCandidate();
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+            recordReloadTelemetry(false);
+#endif
             return jr;
         }
     }
@@ -2720,6 +2762,9 @@ Result<void> Runtime2DApp::ExecuteStepBoundaryReload(const StepBoundaryReloadOps
         Result<void> dr = ops.drain(ops.context);
         if (dr.IsErr()) {
             abortCandidate();
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+            recordReloadTelemetry(false);
+#endif
             return dr;
         }
     }
@@ -2729,6 +2774,9 @@ Result<void> Runtime2DApp::ExecuteStepBoundaryReload(const StepBoundaryReloadOps
         m_impl->worldDataVersion;
     if (currentBaseline != baseline) {
         abortCandidate();
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+        recordReloadTelemetry(false);
+#endif
         return Result<void>::Failure(
             MakeRuntimeError(ErrorCode::VersionMismatch, "world baseline changed before reload publish", 93u));
     }
@@ -2737,6 +2785,9 @@ Result<void> Runtime2DApp::ExecuteStepBoundaryReload(const StepBoundaryReloadOps
         Result<void> vr = ops.validate(ops.context);
         if (vr.IsErr()) {
             abortCandidate();
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+            recordReloadTelemetry(false);
+#endif
             return vr;
         }
     }
@@ -2744,6 +2795,9 @@ Result<void> Runtime2DApp::ExecuteStepBoundaryReload(const StepBoundaryReloadOps
     Result<void> pub = ops.publish(ops.context, currentBaseline);
     if (pub.IsErr()) {
         abortCandidate();
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+        recordReloadTelemetry(false);
+#endif
         return pub;
     }
 
@@ -2770,6 +2824,9 @@ Result<void> Runtime2DApp::ExecuteStepBoundaryReload(const StepBoundaryReloadOps
         if (sync.IsErr()) {
             m_impl->EnterWorldQuarantine(sync.GetError(), sync.GetError());
             (void)cleanupPublished();
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+            recordReloadTelemetry(false);
+#endif
             return sync;
         }
         m_impl->meta.scriptVersion = nextVersion;
@@ -2779,7 +2836,11 @@ Result<void> Runtime2DApp::ExecuteStepBoundaryReload(const StepBoundaryReloadOps
         }
     }
     (void)m_impl->RecomputeCanonicalHash();
-    return cleanupPublished();
+    const Result<void> cleanRes = cleanupPublished();
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+    recordReloadTelemetry(true);
+#endif
+    return cleanRes;
 }
 
 // ============================================================================
@@ -3488,6 +3549,130 @@ diag::FrameProfiler* Runtime2DApp::DevFrameProfiler() noexcept {
     return IsInitialized() ? &m_impl->frameProfiler : nullptr;
 }
 
+void Runtime2DApp::AttachTelemetryCollector(diag::TelemetryCollector* collector) noexcept {
+    m_telemetryCollector = collector;
+#if defined(NOVA_RUNTIME2D_HAS_AI_PROBE) && (NOVA_RUNTIME2D_HAS_AI_PROBE == 1) && (!defined(NOVA_SHIPPING) || !NOVA_SHIPPING)
+    if (m_impl != nullptr && m_impl->devProbeActive && m_impl->devProbe) {
+        m_impl->devProbe->SetTelemetryCollector(collector);
+    }
+#endif
+}
+
+diag::TelemetryCollector* Runtime2DApp::QueryTelemetryCollector() const noexcept {
+    return m_telemetryCollector;
+}
+
+void Runtime2DApp::PublishSubsystemTelemetry() noexcept {
+    if (m_telemetryCollector == nullptr || !IsInitialized()) {
+        return;
+    }
+
+    // 1. JobPoolTelemetry (from live JobSystem / RuntimeJobDiagnostics).
+    const RuntimeJobDiagnostics jobDiag = QueryJobDiagnostics();
+    diag::JobPoolTelemetry jobSnap{};
+    jobSnap.requestedPolicy = jobDiag.configuredPolicy;
+    jobSnap.activeWorkers = jobDiag.activeWorkerCount;
+    jobSnap.waves = jobDiag.waves;
+    jobSnap.claimed = jobDiag.claimed;
+    jobSnap.returned = jobDiag.returned;
+    jobSnap.stolen = jobDiag.stolen;
+    jobSnap.queuePeak = jobDiag.queuePeak;
+    NOVA_TELEMETRY_UPDATE_JOBS(*m_telemetryCollector, jobSnap);
+
+    // 2. UiSubsystemTelemetry (theme ID, text layout epoch, color emoji glyphs, virtual lists, toasts).
+    diag::UiSubsystemTelemetry uiSnap{};
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    if (m_impl->uiEnabled) {
+        if (m_impl->uiSystem.IsInitialized()) {
+            uiSnap.textLayoutEpoch = m_impl->uiSystem.GetTextLayoutEpoch();
+            if (const ui::DynamicGlyphAtlas* atlas = m_impl->uiSystem.GetAtlas(); atlas != nullptr) {
+                uiSnap.colorEmojiGlyphCount = atlas->Stats().liveColorGlyphCount;
+            }
+        }
+        if (m_impl->uiWindowStack.IsInitialized()) {
+            const ui::UiThemeState themeSt = m_impl->uiWindowStack.GetThemeState();
+            CopyUtf8(uiSnap.activeThemeId, sizeof(uiSnap.activeThemeId), themeSt.activeThemeId.View());
+            const ui::UiToastStats toastSt = m_impl->uiWindowStack.GetToastStats();
+            uiSnap.activeToastCount = toastSt.activeVisibleCount;
+        }
+        const ScriptUiStateFeedback uiFb = QueryScriptUiStateFeedback(*this);
+        if (uiSnap.activeThemeId[0] == '\0' && !uiFb.ActiveThemeId().IsEmpty()) {
+            CopyUtf8(uiSnap.activeThemeId, sizeof(uiSnap.activeThemeId), uiFb.ActiveThemeId());
+        }
+        uiSnap.virtualListActiveCount = uiFb.activeVirtualListCount;
+        if (uiSnap.activeToastCount == 0u) {
+            uiSnap.activeToastCount = uiFb.activeToastCount;
+        }
+    }
+#endif
+    NOVA_TELEMETRY_UPDATE_UI(*m_telemetryCollector, uiSnap);
+
+    // 3. VfxSubsystemTelemetry (active VFX instances, GPU/CPU groups, dropped spawns, fallbacks).
+    diag::VfxSubsystemTelemetry vfxSnap{};
+    if (m_impl->vfxSystem.IsInitialized()) {
+        vfxSnap.activeInstances = m_impl->vfxSystem.ActiveInstanceCount();
+        const vfx::VfxStepCostStats& cost = m_impl->vfxSystem.LastStepCost();
+        const vfx::CascadeCounters& cascade = m_impl->vfxSystem.GetCascadeCounters();
+        uint64_t dropped = cost.spawnDropped + cascade.droppedDepthCap + cascade.droppedQueueCap +
+                           cascade.droppedStepQuota + cascade.droppedInstancePoolCap +
+                           cascade.droppedStaleOrWorldSwitch + cascade.droppedMissingTemplate;
+        if (m_impl->vfxHandle.IsValid() && m_impl->vfxSystem.IsAlive(m_impl->vfxHandle)) {
+            const Result<vfx::VfxInstanceTelemetry> instTel =
+                m_impl->vfxSystem.QueryInstanceTelemetry(m_impl->vfxHandle);
+            if (instTel.IsOk()) {
+                vfxSnap.activeGpuGroups += instTel.Value().gpuEmitterCount;
+                vfxSnap.activeCpuGroups += instTel.Value().cpuEmitterCount;
+                if (instTel.Value().droppedSpawns > cost.spawnDropped) {
+                    dropped += (instTel.Value().droppedSpawns - cost.spawnDropped);
+                }
+            }
+        }
+        vfxSnap.droppedSpawns += dropped;
+        const vfx::SimCapabilityReport& capRep = m_impl->vfxSystem.LastCapabilityReport();
+        if (capRep.diagnostic == vfx::CapabilityDiagnosticCode::FallbackToCpu) {
+            vfxSnap.fallbackCount += 1u;
+        }
+    }
+    if (m_impl->livePresentation.bundle) {
+        const auto& b = *m_impl->livePresentation.bundle;
+        for (size_t i = 0u; i < b.liveVfxSlots.Size(); ++i) {
+            const auto& slot = b.liveVfxSlots.Data()[i];
+            if (!slot.active) {
+                continue;
+            }
+            ++vfxSnap.activeInstances;
+            if (slot.gpu.Active()) {
+                ++vfxSnap.activeGpuGroups;
+            } else {
+                ++vfxSnap.activeCpuGroups;
+            }
+        }
+        vfxSnap.droppedSpawns += b.rejectedVfxAdvances;
+        vfxSnap.fallbackCount += static_cast<uint64_t>(b.forceGpuRejected);
+    }
+    NOVA_TELEMETRY_UPDATE_VFX(*m_telemetryCollector, vfxSnap);
+
+    // 4. ScriptHotReloadTelemetry (reload generation, last reload duration, structured errors, active aliases).
+    diag::ScriptHotReloadTelemetry scriptSnap{};
+    uint64_t hostReloadGen = 0u;
+    uint32_t bindingErrors = 0u;
+    if (m_impl->scriptHost != nullptr) {
+        const uint32_t ver = m_impl->scriptHost->CurrentVersion();
+        if (ver > 1u) {
+            hostReloadGen = static_cast<uint64_t>(ver - 1u);
+        }
+        bindingErrors = m_impl->scriptHost->BindingFailureCount();
+    } else if (m_impl->meta.scriptVersion > 1u) {
+        hostReloadGen = static_cast<uint64_t>(m_impl->meta.scriptVersion - 1u);
+    }
+    scriptSnap.reloadGeneration =
+        (m_scriptReloadGeneration >= hostReloadGen) ? m_scriptReloadGeneration : hostReloadGen;
+    scriptSnap.lastReloadDurationUs = m_lastScriptReloadDurationUs;
+    scriptSnap.structuredErrorCount = m_scriptStructuredErrorCount + bindingErrors;
+    scriptSnap.activeAliasCount = m_impl->meta.scriptFieldCount;
+    NOVA_TELEMETRY_UPDATE_SCRIPTING(*m_telemetryCollector, scriptSnap);
+}
+
 bool Runtime2DApp::QueryPresentedRawInputSequence(uint64_t& out) const noexcept {
     out = 0u;
 #if defined(NOVA_RUNTIME2D_HAS_AI_PROBE) && NOVA_RUNTIME2D_HAS_AI_PROBE && (!defined(NOVA_SHIPPING) || !NOVA_SHIPPING)
@@ -3564,7 +3749,13 @@ Result<void> Runtime2DApp::EnableDevObservation(uint64_t bundleDigest) noexcept 
     pcfg.buildId = StringView(m_impl->buildIdStorage);
     pcfg.diagnostics =
         probe::DiagnosticsSources{&m_impl->logger, &m_impl->failureCapture, &m_impl->crashMarker, nullptr,
-                                  &m_impl->frameProfiler.Metrics(), &m_impl->frameProfiler};
+                                  &m_impl->frameProfiler.Metrics(), &m_impl->frameProfiler,
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+                                  m_telemetryCollector
+#else
+                                  nullptr
+#endif
+        };
     // The synthetic ordering clock used by logs is not a performance clock.
     pcfg.clockNs = m_impl->monotonicClockNs;
     pcfg.clockUser = m_impl->monotonicClockContext;
