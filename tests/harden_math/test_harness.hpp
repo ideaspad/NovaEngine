@@ -6,14 +6,24 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <type_traits>
 
 #include <foundation.hpp>
 
 namespace nova::harden_math {
 
+inline constexpr uint32_t kCanonicalQuietNaN32 = UINT32_C(0x7FC00000);
+inline constexpr uint64_t kCanonicalQuietNaN64 = UINT64_C(0x7FF8000000000000);
+
+inline void SaturatingIncU64(uint64_t& value) noexcept {
+    if (value < UINT64_MAX) {
+        ++value;
+    }
+}
+
 // Exact IEEE-754 bit conversion helpers (zero STL, strict-aliasing safe via memcpy).
 [[nodiscard]] inline uint32_t FloatToBits(float value) noexcept {
-    uint32_t bits = 0;
+    uint32_t bits = 0u;
     memcpy(&bits, &value, sizeof(bits));
     return bits;
 }
@@ -25,8 +35,38 @@ namespace nova::harden_math {
 }
 
 [[nodiscard]] inline uint64_t DoubleToBits(double value) noexcept {
-    uint64_t bits = 0;
+    uint64_t bits = 0u;
     memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+[[nodiscard]] inline double BitsToDouble(uint64_t bits) noexcept {
+    double value = 0.0;
+    memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+// Canonical IEEE-754 bit patterns: normalizes -0.0 -> +0.0 and any NaN payload -> canonical quiet NaN.
+[[nodiscard]] inline uint32_t CanonicalizeFloatBits(float value) noexcept {
+    const uint32_t bits = FloatToBits(value);
+    if ((bits & UINT32_C(0x7FFFFFFF)) == 0u) {
+        return 0u;
+    }
+    if ((bits & UINT32_C(0x7F800000)) == UINT32_C(0x7F800000) && (bits & UINT32_C(0x007FFFFF)) != 0u) {
+        return kCanonicalQuietNaN32;
+    }
+    return bits;
+}
+
+[[nodiscard]] inline uint64_t CanonicalizeDoubleBits(double value) noexcept {
+    const uint64_t bits = DoubleToBits(value);
+    if ((bits & UINT64_C(0x7FFFFFFFFFFFFFFF)) == 0u) {
+        return 0u;
+    }
+    if ((bits & UINT64_C(0x7FF0000000000000)) == UINT64_C(0x7FF0000000000000) &&
+        (bits & UINT64_C(0x000FFFFFFFFFFFFF)) != 0u) {
+        return kCanonicalQuietNaN64;
+    }
     return bits;
 }
 
@@ -39,19 +79,29 @@ namespace nova::harden_math {
 [[nodiscard]] inline float MakeSubnormal() noexcept { return BitsToFloat(0x00000001u); }
 [[nodiscard]] inline float MakeNegSubnormal() noexcept { return BitsToFloat(0x80000001u); }
 
-[[nodiscard]] inline bool IsNaNFloat(float value) noexcept { return isnan(static_cast<double>(value)) != 0; }
-[[nodiscard]] inline bool IsInfFloat(float value) noexcept { return isinf(static_cast<double>(value)) != 0; }
-[[nodiscard]] inline bool IsFiniteFloat(float value) noexcept { return isfinite(static_cast<double>(value)) != 0; }
+[[nodiscard]] inline bool IsNaNFloat(float value) noexcept {
+    const uint32_t bits = FloatToBits(value);
+    return (bits & UINT32_C(0x7F800000)) == UINT32_C(0x7F800000) && (bits & UINT32_C(0x007FFFFF)) != 0u;
+}
+[[nodiscard]] inline bool IsInfFloat(float value) noexcept {
+    return (FloatToBits(value) & UINT32_C(0x7FFFFFFF)) == UINT32_C(0x7F800000);
+}
+[[nodiscard]] inline bool IsFiniteFloat(float value) noexcept {
+    return (FloatToBits(value) & UINT32_C(0x7F800000)) != UINT32_C(0x7F800000);
+}
 
-// Deterministic FNV-1a 64-bit bitwise hasher for Native + WASM exact parity.
+// Deterministic FNV-1a 64-bit bitwise hasher for cross-profile exact parity.
 class BitwiseHasher {
 public:
     static constexpr uint64_t kOffsetBasis = UINT64_C(14695981039346656037);
     static constexpr uint64_t kPrime = UINT64_C(1099511628211);
 
     void MixBytes(const void* data, size_t sizeBytes) noexcept {
+        if (sizeBytes == 0u || data == nullptr) {
+            return;
+        }
         const uint8_t* bytes = static_cast<const uint8_t*>(data);
-        for (size_t i = 0; i < sizeBytes; ++i) {
+        for (size_t i = 0u; i < sizeBytes; ++i) {
             m_hash ^= static_cast<uint64_t>(bytes[i]);
             m_hash *= kPrime;
         }
@@ -75,8 +125,10 @@ public:
     }
     void MixI64(int64_t value) noexcept { MixU64(static_cast<uint64_t>(value)); }
 
-    // Exact IEEE-754 float bit pattern (distinguishes +0.0f vs -0.0f and every mantissa bit).
-    void MixFloatBits(float value) noexcept { MixU32(FloatToBits(value)); }
+    // Canonical IEEE-754 float/double hashing (-0.0 -> +0.0, all NaNs -> canonical quiet NaN).
+    void MixFloatBits(float value) noexcept { MixU32(CanonicalizeFloatBits(value)); }
+    void MixDoubleBits(double value) noexcept { MixU64(CanonicalizeDoubleBits(value)); }
+    void MixRawFloatBits(float value) noexcept { MixU32(FloatToBits(value)); }
 
     void MixVec2Bits(Vec2 v) noexcept {
         MixFloatBits(v.x);
@@ -113,67 +165,78 @@ private:
 
 template <typename T>
 [[nodiscard]] inline bool BitwiseEqual(const T& a, const T& b) noexcept {
+    static_assert(std::is_trivially_copyable_v<T>, "BitwiseEqual requires a trivially copyable type");
     return memcmp(&a, &b, sizeof(T)) == 0;
 }
 
 struct TestContext {
-    uint64_t totalCases = 0;
-    uint64_t failedCases = 0;
-    uint64_t totalChecks = 0;
-    uint64_t totalFailures = 0;
-    uint64_t currentCaseChecks = 0;
-    uint64_t currentCaseFailures = 0;
-    uint64_t leaksDetected = 0;
+    uint64_t totalCases = 0u;
+    uint64_t failedCases = 0u;
+    uint64_t totalChecks = 0u;
+    uint64_t totalFailures = 0u;
+    uint64_t currentCaseChecks = 0u;
+    uint64_t currentCaseFailures = 0u;
+    uint64_t leaksDetected = 0u;
     BitwiseHasher bitwiseDigest{};
     BitwiseHasher transcendentalDigest{};
     const char* currentCaseName = nullptr;
 
     void Check(bool condition, const char* expression, const char* file, int line) noexcept {
-        ++totalChecks;
-        ++currentCaseChecks;
+        SaturatingIncU64(totalChecks);
+        SaturatingIncU64(currentCaseChecks);
         if (!condition) {
-            ++totalFailures;
-            ++currentCaseFailures;
+            SaturatingIncU64(totalFailures);
+            SaturatingIncU64(currentCaseFailures);
             if (currentCaseFailures <= 8u) {
                 printf("  FAIL_CHECK [%s] %s:%d: %s\n",
                        currentCaseName != nullptr ? currentCaseName : "?",
-                       file,
+                       file != nullptr ? file : "<unknown-file>",
                        line,
-                       expression);
+                       expression != nullptr ? expression : "<null-expr>");
+                fflush(stdout);
             }
         }
     }
 };
 
-#define NOVA_CHECK(ctx, expr) (ctx).Check(static_cast<bool>(expr), #expr, __FILE__, __LINE__)
+#define NOVA_CHECK(ctx, ...)                                                                          \
+    do {                                                                                              \
+        (ctx).Check(static_cast<bool>(__VA_ARGS__), #__VA_ARGS__, __FILE__, __LINE__);                \
+    } while (0)
 
 using TestCaseFn = void (*)(TestContext& context);
 
 inline void RunCase(TestContext& context, const char* name, TestCaseFn fn) noexcept {
-    context.currentCaseName = name;
-    context.currentCaseChecks = 0;
-    context.currentCaseFailures = 0;
-    ++context.totalCases;
+    const char* safeName = (name != nullptr) ? name : "<unnamed>";
+    context.currentCaseName = safeName;
+    context.currentCaseChecks = 0u;
+    context.currentCaseFailures = 0u;
+    SaturatingIncU64(context.totalCases);
     const uint64_t digestBefore = context.bitwiseDigest.Digest();
-    fn(context);
-    const bool ok = context.currentCaseFailures == 0;
+    if (fn == nullptr) {
+        context.Check(false, "RunCase(fn != nullptr)", __FILE__, __LINE__);
+    } else {
+        fn(context);
+    }
+    const bool ok = context.currentCaseFailures == 0u;
     if (!ok) {
-        ++context.failedCases;
+        SaturatingIncU64(context.failedCases);
     }
     const uint64_t caseDelta = context.bitwiseDigest.Digest() ^ digestBefore;
     printf("%s %s (%llu checks, bits=%016llx)\n",
            ok ? "PASS" : "FAIL",
-           name,
+           safeName,
            static_cast<unsigned long long>(context.currentCaseChecks),
            static_cast<unsigned long long>(caseDelta));
+    fflush(stdout);
 }
 
 inline void AssertHeapClean(TestContext& context, const HeapAllocator& heap) noexcept {
-    const bool clean = heap.ActiveCount() == 0 && heap.ActiveBytes() == 0 &&
+    const bool clean = heap.ActiveCount() == 0u && heap.ActiveBytes() == 0u &&
                        heap.TotalAllocationCount() == heap.TotalDeallocationCount() &&
-                       heap.InvalidDeallocationCount() == 0 && heap.CrossContextDeallocationCount() == 0;
+                       heap.InvalidDeallocationCount() == 0u && heap.CrossContextDeallocationCount() == 0u;
     if (!clean) {
-        ++context.leaksDetected;
+        SaturatingIncU64(context.leaksDetected);
     }
     NOVA_CHECK(context, clean);
 }

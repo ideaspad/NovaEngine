@@ -1,5 +1,6 @@
 #pragma once
 
+#include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -11,6 +12,50 @@
 #include "foundation.hpp"
 
 namespace nova::sust01 {
+
+inline void SaturatingIncU64(uint64_t& value) noexcept {
+    if (value < UINT64_MAX) {
+        ++value;
+    }
+}
+
+inline void SaturatingAddU64(uint64_t& target, uint64_t delta) noexcept {
+    if (delta > UINT64_MAX - target) {
+        target = UINT64_MAX;
+    } else {
+        target += delta;
+    }
+}
+
+inline void SaturatingIncI64(int64_t& value) noexcept {
+    if (value < INT64_MAX) {
+        ++value;
+    }
+}
+
+inline void SaturatingDecI64(int64_t& value) noexcept {
+    if (value > INT64_MIN) {
+        --value;
+    }
+}
+
+inline void SaturatingIncInt(int& value) noexcept {
+    if (value < INT_MAX) {
+        ++value;
+    }
+}
+
+[[nodiscard]] constexpr bool CheckedByteSize(size_t count, size_t elemSize, size_t& outBytes) noexcept {
+    if (elemSize == 0u) {
+        outBytes = 0u;
+        return true;
+    }
+    if (count > SIZE_MAX / elemSize) {
+        return false;
+    }
+    outBytes = count * elemSize;
+    return true;
+}
 
 struct TestStats {
     uint64_t cases = 0;
@@ -32,38 +77,50 @@ struct TestStats {
     }
 
     void BeginCase(const char* name) noexcept {
-        currentCase = name;
+        currentCase = (name != nullptr) ? name : "<unnamed>";
         caseChecks = 0;
         caseFailures = 0;
     }
 
     void Check(bool condition, const char* expr, const char* file, int line) noexcept {
-        ++checks;
-        ++caseChecks;
+        SaturatingIncU64(checks);
+        SaturatingIncU64(caseChecks);
         if (!condition) {
-            ++failures;
-            ++caseFailures;
-            if (failures <= 48) {
-                printf("FAIL %s: %s (%s:%d)\n", currentCase, expr, file, line);
+            SaturatingIncU64(failures);
+            SaturatingIncU64(caseFailures);
+            if (failures <= 48u) {
+                printf("FAIL %s: %s (%s:%d)\n",
+                       currentCase != nullptr ? currentCase : "<unnamed>",
+                       expr != nullptr ? expr : "<null-expr>",
+                       file != nullptr ? file : "<unknown-file>",
+                       line);
+                fflush(stdout);
             }
         }
     }
 
     void EndCase() noexcept {
-        ++cases;
-        if (caseFailures != 0) {
-            ++failedCases;
+        SaturatingIncU64(cases);
+        if (caseFailures != 0u) {
+            SaturatingIncU64(failedCases);
         }
         MixU64(caseChecks);
         MixU64(caseFailures);
     }
 };
 
-#define SUST01_CHECK(ctx, ...) (ctx).Check(static_cast<bool>(__VA_ARGS__), #__VA_ARGS__, __FILE__, __LINE__)
+#define SUST01_CHECK(ctx, ...)                                                                        \
+    do {                                                                                              \
+        (ctx).Check(static_cast<bool>(__VA_ARGS__), #__VA_ARGS__, __FILE__, __LINE__);                \
+    } while (0)
 
 inline void RunCase(TestStats& ctx, const char* name, void (*fn)(TestStats&)) {
     ctx.BeginCase(name);
-    fn(ctx);
+    if (fn == nullptr) {
+        ctx.Check(false, "RunCase(fn != nullptr)", __FILE__, __LINE__);
+    } else {
+        fn(ctx);
+    }
     ctx.EndCase();
 }
 
@@ -83,30 +140,31 @@ public:
     [[nodiscard]] AllocatorContext Context() noexcept { return MakeAllocatorContext(*this); }
 
     [[nodiscard]] void* Allocate(size_t sizeBytes, size_t alignment) noexcept override {
-        ++m_attempts;
+        SaturatingIncU64(m_attempts);
         if (m_failAll) {
-            ++m_injectedFailures;
+            SaturatingIncU64(m_injectedFailures);
             return nullptr;
         }
-        if (m_failOnAttempt > 0 && static_cast<int64_t>(m_attempts) == m_failOnAttempt) {
-            ++m_injectedFailures;
+        if (m_hasFailOnAttempt && m_attempts == m_failOnAttempt) {
+            SaturatingIncU64(m_injectedFailures);
             return nullptr;
         }
         if (m_failAfterRemaining >= 0) {
             if (m_failAfterRemaining == 0) {
-                ++m_injectedFailures;
+                SaturatingIncU64(m_injectedFailures);
                 return nullptr;
             }
             --m_failAfterRemaining;
         }
-        if (m_hasByteQuota && m_heap.ActiveBytes() + static_cast<uint64_t>(sizeBytes) > m_byteQuota) {
-            ++m_injectedFailures;
+        const uint64_t reqBytes = static_cast<uint64_t>(sizeBytes);
+        if (m_hasByteQuota && (reqBytes > m_byteQuota || m_heap.ActiveBytes() > m_byteQuota - reqBytes)) {
+            SaturatingIncU64(m_injectedFailures);
             return nullptr;
         }
         void* ptr = m_heap.Allocate(sizeBytes, alignment);
         if (ptr != nullptr) {
-            if (IsValidAlignment(alignment) && (reinterpret_cast<uintptr_t>(ptr) % alignment) != 0) {
-                ++m_alignmentViolations;
+            if (IsValidAlignment(alignment) && (reinterpret_cast<uintptr_t>(ptr) % alignment) != 0u) {
+                SaturatingIncU64(m_alignmentViolations);
             }
             const uint64_t active = m_heap.ActiveBytes();
             if (active > m_peakBytes) {
@@ -123,12 +181,19 @@ public:
     void FailNext() noexcept {
         m_failAll = false;
         m_failAfterRemaining = -1;
-        m_failOnAttempt = static_cast<int64_t>(m_attempts + 1);
+        if (m_attempts == UINT64_MAX) {
+            m_hasFailOnAttempt = false;
+            m_failOnAttempt = 0u;
+            return;
+        }
+        m_hasFailOnAttempt = true;
+        m_failOnAttempt = m_attempts + UINT64_C(1);
     }
 
     void FailAfterSuccesses(int64_t allowedSuccesses) noexcept {
         m_failAll = false;
-        m_failOnAttempt = -1;
+        m_hasFailOnAttempt = false;
+        m_failOnAttempt = 0u;
         m_failAfterRemaining = allowedSuccesses;
     }
 
@@ -146,7 +211,8 @@ public:
 
     void AllowAll() noexcept {
         m_failAll = false;
-        m_failOnAttempt = -1;
+        m_hasFailOnAttempt = false;
+        m_failOnAttempt = 0u;
         m_failAfterRemaining = -1;
         m_hasByteQuota = false;
         m_byteQuota = 0;
@@ -175,9 +241,10 @@ private:
     uint64_t m_injectedFailures = 0;
     uint64_t m_alignmentViolations = 0;
     uint64_t m_peakBytes = 0;
-    int64_t m_failOnAttempt = -1;
+    uint64_t m_failOnAttempt = 0;
     int64_t m_failAfterRemaining = -1;
     uint64_t m_byteQuota = 0;
+    bool m_hasFailOnAttempt = false;
     bool m_hasByteQuota = false;
     bool m_failAll = false;
 };
@@ -192,15 +259,15 @@ struct AllocLedger {
     uint64_t alignmentViolations = 0;
 
     void Absorb(const AllocationGate& gate, uint64_t expectedCross = 0) noexcept {
-        totalAllocs += gate.TotalAllocs();
-        totalFrees += gate.TotalFrees();
-        activeCount += gate.ActiveCount();
-        activeBytes += gate.ActiveBytes();
-        invalidDeallocs += gate.InvalidDeallocs();
+        SaturatingAddU64(totalAllocs, gate.TotalAllocs());
+        SaturatingAddU64(totalFrees, gate.TotalFrees());
+        SaturatingAddU64(activeCount, gate.ActiveCount());
+        SaturatingAddU64(activeBytes, gate.ActiveBytes());
+        SaturatingAddU64(invalidDeallocs, gate.InvalidDeallocs());
         if (gate.CrossDeallocs() > expectedCross) {
-            unexpectedCrossDeallocs += (gate.CrossDeallocs() - expectedCross);
+            SaturatingAddU64(unexpectedCrossDeallocs, gate.CrossDeallocs() - expectedCross);
         }
-        alignmentViolations += gate.AlignmentViolations();
+        SaturatingAddU64(alignmentViolations, gate.AlignmentViolations());
     }
 };
 
@@ -232,17 +299,18 @@ struct MoveOnlyResourcePayload {
     int id = 0;
     uint32_t canary = kLiveCanary;
 
-    MoveOnlyResourcePayload() noexcept : canary(kLiveCanary) { ++live; }
+    MoveOnlyResourcePayload() noexcept : canary(kLiveCanary) { SaturatingIncI64(live); }
 
     MoveOnlyResourcePayload(AllocatorContext alloc, int itemId, size_t wordCount = 4) noexcept
         : allocator(alloc), id(itemId), canary(kLiveCanary) {
-        ++live;
-        if (alloc.IsValid() && wordCount > 0) {
-            void* mem = alloc.AllocateRaw(wordCount * sizeof(uint64_t), alignof(uint64_t));
+        SaturatingIncI64(live);
+        size_t byteCount = 0u;
+        if (alloc.IsValid() && wordCount > 0u && CheckedByteSize(wordCount, sizeof(uint64_t), byteCount)) {
+            void* mem = alloc.AllocateRaw(byteCount, alignof(uint64_t));
             if (mem != nullptr) {
                 buffer = static_cast<uint64_t*>(mem);
                 words = wordCount;
-                for (size_t i = 0; i < wordCount; ++i) {
+                for (size_t i = 0u; i < wordCount; ++i) {
                     buffer[i] = MakeWord(itemId, i);
                 }
             }
@@ -255,20 +323,20 @@ struct MoveOnlyResourcePayload {
     MoveOnlyResourcePayload(MoveOnlyResourcePayload&& other) noexcept
         : allocator(other.allocator), buffer(other.buffer), words(other.words), id(other.id), canary(kLiveCanary) {
         if (other.canary != kLiveCanary && other.canary != kMovedCanary) {
-            ++corruptions;
+            SaturatingIncU64(corruptions);
         }
         other.buffer = nullptr;
         other.words = 0;
         other.id = -1;
         other.canary = kMovedCanary;
-        ++live;
+        SaturatingIncI64(live);
     }
 
     MoveOnlyResourcePayload& operator=(MoveOnlyResourcePayload&& other) noexcept {
         if (this != &other) {
             if ((canary != kLiveCanary && canary != kMovedCanary) ||
                 (other.canary != kLiveCanary && other.canary != kMovedCanary)) {
-                ++corruptions;
+                SaturatingIncU64(corruptions);
             }
             ReleaseBuffer();
             allocator = other.allocator;
@@ -286,16 +354,17 @@ struct MoveOnlyResourcePayload {
 
     ~MoveOnlyResourcePayload() noexcept {
         if (canary != kLiveCanary && canary != kMovedCanary) {
-            ++corruptions;
+            SaturatingIncU64(corruptions);
         }
         ReleaseBuffer();
         canary = kDeadCanary;
-        --live;
+        SaturatingDecI64(live);
     }
 
     void ReleaseBuffer() noexcept {
-        if (buffer != nullptr && allocator.IsValid()) {
-            (void)allocator.DeallocateRaw(buffer, words * sizeof(uint64_t), alignof(uint64_t));
+        size_t byteCount = 0u;
+        if (buffer != nullptr && allocator.IsValid() && CheckedByteSize(words, sizeof(uint64_t), byteCount)) {
+            (void)allocator.DeallocateRaw(buffer, byteCount, alignof(uint64_t));
         }
         buffer = nullptr;
         words = 0;
@@ -323,6 +392,7 @@ struct MoveOnlyResourcePayload {
         corruptions = 0;
         relocateCalls = 0;
         failAtCall = -1;
+        memset(destroyLog, 0, sizeof(destroyLog));
         destroyLogCount = 0;
         auxGate = AllocatorContext{};
     }
@@ -359,17 +429,18 @@ struct CopyPreferredResourcePayload {
     int id = 0;
     uint32_t canary = kLiveCanary;
 
-    CopyPreferredResourcePayload() noexcept : canary(kLiveCanary) { ++live; }
+    CopyPreferredResourcePayload() noexcept : canary(kLiveCanary) { SaturatingIncI64(live); }
 
     CopyPreferredResourcePayload(AllocatorContext alloc, int itemId, size_t wordCount = 4) noexcept
         : allocator(alloc), id(itemId), canary(kLiveCanary) {
-        ++live;
-        if (alloc.IsValid() && wordCount > 0) {
-            void* mem = alloc.AllocateRaw(wordCount * sizeof(uint64_t), alignof(uint64_t));
+        SaturatingIncI64(live);
+        size_t byteCount = 0u;
+        if (alloc.IsValid() && wordCount > 0u && CheckedByteSize(wordCount, sizeof(uint64_t), byteCount)) {
+            void* mem = alloc.AllocateRaw(byteCount, alignof(uint64_t));
             if (mem != nullptr) {
                 buffer = static_cast<uint64_t*>(mem);
                 words = wordCount;
-                for (size_t i = 0; i < wordCount; ++i) {
+                for (size_t i = 0u; i < wordCount; ++i) {
                     buffer[i] = MakeWord(itemId, i);
                 }
             }
@@ -379,15 +450,17 @@ struct CopyPreferredResourcePayload {
     CopyPreferredResourcePayload(const CopyPreferredResourcePayload& other) noexcept
         : allocator(other.allocator), id(other.id), canary(kLiveCanary) {
         if (other.canary != kLiveCanary) {
-            ++corruptions;
+            SaturatingIncU64(corruptions);
         }
-        ++live;
-        if (other.buffer != nullptr && other.words > 0 && allocator.IsValid()) {
-            void* mem = allocator.AllocateRaw(other.words * sizeof(uint64_t), alignof(uint64_t));
+        SaturatingIncI64(live);
+        size_t byteCount = 0u;
+        if (other.buffer != nullptr && other.words > 0u && allocator.IsValid() &&
+            CheckedByteSize(other.words, sizeof(uint64_t), byteCount)) {
+            void* mem = allocator.AllocateRaw(byteCount, alignof(uint64_t));
             if (mem != nullptr) {
                 buffer = static_cast<uint64_t*>(mem);
                 words = other.words;
-                memcpy(buffer, other.buffer, words * sizeof(uint64_t));
+                memcpy(buffer, other.buffer, byteCount);
             }
         }
     }
@@ -395,31 +468,33 @@ struct CopyPreferredResourcePayload {
     CopyPreferredResourcePayload(CopyPreferredResourcePayload&& other) noexcept
         : allocator(other.allocator), buffer(other.buffer), words(other.words), id(other.id), canary(kLiveCanary) {
         if (other.canary != kLiveCanary && other.canary != kMovedCanary) {
-            ++corruptions;
+            SaturatingIncU64(corruptions);
         }
         other.buffer = nullptr;
         other.words = 0;
         other.id = -1;
         other.canary = kMovedCanary;
-        ++destructiveMoves;
-        ++live;
+        SaturatingIncU64(destructiveMoves);
+        SaturatingIncI64(live);
     }
 
     CopyPreferredResourcePayload& operator=(const CopyPreferredResourcePayload& other) noexcept {
         if (this != &other) {
             if ((canary != kLiveCanary && canary != kMovedCanary) || other.canary != kLiveCanary) {
-                ++corruptions;
+                SaturatingIncU64(corruptions);
             }
             ReleaseBuffer();
             allocator = other.allocator;
             id = other.id;
             canary = kLiveCanary;
-            if (other.buffer != nullptr && other.words > 0 && allocator.IsValid()) {
-                void* mem = allocator.AllocateRaw(other.words * sizeof(uint64_t), alignof(uint64_t));
+            size_t byteCount = 0u;
+            if (other.buffer != nullptr && other.words > 0u && allocator.IsValid() &&
+                CheckedByteSize(other.words, sizeof(uint64_t), byteCount)) {
+                void* mem = allocator.AllocateRaw(byteCount, alignof(uint64_t));
                 if (mem != nullptr) {
                     buffer = static_cast<uint64_t*>(mem);
                     words = other.words;
-                    memcpy(buffer, other.buffer, words * sizeof(uint64_t));
+                    memcpy(buffer, other.buffer, byteCount);
                 }
             }
         }
@@ -430,7 +505,7 @@ struct CopyPreferredResourcePayload {
         if (this != &other) {
             if ((canary != kLiveCanary && canary != kMovedCanary) ||
                 (other.canary != kLiveCanary && other.canary != kMovedCanary)) {
-                ++corruptions;
+                SaturatingIncU64(corruptions);
             }
             ReleaseBuffer();
             allocator = other.allocator;
@@ -442,23 +517,24 @@ struct CopyPreferredResourcePayload {
             other.words = 0;
             other.id = -1;
             other.canary = kMovedCanary;
-            ++destructiveMoves;
+            SaturatingIncU64(destructiveMoves);
         }
         return *this;
     }
 
     ~CopyPreferredResourcePayload() noexcept {
         if (canary != kLiveCanary && canary != kMovedCanary) {
-            ++corruptions;
+            SaturatingIncU64(corruptions);
         }
         ReleaseBuffer();
         canary = kDeadCanary;
-        --live;
+        SaturatingDecI64(live);
     }
 
     void ReleaseBuffer() noexcept {
-        if (buffer != nullptr && allocator.IsValid()) {
-            (void)allocator.DeallocateRaw(buffer, words * sizeof(uint64_t), alignof(uint64_t));
+        size_t byteCount = 0u;
+        if (buffer != nullptr && allocator.IsValid() && CheckedByteSize(words, sizeof(uint64_t), byteCount)) {
+            (void)allocator.DeallocateRaw(buffer, byteCount, alignof(uint64_t));
         }
         buffer = nullptr;
         words = 0;
@@ -486,6 +562,7 @@ struct CopyPreferredResourcePayload {
         corruptions = 0;
         destructiveMoves = 0;
         copyAttempts = 0;
+        memset(destroyLog, 0, sizeof(destroyLog));
         destroyLogCount = 0;
     }
 };
@@ -509,17 +586,17 @@ struct CustomRollbackPayload {
     int value = 0;
     bool ownsToken = false;
 
-    CustomRollbackPayload() noexcept { ++live; }
-    explicit CustomRollbackPayload(int v) noexcept : value(v), ownsToken(true) { ++live; }
+    CustomRollbackPayload() noexcept { SaturatingIncI64(live); }
+    explicit CustomRollbackPayload(int v) noexcept : value(v), ownsToken(true) { SaturatingIncI64(live); }
     CustomRollbackPayload(const CustomRollbackPayload& other) noexcept
         : value(other.value), ownsToken(other.ownsToken) {
-        ++live;
+        SaturatingIncI64(live);
     }
     CustomRollbackPayload(CustomRollbackPayload&& other) noexcept
         : value(other.value), ownsToken(other.ownsToken) {
         other.value = -1;
         other.ownsToken = false;
-        ++live;
+        SaturatingIncI64(live);
     }
     CustomRollbackPayload& operator=(const CustomRollbackPayload&) noexcept = default;
     CustomRollbackPayload& operator=(CustomRollbackPayload&& other) noexcept {
@@ -531,13 +608,15 @@ struct CustomRollbackPayload {
         }
         return *this;
     }
-    ~CustomRollbackPayload() noexcept { --live; }
+    ~CustomRollbackPayload() noexcept { SaturatingDecI64(live); }
 
     static void Reset() noexcept {
         live = 0;
         relocateCalls = 0;
         failAtCall = -1;
+        memset(rollbackLog, 0, sizeof(rollbackLog));
         rollbackLogCount = 0;
+        memset(destroyLog, 0, sizeof(destroyLog));
         destroyLogCount = 0;
     }
 };
@@ -567,13 +646,14 @@ struct MoveConstructOnlyResourcePayload {
 
     MoveConstructOnlyResourcePayload(AllocatorContext alloc, int itemId, size_t wordCount = 4) noexcept
         : allocator(alloc), id(itemId), canary(kLiveCanary) {
-        ++live;
-        if (alloc.IsValid() && wordCount > 0) {
-            void* mem = alloc.AllocateRaw(wordCount * sizeof(uint64_t), alignof(uint64_t));
+        SaturatingIncI64(live);
+        size_t byteCount = 0u;
+        if (alloc.IsValid() && wordCount > 0u && CheckedByteSize(wordCount, sizeof(uint64_t), byteCount)) {
+            void* mem = alloc.AllocateRaw(byteCount, alignof(uint64_t));
             if (mem != nullptr) {
                 buffer = static_cast<uint64_t*>(mem);
                 words = wordCount;
-                for (size_t i = 0; i < wordCount; ++i) {
+                for (size_t i = 0u; i < wordCount; ++i) {
                     buffer[i] = MakeWord(itemId, i);
                 }
             }
@@ -587,27 +667,28 @@ struct MoveConstructOnlyResourcePayload {
     MoveConstructOnlyResourcePayload(MoveConstructOnlyResourcePayload&& other) noexcept
         : allocator(other.allocator), buffer(other.buffer), words(other.words), id(other.id), canary(kLiveCanary) {
         if (other.canary != kLiveCanary && other.canary != kMovedCanary) {
-            ++corruptions;
+            SaturatingIncU64(corruptions);
         }
         other.buffer = nullptr;
         other.words = 0;
         other.id = -1;
         other.canary = kMovedCanary;
-        ++live;
+        SaturatingIncI64(live);
     }
 
     ~MoveConstructOnlyResourcePayload() noexcept {
         if (canary != kLiveCanary && canary != kMovedCanary) {
-            ++corruptions;
+            SaturatingIncU64(corruptions);
         }
-        if (buffer != nullptr && allocator.IsValid()) {
-            (void)allocator.DeallocateRaw(buffer, words * sizeof(uint64_t), alignof(uint64_t));
+        size_t byteCount = 0u;
+        if (buffer != nullptr && allocator.IsValid() && CheckedByteSize(words, sizeof(uint64_t), byteCount)) {
+            (void)allocator.DeallocateRaw(buffer, byteCount, alignof(uint64_t));
             buffer = nullptr;
         }
         words = 0;
         canary = kDeadCanary;
-        --live;
-        ++destroyed;
+        SaturatingDecI64(live);
+        SaturatingIncU64(destroyed);
     }
 
     [[nodiscard]] static uint64_t MakeWord(int itemId, size_t i) noexcept {
@@ -660,10 +741,10 @@ struct MoveOnlyCollideKey {
     uint64_t id = 0;
     uint32_t canary = kLiveCanary;
 
-    MoveOnlyCollideKey() noexcept : canary(kLiveCanary) { ++live; }
+    MoveOnlyCollideKey() noexcept : canary(kLiveCanary) { SaturatingIncI64(live); }
     MoveOnlyCollideKey(AllocatorContext alloc, uint64_t keyId) noexcept
         : allocator(alloc), id(keyId), canary(kLiveCanary) {
-        ++live;
+        SaturatingIncI64(live);
         if (alloc.IsValid()) {
             void* mem = alloc.AllocateRaw(sizeof(uint64_t), alignof(uint64_t));
             if (mem != nullptr) {
@@ -678,19 +759,19 @@ struct MoveOnlyCollideKey {
     MoveOnlyCollideKey(MoveOnlyCollideKey&& other) noexcept
         : allocator(other.allocator), tagBuf(other.tagBuf), id(other.id), canary(kLiveCanary) {
         if (other.canary != kLiveCanary && other.canary != kMovedCanary) {
-            ++corruptions;
+            SaturatingIncU64(corruptions);
         }
         other.tagBuf = nullptr;
         other.id = UINT64_MAX;
         other.canary = kMovedCanary;
-        ++live;
+        SaturatingIncI64(live);
     }
 
     MoveOnlyCollideKey& operator=(MoveOnlyCollideKey&& other) noexcept {
         if (this != &other) {
             if ((canary != kLiveCanary && canary != kMovedCanary) ||
                 (other.canary != kLiveCanary && other.canary != kMovedCanary)) {
-                ++corruptions;
+                SaturatingIncU64(corruptions);
             }
             if (tagBuf != nullptr && allocator.IsValid()) {
                 (void)allocator.DeallocateRaw(tagBuf, sizeof(uint64_t), alignof(uint64_t));
@@ -708,14 +789,14 @@ struct MoveOnlyCollideKey {
 
     ~MoveOnlyCollideKey() noexcept {
         if (canary != kLiveCanary && canary != kMovedCanary) {
-            ++corruptions;
+            SaturatingIncU64(corruptions);
         }
         if (tagBuf != nullptr && allocator.IsValid()) {
             (void)allocator.DeallocateRaw(tagBuf, sizeof(uint64_t), alignof(uint64_t));
             tagBuf = nullptr;
         }
         canary = kDeadCanary;
-        --live;
+        SaturatingDecI64(live);
     }
 
     [[nodiscard]] bool VerifyIntact(uint64_t expectedId) const noexcept {
@@ -747,7 +828,10 @@ template <>
 struct ArrayRelocator<sust01::MoveOnlyResourcePayload> {
     [[nodiscard]] static bool MoveConstruct(sust01::MoveOnlyResourcePayload* dest,
                                             sust01::MoveOnlyResourcePayload& src) noexcept {
-        ++sust01::MoveOnlyResourcePayload::relocateCalls;
+        if (dest == nullptr) {
+            return false;
+        }
+        sust01::SaturatingIncInt(sust01::MoveOnlyResourcePayload::relocateCalls);
         if (sust01::MoveOnlyResourcePayload::failAtCall > 0 &&
             sust01::MoveOnlyResourcePayload::relocateCalls == sust01::MoveOnlyResourcePayload::failAtCall) {
             return false;
@@ -770,7 +854,11 @@ struct ArrayRelocator<sust01::MoveOnlyResourcePayload> {
     }
 
     static void Destroy(sust01::MoveOnlyResourcePayload* obj) noexcept {
-        if (sust01::MoveOnlyResourcePayload::destroyLogCount < sust01::MoveOnlyResourcePayload::kMaxLog) {
+        if (obj == nullptr) {
+            return;
+        }
+        if (sust01::MoveOnlyResourcePayload::destroyLogCount >= 0 &&
+            sust01::MoveOnlyResourcePayload::destroyLogCount < sust01::MoveOnlyResourcePayload::kMaxLog) {
             sust01::MoveOnlyResourcePayload::destroyLog[sust01::MoveOnlyResourcePayload::destroyLogCount++] = obj->id;
         }
         obj->~MoveOnlyResourcePayload();
@@ -783,13 +871,19 @@ struct ArrayRelocator<sust01::CopyPreferredResourcePayload> {
 
     [[nodiscard]] static bool MoveConstruct(sust01::CopyPreferredResourcePayload* dest,
                                             sust01::CopyPreferredResourcePayload& src) noexcept {
+        if (dest == nullptr) {
+            return false;
+        }
         ::new (static_cast<void*>(dest)) sust01::CopyPreferredResourcePayload(std::move(src));
         return true;
     }
 
     [[nodiscard]] static bool CopyConstruct(sust01::CopyPreferredResourcePayload* dest,
                                             const sust01::CopyPreferredResourcePayload& src) noexcept {
-        ++sust01::CopyPreferredResourcePayload::copyAttempts;
+        if (dest == nullptr) {
+            return false;
+        }
+        sust01::SaturatingIncU64(sust01::CopyPreferredResourcePayload::copyAttempts);
         ::new (static_cast<void*>(dest)) sust01::CopyPreferredResourcePayload(src);
         if (src.buffer != nullptr && dest->buffer == nullptr) {
             // Deep-copy allocation failed through AllocationGate: clean up partial object and fail.
@@ -800,7 +894,11 @@ struct ArrayRelocator<sust01::CopyPreferredResourcePayload> {
     }
 
     static void Destroy(sust01::CopyPreferredResourcePayload* obj) noexcept {
-        if (sust01::CopyPreferredResourcePayload::destroyLogCount < sust01::CopyPreferredResourcePayload::kMaxLog) {
+        if (obj == nullptr) {
+            return;
+        }
+        if (sust01::CopyPreferredResourcePayload::destroyLogCount >= 0 &&
+            sust01::CopyPreferredResourcePayload::destroyLogCount < sust01::CopyPreferredResourcePayload::kMaxLog) {
             sust01::CopyPreferredResourcePayload::destroyLog[sust01::CopyPreferredResourcePayload::destroyLogCount++] =
                     obj->id;
         }
@@ -812,7 +910,10 @@ template <>
 struct ArrayRelocator<sust01::CustomRollbackPayload> {
     [[nodiscard]] static bool MoveConstruct(sust01::CustomRollbackPayload* dest,
                                             sust01::CustomRollbackPayload& src) noexcept {
-        ++sust01::CustomRollbackPayload::relocateCalls;
+        if (dest == nullptr) {
+            return false;
+        }
+        sust01::SaturatingIncInt(sust01::CustomRollbackPayload::relocateCalls);
         if (sust01::CustomRollbackPayload::failAtCall > 0 &&
             sust01::CustomRollbackPayload::relocateCalls == sust01::CustomRollbackPayload::failAtCall) {
             return false;
@@ -823,13 +924,20 @@ struct ArrayRelocator<sust01::CustomRollbackPayload> {
 
     [[nodiscard]] static bool CopyConstruct(sust01::CustomRollbackPayload* dest,
                                             const sust01::CustomRollbackPayload& src) noexcept {
+        if (dest == nullptr) {
+            return false;
+        }
         ::new (static_cast<void*>(dest)) sust01::CustomRollbackPayload(src);
         return true;
     }
 
     static void RollbackMove(sust01::CustomRollbackPayload* source,
                              sust01::CustomRollbackPayload* candidate) noexcept {
-        if (sust01::CustomRollbackPayload::rollbackLogCount < sust01::CustomRollbackPayload::kMaxLog) {
+        if (source == nullptr || candidate == nullptr) {
+            return;
+        }
+        if (sust01::CustomRollbackPayload::rollbackLogCount >= 0 &&
+            sust01::CustomRollbackPayload::rollbackLogCount < sust01::CustomRollbackPayload::kMaxLog) {
             sust01::CustomRollbackPayload::rollbackLog[sust01::CustomRollbackPayload::rollbackLogCount++] =
                     candidate->value;
         }
@@ -837,7 +945,11 @@ struct ArrayRelocator<sust01::CustomRollbackPayload> {
     }
 
     static void Destroy(sust01::CustomRollbackPayload* obj) noexcept {
-        if (sust01::CustomRollbackPayload::destroyLogCount < sust01::CustomRollbackPayload::kMaxLog) {
+        if (obj == nullptr) {
+            return;
+        }
+        if (sust01::CustomRollbackPayload::destroyLogCount >= 0 &&
+            sust01::CustomRollbackPayload::destroyLogCount < sust01::CustomRollbackPayload::kMaxLog) {
             sust01::CustomRollbackPayload::destroyLog[sust01::CustomRollbackPayload::destroyLogCount++] = obj->value;
         }
         obj->~CustomRollbackPayload();
@@ -848,7 +960,10 @@ template <>
 struct ArrayRelocator<sust01::MoveConstructOnlyResourcePayload> {
     [[nodiscard]] static bool MoveConstruct(sust01::MoveConstructOnlyResourcePayload* dest,
                                             sust01::MoveConstructOnlyResourcePayload& src) noexcept {
-        ++sust01::MoveConstructOnlyResourcePayload::relocateCalls;
+        if (dest == nullptr) {
+            return false;
+        }
+        sust01::SaturatingIncInt(sust01::MoveConstructOnlyResourcePayload::relocateCalls);
         if (sust01::MoveConstructOnlyResourcePayload::failAtCall > 0 &&
             sust01::MoveConstructOnlyResourcePayload::relocateCalls ==
                     sust01::MoveConstructOnlyResourcePayload::failAtCall) {
@@ -864,6 +979,9 @@ struct ArrayRelocator<sust01::MoveConstructOnlyResourcePayload> {
     }
 
     static void Destroy(sust01::MoveConstructOnlyResourcePayload* obj) noexcept {
+        if (obj == nullptr) {
+            return;
+        }
         obj->~MoveConstructOnlyResourcePayload();
     }
 };
@@ -872,7 +990,10 @@ template <>
 struct ArrayRelocator<sust01::MoveOnlyCollideKey> {
     [[nodiscard]] static bool MoveConstruct(sust01::MoveOnlyCollideKey* dest,
                                             sust01::MoveOnlyCollideKey& src) noexcept {
-        ++sust01::MoveOnlyCollideKey::relocateCalls;
+        if (dest == nullptr) {
+            return false;
+        }
+        sust01::SaturatingIncInt(sust01::MoveOnlyCollideKey::relocateCalls);
         if (sust01::MoveOnlyCollideKey::failAtCall > 0 &&
             sust01::MoveOnlyCollideKey::relocateCalls == sust01::MoveOnlyCollideKey::failAtCall) {
             return false;
@@ -886,7 +1007,12 @@ struct ArrayRelocator<sust01::MoveOnlyCollideKey> {
         return false;
     }
 
-    static void Destroy(sust01::MoveOnlyCollideKey* obj) noexcept { obj->~MoveOnlyCollideKey(); }
+    static void Destroy(sust01::MoveOnlyCollideKey* obj) noexcept {
+        if (obj == nullptr) {
+            return;
+        }
+        obj->~MoveOnlyCollideKey();
+    }
 };
 
 } // namespace nova

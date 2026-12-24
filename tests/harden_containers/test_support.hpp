@@ -1,5 +1,6 @@
 #pragma once
 
+#include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -11,6 +12,42 @@
 #include "foundation.hpp"
 
 namespace nova::harden {
+
+inline void SaturatingIncU64(uint64_t& value) noexcept {
+    if (value < UINT64_MAX) {
+        ++value;
+    }
+}
+
+inline void SaturatingIncI64(int64_t& value) noexcept {
+    if (value < INT64_MAX) {
+        ++value;
+    }
+}
+
+inline void SaturatingDecI64(int64_t& value) noexcept {
+    if (value > INT64_MIN) {
+        --value;
+    }
+}
+
+inline void SaturatingIncInt(int& value) noexcept {
+    if (value < INT_MAX) {
+        ++value;
+    }
+}
+
+[[nodiscard]] constexpr bool CheckedByteSize(size_t count, size_t elemSize, size_t& outBytes) noexcept {
+    if (elemSize == 0u) {
+        outBytes = 0u;
+        return true;
+    }
+    if (count > SIZE_MAX / elemSize) {
+        return false;
+    }
+    outBytes = count * elemSize;
+    return true;
+}
 
 struct HardenContext {
     uint64_t cases = 0;
@@ -32,49 +69,61 @@ struct HardenContext {
     }
 
     void MixBytes(const void* data, size_t size) noexcept {
-        const unsigned char* bytes = static_cast<const unsigned char*>(data);
-        if (bytes == nullptr) {
+        if (size == 0u || data == nullptr) {
             return;
         }
-        for (size_t i = 0; i < size; ++i) {
+        const unsigned char* bytes = static_cast<const unsigned char*>(data);
+        for (size_t i = 0u; i < size; ++i) {
             suiteHash ^= static_cast<uint64_t>(bytes[i]);
             suiteHash *= kFnvPrime64;
         }
     }
 
     void BeginCase(const char* name) noexcept {
-        currentCase = name;
+        currentCase = (name != nullptr) ? name : "<unnamed>";
         caseChecks = 0;
         caseFailures = 0;
     }
 
     void Check(bool condition, const char* expr, const char* file, int line) noexcept {
-        ++checks;
-        ++caseChecks;
+        SaturatingIncU64(checks);
+        SaturatingIncU64(caseChecks);
         if (!condition) {
-            ++failures;
-            ++caseFailures;
-            if (failures <= 32) {
-                printf("FAIL %s: %s (%s:%d)\n", currentCase, expr, file, line);
+            SaturatingIncU64(failures);
+            SaturatingIncU64(caseFailures);
+            if (failures <= 32u) {
+                printf("FAIL %s: %s (%s:%d)\n",
+                       currentCase != nullptr ? currentCase : "<unnamed>",
+                       expr != nullptr ? expr : "<null-expr>",
+                       file != nullptr ? file : "<unknown-file>",
+                       line);
+                fflush(stdout);
             }
         }
     }
 
     void EndCase() noexcept {
-        ++cases;
-        if (caseFailures != 0) {
-            ++failedCases;
+        SaturatingIncU64(cases);
+        if (caseFailures != 0u) {
+            SaturatingIncU64(failedCases);
         }
         MixU64(caseChecks);
         MixU64(caseFailures);
     }
 };
 
-#define HARDEN_CHECK(ctx, ...) (ctx).Check(static_cast<bool>(__VA_ARGS__), #__VA_ARGS__, __FILE__, __LINE__)
+#define HARDEN_CHECK(ctx, ...)                                                                        \
+    do {                                                                                              \
+        (ctx).Check(static_cast<bool>(__VA_ARGS__), #__VA_ARGS__, __FILE__, __LINE__);                \
+    } while (0)
 
 inline void RunCase(HardenContext& ctx, const char* name, void (*fn)(HardenContext&)) {
     ctx.BeginCase(name);
-    fn(ctx);
+    if (fn == nullptr) {
+        ctx.Check(false, "RunCase(fn != nullptr)", __FILE__, __LINE__);
+    } else {
+        fn(ctx);
+    }
     ctx.EndCase();
 }
 
@@ -99,15 +148,15 @@ public:
     [[nodiscard]] AllocatorContext Context() noexcept { return MakeAllocatorContext(*this); }
 
     [[nodiscard]] void* Allocate(size_t sizeBytes, size_t alignment) noexcept override {
-        ++m_attempts;
-        if (m_failAll || (m_failOnAttempt > 0 && static_cast<int64_t>(m_attempts) == m_failOnAttempt)) {
-            ++m_injectedFailures;
+        SaturatingIncU64(m_attempts);
+        if (m_failAll || (m_hasFailOnAttempt && m_attempts == m_failOnAttempt)) {
+            SaturatingIncU64(m_injectedFailures);
             return nullptr;
         }
         void* ptr = m_heap.Allocate(sizeBytes, alignment);
         if (ptr != nullptr) {
-            if (IsValidAlignment(alignment) && (reinterpret_cast<uintptr_t>(ptr) % alignment) != 0) {
-                ++m_alignmentViolations;
+            if (IsValidAlignment(alignment) && (reinterpret_cast<uintptr_t>(ptr) % alignment) != 0u) {
+                SaturatingIncU64(m_alignmentViolations);
             }
             const uint64_t active = m_heap.ActiveBytes();
             if (active > m_peakBytes) {
@@ -121,12 +170,24 @@ public:
         return m_heap.Deallocate(ptr, sizeBytes, alignment);
     }
 
-    void FailNext() noexcept { m_failOnAttempt = static_cast<int64_t>(m_attempts + 1); }
-    void FailOnAttempt(uint64_t attempt) noexcept { m_failOnAttempt = static_cast<int64_t>(attempt); }
+    void FailNext() noexcept {
+        if (m_attempts == UINT64_MAX) {
+            m_hasFailOnAttempt = false;
+            m_failOnAttempt = 0u;
+            return;
+        }
+        m_hasFailOnAttempt = true;
+        m_failOnAttempt = m_attempts + UINT64_C(1);
+    }
+    void FailOnAttempt(uint64_t attempt) noexcept {
+        m_hasFailOnAttempt = (attempt > 0u);
+        m_failOnAttempt = attempt;
+    }
     void FailAll() noexcept { m_failAll = true; }
     void AllowAll() noexcept {
         m_failAll = false;
-        m_failOnAttempt = -1;
+        m_hasFailOnAttempt = false;
+        m_failOnAttempt = 0u;
     }
 
     [[nodiscard]] uint64_t Attempts() const noexcept { return m_attempts; }
@@ -151,7 +212,8 @@ private:
     uint64_t m_injectedFailures = 0;
     uint64_t m_alignmentViolations = 0;
     uint64_t m_peakBytes = 0;
-    int64_t m_failOnAttempt = -1;
+    uint64_t m_failOnAttempt = 0;
+    bool m_hasFailOnAttempt = false;
     bool m_failAll = false;
 };
 
@@ -174,34 +236,34 @@ struct MoveOnlyTracked {
     uint64_t tag = 0;
 
     MoveOnlyTracked() noexcept : canary(kLiveCanary), value(0), tag(0) {
-        ++live;
-        ++constructed;
+        SaturatingIncI64(live);
+        SaturatingIncU64(constructed);
     }
     explicit MoveOnlyTracked(int64_t v, uint64_t t = 0) noexcept : canary(kLiveCanary), value(v), tag(t) {
-        ++live;
-        ++constructed;
+        SaturatingIncI64(live);
+        SaturatingIncU64(constructed);
     }
     MoveOnlyTracked(const MoveOnlyTracked&) = delete;
     MoveOnlyTracked& operator=(const MoveOnlyTracked&) = delete;
 
     MoveOnlyTracked(MoveOnlyTracked&& other) noexcept : canary(kLiveCanary), value(other.value), tag(other.tag) {
         if (other.canary != kLiveCanary && other.canary != kMovedCanary) {
-            ++corruptions;
+            SaturatingIncU64(corruptions);
         }
         other.canary = kMovedCanary;
         other.value = -999999;
         other.tag = 0;
-        ++live;
-        ++moveConstructed;
+        SaturatingIncI64(live);
+        SaturatingIncU64(moveConstructed);
     }
 
     MoveOnlyTracked& operator=(MoveOnlyTracked&& other) noexcept {
         if (this != &other) {
             if (canary != kLiveCanary && canary != kMovedCanary) {
-                ++corruptions;
+                SaturatingIncU64(corruptions);
             }
             if (other.canary != kLiveCanary && other.canary != kMovedCanary) {
-                ++corruptions;
+                SaturatingIncU64(corruptions);
             }
             canary = kLiveCanary;
             value = other.value;
@@ -209,18 +271,18 @@ struct MoveOnlyTracked {
             other.canary = kMovedCanary;
             other.value = -999999;
             other.tag = 0;
-            ++moveAssigned;
+            SaturatingIncU64(moveAssigned);
         }
         return *this;
     }
 
     ~MoveOnlyTracked() noexcept {
         if (canary != kLiveCanary && canary != kMovedCanary) {
-            ++corruptions;
+            SaturatingIncU64(corruptions);
         }
         canary = kDeadCanary;
-        --live;
-        ++destroyed;
+        SaturatingDecI64(live);
+        SaturatingIncU64(destroyed);
     }
 
     [[nodiscard]] bool IsAliveValue() const noexcept { return canary == kLiveCanary; }
@@ -247,13 +309,13 @@ struct MoveOnlyPotentiallyThrowing {
     inline static uint64_t moves = 0;
     int64_t value = 0;
 
-    explicit MoveOnlyPotentiallyThrowing(int64_t v) noexcept : value(v) { ++live; }
+    explicit MoveOnlyPotentiallyThrowing(int64_t v) noexcept : value(v) { SaturatingIncI64(live); }
     MoveOnlyPotentiallyThrowing(const MoveOnlyPotentiallyThrowing&) = delete;
     MoveOnlyPotentiallyThrowing& operator=(const MoveOnlyPotentiallyThrowing&) = delete;
     MoveOnlyPotentiallyThrowing(MoveOnlyPotentiallyThrowing&& other) : value(other.value) {
         other.value = -1;
-        ++live;
-        ++moves;
+        SaturatingIncI64(live);
+        SaturatingIncU64(moves);
     }
     MoveOnlyPotentiallyThrowing& operator=(MoveOnlyPotentiallyThrowing&& other) noexcept {
         if (this != &other) {
@@ -262,7 +324,7 @@ struct MoveOnlyPotentiallyThrowing {
         }
         return *this;
     }
-    ~MoveOnlyPotentiallyThrowing() noexcept { --live; }
+    ~MoveOnlyPotentiallyThrowing() noexcept { SaturatingDecI64(live); }
 
     static void Reset() noexcept {
         live = 0;
@@ -280,19 +342,19 @@ struct CopyFallbackOnRelocate {
     inline static uint64_t moves = 0;
     int64_t value = 0;
 
-    explicit CopyFallbackOnRelocate(int64_t v) noexcept : value(v) { ++live; }
+    explicit CopyFallbackOnRelocate(int64_t v) noexcept : value(v) { SaturatingIncI64(live); }
     CopyFallbackOnRelocate(const CopyFallbackOnRelocate& other) : value(other.value) {
-        ++live;
-        ++copies;
+        SaturatingIncI64(live);
+        SaturatingIncU64(copies);
     }
     CopyFallbackOnRelocate(CopyFallbackOnRelocate&& other) : value(other.value) {
         other.value = -1;
-        ++live;
-        ++moves;
+        SaturatingIncI64(live);
+        SaturatingIncU64(moves);
     }
     CopyFallbackOnRelocate& operator=(const CopyFallbackOnRelocate&) = default;
     CopyFallbackOnRelocate& operator=(CopyFallbackOnRelocate&&) noexcept = default;
-    ~CopyFallbackOnRelocate() noexcept { --live; }
+    ~CopyFallbackOnRelocate() noexcept { SaturatingDecI64(live); }
 
     static void Reset() noexcept {
         live = 0;
@@ -310,14 +372,14 @@ struct alignas(64) AlignedMoveOnly64 {
 
     AlignedMoveOnly64() noexcept {
         CheckSelfAlignment();
-        ++live;
+        SaturatingIncI64(live);
     }
     explicit AlignedMoveOnly64(uint64_t seed) noexcept {
         CheckSelfAlignment();
         for (uint64_t i = 0; i < 8; ++i) {
             words[i] = seed + i * 17;
         }
-        ++live;
+        SaturatingIncI64(live);
     }
     AlignedMoveOnly64(const AlignedMoveOnly64&) = delete;
     AlignedMoveOnly64& operator=(const AlignedMoveOnly64&) = delete;
@@ -329,7 +391,7 @@ struct alignas(64) AlignedMoveOnly64 {
             words[i] = other.words[i];
             other.words[i] = 0;
         }
-        ++live;
+        SaturatingIncI64(live);
     }
     AlignedMoveOnly64& operator=(AlignedMoveOnly64&& other) noexcept {
         if (this != &other) {
@@ -344,12 +406,12 @@ struct alignas(64) AlignedMoveOnly64 {
     }
     ~AlignedMoveOnly64() noexcept {
         CheckSelfAlignment();
-        --live;
+        SaturatingDecI64(live);
     }
 
     void CheckSelfAlignment() const noexcept {
-        if ((reinterpret_cast<uintptr_t>(this) % 64u) != 0) {
-            ++misaligns;
+        if ((reinterpret_cast<uintptr_t>(this) % 64u) != 0u) {
+            SaturatingIncU64(misaligns);
         }
     }
 
@@ -378,63 +440,70 @@ struct OwnedHeapValue {
     uint64_t value = 0;
     uint32_t canary = kLiveCanary;
 
-    OwnedHeapValue() noexcept { ++live; }
+    OwnedHeapValue() noexcept { SaturatingIncI64(live); }
 
     OwnedHeapValue(AllocatorContext alloc, uint64_t v, size_t wordCount = 2) noexcept
         : allocator(alloc), value(v), canary(kLiveCanary) {
-        ++live;
-        if (alloc.IsValid() && wordCount > 0) {
-            void* mem = alloc.AllocateRaw(wordCount * sizeof(uint64_t), alignof(uint64_t));
+        SaturatingIncI64(live);
+        size_t byteCount = 0u;
+        if (alloc.IsValid() && wordCount > 0u && CheckedByteSize(wordCount, sizeof(uint64_t), byteCount)) {
+            void* mem = alloc.AllocateRaw(byteCount, alignof(uint64_t));
             if (mem != nullptr) {
                 payload = static_cast<uint64_t*>(mem);
                 words = wordCount;
-                for (size_t i = 0; i < wordCount; ++i) {
+                for (size_t i = 0u; i < wordCount; ++i) {
                     payload[i] = v ^ (i * UINT64_C(0x9E3779B97F4A7C15));
                 }
             }
         }
     }
 
-    OwnedHeapValue(const OwnedHeapValue& other) noexcept : allocator(other.allocator), value(other.value), canary(kLiveCanary) {
+    OwnedHeapValue(const OwnedHeapValue& other) noexcept
+        : allocator(other.allocator), value(other.value), canary(kLiveCanary) {
         if (other.canary != kLiveCanary) {
-            ++corruptions;
+            SaturatingIncU64(corruptions);
         }
-        ++live;
-        if (other.payload != nullptr && other.words > 0 && allocator.IsValid()) {
-            void* mem = allocator.AllocateRaw(other.words * sizeof(uint64_t), alignof(uint64_t));
+        SaturatingIncI64(live);
+        size_t byteCount = 0u;
+        if (other.payload != nullptr && other.words > 0u && allocator.IsValid() &&
+            CheckedByteSize(other.words, sizeof(uint64_t), byteCount)) {
+            void* mem = allocator.AllocateRaw(byteCount, alignof(uint64_t));
             if (mem != nullptr) {
                 payload = static_cast<uint64_t*>(mem);
                 words = other.words;
-                memcpy(payload, other.payload, words * sizeof(uint64_t));
+                memcpy(payload, other.payload, byteCount);
             }
         }
     }
 
     OwnedHeapValue(OwnedHeapValue&& other) noexcept
-        : allocator(other.allocator), payload(other.payload), words(other.words), value(other.value), canary(kLiveCanary) {
+        : allocator(other.allocator), payload(other.payload), words(other.words), value(other.value),
+          canary(kLiveCanary) {
         if (other.canary != kLiveCanary) {
-            ++corruptions;
+            SaturatingIncU64(corruptions);
         }
         other.payload = nullptr;
         other.words = 0;
         other.value = 0;
-        ++live;
+        SaturatingIncI64(live);
     }
 
     OwnedHeapValue& operator=(const OwnedHeapValue& other) noexcept {
         if (this != &other) {
             if (canary != kLiveCanary || other.canary != kLiveCanary) {
-                ++corruptions;
+                SaturatingIncU64(corruptions);
             }
             ReleaseBuffer();
             allocator = other.allocator;
             value = other.value;
-            if (other.payload != nullptr && other.words > 0 && allocator.IsValid()) {
-                void* mem = allocator.AllocateRaw(other.words * sizeof(uint64_t), alignof(uint64_t));
+            size_t byteCount = 0u;
+            if (other.payload != nullptr && other.words > 0u && allocator.IsValid() &&
+                CheckedByteSize(other.words, sizeof(uint64_t), byteCount)) {
+                void* mem = allocator.AllocateRaw(byteCount, alignof(uint64_t));
                 if (mem != nullptr) {
                     payload = static_cast<uint64_t*>(mem);
                     words = other.words;
-                    memcpy(payload, other.payload, words * sizeof(uint64_t));
+                    memcpy(payload, other.payload, byteCount);
                 }
             }
         }
@@ -444,7 +513,7 @@ struct OwnedHeapValue {
     OwnedHeapValue& operator=(OwnedHeapValue&& other) noexcept {
         if (this != &other) {
             if (canary != kLiveCanary || other.canary != kLiveCanary) {
-                ++corruptions;
+                SaturatingIncU64(corruptions);
             }
             ReleaseBuffer();
             allocator = other.allocator;
@@ -460,16 +529,17 @@ struct OwnedHeapValue {
 
     ~OwnedHeapValue() noexcept {
         if (canary != kLiveCanary) {
-            ++corruptions;
+            SaturatingIncU64(corruptions);
         }
         ReleaseBuffer();
         canary = kDeadCanary;
-        --live;
+        SaturatingDecI64(live);
     }
 
     void ReleaseBuffer() noexcept {
-        if (payload != nullptr && allocator.IsValid()) {
-            (void)allocator.DeallocateRaw(payload, words * sizeof(uint64_t), alignof(uint64_t));
+        size_t byteCount = 0u;
+        if (payload != nullptr && allocator.IsValid() && CheckedByteSize(words, sizeof(uint64_t), byteCount)) {
+            (void)allocator.DeallocateRaw(payload, byteCount, alignof(uint64_t));
         }
         payload = nullptr;
         words = 0;
@@ -506,12 +576,12 @@ struct FragilePayload {
 
     int value = 0;
 
-    FragilePayload() noexcept { ++live; }
-    explicit FragilePayload(int v) noexcept : value(v) { ++live; }
-    FragilePayload(const FragilePayload& other) noexcept : value(other.value) { ++live; }
+    FragilePayload() noexcept { SaturatingIncI64(live); }
+    explicit FragilePayload(int v) noexcept : value(v) { SaturatingIncI64(live); }
+    FragilePayload(const FragilePayload& other) noexcept : value(other.value) { SaturatingIncI64(live); }
     FragilePayload(FragilePayload&& other) noexcept : value(other.value) {
         other.value = -1;
-        ++live;
+        SaturatingIncI64(live);
     }
     FragilePayload& operator=(const FragilePayload& other) noexcept {
         value = other.value;
@@ -522,12 +592,13 @@ struct FragilePayload {
         other.value = -1;
         return *this;
     }
-    ~FragilePayload() noexcept { --live; }
+    ~FragilePayload() noexcept { SaturatingDecI64(live); }
 
     static void Reset() noexcept {
         live = 0;
         relocateCalls = 0;
         failAtCall = -1;
+        memset(destroyLog, 0, sizeof(destroyLog));
         destroyLogCount = 0;
     }
 };
@@ -539,7 +610,10 @@ namespace nova {
 template <>
 struct ArrayRelocator<harden::FragilePayload> {
     [[nodiscard]] static bool MoveConstruct(harden::FragilePayload* dest, harden::FragilePayload& src) noexcept {
-        ++harden::FragilePayload::relocateCalls;
+        if (dest == nullptr) {
+            return false;
+        }
+        harden::SaturatingIncInt(harden::FragilePayload::relocateCalls);
         if (harden::FragilePayload::failAtCall > 0 &&
             harden::FragilePayload::relocateCalls == harden::FragilePayload::failAtCall) {
             return false;
@@ -549,7 +623,10 @@ struct ArrayRelocator<harden::FragilePayload> {
     }
 
     [[nodiscard]] static bool CopyConstruct(harden::FragilePayload* dest, const harden::FragilePayload& src) noexcept {
-        ++harden::FragilePayload::relocateCalls;
+        if (dest == nullptr) {
+            return false;
+        }
+        harden::SaturatingIncInt(harden::FragilePayload::relocateCalls);
         if (harden::FragilePayload::failAtCall > 0 &&
             harden::FragilePayload::relocateCalls == harden::FragilePayload::failAtCall) {
             return false;
@@ -559,7 +636,10 @@ struct ArrayRelocator<harden::FragilePayload> {
     }
 
     static void Destroy(harden::FragilePayload* obj) noexcept {
-        if (harden::FragilePayload::destroyLogCount < 64) {
+        if (obj == nullptr) {
+            return;
+        }
+        if (harden::FragilePayload::destroyLogCount >= 0 && harden::FragilePayload::destroyLogCount < 64) {
             harden::FragilePayload::destroyLog[harden::FragilePayload::destroyLogCount++] = obj->value;
         }
         obj->~FragilePayload();
