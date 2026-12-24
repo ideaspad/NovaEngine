@@ -2,6 +2,7 @@
 #include "../metal_compute_draw.hpp"
 #include "../metal_enhancement_policy.hpp"
 #include "../metal_player_contract.hpp"
+#include "ios_host_manifest.hpp"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -504,6 +505,169 @@ void TestMetalPlayerAutoMountAndRecoveryParity() noexcept {
         EXPECT(s.AttemptRecovery(apple7, 7u, {true, true, true}, 500u) ==
                MetalPlayerParityError::RecoveryAttemptsExhausted);
         EXPECT(s.Stage() == MetalMountStage::Failed && !s.CanAcceptInput() && s.CatalogMountCount() == 1u);
+    }
+}
+
+// =============================================================================
+// Wave 6: iOS Host Manifest Preflight Parity wired into Metal Player Auto-Mount
+// =============================================================================
+void TestMetalPlayerIosHostManifestPreflight() noexcept {
+    printf("[IOS HOST MANIFEST] Running workerThreads, ui.defaultTheme/themes.json, and static-only plugin preflight...\n");
+
+    const DeviceProbe apple7 = MakeAppleFamilyReferenceProbe(AppleGpuFamily::Apple7, 17u, 4u);
+    const MetalNvshBundleMetadata validBundle{
+        true, 2u, 3u, kMetalPlayerMinIosEncoded, kMetalPlayerMinMslEncoded, false, true, true, 64u, 4096u,
+    };
+
+    const char* validManifestJson =
+        "{\"runtime\":{\"workerThreads\":\"auto\"},"
+        "\"ui\":{\"defaultTheme\":\"nova-dark\",\"themesJson\":\"ui/themes.json\"},"
+        "\"plugins\":["
+        "  {\"id\":\"nova.audio.builtin\",\"linkage\":\"static\",\"symbol\":\"nova_audio_entry\",\"abiMajor\":1},"
+        "  {\"id\":\"nova.input.builtin\",\"mode\":\"builtin\",\"abiMajor\":1,\"abiMinor\":0}"
+        "]}";
+    const char* validThemesJson =
+        "{\"defaultTheme\":\"default\","
+        "\"themes\":["
+        "  {\"id\":\"default\",\"stylesheet\":\"ui/themes/default.rcss\"},"
+        "  {\"id\":\"nova-dark\",\"stylesheet\":\"ui/themes/nova-dark.rcss\"}"
+        "]}";
+
+    // 1. ClassicBaseline & EnhancedCompute both pass preflight and record validated manifest state.
+    {
+        nova::ios_host::IosHostManifestConfig iosCfg{};
+        const auto parsed = nova::ios_host::ParseIosHostManifestWithThemes(
+            nova::StringView(validManifestJson), nova::StringView(validThemesJson), iosCfg, 2, 6u);
+        EXPECT(parsed.IsOk() && iosCfg.IsOk());
+        EXPECT(iosCfg.workers.effectiveWorkers == 5u && iosCfg.plugins.count == 2u);
+
+        MetalPlayerManifestDesc classic{};
+        classic.manifestSigned = true;
+        classic.buildIdMatches = true;
+        classic.backendIsMetal = true;
+        classic.profile = MetalPresentationProfile::ClassicBaseline;
+        classic.vfxMode = MetalVfxExecutionMode::Auto;
+
+        MetalPlayerMountSession sClassic{};
+        EXPECT(sClassic.MountInitialWithHostManifest(classic, iosCfg, apple7, 1u, {}) == MetalPlayerParityError::Ok);
+        EXPECT(sClassic.Stage() == MetalMountStage::Ready && sClassic.BootNotified());
+        EXPECT(sClassic.IsHostManifestValidated() && sClassic.EffectiveWorkers() == 5u &&
+               sClassic.StaticPluginCount() == 2u && sClassic.IsUiThemeConfigured());
+        EXPECT(!sClassic.IsGpuComputeActive() && sClassic.CatalogMountCount() == 1u);
+
+        MetalPlayerManifestDesc enhanced = classic;
+        enhanced.profile = MetalPresentationProfile::EnhancedCompute;
+        enhanced.allowIndirectDraw = true;
+        enhanced.computeBundle = validBundle;
+
+        MetalPlayerMountSession sEnhanced{};
+        EXPECT(sEnhanced.MountInitialWithHostManifest(enhanced, iosCfg, apple7, 1u, {}) == MetalPlayerParityError::Ok);
+        EXPECT(sEnhanced.Stage() == MetalMountStage::Ready && sEnhanced.IsGpuComputeActive() &&
+               sEnhanced.IsGpuIndirectActive() && sEnhanced.IsHostManifestValidated() &&
+               sEnhanced.EffectiveWorkers() == 5u && sEnhanced.StaticPluginCount() == 2u);
+
+        // Device-lost -> recovery preserves validated manifest state and never remounts catalog.
+        sEnhanced.OnDeviceLost(77u);
+        EXPECT(sEnhanced.AttemptRecovery(apple7, 2u, {}, 77u) == MetalPlayerParityError::Ok);
+        EXPECT(sEnhanced.OnFirstVisibleFrame(2u) == MetalPlayerParityError::Ok);
+        EXPECT(sEnhanced.IsHostManifestValidated() && sEnhanced.EffectiveWorkers() == 5u &&
+               sEnhanced.StaticPluginCount() == 2u && sEnhanced.CatalogMountCount() == 1u);
+
+        // Diagnostic line formatting check.
+        const auto diag = nova::ios_host::BuildIosHostManifestDiagnostics(iosCfg, true, iosCfg.plugins.count);
+        char line[512]{};
+        const size_t n = nova::ios_host::FormatIosHostManifestDiagnosticLine(diag, line, sizeof(line));
+        EXPECT(n > 40u && strstr(line, "pluginPolicy=static_only") != nullptr &&
+               strstr(line, "dynamicPluginRejected=0") != nullptr &&
+               strstr(line, "uiTheme=nova-dark") != nullptr);
+    }
+
+    // 2. Dynamic plugin attempts (.dylib / .so / .dll / linkage=dynamic) MUST fail preflight
+    //    BEFORE device open or catalog mount with HostManifestDynamicPluginUnsupported!
+    {
+        const char* dynCases[] = {
+            "{\"plugins\":[{\"id\":\"a\",\"path\":\"plugins/liba.dylib\"}]}",
+            "{\"plugins\":[{\"id\":\"b\",\"path\":\"plugins/libb.so\"}]}",
+            "{\"plugins\":[{\"id\":\"c\",\"path\":\"plugins/c.dll\"}]}",
+            "{\"plugins\":[{\"id\":\"d\",\"linkage\":\"dynamic\"}]}",
+        };
+        MetalPlayerManifestDesc enhanced{};
+        enhanced.manifestSigned = true;
+        enhanced.buildIdMatches = true;
+        enhanced.backendIsMetal = true;
+        enhanced.profile = MetalPresentationProfile::EnhancedCompute;
+        enhanced.computeBundle = validBundle;
+
+        for (const char* badJson : dynCases) {
+            nova::ios_host::IosHostManifestConfig iosCfg{};
+            const auto res = nova::ios_host::ParseIosHostManifest(nova::StringView(badJson), iosCfg, 2, 6u);
+            EXPECT(res.IsErr() && res.Code() == nova::ErrorCode::UnsupportedPlatform);
+
+            MetalPlayerMountSession s{};
+            EXPECT(s.MountInitialWithHostManifest(enhanced, iosCfg, apple7, 1u, {}) ==
+                   MetalPlayerParityError::HostManifestDynamicPluginUnsupported);
+            EXPECT(s.Stage() == MetalMountStage::Failed && !s.BootNotified() &&
+                   s.CatalogMountCount() == 0u && !s.IsHostManifestValidated());
+        }
+    }
+
+    // 3. Invalid workerThreads, invalid theme/themes.json, invalid static plugin ABI/caps,
+    //    and spoofed unclamped effectiveWorkers are rejected fail-closed; retry succeeds cleanly.
+    {
+        MetalPlayerManifestDesc classic{};
+        classic.manifestSigned = true;
+        classic.buildIdMatches = true;
+        classic.backendIsMetal = true;
+        classic.profile = MetalPresentationProfile::ClassicBaseline;
+
+        // Invalid workerThreads -> HostManifestWorkerPolicyInvalid.
+        nova::ios_host::IosHostManifestConfig badWorker{};
+        EXPECT(nova::ios_host::ParseIosHostManifest(
+                   nova::StringView("{\"runtime\":{\"workerThreads\":12}}"), badWorker, 2, 6u)
+                   .IsErr());
+        MetalPlayerMountSession s{};
+        EXPECT(s.MountInitialWithHostManifest(classic, badWorker, apple7, 1u, {}) ==
+               MetalPlayerParityError::HostManifestWorkerPolicyInvalid);
+        EXPECT(!s.BootNotified() && s.CatalogMountCount() == 0u);
+
+        // Spoofed unclamped effectiveWorkers directly in MetalHostManifestPreflight -> rejected!
+        s.ResetAfterFailedMount();
+        MetalPlayerManifestDesc spoofed = classic;
+        spoofed.hostManifest.enforce = true;
+        spoofed.hostManifest.parsedOk = true;
+        spoofed.hostManifest.workerValid = true;
+        spoofed.hostManifest.requestedWorkerPolicy = 4;
+        spoofed.hostManifest.effectiveWorkers = 4u;
+        spoofed.hostManifest.hardwareConcurrency = 4u; // max allowed is hw-1 = 3!
+        EXPECT(s.MountInitial(spoofed, apple7, 1u, {}) == MetalPlayerParityError::HostManifestWorkerPolicyInvalid);
+
+        // Invalid ui.defaultTheme / themes.json -> HostManifestUiThemeInvalid.
+        s.ResetAfterFailedMount();
+        nova::ios_host::IosHostManifestConfig badTheme{};
+        EXPECT(nova::ios_host::ParseIosHostManifest(
+                   nova::StringView("{\"ui\":{\"defaultTheme\":\"../escape\"}}"), badTheme, 2, 6u)
+                   .IsErr());
+        EXPECT(s.MountInitialWithHostManifest(classic, badTheme, apple7, 1u, {}) ==
+               MetalPlayerParityError::HostManifestUiThemeInvalid);
+
+        // Incompatible static plugin ABI -> HostManifestStaticPluginInvalid.
+        s.ResetAfterFailedMount();
+        nova::ios_host::IosHostManifestConfig badAbi{};
+        EXPECT(nova::ios_host::ParseIosHostManifest(
+                   nova::StringView("{\"plugins\":[{\"id\":\"p1\",\"abiMajor\":2}]}"), badAbi, 2, 6u)
+                   .Code() == nova::ErrorCode::VersionMismatch);
+        EXPECT(s.MountInitialWithHostManifest(classic, badAbi, apple7, 1u, {}) ==
+               MetalPlayerParityError::HostManifestStaticPluginInvalid);
+
+        // Clean recovery retry with valid static-only manifest -> Ok!
+        s.ResetAfterFailedMount();
+        nova::ios_host::IosHostManifestConfig goodCfg{};
+        EXPECT(nova::ios_host::ParseIosHostManifestWithThemes(
+                   nova::StringView(validManifestJson), nova::StringView(validThemesJson), goodCfg, 2, 6u)
+                   .IsOk());
+        EXPECT(s.MountInitialWithHostManifest(classic, goodCfg, apple7, 1u, {}) == MetalPlayerParityError::Ok);
+        EXPECT(s.Stage() == MetalMountStage::Ready && s.BootNotified() && s.IsHostManifestValidated() &&
+               s.CatalogMountCount() == 1u);
     }
 }
 
@@ -1451,6 +1615,7 @@ int main() {
     TestLiveComputeDraw();
     TestMultiNodeVfxComputeAndIndirectArgs();
     TestMetalPlayerAutoMountAndRecoveryParity();
+    TestMetalPlayerIosHostManifestPreflight();
     TestDimension1Normal();
     TestDimension2Boundary();
     TestDimension3Failure();

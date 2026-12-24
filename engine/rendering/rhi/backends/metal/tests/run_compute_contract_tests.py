@@ -85,6 +85,7 @@ def main() -> int:
     repo_root = metal_dir.parents[4]
     rhi_include = repo_root / "engine" / "rendering" / "rhi"
     foundation_include = repo_root / "engine" / "foundation"
+    shells_ios_include = repo_root / "shells" / "ios"
 
     out_dir = args.output
     if out_dir is None:
@@ -148,11 +149,39 @@ def main() -> int:
             return proc.returncode
         print(f"[PASS] Standalone header compile: {header_name} ({elapsed_ms:.1f} ms)")
 
+    # Step 2b: Standalone zero-STL / zero-ObjC++ compile check for shells/ios/ios_host_manifest.hpp.
+    ios_stub_cpp = out_dir / "standalone_ios_host_manifest.cpp"
+    ios_stub_obj = out_dir / "standalone_ios_host_manifest.obj"
+    ios_stub_cpp.write_text(
+        '#include "ios_host_manifest.hpp"\nint StandaloneHeaderOk_ios_host_manifest() noexcept { return 0; }\n',
+        encoding="utf-8",
+    )
+    ios_cmd = [*common_flags, f"/I{shells_ios_include}", "/c", str(ios_stub_cpp), f"/Fo{ios_stub_obj}"]
+    t0 = time.perf_counter()
+    ios_proc = run_msvc_command(ios_cmd, out_dir, msvc_env)
+    ios_elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    steps.append(
+        {
+            "name": "standalone_header:ios_host_manifest.hpp",
+            "returncode": ios_proc.returncode,
+            "elapsed_ms": round(ios_elapsed_ms, 2),
+            "stdout": ios_proc.stdout,
+            "stderr": ios_proc.stderr,
+        }
+    )
+    if ios_proc.returncode != 0:
+        print(
+            f"[FAIL] Standalone compile failed for ios_host_manifest.hpp:\n{ios_proc.stdout}\n{ios_proc.stderr}",
+            file=sys.stderr,
+        )
+        return ios_proc.returncode
+    print(f"[PASS] Standalone header compile: ios_host_manifest.hpp ({ios_elapsed_ms:.1f} ms)")
+
     # Step 3: Build test executable.
     test_src = script_dir / "test_metal_compute_and_enhancements.cpp"
     test_exe = out_dir / "test_metal_compute_and_enhancements.exe"
     test_obj = out_dir / "test_metal_compute_and_enhancements.obj"
-    build_cmd = [*common_flags, str(test_src), f"/Fo{test_obj}", f"/Fe{test_exe}"]
+    build_cmd = [*common_flags, f"/I{shells_ios_include}", str(test_src), f"/Fo{test_obj}", f"/Fe{test_exe}"]
     t0 = time.perf_counter()
     build_proc = run_msvc_command(build_cmd, out_dir, msvc_env)
     build_ms = (time.perf_counter() - t0) * 1000.0
@@ -190,7 +219,8 @@ def main() -> int:
     report = {
         "scope": "HOST_CONTRACT_ONLY",
         "verified_on_windows": [
-            "Standalone C++20 zero-STL compilation (/W4 /WX /EHs-c- /GR-) of metal_contract.hpp, metal_compute_contract.hpp, metal_compute_draw.hpp, metal_enhancement_policy.hpp, and metal_player_contract.hpp",
+            "Standalone C++20 zero-STL compilation (/W4 /WX /EHs-c- /GR-) of metal_contract.hpp, metal_compute_contract.hpp, metal_compute_draw.hpp, metal_enhancement_policy.hpp, metal_player_contract.hpp, and shells/ios/ios_host_manifest.hpp",
+            "Wave 6 iOS host manifest parity (runtime.workerThreads clamping, ui.defaultTheme + ui/themes.json validation, static-only App Store plugin policy rejecting .dylib/.so/.dll fail-closed with UnsupportedPlatform, and Metal Player auto-mount preflight)",
             "Single-node & multi-node VFX compute dispatch, cross-node RAW/WAW hazard rejection, threadgroup memory cap & 16-byte alignment validation (Apple3=16KiB, Apple4+=32KiB, live-queried enforcement)",
             "Direct instanced & single indexed indirect argument buffer validation (20-byte layout, disjoint multi-node slices, compute write coverage, multi-indirect rejection)",
             "Classic Baseline & Enhanced Compute Metal Player auto-mount (Auto/CpuOnly/ForceGpu), mount ordering, and bounded 3-attempt device-lost recovery without catalog remount",

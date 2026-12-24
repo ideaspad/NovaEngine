@@ -18,6 +18,11 @@ namespace nova::rhi::metal {
 inline constexpr u32 kMetalPlayerMinIosEncoded = 0x000F0000u; // iOS 15.0 (ADR-0031)
 inline constexpr u32 kMetalPlayerMinMslEncoded = 0x00020400u; // MSL 2.4 (ADR-0031)
 inline constexpr u32 kMetalPlayerMaxRecoveryAttempts = 3u;
+inline constexpr i32 kMetalHostWorkerPolicyAuto = -1;
+inline constexpr i32 kMetalHostWorkerPolicyInlineZero = 0;
+inline constexpr i32 kMetalHostMaxWorkerThreads = 8;
+inline constexpr u32 kMetalHostMaxStaticPlugins = 16u;
+inline constexpr u32 kMetalHostPluginAbiMajor = 1u;
 
 enum class MetalPresentationProfile : u8 {
     ClassicBaseline = 0u,
@@ -58,6 +63,11 @@ enum class MetalPlayerParityError : u16 {
     RecoveryTickDrift,
     StaleEpochAfterRecovery,
     ClassicPathUnexpectedCompute,
+    HostManifestInvalid,
+    HostManifestWorkerPolicyInvalid,
+    HostManifestUiThemeInvalid,
+    HostManifestDynamicPluginUnsupported,
+    HostManifestStaticPluginInvalid,
 };
 
 [[nodiscard]] inline const char* MetalPlayerParityErrorName(MetalPlayerParityError err) noexcept {
@@ -77,6 +87,11 @@ enum class MetalPlayerParityError : u16 {
         case MetalPlayerParityError::RecoveryTickDrift: return "RecoveryTickDrift";
         case MetalPlayerParityError::StaleEpochAfterRecovery: return "StaleEpochAfterRecovery";
         case MetalPlayerParityError::ClassicPathUnexpectedCompute: return "ClassicPathUnexpectedCompute";
+        case MetalPlayerParityError::HostManifestInvalid: return "HostManifestInvalid";
+        case MetalPlayerParityError::HostManifestWorkerPolicyInvalid: return "HostManifestWorkerPolicyInvalid";
+        case MetalPlayerParityError::HostManifestUiThemeInvalid: return "HostManifestUiThemeInvalid";
+        case MetalPlayerParityError::HostManifestDynamicPluginUnsupported: return "HostManifestDynamicPluginUnsupported";
+        case MetalPlayerParityError::HostManifestStaticPluginInvalid: return "HostManifestStaticPluginInvalid";
     }
     return "Unknown";
 }
@@ -94,6 +109,63 @@ struct MetalNvshBundleMetadata {
     u32 psoStaticThreadgroupMemoryBytes = 0u;
 };
 
+// Decoupled iOS host manifest preflight snapshot (Wave 6: runtime.workerThreads, ui.defaultTheme
+// + ui/themes.json, and iOS static-only plugin policy). Zero dependency on shells/ios headers.
+struct MetalHostManifestPreflight {
+    bool enforce = false;
+    bool parsedOk = false;
+    bool workerValid = false;
+    i32 requestedWorkerPolicy = 2;
+    u32 effectiveWorkers = 0u;
+    u32 hardwareConcurrency = 0u;
+    bool workerClamped = false;
+    bool uiThemeValid = true;
+    bool hasDefaultTheme = false;
+    bool hasThemesJson = false;
+    bool dynamicPluginRejected = false;
+    bool staticPluginsValid = true;
+    u32 staticPluginCount = 0u;
+    u32 staticPluginAbiMajor = kMetalHostPluginAbiMajor;
+};
+
+[[nodiscard]] constexpr MetalPlayerParityError ValidateMetalHostManifestPreflight(
+    const MetalHostManifestPreflight& preflight) noexcept {
+    if (!preflight.enforce) {
+        return MetalPlayerParityError::Ok;
+    }
+    // Fail-closed iOS App Store static-only enforcement takes highest diagnostic precedence.
+    if (preflight.dynamicPluginRejected) {
+        return MetalPlayerParityError::HostManifestDynamicPluginUnsupported;
+    }
+    if (!preflight.workerValid ||
+        preflight.requestedWorkerPolicy < kMetalHostWorkerPolicyAuto ||
+        preflight.requestedWorkerPolicy > kMetalHostMaxWorkerThreads ||
+        preflight.effectiveWorkers > static_cast<u32>(kMetalHostMaxWorkerThreads)) {
+        return MetalPlayerParityError::HostManifestWorkerPolicyInvalid;
+    }
+    if (preflight.hardwareConcurrency > 0u) {
+        const u32 avail = preflight.hardwareConcurrency > 1u ? (preflight.hardwareConcurrency - 1u) : 0u;
+        const u32 maxCap = avail > static_cast<u32>(kMetalHostMaxWorkerThreads)
+                               ? static_cast<u32>(kMetalHostMaxWorkerThreads)
+                               : avail;
+        if (preflight.effectiveWorkers > maxCap) {
+            return MetalPlayerParityError::HostManifestWorkerPolicyInvalid;
+        }
+    }
+    if (!preflight.uiThemeValid) {
+        return MetalPlayerParityError::HostManifestUiThemeInvalid;
+    }
+    if (!preflight.staticPluginsValid ||
+        preflight.staticPluginCount > kMetalHostMaxStaticPlugins ||
+        (preflight.staticPluginCount > 0u && preflight.staticPluginAbiMajor != kMetalHostPluginAbiMajor)) {
+        return MetalPlayerParityError::HostManifestStaticPluginInvalid;
+    }
+    if (!preflight.parsedOk) {
+        return MetalPlayerParityError::HostManifestInvalid;
+    }
+    return MetalPlayerParityError::Ok;
+}
+
 struct MetalPlayerManifestDesc {
     bool manifestSigned = false;
     bool buildIdMatches = false;
@@ -103,6 +175,7 @@ struct MetalPlayerManifestDesc {
     bool allowIndirectDraw = false;
     bool requireIndirectDraw = false;
     MetalNvshBundleMetadata computeBundle{};
+    MetalHostManifestPreflight hostManifest{};
 };
 
 struct MetalPlayerMountCallbacks {
@@ -148,6 +221,19 @@ public:
             return FailMount(MetalPlayerParityError::BackendMismatch);
         }
 
+        // Wave 6 iOS host manifest preflight (workerThreads, ui.defaultTheme/themes.json,
+        // and static-only plugin policy) MUST pass BEFORE opening Metal or registering catalog.
+        const MetalPlayerParityError hostErr = ValidateMetalHostManifestPreflight(manifest.hostManifest);
+        if (hostErr != MetalPlayerParityError::Ok) {
+            return FailMount(hostErr);
+        }
+        if (manifest.hostManifest.enforce) {
+            m_hostManifestValidated = true;
+            m_effectiveWorkers = manifest.hostManifest.effectiveWorkers;
+            m_staticPluginCount = manifest.hostManifest.staticPluginCount;
+            m_uiThemeConfigured = manifest.hostManifest.hasDefaultTheme || manifest.hostManifest.hasThemesJson;
+        }
+
         const MetalPlayerParityError devErr = OpenAndConfigureDevice(probe, initialEpoch);
         if (devErr != MetalPlayerParityError::Ok) {
             return FailMount(devErr);
@@ -179,6 +265,31 @@ public:
         m_canAcceptInput = true;
         m_lastError = MetalPlayerParityError::Ok;
         return MetalPlayerParityError::Ok;
+    }
+
+    // Convenience entry point wiring a parsed `nova::ios_host::IosHostManifestConfig` directly
+    // into initial Metal Player auto-mount preflight without adding an engine -> shell include.
+    template <typename IosHostManifestConfigT>
+    [[nodiscard]] MetalPlayerParityError MountInitialWithHostManifest(
+        const MetalPlayerManifestDesc& baseManifest, const IosHostManifestConfigT& hostConfig,
+        const DeviceProbe& probe, u32 initialEpoch,
+        const MetalPlayerMountCallbacks& callbacks) noexcept {
+        MetalPlayerManifestDesc desc = baseManifest;
+        desc.hostManifest.enforce = true;
+        desc.hostManifest.parsedOk = hostConfig.parsedOk;
+        desc.hostManifest.workerValid = hostConfig.workers.valid;
+        desc.hostManifest.requestedWorkerPolicy = hostConfig.workers.requestedPolicy;
+        desc.hostManifest.effectiveWorkers = hostConfig.workers.effectiveWorkers;
+        desc.hostManifest.hardwareConcurrency = hostConfig.workers.hardwareConcurrency;
+        desc.hostManifest.workerClamped = hostConfig.workers.clampedForPlatform;
+        desc.hostManifest.uiThemeValid = hostConfig.uiTheme.valid;
+        desc.hostManifest.hasDefaultTheme = hostConfig.uiTheme.hasDefaultTheme;
+        desc.hostManifest.hasThemesJson = hostConfig.uiTheme.hasThemesJson;
+        desc.hostManifest.dynamicPluginRejected = hostConfig.plugins.dynamicPluginRejected;
+        desc.hostManifest.staticPluginsValid = hostConfig.plugins.valid;
+        desc.hostManifest.staticPluginCount = hostConfig.plugins.count;
+        desc.hostManifest.staticPluginAbiMajor = hostConfig.plugins.abiMajor;
+        return MountInitial(desc, probe, initialEpoch, callbacks);
     }
 
     // Resets a failed initial mount so a fresh retry can run cleanly.
@@ -286,6 +397,10 @@ public:
     [[nodiscard]] bool IsGpuComputeActive() const noexcept { return m_gpuComputeActive; }
     [[nodiscard]] bool IsGpuIndirectActive() const noexcept { return m_gpuIndirectActive; }
     [[nodiscard]] bool DegradedToCpu() const noexcept { return m_degradedToCpu; }
+    [[nodiscard]] bool IsHostManifestValidated() const noexcept { return m_hostManifestValidated; }
+    [[nodiscard]] u32 EffectiveWorkers() const noexcept { return m_effectiveWorkers; }
+    [[nodiscard]] u32 StaticPluginCount() const noexcept { return m_staticPluginCount; }
+    [[nodiscard]] bool IsUiThemeConfigured() const noexcept { return m_uiThemeConfigured; }
     [[nodiscard]] u32 CatalogMountCount() const noexcept { return m_catalogMountCount; }
     [[nodiscard]] u32 RecoveryAttempts() const noexcept { return m_recoveryAttempts; }
     [[nodiscard]] u32 SuccessfulRecoveries() const noexcept { return m_successfulRecoveries; }
@@ -302,6 +417,10 @@ private:
         m_bootNotified = false;
         m_canAcceptInput = false;
         m_waitingForFirstVisibleFrame = false;
+        m_hostManifestValidated = false;
+        m_effectiveWorkers = 0u;
+        m_staticPluginCount = 0u;
+        m_uiThemeConfigured = false;
         m_recoveryAttempts = 0u;
         m_lastActiveEpoch = 0u;
         m_lostSimTick = 0u;
@@ -315,6 +434,10 @@ private:
         m_gpuIndirectActive = false;
         m_canAcceptInput = false;
         m_bootNotified = false;
+        m_hostManifestValidated = false;
+        m_effectiveWorkers = 0u;
+        m_staticPluginCount = 0u;
+        m_uiThemeConfigured = false;
         m_stage = MetalMountStage::Failed;
         m_lastError = err;
         return err;
@@ -384,6 +507,10 @@ private:
     u32 m_successfulRecoveries = 0u;
     u32 m_lastActiveEpoch = 0u;
     u64 m_lostSimTick = 0u;
+    u32 m_effectiveWorkers = 0u;
+    u32 m_staticPluginCount = 0u;
+    bool m_hostManifestValidated = false;
+    bool m_uiThemeConfigured = false;
     bool m_presentationBound = false;
     bool m_gpuComputeActive = false;
     bool m_gpuIndirectActive = false;
