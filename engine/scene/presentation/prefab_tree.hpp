@@ -23,6 +23,18 @@ inline constexpr uint32_t kNptrNodeKnownFlags = kNptrNodeFlagActive | kNptrNodeF
 inline constexpr uint32_t kNptrComponentFlagEnabled = 1u << 0;
 inline constexpr uint32_t kNptrComponentKnownFlags = kNptrComponentFlagEnabled;
 
+static_assert(kNptrBodyVersion == 1u);
+static_assert(kNptrHeaderBytes == 64u);
+static_assert(kNptrSiteEntryBytes == 16u);
+static_assert(kNptrNodeEntryBytes == 64u);
+static_assert(kNptrComponentEntryBytes == 40u);
+static_assert(kNptrFieldEntryBytes == 24u);
+static_assert(kNptrRefEntryBytes == 32u);
+static_assert(kMaxPrefabTreeDepth > 0u && kMaxPrefabTreeDepth <= kMaxPresentationHierarchyDepth);
+static_assert(kMaxPrefabTreeNodes > 0u && kMaxPrefabTreeNodes < kNptrNoParent);
+static_assert(kNptrNodeKnownFlags == (kNptrNodeFlagActive | kNptrNodeFlagVisible));
+static_assert(kNptrComponentKnownFlags == kNptrComponentFlagEnabled);
+
 // Exact deterministic Mix64 v1 UUID derivation per docs/architecture/presentation/components.md.
 [[nodiscard]] EntityUUID DerivePrefabNodeUuid(uint64_t uuidSalt, uint64_t instanceId, AssetGUID rootAssetGuid,
                                               Span<const EntityUUID> siteChain, EntityUUID templateNodeUuid) noexcept;
@@ -51,6 +63,7 @@ struct PrefabTreeNode {
     bool visible = true;
 };
 static_assert(std::is_trivially_copyable_v<PrefabTreeNode>);
+static_assert(std::is_standard_layout_v<PrefabTreeNode>);
 
 struct PrefabTreeComponent {
     uint32_t nodeIndex = 0u;
@@ -63,6 +76,7 @@ struct PrefabTreeComponent {
     uint32_t fieldCount = 0u;
 };
 static_assert(std::is_trivially_copyable_v<PrefabTreeComponent>);
+static_assert(std::is_standard_layout_v<PrefabTreeComponent>);
 
 struct PrefabTreeField {
     FieldId fieldId = kInvalidFieldId;
@@ -76,6 +90,7 @@ struct PrefabTreeField {
     PrefabTreeField& operator=(const PrefabTreeField&) = delete;
 };
 static_assert(std::is_nothrow_move_constructible_v<PrefabTreeField>);
+static_assert(std::is_nothrow_move_assignable_v<PrefabTreeField>);
 
 struct PrefabTreeRef {
     RefTargetDomain targetDomain = RefTargetDomain::Internal;
@@ -84,6 +99,7 @@ struct PrefabTreeRef {
     EntityUUID externalUuid{};
 };
 static_assert(std::is_trivially_copyable_v<PrefabTreeRef>);
+static_assert(std::is_standard_layout_v<PrefabTreeRef>);
 
 // Decoded / expanded immutable PrefabTree (NPTR v1).
 struct PrefabTree {
@@ -107,6 +123,7 @@ struct PrefabTree {
     [[nodiscard]] Result<PrefabTree> Clone(AllocatorContext allocator) const noexcept;
 };
 static_assert(std::is_nothrow_move_constructible_v<PrefabTree>);
+static_assert(std::is_nothrow_move_assignable_v<PrefabTree>);
 
 // NPTR v1 binary codec (and NBL1 envelope wrapper).
 [[nodiscard]] Result<Array<uint8_t>> EncodePrefabTreeNptr(const PrefabTree& tree, AllocatorContext allocator,
@@ -131,6 +148,12 @@ enum class PrefabOverrideAction : uint8_t {
     DeleteSubtree = 7,
     SetComponentEnabled = 8,
 };
+
+[[nodiscard]] constexpr bool IsValidPrefabOverrideAction(PrefabOverrideAction action) noexcept {
+    const uint8_t raw = static_cast<uint8_t>(action);
+    return raw >= static_cast<uint8_t>(PrefabOverrideAction::SetField) &&
+           raw <= static_cast<uint8_t>(PrefabOverrideAction::SetComponentEnabled);
+}
 
 struct PrefabSourceRefTarget {
     RefTargetDomain domain = RefTargetDomain::Internal;
@@ -208,6 +231,7 @@ struct PrefabSourceInclude {
     AssetGUID assetGuid = kInvalidAssetGuid;
 };
 static_assert(std::is_trivially_copyable_v<PrefabSourceInclude>);
+static_assert(std::is_standard_layout_v<PrefabSourceInclude>);
 
 struct PrefabTreeOverride {
     PrefabOverrideAction action = PrefabOverrideAction::SetField;
@@ -296,6 +320,7 @@ struct InstantiatedTreeNode {
     EntityUUID instanceUuid{};
 };
 static_assert(std::is_trivially_copyable_v<InstantiatedTreeNode>);
+static_assert(std::is_standard_layout_v<InstantiatedTreeNode>);
 
 struct InstantiatedTreeComponent {
     uint32_t treeComponentIndex = 0u;
@@ -305,6 +330,7 @@ struct InstantiatedTreeComponent {
     ComponentRef ref{};
 };
 static_assert(std::is_trivially_copyable_v<InstantiatedTreeComponent>);
+static_assert(std::is_standard_layout_v<InstantiatedTreeComponent>);
 
 struct PrefabTreeInstance {
     AssetGUID rootAssetGuid = kInvalidAssetGuid;

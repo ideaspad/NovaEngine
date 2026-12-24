@@ -17,12 +17,14 @@ template <typename T>
         }
         nextCap = doubled;
     }
-    return arr.Reserve(nextCap);
+    if (arr.Reserve(nextCap)) {
+        return true;
+    }
+    return nextCap > minNeeded && arr.Reserve(minNeeded);
 }
 
-[[nodiscard]] bool IsValidFieldValueKind(FieldValueKind kind) noexcept {
-    const uint16_t raw = static_cast<uint16_t>(kind);
-    return raw >= 1u && raw <= 7u;
+[[nodiscard]] bool TryIncrementSize(size_t current, size_t& outNext) noexcept {
+    return CheckAddSize(current, 1u, outNext);
 }
 
 } // namespace
@@ -31,31 +33,40 @@ Result<void> ComponentKindDesc::AddRequiredType(TypeGUID depType) noexcept {
     if (!IsValidTypeGuid(depType)) {
         return Fail(ErrorCode::InvalidArgument, "dependency type");
     }
+    if (IsValidTypeGuid(typeGuid) && depType == typeGuid) {
+        return Fail(ErrorCode::CyclicDependency, "self component dependency");
+    }
     for (size_t i = 0; i < requiredTypes.Size(); ++i) {
         if (requiredTypes.Data()[i] == depType) {
             return Fail(ErrorCode::DuplicateKey, "duplicate dependency");
         }
     }
-    if (!GrowArrayChecked(requiredTypes, requiredTypes.Size() + 1u) || !requiredTypes.TryPushBack(depType)) {
+    size_t needed = 0u;
+    if (!TryIncrementSize(requiredTypes.Size(), needed) || !GrowArrayChecked(requiredTypes, needed) ||
+        !requiredTypes.TryPushBack(depType)) {
         return Fail(ErrorCode::OutOfMemory, "required types");
     }
     return {};
 }
 
 Result<void> ComponentKindDesc::AddField(FieldSchema schema) noexcept {
-    if (!IsValidFieldId(schema.id) || !IsValidFieldValueKind(schema.kind)) {
+    if (!schema.IsValid()) {
         return Fail(ErrorCode::InvalidArgument, "field schema");
     }
     if (FindField(schema.id) != nullptr) {
         return Fail(ErrorCode::DuplicateKey, "duplicate field schema");
     }
-    if (!GrowArrayChecked(fields, fields.Size() + 1u) || !fields.TryPushBack(schema)) {
+    size_t needed = 0u;
+    if (!TryIncrementSize(fields.Size(), needed) || !GrowArrayChecked(fields, needed) || !fields.TryPushBack(schema)) {
         return Fail(ErrorCode::OutOfMemory, "field schemas");
     }
     return {};
 }
 
 const FieldSchema* ComponentKindDesc::FindField(FieldId id) const noexcept {
+    if (!IsValidFieldId(id)) {
+        return nullptr;
+    }
     for (size_t i = 0; i < fields.Size(); ++i) {
         if (fields.Data()[i].id == id) {
             return &fields.Data()[i];
@@ -76,7 +87,9 @@ Result<ComponentKindDesc> ComponentKindDesc::Clone(AllocatorContext allocator) c
             return Fail(ErrorCode::OutOfMemory, "clone required types");
         }
         for (size_t i = 0; i < requiredTypes.Size(); ++i) {
-            (void)out.requiredTypes.TryPushBack(requiredTypes.Data()[i]);
+            if (!out.requiredTypes.TryPushBack(requiredTypes.Data()[i])) {
+                return Fail(ErrorCode::OutOfMemory, "clone required types");
+            }
         }
     }
     if (!fields.IsEmpty()) {
@@ -84,10 +97,17 @@ Result<ComponentKindDesc> ComponentKindDesc::Clone(AllocatorContext allocator) c
             return Fail(ErrorCode::OutOfMemory, "clone fields");
         }
         for (size_t i = 0; i < fields.Size(); ++i) {
-            (void)out.fields.TryPushBack(fields.Data()[i]);
+            if (!out.fields.TryPushBack(fields.Data()[i])) {
+                return Fail(ErrorCode::OutOfMemory, "clone fields");
+            }
         }
     }
     return out;
+}
+
+void ComponentRegistry::Reset() noexcept {
+    m_topoOrder.Reset();
+    m_kinds.Reset();
 }
 
 const ComponentKindDesc* ComponentRegistry::Find(TypeGUID type) const noexcept {
@@ -103,6 +123,9 @@ const ComponentKindDesc* ComponentRegistry::Find(TypeGUID type) const noexcept {
 }
 
 uint32_t ComponentRegistry::TopologicalIndex(TypeGUID type) const noexcept {
+    if (!IsValidTypeGuid(type)) {
+        return UINT32_MAX;
+    }
     for (uint32_t i = 0; i < static_cast<uint32_t>(m_topoOrder.Size()); ++i) {
         if (m_topoOrder.Data()[i] == type) {
             return i;
@@ -113,6 +136,9 @@ uint32_t ComponentRegistry::TopologicalIndex(TypeGUID type) const noexcept {
 
 Result<void> ComponentRegistry::RebuildTopologicalOrder() noexcept {
     const size_t n = m_kinds.Size();
+    if (n > UINT32_MAX) {
+        return Fail(ErrorCode::OutOfCapacity, "component registry limit");
+    }
     Array<uint32_t> indegree(m_alloc);
     Array<uint8_t> done(m_alloc);
     Array<TypeGUID> order(m_alloc);
@@ -155,7 +181,9 @@ Result<void> ComponentRegistry::RebuildTopologicalOrder() noexcept {
         }
         done.Data()[best] = 1u;
         const TypeGUID chosen = m_kinds.Data()[best].typeGuid;
-        (void)order.TryPushBack(chosen);
+        if (!order.TryPushBack(chosen)) {
+            return Fail(ErrorCode::OutOfMemory, "topo order");
+        }
         for (size_t i = 0; i < n; ++i) {
             if (done.Data()[i]) {
                 continue;
@@ -175,7 +203,8 @@ Result<void> ComponentRegistry::RebuildTopologicalOrder() noexcept {
 }
 
 Result<void> ComponentRegistry::Register(ComponentKindDesc desc) noexcept {
-    if (!IsValidTypeGuid(desc.typeGuid) || desc.schemaVersion == 0u) {
+    if (!IsValidTypeGuid(desc.typeGuid) || desc.schemaVersion == 0u || !IsValidComponentCardinality(desc.cardinality) ||
+        !IsValidComponentDomain(desc.domain)) {
         return Fail(ErrorCode::InvalidArgument, "component kind");
     }
     if (Find(desc.typeGuid) != nullptr) {
@@ -197,7 +226,7 @@ Result<void> ComponentRegistry::Register(ComponentKindDesc desc) noexcept {
     }
     for (size_t i = 0; i < desc.fields.Size(); ++i) {
         const FieldSchema& f = desc.fields.Data()[i];
-        if (!IsValidFieldId(f.id) || !IsValidFieldValueKind(f.kind)) {
+        if (!f.IsValid()) {
             return Fail(ErrorCode::InvalidArgument, "field schema");
         }
         for (size_t j = 0; j < i; ++j) {
@@ -207,7 +236,9 @@ Result<void> ComponentRegistry::Register(ComponentKindDesc desc) noexcept {
         }
     }
 
-    if (!GrowArrayChecked(m_kinds, m_kinds.Size() + 1u) || !m_kinds.TryPushBack(std::move(desc))) {
+    size_t needed = 0u;
+    if (!TryIncrementSize(m_kinds.Size(), needed) || !GrowArrayChecked(m_kinds, needed) ||
+        !m_kinds.TryPushBack(std::move(desc))) {
         return Fail(ErrorCode::OutOfMemory, "component registry");
     }
     Result<void> topo = RebuildTopologicalOrder();
@@ -223,7 +254,15 @@ ComponentSlotStore::ComponentSlotStore(const EntityRegistry& entities, const Com
     : m_entities(entities), m_registry(registry), m_alloc(allocator),
       m_maxSlotGeneration(maxSlotGeneration ? maxSlotGeneration : 1u), m_tables(allocator) {}
 
+void ComponentSlotStore::Reset() noexcept {
+    m_tables.Reset();
+    ++m_structureVersion;
+}
+
 ComponentSlotStore::TypeTable* ComponentSlotStore::FindTable(TypeGUID type) noexcept {
+    if (!IsValidTypeGuid(type)) {
+        return nullptr;
+    }
     for (size_t i = 0; i < m_tables.Size(); ++i) {
         if (m_tables.Data()[i].type == type) {
             return &m_tables.Data()[i];
@@ -233,6 +272,9 @@ ComponentSlotStore::TypeTable* ComponentSlotStore::FindTable(TypeGUID type) noex
 }
 
 const ComponentSlotStore::TypeTable* ComponentSlotStore::FindTable(TypeGUID type) const noexcept {
+    if (!IsValidTypeGuid(type)) {
+        return nullptr;
+    }
     for (size_t i = 0; i < m_tables.Size(); ++i) {
         if (m_tables.Data()[i].type == type) {
             return &m_tables.Data()[i];
@@ -246,10 +288,14 @@ bool ComponentSlotStore::IsTypeInitialized(TypeGUID type) const noexcept {
 }
 
 Result<void> ComponentSlotStore::ReserveType(TypeGUID type, uint32_t slotCapacity) noexcept {
+    if (!IsValidTypeGuid(type)) {
+        return Fail(ErrorCode::InvalidArgument, "invalid component type");
+    }
     if (!m_registry.IsRegistered(type)) {
         return Fail(ErrorCode::NotFound, "unregistered component type");
     }
-    if (!slotCapacity || !m_entities.Capacity()) {
+    if (!slotCapacity || slotCapacity == kInvalidSlotIndex || !m_entities.Capacity() || m_entities.Key() == 0u ||
+        !m_alloc.IsValid()) {
         return Fail(ErrorCode::InvalidArgument, "slot capacity");
     }
     if (FindTable(type) != nullptr) {
@@ -269,7 +315,9 @@ Result<void> ComponentSlotStore::ReserveType(TypeGUID type, uint32_t slotCapacit
     }
     table.freeHead = 0u;
     table.freeCount = slotCapacity;
-    if (!GrowArrayChecked(m_tables, m_tables.Size() + 1u) || !m_tables.TryPushBack(std::move(table))) {
+    size_t needed = 0u;
+    if (!TryIncrementSize(m_tables.Size(), needed) || !GrowArrayChecked(m_tables, needed) ||
+        !m_tables.TryPushBack(std::move(table))) {
         return Fail(ErrorCode::OutOfMemory, "component tables");
     }
     return {};
@@ -277,18 +325,30 @@ Result<void> ComponentSlotStore::ReserveType(TypeGUID type, uint32_t slotCapacit
 
 Result<ComponentSlotStore::DenseRow*> ComponentSlotStore::ResolveMutable(ComponentRef ref,
                                                                          TypeTable** outTable) noexcept {
+    if (m_entities.Key() == 0u) {
+        return Fail(ErrorCode::InvalidState, "invalid world key");
+    }
+    if (ref.entity.world == 0u) {
+        return Fail(ErrorCode::InvalidHandle, "invalid world key");
+    }
     if (ref.entity.world != m_entities.Key()) {
         return Fail(ErrorCode::CrossContext, "world mismatch");
     }
     if (!m_entities.IsAlive(ref.entity.local)) {
         return Fail(ErrorCode::InvalidHandle, "dead entity");
     }
+    if (!IsValidTypeGuid(ref.type)) {
+        return Fail(ErrorCode::InvalidHandle, "invalid component type");
+    }
     TypeTable* table = FindTable(ref.type);
     if (!table || ref.slot >= table->slots.Size()) {
         return Fail(ErrorCode::InvalidHandle, "component slot range");
     }
+    if (ref.slotGeneration == 0u || ref.slotGeneration > m_maxSlotGeneration) {
+        return Fail(ErrorCode::InvalidHandle, "invalid component slot generation");
+    }
     const SlotEntry& slot = table->slots.Data()[ref.slot];
-    if (!slot.inUse || slot.retired || slot.generation != ref.slotGeneration) {
+    if (!slot.inUse || slot.retired || slot.generation == 0u || slot.generation != ref.slotGeneration) {
         return Fail(ErrorCode::StaleLease, "stale component slot");
     }
     if (slot.owner != ref.entity.local || slot.denseIndex >= table->dense.Size()) {
@@ -302,18 +362,30 @@ Result<ComponentSlotStore::DenseRow*> ComponentSlotStore::ResolveMutable(Compone
 
 Result<const ComponentSlotStore::DenseRow*> ComponentSlotStore::ResolveConst(ComponentRef ref,
                                                                              const TypeTable** outTable) const noexcept {
+    if (m_entities.Key() == 0u) {
+        return Fail(ErrorCode::InvalidState, "invalid world key");
+    }
+    if (ref.entity.world == 0u) {
+        return Fail(ErrorCode::InvalidHandle, "invalid world key");
+    }
     if (ref.entity.world != m_entities.Key()) {
         return Fail(ErrorCode::CrossContext, "world mismatch");
     }
     if (!m_entities.IsAlive(ref.entity.local)) {
         return Fail(ErrorCode::InvalidHandle, "dead entity");
     }
+    if (!IsValidTypeGuid(ref.type)) {
+        return Fail(ErrorCode::InvalidHandle, "invalid component type");
+    }
     const TypeTable* table = FindTable(ref.type);
     if (!table || ref.slot >= table->slots.Size()) {
         return Fail(ErrorCode::InvalidHandle, "component slot range");
     }
+    if (ref.slotGeneration == 0u || ref.slotGeneration > m_maxSlotGeneration) {
+        return Fail(ErrorCode::InvalidHandle, "invalid component slot generation");
+    }
     const SlotEntry& slot = table->slots.Data()[ref.slot];
-    if (!slot.inUse || slot.retired || slot.generation != ref.slotGeneration) {
+    if (!slot.inUse || slot.retired || slot.generation == 0u || slot.generation != ref.slotGeneration) {
         return Fail(ErrorCode::StaleLease, "stale component slot");
     }
     if (slot.owner != ref.entity.local || slot.denseIndex >= table->dense.Size()) {
@@ -328,11 +400,20 @@ Result<const ComponentSlotStore::DenseRow*> ComponentSlotStore::ResolveConst(Com
 Result<ComponentRef> ComponentSlotStore::Add(EntityRef owner, TypeGUID type, ComponentKey localKey, bool enabled,
                                              Span<const ComponentFieldEntry> initialFields,
                                              uint32_t configIndex) noexcept {
+    if (m_entities.Key() == 0u) {
+        return Fail(ErrorCode::InvalidState, "invalid world key");
+    }
+    if (owner.world == 0u) {
+        return Fail(ErrorCode::InvalidHandle, "invalid world key");
+    }
     if (owner.world != m_entities.Key()) {
         return Fail(ErrorCode::CrossContext, "world mismatch");
     }
     if (!m_entities.IsAlive(owner.local)) {
         return Fail(ErrorCode::InvalidHandle, "dead entity");
+    }
+    if (!IsValidTypeGuid(type)) {
+        return Fail(ErrorCode::InvalidArgument, "invalid component type");
     }
     if (!IsValidComponentKey(localKey)) {
         return Fail(ErrorCode::InvalidArgument, "zero component key");
@@ -345,20 +426,30 @@ Result<ComponentRef> ComponentSlotStore::Add(EntityRef owner, TypeGUID type, Com
     if (!table) {
         return Fail(ErrorCode::InvalidState, "component type not reserved");
     }
-    OwnerRow& ownerRow = table->owners.Data()[owner.local.Index()];
-    if (kind->cardinality == ComponentCardinality::Singleton && ownerRow.count > 0u) {
-        return Fail(ErrorCode::AlreadyExists, "singleton component");
+    if (owner.local.Index() >= table->owners.Size()) {
+        return Fail(ErrorCode::InvalidHandle, "entity index out of range");
     }
-    // Check unique localKey within (owner, type).
-    for (uint32_t cur = ownerRow.firstSlot; cur != kInvalidSlotIndex; cur = table->slots.Data()[cur].nextSlot) {
-        const uint32_t denseIdx = table->slots.Data()[cur].denseIndex;
-        if (table->dense.Data()[denseIdx].localKey == localKey) {
-            return Fail(ErrorCode::DuplicateKey, "duplicate component localKey");
+    OwnerRow& ownerRow = table->owners.Data()[owner.local.Index()];
+    const bool sameOwner = (ownerRow.owner == owner.local);
+    const bool hasStaleOwnerSlots = (!sameOwner && ownerRow.count > 0u);
+    if (sameOwner) {
+        if (kind->cardinality == ComponentCardinality::Singleton && ownerRow.count > 0u) {
+            return Fail(ErrorCode::AlreadyExists, "singleton component");
+        }
+        // Check unique localKey within (owner, type).
+        for (uint32_t cur = ownerRow.firstSlot; cur != kInvalidSlotIndex; cur = table->slots.Data()[cur].nextSlot) {
+            const uint32_t denseIdx = table->slots.Data()[cur].denseIndex;
+            if (table->dense.Data()[denseIdx].localKey == localKey) {
+                return Fail(ErrorCode::DuplicateKey, "duplicate component localKey");
+            }
         }
     }
     // Validate initial fields before touching any slot or dense storage.
     for (size_t i = 0; i < initialFields.Size(); ++i) {
         const ComponentFieldEntry& entry = initialFields[i];
+        if (!IsValidFieldId(entry.id)) {
+            return Fail(ErrorCode::InvalidArgument, "invalid field id", static_cast<uint32_t>(i));
+        }
         const FieldSchema* schema = kind->FindField(entry.id);
         if (!schema) {
             return Fail(ErrorCode::NotFound, "unknown field", static_cast<uint32_t>(i));
@@ -372,7 +463,18 @@ Result<ComponentRef> ComponentSlotStore::Add(EntityRef owner, TypeGUID type, Com
             }
         }
     }
-    if (table->freeHead == kInvalidSlotIndex || table->dense.Size() >= table->capacity) {
+
+    uint32_t reclaimableZombieSlots = 0u;
+    if (hasStaleOwnerSlots) {
+        for (uint32_t cur = ownerRow.firstSlot; cur != kInvalidSlotIndex; cur = table->slots.Data()[cur].nextSlot) {
+            const SlotEntry& zombie = table->slots.Data()[cur];
+            if (zombie.inUse && zombie.generation < m_maxSlotGeneration) {
+                ++reclaimableZombieSlots;
+            }
+        }
+    }
+    if ((table->freeCount == 0u && reclaimableZombieSlots == 0u) ||
+        (!hasStaleOwnerSlots && (table->freeHead == kInvalidSlotIndex || table->dense.Size() >= table->capacity))) {
         return Fail(ErrorCode::OutOfCapacity, "component slot capacity");
     }
 
@@ -386,13 +488,33 @@ Result<ComponentRef> ComponentSlotStore::Add(EntityRef owner, TypeGUID type, Com
             if (!cloned) {
                 return cloned.GetError();
             }
-            (void)row.fields.TryPushBack(ComponentFieldEntry(initialFields[i].id, std::move(cloned.Value())));
+            if (!row.fields.TryPushBack(ComponentFieldEntry(initialFields[i].id, std::move(cloned.Value())))) {
+                return Fail(ErrorCode::OutOfMemory, "component fields");
+            }
         }
     }
 
+    // All fallible validations and field allocations succeeded; reclaim dead previous occupant on this index.
+    if (hasStaleOwnerSlots) {
+        while (ownerRow.firstSlot != kInvalidSlotIndex) {
+            const uint32_t zombieSlot = ownerRow.firstSlot;
+            EraseSlotInternal(*table, zombieSlot);
+        }
+    }
+    if (table->freeHead == kInvalidSlotIndex || table->freeCount == 0u || table->dense.Size() >= table->capacity) {
+        return Fail(ErrorCode::OutOfCapacity, "component slot capacity");
+    }
+
     const uint32_t slotIdx = table->freeHead;
+    if (slotIdx >= table->slots.Size()) {
+        return Fail(ErrorCode::InternalError, "corrupt free list");
+    }
     SlotEntry& slot = table->slots.Data()[slotIdx];
-    table->freeHead = slot.freeNext;
+    if (slot.inUse || slot.retired || slot.generation == 0u || slot.generation > m_maxSlotGeneration) {
+        return Fail(ErrorCode::InternalError, "corrupt free slot");
+    }
+    const uint32_t prevFreeNext = slot.freeNext;
+    table->freeHead = prevFreeNext;
     --table->freeCount;
 
     const uint32_t denseIdx = static_cast<uint32_t>(table->dense.Size());
@@ -402,7 +524,16 @@ Result<ComponentRef> ComponentSlotStore::Add(EntityRef owner, TypeGUID type, Com
     row.configIndex = configIndex;
     row.enabled = enabled;
     row.effectiveActive = false;
-    (void)table->dense.TryPushBack(std::move(row));
+    if (!table->dense.TryPushBack(std::move(row))) {
+        slot.freeNext = prevFreeNext;
+        table->freeHead = slotIdx;
+        ++table->freeCount;
+        return Fail(ErrorCode::OutOfCapacity, "component dense capacity");
+    }
+
+    if (!sameOwner) {
+        ownerRow.owner = owner.local;
+    }
 
     slot.owner = owner.local;
     slot.denseIndex = denseIdx;
@@ -425,8 +556,12 @@ Result<ComponentRef> ComponentSlotStore::Add(EntityRef owner, TypeGUID type, Com
 }
 
 void ComponentSlotStore::EraseSlotInternal(TypeTable& table, uint32_t slotIdx) noexcept {
+    if (slotIdx >= table.slots.Size()) {
+        return;
+    }
     SlotEntry& slot = table.slots.Data()[slotIdx];
-    if (!slot.inUse) {
+    if (!slot.inUse || slot.denseIndex >= table.dense.Size() || table.dense.IsEmpty() ||
+        slot.owner.Index() >= table.owners.Size()) {
         return;
     }
     OwnerRow& ownerRow = table.owners.Data()[slot.owner.Index()];
@@ -440,7 +575,9 @@ void ComponentSlotStore::EraseSlotInternal(TypeTable& table, uint32_t slotIdx) n
     } else {
         ownerRow.lastSlot = slot.prevSlot;
     }
-    --ownerRow.count;
+    if (ownerRow.count > 0u) {
+        --ownerRow.count;
+    }
     ++ownerRow.structVersion;
     ++m_structureVersion;
 
@@ -472,14 +609,14 @@ void ComponentSlotStore::EraseSlotInternal(TypeTable& table, uint32_t slotIdx) n
 }
 
 Result<void> ComponentSlotStore::Remove(ComponentRef ref, bool allowNonRemovable) noexcept {
-    const ComponentKindDesc* kind = m_registry.Find(ref.type);
-    if (!kind) {
-        return Fail(ErrorCode::InvalidHandle, "unregistered component type");
-    }
     TypeTable* table = nullptr;
     Result<DenseRow*> resolved = ResolveMutable(ref, &table);
     if (!resolved) {
         return resolved.GetError();
+    }
+    const ComponentKindDesc* kind = m_registry.Find(ref.type);
+    if (!kind) {
+        return Fail(ErrorCode::InvalidHandle, "unregistered component type");
     }
     if (kind->nonRemovable && !allowNonRemovable) {
         return Fail(ErrorCode::InvalidState, "component is non-removable");
@@ -499,9 +636,12 @@ void ComponentSlotStore::RemoveAllForEntity(EntityHandle entity) noexcept {
             continue;
         }
         OwnerRow& row = table.owners.Data()[idx];
+        if (row.owner != entity) {
+            continue;
+        }
         while (row.firstSlot != kInvalidSlotIndex) {
             const uint32_t slotIdx = row.firstSlot;
-            if (table.slots.Data()[slotIdx].owner != entity) {
+            if (slotIdx >= table.slots.Size() || table.slots.Data()[slotIdx].owner != entity) {
                 break;
             }
             EraseSlotInternal(table, slotIdx);
@@ -530,20 +670,32 @@ bool ComponentSlotStore::IsAlive(ComponentRef ref) const noexcept {
 }
 
 Result<ComponentRef> ComponentSlotStore::Find(EntityRef entity, TypeGUID type, ComponentKey localKey) const noexcept {
+    if (m_entities.Key() == 0u) {
+        return Fail(ErrorCode::InvalidState, "invalid world key");
+    }
+    if (entity.world == 0u) {
+        return Fail(ErrorCode::InvalidHandle, "invalid world key");
+    }
     if (entity.world != m_entities.Key()) {
         return Fail(ErrorCode::CrossContext, "world mismatch");
     }
     if (!m_entities.IsAlive(entity.local)) {
         return Fail(ErrorCode::InvalidHandle, "dead entity");
     }
+    if (!IsValidTypeGuid(type)) {
+        return Fail(ErrorCode::InvalidArgument, "invalid component type");
+    }
     const TypeTable* table = FindTable(type);
-    if (!table) {
+    if (!table || entity.local.Index() >= table->owners.Size()) {
         return Fail(ErrorCode::NotFound, "component type");
     }
     const OwnerRow& row = table->owners.Data()[entity.local.Index()];
+    if (row.owner != entity.local || row.count == 0u) {
+        return Fail(ErrorCode::NotFound, "component");
+    }
     for (uint32_t cur = row.firstSlot; cur != kInvalidSlotIndex; cur = table->slots.Data()[cur].nextSlot) {
         const SlotEntry& slot = table->slots.Data()[cur];
-        if (slot.owner != entity.local) {
+        if (!slot.inUse || slot.owner != entity.local || slot.denseIndex >= table->dense.Size()) {
             continue;
         }
         const DenseRow& dense = table->dense.Data()[slot.denseIndex];
@@ -557,17 +709,29 @@ Result<ComponentRef> ComponentSlotStore::Find(EntityRef entity, TypeGUID type, C
 Result<uint32_t> ComponentSlotStore::List(EntityRef entity, TypeGUID type, Span<ComponentRef> dst,
                                           uint32_t& outRequiredCount) const noexcept {
     outRequiredCount = 0u;
+    if (m_entities.Key() == 0u) {
+        return Fail(ErrorCode::InvalidState, "invalid world key");
+    }
+    if (entity.world == 0u) {
+        return Fail(ErrorCode::InvalidHandle, "invalid world key");
+    }
     if (entity.world != m_entities.Key()) {
         return Fail(ErrorCode::CrossContext, "world mismatch");
     }
     if (!m_entities.IsAlive(entity.local)) {
         return Fail(ErrorCode::InvalidHandle, "dead entity");
     }
+    if (!IsValidTypeGuid(type)) {
+        return Fail(ErrorCode::InvalidArgument, "invalid component type");
+    }
     const TypeTable* table = FindTable(type);
-    if (!table) {
+    if (!table || entity.local.Index() >= table->owners.Size()) {
         return 0u;
     }
     const OwnerRow& row = table->owners.Data()[entity.local.Index()];
+    if (row.owner != entity.local || row.count == 0u) {
+        return 0u;
+    }
     outRequiredCount = row.count;
     if (dst.Size() < row.count) {
         return Fail(ErrorCode::BufferTooSmall, "list buffer too small", row.count);
@@ -575,6 +739,9 @@ Result<uint32_t> ComponentSlotStore::List(EntityRef entity, TypeGUID type, Span<
     uint32_t written = 0u;
     for (uint32_t cur = row.firstSlot; cur != kInvalidSlotIndex; cur = table->slots.Data()[cur].nextSlot) {
         const SlotEntry& slot = table->slots.Data()[cur];
+        if (!slot.inUse || slot.owner != entity.local || written >= dst.Size()) {
+            continue;
+        }
         dst[written++] = ComponentRef{entity, type, cur, slot.generation};
     }
     return written;
@@ -584,6 +751,9 @@ Result<FieldValueView> ComponentSlotStore::ReadField(ComponentRef ref, FieldId f
     Result<const DenseRow*> row = ResolveConst(ref);
     if (!row) {
         return row.GetError();
+    }
+    if (!IsValidFieldId(fieldId)) {
+        return Fail(ErrorCode::InvalidArgument, "invalid field id");
     }
     for (size_t i = 0; i < row.Value()->fields.Size(); ++i) {
         const ComponentFieldEntry& entry = row.Value()->fields.Data()[i];
@@ -599,7 +769,7 @@ Result<void> ComponentSlotStore::ReadBatch(Span<const ComponentRef> refs, Span<c
     if (outErr) {
         *outErr = {};
     }
-    if (refs.Size() != fieldIds.Size()) {
+    if (refs.Size() != fieldIds.Size() || refs.Size() > UINT32_MAX) {
         if (outErr) {
             *outErr = {ErrorCode::InvalidArgument, 0u, "refs/fields length mismatch"};
         }
@@ -630,6 +800,16 @@ Result<void> ComponentSlotStore::ReadBatch(Span<const ComponentRef> refs, Span<c
 
 Result<void> ComponentSlotStore::SetField(ComponentRef ref, FieldId fieldId, FieldValue value,
                                           FieldAccessDomain callerDomain) noexcept {
+    Result<DenseRow*> row = ResolveMutable(ref);
+    if (!row) {
+        return row.GetError();
+    }
+    if (!IsValidFieldAccessDomain(callerDomain)) {
+        return Fail(ErrorCode::InvalidArgument, "invalid field access domain");
+    }
+    if (!IsValidFieldId(fieldId)) {
+        return Fail(ErrorCode::InvalidArgument, "invalid field id");
+    }
     const ComponentKindDesc* kind = m_registry.Find(ref.type);
     if (!kind) {
         return Fail(ErrorCode::InvalidHandle, "unregistered component type");
@@ -644,9 +824,19 @@ Result<void> ComponentSlotStore::SetField(ComponentRef ref, FieldId fieldId, Fie
     if (value.kind != schema->kind || !value.IsValidValue()) {
         return Fail(ErrorCode::IncompatibleContent, "field type or value invalid");
     }
-    Result<DenseRow*> row = ResolveMutable(ref);
-    if (!row) {
-        return row.GetError();
+    if (value.kind == FieldValueKind::Utf8String &&
+        value.stringValue.GetAllocator().instanceId != m_alloc.instanceId) {
+        if (value.stringValue.IsEmpty()) {
+            FieldValue empty(m_alloc);
+            empty.kind = FieldValueKind::Utf8String;
+            value = std::move(empty);
+        } else {
+            Result<FieldValue> cloned = value.Clone(m_alloc);
+            if (!cloned) {
+                return cloned.GetError();
+            }
+            value = std::move(cloned.Value());
+        }
     }
     for (size_t i = 0; i < row.Value()->fields.Size(); ++i) {
         if (row.Value()->fields.Data()[i].id == fieldId) {
@@ -654,7 +844,8 @@ Result<void> ComponentSlotStore::SetField(ComponentRef ref, FieldId fieldId, Fie
             return {};
         }
     }
-    if (!GrowArrayChecked(row.Value()->fields, row.Value()->fields.Size() + 1u) ||
+    size_t needed = 0u;
+    if (!TryIncrementSize(row.Value()->fields.Size(), needed) || !GrowArrayChecked(row.Value()->fields, needed) ||
         !row.Value()->fields.TryPushBack(ComponentFieldEntry(fieldId, std::move(value)))) {
         return Fail(ErrorCode::OutOfMemory, "component field insert");
     }
@@ -710,7 +901,11 @@ Result<void> ComponentSlotStore::ValidateEntityDependencies(EntityHandle entity)
     }
     for (size_t t = 0; t < m_tables.Size(); ++t) {
         const TypeTable& table = m_tables.Data()[t];
-        if (table.owners.Data()[entity.Index()].count == 0u) {
+        if (entity.Index() >= table.owners.Size()) {
+            continue;
+        }
+        const OwnerRow& row = table.owners.Data()[entity.Index()];
+        if (row.owner != entity || row.count == 0u) {
             continue;
         }
         const ComponentKindDesc* kind = m_registry.Find(table.type);
@@ -736,11 +931,12 @@ Result<void> ComponentSlotStore::CloneFields(ComponentRef ref, AllocatorContext 
     if (!row) {
         return row.GetError();
     }
-    outFields.Clear();
     if (row.Value()->fields.IsEmpty()) {
+        outFields.Clear();
         return {};
     }
-    if (!outFields.Reserve(row.Value()->fields.Size())) {
+    Array<ComponentFieldEntry> staged(allocator);
+    if (!staged.Reserve(row.Value()->fields.Size())) {
         return Fail(ErrorCode::OutOfMemory, "clone component fields");
     }
     for (size_t i = 0; i < row.Value()->fields.Size(); ++i) {
@@ -749,8 +945,11 @@ Result<void> ComponentSlotStore::CloneFields(ComponentRef ref, AllocatorContext 
         if (!cloned) {
             return cloned.GetError();
         }
-        (void)outFields.TryPushBack(ComponentFieldEntry(src.id, std::move(cloned.Value())));
+        if (!staged.TryPushBack(ComponentFieldEntry(src.id, std::move(cloned.Value())))) {
+            return Fail(ErrorCode::OutOfMemory, "clone component fields");
+        }
     }
+    outFields = std::move(staged);
     return {};
 }
 
@@ -782,7 +981,8 @@ uint32_t ComponentSlotStore::EntityComponentCount(EntityHandle entity, TypeGUID 
     if (!table || entity.Index() >= table->owners.Size()) {
         return 0u;
     }
-    return table->owners.Data()[entity.Index()].count;
+    const OwnerRow& row = table->owners.Data()[entity.Index()];
+    return row.owner == entity ? row.count : 0u;
 }
 
 uint64_t ComponentSlotStore::OwnerStructureVersion(EntityHandle entity, TypeGUID type) const noexcept {
@@ -793,7 +993,8 @@ uint64_t ComponentSlotStore::OwnerStructureVersion(EntityHandle entity, TypeGUID
     if (!table || entity.Index() >= table->owners.Size()) {
         return 0u;
     }
-    return table->owners.Data()[entity.Index()].structVersion;
+    const OwnerRow& row = table->owners.Data()[entity.Index()];
+    return row.owner == entity ? row.structVersion : 0u;
 }
 
 } // namespace nova::scene

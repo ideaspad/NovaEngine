@@ -27,6 +27,7 @@ struct ComponentKindDesc {
     [[nodiscard]] Result<ComponentKindDesc> Clone(AllocatorContext allocator) const noexcept;
 };
 static_assert(std::is_nothrow_move_constructible_v<ComponentKindDesc>);
+static_assert(std::is_nothrow_move_assignable_v<ComponentKindDesc>);
 
 class ComponentRegistry {
 public:
@@ -38,6 +39,10 @@ public:
     ComponentRegistry& operator=(const ComponentRegistry&) = delete;
 
     [[nodiscard]] Result<void> Register(ComponentKindDesc desc) noexcept;
+    void Reset() noexcept;
+    void Shutdown() noexcept {
+        Reset();
+    }
     [[nodiscard]] const ComponentKindDesc* Find(TypeGUID type) const noexcept;
     [[nodiscard]] bool IsRegistered(TypeGUID type) const noexcept {
         return Find(type) != nullptr;
@@ -72,6 +77,7 @@ struct ComponentRuntimeInfo {
     uint64_t serviceHandle = 0u;
 };
 static_assert(std::is_trivially_copyable_v<ComponentRuntimeInfo>);
+static_assert(std::is_standard_layout_v<ComponentRuntimeInfo>);
 
 // Generation-checked multi-component slot & dense store for a single SceneWorld.
 // Per-type tables are initialized only for component families reserved in this world.
@@ -85,6 +91,10 @@ public:
 
     [[nodiscard]] Result<void> ReserveType(TypeGUID type, uint32_t slotCapacity) noexcept;
     [[nodiscard]] bool IsTypeInitialized(TypeGUID type) const noexcept;
+    void Reset() noexcept;
+    void Shutdown() noexcept {
+        Reset();
+    }
 
     [[nodiscard]] Result<ComponentRef> Add(EntityRef owner, TypeGUID type, ComponentKey localKey, bool enabled = true,
                                            Span<const ComponentFieldEntry> initialFields = {},
@@ -142,6 +152,7 @@ public:
 
 private:
     struct OwnerRow {
+        EntityHandle owner{};
         uint32_t firstSlot = kInvalidSlotIndex;
         uint32_t lastSlot = kInvalidSlotIndex;
         uint32_t count = 0u;

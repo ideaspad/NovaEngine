@@ -11,9 +11,13 @@ struct PoolBucketKey {
     uint64_t contentDigest = 0u;
     uint32_t layoutVersion = kNptrBodyVersion;
 
+    [[nodiscard]] constexpr bool IsValid() const noexcept {
+        return world != 0u && catalogEpoch != 0u && IsValidAssetGuid(assetGuid) && layoutVersion != 0u;
+    }
     constexpr bool operator==(const PoolBucketKey&) const noexcept = default;
 };
 static_assert(std::is_trivially_copyable_v<PoolBucketKey>);
+static_assert(std::is_standard_layout_v<PoolBucketKey>);
 
 enum class PoolSlotState : uint8_t {
     Available = 0,
@@ -23,10 +27,18 @@ enum class PoolSlotState : uint8_t {
     Retired = 4,
 };
 
+[[nodiscard]] constexpr bool IsValidPoolSlotState(PoolSlotState state) noexcept {
+    return static_cast<uint8_t>(state) <= static_cast<uint8_t>(PoolSlotState::Retired);
+}
+
 enum class ReleaseTailPolicy : uint8_t {
     Immediate = 0,
     DetachTail = 1,
 };
+
+[[nodiscard]] constexpr bool IsValidReleaseTailPolicy(ReleaseTailPolicy policy) noexcept {
+    return policy == ReleaseTailPolicy::Immediate || policy == ReleaseTailPolicy::DetachTail;
+}
 
 enum class AsyncTicketState : uint8_t {
     Pending = 0,
@@ -34,6 +46,10 @@ enum class AsyncTicketState : uint8_t {
     Published = 2,
     Failed = 3,
 };
+
+[[nodiscard]] constexpr bool IsValidAsyncTicketState(AsyncTicketState state) noexcept {
+    return static_cast<uint8_t>(state) <= static_cast<uint8_t>(AsyncTicketState::Failed);
+}
 
 struct PoolInstanceRef {
     WorldKey world = 0u;
@@ -49,6 +65,7 @@ struct PoolInstanceRef {
     constexpr bool operator==(const PoolInstanceRef&) const noexcept = default;
 };
 static_assert(std::is_trivially_copyable_v<PoolInstanceRef>);
+static_assert(std::is_standard_layout_v<PoolInstanceRef>);
 
 struct TailLeaseRef {
     WorldKey world = 0u;
@@ -71,6 +88,7 @@ struct TailLeaseRef {
     }
 };
 static_assert(std::is_trivially_copyable_v<TailLeaseRef>);
+static_assert(std::is_standard_layout_v<TailLeaseRef>);
 
 struct AsyncInstantiateTicket {
     uint64_t session = 0u;
@@ -84,12 +102,16 @@ struct AsyncInstantiateTicket {
     bool parentIsRoot = true;
 
     [[nodiscard]] constexpr bool IsValid() const noexcept {
-        return session != 0u && world != 0u && requestId != 0u && bucketIndex != UINT32_MAX &&
-               IsValidAssetGuid(assetGuid);
+        const bool parentOk =
+            parentIsRoot || (parent.world == world && parent.local.IsValid() &&
+                             parent.local.Generation() != 0u && parent.local.TypeTag() != 0u);
+        return session != 0u && world != 0u && requestId != 0u && catalogEpoch != 0u &&
+               bucketIndex != UINT32_MAX && IsValidAssetGuid(assetGuid) && parentOk;
     }
     constexpr bool operator==(const AsyncInstantiateTicket&) const noexcept = default;
 };
 static_assert(std::is_trivially_copyable_v<AsyncInstantiateTicket>);
+static_assert(std::is_standard_layout_v<AsyncInstantiateTicket>);
 
 struct PoolInstanceState {
     double playbackTime = 0.0;
@@ -98,6 +120,7 @@ struct PoolInstanceState {
     uint64_t rngState = 0u;
 };
 static_assert(std::is_trivially_copyable_v<PoolInstanceState>);
+static_assert(std::is_standard_layout_v<PoolInstanceState>);
 
 struct PoolBucketStats {
     uint32_t maxSlots = 0u;
@@ -111,6 +134,7 @@ struct PoolBucketStats {
     uint32_t peakActive = 0u;
 };
 static_assert(std::is_trivially_copyable_v<PoolBucketStats>);
+static_assert(std::is_standard_layout_v<PoolBucketStats>);
 
 // Generation-checked PrefabTree object pool isolated per (WorldKey, catalogEpoch, AssetGUID, contentDigest, layout).
 class PrefabInstancePool {

@@ -24,6 +24,9 @@ inline constexpr uint32_t kDefaultMaxSlotGeneration = 0x00FFFFFFu;
 inline constexpr uint16_t kMaxPresentationHierarchyDepth = 64u;
 inline constexpr TypeGUID kBuiltinTransformTypeGuid = UINT64_C(0x0000000000000001);
 
+static_assert(kDefaultMaxSlotGeneration > 0u && kDefaultMaxSlotGeneration < UINT32_MAX);
+static_assert(kMaxPresentationHierarchyDepth > 0u);
+
 [[nodiscard]] constexpr bool IsValidAssetGuid(AssetGUID guid) noexcept {
     return guid != kInvalidAssetGuid;
 }
@@ -40,6 +43,12 @@ inline constexpr TypeGUID kBuiltinTransformTypeGuid = UINT64_C(0x000000000000000
     return id != kInvalidFieldId;
 }
 
+static_assert(!IsValidAssetGuid(kInvalidAssetGuid));
+static_assert(!IsValidTypeGuid(kInvalidTypeGuid));
+static_assert(IsValidTypeGuid(kBuiltinTransformTypeGuid));
+static_assert(!IsValidComponentKey(kInvalidComponentKey));
+static_assert(!IsValidFieldId(kInvalidFieldId));
+
 struct AssetVariantRef {
     AssetGUID guid = kInvalidAssetGuid;
     uint32_t variant = 0u;
@@ -50,6 +59,7 @@ struct AssetVariantRef {
     constexpr bool operator==(const AssetVariantRef&) const noexcept = default;
 };
 static_assert(std::is_trivially_copyable_v<AssetVariantRef>);
+static_assert(std::is_standard_layout_v<AssetVariantRef>);
 
 struct ColorLinearRGBA {
     float r = 1.0f;
@@ -74,6 +84,9 @@ struct ColorLinearRGBA {
     }
 
     [[nodiscard]] bool ApproxEquals(const ColorLinearRGBA& other, float eps = 1e-5f) const noexcept {
+        if (!isfinite(eps) || eps < 0.0f || !IsFinite() || !other.IsFinite()) {
+            return false;
+        }
         return fabsf(r - other.r) <= eps && fabsf(g - other.g) <= eps && fabsf(b - other.b) <= eps &&
                fabsf(a - other.a) <= eps;
     }
@@ -81,18 +94,32 @@ struct ColorLinearRGBA {
     constexpr bool operator==(const ColorLinearRGBA&) const noexcept = default;
 };
 static_assert(std::is_trivially_copyable_v<ColorLinearRGBA>);
+static_assert(std::is_standard_layout_v<ColorLinearRGBA>);
 static_assert(sizeof(ColorLinearRGBA) == 16);
+static_assert(offsetof(ColorLinearRGBA, r) == 0u);
+static_assert(offsetof(ColorLinearRGBA, g) == 4u);
+static_assert(offsetof(ColorLinearRGBA, b) == 8u);
+static_assert(offsetof(ColorLinearRGBA, a) == 12u);
 
 enum class ComponentCardinality : uint8_t {
     Singleton = 0,
     MultiInstance = 1,
 };
 
+[[nodiscard]] constexpr bool IsValidComponentCardinality(ComponentCardinality cardinality) noexcept {
+    return cardinality == ComponentCardinality::Singleton || cardinality == ComponentCardinality::MultiInstance;
+}
+
 enum class ComponentDomain : uint8_t {
     Gameplay = 0,
     Presentation = 1,
     Shared = 2,
 };
+
+[[nodiscard]] constexpr bool IsValidComponentDomain(ComponentDomain domain) noexcept {
+    return domain == ComponentDomain::Gameplay || domain == ComponentDomain::Presentation ||
+           domain == ComponentDomain::Shared;
+}
 
 // Aligned with docs/architecture/presentation/components.md (NPTR v1 field value kinds 1..7).
 enum class FieldValueKind : uint16_t {
@@ -105,11 +132,28 @@ enum class FieldValueKind : uint16_t {
     RefIndex = 6,
     AssetRef = 7,
 };
+static_assert(static_cast<uint16_t>(FieldValueKind::None) == 0u);
+static_assert(static_cast<uint16_t>(FieldValueKind::Bool) == 1u);
+static_assert(static_cast<uint16_t>(FieldValueKind::Int64) == 2u);
+static_assert(static_cast<uint16_t>(FieldValueKind::Float64) == 3u);
+static_assert(static_cast<uint16_t>(FieldValueKind::Utf8String) == 4u);
+static_assert(static_cast<uint16_t>(FieldValueKind::Float4) == 5u);
+static_assert(static_cast<uint16_t>(FieldValueKind::RefIndex) == 6u);
+static_assert(static_cast<uint16_t>(FieldValueKind::AssetRef) == 7u);
+
+[[nodiscard]] constexpr bool IsValidFieldValueKind(FieldValueKind kind) noexcept {
+    const uint16_t raw = static_cast<uint16_t>(kind);
+    return raw >= static_cast<uint16_t>(FieldValueKind::Bool) && raw <= static_cast<uint16_t>(FieldValueKind::AssetRef);
+}
 
 enum class FieldAccessDomain : uint8_t {
     Authoritative = 0,
     Presentation = 1,
 };
+
+[[nodiscard]] constexpr bool IsValidFieldAccessDomain(FieldAccessDomain domain) noexcept {
+    return domain == FieldAccessDomain::Authoritative || domain == FieldAccessDomain::Presentation;
+}
 
 struct FieldSchema {
     FieldId id = kInvalidFieldId;
@@ -117,8 +161,13 @@ struct FieldSchema {
     FieldAccessDomain writeDomain = FieldAccessDomain::Authoritative;
     bool required = false;
     bool overridable = true;
+
+    [[nodiscard]] constexpr bool IsValid() const noexcept {
+        return IsValidFieldId(id) && IsValidFieldValueKind(kind) && IsValidFieldAccessDomain(writeDomain);
+    }
 };
 static_assert(std::is_trivially_copyable_v<FieldSchema>);
+static_assert(std::is_standard_layout_v<FieldSchema>);
 
 struct ComponentRef {
     EntityRef entity{};
@@ -127,8 +176,9 @@ struct ComponentRef {
     uint32_t slotGeneration = 0u;
 
     [[nodiscard]] constexpr bool IsValid() const noexcept {
-        return entity.world != 0u && entity.local.IsValid() && type != kInvalidTypeGuid &&
-               slot != kInvalidSlotIndex && slotGeneration != 0u;
+        return entity.world != 0u && entity.local.IsValid() && entity.local.Generation() != 0u &&
+               entity.local.TypeTag() != 0u && type != kInvalidTypeGuid && slot != kInvalidSlotIndex &&
+               slotGeneration != 0u;
     }
     constexpr bool operator==(const ComponentRef&) const noexcept = default;
 };
@@ -145,6 +195,10 @@ enum class RefTargetDomain : uint32_t {
     ExternalScene = 1,
 };
 
+[[nodiscard]] constexpr bool IsValidRefTargetDomain(RefTargetDomain domain) noexcept {
+    return domain == RefTargetDomain::Internal || domain == RefTargetDomain::ExternalScene;
+}
+
 struct ResolvedRefValue {
     EntityRef entity{};
     ComponentRef component{};
@@ -152,11 +206,18 @@ struct ResolvedRefValue {
     bool isComponent = false;
 
     [[nodiscard]] constexpr bool IsValid() const noexcept {
-        return isComponent ? component.IsValid() : (entity.world != 0u && entity.local.IsValid());
+        if (isComponent) {
+            return component.IsValid() &&
+                   (entity.world == 0u ||
+                    (entity.world == component.entity.world && entity.local == component.entity.local));
+        }
+        return entity.world != 0u && entity.local.IsValid() && entity.local.Generation() != 0u &&
+               entity.local.TypeTag() != 0u;
     }
     constexpr bool operator==(const ResolvedRefValue&) const noexcept = default;
 };
 static_assert(std::is_trivially_copyable_v<ResolvedRefValue>);
+static_assert(std::is_standard_layout_v<ResolvedRefValue>);
 
 // Zero-allocation read-only view returned by ReadBatch.
 struct FieldValueView {
@@ -257,8 +318,9 @@ struct FieldValue {
         switch (kind) {
         case FieldValueKind::Bool:
         case FieldValueKind::Int64:
-        case FieldValueKind::RefIndex:
             return true;
+        case FieldValueKind::RefIndex:
+            return refIndex != UINT32_MAX || resolvedRef.IsValid();
         case FieldValueKind::Float64:
             return isfinite(floatValue) != 0;
         case FieldValueKind::Utf8String:
@@ -346,6 +408,7 @@ struct ComponentFieldEntry {
     ComponentFieldEntry& operator=(const ComponentFieldEntry&) = delete;
 };
 static_assert(std::is_nothrow_move_constructible_v<ComponentFieldEntry>);
+static_assert(std::is_nothrow_move_assignable_v<ComponentFieldEntry>);
 
 enum class SceneNotificationKind : uint8_t {
     ComponentActivated = 1,
@@ -354,6 +417,12 @@ enum class SceneNotificationKind : uint8_t {
     ComponentRemoved = 4,
     EntityDestroyed = 5,
 };
+
+[[nodiscard]] constexpr bool IsValidSceneNotificationKind(SceneNotificationKind kind) noexcept {
+    const uint8_t raw = static_cast<uint8_t>(kind);
+    return raw >= static_cast<uint8_t>(SceneNotificationKind::ComponentActivated) &&
+           raw <= static_cast<uint8_t>(SceneNotificationKind::EntityDestroyed);
+}
 
 struct SceneNotification {
     uint64_t commitVersion = 0u;
@@ -366,6 +435,7 @@ struct SceneNotification {
     EntityUUID uuid{};
 };
 static_assert(std::is_trivially_copyable_v<SceneNotification>);
+static_assert(std::is_standard_layout_v<SceneNotification>);
 
 struct BatchError {
     ErrorCode code = ErrorCode::Ok;
