@@ -1121,6 +1121,179 @@ bool RunSuiteDagMalformed(TrackedAllocator& alloc, uint64_t& outHash, uint32_t& 
         ++outCases;
     }
 
+    // 2G. Round 6/7 jobs::Compile dependency validation, clean cycle diagnostics, and Plan query/SelectFirstError helpers
+    {
+        // Invalid `after` dependency names (empty, embedded NUL, invalid UTF-8) rejected with InvalidArgument & clean diagnostic.
+        const char nulDep[4] = {'A', '\0', 'B', 'C'};
+        const char badUtf8Dep[3] = {static_cast<char>(0xFF), static_cast<char>(0xFE), 'Z'};
+        const StringView badDeps[3] = {StringView(""), StringView(nulDep, 4), StringView(badUtf8Dep, 3)};
+        for (unsigned d = 0; d < 3; ++d) {
+            const StringView afterArr[1] = {badDeps[d]};
+            const jobs::System syss[2] = {
+                {"Root", 1u, Stage::FixedUpdate, 0u, {}, {}},
+                {"BadDepNode", 2u, Stage::FixedUpdate, 0u, {}, Span<const StringView>(afterArr, 1)},
+            };
+            jobs::Chain diag{};
+            Result<jobs::Plan> res = jobs::Compile(Span<const jobs::System>(syss, 2), diag, false);
+            CHECK(!res && res.Code() == ErrorCode::InvalidArgument && res.GetError().position == 1u,
+                  "2G invalid after dependency rejected with exact node index");
+            CHECK(diag.size == 1u && diag.names[0] == "BadDepNode" && diag.names[1].IsEmpty(),
+                  "2G invalid after diagnostic names consumer only");
+            h.MixU64(0x2600u + d);
+        }
+
+        // Out-of-range Stage rejected with InvalidArgument; cross-stage & cross-barrier rejected with InvalidState.
+        {
+            const jobs::System badStage[1] = {{"BadStageSys", 1u, static_cast<Stage>(7), 0u, {}, {}}};
+            jobs::Chain diag{};
+            Result<jobs::Plan> res = jobs::Compile(Span<const jobs::System>(badStage, 1), diag, false);
+            CHECK(!res && res.Code() == ErrorCode::InvalidArgument && diag.size == 1u &&
+                      diag.names[0] == "BadStageSys",
+                  "2G out-of-range Stage rejected");
+
+            const StringView afterA[1] = {"A"};
+            const jobs::System crossStage[2] = {
+                {"A", 1u, Stage::First, 0u, {}, {}},
+                {"B", 2u, Stage::FixedUpdate, 0u, {}, Span<const StringView>(afterA, 1)},
+            };
+            Result<jobs::Plan> csRes = jobs::Compile(Span<const jobs::System>(crossStage, 2), diag, false);
+            CHECK(!csRes && csRes.Code() == ErrorCode::InvalidState && diag.size == 2u && diag.names[0] == "B" &&
+                      diag.names[1] == "A",
+                  "2G cross-stage dependency rejected with InvalidState");
+
+            const jobs::System crossBarrier[2] = {
+                {"A", 1u, Stage::FixedUpdate, 0u, {}, {}},
+                {"B", 2u, Stage::FixedUpdate, 1u, {}, Span<const StringView>(afterA, 1)},
+            };
+            Result<jobs::Plan> cbRes = jobs::Compile(Span<const jobs::System>(crossBarrier, 2), diag, false);
+            CHECK(!cbRes && cbRes.Code() == ErrorCode::InvalidState && diag.size == 2u && diag.names[0] == "B" &&
+                      diag.names[1] == "A",
+                  "2G cross-barrier dependency rejected with InvalidState");
+        }
+
+        // Cycle trace cleanliness (no stale entries past diag.size) & CPU stableId-deterministic cycle reporting.
+        {
+            const StringView dTail[1] = {"CyA"};
+            const StringView dCyA[1] = {"CyB"};
+            const StringView dCyB[1] = {"CyA"};
+            const jobs::System order1[3] = {
+                {"Tail", 99u, Stage::FixedUpdate, 0u, {}, Span<const StringView>(dTail, 1)},
+                {"CyA", 10u, Stage::FixedUpdate, 0u, {}, Span<const StringView>(dCyA, 1)},
+                {"CyB", 20u, Stage::FixedUpdate, 0u, {}, Span<const StringView>(dCyB, 1)},
+            };
+            const jobs::System order2[3] = {order1[2], order1[0], order1[1]};
+            jobs::Chain diag1{};
+            jobs::Chain diag2{};
+            Result<jobs::Plan> r1 = jobs::Compile(Span<const jobs::System>(order1, 3), diag1, false);
+            Result<jobs::Plan> r2 = jobs::Compile(Span<const jobs::System>(order2, 3), diag2, false);
+            CHECK(!r1 && r1.Code() == ErrorCode::CyclicDependency && !r2 && r2.Code() == ErrorCode::CyclicDependency,
+                  "2G CPU cycle rejected in both registration orders");
+            CHECK(diag1.size == 3u && diag2.size == 3u, "2G CPU cycle diagnostic exact size 3");
+            for (unsigned i = 0; i < diag1.size; ++i) {
+                CHECK(diag1.names[i] == diag2.names[i], "2G CPU cycle diagnostic invariant to registration order");
+            }
+            for (unsigned i = diag1.size; i < diag1.names.Size(); ++i) {
+                CHECK(diag1.names[i].IsEmpty() && diag2.names[i].IsEmpty(),
+                      "2G cycle diagnostic leaves zero stale names past diag.size");
+            }
+        }
+
+        // Plan::DependsOn, OrderPosition, and SelectFirstError (canonicalOrder=false vs true + fail-closed invalid plan/span).
+        {
+            const StringView afterS0[1] = {"S0"};
+            // Node 0 ("S1") depends on Node 1 ("S0"): topological order is [1, 0].
+            const jobs::System syss[2] = {
+                {"S1", 200u, Stage::FixedUpdate, 0u, {}, Span<const StringView>(afterS0, 1)},
+                {"S0", 100u, Stage::FixedUpdate, 0u, {}, {}},
+            };
+            jobs::Chain diag{};
+            Result<jobs::Plan> compiled = jobs::Compile(Span<const jobs::System>(syss, 2), diag, false);
+            CHECK(compiled.IsOk() && compiled.Value().Valid(), "2G Plan compile valid");
+            const jobs::Plan& plan = compiled.Value();
+            CHECK(plan.DependsOn(0u, 1u) && !plan.DependsOn(1u, 0u) && !plan.DependsOn(0u, 0u) &&
+                      !plan.DependsOn(2u, 0u) && !plan.DependsOn(0u, 99u),
+                  "2G Plan::DependsOn exact and bounds-checked");
+            CHECK(plan.OrderPosition(1u) == 0u && plan.OrderPosition(0u) == 1u &&
+                      plan.OrderPosition(2u) == jobs::kMaxNodes && plan.OrderPosition(99u) == jobs::kMaxNodes,
+                  "2G Plan::OrderPosition exact and bounds-checked");
+
+            const Error okErrs[2] = {{}, {}};
+            CHECK(plan.SelectFirstError(Span<const Error>(okErrs, 2), false).IsOk() &&
+                      plan.SelectFirstError(Span<const Error>(okErrs, 2), true).IsOk(),
+                  "2G SelectFirstError all-Ok returns Ok");
+
+            const Error bothErrs[2] = {
+                Error{ErrorCode::IOError, "Test", "node0-err", 0u},
+                Error{ErrorCode::NotFound, "Test", "node1-err", 77u},
+            };
+            // Index order selects node 0 (fills position=0); canonical order selects node 1 (preserves position=77)!
+            const Error firstByIdx = plan.SelectFirstError(Span<const Error>(bothErrs, 2), false);
+            const Error firstByCanon = plan.SelectFirstError(Span<const Error>(bothErrs, 2), true);
+            CHECK(firstByIdx.code == ErrorCode::IOError && firstByIdx.position == 0u,
+                  "2G SelectFirstError index-order picks node 0");
+            CHECK(firstByCanon.code == ErrorCode::NotFound && firstByCanon.position == 77u,
+                  "2G SelectFirstError canonical-order picks topo-first node 1 and preserves non-zero position");
+
+            // Non-zero node index fills position when error.position == 0.
+            const Error node1ZeroPos[2] = {{}, Error{ErrorCode::OutOfCapacity, "Test", "n1", 0u}};
+            const Error filled = plan.SelectFirstError(Span<const Error>(node1ZeroPos, 2), true);
+            CHECK(filled.code == ErrorCode::OutOfCapacity && filled.position == 1u,
+                  "2G SelectFirstError fills node index when error.position == 0");
+
+            // Fail-closed on too-small error span and invalid Plan.
+            const Error shortSpan = plan.SelectFirstError(Span<const Error>(bothErrs, 1), false);
+            CHECK(shortSpan.code == ErrorCode::InvalidArgument, "2G SelectFirstError rejects short span");
+            jobs::Plan invalidPlan{};
+            invalidPlan.count = jobs::kMaxNodes + 1u;
+            const Error invErr = invalidPlan.SelectFirstError(Span<const Error>(bothErrs, 2), false);
+            CHECK(invErr.code == ErrorCode::InvalidState, "2G SelectFirstError fails closed on invalid Plan");
+            h.MixU64(static_cast<uint64_t>(firstByCanon.position) ^ static_cast<uint64_t>(filled.position));
+        }
+
+        // FixedPhase barrier validation: duplicate StructuralCommit -> AlreadyExists; missing prerequisite -> MissingDependency.
+        {
+            class BadBarrierPlugin final : public IPlugin {
+            public:
+                explicit BadBarrierPlugin(bool dupCommit) noexcept : m_dup(dupCommit) {}
+                StringView Name() const override { return "BadBarrier"; }
+                Result<void> Build(PluginContext& ctx) override {
+                    if (m_dup) {
+                        Result<void> r = ctx.RegisterFixedSystem(FixedPhase::StructuralCommit, "SC1",
+                                                                 {[](void*, float) {}, nullptr});
+                        if (!r) {
+                            return r;
+                        }
+                        return ctx.RegisterFixedSystem(FixedPhase::StructuralCommit, "SC2",
+                                                       {[](void*, float) {}, nullptr});
+                    }
+                    // Register Hierarchy without StructuralCommit prerequisite!
+                    return ctx.RegisterFixedSystem(FixedPhase::Hierarchy, "HierNoPre", {[](void*, float) {}, nullptr});
+                }
+
+            private:
+                bool m_dup = false;
+            };
+            const uint64_t allocBefore = alloc.ActiveCount();
+            {
+                Unique<EngineApp> a1 = MakeUnique<EngineApp>(alloc.Context(), EngineConfig{.headless = true});
+                CHECK(static_cast<bool>(a1) && a1->Inject(hs).IsOk(), "2G dup barrier setup");
+                CHECK(a1->AddPlugin(OwnPlugin<BadBarrierPlugin>(alloc, true)).IsOk(), "2G dup barrier plugin");
+                Result<void> r1 = a1->Initialize();
+                CHECK(!r1 && r1.Code() == ErrorCode::AlreadyExists && a1->Stopped() && a1->Effects() == 0,
+                      "2G duplicate StructuralCommit rejected with full unwind");
+
+                Unique<EngineApp> a2 = MakeUnique<EngineApp>(alloc.Context(), EngineConfig{.headless = true});
+                CHECK(static_cast<bool>(a2) && a2->Inject(hs).IsOk(), "2G missing prereq setup");
+                CHECK(a2->AddPlugin(OwnPlugin<BadBarrierPlugin>(alloc, false)).IsOk(), "2G missing prereq plugin");
+                Result<void> r2 = a2->Initialize();
+                CHECK(!r2 && r2.Code() == ErrorCode::MissingDependency && a2->Stopped() && a2->Effects() == 0,
+                      "2G missing FixedPhase prerequisite rejected with full unwind");
+            }
+            CHECK(alloc.ActiveCount() == allocBefore, "2G barrier rejection zero leaks");
+        }
+        ++outCases;
+    }
+
     outHash = h.value;
     return true;
 }
@@ -3244,6 +3417,187 @@ bool RunSuiteFixedStepAccounting(TrackedAllocator& alloc, uint64_t& outHash, uin
             cbApp->Shutdown();
             CHECK(cbApp->Stopped(), "6E post-frame Shutdown completes cleanly");
             h.MixU64(0x6E01u);
+        }
+
+        // 6F. onSeal rejection/commit boundary, tick-clamp extremes, re-entrant Tick/StepFixedTicks guards,
+        //     and standalone inline-fallback ServiceRegistry capacity & lock guards.
+        {
+            struct SealState {
+                EngineApp* app = nullptr;
+                uint64_t rejectAtTick = 0;
+                bool shutdownOnSeal = false;
+                bool postSawAttempt = false;
+                bool sealInCommitBoundary = false;
+                uint32_t sealCalls = 0;
+                uint32_t commitCalls = 0;
+                uint32_t rollbackCalls = 0;
+                uint64_t lastRollbackTick = 999;
+                ErrorCode lastRollbackCode = ErrorCode::Ok;
+                bool reentrantTickBlocked = false;
+                bool reentrantStepBlocked = false;
+                bool testReentrant = false;
+            };
+            class SealPlugin final : public IPlugin {
+            public:
+                explicit SealPlugin(SealState& s) noexcept : m_s(s) {}
+                StringView Name() const override { return "SealBoundary"; }
+                Result<void> Build(PluginContext& ctx) override {
+                    Result<void> r = ctx.RegisterStageSystem(
+                        Stage::PostUpdate, "Seal_Post",
+                        {[](void* p, float) {
+                             auto* s = static_cast<SealState*>(p);
+                             s->postSawAttempt = true;
+                             if (s->testReentrant) {
+                                 s->testReentrant = false;
+                                 Result<void> rt = s->app->Tick(0.010);
+                                 Result<void> rs = s->app->StepFixedTicks(1);
+                                 s->reentrantTickBlocked = (!rt && rt.Code() == ErrorCode::InvalidState);
+                                 s->reentrantStepBlocked = (!rs && rs.Code() == ErrorCode::InvalidState);
+                             }
+                         },
+                         &m_s});
+                    if (!r) {
+                        return r;
+                    }
+                    return ctx.RegisterFixedStepCommit(
+                        {[](void* p, uint64_t) { ++static_cast<SealState*>(p)->commitCalls; }, &m_s},
+                        {[](void* p, uint64_t committed, Stage, Error err) {
+                             auto* s = static_cast<SealState*>(p);
+                             ++s->rollbackCalls;
+                             s->lastRollbackTick = committed;
+                             s->lastRollbackCode = err.code;
+                         },
+                         &m_s},
+                        {[](void* p, uint64_t attemptTick) -> Result<void> {
+                             auto* s = static_cast<SealState*>(p);
+                             ++s->sealCalls;
+                             s->sealInCommitBoundary = s->app->InCommitBoundary();
+                             if (s->shutdownOnSeal) {
+                                 s->app->Shutdown();
+                             }
+                             if (s->rejectAtTick != 0 && attemptTick == s->rejectAtTick) {
+                                 return Error{ErrorCode::VersionMismatch, "SealTest", "seal-refused", 55u};
+                             }
+                             return {};
+                         },
+                         &m_s});
+                }
+
+            private:
+                SealState& m_s;
+            };
+
+            pal::HeadlessHost shost;
+            pal::PlatformHostServices shs = shost.Services();
+            shs.memory = &alloc;
+            Unique<EngineApp> sapp = MakeUnique<EngineApp>(alloc.Context(), cfg);
+            SealState ss{sapp.Get()};
+            CHECK(static_cast<bool>(sapp) && sapp->Inject(shs).IsOk(), "6F seal setup");
+            CHECK(sapp->AddPlugin(OwnPlugin<SealPlugin>(alloc, ss)).IsOk(), "6F seal plugin");
+
+            // Tick & StepFixedTicks while Stopped (before Initialize) fail closed with InvalidState.
+            CHECK(sapp->Tick(0.010).Code() == ErrorCode::InvalidState &&
+                      sapp->StepFixedTicks(1).Code() == ErrorCode::InvalidState,
+                  "6F Tick/StepFixedTicks before Initialize rejected InvalidState");
+
+            CHECK(sapp->Initialize().IsOk(), "6F seal init");
+            const uint64_t tok1 = sapp->Token();
+
+            // Step 2 rejected by onSeal during a 3-step (30ms) Tick: step 1 commits, step 2 rolls back with sealRejected=true,
+            // accumulator retains 20ms, failedRegistration == 0, and Tick(0.0) recovers remaining 2 steps!
+            ss.rejectAtTick = 2;
+            ss.testReentrant = true;
+            const Result<void> sealFail = sapp->Tick(0.030);
+            CHECK(!sealFail && sealFail.Code() == ErrorCode::VersionMismatch && sealFail.GetError().position == 55u,
+                  "6F onSeal refusal propagates exact error");
+            const FrameReport srep = sapp->LastFrameReport();
+            CHECK(srep.sealRejected && srep.hasError && srep.committedSteps == 1 && srep.failedAttemptTick == 2 &&
+                      srep.failedRegistration == 0 && srep.firstError.code == ErrorCode::VersionMismatch,
+                  "6F FrameReport records sealRejected=true, failedRegistration=0, committedSteps=1");
+            CHECK(ss.postSawAttempt && ss.sealInCommitBoundary && ss.sealCalls == 2 && ss.commitCalls == 1 &&
+                      ss.rollbackCalls == 1 && ss.lastRollbackTick == 1 &&
+                      ss.lastRollbackCode == ErrorCode::VersionMismatch,
+                  "6F onSeal ran inside commit boundary after PostUpdate and triggered onRollback");
+            CHECK(ss.reentrantTickBlocked && ss.reentrantStepBlocked,
+                  "6F re-entrant Tick and StepFixedTicks rejected InvalidState without corrupting frame");
+            CHECK(sapp->CurrentTick() == 1 && sapp->CommittedTick() == 1 &&
+                      sapp->PendingBacklogTicks() == 2u * sapp->FixedStepTicks(),
+                  "6F onSeal rejection did not deduct step 2 accumulator time");
+
+            // Clear seal fault and drain remaining 20ms via Tick(0.0).
+            ss.rejectAtTick = 0;
+            CHECK(sapp->Tick(0.0).IsOk() && !sapp->LastFrameReport().sealRejected && sapp->CurrentTick() == 3 &&
+                      sapp->CommittedTick() == 3 && ss.commitCalls == 3 && sapp->PendingBacklogTicks() == 0,
+                  "6F recovery Tick(0.0) commits steps 2 and 3 cleanly");
+
+            // Tick clamp extremes: exact maxFrameDelta (0 drop), 86400.0 (exact tick drop), 86400.5 & 1e100 (overflow drop), -0.0 & -1e300 (0 steps, 0 drop).
+            CHECK(sapp->Tick(-0.0).IsOk() && sapp->Tick(-1e300).IsOk() && sapp->CurrentTick() == 3 &&
+                      sapp->DroppedBacklogSeconds() == 0.0,
+                  "6F negative/zero extreme deltas produce 0 steps and 0 drop");
+            CHECK(sapp->Tick(cfg.maxFrameDelta).IsOk() && sapp->LastFrameReport().clampDroppedTicks == 0,
+                  "6F exact maxFrameDelta has 0 clamp drop");
+            // 86400.0s (kMaxExactDeltaSeconds) clamps via integer ticks (droppedOverflowSeconds == 0).
+            CHECK(sapp->Tick(86400.0).IsOk() && sapp->LastFrameReport().clampDroppedTicks > 0 &&
+                      sapp->LastFrameReport().droppedOverflowSeconds == 0.0,
+                  "6F exact 86400.0s clamps via exact ticks");
+            // 86400.5s (> kMaxExactDeltaSeconds) routes excess to droppedOverflowSeconds.
+            CHECK(sapp->Tick(86400.5).IsOk() && sapp->LastFrameReport().droppedOverflowSeconds > 86399.0 &&
+                      sapp->LastFrameReport().clampDroppedTicks == 0,
+                  "6F >86400s routes excess to droppedOverflowSeconds");
+            // Huge finite 1e100s clamps safely without overflow or NaN.
+            CHECK(sapp->Tick(1e100).IsOk() && isfinite(sapp->DroppedBacklogSeconds()) &&
+                      sapp->LastFrameReport().droppedOverflowSeconds > 1e99,
+                  "6F huge finite 1e100s clamps safely");
+
+            // Deferred Shutdown inside onSeal when onSeal returns Ok: step completes atomically, then Shutdown applies.
+            ss.shutdownOnSeal = true;
+            const uint64_t tickBeforeSealShut = sapp->CurrentTick();
+            const Result<void> sealShutRes = sapp->Tick(0.020);
+            CHECK(!sealShutRes && sealShutRes.Code() == ErrorCode::Canceled && !sapp->Published() &&
+                      sapp->CurrentTick() == tickBeforeSealShut + 1 &&
+                      sapp->CommittedTick() == tickBeforeSealShut + 1,
+                  "6F deferred Shutdown inside onSeal commits step atomically then halts");
+            sapp->Shutdown();
+            CHECK(sapp->Stopped(), "6F Shutdown completes cleanly");
+
+            // Lifecycle reset verification: Initialize clears dropped backlog, ticks, alpha, and advances Token().
+            CHECK(sapp->Initialize().IsOk() && sapp->Token() > tok1 && !sapp->TryEnter(tok1) &&
+                      sapp->CurrentTick() == 0 && sapp->CommittedTick() == 0 && sapp->PendingBacklogTicks() == 0 &&
+                      sapp->DroppedBacklogSeconds() == 0.0 && sapp->InterpolationAlpha() == 0.0f,
+                  "6F Shutdown->Initialize resets all clocks/backlogs and invalidates old Token");
+            sapp->Shutdown();
+            CHECK(sapp->Stopped(), "6F final Shutdown");
+
+            // Standalone ServiceRegistry inline-fallback capacity (8 slots), Erase reuse, and SetAllocator/Release guards.
+            {
+                ServiceRegistry inlineReg;
+                EffectScope inlineScope;
+                ServiceBank inlineBank;
+                CHECK(!inlineReg.HasInjectedAllocator() && inlineReg.Count() == 0, "6F inline registry starts empty");
+                for (unsigned i = 0; i < ServiceRegistry::kInlineFallbackCapacity; ++i) {
+                    CHECK(kServiceOps[i].registerFn(inlineReg, inlineBank, inlineScope, i).IsOk(),
+                          "6F inline register 0..7");
+                }
+                CHECK(inlineReg.Count() == ServiceRegistry::kInlineFallbackCapacity, "6F inline count == 8");
+                CHECK(kServiceOps[8].registerFn(inlineReg, inlineBank, inlineScope, 8).Code() ==
+                          ErrorCode::OutOfCapacity,
+                      "6F 9th inline service rejected OutOfCapacity");
+                // SetAllocator refused while non-empty; Erase frees slot so 9th succeeds.
+                CHECK(!inlineReg.SetAllocator(alloc.Context()), "6F SetAllocator refused while non-empty");
+                CHECK(kServiceOps[0].eraseFn(inlineReg) && inlineReg.Count() == 7, "6F inline Erase frees slot");
+                CHECK(kServiceOps[8].registerFn(inlineReg, inlineBank, inlineScope, 8).IsOk() &&
+                          inlineReg.Count() == 8,
+                      "6F 9th inline service succeeds after Erase");
+                inlineReg.LockForRuntime();
+                CHECK(kServiceOps[1].findAndVerifyFn(inlineReg, 1) == false && !kServiceOps[1].eraseFn(inlineReg),
+                      "6F locked inline registry blocks Find and Erase");
+                inlineReg.UnlockForShutdown();
+                inlineScope.DisposeAll();
+                CHECK(inlineReg.Count() == 0 && inlineReg.SetAllocator(alloc.Context()),
+                      "6F DisposeAll empties inline registry and allows SetAllocator");
+                inlineReg.Release();
+            }
+            h.MixU64(0x6F01u);
         }
 
         app->Shutdown();

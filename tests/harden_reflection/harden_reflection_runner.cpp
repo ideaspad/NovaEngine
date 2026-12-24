@@ -565,6 +565,83 @@ void RunVariantTagSuite(SuiteReport& suite, HeapAllocator& heap) {
             CHECK(suite, heap.ActiveCount() == blkBefore);
         }
     }
+
+    // 1.5 Round 6 Variant hardening: invalid UTF-8 rejection with exact offset, stale StringName rejection,
+    //     same-payload alias assignment & move-assign safety.
+    {
+        // Invalid UTF-8 sequences rejected by TrySetString (preserving prior value) and TryFromString (InvalidEncoding + exact offset).
+        const char badOverlong[2] = {static_cast<char>(0xC0), static_cast<char>(0xAF)};
+        const char badLoneCont[1] = {static_cast<char>(0x80)};
+        const char badTruncated[2] = {static_cast<char>(0xE2), static_cast<char>(0x82)};
+        const char badSurrogate[3] = {static_cast<char>(0xED), static_cast<char>(0xA0), static_cast<char>(0x80)};
+        const char badAboveMax[4] = {static_cast<char>(0xF4), static_cast<char>(0x90), static_cast<char>(0x80),
+                                     static_cast<char>(0x80)};
+        const char badWithPrefix[6] = {'o', 'k', '_', static_cast<char>(0xFF), 'x', 'y'};
+        struct BadUtf8Case {
+            const char* data;
+            size_t len;
+            uint32_t expectedPos;
+        };
+        const BadUtf8Case badUtf8Cases[] = {
+                {badOverlong, sizeof(badOverlong), 0u},
+                {badLoneCont, sizeof(badLoneCont), 0u},
+                {badTruncated, sizeof(badTruncated), 0u},
+                {badSurrogate, sizeof(badSurrogate), 0u},
+                {badAboveMax, sizeof(badAboveMax), 0u},
+                {badWithPrefix, sizeof(badWithPrefix), 3u},
+        };
+        Variant kept;
+        CHECK(suite, kept.TrySetString(alloc, StringView("intact_utf8")));
+        for (size_t i = 0; i < sizeof(badUtf8Cases) / sizeof(badUtf8Cases[0]); ++i) {
+            const StringView badView(badUtf8Cases[i].data, badUtf8Cases[i].len);
+            CHECK(suite, !kept.TrySetString(alloc, badView));
+            CHECK(suite, kept.AsStringView() == StringView("intact_utf8") && kept.StringUseCount() == 1u);
+            const Result<Variant> fromRes = Variant::TryFromString(alloc, badView);
+            CHECK(suite, fromRes.IsErr() && fromRes.Code() == ErrorCode::InvalidEncoding &&
+                                 fromRes.GetError().position == badUtf8Cases[i].expectedPos);
+            MixHashU64(suite.hash, static_cast<uint64_t>(fromRes.Code()) * 37u + fromRes.GetError().position + i);
+        }
+        // TryFromString with invalid allocator returns InvalidArgument; valid multi-byte UTF-8 succeeds.
+        const Result<Variant> badAllocStr = Variant::TryFromString(AllocatorContext{}, StringView("abc"));
+        CHECK(suite, badAllocStr.IsErr() && badAllocStr.Code() == ErrorCode::InvalidArgument);
+        const char validUtf8[10] = {static_cast<char>(0xC3), static_cast<char>(0xA9), static_cast<char>(0xE4),
+                                    static_cast<char>(0xB8), static_cast<char>(0xAD), static_cast<char>(0xF0),
+                                    static_cast<char>(0x9F), static_cast<char>(0x98), static_cast<char>(0x80), '!'};
+        const Result<Variant> goodUtf8 = Variant::TryFromString(alloc, StringView(validUtf8, sizeof(validUtf8)));
+        CHECK(suite, goodUtf8.IsOk() && goodUtf8.Value().Validate().IsOk() &&
+                             goodUtf8.Value().AsStringView() == StringView(validUtf8, sizeof(validUtf8)));
+
+        // Stale StringName (intern table destroyed) rejected with InvalidHandle by Validate, TryGetStringName, TryConvertTo.
+        StringName staleSn;
+        {
+            StringInternTable tempTable(alloc);
+            CHECK(suite, tempTable.TryIntern(StringView("EphemeralSymbol"), staleSn));
+            CHECK(suite, staleSn.IsValid() && staleSn.View().Data() != nullptr);
+        }
+        CHECK(suite, staleSn.IsValid() && staleSn.View().Data() == nullptr);
+        const Variant staleVar = Variant::FromStringName(staleSn);
+        const Result<void> staleVal = staleVar.Validate();
+        CHECK(suite, staleVal.IsErr() && staleVal.Code() == ErrorCode::InvalidHandle);
+        StringName outSn;
+        CHECK(suite, !staleVar.TryGetStringName(outSn) && !outSn.IsValid());
+        Variant convSentinel = Variant::FromInt64(9090);
+        const Result<void> staleConv = staleVar.TryConvertTo(VariantType::String, alloc, convSentinel);
+        int64_t staleCheck = 0;
+        CHECK(suite, staleConv.IsErr() && staleConv.Code() == ErrorCode::InvalidHandle &&
+                             convSentinel.TryGetInt64(staleCheck) && staleCheck == 9090);
+        MixHashU64(suite.hash, static_cast<uint64_t>(staleVal.Code()) ^ UINT64_C(0x57A1E));
+
+        // Same-payload String alias copy-assign, TryCopyFrom, and move-assign safety.
+        Variant a;
+        CHECK(suite, a.TrySetString(alloc, StringView("shared_cow_payload")));
+        Variant b = a;
+        CHECK(suite, a.StringUseCount() == 2u && b.StringUseCount() == 2u);
+        CHECK(suite, b.TryCopyFrom(a).IsOk() && a.StringUseCount() == 2u);
+        b = a;
+        CHECK(suite, a.StringUseCount() == 2u && b.AsStringView() == StringView("shared_cow_payload"));
+        b = std::move(a);
+        CHECK(suite, a.IsNil() && b.StringUseCount() == 1u && b.AsStringView() == StringView("shared_cow_payload"));
+    }
     CHECK(suite, heap.ActiveCount() == activeBefore);
 }
 
@@ -1253,6 +1330,193 @@ void RunEnumAndCallSuite(SuiteReport& suite, HeapAllocator& heap) {
             const Result<Variant> tooManyCall = CallVariantByName(db, actorTypeId, InternOrEmpty(db, "sum16"),
                                                                   &varActor, Span<const Variant>(vArgs17, 17));
             CHECK(suite, tooManyCall.IsErr() && tooManyCall.Code() == ErrorCode::OutOfCapacity);
+
+            // 3.4b Round 6 Call boundaries: CallDirect / ValidateCallTarget, InvokePtrCall payload & alignment & corrupt
+            //      MethodInfo guards, CallVariant(kInvalidMethodId), CallVariantByName invalid/stale StringName, and
+            //      exact Variant::Validate error propagation in InvokeVariantCall.
+            {
+                // CallDirect / ValidateCallTarget guards.
+                const ReflectionEntityRef expectedRef{UINT64_C(0x7001), ReflectionEntityHandle{9u, 3u}};
+                EnumTestActor directActor{};
+                auto directFn = +[](void* inst, int64_t delta) -> int64_t {
+                    auto* a = static_cast<EnumTestActor*>(inst);
+                    ++a->callCount;
+                    a->arg16Sum += delta;
+                    return a->arg16Sum;
+                };
+                int64_t (*nullFn)(void*, int64_t) = nullptr;
+                CHECK(suite, CallDirect(CallTarget{&directActor, expectedRef}, expectedRef, nullFn, int64_t{5})
+                                     .Code() == ErrorCode::InvalidArgument);
+                CHECK(suite, CallDirect(CallTarget{nullptr, expectedRef}, expectedRef, directFn, int64_t{5})
+                                     .IsErr());
+                CHECK(suite, CallDirect(CallTarget{&directActor, ReflectionEntityRef{0u, expectedRef.handle}},
+                                        expectedRef, directFn, int64_t{5})
+                                     .IsErr());
+                CHECK(suite, CallDirect(CallTarget{&directActor,
+                                                   ReflectionEntityRef{expectedRef.worldKey,
+                                                                       ReflectionEntityHandle{9u, 4u}}},
+                                        expectedRef, directFn, int64_t{5})
+                                     .IsErr());
+                CHECK(suite, directActor.callCount == 0u);
+                const Result<int64_t> okDirect =
+                        CallDirect(CallTarget{&directActor, expectedRef}, expectedRef, directFn, int64_t{42});
+                CHECK(suite, okDirect.IsOk() && okDirect.Value() == 42 && directActor.callCount == 1u);
+
+                // InvokePtrCall: null arg/return data -> InvalidArgument; wrong size/alignment/misaligned pointer -> InvalidAlignment.
+                PtrArgSlot nullDataSlots[kMaxMethodParameters];
+                for (size_t i = 0; i < kMaxMethodParameters; ++i) {
+                    nullDataSlots[i] = ptrSlots16[i];
+                }
+                nullDataSlots[3].data = nullptr;
+                const Result<void> nullArgRes =
+                        InvokePtrCall(*sum16Info, &ptrActor, Span<const PtrArgSlot>(nullDataSlots, 16), retSlot);
+                CHECK(suite, nullArgRes.IsErr() && nullArgRes.Code() == ErrorCode::InvalidArgument &&
+                                     nullArgRes.GetError().position == 3u);
+
+                const PtrReturnSlot nullRetSlot{nullptr, sizeof(int64_t), alignof(int64_t)};
+                const Result<void> nullRetRes =
+                        InvokePtrCall(*sum16Info, &ptrActor, Span<const PtrArgSlot>(ptrSlots16, 16), nullRetSlot);
+                CHECK(suite, nullRetRes.IsErr() && nullRetRes.Code() == ErrorCode::InvalidArgument);
+
+                // Non-power-of-2 alignment and misaligned pointer against requested slot.alignment.
+                PtrArgSlot badAlignSlots[kMaxMethodParameters];
+                for (size_t i = 0; i < kMaxMethodParameters; ++i) {
+                    badAlignSlots[i] = ptrSlots16[i];
+                }
+                badAlignSlots[2].alignment = 3u;
+                CHECK(suite, InvokePtrCall(*sum16Info, &ptrActor, Span<const PtrArgSlot>(badAlignSlots, 16), retSlot)
+                                     .Code() == ErrorCode::InvalidAlignment);
+
+                alignas(16) unsigned char unalignedBuf[32]{};
+                badAlignSlots[2] = PtrArgSlot{unalignedBuf + 1u, sizeof(int64_t), alignof(int64_t), VariantType::Int64};
+                CHECK(suite, InvokePtrCall(*sum16Info, &ptrActor, Span<const PtrArgSlot>(badAlignSlots, 16), retSlot)
+                                     .Code() == ErrorCode::InvalidAlignment);
+                // Pointer aligned to 8 but NOT to requested slot.alignment=16 must also fail InvalidAlignment!
+                badAlignSlots[2] = PtrArgSlot{unalignedBuf + 8u, sizeof(int64_t), 16u, VariantType::Int64};
+                CHECK(suite, InvokePtrCall(*sum16Info, &ptrActor, Span<const PtrArgSlot>(badAlignSlots, 16), retSlot)
+                                     .Code() == ErrorCode::InvalidAlignment);
+                const PtrReturnSlot unalignedRet{unalignedBuf + 8u, sizeof(int64_t), 16u};
+                CHECK(suite, InvokePtrCall(*sum16Info, &ptrActor, Span<const PtrArgSlot>(ptrSlots16, 16), unalignedRet)
+                                     .Code() == ErrorCode::InvalidAlignment);
+
+                // InvokePtrCall ValidatePtrArgPayload guards: invalid/stale StringName, invalid UTF-8 StringView, bad CallableRef.
+                uint32_t payloadCalleeRuns = 0u;
+                auto dummyPtrThunk = +[](void* inst, const void* const*, void*) {
+                    ++(*static_cast<uint32_t*>(inst));
+                };
+
+                auto makeSingleParamPtrMethod = [&](VariantType vt) -> MethodInfo {
+                    MethodInfo m;
+                    m.returnType = VariantType::Nil;
+                    m.ptrCall = dummyPtrThunk;
+                    m.parameters = Array<ParameterInfo>(alloc);
+                    ParameterInfo pi;
+                    pi.variantType = vt;
+                    (void)(m.parameters.Reserve(1) && m.parameters.TryPushBack(pi));
+                    return m;
+                };
+
+                // Stale and invalid StringName via PtrCall.
+                {
+                    MethodInfo mSn = makeSingleParamPtrMethod(VariantType::StringName);
+                    StringName emptySn;
+                    const PtrArgSlot emptySlot{&emptySn, sizeof(StringName), alignof(StringName),
+                                               VariantType::StringName};
+                    CHECK(suite, InvokePtrCall(mSn, &payloadCalleeRuns, Span<const PtrArgSlot>(&emptySlot, 1), {})
+                                         .Code() == ErrorCode::InvalidArgument);
+                    StringName staleSn;
+                    {
+                        StringInternTable tmp(alloc);
+                        CHECK(suite, tmp.TryIntern(StringView("StalePtrSn"), staleSn));
+                    }
+                    const PtrArgSlot staleSlot{&staleSn, sizeof(StringName), alignof(StringName),
+                                               VariantType::StringName};
+                    CHECK(suite, InvokePtrCall(mSn, &payloadCalleeRuns, Span<const PtrArgSlot>(&staleSlot, 1), {})
+                                         .Code() == ErrorCode::InvalidHandle);
+                }
+                // Invalid UTF-8 StringView via PtrCall.
+                {
+                    MethodInfo mStr = makeSingleParamPtrMethod(VariantType::String);
+                    const char badUtf8[2] = {static_cast<char>(0xFF), 'A'};
+                    const StringView badView(badUtf8, 2);
+                    const PtrArgSlot badStrSlot{&badView, sizeof(StringView), alignof(StringView), VariantType::String};
+                    CHECK(suite, InvokePtrCall(mStr, &payloadCalleeRuns, Span<const PtrArgSlot>(&badStrSlot, 1), {})
+                                         .Code() == ErrorCode::InvalidEncoding);
+                }
+                // Invalid CallableRef via PtrCall.
+                {
+                    MethodInfo mCb = makeSingleParamPtrMethod(VariantType::Callable);
+                    const CallableRef badCb{ReflectionEntityRef{0u, ReflectionEntityHandle{0u, 0u}}, 0u, 0u};
+                    const PtrArgSlot badCbSlot{&badCb, sizeof(CallableRef), alignof(CallableRef),
+                                               VariantType::Callable};
+                    CHECK(suite, InvokePtrCall(mCb, &payloadCalleeRuns, Span<const PtrArgSlot>(&badCbSlot, 1), {})
+                                         .Code() == ErrorCode::InvalidArgument);
+                }
+                // Corrupt MethodInfo metadata rejected in both InvokePtrCall and InvokeVariantCall.
+                {
+                    MethodInfo mCorruptRet;
+                    mCorruptRet.returnType = VariantType::Array;
+                    mCorruptRet.ptrCall = dummyPtrThunk;
+                    mCorruptRet.variantCall = &DualEnumCall;
+                    Variant outKeep = Variant::FromInt64(1357);
+                    CHECK(suite, InvokePtrCall(mCorruptRet, &payloadCalleeRuns, {}, {}).Code() ==
+                                         ErrorCode::UnsupportedPlatform);
+                    CHECK(suite, InvokeVariantCall(db, mCorruptRet, &payloadCalleeRuns, {}, outKeep).Code() ==
+                                         ErrorCode::UnsupportedPlatform);
+
+                    mCorruptRet.returnType = static_cast<VariantType>(200);
+                    CHECK(suite, InvokePtrCall(mCorruptRet, &payloadCalleeRuns, {}, {}).Code() ==
+                                         ErrorCode::InvalidState);
+                    CHECK(suite, InvokeVariantCall(db, mCorruptRet, &payloadCalleeRuns, {}, outKeep).Code() ==
+                                         ErrorCode::InvalidState);
+                    int64_t keptVal = 0;
+                    CHECK(suite, outKeep.TryGetInt64(keptVal) && keptVal == 1357);
+                }
+                CHECK(suite, payloadCalleeRuns == 0u);
+
+                // CallVariant with kInvalidMethodId; CallVariantByName with invalid & stale StringName.
+                {
+                    Variant sentinel = Variant::FromInt64(2468);
+                    CHECK(suite, CallVariant(db, actorTypeId, kInvalidMethodId, &state, {}, sentinel).IsErr());
+                    int64_t sv = 0;
+                    CHECK(suite, sentinel.TryGetInt64(sv) && sv == 2468);
+
+                    CHECK(suite, CallVariantByName(db, actorTypeId, StringName(), &state, {}).Code() ==
+                                         ErrorCode::InvalidArgument);
+                    StringName staleMethodName;
+                    {
+                        StringInternTable tmp(alloc);
+                        CHECK(suite, tmp.TryIntern(StringView("apply_modes"), staleMethodName));
+                    }
+                    CHECK(suite, CallVariantByName(db, actorTypeId, staleMethodName, &state, {}).Code() ==
+                                         ErrorCode::InvalidHandle);
+                }
+
+                // InvokeVariantCall propagates exact Variant::Validate error code (UnsupportedPlatform / InvalidHandle).
+                {
+                    Variant reservedArg;
+                    PokeVariantTag(reservedArg, static_cast<uint8_t>(VariantType::Array));
+                    Variant outSent = Variant::FromInt64(3579);
+                    const Result<void> rArr = InvokeVariantCall(db, *dualInfo, &state,
+                                                                Span<const Variant>(&reservedArg, 1), outSent);
+                    reservedArg.SetNil();
+                    int64_t sv = 0;
+                    CHECK(suite, rArr.IsErr() && rArr.Code() == ErrorCode::UnsupportedPlatform &&
+                                         rArr.GetError().position == 0u && outSent.TryGetInt64(sv) && sv == 3579);
+
+                    StringName staleArgSn;
+                    {
+                        StringInternTable tmp(alloc);
+                        CHECK(suite, tmp.TryIntern(StringView("StaleArg"), staleArgSn));
+                    }
+                    const Variant staleArgVar = Variant::FromStringName(staleArgSn);
+                    const Result<void> rStale = InvokeVariantCall(db, *dualInfo, &state,
+                                                                  Span<const Variant>(&staleArgVar, 1), outSent);
+                    CHECK(suite, rStale.IsErr() && rStale.Code() == ErrorCode::InvalidHandle &&
+                                         rStale.GetError().position == 0u && outSent.TryGetInt64(sv) && sv == 3579);
+                }
+                MixHashU64(suite.hash, static_cast<uint64_t>(directActor.arg16Sum));
+            }
         }
     }
     CHECK(suite, heap.ActiveCount() == activeBefore);
@@ -1782,7 +2046,7 @@ void RunShuffledSchemaSuite(SuiteReport& suite, HeapAllocator& heap, uint64_t se
         }
     }
 
-    // 4.5 OOM resilience on ExportApiSchemaJson across failure steps 1..16 (zero leaks).
+        // 4.5 OOM resilience on ExportApiSchemaJson across failure steps 1..16 (zero leaks).
     {
         FaultAllocator fault(heap);
         ClassDB db(fault.Context());
@@ -1800,6 +2064,65 @@ void RunShuffledSchemaSuite(SuiteReport& suite, HeapAllocator& heap, uint64_t se
                 CHECK(suite, Fnv1a64(exp.Value().View()) == baselineHash);
                 break;
             }
+        }
+    }
+
+    // 4.6 Freeze immutability & special JSON escaping / determinism checks (separate DB, canonical schema untouched).
+    {
+        ClassDB frozenDb(alloc);
+        CHECK(suite, BuildRichSchemaDB(frozenDb, alloc, nullptr, 0u, SchemaMutation::None));
+        CHECK(suite, frozenDb.Freeze().IsOk() && frozenDb.IsFrozen());
+
+        EnumInfo extraEnum;
+        extraEnum.enumGuid = UINT64_C(0xBEEF0001);
+        extraEnum.name = InternOrEmpty(frozenDb, "LateEnum");
+        extraEnum.values = Array<EnumValueInfo>(alloc);
+        CHECK(suite, PushEnumVal(extraEnum, frozenDb, "X", 1));
+        CHECK(suite, frozenDb.RegisterEnum(extraEnum).Code() == ErrorCode::InvalidState);
+
+        TypeInfo extraType;
+        extraType.typeGuid = UINT64_C(0xBEEF0002);
+        extraType.name = InternOrEmpty(frozenDb, "LateType");
+        extraType.size = 8;
+        extraType.alignment = 8;
+        extraType.properties = Array<PropertyInfo>(alloc);
+        extraType.methods = Array<MethodInfo>(alloc);
+        extraType.signals = Array<SignalInfo>(alloc);
+        CHECK(suite, frozenDb.RegisterType(extraType).Code() == ErrorCode::InvalidState);
+
+        // Frozen DB schema output remains bit-identical to baseline after rejected post-freeze mutations.
+        const Result<String> postRejectJson = frozenDb.ExportApiSchemaJson();
+        CHECK(suite, postRejectJson.IsOk() && Fnv1a64(postRejectJson.Value().View()) == baselineHash &&
+                             postRejectJson.Value().View() == baselineJson.View());
+
+        // Control-char escaping (\b, \f, \r, \x1f) and multi-byte UTF-8 determinism in ExportApiSchemaJson.
+        ClassDB escDb(alloc);
+        TypeInfo escType;
+        escType.typeGuid = UINT64_C(0x77770001);
+        escType.name = InternOrEmpty(escDb, "EscapeProbe");
+        escType.schemaVersion = 1;
+        escType.size = 32;
+        escType.alignment = 8;
+        escType.properties = Array<PropertyInfo>(alloc);
+        escType.methods = Array<MethodInfo>(alloc);
+        escType.signals = Array<SignalInfo>(alloc);
+        PropertyInfo ep;
+        ep.stableFieldId = 1;
+        ep.name = InternOrEmpty(escDb, "ctrl");
+        ep.variantType = VariantType::String;
+        ep.flags = PropertyFlags::Save;
+        const char ctrlRaw[9] = {'\b', '\f', '\r', '\x1f', static_cast<char>(0xE4), static_cast<char>(0xB8),
+                                 static_cast<char>(0xAD), '"', '\\'};
+        CHECK(suite, ep.defaultValue.TrySetString(alloc, StringView(ctrlRaw, sizeof(ctrlRaw))));
+        CHECK(suite, escType.properties.Reserve(1) && escType.properties.TryPushBack(ep));
+        CHECK(suite, escDb.RegisterType(escType).IsOk() && escDb.Freeze().IsOk());
+        const Result<String> escJson1 = escDb.ExportApiSchemaJson();
+        const Result<String> escJson2 = escDb.ExportApiSchemaJson();
+        CHECK(suite, escJson1.IsOk() && escJson2.IsOk() && escJson1.Value().View() == escJson2.Value().View());
+        if (escJson1.IsOk()) {
+            CHECK(suite, escJson1.Value().View().CheckUtf8().IsValid());
+            CHECK(suite, ContainsSubstring(escJson1.Value().View(), "\\b\\f\\r\\u001f"));
+            MixHashU64(suite.hash, Fnv1a64(escJson1.Value().View()));
         }
     }
 

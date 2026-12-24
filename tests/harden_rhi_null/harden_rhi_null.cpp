@@ -1230,6 +1230,87 @@ void CaseFormat02DescriptorCreationAndBoundaryGuards(SuiteRunner& r) {
     r.RecordAllocator(alloc);
 }
 
+void CaseFormat03ReadbackOverflowAndTierGuards(SuiteRunner& r) {
+    // 1. GetFormatCapabilities rejects out-of-range DeviceTier and unknown Format as Unavailable.
+    {
+        const FormatCapabilities validCap = GetFormatCapabilities(Format::RGBA8Unorm, DeviceTier::Tier1);
+        H_CHECK(r, validCap.status == CapabilityStatus::Supported && validCap.renderAttachment);
+        const FormatCapabilities badTier1 =
+                GetFormatCapabilities(Format::RGBA8Unorm, static_cast<DeviceTier>(4));
+        const FormatCapabilities badTier2 =
+                GetFormatCapabilities(Format::RGBA8Unorm, static_cast<DeviceTier>(255));
+        const FormatCapabilities badFmt =
+                GetFormatCapabilities(static_cast<Format>(255), DeviceTier::Tier1);
+        H_CHECK(r, badTier1.status == CapabilityStatus::Unavailable && !badTier1.sampled &&
+                           !badTier1.renderAttachment);
+        H_CHECK(r, badTier2.status == CapabilityStatus::Unavailable && !badTier2.copySrc);
+        H_CHECK(r, badFmt.status == CapabilityStatus::Unavailable);
+    }
+
+    // 2. ComputeReadbackLayout exact alignment & overflow boundaries (Round 6 fix: pre-aligned values near
+    //    UINT32_MAX / UINT64_MAX succeed without spurious overflow; genuine overflows fail SizeOverflow).
+    {
+        ReadbackLayout layout{};
+
+        // Basic invalid arguments: zero dims, undefined format, zero alignments.
+        H_ERR(r, ComputeReadbackLayout(0, 4, Format::RGBA8Unorm, 256, 256, 0, layout), ErrorCode::InvalidArgument);
+        H_ERR(r, ComputeReadbackLayout(4, 0, Format::RGBA8Unorm, 256, 256, 0, layout), ErrorCode::InvalidArgument);
+        H_ERR(r, ComputeReadbackLayout(4, 4, Format::Undefined, 256, 256, 0, layout), ErrorCode::InvalidArgument);
+        H_ERR(r, ComputeReadbackLayout(4, 4, Format::RGBA8Unorm, 0, 256, 0, layout), ErrorCode::InvalidArgument);
+        H_ERR(r, ComputeReadbackLayout(4, 4, Format::RGBA8Unorm, 256, 0, 0, layout), ErrorCode::InvalidArgument);
+
+        // Non-power-of-two positive alignments use exact modulo rounding (16 -> 18 for align 3; offset 1 -> 6 for align 6).
+        H_CHECK(r, ComputeReadbackLayout(4, 2, Format::RGBA8Unorm, 3, 6, 1, layout).IsOk());
+        H_CHECK(r, layout.tightBytesPerRow == 16u && layout.alignedBytesPerRow == 18u &&
+                           layout.bufferOffset == 6u && layout.alignedTotalBytes == 34u &&
+                           layout.requiredBufferBytes == 40u);
+
+        // Pre-aligned tightRow near UINT32_MAX: 1073741760 * 4 == 4294967040 (exact multiple of 256,
+        // within 255 bytes of UINT32_MAX). Must succeed cleanly!
+        H_CHECK(r, ComputeReadbackLayout(1073741760u, 1u, Format::RGBA8Unorm, 256u, 16u, 0u, layout).IsOk());
+        H_CHECK(r, layout.tightBytesPerRow == 4294967040u && layout.alignedBytesPerRow == 4294967040u &&
+                           layout.alignedTotalBytes == 4294967040u);
+
+        // Adding 1 pixel (4 bytes) forces padding past UINT32_MAX for rowAlignment=256 -> SizeOverflow!
+        H_ERR(r, ComputeReadbackLayout(1073741761u, 1u, Format::RGBA8Unorm, 256u, 16u, 0u, layout),
+              ErrorCode::SizeOverflow);
+        // tightRow itself > UINT32_MAX -> SizeOverflow.
+        H_ERR(r, ComputeReadbackLayout(1073741824u, 1u, Format::RGBA8Unorm, 4u, 4u, 0u, layout),
+              ErrorCode::SizeOverflow);
+
+        // Pre-aligned requestedOffset near UINT64_MAX: (UINT64_MAX - 15) == 0xFFFFFFFFFFFFFFF0 (multiple of 16).
+        // 1x1 R8Unorm needs 1 byte, fits within [0xFFFFFFFFFFFFFFF0, UINT64_MAX].
+        const u64 highAlignedOff = UINT64_MAX - 15u;
+        H_CHECK(r, ComputeReadbackLayout(1u, 1u, Format::R8Unorm, 1u, 16u, highAlignedOff, layout).IsOk());
+        H_CHECK(r, layout.bufferOffset == highAlignedOff && layout.requiredBufferBytes == highAlignedOff + 1u);
+
+        // Unaligned requestedOffset near UINT64_MAX that requires padding past UINT64_MAX -> SizeOverflow!
+        H_ERR(r, ComputeReadbackLayout(1u, 1u, Format::R8Unorm, 1u, 256u, UINT64_MAX - 15u, layout),
+              ErrorCode::SizeOverflow);
+        // Aligned offset fits, but adding alignedTotal/alignedPadded overflows UINT64_MAX -> SizeOverflow!
+        H_ERR(r, ComputeReadbackLayout(32u, 1u, Format::R8Unorm, 1u, 16u, highAlignedOff, layout),
+              ErrorCode::SizeOverflow);
+
+        // Compressed format block rounding (BC1RGBAUnorm: 4x4 blocks, 8 bytes/block): 5x5 -> 2x2 blocks.
+        H_CHECK(r, ComputeReadbackLayout(5u, 5u, Format::BC1RGBAUnorm, 256u, 16u, 1u, layout).IsOk());
+        H_CHECK(r, layout.tightBytesPerRow == 16u && layout.alignedBytesPerRow == 256u &&
+                           layout.tightTotalBytes == 32u && layout.alignedTotalBytes == 272u &&
+                           layout.alignedPaddedBytes == 512u && layout.bufferOffset == 16u &&
+                           layout.requiredBufferBytes == 288u && layout.requiredPaddedBufferBytes == 528u);
+    }
+
+    // 3. IsRectCoveredByUnion2D null/empty span and degenerate target guards.
+    {
+        const Rect2U target{0u, 0u, 10u, 10u};
+        H_CHECK(r, !IsRectCoveredByUnion2D(Span<const Rect2U>(nullptr, 4u), target));
+        H_CHECK(r, !IsRectCoveredByUnion2D(Span<const Rect2U>(), target));
+        const Rect2U cover[2] = {{0u, 0u, 5u, 10u}, {5u, 0u, 10u, 10u}};
+        H_CHECK(r, IsRectCoveredByUnion2D(Span<const Rect2U>(cover, 2u), target));
+        H_CHECK(r, !IsRectCoveredByUnion2D(Span<const Rect2U>(cover, 2u), Rect2U{5u, 0u, 5u, 10u}));
+        H_CHECK(r, !IsRectCoveredByUnion2D(Span<const Rect2U>(cover, 2u), Rect2U{8u, 0u, 2u, 10u}));
+    }
+}
+
 // ============================================================================
 // DOMAIN 3: DESTROYED, STALE, ANTI-ABA, CROSS-DEVICE & DEPENDENCY HANDLES
 // ============================================================================
@@ -2846,6 +2927,291 @@ void CaseDefer05G02BudgetedTablesBackendIsolationSamplerAndPipeline(SuiteRunner&
     r.RecordAllocator(alloc);
 }
 
+void CaseDefer06Round6NullDeviceReleaseOwnerUploadRingAndOom(SuiteRunner& r) {
+    TrackingAllocator alloc;
+    {
+        // 1. NullSurface zero-extent construction & Recover() state transitions.
+        {
+            NullSurface zeroW(Extent2D{0u, 64u}, Format::RGBA8Unorm);
+            NullSurface zeroH(Extent2D{64u, 0u}, Format::RGBA8Unorm);
+            H_CHECK(r, zeroW.State() == SurfaceState::Minimized && zeroH.State() == SurfaceState::Minimized);
+            zeroW.Recover();
+            H_CHECK(r, zeroW.State() == SurfaceState::Minimized);
+            zeroW.SetExtent(64u, 64u);
+            zeroW.Recover();
+            H_CHECK(r, zeroW.State() == SurfaceState::Active);
+            zeroW.SetLost();
+            H_CHECK(r, zeroW.State() == SurfaceState::Lost);
+            zeroW.SetExtent(0u, 64u);
+            zeroW.Recover();
+            H_CHECK(r, zeroW.State() == SurfaceState::Minimized);
+        }
+
+        // 2. NullDevice::Create guards (maxFramesInFlight == 0, invalid allocator, deterministic OOM sweep).
+        {
+            DeviceDesc badFrames{};
+            badFrames.maxFramesInFlight = 0u;
+            H_ERR(r, NullDevice::Create(alloc.Context(), badFrames), ErrorCode::InvalidArgument);
+            DeviceDesc okDesc{};
+            okDesc.uploadRingBytes = 512;
+            H_ERR(r, NullDevice::Create(AllocatorContext{}, okDesc), ErrorCode::InvalidArgument);
+
+            const uint64_t blocksBefore = alloc.ActiveBlocks();
+            for (u64 failOffset = 1u; failOffset <= 12u; ++failOffset) {
+                alloc.FailOnAttempt(alloc.Attempts() + failOffset);
+                Result<Unique<NullDevice>> oomDev = NullDevice::Create(alloc.Context(), okDesc);
+                alloc.AllowAll();
+                if (oomDev.IsErr()) {
+                    H_ERR(r, oomDev, ErrorCode::OutOfMemory);
+                    H_CHECK(r, alloc.ActiveBlocks() == blocksBefore);
+                } else {
+                    H_CHECK(r, oomDev.Value()->WaitIdle().IsOk());
+                    break;
+                }
+            }
+            H_CHECK(r, alloc.ActiveBlocks() == blocksBefore);
+        }
+
+        // 3. SimulateNextSubmitFailure / SimulateNextSubmitPartialFailure mutual exclusion, ErrorCode::Ok normalization,
+        //    and FormatTrace transactional OOM preservation.
+        {
+            auto devRes = MakeDevice(alloc.Context(), 512);
+            H_CHECK(r, devRes.IsOk());
+            Unique<NullDevice> device = std::move(devRes.Value());
+
+            const BufferHandle b =
+                    device->CreateBuffer(MakeBufferDesc(64, BufferUsage::Vertex | BufferUsage::CopyDst)).Value();
+            CommandEncoder enc = std::move(MakeEncoder(*device, alloc.Context(), 4096).Value());
+            CommandBuffer emptyCmd = std::move(enc.Finish().Value());
+
+            // SimulateNextSubmitFailure(ErrorCode::Ok) normalizes to InternalError.
+            device->SimulateNextSubmitFailure(ErrorCode::Ok);
+            H_ERR(r, device->Submit(emptyCmd), ErrorCode::InternalError);
+
+            // Setting partial failure overrides prior full failure; injected code resets after consumption.
+            device->SimulateNextSubmitFailure(ErrorCode::DeviceLost);
+            device->SimulateNextSubmitPartialFailure(0u, ErrorCode::Canceled);
+            H_ERR(r, device->Submit(emptyCmd), ErrorCode::Canceled);
+            // Re-submitting emptyCmd now sees partial-execution lockout; fresh command succeeds with no stale injected error!
+            CommandEncoder enc2 = std::move(MakeEncoder(*device, alloc.Context(), 4096).Value());
+            CommandBuffer freshCmd = std::move(enc2.Finish().Value());
+            H_CHECK(r, device->Submit(freshCmd).IsOk());
+
+            // Setting full failure overrides prior partial failure.
+            device->SimulateNextSubmitPartialFailure(0u, ErrorCode::Canceled);
+            device->SimulateNextSubmitFailure(ErrorCode::IOError);
+            H_ERR(r, device->Submit(freshCmd), ErrorCode::IOError);
+            H_CHECK(r, !device->IsCommandBufferPartiallyExecuted(freshCmd.Id()));
+            H_CHECK(r, device->Submit(freshCmd).IsOk());
+
+            // FormatTrace OOM transactional preservation: prior content in outTrace must remain intact on OOM!
+            String trace(alloc.Context());
+            H_CHECK(r, trace.TryAssign(StringView("PRESERVED_TRACE")));
+            H_ERR(r, device->FormatTrace(AllocatorContext{}, trace), ErrorCode::InvalidArgument);
+            H_CHECK(r, trace.View() == StringView("PRESERVED_TRACE"));
+
+            alloc.FailOnAttempt(alloc.Attempts() + 1u);
+            const Result<void> traceOom = device->FormatTrace(alloc.Context(), trace);
+            alloc.AllowAll();
+            H_ERR(r, traceOom, ErrorCode::OutOfMemory);
+            H_CHECK(r, trace.View() == StringView("PRESERVED_TRACE"));
+
+            H_CHECK(r, device->FormatTrace(alloc.Context(), trace).IsOk());
+            H_CHECK(r, trace.Size() > 16u && trace.View() != StringView("PRESERVED_TRACE"));
+
+            H_CHECK(r, device->DestroyBuffer(b).IsOk());
+            H_CHECK(r, device->WaitIdle().IsOk());
+        }
+
+        // 4. DeviceReleaseOwner Round 6 hardening: malformed/cross-epoch/zero-thread guards,
+        //    Initialize OOM rollback, live-dependency Release rollback & retry, and cross-thread FlushOwnerThread retry.
+        {
+            auto dev1Res = MakeDevice(alloc.Context(), 512);
+            auto dev2Res = MakeDevice(alloc.Context(), 512);
+            H_CHECK(r, dev1Res.IsOk() && dev2Res.IsOk());
+            Unique<NullDevice> dev1 = std::move(dev1Res.Value());
+            Unique<NullDevice> dev2 = std::move(dev2Res.Value());
+
+            constexpr u64 kOwner = 111u;
+            constexpr u64 kWorker = 222u;
+
+            DeviceReleaseOwner owner;
+            H_ERR(r, owner.Initialize(*dev1, 0u, alloc.Context()), ErrorCode::InvalidArgument);
+            H_ERR(r, owner.Initialize(*dev1, kOwner, AllocatorContext{}), ErrorCode::InvalidArgument);
+            H_CHECK(r, owner.Initialize(*dev1, kOwner, alloc.Context()).IsOk());
+
+            // OOM on re-Initialize preserves existing owner state cleanly.
+            alloc.FailOnAttempt(alloc.Attempts() + 1u);
+            H_ERR(r, owner.Initialize(*dev2, kWorker, alloc.Context()), ErrorCode::OutOfMemory);
+            alloc.AllowAll();
+            H_CHECK(r, owner.OwnerThreadId() == kOwner);
+
+            const BufferHandle buf1 = dev1->CreateBuffer(MakeBufferDesc(256, BufferUsage::Uniform)).Value();
+            const BufferHandle buf2 = dev1->CreateBuffer(MakeBufferDesc(256, BufferUsage::Uniform)).Value();
+            const BufferHandle bufDead = dev1->CreateBuffer(MakeBufferDesc(64, BufferUsage::Vertex)).Value();
+            const BufferHandle otherDevBuf = dev2->CreateBuffer(MakeBufferDesc(64, BufferUsage::Vertex)).Value();
+
+            // Malformed kinds/handles & cross-device epoch rejected.
+            H_ERR(r, owner.Track(static_cast<ResourceKind>(99), buf1.value), ErrorCode::InvalidArgument);
+            H_ERR(r, owner.Track(ResourceKind::Buffer, 0u), ErrorCode::InvalidArgument);
+            H_ERR(r, owner.Track(ResourceKind::Buffer, UINT64_C(0x0000000000000001)), ErrorCode::InvalidHandle);
+            H_ERR(r, owner.Track(ResourceKind::Buffer, otherDevBuf.value), ErrorCode::CrossContext);
+            H_ERR(r, owner.Retain(ResourceKind::Buffer, otherDevBuf.value), ErrorCode::CrossContext);
+            H_CHECK(r, owner.Release(ResourceKind::Buffer, buf1.value, 0u) == ReleaseDisposition::Invalid);
+            H_CHECK(r, owner.Release(ResourceKind::Buffer, otherDevBuf.value, kOwner) == ReleaseDisposition::Invalid);
+            H_CHECK(r, owner.FlushOwnerThread(0u) == 0u);
+            H_CHECK(r, owner.CpuRefCount(ResourceKind::Buffer, otherDevBuf.value) == 0u);
+
+            // Bind buf1 and buf2 into live BindGroups so DestroyResource fails InvalidState while bound!
+            BindingLayoutEntry bglEntry{0, BindingType::UniformBuffer, ShaderStage::Vertex, 1};
+            BindGroupLayoutDesc bglDesc{};
+            bglDesc.entries = Span<const BindingLayoutEntry>(&bglEntry, 1);
+            const BindGroupLayoutHandle bgl = dev1->CreateBindGroupLayout(bglDesc).Value();
+            BindGroupEntry e1{0, BindGroupResource::FromBuffer(buf1, 0, 256)};
+            BindGroupEntry e2{0, BindGroupResource::FromBuffer(buf2, 0, 256)};
+            BindGroupDesc bg1Desc{};
+            bg1Desc.layout = bgl;
+            bg1Desc.entries = Span<const BindGroupEntry>(&e1, 1);
+            BindGroupDesc bg2Desc{};
+            bg2Desc.layout = bgl;
+            bg2Desc.entries = Span<const BindGroupEntry>(&e2, 1);
+            const BindGroupHandle bg1 = dev1->CreateBindGroup(bg1Desc).Value();
+            const BindGroupHandle bg2 = dev1->CreateBindGroup(bg2Desc).Value();
+
+            H_CHECK(r, owner.Track(ResourceKind::Buffer, buf1.value).IsOk());
+            H_CHECK(r, owner.Track(ResourceKind::Buffer, buf2.value).IsOk());
+            H_CHECK(r, owner.Track(ResourceKind::Buffer, bufDead.value).IsOk());
+
+            // Owner-thread Release while bound fails Invalid AND restores EntryState::Active (refCount==1) for retry!
+            H_CHECK(r, owner.Release(ResourceKind::Buffer, buf1.value, kOwner) == ReleaseDisposition::Invalid);
+            H_CHECK(r, owner.CpuRefCount(ResourceKind::Buffer, buf1.value) == 1u && dev1->LiveBufferCount() == 3u);
+            H_CHECK(r, dev1->DestroyBindGroup(bg1).IsOk());
+            H_CHECK(r, owner.Release(ResourceKind::Buffer, buf1.value, kOwner) == ReleaseDisposition::ReturnedToDevice);
+            H_CHECK(r, owner.CpuRefCount(ResourceKind::Buffer, buf1.value) == 0u && dev1->LiveBufferCount() == 2u);
+
+            // Cross-thread Release while bound defers to ownerQueue; FlushOwnerThread retains retryable failure!
+            H_CHECK(r, owner.Release(ResourceKind::Buffer, buf2.value, kWorker) ==
+                               ReleaseDisposition::DeferredToOwnerThread);
+            // Also destroy bufDead directly on dev1 then cross-thread release it -> Flush drops permanent InvalidHandle!
+            H_CHECK(r, dev1->DestroyBuffer(bufDead).IsOk());
+            H_CHECK(r, owner.Release(ResourceKind::Buffer, bufDead.value, kWorker) ==
+                               ReleaseDisposition::DeferredToOwnerThread);
+            H_CHECK(r, owner.PendingCrossThreadReleases() == 2u);
+
+            // Flush drops bufDead (InvalidHandle) and retains buf2 (InvalidState because bg2 still live)!
+            H_CHECK(r, owner.FlushOwnerThread(kOwner) == 0u);
+            H_CHECK(r, owner.PendingCrossThreadReleases() == 1u && dev1->LiveBufferCount() == 1u);
+
+            // Destroy bg2, then retry FlushOwnerThread -> succeeds and drains to 0!
+            H_CHECK(r, dev1->DestroyBindGroup(bg2).IsOk());
+            H_CHECK(r, owner.FlushOwnerThread(kOwner) == 1u);
+            H_CHECK(r, owner.PendingCrossThreadReleases() == 0u && dev1->LiveBufferCount() == 0u);
+
+            H_CHECK(r, dev1->DestroyBindGroupLayout(bgl).IsOk());
+            H_CHECK(r, dev2->DestroyBuffer(otherDevBuf).IsOk());
+            H_CHECK(r, dev1->WaitIdle().IsOk() && dev2->WaitIdle().IsOk());
+        }
+
+        // 5. UploadRing Round 6 overflow, retire/collect epoch guards, Release counter reset, and Initialize OOM rollback.
+        {
+            UploadRing ring;
+            H_CHECK(r, ring.Initialize(alloc.Context(), 256u, 5u, 4u).IsOk());
+            UploadAllocation a1{};
+            H_CHECK(r, ring.Allocate(64u, 16u, SubmissionToken{1u, 5u}, a1).IsOk());
+            H_CHECK(r, ring.UsedBytes() == 64u && ring.FreeBytes() == 192u && ring.InFlightCount() == 1u);
+
+            // Transactional Initialize OOM rollback preserves existing ring buffer and active segment!
+            alloc.FailOnAttempt(alloc.Attempts() + 1u);
+            H_ERR(r, ring.Initialize(alloc.Context(), 512u, 6u, 8u), ErrorCode::OutOfMemory);
+            alloc.AllowAll();
+            H_CHECK(r, ring.CapacityBytes() == 256u && ring.DeviceEpoch() == 5u && ring.UsedBytes() == 64u &&
+                               ring.InFlightCount() == 1u);
+
+            // Allocate clears out on failure; guards against alignment overflow near SIZE_MAX, zero size, bad align.
+            UploadAllocation outDirty{};
+            outDirty.offset = 123u;
+            outDirty.sizeBytes = 456u;
+            H_ERR(r, ring.Allocate(0u, 16u, SubmissionToken{2u, 5u}, outDirty), ErrorCode::InvalidArgument);
+            H_CHECK(r, outDirty.offset == 0u && outDirty.sizeBytes == 0u && outDirty.mapped == nullptr);
+            H_ERR(r, ring.Allocate(16u, 0u, SubmissionToken{2u, 5u}, outDirty), ErrorCode::InvalidArgument);
+            H_ERR(r, ring.Allocate(16u, 3u, SubmissionToken{2u, 5u}, outDirty), ErrorCode::InvalidArgument);
+            // Alignment > 65536 (including hugeAlign) rejected InvalidArgument; max valid alignment (65536) wraps to 0
+            // and fails OutOfCapacity cleanly because offset 0 is occupied by a1.
+            const size_t hugeAlign = (static_cast<size_t>(1) << (sizeof(size_t) * 8u - 1u));
+            H_ERR(r, ring.Allocate(16u, 131072u, SubmissionToken{2u, 5u}, outDirty), ErrorCode::InvalidArgument);
+            H_ERR(r, ring.Allocate(16u, hugeAlign, SubmissionToken{2u, 5u}, outDirty), ErrorCode::InvalidArgument);
+            H_ERR(r, ring.Allocate(16u, 65536u, SubmissionToken{2u, 5u}, outDirty), ErrorCode::OutOfCapacity);
+
+            // Retire guards: zero token value (epoch 0 -> InvalidArgument, wrong epoch -> CrossContext), wrong epoch -> CrossContext, unknown offset -> NotFound.
+            H_ERR(r, ring.Retire(a1.offset, SubmissionToken{0u, 0u}), ErrorCode::InvalidArgument);
+            H_ERR(r, ring.Retire(a1.offset, SubmissionToken{0u, 9u}), ErrorCode::CrossContext);
+            H_ERR(r, ring.Retire(a1.offset, SubmissionToken{1u, 9u}), ErrorCode::CrossContext);
+            H_ERR(r, ring.Retire(128u, SubmissionToken{1u, 5u}), ErrorCode::NotFound);
+
+            // CollectCompleted with wrong epoch does NOT reclaim segment; correct epoch reclaims cleanly.
+            H_CHECK(r, ring.CollectCompleted(SubmissionToken{99u, 9u}) == 0u && ring.InFlightCount() == 1u);
+            H_CHECK(r, ring.CollectCompleted(SubmissionToken{1u, 5u}) == 1u && ring.InFlightCount() == 0u &&
+                               ring.UsedBytes() == 0u);
+
+            // Release resets wrapCount & failureCount cleanly.
+            H_CHECK(r, ring.FailureCount() > 0u);
+            ring.Release();
+            H_CHECK(r, ring.CapacityBytes() == 0u && ring.UsedBytes() == 0u && ring.FreeBytes() == 0u &&
+                               ring.WrapCount() == 0u && ring.FailureCount() == 0u);
+        }
+
+        // 6. CommandEncoder::Initialize OOM rollback & IEEE-754 IsFinite clear-color/viewport check (>1e30f allowed, NaN/Inf rejected).
+        {
+            auto devRes = MakeDevice(alloc.Context(), 512);
+            H_CHECK(r, devRes.IsOk());
+            Unique<NullDevice> device = std::move(devRes.Value());
+
+            const TextureHandle tex =
+                    device->CreateTexture(MakeTexture2DDesc(16, 16, Format::RGBA8Unorm, TextureUsage::ColorAttachment))
+                            .Value();
+            const TextureViewHandle view = device->CreateTextureView(tex, TextureViewDesc{}).Value();
+
+            CommandEncoder enc = std::move(MakeEncoder(*device, alloc.Context(), 4096).Value());
+            // Re-Initialize with larger arena under OOM fails cleanly and leaves encoder initialized & usable!
+            CommandEncoderDescriptor bigDesc{};
+            bigDesc.arenaCapacityBytes = 65536;
+            alloc.FailOnAttempt(alloc.Attempts() + 1u);
+            H_ERR(r, enc.Initialize(*device, alloc.Context(), bigDesc), ErrorCode::OutOfMemory);
+            alloc.AllowAll();
+
+            // Large finite clear color (1e35f) is accepted by IEEE-754 bit-check; NaN and +/-Inf rejected.
+            const u32 nanBits = 0x7FC00000u;
+            const u32 infBits = 0x7F800000u;
+            float nanF = 0.0f;
+            float infF = 0.0f;
+            memcpy(&nanF, &nanBits, sizeof(float));
+            memcpy(&infF, &infBits, sizeof(float));
+
+            RenderPassColorAttachment badAtt{};
+            badAtt.view = view;
+            badAtt.loadOp = LoadOp::Clear;
+            badAtt.storeOp = StoreOp::Store;
+            badAtt.clearValue = {nanF, 0.0f, 0.0f, 1.0f};
+            RenderPassDesc pass{};
+            pass.colorAttachments = Span<const RenderPassColorAttachment>(&badAtt, 1);
+            H_ERR(r, enc.BeginRenderPass(pass), ErrorCode::InvalidArgument);
+
+            badAtt.clearValue = {infF, 0.0f, 0.0f, 1.0f};
+            H_ERR(r, enc.BeginRenderPass(pass), ErrorCode::InvalidArgument);
+
+            badAtt.clearValue = {1.0e35f, -1.0e35f, 0.0f, 1.0f};
+            H_CHECK(r, enc.BeginRenderPass(pass).IsOk());
+            H_CHECK(r, enc.EndRenderPass().IsOk());
+            H_CHECK(r, enc.Finish().IsOk());
+
+            H_CHECK(r, device->DestroyTextureView(view).IsOk());
+            H_CHECK(r, device->DestroyTexture(tex).IsOk());
+            H_CHECK(r, device->WaitIdle().IsOk());
+        }
+    }
+    r.RecordAllocator(alloc);
+}
+
 } // namespace
 
 } // namespace nova::rhi::harden
@@ -2872,6 +3238,9 @@ int main() {
     runner.EndCase();
     runner.BeginCase("FORMAT_02_descriptor_creation_and_boundary_guards");
     CaseFormat02DescriptorCreationAndBoundaryGuards(runner);
+    runner.EndCase();
+    runner.BeginCase("FORMAT_03_readback_overflow_and_tier_guards");
+    CaseFormat03ReadbackOverflowAndTierGuards(runner);
     runner.EndCase();
     const uint64_t formatHash = runner.currentHash;
 
@@ -2901,6 +3270,9 @@ int main() {
     runner.EndCase();
     runner.BeginCase("DEFER_05_g02_budgeted_tables_backend_isolation_sampler_and_pipeline");
     CaseDefer05G02BudgetedTablesBackendIsolationSamplerAndPipeline(runner);
+    runner.EndCase();
+    runner.BeginCase("DEFER_06_round6_null_device_release_owner_upload_ring_and_oom");
+    CaseDefer06Round6NullDeviceReleaseOwnerUploadRingAndOom(runner);
     runner.EndCase();
     const uint64_t deferHash = runner.currentHash;
 

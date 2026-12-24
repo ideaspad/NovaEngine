@@ -1562,6 +1562,290 @@ uint64_t TestMalformedCapacitiesAndOom(HeapAllocator& heap) {
         NOVA_CHECK(heap.TotalDeallocationCount() == deallocsBeforeHot);
     }
 
+    // 5F. Round 6/7 key_codes & raw_events validation, overflow rollback, and boundary matrix.
+    {
+        // Bijective round-trip across every defined PhysicalKey enum code (binary-search table integrity).
+        const PhysicalKey knownKeys[] = {
+            PhysicalKey::Backspace, PhysicalKey::Tab, PhysicalKey::Enter, PhysicalKey::Pause, PhysicalKey::CapsLock,
+            PhysicalKey::Escape, PhysicalKey::Space, PhysicalKey::PageUp, PhysicalKey::PageDown, PhysicalKey::End,
+            PhysicalKey::Home, PhysicalKey::ArrowLeft, PhysicalKey::ArrowUp, PhysicalKey::ArrowRight,
+            PhysicalKey::ArrowDown, PhysicalKey::PrintScreen, PhysicalKey::Insert, PhysicalKey::Delete,
+            PhysicalKey::Digit0, PhysicalKey::Digit5, PhysicalKey::Digit9, PhysicalKey::KeyA, PhysicalKey::KeyM,
+            PhysicalKey::KeyZ, PhysicalKey::Numpad0, PhysicalKey::Numpad9, PhysicalKey::NumpadMultiply,
+            PhysicalKey::NumpadAdd, PhysicalKey::NumpadSubtract, PhysicalKey::NumpadDecimal, PhysicalKey::NumpadDivide,
+            PhysicalKey::F1, PhysicalKey::F12, PhysicalKey::F13, PhysicalKey::F24, PhysicalKey::NumpadEnter,
+            PhysicalKey::NumpadEqual, PhysicalKey::NumpadComma, PhysicalKey::NumLock, PhysicalKey::ScrollLock,
+            PhysicalKey::ContextMenu, PhysicalKey::ShiftLeft, PhysicalKey::ShiftRight, PhysicalKey::ControlLeft,
+            PhysicalKey::ControlRight, PhysicalKey::AltLeft, PhysicalKey::AltRight, PhysicalKey::MetaLeft,
+            PhysicalKey::MetaRight, PhysicalKey::Semicolon, PhysicalKey::Equal, PhysicalKey::Comma, PhysicalKey::Minus,
+            PhysicalKey::Period, PhysicalKey::Slash, PhysicalKey::Backquote, PhysicalKey::BracketLeft,
+            PhysicalKey::Backslash, PhysicalKey::BracketRight, PhysicalKey::Quote, PhysicalKey::IntlBackslash,
+            PhysicalKey::IntlRo, PhysicalKey::IntlYen, PhysicalKey::MouseLeft, PhysicalKey::MouseRight,
+            PhysicalKey::MouseMiddle, PhysicalKey::MouseBack, PhysicalKey::MouseForward, PhysicalKey::MouseWheel,
+            PhysicalKey::MouseHover, PhysicalKey::TouchPrimary,
+        };
+        for (size_t i = 0; i < sizeof(knownKeys) / sizeof(knownKeys[0]); ++i) {
+            const PhysicalKey k = knownKeys[i];
+            const StringView w3c = W3cCodeFromPhysicalKey(k);
+            NOVA_CHECK(!w3c.IsEmpty() && w3c.Data() != nullptr);
+            NOVA_CHECK(PhysicalKeyFromW3cCode(w3c) == k);
+            NOVA_CHECK(ControlCodeFromW3cCode(w3c) == ControlCode(k));
+            hash = HashWord(hash, ControlCode(k));
+        }
+
+        // Unknown / gap / out-of-range PhysicalKey codes must return empty StringView.
+        const uint32_t unknownCodes[] = {
+            0u, 1u, 7u, 10u, 12u, 14u, 21u, 26u, 31u, 41u, 47u, 58u, 64u, 91u, 95u, 108u, 139u, 143u, 147u, 159u,
+            168u, 185u, 193u, 218u, 223u, 229u, 255u, 263u, 271u, 273u, 512u, UINT32_MAX,
+        };
+        for (size_t i = 0; i < sizeof(unknownCodes) / sizeof(unknownCodes[0]); ++i) {
+            NOVA_CHECK(W3cCodeFromPhysicalKey(static_cast<PhysicalKey>(unknownCodes[i])).IsEmpty());
+        }
+
+        // PhysicalKeyFromW3cCode length-filter, null-pointer, case-sensitivity, embedded-NUL, and near-miss rejections.
+        const char nulF1[3] = {'F', '1', '\0'};
+        const char nulKeyA[5] = {'K', 'e', 'y', 'A', '\0'};
+        const StringView badNames[] = {
+            StringView(),
+            StringView(nullptr, 0),
+            StringView(""),
+            StringView("F"),
+            StringView("A"),
+            StringView("f1"),
+            StringView("keya"),
+            StringView("KEYA"),
+            StringView("space"),
+            StringView(" F1"),
+            StringView("F1 "),
+            StringView("F0"),
+            StringView("F25"),
+            StringView("Key"),
+            StringView("MouseLeft2"),
+            StringView("SuperLongNonExistentW3cPhysicalKeyNameExceedingMaxLength"),
+            StringView(nulF1, 3),
+            StringView(nulKeyA, 5),
+        };
+        for (size_t i = 0; i < sizeof(badNames) / sizeof(badNames[0]); ++i) {
+            NOVA_CHECK(PhysicalKeyFromW3cCode(badNames[i]) == PhysicalKey::None);
+            NOVA_CHECK(ControlCodeFromW3cCode(badNames[i]) == 0u);
+        }
+
+        // ModifierBitForCode & IsModifierCode exhaustive mapping + ComposeHostUs/SplitHostUs round-trip.
+        NOVA_CHECK(ModifierBitForCode(ControlCode(PhysicalKey::ShiftLeft)) == kModShift &&
+                   ModifierBitForCode(ControlCode(PhysicalKey::ShiftRight)) == kModShift &&
+                   ModifierBitForCode(ControlCode(PhysicalKey::ControlLeft)) == kModCtrl &&
+                   ModifierBitForCode(ControlCode(PhysicalKey::ControlRight)) == kModCtrl &&
+                   ModifierBitForCode(ControlCode(PhysicalKey::AltLeft)) == kModAlt &&
+                   ModifierBitForCode(ControlCode(PhysicalKey::AltRight)) == kModAlt &&
+                   ModifierBitForCode(ControlCode(PhysicalKey::MetaLeft)) == kModMeta &&
+                   ModifierBitForCode(ControlCode(PhysicalKey::MetaRight)) == kModMeta &&
+                   ModifierBitForCode(ControlCode(PhysicalKey::CapsLock)) == kModCapsLock &&
+                   ModifierBitForCode(ControlCode(PhysicalKey::NumLock)) == kModNumLock);
+        NOVA_CHECK(IsModifierCode(ControlCode(PhysicalKey::ShiftLeft)) &&
+                   IsModifierCode(ControlCode(PhysicalKey::NumLock)) &&
+                   !IsModifierCode(ControlCode(PhysicalKey::Space)) &&
+                   !IsModifierCode(ControlCode(PhysicalKey::KeyA)) && !IsModifierCode(0u) &&
+                   !IsModifierCode(UINT32_MAX));
+
+        const uint64_t tsSamples[] = {0u, 1u, UINT32_MAX, UINT64_C(0x100000000), UINT64_C(0xDEADBEEF12345678),
+                                      UINT64_MAX};
+        for (size_t i = 0; i < sizeof(tsSamples) / sizeof(tsSamples[0]); ++i) {
+            uint32_t hi = 0;
+            uint32_t lo = 0;
+            SplitHostUs(tsSamples[i], hi, lo);
+            NOVA_CHECK(ComposeHostUs(hi, lo) == tsSamples[i]);
+            hash = HashWord(hash, tsSamples[i] ^ (static_cast<uint64_t>(hi) << 1u));
+        }
+
+        // Uninitialized RawQueue fail-closed checks (InvalidState distinct from InvalidArgument).
+        {
+            RawQueue uninitQ;
+            RawEvent dummy{};
+            NOVA_CHECK(uninitQ.Capacity() == 0u && uninitQ.Count() == 0u && !uninitQ.Pop(dummy));
+            NOVA_CHECK(uninitQ.Connect(DeviceKind::Keyboard, 1u, {}).Code() == ErrorCode::InvalidState);
+            NOVA_CHECK(uninitQ.Connect(static_cast<DeviceKind>(99), 1u, {}).Code() == ErrorCode::InvalidState);
+            NOVA_CHECK(uninitQ.ValidateHostEvent({{}, EventKind::FocusLost}).Code() == ErrorCode::InvalidState);
+            NOVA_CHECK(uninitQ.Push({{}, EventKind::FocusLost}, 1u, {}).Code() == ErrorCode::InvalidState);
+            RawEvent rep{};
+            rep.sequence = 1u;
+            rep.event.kind = EventKind::FocusLost;
+            NOVA_CHECK(uninitQ.Replay(rep).Code() == ErrorCode::InvalidState);
+        }
+
+        // Initialized RawQueue: invalid DeviceKind -> InvalidArgument; Connect overflow rollback frees pad slot;
+        // Resync overflow metadata resets source/padSlot; Disconnect clears padSlot cleanly.
+        {
+            RawQueue q;
+            NOVA_CHECK(q.Initialize(alloc, 1));
+            NOVA_CHECK(q.Connect(static_cast<DeviceKind>(5), 1u, {}).Code() == ErrorCode::InvalidArgument);
+            NOVA_CHECK(q.Connect(static_cast<DeviceKind>(255), 1u, {}).Code() == ErrorCode::InvalidArgument);
+
+            // Connect gamepad 0 (fills the single ring slot), then attempt gamepad 1 without popping ->
+            // ring overflows to Resync AND rolls back gamepad 1 active+slot so all 4 slots remain usable!
+            const DeviceId p0 = NOVA_GET(q.Connect(DeviceKind::Gamepad, 10u, {}));
+            NOVA_CHECK(NOVA_GET(q.PadSlot(p0)) == 0u);
+            NOVA_CHECK(q.Connect(DeviceKind::Gamepad, 11u, {}).Code() == ErrorCode::OutOfCapacity);
+
+            RawEvent resyncEv{};
+            NOVA_CHECK(q.Pop(resyncEv) && resyncEv.event.kind == EventKind::Resync &&
+                       resyncEv.event.device == DeviceId{} && resyncEv.source == DeviceKind{} &&
+                       resyncEv.padSlot == kNoSlot);
+            NOVA_CHECK(!q.Pop(resyncEv));
+
+            // Slots 1, 2, 3 must all be free (proving rolled-back Connect did NOT leak padSlot 1).
+            DeviceId pads[4]{p0, {}, {}, {}};
+            for (uint32_t s = 1; s < kPadLimit; ++s) {
+                pads[s] = NOVA_GET(q.Connect(DeviceKind::Gamepad, 20u + s, {}));
+                NOVA_CHECK(NOVA_GET(q.PadSlot(pads[s])) == s);
+                NOVA_CHECK(q.Pop(resyncEv) && resyncEv.event.kind == EventKind::Connect && resyncEv.padSlot == s);
+            }
+            // 5th gamepad fails OutOfCapacity; disconnecting pad 1 frees slot 1 for reuse.
+            NOVA_CHECK(q.Connect(DeviceKind::Gamepad, 30u, {}).Code() == ErrorCode::OutOfCapacity);
+            NOVA_CHECK(q.Push({pads[1], EventKind::Disconnect}, 31u, {}));
+            NOVA_CHECK(q.Pop(resyncEv) && resyncEv.event.kind == EventKind::Disconnect);
+            NOVA_CHECK(q.PadSlot(pads[1]).Code() == ErrorCode::InvalidHandle);
+            const DeviceId p1New = NOVA_GET(q.Connect(DeviceKind::Gamepad, 32u, {}));
+            NOVA_CHECK(NOVA_GET(q.PadSlot(p1New)) == 1u);
+            NOVA_CHECK(q.Pop(resyncEv));
+
+            // ValidateHostEvent & Push: out-of-range EventKind, Wheel non-finite / bad device / bad modifiers.
+            const DeviceId mouse = NOVA_GET(q.Connect(DeviceKind::Mouse, 40u, {}));
+            NOVA_CHECK(q.Pop(resyncEv));
+            const HostEvent badEvents[] = {
+                {mouse, EventKind::Connect, 0u},
+                {mouse, EventKind::Resync, 0u},
+                {mouse, static_cast<EventKind>(11), 0u},
+                {mouse, static_cast<EventKind>(255), 0u},
+                {mouse, EventKind::Wheel, 0u, {NAN, 0.0f}},
+                {mouse, EventKind::Wheel, 0u, {0.0f, INFINITY}},
+                {mouse, EventKind::Wheel, 0u, {0.0f, -INFINITY}},
+                {mouse, EventKind::Wheel, 0u, {1.0f, 0.0f}, 0u, true},
+                {mouse, EventKind::Wheel, 0u, {1.0f, 0.0f}, 0u, false, static_cast<uint8_t>(kModAll + 1u)},
+                {p0, EventKind::Wheel, 0u, {0.0f, 1.0f}},
+            };
+            const uint64_t seqBeforeBad = q.Sequence();
+            for (size_t i = 0; i < sizeof(badEvents) / sizeof(badEvents[0]); ++i) {
+                NOVA_CHECK(q.ValidateHostEvent(badEvents[i]).Code() == ErrorCode::InvalidArgument);
+                NOVA_CHECK(q.Push(badEvents[i], 50u + i, {}).Code() == ErrorCode::InvalidArgument);
+            }
+            NOVA_CHECK(q.Sequence() == seqBeforeBad && q.Count() == 0u);
+            hash = HashWord(hash, seqBeforeBad);
+        }
+
+        // RawQueue::Replay Round 6/7 metadata guards & Connect overflow rollback.
+        {
+            RawQueue rq;
+            NOVA_CHECK(rq.Initialize(alloc, 1));
+            uint64_t seq = 0u;
+            uint64_t ts = 100u;
+
+            // Global events (FocusLost / Resync) carrying non-empty device or non-kNoSlot padSlot must be rejected!
+            RawEvent badFocus{};
+            badFocus.sequence = seq + 1u;
+            badFocus.timestampUs = ts;
+            badFocus.event.kind = EventKind::FocusLost;
+            badFocus.event.device = DeviceId{0u, 1u};
+            badFocus.padSlot = kNoSlot;
+            NOVA_CHECK(rq.Replay(badFocus).Code() == ErrorCode::InvalidArgument);
+
+            badFocus.event.device = DeviceId{};
+            badFocus.padSlot = 0u;
+            NOVA_CHECK(rq.Replay(badFocus).Code() == ErrorCode::InvalidArgument);
+
+            RawEvent badResync = badFocus;
+            badResync.event.kind = EventKind::Resync;
+            NOVA_CHECK(rq.Replay(badResync).Code() == ErrorCode::InvalidArgument);
+
+            // Non-gamepad Connect with padSlot != kNoSlot rejected; gamepad with padSlot >= kPadLimit rejected.
+            RawEvent badKb{};
+            badKb.sequence = seq + 1u;
+            badKb.timestampUs = ts;
+            badKb.source = DeviceKind::Keyboard;
+            badKb.padSlot = 0u;
+            badKb.event.kind = EventKind::Connect;
+            badKb.event.device = DeviceId{0u, 1u};
+            NOVA_CHECK(rq.Replay(badKb).Code() == ErrorCode::InvalidArgument);
+
+            RawEvent badPad = badKb;
+            badPad.source = DeviceKind::Gamepad;
+            badPad.padSlot = kPadLimit;
+            NOVA_CHECK(rq.Replay(badPad).Code() == ErrorCode::InvalidArgument);
+
+            // Replay valid Gamepad Connect (slot 0, padSlot 0) filling cap=1 ring.
+            RawEvent pad0Conn{};
+            pad0Conn.sequence = ++seq;
+            pad0Conn.timestampUs = ts;
+            pad0Conn.source = DeviceKind::Gamepad;
+            pad0Conn.padSlot = 0u;
+            pad0Conn.event.kind = EventKind::Connect;
+            pad0Conn.event.device = DeviceId{0u, 1u};
+            NOVA_CHECK(rq.Replay(pad0Conn));
+
+            // Replay second Gamepad Connect (slot 1, padSlot 1) while ring full -> OutOfCapacity + rollback!
+            RawEvent pad1Conn{};
+            pad1Conn.sequence = ++seq;
+            pad1Conn.timestampUs = ts + 1u;
+            pad1Conn.source = DeviceKind::Gamepad;
+            pad1Conn.padSlot = 1u;
+            pad1Conn.event.kind = EventKind::Connect;
+            pad1Conn.event.device = DeviceId{1u, 1u};
+            NOVA_CHECK(rq.Replay(pad1Conn).Code() == ErrorCode::OutOfCapacity);
+            NOVA_CHECK(!rq.Connected(DeviceId{1u, 1u}));
+
+            // Pop Resync and verify padSlot 1 & device index 1 can be replayed with next generation (not leaked!).
+            RawEvent popped{};
+            NOVA_CHECK(rq.Pop(popped) && popped.event.kind == EventKind::Resync &&
+                       popped.source == DeviceKind{} && popped.padSlot == kNoSlot);
+
+            // Duplicate active padSlot 0 rejected with DuplicateKey.
+            RawEvent dupPadSlot = pad1Conn;
+            dupPadSlot.sequence = ++seq;
+            dupPadSlot.timestampUs = ts + 2u;
+            dupPadSlot.padSlot = 0u;
+            dupPadSlot.event.device = DeviceId{1u, 2u};
+            NOVA_CHECK(rq.Replay(dupPadSlot).Code() == ErrorCode::DuplicateKey);
+
+            // Valid replay of padSlot 1 succeeds (proving rollback freed padSlot 1).
+            RawEvent pad1Retry = dupPadSlot;
+            pad1Retry.padSlot = 1u;
+            NOVA_CHECK(rq.Replay(pad1Retry));
+            NOVA_CHECK(rq.Pop(popped));
+            NOVA_CHECK(NOVA_GET(rq.PadSlot(DeviceId{1u, 2u})) == 1u);
+
+            // Disconnect pad1 via Replay clears slot so padSlot 1 can be re-connected on another index.
+            RawEvent pad1Disc{};
+            pad1Disc.sequence = ++seq;
+            pad1Disc.timestampUs = ts + 3u;
+            pad1Disc.source = DeviceKind::Gamepad;
+            pad1Disc.padSlot = 1u;
+            pad1Disc.event.kind = EventKind::Disconnect;
+            pad1Disc.event.device = DeviceId{1u, 2u};
+            NOVA_CHECK(rq.Replay(pad1Disc));
+            NOVA_CHECK(rq.Pop(popped));
+            NOVA_CHECK(!rq.Connected(DeviceId{1u, 2u}));
+
+            RawEvent pad2Reuse{};
+            pad2Reuse.sequence = ++seq;
+            pad2Reuse.timestampUs = ts + 4u;
+            pad2Reuse.source = DeviceKind::Gamepad;
+            pad2Reuse.padSlot = 1u;
+            pad2Reuse.event.kind = EventKind::Connect;
+            pad2Reuse.event.device = DeviceId{2u, 1u};
+            NOVA_CHECK(rq.Replay(pad2Reuse));
+            NOVA_CHECK(rq.Pop(popped));
+            NOVA_CHECK(NOVA_GET(rq.PadSlot(DeviceId{2u, 1u})) == 1u);
+
+            // Regressive timestamp, non-increasing sequence, invalid source rejected.
+            RawEvent badTs = pad2Reuse;
+            badTs.sequence = ++seq;
+            badTs.timestampUs = ts; // < ts + 4u
+            badTs.event.kind = EventKind::Down;
+            badTs.event.code = 4u;
+            NOVA_CHECK(rq.Replay(badTs).Code() == ErrorCode::InvalidArgument);
+            hash = HashWord(hash, rq.Sequence());
+        }
+    }
+
     ++g_groups;
     printf("HARDEN-MALFORMED-05 ok hot_allocs=0 hash=%016llx\n", static_cast<unsigned long long>(hash));
     return hash;
