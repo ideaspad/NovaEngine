@@ -9,8 +9,10 @@ from __future__ import annotations
 import copy
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import struct
+import tempfile
 from typing import Any
 
 from .nvsh import (
@@ -23,6 +25,7 @@ from .nvsh import (
 )
 from .package_v2 import (
     PackageError,
+    _check_build_id,
     assemble_prewarm_v2,
     build_pipeline_record,
     build_program_record,
@@ -32,7 +35,7 @@ from .package_v2 import (
     validate_prewarm_v2,
     validate_project_config_no_legacy,
 )
-from .request import ShaderError, canonical_v2, digest, hash_v2
+from .request import ShaderError, canonical_v2, digest, hash_v2, validate_rel_path
 
 SAMPLE_BUILD_ID = "nova-g06-sample-v2-20261217"
 
@@ -377,6 +380,67 @@ def _viewport_ubo_resource(group: int, binding: int) -> list:
     return [group, binding, "buffer", 16, [["viewport", "f32", 4, 1, 0, 16, 1, 0, 0, False]]]
 
 
+def _validate_bundle_filename(bundle_name: Any) -> str:
+    validate_rel_path(bundle_name, "bundleName", error_code="shader_artifact")
+    if "/" in bundle_name or not bundle_name.endswith(".nvsh") or len(bundle_name) <= 5:
+        raise PackageError("shader_artifact", f"bundle_name must be a flat <name>.nvsh filename, got {bundle_name!r}")
+    return bundle_name
+
+
+def _validate_sample_output_root(output_dir: Any) -> Path:
+    if not isinstance(output_dir, (str, os.PathLike)):
+        raise PackageError("shader_artifact", "output_dir must be a path")
+    raw = os.fspath(output_dir)
+    if not isinstance(raw, str) or not raw.strip() or any(
+        ord(ch) < 0x20 or ord(ch) == 0x7F or 0xD800 <= ord(ch) <= 0xDFFF for ch in raw
+    ):
+        raise PackageError("shader_artifact", "output_dir is empty or contains forbidden characters")
+    out_path = Path(raw)
+    if out_path.is_symlink():
+        raise PackageError("shader_artifact", "sample output directory must not be a symlink")
+    if out_path.exists() and not out_path.is_dir():
+        raise PackageError("shader_artifact", "sample output path exists and is not a directory")
+    out_path.mkdir(parents=True, exist_ok=True)
+    if out_path.is_symlink():
+        raise PackageError("shader_artifact", "sample output directory must not be a symlink")
+    return out_path.resolve()
+
+
+def _write_sample_bytes_safe(root: Path, rel_path: str, payload: bytes) -> Path:
+    """Write payload inside root at validated rel_path, rejecting symlinks, traversal, and partial writes."""
+    validate_rel_path(rel_path, "samplePath", error_code="shader_artifact")
+    parts = rel_path.split("/")
+    cur = root
+    for seg in parts[:-1]:
+        cur = cur / seg
+        if cur.is_symlink():
+            raise PackageError("shader_artifact", f"sample output traverses symlink: {rel_path!r}")
+        if cur.exists() and not cur.is_dir():
+            raise PackageError("shader_artifact", f"sample output parent is not a directory: {rel_path!r}")
+        cur.mkdir(exist_ok=True)
+    target = cur / parts[-1]
+    if target.is_symlink():
+        raise PackageError("shader_artifact", f"sample output target is a symlink: {rel_path!r}")
+    if target.exists() and not target.is_file():
+        raise PackageError("shader_artifact", f"sample output target is not a regular file: {rel_path!r}")
+    resolved_parent = target.parent.resolve()
+    if not resolved_parent.is_relative_to(root):
+        raise PackageError("shader_artifact", f"sample output escapes root: {rel_path!r}")
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=resolved_parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(tmp_fd, "wb") as stream:
+            stream.write(payload)
+        os.replace(tmp_path, target)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return target
+
+
 def build_positive_sample_package(
     *,
     target: str,
@@ -385,6 +449,10 @@ def build_positive_sample_package(
     bundle_name: str = "shaders.nvsh",
 ) -> dict[str, Any]:
     """Build one complete, self-verified NVSH v1 + pso_prewarm.json v2 positive package sample."""
+    if not isinstance(target, str) or not isinstance(backend_type, str):
+        raise PackageError("shader_target", "target and backend_type must be strings")
+    _check_build_id(build_id)
+    _validate_bundle_filename(bundle_name)
     spec = resolve_target_spec(target, backend_type)
     if spec.nvsh_version != 1:
         raise PackageError("shader_target", f"positive NVSH v1 sample cannot target ({target},{backend_type})")
@@ -477,7 +545,8 @@ def build_positive_sample_package(
         quad_vs = add_stage("quad2d.v", "quad2d_inst.slang", "vertexMain", "vertex", orient, quad_vs_refl, vs_payload)
         p_alpha, _ = register_pair(quad_vs, quad_fs, STATE_ALPHA_QUAD, "builtin", "Runtime2D.QuadAlpha", "main", [["bootstrap", ""]], 4)
         p_premul, _ = register_pair(quad_vs, quad_fs, STATE_PREMUL_QUAD, "builtin", "Runtime2D.QuadPremul", "main", [["bootstrap", ""]], 4)
-        assert p_alpha["programKey"] == p_premul["programKey"]
+        if p_alpha["programKey"] != p_premul["programKey"]:
+            raise PackageError("shader_program", "QuadAlpha and QuadPremul must share one programKey")
 
     # --- 2. Builtin Mesh (K=1, 20B vertex layout, shared program across MeshAlpha & MeshPremul) ---
     mesh_vs_refl = {
@@ -654,7 +723,8 @@ def build_positive_sample_package(
         require_builtin=True,
     )
     parsed_nvsh = parse_nvsh_v1(nvsh_bytes)
-    assert len(parsed_nvsh.entries) == len(sorted_vkeys)
+    if len(parsed_nvsh.entries) != len(sorted_vkeys):
+        raise PackageError("shader_stage", "NVSH entry count mismatch after round-trip")
 
     return {
         "target": target,
@@ -676,6 +746,14 @@ def build_positive_sample_package(
 
 def build_negative_samples(web_pkg: dict[str, Any], gles3_pkg: dict[str, Any]) -> list[dict[str, Any]]:
     """Build reproducible negative package samples covering all SHADER_PACKAGE.md §5 codes + NVSH v1 bounds."""
+    if not isinstance(web_pkg, dict) or not isinstance(gles3_pkg, dict):
+        raise PackageError("shader_schema", "build_negative_samples expects positive sample package dicts")
+    for req_key in ("manifest", "bundleRelPath", "bundleBytes", "manifestBytes", "dualSamplerProgramKey"):
+        if req_key not in web_pkg:
+            raise PackageError("shader_schema", f"web_pkg missing required key {req_key!r}")
+    for req_key in ("manifestBytes", "bundleRelPath", "bundleBytes"):
+        if req_key not in gles3_pkg:
+            raise PackageError("shader_schema", f"gles3_pkg missing required key {req_key!r}")
     base_manifest = copy.deepcopy(web_pkg["manifest"])
     base_bundle_path = web_pkg["bundleRelPath"]
     base_bundle_bytes = web_pkg["bundleBytes"]
@@ -944,6 +1022,8 @@ def build_negative_samples(web_pkg: dict[str, Any], gles3_pkg: dict[str, Any]) -
 
 def verify_negative_samples(cases: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Execute and verify every negative sample fails with its exact expected error code."""
+    if not isinstance(cases, (list, tuple)):
+        raise PackageError("shader_schema", "negative sample cases must be a sequence")
     results = []
     for case in cases:
         try:
@@ -1024,8 +1104,8 @@ def verify_negative_samples(cases: list[dict[str, Any]]) -> list[dict[str, Any]]
 
 def export_handoff_samples(output_dir: Path, *, build_id: str = SAMPLE_BUILD_ID) -> dict[str, Any]:
     """Export all deterministic positive & negative samples + SHA-256 manifest to output_dir."""
-    out = Path(output_dir).resolve()
-    out.mkdir(parents=True, exist_ok=True)
+    _check_build_id(build_id)
+    out = _validate_sample_output_root(output_dir)
 
     targets = (
         ("web", "WebGL2"),
@@ -1041,11 +1121,8 @@ def export_handoff_samples(output_dir: Path, *, build_id: str = SAMPLE_BUILD_ID)
         key = f"{target}/{backend}"
         positive_pkgs[key] = pkg
 
-        manifest_disk = out / "positive" / pkg["manifestRelPath"]
-        bundle_disk = out / "positive" / pkg["bundleRelPath"]
-        manifest_disk.parent.mkdir(parents=True, exist_ok=True)
-        manifest_disk.write_bytes(pkg["manifestBytes"])
-        bundle_disk.write_bytes(pkg["bundleBytes"])
+        _write_sample_bytes_safe(out, f"positive/{pkg['manifestRelPath']}", pkg["manifestBytes"])
+        _write_sample_bytes_safe(out, f"positive/{pkg['bundleRelPath']}", pkg["bundleBytes"])
 
         positive_summary[key] = {
             "target": target,
@@ -1071,19 +1148,18 @@ def export_handoff_samples(output_dir: Path, *, build_id: str = SAMPLE_BUILD_ID)
     and_vk_keys = {s["variantKey"] for s in positive_pkgs["android/Vulkan"]["manifest"]["stages"]}
     win_dx_keys = {s["variantKey"] for s in positive_pkgs["windows/D3D12"]["manifest"]["stages"]}
     if web_keys & gles3_keys:
-        raise RuntimeError("web/WebGL2 and android/GLES3 produced overlapping variantKeys!")
+        raise PackageError("shader_target", "web/WebGL2 and android/GLES3 produced overlapping variantKeys")
     if and_vk_keys & win_dx_keys:
-        raise RuntimeError("android/Vulkan and windows/D3D12 produced overlapping variantKeys!")
+        raise PackageError("shader_target", "android/Vulkan and windows/D3D12 produced overlapping variantKeys")
 
     neg_cases = build_negative_samples(positive_pkgs["web/WebGL2"], positive_pkgs["android/GLES3"])
     neg_results = verify_negative_samples(neg_cases)
     neg_summary: list[dict[str, Any]] = []
-    neg_dir = out / "negative"
-    neg_dir.mkdir(parents=True, exist_ok=True)
 
     for case in neg_cases:
-        cdir = neg_dir / case["name"]
-        cdir.mkdir(parents=True, exist_ok=True)
+        validate_rel_path(case["name"], "negativeSampleName", error_code="shader_artifact")
+        if "/" in case["name"]:
+            raise PackageError("shader_artifact", f"negative sample name must be flat: {case['name']!r}")
         entry: dict[str, Any] = {
             "name": case["name"],
             "kind": case["kind"],
@@ -1091,36 +1167,34 @@ def export_handoff_samples(output_dir: Path, *, build_id: str = SAMPLE_BUILD_ID)
             "description": case["description"],
         }
         if case["kind"] == "manifest_v2":
-            mp = cdir / "pso_prewarm.json"
-            mp.write_bytes(case["manifestBytes"])
-            entry["manifestPath"] = f"negative/{case['name']}/pso_prewarm.json"
+            manifest_rel = f"negative/{case['name']}/pso_prewarm.json"
+            _write_sample_bytes_safe(out, manifest_rel, case["manifestBytes"])
+            entry["manifestPath"] = manifest_rel
             entry["manifestSha256"] = digest(case["manifestBytes"])
             if case["bundles"]:
                 b_entries = {}
                 for rel_p, b_bytes in sorted(case["bundles"].items()):
-                    bp = cdir / rel_p
-                    bp.parent.mkdir(parents=True, exist_ok=True)
-                    bp.write_bytes(b_bytes)
+                    validate_rel_path(rel_p, "negativeBundlePath", error_code="shader_artifact")
+                    bundle_rel = f"negative/{case['name']}/{rel_p}"
+                    _write_sample_bytes_safe(out, bundle_rel, b_bytes)
                     b_entries[rel_p] = {
-                        "path": f"negative/{case['name']}/{rel_p}",
+                        "path": bundle_rel,
                         "sha256": digest(b_bytes),
                         "bytes": len(b_bytes),
                     }
                 entry["bundles"] = b_entries
         else:
-            np = cdir / "bad.nvsh"
-            np.write_bytes(case["nvshBytes"])
-            entry["nvshPath"] = f"negative/{case['name']}/bad.nvsh"
+            nvsh_rel = f"negative/{case['name']}/bad.nvsh"
+            _write_sample_bytes_safe(out, nvsh_rel, case["nvshBytes"])
+            entry["nvshPath"] = nvsh_rel
             entry["nvshSha256"] = digest(case["nvshBytes"])
         neg_summary.append(entry)
 
     # Also export the unified builtin & project shaderPasses JSON schemas
-    schemas_dir = out / "schemas"
-    schemas_dir.mkdir(parents=True, exist_ok=True)
     builtin_passes_bytes = canonical_v2({"shaderPasses": SAMPLE_BUILTIN_PASSES})
     project_passes_bytes = canonical_v2({"shaderPasses": SAMPLE_PROJECT_PASSES})
-    (schemas_dir / "builtin_shader_passes.json").write_bytes(builtin_passes_bytes)
-    (schemas_dir / "project_shader_passes.json").write_bytes(project_passes_bytes)
+    _write_sample_bytes_safe(out, "schemas/builtin_shader_passes.json", builtin_passes_bytes)
+    _write_sample_bytes_safe(out, "schemas/project_shader_passes.json", project_passes_bytes)
 
     summary = {
         "schemaVersion": 2,
@@ -1140,6 +1214,6 @@ def export_handoff_samples(output_dir: Path, *, build_id: str = SAMPLE_BUILD_ID)
         "verifiedNegativeCount": len(neg_results),
     }
     summary_bytes = canonical_v2(summary)
-    (out / "samples_manifest.json").write_bytes(summary_bytes)
+    _write_sample_bytes_safe(out, "samples_manifest.json", summary_bytes)
     summary["samplesManifestSha256"] = digest(summary_bytes)
     return summary
