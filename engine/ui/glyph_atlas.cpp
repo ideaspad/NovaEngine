@@ -642,6 +642,8 @@ void DynamicGlyphAtlas::Shutdown() noexcept {
     for (uint32_t i = 0; i < kMaxAtlasPagesHardLimit; ++i) {
         m_pages[i].rhiTexture = rhi::TextureHandle{};
         m_pages[i].lastSubmittedToken = rhi::SubmissionToken{};
+        m_pages[i].lastUploadToken = rhi::SubmissionToken{};
+        m_pages[i].pendingReaders = 0u;
         m_pages[i].active = false;
         m_pages[i].pinnedInFrame = false;
         m_pages[i].dirty = false;
@@ -1020,7 +1022,8 @@ AtlasGlyphEntry DynamicGlyphAtlas::ResolveColorGlyph(const GlyphKey& key, String
 AtlasGlyphEntry DynamicGlyphAtlas::ResolveColorRun(GlyphKey key, StringView family, IGlyphRasterizer& rasterizer,
                                                    StringView text, bool rtl, bool* outPageEvicted,
                                                    int32_t letterSpacingPx) noexcept {
-    constexpr uint32_t runBase = 0x110000u;
+    // Disjoint from R8 runBase (0x110000u) so FIFO invalidation in either table cannot evict the other.
+    constexpr uint32_t colorRunBase = 0x110200u;
     if (outPageEvicted != nullptr) {
         *outPageEvicted = false;
     }
@@ -1048,9 +1051,10 @@ AtlasGlyphEntry DynamicGlyphAtlas::ResolveColorRun(GlyphKey key, StringView fami
     for (size_t i = 0; i < m_colorRuns.Size(); ++i) {
         const auto& entry = m_colorRuns.Data()[i];
         if (entry.rtl == rtl && entry.letterSpacingPx == letterSpacingPx && entry.text.View() == text) {
-            key.codepoint = runBase + entry.id;
+            GlyphKey colorKey = key;
+            colorKey.codepoint = colorRunBase + entry.id;
             bool fellBackToMonochrome = false;
-            const AtlasGlyphEntry res = ResolveColorImpl(key, family, rasterizer, outPageEvicted, text, rtl,
+            const AtlasGlyphEntry res = ResolveColorImpl(colorKey, family, rasterizer, outPageEvicted, text, rtl,
                                                          letterSpacingPx, fellBackToMonochrome);
             if (fellBackToMonochrome) {
                 return ResolveRun(key, family, rasterizer, text, rtl, outPageEvicted, letterSpacingPx);
@@ -1072,7 +1076,7 @@ AtlasGlyphEntry DynamicGlyphAtlas::ResolveColorRun(GlyphKey key, StringView fami
     candidate.letterSpacingPx = letterSpacingPx;
     candidate.id = full ? m_colorSpareRun : static_cast<uint16_t>(m_colorRuns.Size());
     GlyphKey colorKey = key;
-    colorKey.codepoint = runBase + candidate.id;
+    colorKey.codepoint = colorRunBase + candidate.id;
 
     bool fellBackToMonochrome = false;
     const AtlasGlyphEntry result = ResolveColorImpl(colorKey, family, rasterizer, outPageEvicted, text, rtl,
@@ -1093,7 +1097,7 @@ AtlasGlyphEntry DynamicGlyphAtlas::ResolveColorRun(GlyphKey key, StringView fami
             candidate.text = std::move(victim.text);
         }
         m_colorSpareRun = victim.id;
-        (void)InvalidateCodepoint(runBase + victim.id);
+        (void)InvalidateCodepoint(colorRunBase + victim.id);
         victim = std::move(candidate);
         m_colorRunCursor = static_cast<uint16_t>((m_colorRunCursor + 1u) % kMaxRunIdentities);
     } else {
@@ -1251,6 +1255,7 @@ AtlasGlyphEntry DynamicGlyphAtlas::ResolveColorImpl(const GlyphKey& key, StringV
             for (uint32_t p = 0; p < m_config.colorMaxPages; ++p) {
                 if (!m_colorPages[p].active) {
                     ColorPage& newPage = m_colorPages[p];
+                    bool allocatedBacking = false;
                     if (newPage.pixelsRgba8.Size() != static_cast<size_t>(colorPageBytes)) {
                         if (!newPage.shelves.Reserve(kMaxShelvesPerPage) ||
                             !ResizeBytes(newPage.pixelsRgba8, static_cast<size_t>(colorPageBytes))) {
@@ -1259,12 +1264,19 @@ AtlasGlyphEntry DynamicGlyphAtlas::ResolveColorImpl(const GlyphKey& key, StringV
                             break;
                         }
                         m_stats.colorMemoryBytesAllocated += colorPageBytes;
+                        allocatedBacking = true;
                     }
                     newPage.active = true;
                     newPage.lastUsedFrame = m_currentFrame;
                     ResetColorPageLayout(newPage);
                     if (m_device != nullptr && CreateColorPageTexture(newPage).IsErr()) {
                         newPage.active = false;
+                        newPage.lastUsedFrame = 0u;
+                        if (allocatedBacking) {
+                            newPage.pixelsRgba8.Reset();
+                            newPage.shelves.Reset();
+                            m_stats.colorMemoryBytesAllocated -= colorPageBytes;
+                        }
                         break;
                     }
                     ++m_stats.activeColorPageCount;
@@ -1634,6 +1646,7 @@ AtlasGlyphEntry DynamicGlyphAtlas::ResolveImpl(const GlyphKey& key, StringView f
                 ResetPageLayout(newPage, false);
                 if (m_device != nullptr && CreatePageTexture(newPage).IsErr()) {
                     newPage.active = false;
+                    newPage.lastUsedFrame = 0u;
                     break;
                 }
                 ++m_stats.activePageCount;
@@ -1803,6 +1816,12 @@ Result<uint32_t> DynamicGlyphAtlas::FlushDirtyUploads(rhi::SubmissionToken* outT
         ++uploadedPages;
     }
 
+    auto failUpload = [&](const Error& err) noexcept -> Result<uint32_t> {
+        m_lastFlushedRects.Clear();
+        m_lastFlushedColorRects.Clear();
+        return Result<uint32_t>::Failure(err);
+    };
+
     for (uint32_t p = 0; p < m_config.colorMaxPages; ++p) {
         ColorPage& page = m_colorPages[p];
         if (!page.active || !page.dirty) {
@@ -1814,8 +1833,7 @@ Result<uint32_t> DynamicGlyphAtlas::FlushDirtyUploads(rhi::SubmissionToken* outT
         }
         if (m_lastFlushedColorRects.Capacity() < m_config.colorMaxPages &&
             !m_lastFlushedColorRects.Reserve(m_config.colorMaxPages)) {
-            return Result<uint32_t>::Failure(
-                MakeAtlasError(ErrorCode::OutOfMemory, "color dirty rect tracking allocation failed", 7));
+            return failUpload(MakeAtlasError(ErrorCode::OutOfMemory, "color dirty rect tracking allocation failed", 7));
         }
         const uint32_t rectW = page.dirtyMaxX - page.dirtyMinX;
         const uint32_t rectH = page.dirtyMaxY - page.dirtyMinY;
@@ -1836,8 +1854,7 @@ Result<uint32_t> DynamicGlyphAtlas::FlushDirtyUploads(rhi::SubmissionToken* outT
     rhi::SubmissionToken submittedToken{};
     if (m_device != nullptr) {
         if (m_device->IsLost() || m_device->GetEpoch() != m_deviceEpoch) {
-            return Result<uint32_t>::Failure(
-                MakeAtlasError(ErrorCode::InvalidState, "atlas upload requires device rebind", 3));
+            return failUpload(MakeAtlasError(ErrorCode::InvalidState, "atlas upload requires device rebind", 3));
         }
         // Pack ONLY dirty sub-rectangles into staging buffer and issue CopyBufferToTexture.
         uint64_t requiredStaging = 0u;
@@ -1863,7 +1880,7 @@ Result<uint32_t> DynamicGlyphAtlas::FlushDirtyUploads(rhi::SubmissionToken* outT
                 if (stagingInFlight) {
                     if (!m_retiredStaging.TryPushBack(
                             RetiredStagingBuffer{m_stagingBuffer, m_stagingLastUploadToken})) {
-                        return Result<uint32_t>::Failure(
+                        return failUpload(
                             MakeAtlasError(ErrorCode::OutOfMemory, "retired staging queue exhausted", 5));
                     }
                 } else {
@@ -1894,7 +1911,7 @@ Result<uint32_t> DynamicGlyphAtlas::FlushDirtyUploads(rhi::SubmissionToken* outT
 #endif
             const Result<rhi::BufferHandle> created = m_device->CreateBuffer(bdesc);
             if (created.IsErr()) {
-                return Result<uint32_t>::Failure(created.GetError());
+                return failUpload(created.GetError());
             }
             m_stagingBuffer = created.Value();
             m_stagingCapacity = bdesc.size;
@@ -1905,7 +1922,7 @@ Result<uint32_t> DynamicGlyphAtlas::FlushDirtyUploads(rhi::SubmissionToken* outT
         encDesc.label = NOVA_ATLAS_LABEL("UI.GlyphAtlasUpload");
         const Result<void> encInit = encoder.Initialize(*m_device, m_allocator, encDesc);
         if (encInit.IsErr()) {
-            return Result<uint32_t>::Failure(encInit.GetError());
+            return failUpload(encInit.GetError());
         }
 
         Array<uint8_t> rowPack(m_allocator);
@@ -1916,7 +1933,7 @@ Result<uint32_t> DynamicGlyphAtlas::FlushDirtyUploads(rhi::SubmissionToken* outT
             if (!page.rhiTexture.IsValid()) {
                 const Result<void> texRes = CreatePageTexture(page);
                 if (texRes.IsErr()) {
-                    return Result<uint32_t>::Failure(texRes.GetError());
+                    return failUpload(texRes.GetError());
                 }
             }
             const size_t rectBytes = static_cast<size_t>(r.width) * static_cast<size_t>(r.height);
@@ -1927,7 +1944,7 @@ Result<uint32_t> DynamicGlyphAtlas::FlushDirtyUploads(rhi::SubmissionToken* outT
                 uint8_t* packed = m_scratchPixels.Data();
                 if (rectBytes > m_scratchPixels.Size()) {
                     if (!ResizeBytes(rowPack, rectBytes)) {
-                        return Result<uint32_t>::Failure(
+                        return failUpload(
                             MakeAtlasError(ErrorCode::OutOfMemory, "dirty rect pack allocation failed", 2));
                     }
                     packed = rowPack.Data();
@@ -1940,7 +1957,7 @@ Result<uint32_t> DynamicGlyphAtlas::FlushDirtyUploads(rhi::SubmissionToken* outT
             const Result<void> writeRes =
                 m_device->WriteBuffer(m_stagingBuffer, stagingOffset, Span<const uint8_t>(pixels, rectBytes));
             if (writeRes.IsErr()) {
-                return Result<uint32_t>::Failure(writeRes.GetError());
+                return failUpload(writeRes.GetError());
             }
 
             rhi::BufferTextureCopy copy;
@@ -1955,7 +1972,7 @@ Result<uint32_t> DynamicGlyphAtlas::FlushDirtyUploads(rhi::SubmissionToken* outT
             copy.extent = rhi::Extent3D{r.width, r.height, 1u};
             const Result<void> copyRes = encoder.CopyBufferToTexture(copy);
             if (copyRes.IsErr()) {
-                return Result<uint32_t>::Failure(copyRes.GetError());
+                return failUpload(copyRes.GetError());
             }
             stagingOffset += AlignUpU64(static_cast<uint64_t>(rectBytes), 4u);
         }
@@ -1966,7 +1983,7 @@ Result<uint32_t> DynamicGlyphAtlas::FlushDirtyUploads(rhi::SubmissionToken* outT
             if (!page.rhiTexture.IsValid()) {
                 const Result<void> texRes = CreateColorPageTexture(page);
                 if (texRes.IsErr()) {
-                    return Result<uint32_t>::Failure(texRes.GetError());
+                    return failUpload(texRes.GetError());
                 }
             }
             const size_t rowBytes = static_cast<size_t>(r.width) * 4u;
@@ -1978,7 +1995,7 @@ Result<uint32_t> DynamicGlyphAtlas::FlushDirtyUploads(rhi::SubmissionToken* outT
                 uint8_t* packed = m_colorScratchPixels.Data();
                 if (rectBytes > m_colorScratchPixels.Size()) {
                     if (!ResizeBytes(rowPack, rectBytes)) {
-                        return Result<uint32_t>::Failure(
+                        return failUpload(
                             MakeAtlasError(ErrorCode::OutOfMemory, "color dirty rect pack allocation failed", 8));
                     }
                     packed = rowPack.Data();
@@ -1991,7 +2008,7 @@ Result<uint32_t> DynamicGlyphAtlas::FlushDirtyUploads(rhi::SubmissionToken* outT
             const Result<void> writeRes =
                 m_device->WriteBuffer(m_stagingBuffer, stagingOffset, Span<const uint8_t>(pixels, rectBytes));
             if (writeRes.IsErr()) {
-                return Result<uint32_t>::Failure(writeRes.GetError());
+                return failUpload(writeRes.GetError());
             }
 
             rhi::BufferTextureCopy copy;
@@ -2006,23 +2023,22 @@ Result<uint32_t> DynamicGlyphAtlas::FlushDirtyUploads(rhi::SubmissionToken* outT
             copy.extent = rhi::Extent3D{r.width, r.height, 1u};
             const Result<void> copyRes = encoder.CopyBufferToTexture(copy);
             if (copyRes.IsErr()) {
-                return Result<uint32_t>::Failure(copyRes.GetError());
+                return failUpload(copyRes.GetError());
             }
             stagingOffset += AlignUpU64(static_cast<uint64_t>(rectBytes), 4u);
         }
 
         const Result<rhi::CommandBuffer> cmdBuf = encoder.Finish();
         if (cmdBuf.IsErr()) {
-            return Result<uint32_t>::Failure(cmdBuf.GetError());
+            return failUpload(cmdBuf.GetError());
         }
         const Result<rhi::SubmissionToken> submitRes = m_device->Submit(cmdBuf.Value());
         if (submitRes.IsErr()) {
-            return Result<uint32_t>::Failure(submitRes.GetError());
+            return failUpload(submitRes.GetError());
         }
         submittedToken = submitRes.Value();
         if (!submittedToken.IsValid() || submittedToken.epoch != m_deviceEpoch) {
-            return Result<uint32_t>::Failure(
-                MakeAtlasError(ErrorCode::InvalidState, "atlas upload returned invalid token", 4));
+            return failUpload(MakeAtlasError(ErrorCode::InvalidState, "atlas upload returned invalid token", 4));
         }
         m_stagingLastUploadToken = submittedToken;
     }

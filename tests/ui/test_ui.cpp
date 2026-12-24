@@ -2099,11 +2099,346 @@ void TestG11HudReuse() noexcept {
     }
 }
 
+// ---- CORE-41: Tight color-budget rollback (G-01), upload/submit fault recovery, run isolation & RmlUi color retry ----
+void TestCore41GlyphRecovery() noexcept {
+    constexpr const char* kUnit = "CORE41-GLYPH-RECOVERY";
+    const int failBefore = g_failures;
+
+    struct Core41FaultDevice final : rhi::DeviceBase {
+        explicit Core41FaultDevice(AllocatorContext allocator) noexcept
+            : DeviceBase(allocator, rhi::DeviceCaps{rhi::BackendType::Null}, rhi::DeviceDesc{}) {}
+
+        bool failNextRgbaTexture = false;
+        bool failNextR8Texture = false;
+        bool failNextWriteBuffer = false;
+        bool failNextSubmit = false;
+        uint32_t texFailCount = 0u;
+        uint32_t writeFailCount = 0u;
+        uint32_t submitFailCount = 0u;
+
+        Result<rhi::TextureHandle> CreateTexture(const rhi::TextureDesc& desc) override {
+            if (desc.format == rhi::Format::RGBA8Unorm && failNextRgbaTexture) {
+                failNextRgbaTexture = false;
+                ++texFailCount;
+                return Result<rhi::TextureHandle>::Failure(
+                    Error{ErrorCode::OutOfMemory, StringView("Core41Fault"), StringView("rgba tex fault"), 1u});
+            }
+            if (desc.format == rhi::Format::R8Unorm && failNextR8Texture) {
+                failNextR8Texture = false;
+                ++texFailCount;
+                return Result<rhi::TextureHandle>::Failure(
+                    Error{ErrorCode::OutOfMemory, StringView("Core41Fault"), StringView("r8 tex fault"), 2u});
+            }
+            return DeviceBase::CreateTexture(desc);
+        }
+        Result<void> WriteBuffer(rhi::BufferHandle buffer, uint64_t offset, Span<const uint8_t> data) override {
+            if (failNextWriteBuffer) {
+                failNextWriteBuffer = false;
+                ++writeFailCount;
+                return Result<void>::Failure(
+                    Error{ErrorCode::InternalError, StringView("Core41Fault"), StringView("write fault"), 3u});
+            }
+            return DeviceBase::WriteBuffer(buffer, offset, data);
+        }
+        Result<rhi::SubmissionToken> Submit(const rhi::CommandBuffer& cmdBuffer) override {
+            if (failNextSubmit) {
+                failNextSubmit = false;
+                ++submitFailCount;
+                return Result<rhi::SubmissionToken>::Failure(
+                    Error{ErrorCode::InternalError, StringView("Core41Fault"), StringView("submit fault"), 4u});
+            }
+            return DeviceBase::Submit(cmdBuffer);
+        }
+    };
+
+    struct Core41ColorRasterizer final : IGlyphRasterizer {
+        DesktopGlyphRasterizer mono{};
+        uint32_t colorRunRasterCalls = 0u;
+
+        [[nodiscard]] bool SupportsTextRuns() const noexcept override { return true; }
+        [[nodiscard]] bool SupportsColorGlyphs() const noexcept override { return true; }
+        [[nodiscard]] GlyphRasterizerBackend BackendKind() const noexcept override {
+            return GlyphRasterizerBackend::DesktopDeterministic;
+        }
+        [[nodiscard]] FontFaceMetrics QueryFaceMetrics(StringView family, uint16_t pixelSize, uint16_t weight,
+                                                       float scale) const noexcept override {
+            return mono.QueryFaceMetrics(family, pixelSize, weight, scale);
+        }
+        [[nodiscard]] bool RasterizeGlyph(const GlyphRasterizeRequest& request, Span<uint8_t> outR8Pixels,
+                                          RasterizedGlyphInfo& outInfo) noexcept override {
+            if (!request.runUtf8.IsEmpty()) {
+                outInfo = RasterizedGlyphInfo{};
+                constexpr int32_t kW = 12;
+                constexpr int32_t kH = 12;
+                if (outR8Pixels.Size() < static_cast<size_t>(kW * kH)) {
+                    outInfo.hostFailed = true;
+                    outInfo.bitmapWidth = kW;
+                    outInfo.bitmapHeight = kH;
+                    return false;
+                }
+                outInfo.found = true;
+                outInfo.advancePx = kW + 2;
+                outInfo.bitmapWidth = kW;
+                outInfo.bitmapHeight = kH;
+                outInfo.bearingX = 1;
+                outInfo.bearingY = kH;
+                outInfo.actualFontId = 33u;
+                outInfo.actualScale = 1.0f;
+                outInfo.appliedLetterSpacingPx = request.letterSpacingPx;
+                memset(outR8Pixels.Data(), 200, static_cast<size_t>(kW * kH));
+                return true;
+            }
+            return mono.RasterizeGlyph(request, outR8Pixels, outInfo);
+        }
+        [[nodiscard]] bool RasterizeColorGlyph(const GlyphRasterizeRequest& request, Span<uint8_t> outRgba8Pixels,
+                                               RasterizedGlyphInfo& outInfo) noexcept override {
+            outInfo = RasterizedGlyphInfo{};
+            const bool isEmojiRun = !request.runUtf8.IsEmpty() &&
+                                    static_cast<uint8_t>(request.runUtf8.Data()[0]) == 0xF0u;
+            const bool isEmojiCp = request.runUtf8.IsEmpty() && request.codepoint >= 0x1F600u &&
+                                   request.codepoint <= 0x1F6FFu;
+            if (!isEmojiRun && !isEmojiCp) {
+                return false;
+            }
+            if (isEmojiRun) {
+                ++colorRunRasterCalls;
+            }
+            constexpr int32_t kSide = 30;
+            const size_t need = static_cast<size_t>(kSide) * static_cast<size_t>(kSide) * 4u;
+            if (outRgba8Pixels.Size() < need) {
+                outInfo.hostFailed = true;
+                outInfo.bitmapWidth = kSide;
+                outInfo.bitmapHeight = kSide;
+                return false;
+            }
+            outInfo.found = true;
+            outInfo.isColorGlyph = true;
+            outInfo.pixelFormat = GlyphPixelFormat::RGBA8Unorm;
+            outInfo.advancePx = kSide + 2;
+            outInfo.bitmapWidth = kSide;
+            outInfo.bitmapHeight = kSide;
+            outInfo.bearingX = 1;
+            outInfo.bearingY = kSide - 2;
+            outInfo.actualFontId = 99u;
+            outInfo.actualScale = 1.0f;
+            outInfo.appliedLetterSpacingPx = request.letterSpacingPx;
+            const uint8_t red = static_cast<uint8_t>(0x40u + ((request.codepoint & 0x1Fu) * 5u));
+            for (size_t i = 0u; i < need; i += 4u) {
+                outRgba8Pixels[i + 0u] = red;
+                outRgba8Pixels[i + 1u] = 210u;
+                outRgba8Pixels[i + 2u] = 48u;
+                outRgba8Pixels[i + 3u] = 255u;
+            }
+            return true;
+        }
+    };
+
+    HeapAllocator heap{};
+    const AllocatorContext alloc = heap.Context();
+    {
+        auto dev = MakeUnique<Core41FaultDevice>(alloc, alloc);
+        auto atlas = MakeUnique<DynamicGlyphAtlas>(alloc);
+        auto raster = MakeUnique<Core41ColorRasterizer>(alloc);
+        CHECK(kUnit, dev && atlas && raster);
+        if (!dev || !atlas || !raster) {
+            return;
+        }
+
+        // Exact 2-page color budget (32,768 B = 2 * 64 * 64 * 4) reproduces CORE-41 G-01.
+        constexpr uint64_t kColorPageBytes = 64u * 64u * 4u;
+        GlyphAtlasConfig cfg{};
+        cfg.pageWidth = 64u;
+        cfg.pageHeight = 64u;
+        cfg.maxPages = 2u;
+        cfg.paddingPx = 1u;
+        cfg.colorPageWidth = 64u;
+        cfg.colorPageHeight = 64u;
+        cfg.colorMaxPages = 2u;
+        cfg.colorMemoryBudgetBytes = 2u * kColorPageBytes;
+        CHECK(kUnit, atlas->Initialize(alloc, cfg, dev.Get()).IsOk());
+
+        // 1. Fill color page 0 with 4x 30x30 color glyphs (full 2x2 grid in 62x62 usable space).
+        atlas->BeginFrame(1u);
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            const GlyphKey k{1u, 0x1F600u + i, 28u, 400u, 1000u, 0u, 1u};
+            const AtlasGlyphEntry e = atlas->ResolveColorGlyph(k, StringView("NovaEmoji"), *raster);
+            CHECK(kUnit, !e.isPlaceholder && e.isColorGlyph && e.pageIndex == 0u);
+        }
+        CHECK(kUnit, atlas->Stats().activeColorPageCount == 1u);
+        CHECK(kUnit, atlas->Stats().colorMemoryBytesAllocated == kColorPageBytes);
+        const uint32_t page0Gen = atlas->ColorPageGeneration(0u);
+        const uint64_t heapBytesBeforeFail = heap.ActiveBytes();
+
+        // 2. G-01: Inject RGBA8 CreateTexture failure during expansion to page 1 under exact 2-page budget.
+        //    Old page 0 must stay intact, CPU backing freed, and colorMemoryBytesAllocated rolled back!
+        dev->failNextRgbaTexture = true;
+        const GlyphKey page1Key{1u, 0x1F604u, 28u, 400u, 1000u, 0u, 1u};
+        const AtlasGlyphEntry failedExpand = atlas->ResolveColorGlyph(page1Key, StringView("NovaEmoji"), *raster);
+        CHECK(kUnit, failedExpand.isPlaceholder);
+        CHECK(kUnit, dev->texFailCount == 1u);
+        CHECK(kUnit, atlas->Stats().activeColorPageCount == 1u);
+        CHECK(kUnit, atlas->Stats().colorMemoryBytesAllocated == kColorPageBytes);
+        CHECK(kUnit, !atlas->GetColorPageInfo(1u).active);
+        CHECK(kUnit, atlas->PagePixelsRgba8(1u).IsEmpty());
+        CHECK(kUnit, atlas->ColorPageGeneration(0u) == page0Gen);
+        CHECK(kUnit, heap.ActiveBytes() <= heapBytesBeforeFail);
+        // Existing cached glyph on page 0 remains intact and zero-reraster hit.
+        const uint64_t colorRasterBeforeHit = atlas->Stats().colorGlyphsRasterized;
+        const AtlasGlyphEntry page0Hit =
+            atlas->ResolveColorGlyph(GlyphKey{1u, 0x1F600u, 28u, 400u, 1000u, 0u, 1u}, StringView("NovaEmoji"), *raster);
+        CHECK(kUnit, !page0Hit.isPlaceholder && page0Hit.isColorGlyph && page0Hit.pageIndex == 0u &&
+                         atlas->Stats().colorGlyphsRasterized == colorRasterBeforeHit);
+
+        // 3. Clear fault and retry -> page 1 MUST expand within exact 32,768 B budget!
+        const AtlasGlyphEntry retryExpand = atlas->ResolveColorGlyph(page1Key, StringView("NovaEmoji"), *raster);
+        CHECK(kUnit, !retryExpand.isPlaceholder && retryExpand.isColorGlyph && retryExpand.pageIndex == 1u);
+        CHECK(kUnit, atlas->Stats().activeColorPageCount == 2u);
+        CHECK(kUnit, atlas->Stats().colorMemoryBytesAllocated == 2u * kColorPageBytes);
+
+        // 4. Dirty upload WriteBuffer + Submit failure preserve dirty flags and clear LastFlushed* rects; retry succeeds.
+        const uint64_t uploadsBefore = atlas->Stats().dirtyUploadCount;
+        dev->failNextWriteBuffer = true;
+        CHECK(kUnit, atlas->FlushDirtyUploads().IsErr());
+        CHECK(kUnit, dev->writeFailCount == 1u);
+        CHECK(kUnit, atlas->GetColorPageInfo(0u).dirty && atlas->GetColorPageInfo(1u).dirty);
+        CHECK(kUnit, atlas->LastFlushedDirtyRects().IsEmpty() && atlas->LastFlushedColorDirtyRects().IsEmpty());
+        CHECK(kUnit, atlas->Stats().dirtyUploadCount == uploadsBefore);
+
+        dev->failNextSubmit = true;
+        CHECK(kUnit, atlas->FlushDirtyUploads().IsErr());
+        CHECK(kUnit, dev->submitFailCount == 1u);
+        CHECK(kUnit, atlas->GetColorPageInfo(0u).dirty && atlas->GetColorPageInfo(1u).dirty);
+        CHECK(kUnit, atlas->LastFlushedDirtyRects().IsEmpty() && atlas->LastFlushedColorDirtyRects().IsEmpty());
+        CHECK(kUnit, atlas->Stats().dirtyUploadCount == uploadsBefore);
+
+        rhi::SubmissionToken uploadTok{};
+        const Result<uint32_t> flushed = atlas->FlushDirtyUploads(&uploadTok);
+        CHECK(kUnit, flushed.IsOk() && flushed.Value() == 3u && uploadTok.IsValid());
+        CHECK(kUnit, !atlas->GetColorPageInfo(0u).dirty && !atlas->GetColorPageInfo(1u).dirty);
+        CHECK(kUnit, atlas->LastFlushedColorDirtyRects().Size() == 2u);
+        CHECK(kUnit, atlas->Stats().dirtyUploadCount == uploadsBefore + 1u);
+        CHECK(kUnit, atlas->Stats().colorDirtyUploadCount == 1u);
+        CHECK(kUnit, dev->WaitIdle().IsOk());
+
+        // 5. R8 run FIFO wraparound (>128 runs) MUST NOT invalidate cached color runs!
+        atlas->BeginFrame(2u);
+        const StringView emojiRun("\xF0\x9F\x98\x80\xE2\x80\x8D\xF0\x9F\x9A\x80");
+        const GlyphKey runKey{1u, 0xFFFCu, 28u, 400u, 1000u, 0u, 1u};
+        const AtlasGlyphEntry colorRun1 =
+            atlas->ResolveColorRun(runKey, StringView("NovaEmoji"), *raster, emojiRun, false);
+        CHECK(kUnit, !colorRun1.isPlaceholder && colorRun1.isColorGlyph && colorRun1.pageIndex == 1u);
+        const uint32_t colorRunCallsAfterFirst = raster->colorRunRasterCalls;
+        for (uint32_t i = 0u; i < 132u; ++i) {
+            char buf[24]{};
+            const int n = snprintf(buf, sizeof(buf), "run_%03u", i);
+            CHECK(kUnit, n > 0);
+            atlas->BeginFrame(3u + i);
+            const AtlasGlyphEntry r8Run =
+                atlas->ResolveRun(GlyphKey{1u, 0xFFFCu, 16u, 400u, 1000u, 0u, 1u}, StringView("NovaCJK"), *raster,
+                                  StringView(buf, static_cast<size_t>(n)), false);
+            CHECK(kUnit, !r8Run.isPlaceholder);
+        }
+        const AtlasGlyphEntry colorRun2 =
+            atlas->ResolveColorRun(runKey, StringView("NovaEmoji"), *raster, emojiRun, false);
+        CHECK(kUnit, !colorRun2.isPlaceholder && colorRun2.isColorGlyph &&
+                         colorRun2.pageIndex == colorRun1.pageIndex && colorRun2.atlasX == colorRun1.atlasX &&
+                         raster->colorRunRasterCalls == colorRunCallsAfterFirst);
+
+        atlas->Shutdown();
+        CHECK(kUnit, dev->LiveTextureCount() == 0u && dev->LiveBufferCount() == 0u);
+    }
+
+    // 6. RmlUi color page callback upload failure -> next-frame retry pins color page & records GPU submission fence.
+    {
+        auto dev = MakeUnique<Core41FaultDevice>(alloc, alloc);
+        auto g2d = MakeUnique<render::Graphics2D>(alloc);
+        auto raster = MakeUnique<Core41ColorRasterizer>(alloc);
+        auto ui = MakeUnique<UiSystem>(alloc);
+        CHECK(kUnit, dev && g2d && raster && ui);
+        if (!dev || !g2d || !raster || !ui) {
+            return;
+        }
+        CHECK(kUnit, g2d->Initialize(alloc, 128u, 512u, 1024u).IsOk());
+        UiSystemConfig cfg{};
+        cfg.allocator = alloc;
+        cfg.device = dev.Get();
+        cfg.graphics2D = g2d.Get();
+        cfg.rasterizer = raster.Get();
+        cfg.meshSubmitMode = UiMeshSubmitMode::CpuTransformed;
+        cfg.atlasConfig.pageWidth = 64u;
+        cfg.atlasConfig.pageHeight = 64u;
+        cfg.atlasConfig.maxPages = 2u;
+        cfg.atlasConfig.colorPageWidth = 64u;
+        cfg.atlasConfig.colorPageHeight = 64u;
+        cfg.atlasConfig.colorMaxPages = 2u;
+        cfg.atlasConfig.colorMemoryBudgetBytes = 2u * 64u * 64u * 4u;
+        CHECK(kUnit, ui->Initialize(cfg).IsOk());
+
+        const auto ctxRes = ui->CreateContext(StringView("core41_color_retry"), 320, 200, 1.0f);
+        CHECK(kUnit, ctxRes.IsOk());
+        if (ctxRes.IsOk()) {
+            const UiContextHandle ctx = ctxRes.Value();
+            const char* rml = "<rml><head><style>body{font-family:NovaEmoji;font-size:28px;}</style></head>"
+                              "<body><div id='em'>\xF0\x9F\x98\x80</div></body></rml>";
+            CHECK(kUnit, ui->LoadDocumentFromMemory(ctx, StringView(rml), StringView("c41.rml")).IsOk());
+            CHECK(kUnit, ui->UpdateContext(ctx).IsOk());
+
+            // Inject RGBA8 texture creation failure during first RenderContext callback upload.
+            ui->BeginFrame();
+            g2d->BeginFrame();
+            dev->failNextRgbaTexture = true;
+            CHECK(kUnit, ui->RenderContext(ctx, g2d.Get()).IsErr());
+            CHECK(kUnit, g2d->Items().IsEmpty());
+            ui->NotifyFrameSubmitted({});
+
+            // Retry next frame -> succeeds, pins color page 0, and records GPU fence token cleanly!
+            ui->BeginFrame();
+            g2d->BeginFrame();
+            CHECK(kUnit, ui->RenderContext(ctx, g2d.Get()).IsOk());
+            CHECK(kUnit, !g2d->Items().IsEmpty() && g2d->MeshVertices().Size() >= 4u);
+            CHECK(kUnit, ui->GetAtlas()->GetColorPageInfo(0u).pendingReaders > 0u);
+            rhi::CommandEncoder enc;
+            CHECK(kUnit, enc.Initialize(*dev, alloc).IsOk());
+            const Result<rhi::CommandBuffer> cb = enc.Finish();
+            CHECK(kUnit, cb.IsOk());
+            const Result<rhi::SubmissionToken> sub = cb.IsOk() ? dev->Submit(cb.Value())
+                                                               : Result<rhi::SubmissionToken>::Failure(cb.GetError());
+            CHECK(kUnit, sub.IsOk() && sub.Value().IsValid());
+            const rhi::SubmissionToken frameTok = sub.IsOk() ? sub.Value() : rhi::SubmissionToken{};
+            ui->NotifyFrameSubmitted(frameTok);
+            CHECK(kUnit, ui->GetAtlas()->GetColorPageInfo(0u).pendingReaders == 0u);
+            CHECK(kUnit, ui->GetAtlas()->GetColorPageInfo(0u).lastSubmittedToken == frameTok);
+
+            // 7. CORE-49 G-02: Corrupt font binary rejected without version bump; valid SFNT header accepted & bumps version.
+            const int32_t fontVerBeforeCorrupt = ui->GetPrimaryFontVersion(20);
+            const uint8_t badFont[8] = {0xDEu, 0xADu, 0xBEu, 0xEFu, 0x00u, 0xFFu, 0x13u, 0x37u};
+            CHECK(kUnit, ui->LoadFontFaceFromMemory(StringView("BadFont"), Span<const uint8_t>(badFont, sizeof(badFont)))
+                             .IsErr());
+            CHECK(kUnit, ui->GetPrimaryFontVersion(20) == fontVerBeforeCorrupt);
+            const uint8_t validSfnt[16] = {0x00u, 0x01u, 0x00u, 0x00u, 0u, 1u, 0u, 16u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+            CHECK(kUnit, ui->LoadFontFaceFromMemory(StringView("ValidSfnt"),
+                                                    Span<const uint8_t>(validSfnt, sizeof(validSfnt)))
+                             .IsOk());
+            CHECK(kUnit, ui->GetPrimaryFontVersion(20) > fontVerBeforeCorrupt);
+        }
+        ui->Shutdown();
+        g2d.Reset();
+        CHECK(kUnit, dev->LiveTextureCount() == 0u && dev->LiveBufferCount() == 0u);
+    }
+
+    CHECK(kUnit, heap.ActiveCount() == 0u && heap.ActiveBytes() == 0u && heap.InvalidDeallocationCount() == 0u);
+    if (g_failures == failBefore) {
+        printf("PASS CORE41-GLYPH-RECOVERY tight_color_budget_gap=0 upload_retry=1 run_fifo_isolated=1 rml_color_fence=1 "
+               "leaks=0\n");
+    }
+}
+
 int main() {
     // Keep each fixture on an independent call frame under the default wasm32
     // stack. A single inlined caller otherwise competes with nested RML parsing.
     constexpr void (*cases[])() noexcept = {
         TestG11Core,
+        TestCore41GlyphRecovery,
         TestMeasuredLabelEviction,
         []() noexcept { TestMenuLayoutRetry(); },
         []() noexcept { TestMenuLayoutRetry(true); },

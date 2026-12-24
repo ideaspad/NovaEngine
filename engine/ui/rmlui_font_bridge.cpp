@@ -176,6 +176,21 @@ struct RunPlan {
     return endsWithCi(".woff2", 6u) || endsWithCi(".woff", 5u) || endsWithCi(".ttf", 4u) || endsWithCi(".otf", 4u);
 }
 
+[[nodiscard]] bool IsValidFontBinaryHeader(Span<const uint8_t> bytes) noexcept {
+    if (bytes.Data() == nullptr || bytes.Size() < 12u) {
+        return false;
+    }
+    const uint8_t* p = bytes.Data();
+    const bool sfntTrueType = (p[0] == 0x00u && p[1] == 0x01u && p[2] == 0x00u && p[3] == 0x00u);
+    const bool appleTrue = (p[0] == 't' && p[1] == 'r' && p[2] == 'u' && p[3] == 'e');
+    const bool postscriptTyp1 = (p[0] == 't' && p[1] == 'y' && p[2] == 'p' && p[3] == '1');
+    const bool openTypeCff = (p[0] == 'O' && p[1] == 'T' && p[2] == 'T' && p[3] == 'O');
+    const bool ttCollection = (p[0] == 't' && p[1] == 't' && p[2] == 'c' && p[3] == 'f');
+    const bool woff = (p[0] == 'w' && p[1] == 'O' && p[2] == 'F' && p[3] == 'F');
+    const bool woff2 = (p[0] == 'w' && p[1] == 'O' && p[2] == 'F' && p[3] == '2');
+    return sfntTrueType || appleTrue || postscriptTyp1 || openTypeCff || ttCollection || woff || woff2;
+}
+
 void DeriveFamilyFromPath(StringView path, UiFixedText<64>& outFamily) noexcept {
     outFamily.Clear();
     if (path.IsEmpty()) {
@@ -265,6 +280,17 @@ void NovaRmlFontEngine::SetRasterizer(IGlyphRasterizer* rasterizer) noexcept {
         m_render->NotifyExternalInvalidation(rhi::TextureHandle{}, UiBridgeTextureInvalidationReason::FontChanged);
     }
     BumpAllFaceVersions();
+    const int numContexts = Rml::GetNumContexts();
+    for (int c = 0; c < numContexts; ++c) {
+        if (Rml::Context* rmlCtx = Rml::GetContext(c)) {
+            const int numDocs = rmlCtx->GetNumDocuments();
+            for (int d = 0; d < numDocs; ++d) {
+                if (auto* doc = rmlui_dynamic_cast<NovaTrackedDocument*>(rmlCtx->GetDocument(d))) {
+                    doc->InvalidateLayout();
+                }
+            }
+        }
+    }
 }
 
 void NovaRmlFontEngine::SetActiveScale(float scale) noexcept {
@@ -319,16 +345,17 @@ bool NovaRmlFontEngine::LoadFontFace(Rml::Span<const Rml::byte> data, int /*face
                                      Rml::Style::FontStyle style, Rml::Style::FontWeight weight,
                                      bool /*fallbackFace*/) {
     const StringView fam(family.c_str(), family.size());
-    bool registeredWeb = false;
-    if (!data.empty() && !fam.IsEmpty()) {
-        registeredWeb = RegisterWebFontFace(fam, Span<const uint8_t>(data.data(), data.size()),
-                                            static_cast<uint16_t>(weight), static_cast<uint8_t>(style));
+    const Span<const uint8_t> bytes(data.data(), data.size());
+    if (fam.IsEmpty() || !IsValidFontBinaryHeader(bytes)) {
+        return false;
     }
+    const bool registeredWeb =
+        RegisterWebFontFace(fam, bytes, static_cast<uint16_t>(weight), static_cast<uint8_t>(style));
     (void)FindOrCreateFaceIndex(fam, 20, static_cast<uint16_t>(weight), static_cast<uint8_t>(style));
     if (registeredWeb) {
         HandleWebFontRegistered();
     } else {
-        InvalidateLayoutCache();
+        BumpAllFaceVersions();
     }
     return true;
 }
@@ -2689,9 +2716,13 @@ bool NovaRmlFontEngine::UploadColorPageTextureToRml(uint32_t pageIndex,
         Rml::Span<const Rml::byte>(rgba.Data(), expectedBytes),
         Rml::Vector2i(static_cast<int>(st.colorPageWidth), static_cast<int>(st.colorPageHeight)));
     if (ok) {
+        const uint32_t gen = m_atlas->ColorPageGeneration(pageIndex);
         m_colorPageUploaded[pageIndex] = true;
-        m_colorPageUploadedGen[pageIndex] = m_atlas->ColorPageGeneration(pageIndex);
+        m_colorPageUploadedGen[pageIndex] = gen;
         m_colorPageUploadedGlyphCount[pageIndex] = m_atlas->GetColorPageInfo(pageIndex).glyphCount;
+        if (m_colorPagePinnedGen[pageIndex] == 0u && gen != 0u && m_atlas->PinColorPage(pageIndex, gen)) {
+            m_colorPagePinnedGen[pageIndex] = gen;
+        }
     }
     return ok;
 }
