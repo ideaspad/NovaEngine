@@ -1,10 +1,21 @@
 """Shared Runtime2D locale metadata, Nano AOT key union, authoring audit, pseudo-locale, and translator packs."""
 from hashlib import sha256
+import io
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
+sys.dont_write_bytecode = True
+
+HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parents[1]
+if not sys.path or sys.path[0] != str(HERE):
+    sys.path.insert(0, str(HERE))
+
+import nova_build
 from nova_builder.locale_graph import (
     FIXED_LOCALES,
     TRANSLATOR_PACK_FORMAT,
@@ -512,3 +523,240 @@ class LocalizationAuditAndToolsTests(unittest.TestCase):
             self.assertEqual(ref_files, {"ui/hud.rml", "scripts/main.das"})
             for d in by_code["locale_missing_referenced_key"]:
                 self.assertEqual(d["severity"], "warning")
+
+
+class I18nCliSubcommandTests(unittest.TestCase):
+    def _run_cli(self, argv: list[str]) -> tuple[int, str, str]:
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        with patch("sys.stdout", stdout_buf), patch("sys.stderr", stderr_buf):
+            rc = nova_build.main(argv)
+        return rc, stdout_buf.getvalue(), stderr_buf.getvalue()
+
+    def test_cli_i18n_audit_clean_and_placeholder_error(self):
+        with tempfile.TemporaryDirectory(prefix="nova-cli-i18n-audit-") as tmp:
+            proj = Path(tmp) / "audit_game"
+            scaffold_project(proj, game_id="audit_game", template="minimal")
+
+            # Clean project exits 0 in both human-readable and --json modes.
+            rc_txt, out_txt, err_txt = self._run_cli(["i18n", "audit", "--project", str(proj)])
+            self.assertEqual(rc_txt, 0, err_txt)
+            self.assertIn("NovaEngine i18n Audit: PASS", out_txt)
+            self.assertIn("en:", out_txt)
+            self.assertIn("zh-CN:", out_txt)
+
+            rc_json, out_json, err_json = self._run_cli(["i18n", "audit", "--project", str(proj), "--json"])
+            self.assertEqual(rc_json, 0, err_json)
+            payload = json.loads(out_json)
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["errorCount"], 0)
+            self.assertEqual(payload["baseLocale"], "en")
+            self.assertEqual(payload["locales"]["zh-CN"]["coverageRate"], 1.0)
+            self.assertEqual(payload["placeholderIssues"], [])
+            self.assertEqual(payload["missingReferencedKeys"], [])
+
+            # Missing reference warning alone is reported without failing hard-error gate.
+            das_path = proj / "scripts/main.das"
+            das_path.write_text(
+                das_path.read_text(encoding="utf-8") + '\ndef warn_ref() : string {\n    return tr("hud.warn_missing")\n}\n',
+                encoding="utf-8",
+            )
+            rc_warn, out_warn, _ = self._run_cli(["i18n", "audit", "--project", str(proj), "--json"])
+            self.assertEqual(rc_warn, 0)
+            warn_payload = json.loads(out_warn)
+            self.assertTrue(warn_payload["ok"])
+            self.assertEqual(warn_payload["missingReferencedKeyCount"], 1)
+            self.assertEqual(warn_payload["missingReferencedKeys"][0]["key"], "hud.warn_missing")
+
+            # Hard placeholder mismatch causes non-zero exit code and detailed error output.
+            zh_path = proj / "locales/zh-CN.csv"
+            zh_path.write_text(
+                zh_path.read_text(encoding="utf-8").replace('hud.score,"得分: {score}"', 'hud.score,"得分: {points}"'),
+                encoding="utf-8",
+            )
+            rc_err, out_err, _ = self._run_cli(["i18n", "audit", "--project", str(proj), "--json"])
+            self.assertEqual(rc_err, 1)
+            err_payload = json.loads(out_err)
+            self.assertFalse(err_payload["ok"])
+            self.assertEqual(err_payload["errorCount"], 1)
+            self.assertEqual(err_payload["placeholderIssues"][0]["key"], "hud.score")
+            self.assertEqual(err_payload["placeholderIssues"][0]["missing"], ["score"])
+            self.assertEqual(err_payload["placeholderIssues"][0]["extra"], ["points"])
+
+            rc_err_txt, out_err_txt, _ = self._run_cli(["i18n", "audit", "--project", str(proj)])
+            self.assertEqual(rc_err_txt, 1)
+            self.assertIn("FAIL", out_err_txt)
+            self.assertIn("hud.score", out_err_txt)
+
+    def test_cli_i18n_pseudo_determinism_rtl_overwrite_and_adr0022_guard(self):
+        with tempfile.TemporaryDirectory(prefix="nova-cli-i18n-pseudo-") as tmp:
+            tmp_root = Path(tmp)
+            proj = tmp_root / "pseudo_game"
+            scaffold_project(proj, game_id="pseudo_game", template="minimal")
+
+            # ADR-0022: refusing to write pseudo-locale CSV inside NovaEngine repository.
+            inside_repo_out = REPO_ROOT / "pseudo_forbidden.csv"
+            rc_bad, _, err_bad = self._run_cli([
+                "i18n", "pseudo", "--project", str(proj), "--out", str(inside_repo_out), "--json",
+            ])
+            self.assertEqual(rc_bad, 2)
+            err_obj = json.loads(err_bad)
+            self.assertEqual(err_obj["code"], "inside_engine_repo")
+            self.assertEqual(err_obj["details"]["adr"], "ADR-0022")
+            self.assertFalse(inside_repo_out.exists())
+
+            # Deterministic generation outside repo, preserving {placeholders}.
+            out_a = tmp_root / "out" / "pseudo_a.csv"
+            out_b = tmp_root / "out" / "pseudo_b.csv"
+            rc_a, stdout_a, stderr_a = self._run_cli([
+                "i18n", "pseudo", "--project", str(proj), "--out", str(out_a),
+                "--expansion", "40", "--json",
+            ])
+            self.assertEqual(rc_a, 0, stderr_a)
+            res_a = json.loads(stdout_a)
+            self.assertTrue(res_a["ok"])
+            self.assertEqual(res_a["sourceLocale"], "en")
+            self.assertEqual(res_a["expansionPercent"], 40.0)
+            self.assertFalse(res_a["pseudoRtl"])
+            self.assertGreater(res_a["entryCount"], 0)
+            self.assertTrue(out_a.is_file())
+
+            rc_b, stdout_b, _ = self._run_cli([
+                "i18n", "pseudo", "--project", str(proj), "--out", str(out_b),
+                "--expansion", "40", "--json",
+            ])
+            self.assertEqual(rc_b, 0)
+            self.assertEqual(out_a.read_bytes(), out_b.read_bytes())
+            self.assertEqual(res_a["sha256"], json.loads(stdout_b)["sha256"])
+
+            parsed = parse_locale_csv(out_a)
+            self.assertIn("{score}", parsed["hud.score"]["text"])
+            self.assertEqual(extract_placeholders(parsed["hud.score"]["text"]), {"score": None})
+
+            # Refuses overwrite without --force, succeeds with --force and --rtl.
+            rc_exists, _, err_exists = self._run_cli([
+                "i18n", "pseudo", "--project", str(proj), "--out", str(out_a),
+            ])
+            self.assertEqual(rc_exists, 2)
+            self.assertEqual(json.loads(err_exists)["code"], "target_file_exists")
+
+            rc_rtl, stdout_rtl, stderr_rtl = self._run_cli([
+                "i18n", "pseudo", "--project", str(proj), "--out", str(out_a),
+                "--rtl", "--force", "--json",
+            ])
+            self.assertEqual(rc_rtl, 0, stderr_rtl)
+            self.assertTrue(json.loads(stdout_rtl)["pseudoRtl"])
+            parsed_rtl = parse_locale_csv(out_a)
+            self.assertTrue(parsed_rtl["hud.score"]["text"].startswith("\u2067\u200f["))
+            self.assertIn("\u2066{score}\u2069", parsed_rtl["hud.score"]["text"])
+
+    def test_cli_i18n_export_pack_and_import_pack_clean_and_conflicts(self):
+        with tempfile.TemporaryDirectory(prefix="nova-cli-i18n-pack-") as tmp:
+            tmp_root = Path(tmp)
+            proj = tmp_root / "pack_game"
+            scaffold_project(proj, game_id="pack_game", template="minimal")
+
+            # ADR-0022 guard on export-pack --out.
+            inside_pack = REPO_ROOT / "forbidden_pack.json"
+            rc_bad, _, err_bad = self._run_cli([
+                "i18n", "export-pack", "--project", str(proj), "--locale", "zh-CN",
+                "--out", str(inside_pack), "--json",
+            ])
+            self.assertEqual(rc_bad, 2)
+            self.assertEqual(json.loads(err_bad)["code"], "inside_engine_repo")
+            self.assertFalse(inside_pack.exists())
+
+            # Export translator pack for zh-CN outside repo.
+            pack_file = tmp_root / "packs" / "zh-CN.pack.json"
+            rc_exp, out_exp, err_exp = self._run_cli([
+                "i18n", "export-pack", "--project", str(proj), "--locale", "zh-CN",
+                "--out", str(pack_file), "--json",
+            ])
+            self.assertEqual(rc_exp, 0, err_exp)
+            exp_res = json.loads(out_exp)
+            self.assertTrue(exp_res["ok"])
+            self.assertEqual(exp_res["baseLocale"], "en")
+            self.assertEqual(exp_res["targetLocale"], "zh-CN")
+            self.assertGreater(exp_res["entryCount"], 0)
+            self.assertTrue(pack_file.is_file())
+
+            # Existing pack refuses overwrite without --force, succeeds with --force.
+            rc_dup, _, err_dup = self._run_cli([
+                "i18n", "export-pack", "--project", str(proj), "--locale", "zh-CN",
+                "--out", str(pack_file),
+            ])
+            self.assertEqual(rc_dup, 2)
+            self.assertEqual(json.loads(err_dup)["code"], "target_file_exists")
+
+            rc_force, _, _ = self._run_cli([
+                "i18n", "export-pack", "--project", str(proj), "--locale", "zh-CN",
+                "--out", str(pack_file), "--force",
+            ])
+            self.assertEqual(rc_force, 0)
+
+            # Edit pack cleanly and import back into project.
+            pack_data = json.loads(pack_file.read_text(encoding="utf-8"))
+            for entry in pack_data["entries"]:
+                if entry["key"] == "hud.score":
+                    entry["translation"] = "当前分数: {score}"
+            pack_file.write_text(json.dumps(pack_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+            rc_imp, out_imp, err_imp = self._run_cli([
+                "i18n", "import-pack", "--project", str(proj), "--pack", str(pack_file), "--json",
+            ])
+            self.assertEqual(rc_imp, 0, err_imp)
+            imp_res = json.loads(out_imp)
+            self.assertTrue(imp_res["ok"])
+            self.assertEqual(imp_res["updatedKeys"], ["hud.score"])
+            self.assertEqual(imp_res["conflicts"], [])
+            zh_path = proj / "locales/zh-CN.csv"
+            self.assertEqual(parse_locale_csv(zh_path)["hud.score"]["text"], "当前分数: {score}")
+
+            # Simulate conflict: export fresh pack, modify zh-CN.csv out-of-band, then import pack.
+            conflict_pack = tmp_root / "packs" / "zh-CN.conflict.json"
+            rc_exp2, _, err_exp2 = self._run_cli([
+                "i18n", "export-pack", "--project", str(proj), "--locale", "zh-CN",
+                "--out", str(conflict_pack), "--json",
+            ])
+            self.assertEqual(rc_exp2, 0, err_exp2)
+
+            # Out-of-band edit to zh-CN.csv on hud.score.
+            zh_path.write_text(
+                zh_path.read_text(encoding="utf-8").replace("当前分数: {score}", "实时分数: {score}"),
+                encoding="utf-8",
+            )
+            # Translator edits hud.score (conflicting) and hud.wave (clean).
+            c_data = json.loads(conflict_pack.read_text(encoding="utf-8"))
+            for entry in c_data["entries"]:
+                if entry["key"] == "hud.score":
+                    entry["translation"] = "总分: {score}"
+                elif entry["key"] == "hud.wave":
+                    entry["translation"] = "第 {wave} 波"
+            conflict_pack.write_text(json.dumps(c_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+            # Without --allow-conflicts: exits non-zero, preserves conflicting value, applies clean update.
+            rc_c, out_c, err_c = self._run_cli([
+                "i18n", "import-pack", "--project", str(proj), "--pack", str(conflict_pack), "--json",
+            ])
+            self.assertEqual(rc_c, 1, err_c)
+            c_res = json.loads(out_c)
+            self.assertFalse(c_res["ok"])
+            self.assertEqual(c_res["unresolvedConflictCount"], 1)
+            self.assertEqual(c_res["conflicts"][0]["key"], "hud.score")
+            self.assertEqual(c_res["conflicts"][0]["reason"], "target_modified_since_export")
+            self.assertFalse(c_res["conflicts"][0]["applied"])
+            parsed_after = parse_locale_csv(zh_path)
+            self.assertEqual(parsed_after["hud.score"]["text"], "实时分数: {score}")
+            self.assertEqual(parsed_after["hud.wave"]["text"], "第 {wave} 波")
+
+            # With --allow-conflicts: overwrites conflicting entry and exits 0.
+            rc_allow, out_allow, err_allow = self._run_cli([
+                "i18n", "import-pack", "--project", str(proj), "--pack", str(conflict_pack),
+                "--allow-conflicts", "--json",
+            ])
+            self.assertEqual(rc_allow, 0, err_allow)
+            allow_res = json.loads(out_allow)
+            self.assertTrue(allow_res["ok"])
+            self.assertEqual(allow_res["unresolvedConflictCount"], 0)
+            self.assertTrue(allow_res["conflicts"][0]["applied"])
+            self.assertEqual(parse_locale_csv(zh_path)["hud.score"]["text"], "总分: {score}")
