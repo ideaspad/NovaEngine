@@ -1307,6 +1307,20 @@ function dispatchWebKey(mod, code, down, repeat = false, hostUs, modifiers = 0) 
   return Boolean(mod._nova_r2d_feed_key(code, down ? 1 : 0, repeat ? 1 : 0, ts.hi, ts.lo));
 }
 
+// Matches engine/ui/ui_system.hpp nova::ui::UiCaretMove (C15 / Wave 3).
+const TEXT_CARET_MOVE = Object.freeze({
+  PREV_CLUSTER: 0,
+  NEXT_CLUSTER: 1,
+  PREV_WORD: 2,
+  NEXT_WORD: 3,
+  LINE_START: 4,
+  LINE_END: 5,
+  LINE_UP: 6,
+  LINE_DOWN: 7,
+  DOCUMENT_START: 8,
+  DOCUMENT_END: 9,
+});
+
 function editingKey(type) {
   switch (type) {
     case 'deleteContentBackward': return KEY_MAP.Backspace;
@@ -1315,6 +1329,12 @@ function editingKey(type) {
     case 'insertParagraph': return KEY_MAP.Enter;
     default: return 0;
   }
+}
+
+function isValidUiThemeId(value) {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 63) return false;
+  if (value.includes('..') || value.includes('\0')) return false;
+  return /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/.test(value);
 }
 
 // One DOM editing connection per native focus generation. Retired nodes cannot
@@ -1333,6 +1353,14 @@ function createWebTextInput(mod, canvas, blocked, signal, heldKeys) {
   }
   signal.addEventListener('abort', release, { once: true });
 
+  function isLiveEditor(editor) {
+    if (!editor || active !== editor || blocked()) return false;
+    const ptr = mod._nova_r2d_text_state() >>> 0;
+    if (!ptr) return false;
+    const state = new DataView(mod.HEAPU8.buffer, ptr, 8);
+    return state.getUint32(0, true) === editor.lo && state.getUint32(4, true) === editor.hi;
+  }
+
   function connect(hi, lo) {
     const node = document.createElement('textarea');
     node.setAttribute('aria-label', 'Text input');
@@ -1342,9 +1370,28 @@ function createWebTextInput(mod, canvas, blocked, signal, heldKeys) {
     node.style.cssText = 'position:fixed;opacity:0;pointer-events:none;width:1px;padding:0;border:0;font-size:16px;resize:none;overflow:hidden';
     const events = new AbortController();
     const options = { signal: events.signal };
-    const editor = { node, events, hi, lo, composing: false, retry: false };
+    const editor = {
+      node,
+      events,
+      hi,
+      lo,
+      composing: false,
+      retry: false,
+      justCommittedText: '',
+      justCommittedTimer: undefined,
+    };
     active = editor;
     document.body.appendChild(node);
+
+    function clearJustCommitted() {
+      if (editor.justCommittedTimer !== undefined) {
+        clearTimeout(editor.justCommittedTimer);
+        editor.justCommittedTimer = undefined;
+      }
+      editor.justCommittedText = '';
+    }
+    events.signal.addEventListener('abort', clearJustCommitted, { once: true });
+
     function edit(op, text = '') {
       if (active !== editor || blocked()) return 0;
       if (typeof text !== 'string' || /[\u0000\uD800-\uDFFF]/u.test(text)) return -1;
@@ -1361,7 +1408,88 @@ function createWebTextInput(mod, canvas, blocked, signal, heldKeys) {
         if (bytes) mod._free(bytes.ptr);
       }
     }
+    function replaceSelectionInternal(text) {
+      if (active !== editor || blocked() || editor.composing) return 0;
+      if (typeof text !== 'string' || /[\u0000\uD800-\uDFFF]/u.test(text)) return -1;
+      if (typeof mod._nova_r2d_text_replace_selection !== 'function') {
+        return text ? edit(INSERT, text) : deleteTextInternal(0, false);
+      }
+      let bytes;
+      try {
+        if (text) bytes = allocUtf8(mod, text);
+        return mod._nova_r2d_text_replace_selection(hi, lo, bytes?.ptr || 0, bytes?.len || 0);
+      } catch (err) {
+        if (err?.reason === 'wasm_oom' || err?.reason === 'size_limit_exceeded') return -1;
+        throw err;
+      } finally {
+        if (bytes) mod._free(bytes.ptr);
+      }
+    }
+    function selectAllInternal() {
+      if (!isLiveEditor(editor) || editor.composing || editor.retry) return 0;
+      if (typeof mod._nova_r2d_text_select_all === 'function') {
+        return mod._nova_r2d_text_select_all(hi, lo);
+      }
+      if (dispatchWebKey(mod, KEY_MAP.KeyA, true, 0x02)) {
+        dispatchWebKey(mod, KEY_MAP.KeyA, false, 0x02);
+        return 1;
+      }
+      return 0;
+    }
+    function moveCaretInternal(moveOp, extendSelection) {
+      if (!isLiveEditor(editor) || editor.composing || editor.retry) return 0;
+      const op = moveOp >>> 0;
+      const ext = extendSelection ? 1 : 0;
+      if (typeof mod._nova_r2d_text_move_caret === 'function') {
+        return mod._nova_r2d_text_move_caret(hi, lo, op, ext);
+      }
+      const shiftBit = ext ? 0x01 : 0;
+      let key = 0, mods = shiftBit;
+      switch (op) {
+        case TEXT_CARET_MOVE.PREV_CLUSTER: key = KEY_MAP.ArrowLeft; break;
+        case TEXT_CARET_MOVE.NEXT_CLUSTER: key = KEY_MAP.ArrowRight; break;
+        case TEXT_CARET_MOVE.PREV_WORD: key = KEY_MAP.ArrowLeft; mods |= 0x02; break;
+        case TEXT_CARET_MOVE.NEXT_WORD: key = KEY_MAP.ArrowRight; mods |= 0x02; break;
+        case TEXT_CARET_MOVE.LINE_START: key = KEY_MAP.Home; break;
+        case TEXT_CARET_MOVE.LINE_END: key = KEY_MAP.End; break;
+        case TEXT_CARET_MOVE.LINE_UP: key = KEY_MAP.ArrowUp; break;
+        case TEXT_CARET_MOVE.LINE_DOWN: key = KEY_MAP.ArrowDown; break;
+        case TEXT_CARET_MOVE.DOCUMENT_START: key = KEY_MAP.Home; mods |= 0x02; break;
+        case TEXT_CARET_MOVE.DOCUMENT_END: key = KEY_MAP.End; mods |= 0x02; break;
+        default: return -1;
+      }
+      if (dispatchWebKey(mod, key, true, mods)) {
+        dispatchWebKey(mod, key, false, mods);
+        return 1;
+      }
+      return 0;
+    }
+    function deleteTextInternal(direction, byWord) {
+      if (!isLiveEditor(editor) || editor.composing || editor.retry) return 0;
+      const dir = direction | 0;
+      const word = byWord ? 1 : 0;
+      if (dir === 0 && typeof mod._nova_r2d_text_delete_selection === 'function') {
+        return mod._nova_r2d_text_delete_selection(hi, lo);
+      }
+      if (typeof mod._nova_r2d_text_delete === 'function') {
+        return mod._nova_r2d_text_delete(hi, lo, dir, word);
+      }
+      const key = dir > 0 ? KEY_MAP.Delete : KEY_MAP.Backspace;
+      const mods = (dir !== 0 && word) ? 0x02 : 0;
+      if (dispatchWebKey(mod, key, true, mods)) {
+        dispatchWebKey(mod, key, false, mods);
+        return 1;
+      }
+      return 0;
+    }
+    editor.edit = edit;
+    editor.selectAll = selectAllInternal;
+    editor.moveCaret = moveCaretInternal;
+    editor.deleteText = deleteTextInternal;
+    editor.replaceSelection = replaceSelectionInternal;
+
     node.addEventListener('compositionstart', () => {
+      clearJustCommitted();
       editor.retry = false;
       editor.composing = edit(PREEDIT) === 1;
     }, options);
@@ -1370,13 +1498,22 @@ function createWebTextInput(mod, canvas, blocked, signal, heldKeys) {
     }, options);
     node.addEventListener('compositionend', ev => {
       if (!editor.composing && !editor.retry) return;
-      const result = ev.data ? edit(COMMIT, ev.data) : edit(CANCEL);
+      const committed = typeof ev.data === 'string' ? ev.data : '';
+      const result = committed ? edit(COMMIT, committed) : edit(CANCEL);
       // A rejected candidate leaves the same generation available for correction.
       editor.retry = result < 0;
       editor.composing = false;
+      clearJustCommitted();
+      if (committed && result === 1) {
+        // Guard against browsers that emit a trailing non-composition input event
+        // carrying the exact text already committed by compositionend.
+        editor.justCommittedText = committed;
+        editor.justCommittedTimer = setTimeout(clearJustCommitted, 0);
+      }
       node.value = '';
     }, options);
     node.addEventListener('blur', () => {
+      clearJustCommitted();
       if (editor.composing || editor.retry) edit(CANCEL);
       editor.retry = false;
       editor.composing = false;
@@ -1394,7 +1531,7 @@ function createWebTextInput(mod, canvas, blocked, signal, heldKeys) {
     }
     events.signal.addEventListener('abort', forgetKey, { once: true });
     node.addEventListener('blur', forgetKey, options);
-    function command(ev, key) {
+    function command(ev, key, byWord = false) {
       const duplicate = ev.type === 'input' && pairedKey === key;
       forgetKey();
       if (ev.type === 'beforeinput') {
@@ -1408,24 +1545,38 @@ function createWebTextInput(mod, canvas, blocked, signal, heldKeys) {
           blocked() || editor.retry || heldKeys?.has(key) ||
           (key === KEY_MAP.Enter && heldKeys?.has(KEY_MAP.NumpadEnter))) return;
       // Focus can change in WASM between sync() and the next DOM event.
-      const ptr = mod._nova_r2d_text_state() >>> 0;
-      if (!ptr) return;
-      const state = new DataView(mod.HEAPU8.buffer, ptr, 8);
-      if (state.getUint32(0, true) !== lo || state.getUint32(4, true) !== hi) return;
-      if (dispatchWebKey(mod, key, true)) dispatchWebKey(mod, key, false);
+      if (!isLiveEditor(editor)) return;
+      if ((key === KEY_MAP.Backspace || key === KEY_MAP.Delete) &&
+          typeof mod._nova_r2d_text_delete === 'function') {
+        deleteTextInternal(key === KEY_MAP.Backspace ? -1 : 1, byWord);
+        return;
+      }
+      if (dispatchWebKey(mod, key, true, byWord ? 0x02 : 0)) {
+        dispatchWebKey(mod, key, false, byWord ? 0x02 : 0);
+      }
     }
     function ordinaryInput(ev) {
       if (editor.composing || ev.isComposing || /composition/i.test(ev.inputType)) return;
+      if (ev.inputType === 'deleteWordBackward') return command(ev, KEY_MAP.Backspace, true);
+      if (ev.inputType === 'deleteWordForward') return command(ev, KEY_MAP.Delete, true);
+      if (ev.inputType === 'deleteByCut') return command(ev, KEY_MAP.Backspace, false);
       const key = editingKey(ev.inputType);
-      if (key) return command(ev, key);
+      if (key) return command(ev, key, false);
       forgetKey();
       if (ev.type === 'beforeinput' && !ev.cancelable) return;
       if (ev.inputType === 'insertText' || ev.inputType === 'insertFromPaste' ||
           ev.inputType === 'insertReplacementText') {
         const text = ev.data ?? ev.dataTransfer?.getData('text/plain') ?? node.value;
+        if (ev.type === 'input' && editor.justCommittedText && text === editor.justCommittedText) {
+          clearJustCommitted();
+          node.value = '';
+          return;
+        }
+        clearJustCommitted();
         if (text) {
           ev.preventDefault();
           if (editor.retry) editor.retry = edit(COMMIT, text) < 0;
+          else if (typeof mod._nova_r2d_text_replace_selection === 'function') replaceSelectionInternal(text);
           else edit(INSERT, text);
         }
       }
@@ -1434,6 +1585,70 @@ function createWebTextInput(mod, canvas, blocked, signal, heldKeys) {
     node.addEventListener('beforeinput', ordinaryInput, options);
     node.addEventListener('input', ordinaryInput, options);
     return editor;
+  }
+
+  function handleKeyDown(ev) {
+    if (!active || ev?.target !== active.node || blocked()) return false;
+    if (active.composing || ev.isComposing || ev.keyCode === 229) return true;
+    const code = resolveKeyCode(ev);
+    if (!code) return false;
+    const shift = Boolean(ev.shiftKey);
+    const ctrl = Boolean(ev.ctrlKey);
+    const meta = Boolean(ev.metaKey);
+    const alt = Boolean(ev.altKey);
+    const primaryMod = ctrl || meta;
+
+    // Select-All (Ctrl+A / Cmd+A)
+    if (primaryMod && !alt && !shift && code === KEY_MAP.KeyA) {
+      ev.preventDefault?.();
+      active.selectAll();
+      return true;
+    }
+
+    // Grapheme-cluster / word / line / document caret navigation & Shift-selection
+    if (!alt) {
+      let moveOp = -1;
+      if (code === KEY_MAP.ArrowLeft) {
+        moveOp = ctrl ? TEXT_CARET_MOVE.PREV_WORD : TEXT_CARET_MOVE.PREV_CLUSTER;
+      } else if (code === KEY_MAP.ArrowRight) {
+        moveOp = ctrl ? TEXT_CARET_MOVE.NEXT_WORD : TEXT_CARET_MOVE.NEXT_CLUSTER;
+      } else if (code === KEY_MAP.ArrowUp) {
+        moveOp = TEXT_CARET_MOVE.LINE_UP;
+      } else if (code === KEY_MAP.ArrowDown) {
+        moveOp = TEXT_CARET_MOVE.LINE_DOWN;
+      } else if (code === KEY_MAP.Home) {
+        moveOp = ctrl ? TEXT_CARET_MOVE.DOCUMENT_START : TEXT_CARET_MOVE.LINE_START;
+      } else if (code === KEY_MAP.End) {
+        moveOp = ctrl ? TEXT_CARET_MOVE.DOCUMENT_END : TEXT_CARET_MOVE.LINE_END;
+      }
+      if (moveOp >= 0) {
+        ev.preventDefault?.();
+        if (typeof mod._nova_r2d_text_move_caret === 'function') {
+          active.moveCaret(moveOp, shift);
+          return true;
+        }
+        return false;
+      }
+      if (code === KEY_MAP.Backspace || code === KEY_MAP.Delete) {
+        ev.preventDefault?.();
+        if (typeof mod._nova_r2d_text_delete === 'function') {
+          active.deleteText(code === KEY_MAP.Backspace ? -1 : 1, ctrl);
+          return true;
+        }
+        return false;
+      }
+    }
+    return false;
+  }
+
+  function getSelection() {
+    if (typeof mod._nova_r2d_text_selection_json === 'function') {
+      return JSON.parse(mod.UTF8ToString(mod._nova_r2d_text_selection_json()));
+    }
+    return {
+      focused: Boolean(active),
+      composing: Boolean(active && active.composing),
+    };
   }
 
   function sync() {
@@ -1458,7 +1673,19 @@ function createWebTextInput(mod, canvas, blocked, signal, heldKeys) {
     }
     if (fresh || document.activeElement === canvas) editor.node.focus({ preventScroll: true });
   }
-  return { sync, release, owns: target => Boolean(active && active.node === target) };
+  return {
+    sync,
+    release,
+    owns: target => Boolean(active && active.node === target),
+    isComposing: () => Boolean(active && active.composing),
+    handleKeyDown,
+    selectAll: () => (active ? active.selectAll() === 1 : false),
+    moveCaret: (moveOp, extendSelection = false) => (active ? active.moveCaret(moveOp, extendSelection) === 1 : false),
+    deleteText: (direction, byWord = false) => (active ? active.deleteText(direction, byWord) === 1 : false),
+    deleteSelection: () => (active ? active.deleteText(0, false) === 1 : false),
+    replaceSelection: text => (active ? active.replaceSelection(text) === 1 : false),
+    getSelection,
+  };
 }
 
 function resolveKeyCode(ev) {
@@ -2847,6 +3074,9 @@ async function prepareRuntime2D({
     mod.novaProjectLocales = localeTable;
     mod.novaProjectTextures = textureTable;
     mod.novaProjectUiFiles = uiTable;
+    if (manifest?.ui && typeof manifest.ui === 'object' && typeof manifest.ui.defaultTheme === 'string') {
+      mod.novaUiDefaultTheme = manifest.ui.defaultTheme;
+    }
     if (needsMount) {
       mountOpen = true;
       mod.novaMountInitialPackage = () => {
@@ -2886,6 +3116,7 @@ async function prepareRuntime2D({
     delete mod.novaProjectLocales;
     delete mod.novaProjectTextures;
     delete mod.novaProjectUiFiles;
+    delete mod.novaUiDefaultTheme;
     for (const a of Object.values(allocs)) {
       if (a && a.ptr) mod._free(a.ptr);
     }
@@ -3475,6 +3706,53 @@ async function prepareRuntime2D({
     return { ok: Boolean(ok), lastError: mod.UTF8ToString(mod._nova_r2d_last_error()), snapshot: getSnapshot() };
   }
 
+  function activeUiTheme() {
+    if (typeof mod._nova_r2d_active_ui_theme === 'function') {
+      return mod.UTF8ToString(mod._nova_r2d_active_ui_theme());
+    }
+    const snap = getSnapshot();
+    return snap?.uiTheme?.activeTheme || snap?.activeUiTheme || '';
+  }
+
+  function switchUiTheme(themeId) {
+    if (typeof mod._nova_r2d_switch_ui_theme !== 'function') {
+      return {
+        ok: false,
+        reason: 'ui_theme_switch_unavailable',
+        activeTheme: activeUiTheme(),
+        lastError: 'ui_theme_switch_unavailable',
+        snapshot: getSnapshot(),
+      };
+    }
+    const id = typeof themeId === 'string' ? themeId.trim() : '';
+    if (!isValidUiThemeId(id)) {
+      return {
+        ok: false,
+        reason: 'invalid_theme_id',
+        activeTheme: activeUiTheme(),
+        lastError: 'invalid_theme_id',
+        snapshot: getSnapshot(),
+      };
+    }
+    cancelAllPointers();
+    const idA = allocUtf8(mod, id);
+    let ok = 0;
+    try {
+      ok = mod._nova_r2d_switch_ui_theme(idA.ptr);
+    } finally {
+      mod._free(idA.ptr);
+    }
+    const snap = ok && !loopRunning ? presentWhenStopped() : getSnapshot();
+    return {
+      ok: Boolean(ok),
+      activeTheme: typeof mod._nova_r2d_active_ui_theme === 'function'
+        ? mod.UTF8ToString(mod._nova_r2d_active_ui_theme())
+        : (snap?.uiTheme?.activeTheme || snap?.activeUiTheme || ''),
+      lastError: ok ? '' : mod.UTF8ToString(mod._nova_r2d_last_error()),
+      snapshot: snap,
+    };
+  }
+
   if (spritePngBytes && spritePngBytes.length > 0) {
     const initPngRes = loadSpritePngBytes(spritePngBytes);
     if (!initPngRes.ok) {
@@ -4032,14 +4310,18 @@ async function prepareRuntime2D({
       return;
     }
     if (inputBlocked() || ev.isComposing || ev.keyCode === 229) return;
-    // Printable text comes from beforeinput/input, never a second gameplay key.
-    if (textInput?.owns(ev.target) && ev.key?.length === 1) return;
+    if (textInput?.owns(ev.target)) {
+      if (textInput.handleKeyDown(ev)) return;
+      // Printable text without primary shortcut modifiers comes from beforeinput/input, never a second gameplay key.
+      if (ev.key?.length === 1 && !ev.ctrlKey && !ev.metaKey && !ev.altKey) return;
+    }
     const code = resolveKeyCode(ev);
     if (!code) return;
     // A physical editing key is already routed below. Suppress the browser's
     // corresponding editing intent so it cannot delete or submit a second time.
     if (textInput?.owns(ev.target) && (code === KEY_MAP.Backspace || code === KEY_MAP.Delete ||
-        code === KEY_MAP.Enter || code === KEY_MAP.NumpadEnter)) {
+        code === KEY_MAP.Enter || code === KEY_MAP.NumpadEnter ||
+        code === KEY_MAP.Home || code === KEY_MAP.End)) {
       ev.preventDefault();
     }
     if (code === KEY_MAP.Space || code === KEY_MAP.ArrowUp || code === KEY_MAP.ArrowDown ||
@@ -4597,6 +4879,13 @@ async function prepareRuntime2D({
     pushUiWindowUrl,
     popUiWindow,
     closeUiWindow,
+    switchUiTheme,
+    activeUiTheme,
+    textSelection: () => (textInput ? textInput.getSelection() : { focused: false, composing: false }),
+    textSelectAll: () => (textInput ? textInput.selectAll() : false),
+    textMoveCaret: (moveOp, extendSelection = false) => (textInput ? textInput.moveCaret(moveOp, extendSelection) : false),
+    textReplaceSelection: text => (textInput ? textInput.replaceSelection(text) : false),
+    textDelete: (direction, byWord = false) => (textInput ? textInput.deleteText(direction, byWord) : false),
     triggerContextLoss,
     triggerContextRestore,
     retryContextRecovery,
@@ -4646,9 +4935,11 @@ if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     NOVA_WEB_HOST_CONFIG,
     KEY_MAP,
+    TEXT_CARET_MOVE,
     TOUCH_EVENT_KIND,
     ASYNC_VFS_ERR,
     SUSPEND_REASON,
+    isValidUiThemeId,
     resolveKeyCode,
     resolveKeyModifiers,
     resolvePointerButtonCode,

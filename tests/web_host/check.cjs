@@ -4,16 +4,48 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
 const [out, base] = process.argv.slice(2);
-const host = require(path.join(out, 'nova_web_host.js'));
+const vm = require('node:vm');
+const standaloneMode = !out;
+function loadTemplateHost() {
+  const tmplPath = path.resolve(__dirname, '../../templates/web/runtime2d_host.js.tmpl');
+  const src = fs.readFileSync(tmplPath, 'utf8')
+    .replace(/\{\{DYNAMIC_SCRIPT_ALLOWED\}\}/g, 'false')
+    .replace(/\{\{PRESENTATION_SPINE_ENABLED\}\}/g, '0')
+    .replace(/\{\{PRESENTATION_SPINE_REQUIRED\}\}/g, '0')
+    .replace(/\{\{PRESENTATION_SPINE_OFFICIAL\}\}/g, '0')
+    .replace(/\{\{SIMULATION_MODE\}\}/g, 'script-driven')
+    .replace(/\{\{GAME_ID\}\}/g, 'web_host_probe')
+    .replace(/\{\{BUILD_ID\}\}/g, 'nova-standalone-check')
+    .replace(/\{\{PROJECT_NAME\}\}/g, 'WebHostProbe')
+    .replace(/\{\{PROFILE\}\}/g, 'release-2d-web-static')
+    .replace(/\{\{TARGET\}\}/g, 'web')
+    .replace(/\{\{WEB_SCRIPT_PROFILE\}\}/g, 'nano-aot')
+    .replace(/\{\{API_SCHEMA_SHA256\}\}/g, '')
+    .replace(/\{\{PROJECT_INPUT_MAP_SHA256\}\}/g, '')
+    .replace(/\{\{SCRIPT_LEVEL_ASSETS_SHA256\}\}/g, '')
+    .replace(/\{\{[A-Z0-9_]+\}\}/g, '');
+  const modObj = { exports: {} };
+  const wrapper = vm.runInThisContext(`(function(module, exports, require) {\n${src}\n})`, { filename: tmplPath });
+  wrapper(modObj, modObj.exports, require);
+  return modObj.exports;
+}
+const host = standaloneMode ? loadTemplateHost() : require(path.join(out, 'nova_web_host.js'));
 const config = host.NOVA_WEB_HOST_CONFIG;
-const manifestPath = path.join(out, 'build-manifest.json');
-const manifestBytes = fs.readFileSync(manifestPath);
-const manifest = JSON.parse(manifestBytes);
-const wasmPath = path.join(out, config.wasmModule);
-const hasWasm = fs.existsSync(wasmPath);
+const manifestPath = standaloneMode ? null : path.join(out, 'build-manifest.json');
+const manifestBytes = standaloneMode ? null : fs.readFileSync(manifestPath);
+const manifest = standaloneMode ? {
+  gameId: config.gameId,
+  buildId: config.buildId,
+  runtimeMode: 'runtime-2d',
+  apiSchemaSha256: config.apiSchemaSha256,
+  artifacts: [],
+  subpackages: { bootstrap: { root: 'content/bootstrap.pak', dependencies: [] } },
+} : JSON.parse(manifestBytes);
+const wasmPath = standaloneMode ? null : path.join(out, config.wasmModule);
+const hasWasm = !standaloneMode && fs.existsSync(wasmPath);
 const wasm = hasWasm ? fs.readFileSync(wasmPath) : null;
-const packPath = path.join(out, 'content/bootstrap.pak');
-const pack = fs.readFileSync(packPath);
+const packPath = standaloneMode ? null : path.join(out, 'content/bootstrap.pak');
+const pack = standaloneMode ? Buffer.from(JSON.stringify({ runtime2d: {} })) : fs.readFileSync(packPath);
 
 function checkStandaloneLinearMemory() {
   const { LinearMemoryView } = require('../../shells/web/web_bridge.js');
@@ -167,6 +199,9 @@ function makeMockWasmModule({ renderScript = [1], growHeapOnBeginWrite = false }
   let surfVer = 1;
   let paused = false;
   let contextLost = false;
+  const knownThemes = new Set(['default', 'dark', 'nova-dark', 'high_contrast']);
+  let activeUiTheme = 'default';
+  let uiThemeGeneration = 1;
   const keyEvents = [];
   const touchEvents = [];
   const wheelEvents = [];
@@ -303,6 +338,18 @@ function makeMockWasmModule({ renderScript = [1], growHeapOnBeginWrite = false }
       complete(rLo);
       return 1;
     },
+    _nova_r2d_switch_ui_theme: ptr => {
+      const next = readStr(ptr);
+      if (!knownThemes.has(next)) {
+        lastError = 'ui_theme: unknown theme ' + next;
+        return 0;
+      }
+      activeUiTheme = next;
+      ++uiThemeGeneration;
+      lastError = '';
+      return 1;
+    },
+    _nova_r2d_active_ui_theme: () => allocStr(activeUiTheme),
     _nova_r2d_snapshot_json: () => {
       ++snapshotCalls;
       return allocStr(JSON.stringify({
@@ -311,6 +358,8 @@ function makeMockWasmModule({ renderScript = [1], growHeapOnBeginWrite = false }
         manualPaused: paused,
         deviceLost: contextLost,
         surfaceVersion: surfVer,
+        activeUiTheme,
+        uiTheme: { activeTheme: activeUiTheme, themeGeneration: uiThemeGeneration },
         webgl2: { isWebGL2: true, contextLost, deviceGeneration: devGen, glError: 0 },
       }));
     },
@@ -585,7 +634,7 @@ async function checkHostPurificationAndAsyncVfs() {
       signal: new AbortController().signal,
       fetchImpl: mockFetch,
     };
-    await checkProjectAtlasTiles(options);
+    if (!standaloneMode) await checkProjectAtlasTiles(options);
     const boot = host.startRuntime2D(options);
     assert.equal(await Promise.race([firstRaf.then(() => true), boot.then(() => false)]), true);
     assert.equal(typeof dom.fakeGl.__novaFboTracker, 'undefined', 'JS FBO monkey-patch must be absent');
@@ -621,6 +670,30 @@ async function checkHostPurificationAndAsyncVfs() {
     assert.equal(mock.stats.snapshotCalls, 0, 'zero snapshot JSON in rAF');
     assert.equal(dom.getStatusWrites(), 0, 'zero DOM writes in rAF');
     assert.equal(dom.getGlErrorCalls(), glErrBefore, 'zero glGetError in rAF');
+
+    // Runtime UI theme switch & snapshot reflection (Wave 3)
+    assert.equal(api.activeUiTheme(), 'default');
+    assert.equal(api.snapshot().activeUiTheme, 'default');
+    assert.equal(api.snapshot().uiTheme.activeTheme, 'default');
+    const swDark = api.switchUiTheme('dark');
+    assert.equal(swDark.ok, true);
+    assert.equal(swDark.activeTheme, 'dark');
+    assert.equal(swDark.snapshot.activeUiTheme, 'dark');
+    assert.equal(swDark.snapshot.uiTheme.activeTheme, 'dark');
+    assert.equal(swDark.snapshot.uiTheme.themeGeneration, 2);
+    const swHc = api.switchUiTheme('high_contrast');
+    assert.equal(swHc.ok, true);
+    assert.equal(swHc.activeTheme, 'high_contrast');
+    assert.equal(api.snapshot().uiTheme.themeGeneration, 3);
+    const swInvalid = api.switchUiTheme('../bad');
+    assert.equal(swInvalid.ok, false);
+    assert.equal(swInvalid.reason, 'invalid_theme_id');
+    assert.equal(api.activeUiTheme(), 'high_contrast');
+    const swUnknown = api.switchUiTheme('nonexistent_theme');
+    assert.equal(swUnknown.ok, false);
+    assert.equal(api.activeUiTheme(), 'high_contrast');
+    assert.equal(api.snapshot().activeUiTheme, 'high_contrast');
+    assert.equal(api.snapshot().uiTheme.themeGeneration, 3);
 
     // Physical Shift keys must reach the WASM action router independently of the modifier bits.
     for (const [code, key, value, mask] of [
@@ -1544,6 +1617,12 @@ async function checkHostPurificationAndAsyncVfs() {
 
 async function check() {
   checkStandaloneLinearMemory();
+  if (standaloneMode) {
+    require('./ime.cjs')(host);
+    await checkHostPurificationAndAsyncVfs();
+    console.log('Standalone Web host, IME/selection, AsyncVFS, and theme checks passed');
+    return;
+  }
   assert.equal(host.verifyCapabilityAgreement(manifest).ok, true);
   const dynamic = host.tryLoadDynamicScript(manifest, 'hot_b.das');
   assert.equal(dynamic.loaded, false);

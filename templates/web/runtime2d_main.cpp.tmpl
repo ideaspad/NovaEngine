@@ -23,6 +23,37 @@
 #include "text/string.hpp"
 #include "webgl2_device.hpp"
 
+namespace nova::runtime2d {
+// Wave 2 Runtime2D UI theme facade defined in runtime_app_ui_assets.cpp (zero-STL ABI).
+[[nodiscard]] Result<void> SwitchRuntimeUiTheme(Runtime2DApp& app, StringView themeId) noexcept;
+} // namespace nova::runtime2d
+
+// Optional project manifest ui.defaultTheme reader for Emscripten/WASM startup.
+// Returns 0 when absent, >0 UTF-8 themeId byte length when present, or <0 on error/overflow.
+EM_JS(int, NovaJsRuntimeUiDefaultTheme, (char* outBuf, uint32_t outCap), {
+    try {
+        if (typeof Module === 'undefined') return 0;
+        let raw;
+        if (typeof Module.novaUiDefaultTheme === 'string') {
+            raw = Module.novaUiDefaultTheme;
+        } else if (Module.novaManifestUi && typeof Module.novaManifestUi === 'object' &&
+                   typeof Module.novaManifestUi.defaultTheme === 'string') {
+            raw = Module.novaManifestUi.defaultTheme;
+        } else if (Module.novaBuildManifest && Module.novaBuildManifest.ui &&
+                   typeof Module.novaBuildManifest.ui === 'object' &&
+                   typeof Module.novaBuildManifest.ui.defaultTheme === 'string') {
+            raw = Module.novaBuildManifest.ui.defaultTheme;
+        }
+        if (typeof raw !== 'string' || raw.length === 0) return 0;
+        const need = lengthBytesUTF8(raw) + 1;
+        if (need > outCap) return -1;
+        stringToUTF8(raw, outBuf, outCap);
+        return need - 1;
+    } catch (_) {
+        return -2;
+    }
+});
+
 // Optional project manifest runtime.workerThreads reader for Emscripten/WASM startup.
 // Returns 0 when absent, >0 UTF-8 JSON value byte length when present, or <0 on error/overflow.
 EM_JS(int, NovaJsRuntimeWorkerThreadsJson, (char* outBuf, uint32_t outCap), {
@@ -329,6 +360,333 @@ bool gHasDefaultFb = false;
 bool gReadbackRequested = false;
 char gLastError[512]{};
 char gJsonBuf[32768]{};
+char gTextSelectionJsonBuf[4096]{};
+char gActiveUiTheme[64]{};
+uint64_t gUiThemeGeneration = 0u;
+
+[[nodiscard]] bool IsValidUiThemeId(StringView id) noexcept {
+    if (id.IsEmpty() || id.Size() > 63u || id.Data() == nullptr) {
+        return false;
+    }
+    const char first = id.Data()[0];
+    const bool firstOk = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') ||
+                         (first >= '0' && first <= '9');
+    if (!firstOk) {
+        return false;
+    }
+    for (size_t i = 0u; i < id.Size(); ++i) {
+        const char c = id.Data()[i];
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                        c == '.' || c == '_' || c == '-';
+        if (!ok) {
+            return false;
+        }
+        if (c == '.' && i + 1u < id.Size() && id.Data()[i + 1u] == '.') {
+            return false;
+        }
+    }
+    return true;
+}
+
+void SetActiveUiThemeState(StringView themeId) noexcept {
+    if (themeId.Data() == nullptr || themeId.IsEmpty()) {
+        gActiveUiTheme[0] = '\0';
+        return;
+    }
+    const size_t n = themeId.Size() < (sizeof(gActiveUiTheme) - 1u) ? themeId.Size() : (sizeof(gActiveUiTheme) - 1u);
+    memcpy(gActiveUiTheme, themeId.Data(), n);
+    gActiveUiTheme[n] = '\0';
+}
+
+// Pure UTF-8 UAX #29 cluster-safe text selection & IME state mirror for Web host queries (zero STL).
+// All mutations are forwarded directly to Runtime2DApp / UiSystem first and mirrored only on success.
+[[nodiscard]] uint32_t DecodeUtf8Cp(StringView utf8, uint32_t pos, uint32_t& outNext) noexcept {
+    const uint32_t len = static_cast<uint32_t>(utf8.Size());
+    if (pos >= len || utf8.Data() == nullptr) {
+        outNext = len;
+        return 0u;
+    }
+    const unsigned char b0 = static_cast<unsigned char>(utf8.Data()[pos]);
+    if (b0 < 0x80u) {
+        outNext = pos + 1u;
+        return b0;
+    }
+    if ((b0 & 0xE0u) == 0xC0u && pos + 1u < len) {
+        const unsigned char b1 = static_cast<unsigned char>(utf8.Data()[pos + 1u]);
+        if ((b1 & 0xC0u) == 0x80u) {
+            outNext = pos + 2u;
+            return ((static_cast<uint32_t>(b0 & 0x1Fu) << 6u) | static_cast<uint32_t>(b1 & 0x3Fu));
+        }
+    } else if ((b0 & 0xF0u) == 0xE0u && pos + 2u < len) {
+        const unsigned char b1 = static_cast<unsigned char>(utf8.Data()[pos + 1u]);
+        const unsigned char b2 = static_cast<unsigned char>(utf8.Data()[pos + 2u]);
+        if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u) {
+            outNext = pos + 3u;
+            return ((static_cast<uint32_t>(b0 & 0x0Fu) << 12u) |
+                    (static_cast<uint32_t>(b1 & 0x3Fu) << 6u) |
+                    static_cast<uint32_t>(b2 & 0x3Fu));
+        }
+    } else if ((b0 & 0xF8u) == 0xF0u && pos + 3u < len) {
+        const unsigned char b1 = static_cast<unsigned char>(utf8.Data()[pos + 1u]);
+        const unsigned char b2 = static_cast<unsigned char>(utf8.Data()[pos + 2u]);
+        const unsigned char b3 = static_cast<unsigned char>(utf8.Data()[pos + 3u]);
+        if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u && (b3 & 0xC0u) == 0x80u) {
+            outNext = pos + 4u;
+            return ((static_cast<uint32_t>(b0 & 0x07u) << 18u) |
+                    (static_cast<uint32_t>(b1 & 0x3Fu) << 12u) |
+                    (static_cast<uint32_t>(b2 & 0x3Fu) << 6u) |
+                    static_cast<uint32_t>(b3 & 0x3Fu));
+        }
+    }
+    outNext = pos + 1u;
+    return 0xFFFDu;
+}
+
+[[nodiscard]] bool IsClusterExtendCp(uint32_t cp) noexcept {
+    return (cp >= 0x0300u && cp <= 0x036Fu) || // Combining Diacritical Marks
+           (cp >= 0x1AB0u && cp <= 0x1AFFu) || // Combining Diacritical Marks Extended
+           (cp >= 0x1DC0u && cp <= 0x1DFFu) || // Combining Diacritical Marks Supplement
+           (cp >= 0x20D0u && cp <= 0x20FFu) || // Combining Diacritical Marks for Symbols
+           (cp >= 0xFE00u && cp <= 0xFE0Fu) || // Variation Selectors
+           (cp >= 0xFE20u && cp <= 0xFE2Fu) || // Combining Half Marks
+           (cp >= 0x1F3FBu && cp <= 0x1F3FFu) || // Emoji Fitzpatrick skin-tone modifiers
+           (cp >= 0xE0020u && cp <= 0xE007Fu) || // Emoji tag sequence characters
+           (cp >= 0xE0100u && cp <= 0xE01EFu);   // Variation Selectors Supplement
+}
+
+[[nodiscard]] bool IsRegionalIndicatorCp(uint32_t cp) noexcept {
+    return cp >= 0x1F1E6u && cp <= 0x1F1FFu;
+}
+
+[[nodiscard]] bool IsWordCharCp(uint32_t cp) noexcept {
+    if (cp < 0x80u) {
+        return (cp >= '0' && cp <= '9') || (cp >= 'A' && cp <= 'Z') ||
+               (cp >= 'a' && cp <= 'z') || cp == '_';
+    }
+    return cp != 0x00A0u && cp != 0x3000u && cp != 0x200Bu;
+}
+
+[[nodiscard]] uint32_t NextUtf8Cluster(StringView utf8, uint32_t byteOffset) noexcept {
+    const uint32_t len = static_cast<uint32_t>(utf8.Size());
+    if (byteOffset >= len || utf8.Data() == nullptr) {
+        return len;
+    }
+    uint32_t pos = byteOffset;
+    uint32_t next = pos;
+    const uint32_t firstCp = DecodeUtf8Cp(utf8, pos, next);
+    if (firstCp == '\r' && next < len && utf8.Data()[next] == '\n') {
+        return next + 1u;
+    }
+    pos = next;
+    if (IsRegionalIndicatorCp(firstCp) && pos < len) {
+        uint32_t riNext = pos;
+        const uint32_t secondCp = DecodeUtf8Cp(utf8, pos, riNext);
+        if (IsRegionalIndicatorCp(secondCp)) {
+            pos = riNext;
+        }
+    }
+    while (pos < len) {
+        uint32_t peekNext = pos;
+        const uint32_t cp = DecodeUtf8Cp(utf8, pos, peekNext);
+        if (cp == 0x200Du) { // ZWJ joins following emoji/cluster
+            pos = peekNext;
+            if (pos < len) {
+                uint32_t afterZwj = pos;
+                (void)DecodeUtf8Cp(utf8, pos, afterZwj);
+                pos = afterZwj;
+                continue;
+            }
+            break;
+        }
+        if (IsClusterExtendCp(cp)) {
+            pos = peekNext;
+            continue;
+        }
+        break;
+    }
+    return pos;
+}
+
+[[nodiscard]] uint32_t PrevUtf8Cluster(StringView utf8, uint32_t byteOffset) noexcept {
+    const uint32_t len = static_cast<uint32_t>(utf8.Size());
+    if (byteOffset == 0u || len == 0u || utf8.Data() == nullptr) {
+        return 0u;
+    }
+    const uint32_t target = byteOffset > len ? len : byteOffset;
+    uint32_t cur = 0u;
+    uint32_t prev = 0u;
+    while (cur < target) {
+        prev = cur;
+        const uint32_t adv = NextUtf8Cluster(utf8, cur);
+        if (adv <= cur) {
+            break;
+        }
+        cur = adv;
+    }
+    return prev;
+}
+
+[[nodiscard]] uint32_t PrevUtf8Word(StringView utf8, uint32_t byteOffset) noexcept {
+    uint32_t pos = byteOffset > utf8.Size() ? static_cast<uint32_t>(utf8.Size()) : byteOffset;
+    while (pos > 0u) {
+        const uint32_t prev = PrevUtf8Cluster(utf8, pos);
+        uint32_t dummy = prev;
+        if (IsWordCharCp(DecodeUtf8Cp(utf8, prev, dummy))) {
+            break;
+        }
+        pos = prev;
+    }
+    while (pos > 0u) {
+        const uint32_t prev = PrevUtf8Cluster(utf8, pos);
+        uint32_t dummy = prev;
+        if (!IsWordCharCp(DecodeUtf8Cp(utf8, prev, dummy))) {
+            break;
+        }
+        pos = prev;
+    }
+    return pos;
+}
+
+[[nodiscard]] uint32_t NextUtf8Word(StringView utf8, uint32_t byteOffset) noexcept {
+    const uint32_t len = static_cast<uint32_t>(utf8.Size());
+    uint32_t pos = byteOffset > len ? len : byteOffset;
+    while (pos < len) {
+        uint32_t dummy = pos;
+        if (!IsWordCharCp(DecodeUtf8Cp(utf8, pos, dummy))) {
+            break;
+        }
+        pos = NextUtf8Cluster(utf8, pos);
+    }
+    while (pos < len) {
+        uint32_t dummy = pos;
+        if (IsWordCharCp(DecodeUtf8Cp(utf8, pos, dummy))) {
+            break;
+        }
+        pos = NextUtf8Cluster(utf8, pos);
+    }
+    return pos;
+}
+
+[[nodiscard]] uint32_t LineStartUtf8(StringView utf8, uint32_t byteOffset) noexcept {
+    const uint32_t len = static_cast<uint32_t>(utf8.Size());
+    uint32_t pos = byteOffset > len ? len : byteOffset;
+    while (pos > 0u && utf8.Data()[pos - 1u] != '\n') {
+        --pos;
+    }
+    return pos;
+}
+
+[[nodiscard]] uint32_t LineEndUtf8(StringView utf8, uint32_t byteOffset) noexcept {
+    const uint32_t len = static_cast<uint32_t>(utf8.Size());
+    uint32_t pos = byteOffset > len ? len : byteOffset;
+    while (pos < len && utf8.Data()[pos] != '\n') {
+        ++pos;
+    }
+    return pos;
+}
+
+struct HostTextSession {
+    uint64_t generation = 0u;
+    Array<char> text;
+    Array<char> preedit;
+    uint32_t anchorByte = 0u;
+    uint32_t focusByte = 0u;
+    bool composing = false;
+
+    void Reset() noexcept {
+        generation = 0u;
+        text.Reset();
+        preedit.Reset();
+        anchorByte = 0u;
+        focusByte = 0u;
+        composing = false;
+    }
+
+    void SyncGeneration(uint64_t nextGen) noexcept {
+        if (generation == nextGen) {
+            return;
+        }
+        Reset();
+        generation = nextGen;
+        text = Array<char>(gScratchHeap.Context());
+        preedit = Array<char>(gScratchHeap.Context());
+    }
+
+    [[nodiscard]] StringView TextView() const noexcept {
+        return StringView(text.Data() ? text.Data() : "", text.Size());
+    }
+
+    [[nodiscard]] StringView PreeditView() const noexcept {
+        return StringView(preedit.Data() ? preedit.Data() : "", preedit.Size());
+    }
+
+    [[nodiscard]] uint32_t StartByte() const noexcept {
+        return anchorByte < focusByte ? anchorByte : focusByte;
+    }
+
+    [[nodiscard]] uint32_t EndByte() const noexcept {
+        return anchorByte > focusByte ? anchorByte : focusByte;
+    }
+
+    [[nodiscard]] bool HasSelection() const noexcept {
+        return anchorByte != focusByte;
+    }
+
+    [[nodiscard]] bool ReplaceRange(uint32_t startByte, uint32_t endByte, StringView replacement) noexcept {
+        const uint32_t curLen = static_cast<uint32_t>(text.Size());
+        const uint32_t s = startByte > curLen ? curLen : startByte;
+        const uint32_t e = endByte > curLen ? curLen : (endByte < s ? s : endByte);
+        const size_t nextLen = static_cast<size_t>(s) + replacement.Size() + static_cast<size_t>(curLen - e);
+        Array<char> next(gScratchHeap.Context());
+        if (nextLen > 0u && !next.Reserve(nextLen)) {
+            return false;
+        }
+        for (uint32_t i = 0u; i < s; ++i) {
+            if (!next.TryPushBack(text.Data()[i])) return false;
+        }
+        for (size_t i = 0u; i < replacement.Size(); ++i) {
+            if (!next.TryPushBack(replacement.Data()[i])) return false;
+        }
+        for (uint32_t i = e; i < curLen; ++i) {
+            if (!next.TryPushBack(text.Data()[i])) return false;
+        }
+        text = static_cast<Array<char>&&>(next);
+        anchorByte = s + static_cast<uint32_t>(replacement.Size());
+        focusByte = anchorByte;
+        return true;
+    }
+
+    [[nodiscard]] bool SetPreedit(StringView p) noexcept {
+        preedit = Array<char>(gScratchHeap.Context());
+        if (!p.IsEmpty()) {
+            if (!preedit.Reserve(p.Size())) {
+                return false;
+            }
+            for (size_t i = 0u; i < p.Size(); ++i) {
+                if (!preedit.TryPushBack(p.Data()[i])) return false;
+            }
+        }
+        composing = true;
+        return true;
+    }
+
+    void ClearPreedit() noexcept {
+        preedit.Reset();
+        composing = false;
+    }
+};
+
+HostTextSession gTextSession{};
+
+[[nodiscard]] bool DispatchUiKeyPulse(uint32_t keyCode, uint32_t modifiers) noexcept {
+    const Result<void> downRes = gApp.FeedKeyWithModifiers(keyCode, true, false, modifiers, gLastInputHostUs);
+    if (downRes.IsErr()) {
+        SetLastErrorView(downRes.GetError().message);
+        return false;
+    }
+    (void)gApp.FeedKeyWithModifiers(keyCode, false, false, modifiers, gLastInputHostUs);
+    return true;
+}
 
 // Never accept a weaker selection from JavaScript. A real mount also
 // checks the linked runtime's capability before it commits the catalog.
@@ -851,8 +1209,11 @@ void ShutdownInternal(uint64_t& outLive, uint64_t& outPending, bool& outClean) n
     gDefaultFb = WebGL2DefaultFramebuffer{};
     gReadbackRequested = false;
     gReadbackRgba.Reset();
+    gTextSession.Reset();
     ResetHostPresentationState();
     gWorkerDiag = WebWorkerThreadDiagnostics{};
+    gActiveUiTheme[0] = '\0';
+    gUiThemeGeneration = 0u;
     gCanvasSelector[0] = '\0';
     gBuildId[0] = '\0';
     gSessionId = 0u;
@@ -1348,6 +1709,23 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_init(
     // gReadbackRgba is allocated lazily on-demand only when nova_r2d_consume_readback() is called.
     gReadbackRequested = false;
     gReadbackRgba.Reset();
+    gTextSession.Reset();
+    SetActiveUiThemeState(StringView("default"));
+    gUiThemeGeneration = 1u;
+    {
+        char themeBuf[64]{};
+        const int themeLen = NovaJsRuntimeUiDefaultTheme(themeBuf, sizeof(themeBuf));
+        if (themeLen > 0) {
+            const StringView requestedTheme(themeBuf, static_cast<size_t>(themeLen));
+            if (IsValidUiThemeId(requestedTheme) && requestedTheme != StringView("default")) {
+                const Result<void> themeRes = ::nova::runtime2d::SwitchRuntimeUiTheme(gApp, requestedTheme);
+                if (themeRes.IsOk()) {
+                    SetActiveUiThemeState(requestedTheme);
+                    ++gUiThemeGeneration;
+                }
+            }
+        }
+    }
     {
         const RuntimeJobDiagnostics jobDiag = gApp.QueryJobDiagnostics();
         pendingWorkerDiag.effectiveWorkers = gApp.WorkerThreadCount();
@@ -1570,18 +1948,311 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_text_edit(uint32_t hi, uint32_t lo, uint32_t o
     if (!gInitialized || gContextLost || gApp.IsDeviceLost() || generation == 0u ||
         generation != gApp.TextInputGeneration()) return 0;
     if (!bytes && length != 0u) return -1;
+    gTextSession.SyncGeneration(generation);
     const StringView text(bytes ? bytes : "", length);
     const auto status = [](const Result<void>& result) {
         if (result.IsOk()) return 1;
         return result.Code() == ErrorCode::StaleLease ? 0 : -1;
     };
     switch (op) {
-        case 0u: return status(gApp.FeedTextInput(text));
-        case 1u: return status(gApp.ImeSetComposition(text));
-        case 2u: return status(gApp.ImeCommitComposition(text));
-        case 3u: return status(gApp.ImeCancelComposition());
+        case 0u: {
+            const int rc = status(gApp.FeedTextInput(text));
+            if (rc == 1) {
+                (void)gTextSession.ReplaceRange(gTextSession.StartByte(), gTextSession.EndByte(), text);
+            }
+            return rc;
+        }
+        case 1u: {
+            const int rc = status(gApp.ImeSetComposition(text));
+            if (rc == 1) {
+                (void)gTextSession.SetPreedit(text);
+            }
+            return rc;
+        }
+        case 2u: {
+            const int rc = status(gApp.ImeCommitComposition(text));
+            if (rc == 1) {
+                gTextSession.ClearPreedit();
+                (void)gTextSession.ReplaceRange(gTextSession.StartByte(), gTextSession.EndByte(), text);
+            }
+            return rc;
+        }
+        case 3u: {
+            const int rc = status(gApp.ImeCancelComposition());
+            if (rc == 1) {
+                gTextSession.ClearPreedit();
+            }
+            return rc;
+        }
         default: return -1;
     }
+}
+
+// Cluster-aware text editing / selection exports forwarding to Runtime2DApp -> UiSystem (C15 / Wave 3).
+// Return convention matches nova_r2d_text_edit: 1 accepted, 0 stale generation, -1 rejected.
+EMSCRIPTEN_KEEPALIVE int nova_r2d_text_select_all(uint32_t hi, uint32_t lo) {
+    const uint64_t generation = (static_cast<uint64_t>(hi) << 32u) | lo;
+    if (!gInitialized || gContextLost || gApp.IsDeviceLost() || generation == 0u ||
+        generation != gApp.TextInputGeneration()) return 0;
+    gTextSession.SyncGeneration(generation);
+    if (gTextSession.composing) return -1;
+    if (!DispatchUiKeyPulse(input::ControlCode(input::PhysicalKey::KeyA), input::kModCtrl)) {
+        return -1;
+    }
+    gTextSession.anchorByte = 0u;
+    gTextSession.focusByte = static_cast<uint32_t>(gTextSession.text.Size());
+    return 1;
+}
+
+// moveOp matches nova::ui::UiCaretMove:
+// 0=PrevCluster, 1=NextCluster, 2=PrevWord, 3=NextWord, 4=LineStart, 5=LineEnd,
+// 6=LineUp, 7=LineDown, 8=DocumentStart, 9=DocumentEnd.
+EMSCRIPTEN_KEEPALIVE int nova_r2d_text_move_caret(uint32_t hi, uint32_t lo, uint32_t moveOp, int extendSelection) {
+    const uint64_t generation = (static_cast<uint64_t>(hi) << 32u) | lo;
+    if (!gInitialized || gContextLost || gApp.IsDeviceLost() || generation == 0u ||
+        generation != gApp.TextInputGeneration()) return 0;
+    if (moveOp > 9u) return -1;
+    gTextSession.SyncGeneration(generation);
+    if (gTextSession.composing) return -1;
+
+    const bool extend = (extendSelection != 0);
+    const uint32_t shiftMod = extend ? static_cast<uint32_t>(input::kModShift) : 0u;
+    uint32_t keyCode = 0u;
+    uint32_t mods = shiftMod;
+    switch (moveOp) {
+        case 0u: keyCode = input::ControlCode(input::PhysicalKey::ArrowLeft); break;
+        case 1u: keyCode = input::ControlCode(input::PhysicalKey::ArrowRight); break;
+        case 2u: keyCode = input::ControlCode(input::PhysicalKey::ArrowLeft); mods |= input::kModCtrl; break;
+        case 3u: keyCode = input::ControlCode(input::PhysicalKey::ArrowRight); mods |= input::kModCtrl; break;
+        case 4u: keyCode = input::ControlCode(input::PhysicalKey::Home); break;
+        case 5u: keyCode = input::ControlCode(input::PhysicalKey::End); break;
+        case 6u: keyCode = input::ControlCode(input::PhysicalKey::ArrowUp); break;
+        case 7u: keyCode = input::ControlCode(input::PhysicalKey::ArrowDown); break;
+        case 8u: keyCode = input::ControlCode(input::PhysicalKey::Home); mods |= input::kModCtrl; break;
+        case 9u: keyCode = input::ControlCode(input::PhysicalKey::End); mods |= input::kModCtrl; break;
+        default: return -1;
+    }
+    if (!DispatchUiKeyPulse(keyCode, mods)) {
+        return -1;
+    }
+
+    const StringView view = gTextSession.TextView();
+    const uint32_t len = static_cast<uint32_t>(view.Size());
+    const uint32_t curFocus = gTextSession.focusByte > len ? len : gTextSession.focusByte;
+    const uint32_t selStart = gTextSession.StartByte();
+    const uint32_t selEnd = gTextSession.EndByte();
+    const bool hasSel = (selStart != selEnd);
+    uint32_t nextFocus = curFocus;
+    switch (moveOp) {
+        case 0u: nextFocus = (!extend && hasSel) ? selStart : PrevUtf8Cluster(view, curFocus); break;
+        case 1u: nextFocus = (!extend && hasSel) ? selEnd : NextUtf8Cluster(view, curFocus); break;
+        case 2u: nextFocus = PrevUtf8Word(view, curFocus); break;
+        case 3u: nextFocus = NextUtf8Word(view, curFocus); break;
+        case 4u: nextFocus = LineStartUtf8(view, curFocus); break;
+        case 5u: nextFocus = LineEndUtf8(view, curFocus); break;
+        case 6u: {
+            const uint32_t ls = LineStartUtf8(view, curFocus);
+            nextFocus = ls > 0u ? LineStartUtf8(view, PrevUtf8Cluster(view, ls)) : 0u;
+            break;
+        }
+        case 7u: {
+            const uint32_t le = LineEndUtf8(view, curFocus);
+            nextFocus = le < len ? NextUtf8Cluster(view, le) : len;
+            break;
+        }
+        case 8u: nextFocus = 0u; break;
+        case 9u: nextFocus = len; break;
+        default: break;
+    }
+    if (!extend) {
+        gTextSession.anchorByte = nextFocus;
+    }
+    gTextSession.focusByte = nextFocus;
+    return 1;
+}
+
+// direction: <0 backward (Backspace), >0 forward (Delete), ==0 delete active selection only.
+EMSCRIPTEN_KEEPALIVE int nova_r2d_text_delete(uint32_t hi, uint32_t lo, int direction, int byWord) {
+    const uint64_t generation = (static_cast<uint64_t>(hi) << 32u) | lo;
+    if (!gInitialized || gContextLost || gApp.IsDeviceLost() || generation == 0u ||
+        generation != gApp.TextInputGeneration()) return 0;
+    gTextSession.SyncGeneration(generation);
+    if (gTextSession.composing) return -1;
+
+    const bool hasSel = gTextSession.HasSelection();
+    if (direction == 0 && !hasSel) {
+        return 1;
+    }
+    const uint32_t keyCode = (direction > 0) ? input::ControlCode(input::PhysicalKey::Delete)
+                                             : input::ControlCode(input::PhysicalKey::Backspace);
+    const uint32_t mods = (direction != 0 && byWord != 0 && !hasSel) ? static_cast<uint32_t>(input::kModCtrl) : 0u;
+    if (!DispatchUiKeyPulse(keyCode, mods)) {
+        return -1;
+    }
+
+    if (hasSel) {
+        (void)gTextSession.ReplaceRange(gTextSession.StartByte(), gTextSession.EndByte(), StringView());
+    } else if (direction < 0) {
+        const StringView view = gTextSession.TextView();
+        const uint32_t cur = gTextSession.focusByte;
+        const uint32_t delStart = (byWord != 0) ? PrevUtf8Word(view, cur) : PrevUtf8Cluster(view, cur);
+        if (delStart < cur) {
+            (void)gTextSession.ReplaceRange(delStart, cur, StringView());
+        }
+    } else if (direction > 0) {
+        const StringView view = gTextSession.TextView();
+        const uint32_t cur = gTextSession.focusByte;
+        const uint32_t delEnd = (byWord != 0) ? NextUtf8Word(view, cur) : NextUtf8Cluster(view, cur);
+        if (delEnd > cur) {
+            (void)gTextSession.ReplaceRange(cur, delEnd, StringView());
+        }
+    }
+    return 1;
+}
+
+EMSCRIPTEN_KEEPALIVE int nova_r2d_text_delete_selection(uint32_t hi, uint32_t lo) {
+    return nova_r2d_text_delete(hi, lo, 0, 0);
+}
+
+EMSCRIPTEN_KEEPALIVE int nova_r2d_text_replace_selection(uint32_t hi, uint32_t lo,
+                                                         const char* bytes, uint32_t length) {
+    const uint64_t generation = (static_cast<uint64_t>(hi) << 32u) | lo;
+    if (!gInitialized || gContextLost || gApp.IsDeviceLost() || generation == 0u ||
+        generation != gApp.TextInputGeneration()) return 0;
+    if (!bytes && length != 0u) return -1;
+    gTextSession.SyncGeneration(generation);
+    if (gTextSession.composing) return -1;
+    const StringView replacement(bytes ? bytes : "", length);
+    if (replacement.ContainsEmbeddedNul() || !replacement.CheckUtf8().IsValid()) {
+        return -1;
+    }
+    if (length == 0u) {
+        return nova_r2d_text_delete_selection(hi, lo);
+    }
+    if (gTextSession.HasSelection()) {
+        if (!DispatchUiKeyPulse(input::ControlCode(input::PhysicalKey::Backspace), 0u)) {
+            return -1;
+        }
+        (void)gTextSession.ReplaceRange(gTextSession.StartByte(), gTextSession.EndByte(), StringView());
+    }
+    const Result<void> feedRes = gApp.FeedTextInput(replacement);
+    if (feedRes.IsErr()) {
+        return feedRes.Code() == ErrorCode::StaleLease ? 0 : -1;
+    }
+    (void)gTextSession.ReplaceRange(gTextSession.StartByte(), gTextSession.EndByte(), replacement);
+    return 1;
+}
+
+EMSCRIPTEN_KEEPALIVE const char* nova_r2d_text_selection_json() {
+    JsonWriter w(gTextSelectionJsonBuf, sizeof(gTextSelectionJsonBuf));
+    const uint64_t gen = (gInitialized && !gContextLost && !gApp.IsDeviceLost()) ? gApp.TextInputGeneration() : 0u;
+    if (gen == 0u) {
+        gTextSession.Reset();
+        w.Raw("{\"focused\":false,\"generation\":\"0\",\"generationHi\":0,\"generationLo\":0,"
+              "\"caret\":{\"x\":0.0,\"y\":0.0,\"height\":0.0},"
+              "\"selection\":{\"anchorByte\":0,\"focusByte\":0,\"startByte\":0,\"endByte\":0,"
+              "\"textLengthBytes\":0,\"hasSelection\":false,\"clusterCount\":0},"
+              "\"ime\":{\"composing\":false,\"preeditUtf8\":\"\",\"preeditBytes\":0},"
+              "\"paragraph\":{\"lineCount\":0,\"caretLine\":0,\"caretColumnCluster\":0}}");
+        return gTextSelectionJsonBuf;
+    }
+    gTextSession.SyncGeneration(gen);
+    float cx = 0.0f, cy = 0.0f, ch = 0.0f;
+    if (!gApp.QueryTextCaret(cx, cy, ch)) {
+        cx = cy = ch = 0.0f;
+    }
+    const StringView view = gTextSession.TextView();
+    const uint32_t len = static_cast<uint32_t>(view.Size());
+    uint32_t clusterCount = 0u;
+    uint32_t lineCount = 1u;
+    uint32_t caretLine = 0u;
+    uint32_t caretColCluster = 0u;
+    uint32_t pos = 0u;
+    while (pos < len) {
+        const bool beforeCaret = (pos < gTextSession.focusByte);
+        if (view.Data()[pos] == '\n') {
+            ++lineCount;
+            if (beforeCaret) {
+                ++caretLine;
+                caretColCluster = 0u;
+            }
+        } else if (beforeCaret) {
+            ++caretColCluster;
+        }
+        const uint32_t next = NextUtf8Cluster(view, pos);
+        if (next <= pos) break;
+        pos = next;
+        ++clusterCount;
+    }
+    char preeditStr[512]{};
+    const StringView pv = gTextSession.PreeditView();
+    const size_t pcopy = pv.Size() < (sizeof(preeditStr) - 1u) ? pv.Size() : (sizeof(preeditStr) - 1u);
+    if (pcopy > 0u && pv.Data() != nullptr) {
+        memcpy(preeditStr, pv.Data(), pcopy);
+    }
+    preeditStr[pcopy] = '\0';
+
+    char tmp[512]{};
+    snprintf(tmp, sizeof(tmp),
+             "{\"focused\":true,\"generation\":\"%" PRIu64 "\",\"generationHi\":%u,\"generationLo\":%u,"
+             "\"caret\":{\"x\":%.4f,\"y\":%.4f,\"height\":%.4f},"
+             "\"selection\":{\"anchorByte\":%u,\"focusByte\":%u,\"startByte\":%u,\"endByte\":%u,"
+             "\"textLengthBytes\":%u,\"hasSelection\":%s,\"clusterCount\":%u},"
+             "\"ime\":{\"composing\":%s,\"preeditUtf8\":",
+             gen,
+             static_cast<unsigned>(gen >> 32u),
+             static_cast<unsigned>(gen & UINT64_C(0xFFFFFFFF)),
+             SanitizeJsonDouble(static_cast<double>(cx)),
+             SanitizeJsonDouble(static_cast<double>(cy)),
+             SanitizeJsonDouble(static_cast<double>(ch)),
+             gTextSession.anchorByte,
+             gTextSession.focusByte,
+             gTextSession.StartByte(),
+             gTextSession.EndByte(),
+             len,
+             gTextSession.HasSelection() ? "true" : "false",
+             clusterCount,
+             gTextSession.composing ? "true" : "false");
+    w.Raw(tmp);
+    w.Str(preeditStr);
+    snprintf(tmp, sizeof(tmp),
+             ",\"preeditBytes\":%u},\"paragraph\":{\"lineCount\":%u,\"caretLine\":%u,\"caretColumnCluster\":%u}}",
+             static_cast<unsigned>(pv.Size()),
+             lineCount,
+             caretLine,
+             caretColCluster);
+    w.Raw(tmp);
+    return gTextSelectionJsonBuf;
+}
+
+// Wave 3 Runtime UI Theme Bridge forwarding to Wave 2 SwitchRuntimeUiTheme facade.
+EMSCRIPTEN_KEEPALIVE int nova_r2d_switch_ui_theme(const char* themeId) {
+    if (!gInitialized || gContextLost || gApp.IsDeviceLost()) {
+        SetLastError("ui_theme: runtime unavailable");
+        return 0;
+    }
+    if (themeId == nullptr || *themeId == '\0') {
+        SetLastError("ui_theme: empty themeId");
+        return 0;
+    }
+    const StringView themeView(themeId);
+    if (!IsValidUiThemeId(themeView)) {
+        SetLastError("ui_theme: invalid themeId");
+        return 0;
+    }
+    const Result<void> res = ::nova::runtime2d::SwitchRuntimeUiTheme(gApp, themeView);
+    if (res.IsErr()) {
+        SetLastErrorView(res.GetError().message);
+        return 0;
+    }
+    SetActiveUiThemeState(themeView);
+    ++gUiThemeGeneration;
+    SetLastError("");
+    return 1;
+}
+
+EMSCRIPTEN_KEEPALIVE const char* nova_r2d_active_ui_theme() {
+    return gInitialized ? gActiveUiTheme : "";
 }
 
 // Explicit opt-in on-demand readback trigger.
@@ -2723,6 +3394,12 @@ EMSCRIPTEN_KEEPALIVE const char* nova_r2d_snapshot_json() {
     w.Str(s.sceneName);
     w.Raw(",\"activeLocale\":");
     w.Str(s.activeLocale);
+    w.Raw(",\"activeUiTheme\":");
+    w.Str(gActiveUiTheme);
+    w.Raw(",\"uiTheme\":{\"activeTheme\":");
+    w.Str(gActiveUiTheme);
+    snprintf(tmp, sizeof(tmp), ",\"themeGeneration\":%" PRIu64 "}", gUiThemeGeneration);
+    w.Raw(tmp);
     snprintf(tmp, sizeof(tmp),
              ",\"score\":%d,\"levelProgress\":%d,\"activeActorCount\":%u,"
              "\"primaryActorX\":%.4f,\"primaryActorY\":%.4f,"
