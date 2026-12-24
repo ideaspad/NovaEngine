@@ -1036,6 +1036,307 @@ void Cmd06InStreamBarriersFinishIntoAndValidation(TestContext& context) {
     NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
 }
 
+struct DeferredDrainProbe {
+    u64 ids[16]{};
+    u64 byteSizes[16]{};
+    size_t count = 0;
+};
+
+void DeferredDrainCallback(void* context, const DeletionRecord& record) noexcept {
+    auto* probe = static_cast<DeferredDrainProbe*>(context);
+    if (probe != nullptr && probe->count < 16u) {
+        probe->ids[probe->count] = record.id;
+        probe->byteSizes[probe->count] = record.byteSize;
+        ++probe->count;
+    }
+}
+
+void Def01CategoryLedgerAndBackpressure(TestContext& context) {
+    TestAllocator allocator;
+    {
+        // Category names & ResourceKind mapping coverage.
+        NOVA_CHECK(context, kRhiResourceCategoryCount == 9u);
+        NOVA_CHECK(context, StringView(RhiResourceCategoryName(RhiResourceCategory::Buffer)) == StringView("Buffer"));
+        NOVA_CHECK(context, StringView(RhiResourceCategoryName(RhiResourceCategory::Texture)) == StringView("Texture"));
+        NOVA_CHECK(context, StringView(RhiResourceCategoryName(RhiResourceCategory::Sampler)) == StringView("Sampler"));
+        NOVA_CHECK(context, StringView(RhiResourceCategoryName(RhiResourceCategory::BindGroupLayout)) ==
+                                   StringView("BindGroupLayout"));
+        NOVA_CHECK(context, StringView(RhiResourceCategoryName(RhiResourceCategory::BindGroup)) ==
+                                   StringView("BindGroup"));
+        NOVA_CHECK(context, StringView(RhiResourceCategoryName(RhiResourceCategory::ShaderModule)) ==
+                                   StringView("ShaderModule"));
+        NOVA_CHECK(context, StringView(RhiResourceCategoryName(RhiResourceCategory::RenderPipeline)) ==
+                                   StringView("RenderPipeline"));
+        NOVA_CHECK(context, StringView(RhiResourceCategoryName(RhiResourceCategory::ComputePipeline)) ==
+                                   StringView("ComputePipeline"));
+        NOVA_CHECK(context, StringView(RhiResourceCategoryName(RhiResourceCategory::Swapchain)) ==
+                                   StringView("Swapchain"));
+        NOVA_CHECK(context, StringView(RhiResourceCategoryName(RhiResourceCategory::Count)) == StringView("Unknown"));
+        NOVA_CHECK(context, StringView(RhiResourceCategoryName(static_cast<RhiResourceCategory>(99))) ==
+                                   StringView("Unknown"));
+
+        RhiResourceCategory mapped = RhiResourceCategory::Count;
+        NOVA_CHECK(context, TryResourceKindToCategory(ResourceKind::Buffer, mapped) &&
+                                   mapped == RhiResourceCategory::Buffer);
+        NOVA_CHECK(context, TryResourceKindToCategory(ResourceKind::Texture, mapped) &&
+                                   mapped == RhiResourceCategory::Texture);
+        NOVA_CHECK(context, TryResourceKindToCategory(ResourceKind::Sampler, mapped) &&
+                                   mapped == RhiResourceCategory::Sampler);
+        NOVA_CHECK(context, TryResourceKindToCategory(ResourceKind::BindGroupLayout, mapped) &&
+                                   mapped == RhiResourceCategory::BindGroupLayout);
+        NOVA_CHECK(context, TryResourceKindToCategory(ResourceKind::BindGroup, mapped) &&
+                                   mapped == RhiResourceCategory::BindGroup);
+        NOVA_CHECK(context, TryResourceKindToCategory(ResourceKind::ShaderModule, mapped) &&
+                                   mapped == RhiResourceCategory::ShaderModule);
+        NOVA_CHECK(context, TryResourceKindToCategory(ResourceKind::RenderPipeline, mapped) &&
+                                   mapped == RhiResourceCategory::RenderPipeline);
+        NOVA_CHECK(context, TryResourceKindToCategory(ResourceKind::Swapchain, mapped) &&
+                                   mapped == RhiResourceCategory::Swapchain);
+        NOVA_CHECK(context, !TryResourceKindToCategory(ResourceKind::TextureView, mapped));
+        NOVA_CHECK(context, !TryResourceKindToCategory(ResourceKind::PipelineLayout, mapped));
+        NOVA_CHECK(context, !TryResourceKindToCategory(ResourceKind::Fence, mapped));
+        NOVA_CHECK(context, !TryResourceKindToCategory(static_cast<ResourceKind>(99), mapped));
+
+        // Uninitialized queue defaults and safe queries.
+        DeferredDeletionQueue queue;
+        NOVA_CHECK(context, queue.PendingCount() == 0u && queue.PendingBytes() == 0u && queue.PeakDepth() == 0u &&
+                                   queue.ForcedDrainCount() == 0u && queue.EnqueueRejectCount() == 0u &&
+                                   queue.UtilizationPercent() == 0u && !queue.IsBackpressured() &&
+                                   !queue.IsBackpressured(0u));
+        NOVA_CHECK(context, queue.PendingCountForCategory(RhiResourceCategory::Count) == 0u &&
+                                   queue.PendingBytesForCategory(RhiResourceCategory::Count) == 0u);
+
+        // Initialize with bounded capacity = 4 and verify per-category pending counts/bytes & backpressure.
+        NOVA_CHECK(context, queue.Initialize(allocator.Context(), 4u).IsOk());
+        NOVA_CHECK(context, queue.Capacity() == 4u && queue.UtilizationPercent() == 0u && !queue.IsBackpressured(75u));
+
+        // Invalid id=0 rejection does not inflate EnqueueRejectCount.
+        NOVA_CHECK(context, queue.Enqueue(0u, ResourceKind::Buffer, 0x10u, 10u, SubmissionToken{1u, 1u}, 64u).Code() ==
+                                   ErrorCode::InvalidArgument);
+        NOVA_CHECK(context, queue.EnqueueRejectCount() == 0u && queue.PendingCount() == 0u);
+
+        NOVA_CHECK(context, queue.Enqueue(1u, ResourceKind::Buffer, 0x101u, 1u, SubmissionToken{5u, 1u}, 512u).IsOk());
+        NOVA_CHECK(context, queue.Enqueue(2u, ResourceKind::Texture, 0x102u, 2u, SubmissionToken{5u, 1u}, 2048u).IsOk());
+        // Duplicate pending id rejection does not inflate EnqueueRejectCount or pending accounting.
+        NOVA_CHECK(context, queue.Enqueue(2u, ResourceKind::Texture, 0x102u, 2u, SubmissionToken{5u, 1u}, 2048u).Code() ==
+                                   ErrorCode::AlreadyExists);
+        NOVA_CHECK(context, queue.EnqueueRejectCount() == 0u && queue.PendingCount() == 2u &&
+                                   queue.PendingBytes() == 2560u && queue.UtilizationPercent() == 50u &&
+                                   !queue.IsBackpressured(75u));
+
+        NOVA_CHECK(context, queue.Enqueue(3u, ResourceKind::ShaderModule, 0x103u, 3u, SubmissionToken{6u, 1u}, 128u).IsOk());
+        NOVA_CHECK(context, queue.PendingCount() == 3u && queue.PendingBytes() == 2688u &&
+                                   queue.PeakDepth() == 3u && queue.UtilizationPercent() == 75u &&
+                                   queue.IsBackpressured() && queue.IsBackpressured(75u) && !queue.IsBackpressured(76u));
+        NOVA_CHECK(context, queue.PendingCountForCategory(RhiResourceCategory::Buffer) == 1u &&
+                                   queue.PendingBytesForCategory(RhiResourceCategory::Buffer) == 512u &&
+                                   queue.PendingCountForCategory(RhiResourceCategory::Texture) == 1u &&
+                                   queue.PendingBytesForCategory(RhiResourceCategory::Texture) == 2048u &&
+                                   queue.PendingCountForCategory(RhiResourceCategory::ShaderModule) == 1u &&
+                                   queue.PendingBytesForCategory(RhiResourceCategory::ShaderModule) == 128u &&
+                                   queue.PendingCountForCategory(RhiResourceCategory::Sampler) == 0u &&
+                                   queue.PendingBytesForCategory(RhiResourceCategory::Sampler) == 0u);
+
+        // Unmapped ResourceKind (TextureView) tracks total pending/bytes without corrupting mapped categories.
+        NOVA_CHECK(context, queue.Enqueue(4u, ResourceKind::TextureView, 0x104u, 4u, SubmissionToken{6u, 1u}, 64u).IsOk());
+        NOVA_CHECK(context, queue.PendingCount() == 4u && queue.PendingBytes() == 2752u &&
+                                   queue.PeakDepth() == 4u && queue.UtilizationPercent() == 100u &&
+                                   queue.IsBackpressured(100u) && queue.IsBackpressured(250u));
+        NOVA_CHECK(context, queue.PendingCountForCategory(RhiResourceCategory::Texture) == 1u &&
+                                   queue.PendingBytesForCategory(RhiResourceCategory::Texture) == 2048u);
+
+        // Full queue rejects with OutOfCapacity and increments EnqueueRejectCount without mutating totals.
+        NOVA_CHECK(context, queue.Enqueue(5u, ResourceKind::Buffer, 0x105u, 5u, SubmissionToken{7u, 1u}, 256u).Code() ==
+                                   ErrorCode::OutOfCapacity);
+        NOVA_CHECK(context, queue.EnqueueRejectCount() == 1u && queue.PendingCount() == 4u &&
+                                   queue.PendingBytes() == 2752u && queue.PeakDepth() == 4u);
+
+        // Wrong-epoch CollectCompleted reclaims nothing.
+        DeferredDrainProbe probe{};
+        NOVA_CHECK(context, queue.CollectCompleted(SubmissionToken{10u, 99u}, &DeferredDrainCallback, &probe) == 0u);
+        NOVA_CHECK(context, probe.count == 0u && queue.PendingCount() == 4u && queue.PendingBytes() == 2752u);
+
+        // Partial forced drain: 0 is no-op; 2 drains oldest 2 records in strict FIFO order.
+        NOVA_CHECK(context, queue.ForceDrainOldest(0u, &DeferredDrainCallback, &probe) == 0u &&
+                                   queue.ForcedDrainCount() == 0u);
+        NOVA_CHECK(context, queue.ForceDrainOldest(2u, &DeferredDrainCallback, &probe) == 2u);
+        NOVA_CHECK(context, probe.count == 2u && probe.ids[0] == 1u && probe.byteSizes[0] == 512u &&
+                                   probe.ids[1] == 2u && probe.byteSizes[1] == 2048u);
+        NOVA_CHECK(context, queue.PendingCount() == 2u && queue.PendingBytes() == 192u &&
+                                   queue.DestroyedCount() == 2u && queue.ForcedDrainCount() == 1u &&
+                                   queue.PeakDepth() == 4u && queue.UtilizationPercent() == 50u &&
+                                   !queue.IsBackpressured(75u));
+        NOVA_CHECK(context, queue.PendingCountForCategory(RhiResourceCategory::Buffer) == 0u &&
+                                   queue.PendingBytesForCategory(RhiResourceCategory::Buffer) == 0u &&
+                                   queue.PendingCountForCategory(RhiResourceCategory::Texture) == 0u &&
+                                   queue.PendingBytesForCategory(RhiResourceCategory::Texture) == 0u &&
+                                   queue.PendingCountForCategory(RhiResourceCategory::ShaderModule) == 1u &&
+                                   queue.PendingBytesForCategory(RhiResourceCategory::ShaderModule) == 128u);
+
+        // Enqueue after partial drain compacts destroyed slots with zero heap allocations;
+        // default byteSize=0 overload remains backwards-compatible.
+        const uint64_t allocBeforeCompact = allocator.Attempts();
+        NOVA_CHECK(context, queue.Enqueue(5u, ResourceKind::Sampler, 0x105u, 5u, SubmissionToken{7u, 1u}).IsOk());
+        NOVA_CHECK(context, queue.Enqueue(6u, ResourceKind::Buffer, 0x106u, 6u, SubmissionToken{8u, 1u}, 256u).IsOk());
+        NOVA_CHECK(context, allocator.Attempts() == allocBeforeCompact);
+        NOVA_CHECK(context, queue.PendingCount() == 4u && queue.PendingBytes() == 448u &&
+                                   queue.PendingCountForCategory(RhiResourceCategory::Sampler) == 1u &&
+                                   queue.PendingBytesForCategory(RhiResourceCategory::Sampler) == 0u &&
+                                   queue.PendingCountForCategory(RhiResourceCategory::Buffer) == 1u &&
+                                   queue.PendingBytesForCategory(RhiResourceCategory::Buffer) == 256u);
+
+        // Normal CollectCompleted drains token <= 6 (ids 3, 4) without incrementing ForcedDrainCount.
+        NOVA_CHECK(context, queue.CollectCompleted(SubmissionToken{6u, 1u}, &DeferredDrainCallback, &probe) == 2u);
+        NOVA_CHECK(context, probe.count == 4u && probe.ids[2] == 3u && probe.ids[3] == 4u &&
+                                   queue.ForcedDrainCount() == 1u && queue.PendingCount() == 2u &&
+                                   queue.PendingBytes() == 256u &&
+                                   queue.PendingCountForCategory(RhiResourceCategory::ShaderModule) == 0u &&
+                                   queue.PendingBytesForCategory(RhiResourceCategory::ShaderModule) == 0u);
+
+        // Full forced drain clears remaining items (ids 5, 6) in FIFO order; repeated drain is no-op.
+        NOVA_CHECK(context, queue.ForceDrain(&DeferredDrainCallback, &probe) == 2u);
+        NOVA_CHECK(context, probe.count == 6u && probe.ids[4] == 5u && probe.byteSizes[4] == 0u &&
+                                   probe.ids[5] == 6u && probe.byteSizes[5] == 256u);
+        NOVA_CHECK(context, queue.PendingCount() == 0u && queue.PendingBytes() == 0u &&
+                                   queue.DestroyedCount() == 6u && queue.ForcedDrainCount() == 2u &&
+                                   queue.PeakDepth() == 4u &&
+                                   queue.PendingCountForCategory(RhiResourceCategory::Buffer) == 0u &&
+                                   queue.PendingBytesForCategory(RhiResourceCategory::Buffer) == 0u &&
+                                   queue.PendingCountForCategory(RhiResourceCategory::Sampler) == 0u);
+        NOVA_CHECK(context, queue.ForceDrain(&DeferredDrainCallback, &probe) == 0u &&
+                                   queue.DestroyAll(&DeferredDrainCallback, &probe) == 0u &&
+                                   queue.ForcedDrainCount() == 2u);
+
+        // Reset clears all diagnostics including peak depth, forced drain and reject counters.
+        queue.Reset();
+        NOVA_CHECK(context, queue.PendingCount() == 0u && queue.PendingBytes() == 0u &&
+                                   queue.PeakDepth() == 0u && queue.ForcedDrainCount() == 0u &&
+                                   queue.EnqueueRejectCount() == 0u && queue.DestroyedCount() == 0u);
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0u);
+}
+
+void Def02LedgerSnapshotAndSummaryBounds(TestContext& context) {
+    TestAllocator allocator;
+    {
+        // Clean snapshot formatting & At()/HasLeaks() semantics.
+        RhiResourceLedgerSnapshot clean{};
+        clean.deviceEpoch = 7u;
+        clean.peakDeferredQueueDepth = 4u;
+        clean.forcedDrainCount = 2u;
+        NOVA_CHECK(context, !clean.HasLeaks());
+        NOVA_CHECK(context, clean.At(RhiResourceCategory::Buffer).liveCount == 0u &&
+                                   clean.At(RhiResourceCategory::Count).liveCount == 0u);
+
+        // Null and zero/one-byte buffer boundary safety.
+        NOVA_CHECK(context, FormatResourceLeakSummary(clean, nullptr, 64u) == 0u);
+        char tiny[4] = {'A', 'B', 'C', 'D'};
+        NOVA_CHECK(context, FormatResourceLeakSummary(clean, tiny, 0u) == 0u && tiny[0] == 'A');
+        NOVA_CHECK(context, FormatResourceLeakSummary(clean, tiny, 1u) == 0u && tiny[0] == '\0' && tiny[1] == 'B');
+
+        char cleanBuf[256]{};
+        const uint64_t allocBeforeClean = allocator.Attempts();
+        const size_t cleanLen = FormatResourceLeakSummary(clean, cleanBuf, sizeof(cleanBuf));
+        NOVA_CHECK(context, allocator.Attempts() == allocBeforeClean);
+        NOVA_CHECK(context, cleanLen > 0u && cleanLen == strlen(cleanBuf) && cleanLen < sizeof(cleanBuf));
+        NOVA_CHECK(context, strstr(cleanBuf, "rhi_ledger epoch=7 status=CLEAN") != nullptr &&
+                                   strstr(cleanBuf, "live=0 live_bytes=0 pending=0 pending_bytes=0") != nullptr &&
+                                   strstr(cleanBuf, "peak_q=4 forced_drains=2") != nullptr &&
+                                   strstr(cleanBuf, "|") == nullptr);
+
+        // Pending-only leak still reports HasLeaks() == true.
+        RhiResourceLedgerSnapshot pendingOnly{};
+        pendingOnly.deviceEpoch = 9u;
+        pendingOnly.totalPendingDeferredCount = 1u;
+        pendingOnly.totalPendingDeferredBytes = 128u;
+        pendingOnly.categories[static_cast<size_t>(RhiResourceCategory::Sampler)].pendingDeferredCount = 1u;
+        pendingOnly.categories[static_cast<size_t>(RhiResourceCategory::Sampler)].pendingDeferredBytes = 128u;
+        NOVA_CHECK(context, pendingOnly.HasLeaks());
+        char pendingBuf[256]{};
+        const size_t pendingLen = FormatResourceLeakSummary(pendingOnly, pendingBuf, sizeof(pendingBuf));
+        NOVA_CHECK(context, pendingLen > 0u && pendingLen == strlen(pendingBuf) &&
+                                   strstr(pendingBuf, "status=LEAK live=0 live_bytes=0 pending=1 pending_bytes=128") !=
+                                           nullptr &&
+                                   strstr(pendingBuf, "Sampler(live=0,bytes=0,pending=1,pbytes=128") != nullptr);
+
+        // Mixed live + pending leak attribution across categories with canary truncation checks.
+        RhiResourceLedgerSnapshot leaked{};
+        leaked.deviceEpoch = 42u;
+        leaked.totalLiveCount = 3u;
+        leaked.totalLiveBytes = 1536u;
+        leaked.totalPendingDeferredCount = 1u;
+        leaked.totalPendingDeferredBytes = 128u;
+        leaked.peakDeferredQueueDepth = 6u;
+        leaked.forcedDrainCount = 1u;
+
+        RhiResourceCategoryStats& bufStats = leaked.categories[static_cast<size_t>(RhiResourceCategory::Buffer)];
+        bufStats.liveCount = 1u;
+        bufStats.liveBytes = 512u;
+        bufStats.pendingDeferredCount = 1u;
+        bufStats.pendingDeferredBytes = 128u;
+        bufStats.peakCount = 2u;
+        bufStats.totalCreated = 2u;
+        bufStats.totalDestroyed = 0u;
+
+        RhiResourceCategoryStats& texStats = leaked.categories[static_cast<size_t>(RhiResourceCategory::Texture)];
+        texStats.liveCount = 1u;
+        texStats.liveBytes = 1024u;
+        texStats.peakCount = 1u;
+        texStats.totalCreated = 1u;
+        texStats.totalDestroyed = 0u;
+
+        RhiResourceCategoryStats& compStats =
+                leaked.categories[static_cast<size_t>(RhiResourceCategory::ComputePipeline)];
+        compStats.liveCount = 1u;
+        compStats.liveBytes = 0u;
+        compStats.peakCount = 1u;
+        compStats.totalCreated = 1u;
+        compStats.totalDestroyed = 0u;
+
+        NOVA_CHECK(context, leaked.HasLeaks() && leaked.At(RhiResourceCategory::Buffer).liveBytes == 512u &&
+                                   leaked.At(RhiResourceCategory::Count).liveBytes == 512u);
+
+        char fullLeak[512]{};
+        const size_t fullLen = FormatResourceLeakSummary(leaked, fullLeak, sizeof(fullLeak));
+        NOVA_CHECK(context, fullLen > 0u && fullLen == strlen(fullLeak) && fullLen < sizeof(fullLeak));
+        NOVA_CHECK(context, strstr(fullLeak, "rhi_ledger epoch=42 status=LEAK live=3 live_bytes=1536 pending=1 pending_bytes=128 peak_q=6 forced_drains=1 |") !=
+                                   nullptr);
+        NOVA_CHECK(context, strstr(fullLeak, "Buffer(live=1,bytes=512,pending=1,pbytes=128,peak=2,created=2,destroyed=0)") !=
+                                   nullptr);
+        NOVA_CHECK(context, strstr(fullLeak, "Texture(live=1,bytes=1024,pending=0,pbytes=0,peak=1,created=1,destroyed=0)") !=
+                                   nullptr);
+        NOVA_CHECK(context, strstr(fullLeak, "ComputePipeline(live=1,bytes=0,pending=0,pbytes=0,peak=1,created=1,destroyed=0)") !=
+                                   nullptr);
+        NOVA_CHECK(context, strstr(fullLeak, "Swapchain(") == nullptr &&
+                                   strstr(fullLeak, "RenderPipeline(") == nullptr);
+
+        // Truncation safety across tight capacities with trailing canary guard byte 0x3F.
+        const size_t caps[] = {2u, 8u, 16u, 32u, 64u, 100u};
+        for (size_t i = 0; i < sizeof(caps) / sizeof(caps[0]); ++i) {
+            const size_t cap = caps[i];
+            char guarded[128];
+            memset(guarded, 0x3F, sizeof(guarded));
+            const size_t written = FormatResourceLeakSummary(leaked, guarded, cap);
+            NOVA_CHECK(context, written == cap - 1u && guarded[written] == '\0' && strlen(guarded) == written);
+            NOVA_CHECK(context, memcmp(guarded, fullLeak, written) == 0);
+            NOVA_CHECK(context, guarded[cap] == 0x3F && guarded[sizeof(guarded) - 1u] == 0x3F);
+        }
+
+        // Large 64-bit value formatting (UINT64_MAX) never overflows digits buffer.
+        RhiResourceLedgerSnapshot extreme{};
+        extreme.deviceEpoch = 1u;
+        extreme.totalLiveCount = 1u;
+        extreme.totalLiveBytes = UINT64_MAX;
+        extreme.categories[static_cast<size_t>(RhiResourceCategory::Buffer)].liveCount = 1u;
+        extreme.categories[static_cast<size_t>(RhiResourceCategory::Buffer)].liveBytes = UINT64_MAX;
+        char extremeBuf[512]{};
+        const size_t extremeLen = FormatResourceLeakSummary(extreme, extremeBuf, sizeof(extremeBuf));
+        NOVA_CHECK(context, extremeLen > 0u && extremeLen == strlen(extremeBuf) &&
+                                   strstr(extremeBuf, "18446744073709551615") != nullptr);
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0u);
+}
+
 } // namespace
 
 void RunCommandTests(TestContext& context) {
@@ -1051,6 +1352,10 @@ void RunCommandTests(TestContext& context) {
     RunCase(context, "CMD-06 in-stream barriers, FinishInto memcpy reuse, Unorm8x4 and validation",
             Cmd06InStreamBarriersFinishIntoAndValidation);
     RunCase(context, "BUD-03 metadata growth failure and retry", CmdMetadataGrowthFailure);
+    RunCase(context, "DEF-01 deferred deletion per-category accounting, backpressure and forced drain",
+            Def01CategoryLedgerAndBackpressure);
+    RunCase(context, "DEF-02 resource ledger snapshot and bounded zero-STL leak summary formatting",
+            Def02LedgerSnapshotAndSummaryBounds);
 }
 
 } // namespace nova::rhi::test

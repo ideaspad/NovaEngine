@@ -120,3 +120,19 @@
   python -B tests/harden_rhi_null/verify.py --output "$env:TEMP\nova-rev-gfx-core31\harden_rhi_null"
   python -B scripts/check_docs.py
   ```
+
+## Round 5 增量记录：`RUN-CORE31-R5-DEFERRED-LEDGER-20261224`
+
+- **基线与写集**：基线 `670cb16`；执行者 `r5-core31-rhi`（Claim owner `7ec40b9c-a2ca-406b-9d93-fde2418fe34c`）；独占修改 4 个文件：[deferred_deletion.hpp](../../engine/rendering/rhi/resources/deferred_deletion.hpp)、[deferred_deletion.cpp](../../engine/rendering/rhi/resources/deferred_deletion.cpp)、[test_commands.cpp](../../engine/rendering/rhi/tests/test_commands.cpp)、`reports/core/CORE-31.md`。未改动仍处于遗留占锁状态的 `device_base.{hpp,cpp}` 与 `test_resources.cpp`（该侧 `DeviceBase::QueryResourceLedger()` 接线仍待遗留占锁交接）。
+- **落地内容**：
+  1. 在 `deferred_deletion.{hpp,cpp}` 落地零 STL、零堆分配的资源分类账本类型与 Shipping 安全有界摘要：`RhiResourceCategory`（9 正式分类 + `Count`）、`kRhiResourceCategoryCount`、`RhiResourceCategoryName`、`TryResourceKindToCategory`、`RhiResourceCategoryStats`、`RhiResourceLedgerSnapshot`（`At()`、`HasLeaks()`）、`FormatResourceLeakSummary(snapshot, outBuf, cap)`。
+  2. 为 `DeletionRecord` 与 `DeferredDeletionQueue::Enqueue` 增加向后兼容的默认参数 `byteSize = 0`，并在 `DeferredDeletionQueue` 落地 O(1) 分类待回收统计与背压诊断/强制排空接口：`ForceDrain`、`ForceDrainOldest`、`PendingBytes`、`PendingCountForCategory`、`PendingBytesForCategory`、`PeakDepth`、`ForcedDrainCount`、`EnqueueRejectCount`、`UtilizationPercent`、`IsBackpressured`。
+  3. 在 `test_commands.cpp` 新增零 STL 回归用例 `DEF-01`（61 检查：分类映射、待回收计数/字节、未映射类型隔离、满载拒载计数、错 epoch 隔离、部分/全量 FIFO 强制排空、0 分配压实、峰值持久化与 `Reset`）与 `DEF-02`（37 检查：`At()`/`HasLeaks()`、空/0/1 字节及多档小容量带 `0x3F` 哨兵截断安全、`UINT64_MAX` 格式化、0 分配、0 泄漏）。
+- **仓外实测结果**（`vcvars64.bat` + `C:\nv41sdk\env.ps1`，输出隔离于 `%TEMP%\nova-r5-core31\`）：
+  1. `python -B engine/rendering/rhi/verify.py --output "$env:TEMP\nova-r5-core31\rhi"`：退出码 **`0`**（`RESULT PASS`）。
+     - `nova_rhi_tests`：Native MSVC x64 与 Emscripten wasm32 均为 **`49` 用例、`6,216` 检查、`0` 失败**（相对 `bc8b5af` 新增 `DEF-01` 61 检查 + `DEF-02` 37 检查，共 `+2` 用例 / `+98` 检查），归一化 stdout 逐字节一致，全用例 `ActiveBlocks()==0`。
+     - `nova_render_core_tests`：双端均为 **`14` 用例、`707` 检查、`0` 失败**，归一化 stdout 一致。
+     - 头文件与纯度：`40` RHI + `7` core 公共头 `cl /Zs /WX` 独编全部通过；`em++` 联合头检查通过；依赖闭包与私桥 `#include` 负例（exit 2）通过；Native 导入仅 `['KERNEL32.dll']`、链接映射 4 库、WASM 0 禁用匹配、源码 include 扫描 0 违规。
+  2. `python -B tests/harden_rhi_null/verify.py --output "$env:TEMP\nova-r5-core31\harden_rhi_null"`：退出码 **`0`**。`NOVA_SHIPPING=1` 探针通过（0 `NullDevice/ForTest` 符号）；UBSan/ASan 活性均为 `LIVE`；三档（`wasm` / `wasm_undefined` / `wasm_address`）均为 **`11` 用例、`2,166` 检查、`0` 泄漏、`780/780` 分配归还**，三档指纹 `overall_hash=660e885c8178991f` 一致。
+  3. `python -B scripts/check_docs.py`：退出码 **`0`**（0 STL 违规、0 断链）。
+- **边界声明**：本增量仅证 RHI 延迟删除队列/账本模块级双端无头契约，不改变真实 GPU 后端未测 / iOS 阻塞口径。待 `@rev-r5-b` 独立复核。
