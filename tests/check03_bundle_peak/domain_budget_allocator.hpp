@@ -32,6 +32,8 @@ struct SimultaneousPeakOracle {
     uint64_t scratchAtSimultaneousPeak = 0;
     uint64_t eventIndex = 0;
     uint64_t peakEventIndex = 0;
+    uint64_t overflowCount = 0;
+    uint64_t underflowCount = 0;
 
     void Configure(MemoryDomainId a, MemoryDomainId b, MemoryDomainId s) noexcept {
         domainA = a;
@@ -43,29 +45,57 @@ struct SimultaneousPeakOracle {
         aAtSimultaneousPeak = bAtSimultaneousPeak = scratchAtSimultaneousPeak = 0;
         eventIndex = 0;
         peakEventIndex = 0;
+        overflowCount = 0;
+        underflowCount = 0;
+    }
+
+    [[nodiscard]] static bool CheckedAddU64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+        if (b > std::numeric_limits<uint64_t>::max() - a) {
+            return false;
+        }
+        out = a + b;
+        return true;
     }
 
     void OnAlloc(MemoryDomainId domain, uint64_t reservedBytes) noexcept {
         ++eventIndex;
+        uint64_t updated = 0;
         if (domain == domainA) {
-            liveA += reservedBytes;
+            if (!CheckedAddU64(liveA, reservedBytes, updated)) {
+                ++overflowCount;
+                return;
+            }
+            liveA = updated;
             if (liveA > peakA) {
                 peakA = liveA;
             }
         } else if (domain == domainB) {
-            liveB += reservedBytes;
+            if (!CheckedAddU64(liveB, reservedBytes, updated)) {
+                ++overflowCount;
+                return;
+            }
+            liveB = updated;
             if (liveB > peakB) {
                 peakB = liveB;
             }
         } else if (domain == domainScratch) {
-            liveScratch += reservedBytes;
+            if (!CheckedAddU64(liveScratch, reservedBytes, updated)) {
+                ++overflowCount;
+                return;
+            }
+            liveScratch = updated;
             if (liveScratch > peakScratch) {
                 peakScratch = liveScratch;
             }
         } else {
             return;
         }
-        const uint64_t simultaneous = liveA + liveB + liveScratch;
+        uint64_t ab = 0;
+        uint64_t simultaneous = 0;
+        if (!CheckedAddU64(liveA, liveB, ab) || !CheckedAddU64(ab, liveScratch, simultaneous)) {
+            ++overflowCount;
+            simultaneous = std::numeric_limits<uint64_t>::max();
+        }
         if (simultaneous > peakSimultaneous) {
             peakSimultaneous = simultaneous;
             aAtSimultaneousPeak = liveA;
@@ -78,11 +108,26 @@ struct SimultaneousPeakOracle {
     void OnFree(MemoryDomainId domain, uint64_t reservedBytes) noexcept {
         ++eventIndex;
         if (domain == domainA) {
-            liveA = (liveA >= reservedBytes) ? (liveA - reservedBytes) : 0;
+            if (liveA < reservedBytes) {
+                ++underflowCount;
+                liveA = 0;
+            } else {
+                liveA -= reservedBytes;
+            }
         } else if (domain == domainB) {
-            liveB = (liveB >= reservedBytes) ? (liveB - reservedBytes) : 0;
+            if (liveB < reservedBytes) {
+                ++underflowCount;
+                liveB = 0;
+            } else {
+                liveB -= reservedBytes;
+            }
         } else if (domain == domainScratch) {
-            liveScratch = (liveScratch >= reservedBytes) ? (liveScratch - reservedBytes) : 0;
+            if (liveScratch < reservedBytes) {
+                ++underflowCount;
+                liveScratch = 0;
+            } else {
+                liveScratch -= reservedBytes;
+            }
         }
     }
 };
@@ -140,7 +185,12 @@ public:
     void DisarmAllFaults() noexcept {
         ClearBudget();
         DisarmFailOnNth();
+        m_forceBackendOom = false;
     }
+
+    // Deterministically force the backend malloc() OOM path without exhausting host RAM.
+    void SetForceBackendOom(bool enabled) noexcept { m_forceBackendOom = enabled; }
+    [[nodiscard]] bool ForceBackendOom() const noexcept { return m_forceBackendOom; }
 
     [[nodiscard]] bool IsDescendantOrSame(MemoryDomainId leaf, MemoryDomainId ancestor) const noexcept {
         if (ancestor == kInvalidMemoryDomain) {
@@ -155,7 +205,8 @@ public:
     }
 
     [[nodiscard]] void* AllocateInDomain(MemoryDomainId domain, size_t sizeBytes, size_t alignment) noexcept {
-        if (m_instanceId == 0 || domain >= m_accounting.DomainCount()) {
+        if (m_instanceId == 0 || domain >= MemoryAccounting::kMaxDomains || domain >= m_accounting.DomainCount()) {
+            ++m_invalidAllocFailures;
             return nullptr;
         }
         if (!IsValidAlignment(alignment)) {
@@ -178,7 +229,9 @@ public:
 
         // 1) N-th allocation fault injection
         if (m_failOnNth != 0 && (m_failTargetDomain == kInvalidMemoryDomain || m_failTargetDomain == domain)) {
-            ++m_armedCounter;
+            if (m_armedCounter < std::numeric_limits<uint64_t>::max()) {
+                ++m_armedCounter;
+            }
             if (m_armedCounter == m_failOnNth) {
                 ++m_nthFailures;
                 (void)m_accounting.OnAllocateFailed(domain, static_cast<uint64_t>(sizeBytes), alignment,
@@ -199,7 +252,8 @@ public:
             }
         }
 
-        void* rawBase = malloc(total);
+        // 3) Backend allocation with OOM guard (supports deterministic OOM simulation)
+        void* rawBase = m_forceBackendOom ? nullptr : malloc(total);
         if (rawBase == nullptr) {
             ++m_backendOomFailures;
             (void)m_accounting.OnAllocateFailed(domain, static_cast<uint64_t>(sizeBytes), alignment,
@@ -207,9 +261,18 @@ public:
             return nullptr;
         }
 
-        const uintptr_t start = reinterpret_cast<uintptr_t>(rawBase) + sizeof(BlockHeader);
-        const uintptr_t aligned =
-            (start + (effectiveAlignment - 1)) & ~(static_cast<uintptr_t>(effectiveAlignment) - 1);
+        const uintptr_t rawAddr = reinterpret_cast<uintptr_t>(rawBase);
+        const uintptr_t alignMask = static_cast<uintptr_t>(effectiveAlignment) - 1u;
+        if (rawAddr > std::numeric_limits<uintptr_t>::max() - sizeof(BlockHeader) ||
+            (rawAddr + sizeof(BlockHeader)) > std::numeric_limits<uintptr_t>::max() - alignMask) {
+            free(rawBase);
+            ++m_invalidAllocFailures;
+            (void)m_accounting.OnAllocateFailed(domain, static_cast<uint64_t>(sizeBytes), alignment,
+                                                ErrorCode::SizeOverflow);
+            return nullptr;
+        }
+        const uintptr_t start = rawAddr + sizeof(BlockHeader);
+        const uintptr_t aligned = (start + alignMask) & ~alignMask;
 
         BlockHeader header{};
         header.magic = kMagic;
@@ -223,7 +286,9 @@ public:
 
         if (!m_accounting.OnAllocate(domain, static_cast<uint64_t>(sizeBytes),
                                      static_cast<uint64_t>(reservedBytes))) {
+            ZeroHeaderMagic(reinterpret_cast<void*>(aligned - sizeof(BlockHeader)));
             free(rawBase);
+            ++m_invalidAllocFailures;
             (void)m_accounting.OnAllocateFailed(domain, static_cast<uint64_t>(sizeBytes), alignment,
                                                 ErrorCode::Overflow);
             return nullptr;
@@ -248,9 +313,18 @@ public:
             ++m_invalidFreeCount;
             return false;
         }
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+        const size_t effectiveAlignment = alignment > alignof(BlockHeader) ? alignment : alignof(BlockHeader);
+        // Guard against pointer underflow (addr < sizeof(BlockHeader)) and unaligned pointers
+        // BEFORE reading the preceding BlockHeader.
+        if (addr < sizeof(BlockHeader) || (addr & (static_cast<uintptr_t>(effectiveAlignment) - 1u)) != 0u) {
+            ++m_invalidFreeCount;
+            return false;
+        }
+        const uintptr_t headerAddr = addr - sizeof(BlockHeader);
+        void* headerPtr = reinterpret_cast<void*>(headerAddr);
         BlockHeader header{};
-        memcpy(&header, reinterpret_cast<const void*>(reinterpret_cast<uintptr_t>(ptr) - sizeof(BlockHeader)),
-               sizeof(BlockHeader));
+        memcpy(&header, headerPtr, sizeof(BlockHeader));
         if (header.magic != kMagic) {
             ++m_invalidFreeCount;
             return false;
@@ -259,11 +333,20 @@ public:
             ++m_crossContextFreeCount;
             return false;
         }
-        if (header.requestedSize != sizeBytes || header.requestedAlignment != alignment) {
+        const size_t expectedReserved = DomainBoundAllocator::ReservedSizeFor(sizeBytes, alignment);
+        const uintptr_t baseAddr = reinterpret_cast<uintptr_t>(header.rawBase);
+        if (header.requestedSize != sizeBytes || header.requestedAlignment != alignment ||
+            header.reservedSize != expectedReserved || header.rawBase == nullptr || baseAddr > headerAddr ||
+            (headerAddr - baseAddr) >= effectiveAlignment) {
             ++m_invalidFreeCount;
             return false;
         }
-        if (header.domain >= m_accounting.DomainCount()) {
+        if (header.domain >= MemoryAccounting::kMaxDomains || header.domain >= m_accounting.DomainCount()) {
+            ++m_invalidFreeCount;
+            return false;
+        }
+        // Underflow guard on block counters before mutating accounting or freeing memory.
+        if (m_activeBlocks == 0 || m_domainActiveBlocks[header.domain] == 0) {
             ++m_invalidFreeCount;
             return false;
         }
@@ -275,9 +358,7 @@ public:
         if (m_oracle != nullptr) {
             m_oracle->OnFree(header.domain, static_cast<uint64_t>(header.reservedSize));
         }
-        header.magic = 0;
-        memcpy(reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(ptr) - sizeof(BlockHeader)), &header,
-               sizeof(BlockHeader));
+        ZeroHeaderMagic(headerPtr);
         free(header.rawBase);
         --m_activeBlocks;
         --m_domainActiveBlocks[header.domain];
@@ -293,6 +374,7 @@ public:
     [[nodiscard]] uint64_t TotalDeallocations() const noexcept { return m_totalDeallocations; }
     [[nodiscard]] uint64_t InvalidFreeCount() const noexcept { return m_invalidFreeCount; }
     [[nodiscard]] uint64_t CrossContextFreeCount() const noexcept { return m_crossContextFreeCount; }
+    [[nodiscard]] uint64_t InvalidAllocFailures() const noexcept { return m_invalidAllocFailures; }
     [[nodiscard]] uint64_t BudgetFailures() const noexcept { return m_budgetFailures; }
     [[nodiscard]] uint64_t NthFailures() const noexcept { return m_nthFailures; }
     [[nodiscard]] uint64_t BackendOomFailures() const noexcept { return m_backendOomFailures; }
@@ -302,7 +384,8 @@ public:
         const MemoryGlobalStats g = m_accounting.Global();
         return m_activeBlocks == 0 && m_totalAllocations == m_totalDeallocations && m_invalidFreeCount == 0 &&
                m_crossContextFreeCount == 0 && g.activeBytes == 0 && g.reservedBytes == 0 && g.requestedBytes == 0 &&
-               g.pendingFreeBytes == 0;
+               g.pendingFreeBytes == 0 &&
+               (m_oracle == nullptr || (m_oracle->overflowCount == 0 && m_oracle->underflowCount == 0));
     }
 
 private:
@@ -317,7 +400,15 @@ private:
         void* rawBase;
     };
     static_assert(sizeof(BlockHeader) % alignof(BlockHeader) == 0);
+    static_assert(offsetof(BlockHeader, magic) == 0);
     static constexpr uint64_t kMagic = UINT64_C(0x4E4F564143483033);
+
+    static void ZeroHeaderMagic(void* headerPtr) noexcept {
+        volatile unsigned char* magicBytes = static_cast<volatile unsigned char*>(headerPtr);
+        for (size_t i = 0; i < sizeof(uint64_t); ++i) {
+            magicBytes[i] = 0;
+        }
+    }
 
     uint64_t m_instanceId = 0;
     MemoryAccounting& m_accounting;
@@ -327,6 +418,7 @@ private:
     bool m_budgetEnabled = false;
     MemoryDomainId m_budgetDomain = kInvalidMemoryDomain;
     uint64_t m_budgetBytes = std::numeric_limits<uint64_t>::max();
+    bool m_forceBackendOom = false;
 
     uint64_t m_failOnNth = 0;
     MemoryDomainId m_failTargetDomain = kInvalidMemoryDomain;

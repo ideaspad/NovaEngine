@@ -45,7 +45,8 @@ using namespace nova::check04;
 [[nodiscard]] bool RunGameplayTrajectory(bool useScheduler, unsigned requestedWorkers,
                                          Array<scene::Bytes>* refCanonicalOut, AllocatorContext refCanonicalAlloc,
                                          const Array<scene::Bytes>* refCanonicalCompare,
-                                         RunReport& report) noexcept {
+                                         Array<ActorState>* finalActorsOut,
+                                         const Array<ActorState>* finalActorsCompare, RunReport& report) noexcept {
     report = {};
     report.useScheduler = useScheduler;
     report.requestedWorkers = requestedWorkers;
@@ -225,6 +226,12 @@ using namespace nova::check04;
                     driver.facts->Data()[i] = driver.directOut->Data()[i].fact;
                 }
                 SortFactsInPlace(driver.facts->AsSpan());
+            }
+
+            // Verify canonical Fact sort order on EVERY tick before merging into SceneWorld.
+            if (!VerifyFactsSorted(driver.facts->AsSpan())) {
+                driver.stageFailed = true;
+                return;
             }
 
             // Phase 2: 8-node gameplay system DAG (4-way parallel fan-out + conflict-serialized score merge).
@@ -447,6 +454,14 @@ using namespace nova::check04;
             CHECK04_ASSERT(report.totalClaimed == kTotalTicks * (kChunkCount + kDagNodeCount));
         } else {
             CHECK04_ASSERT(report.schedulerDispatches == 0u);
+        }
+
+        if (finalActorsOut != nullptr) {
+            CHECK04_ASSERT(scene::PrepareColumn(*finalActorsOut, kActorCount));
+            memcpy(finalActorsOut->Data(), liveActors.Data(), sizeof(ActorState) * kActorCount);
+        }
+        if (finalActorsCompare != nullptr) {
+            CHECK04_ASSERT(VerifyActorArraysEqual(finalActorsCompare->AsSpan(), liveActors.AsSpan()));
         }
 
         CHECK04_ASSERT(wm.Stop(worldKey).IsOk());
@@ -1010,6 +1025,327 @@ using namespace nova::check04;
     return true;
 }
 
+// ============================================================================
+// Suite P1: Deterministic ST-vs-MT & Permuted-Order Merge Parity (0 Leaks)
+// ============================================================================
+[[nodiscard]] bool TestMergeParityDeterminism() noexcept {
+    HeapAllocator heap;
+    unsigned shapesTested = 0u;
+    unsigned workerConfigsTested = 0u;
+    {
+        const AllocatorContext alloc = heap.Context();
+
+        struct ShapeSpec {
+            uint32_t count;
+            unsigned grain;
+        };
+        const ShapeSpec shapes[6] = {
+            {1u, 1u},
+            {31u, 32u},
+            {32u, 32u},
+            {33u, 32u},
+            {kActorCount, kChunkGrain},
+            {kActorCount, 17u}, // 31 chunks <= kMaxNodes(32) with uneven tail of 3 actors
+        };
+
+#if NOVA_CHECK04_MT
+        const unsigned workerCounts[5] = {0u, 1u, 2u, 4u, 7u};
+        const unsigned workerConfigCount = 5u;
+#else
+        const unsigned workerCounts[1] = {0u};
+        const unsigned workerConfigCount = 1u;
+#endif
+        workerConfigsTested = workerConfigCount;
+
+        jobs::Chain diag{};
+        Result<jobs::Plan> dagPlanRes = CompileGameplayDag(diag);
+        CHECK04_ASSERT(dagPlanRes.IsOk());
+        const jobs::Plan dagPlan = dagPlanRes.Value();
+
+        for (unsigned s = 0u; s < 6u; ++s) {
+            const uint32_t n = shapes[s].count;
+            const unsigned grain = shapes[s].grain;
+            const unsigned chunks = (n - 1u) / grain + 1u;
+
+            Array<ActorState> frozen(alloc);
+            Array<ActorState> refCand(alloc);
+            Array<ActorState> testCand(alloc);
+            Array<uint32_t> indices(alloc);
+            Array<jobs::Output> directOut(alloc);
+            Array<uint32_t> refVals(alloc);
+            Array<uint32_t> testVals(alloc);
+            Array<jobs::Fact> refFacts(alloc);
+            Array<jobs::Fact> testFacts(alloc);
+            CHECK04_ASSERT(scene::PrepareColumn(frozen, n));
+            CHECK04_ASSERT(scene::PrepareColumn(refCand, n));
+            CHECK04_ASSERT(scene::PrepareColumn(testCand, n));
+            CHECK04_ASSERT(scene::PrepareColumn(indices, n));
+            CHECK04_ASSERT(scene::PrepareColumn(directOut, n));
+            CHECK04_ASSERT(scene::PrepareColumn(refVals, n));
+            CHECK04_ASSERT(scene::PrepareColumn(testVals, n));
+            CHECK04_ASSERT(scene::PrepareColumn(refFacts, n));
+            CHECK04_ASSERT(scene::PrepareColumn(testFacts, n));
+
+            InitializeActors(frozen.AsSpan());
+            for (uint32_t i = 0u; i < n; ++i) {
+                indices.Data()[i] = i;
+            }
+
+            const uint64_t tick = 17u + s;
+            const int32_t impulse = -9 + static_cast<int32_t>(s) * 4;
+            const uint32_t tickRand = 0x13579BDFu ^ (s * 0x9E3779B9u);
+
+            // 1) Reference ST forward chunk execution (0 .. chunks-1)
+            GameplayBatchContext refCtx{frozen.Data(), refCand.Data(), n, tick, impulse, tickRand};
+            for (unsigned c = 0u; c < chunks; ++c) {
+                const unsigned start = c * grain;
+                const unsigned left = n - start;
+                const unsigned count = left < grain ? left : grain;
+                CHECK04_ASSERT(GameplayChunkTransform(&refCtx, c, jobs::Chunk{start, count},
+                                                      indices.AsSpan().Subspan(start, count),
+                                                      directOut.AsSpan().Subspan(start, count))
+                                   .IsOk());
+            }
+            for (uint32_t i = 0u; i < n; ++i) {
+                refVals.Data()[i] = directOut.Data()[i].value;
+                refFacts.Data()[i] = directOut.Data()[i].fact;
+            }
+            SortFactsInPlace(refFacts.AsSpan());
+            CHECK04_ASSERT(VerifyFactsSorted(refFacts.AsSpan()));
+
+            // 2) ST reverse chunk execution (chunks-1 .. 0) -> bit-exact merge parity
+            memset(testCand.Data(), 0, sizeof(ActorState) * n);
+            GameplayBatchContext revCtx{frozen.Data(), testCand.Data(), n, tick, impulse, tickRand};
+            for (unsigned step = 0u; step < chunks; ++step) {
+                const unsigned c = chunks - 1u - step;
+                const unsigned start = c * grain;
+                const unsigned left = n - start;
+                const unsigned count = left < grain ? left : grain;
+                CHECK04_ASSERT(GameplayChunkTransform(&revCtx, c, jobs::Chunk{start, count},
+                                                      indices.AsSpan().Subspan(start, count),
+                                                      directOut.AsSpan().Subspan(start, count))
+                                   .IsOk());
+            }
+            for (uint32_t i = 0u; i < n; ++i) {
+                testVals.Data()[i] = directOut.Data()[i].value;
+                testFacts.Data()[i] = directOut.Data()[i].fact;
+            }
+            SortFactsInPlace(testFacts.AsSpan());
+            CHECK04_ASSERT(VerifyFactsSorted(testFacts.AsSpan()));
+            CHECK04_ASSERT(VerifyActorArraysEqual(refCand.AsSpan(), testCand.AsSpan()));
+            CHECK04_ASSERT(VerifyU32ArraysEqual(refVals.AsSpan(), testVals.AsSpan()));
+            CHECK04_ASSERT(VerifyFactArraysEqual(refFacts.AsSpan(), testFacts.AsSpan()));
+
+            // 3) ST interleaved even/odd chunk execution -> bit-exact merge parity
+            memset(testCand.Data(), 0, sizeof(ActorState) * n);
+            GameplayBatchContext interCtx{frozen.Data(), testCand.Data(), n, tick, impulse, tickRand};
+            for (unsigned parity = 1u; parity < 3u; ++parity) {
+                for (unsigned c = parity & 1u; c < chunks; c += 2u) {
+                    const unsigned start = c * grain;
+                    const unsigned left = n - start;
+                    const unsigned count = left < grain ? left : grain;
+                    CHECK04_ASSERT(GameplayChunkTransform(&interCtx, c, jobs::Chunk{start, count},
+                                                          indices.AsSpan().Subspan(start, count),
+                                                          directOut.AsSpan().Subspan(start, count))
+                                       .IsOk());
+                }
+            }
+            for (uint32_t i = 0u; i < n; ++i) {
+                testVals.Data()[i] = directOut.Data()[i].value;
+                testFacts.Data()[i] = directOut.Data()[i].fact;
+            }
+            SortFactsInPlace(testFacts.AsSpan());
+            CHECK04_ASSERT(VerifyActorArraysEqual(refCand.AsSpan(), testCand.AsSpan()));
+            CHECK04_ASSERT(VerifyU32ArraysEqual(refVals.AsSpan(), testVals.AsSpan()));
+            CHECK04_ASSERT(VerifyFactArraysEqual(refFacts.AsSpan(), testFacts.AsSpan()));
+
+            // 4) DAG fan-out schedule order invariance (forward [1,2,3,4] vs reversed [4,3,2,1])
+            GameplayDagContext dagRef{};
+            dagRef.actors = refCand.Data();
+            dagRef.actorCount = n;
+            dagRef.tick = tick;
+            const unsigned fwdOrder[kDagNodeCount] = {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u};
+            const unsigned revOrder[kDagNodeCount] = {0u, 4u, 3u, 2u, 1u, 5u, 6u, 7u};
+            for (unsigned i = 0u; i < kDagNodeCount; ++i) {
+                CHECK04_ASSERT(GameplayDagWork(&dagRef, fwdOrder[i]).IsOk());
+            }
+            GameplayDagContext dagRev{};
+            dagRev.actors = refCand.Data();
+            dagRev.actorCount = n;
+            dagRev.tick = tick;
+            for (unsigned i = 0u; i < kDagNodeCount; ++i) {
+                CHECK04_ASSERT(GameplayDagWork(&dagRev, revOrder[i]).IsOk());
+            }
+            CHECK04_ASSERT(VerifyDagOutputsEqual(dagRef, dagRev));
+
+            // 5) Scheduled JobSystem ST-vs-MT merge parity (workers = 0 on WASM; 0,1,2,4,7 on MT)
+            for (unsigned w = 0u; w < workerConfigCount; ++w) {
+                jobs::JobSystem jobs;
+                CHECK04_ASSERT(jobs.Start(alloc, workerCounts[w]).IsOk());
+
+                memset(testCand.Data(), 0, sizeof(ActorState) * n);
+                for (uint32_t i = 0u; i < n; ++i) {
+                    testVals.Data()[i] = kSentinelValue;
+                    testFacts.Data()[i] = kSentinelFact;
+                }
+                GameplayBatchContext mtCtx{frozen.Data(), testCand.Data(), n, tick, impulse, tickRand};
+                jobs::Batch batch(alloc);
+                const jobs::Identity ticket{kSessionId + 400u + s, UINT64_C(0x10001), 1u + w, tick};
+                CHECK04_ASSERT(
+                    batch.ParallelFor(jobs, ticket, indices.AsSpan(), chunks, &GameplayChunkTransform, &mtCtx, grain)
+                        .IsOk());
+                CHECK04_ASSERT(batch.Finish(ticket, testVals.AsSpan(), testFacts.AsSpan()).IsOk());
+                const jobs::Metrics bm = jobs.Last();
+                CHECK04_ASSERT(bm.claimed == chunks && bm.returned == chunks);
+                CHECK04_ASSERT(VerifyFactsSorted(testFacts.AsSpan()));
+                CHECK04_ASSERT(VerifyActorArraysEqual(refCand.AsSpan(), testCand.AsSpan()));
+                CHECK04_ASSERT(VerifyU32ArraysEqual(refVals.AsSpan(), testVals.AsSpan()));
+                CHECK04_ASSERT(VerifyFactArraysEqual(refFacts.AsSpan(), testFacts.AsSpan()));
+
+                GameplayDagContext dagMt{};
+                dagMt.actors = testCand.Data();
+                dagMt.actorCount = n;
+                dagMt.tick = tick;
+                const jobs::Identity dagTicket{kSessionId + 400u + s, UINT64_C(0x10001), 100u + w, tick};
+                CHECK04_ASSERT(jobs.Submit(dagPlan, dagTicket, &GameplayDagWork, &dagMt, &GameplayDagRelease).IsOk());
+                CHECK04_ASSERT(jobs.Wait(dagTicket).IsOk());
+                const jobs::Metrics dm = jobs.Last();
+                CHECK04_ASSERT(dm.claimed == kDagNodeCount && dm.returned == kDagNodeCount);
+                for (unsigned node = 0u; node < kDagNodeCount; ++node) {
+                    CHECK04_ASSERT(dagMt.releaseCounts[node].load(std::memory_order_relaxed) == 1u);
+                }
+                CHECK04_ASSERT(VerifyDagOutputsEqual(dagRef, dagMt));
+
+                // Also verify multi-wave ParallelForWaves when n == kActorCount (33 chunks in waves of 16).
+                if (n == kActorCount && grain == 17u) {
+                    constexpr unsigned kWaveGrain = 16u;
+                    constexpr unsigned kWaveChunks = (kActorCount - 1u) / kWaveGrain + 1u; // 33 > kMaxNodes
+                    memset(testCand.Data(), 0, sizeof(ActorState) * n);
+                    for (uint32_t i = 0u; i < n; ++i) {
+                        testVals.Data()[i] = kSentinelValue;
+                        testFacts.Data()[i] = kSentinelFact;
+                    }
+                    GameplayBatchContext waveCtx{frozen.Data(), testCand.Data(), n, tick, impulse, tickRand};
+                    const jobs::CumulativeMetrics beforeWave = jobs.TotalMetrics();
+                    jobs::Batch waveBatch(alloc);
+                    const jobs::Identity waveTicket{kSessionId + 500u + s, UINT64_C(0x10001), 200u + w, tick};
+                    CHECK04_ASSERT(waveBatch
+                                       .ParallelForWaves(jobs, waveTicket, indices.AsSpan(), 16u,
+                                                         &GameplayChunkTransform, &waveCtx, kWaveGrain)
+                                       .IsOk());
+                    CHECK04_ASSERT(waveBatch.Finish(waveTicket, testVals.AsSpan(), testFacts.AsSpan()).IsOk());
+                    const jobs::CumulativeMetrics afterWave = jobs.TotalMetrics();
+                    CHECK04_ASSERT(afterWave.claimed - beforeWave.claimed == kWaveChunks);
+                    CHECK04_ASSERT(afterWave.returned - beforeWave.returned == kWaveChunks);
+                    CHECK04_ASSERT(afterWave.waves - beforeWave.waves == 3u);
+                    CHECK04_ASSERT(VerifyFactsSorted(testFacts.AsSpan()));
+                    CHECK04_ASSERT(VerifyActorArraysEqual(refCand.AsSpan(), testCand.AsSpan()));
+                    CHECK04_ASSERT(VerifyU32ArraysEqual(refVals.AsSpan(), testVals.AsSpan()));
+                    CHECK04_ASSERT(VerifyFactArraysEqual(refFacts.AsSpan(), testFacts.AsSpan()));
+                }
+
+                CHECK04_ASSERT(jobs.Stop());
+            }
+            ++shapesTested;
+        }
+    }
+    CHECK04_ASSERT(heap.ActiveCount() == 0u);
+    CHECK04_ASSERT(heap.ActiveBytes() == 0u);
+    CHECK04_ASSERT(heap.FailureCount() == 0u);
+    CHECK04_ASSERT(heap.InvalidDeallocationCount() == 0u);
+    CHECK04_ASSERT(heap.CrossContextDeallocationCount() == 0u);
+    printf("CHECK04_MERGE_PARITY shapes=%u worker_configs=%u mismatches=0 leaks=0\n", shapesTested, workerConfigsTested);
+    return true;
+}
+
+// ============================================================================
+// Suite B6: SortFactsInPlace, DAG Error Cases, and Idempotent Stop/Cancel (0 Leaks)
+// ============================================================================
+[[nodiscard]] bool TestEdgeCasesZeroLeaks() noexcept {
+    // 1) SortFactsInPlace edge cases: empty, 1-element, reverse, duplicates, multi-field tie-breakers
+    SortFactsInPlace(Span<jobs::Fact>{});
+    CHECK04_ASSERT(VerifyFactsSorted(Span<const jobs::Fact>{}));
+
+    jobs::Fact single[1] = {{5u, 1u, 2u, 100u, 3u}};
+    SortFactsInPlace(Span<jobs::Fact>(single, 1u));
+    CHECK04_ASSERT(VerifyFactsSorted(Span<const jobs::Fact>(single, 1u)));
+
+    jobs::Fact tieFacts[8] = {
+        {2u, 1u, 1u, 50u, 1u},
+        {1u, 2u, 1u, 50u, 0u},
+        {1u, 1u, 2u, 50u, 0u},
+        {1u, 1u, 1u, 60u, 0u},
+        {1u, 1u, 1u, 50u, 2u},
+        {1u, 1u, 1u, 50u, 1u},
+        {1u, 1u, 1u, 50u, 1u}, // exact duplicate
+        {1u, 1u, 1u, 40u, 9u},
+    };
+    SortFactsInPlace(Span<jobs::Fact>(tieFacts, 8u));
+    CHECK04_ASSERT(VerifyFactsSorted(Span<const jobs::Fact>(tieFacts, 8u)));
+    CHECK04_ASSERT(tieFacts[0].tick == 1u && tieFacts[0].sourceKey == 40u);
+    CHECK04_ASSERT(tieFacts[1] == tieFacts[2] && tieFacts[1].ordinal == 1u);
+    CHECK04_ASSERT(tieFacts[7].tick == 2u);
+
+    // 2) DAG assembly negative checks: missing dependency, duplicate name/id, mixed stage
+    {
+        static const StringView kMissingDep[] = {"DoesNotExist"};
+        const jobs::System missing[1] = {
+            {"Orphan", 1u, Stage::FixedUpdate, 0u, {0u, 1u, 0u, 0u}, Span<const StringView>(kMissingDep, 1u)},
+        };
+        jobs::Chain diag{};
+        Result<jobs::Plan> r = jobs::Compile(Span<const jobs::System>(missing, 1u), diag, false);
+        CHECK04_ASSERT(r.Code() == ErrorCode::MissingDependency);
+    }
+    {
+        const jobs::System dup[2] = {
+            {"SameName", 1u, Stage::FixedUpdate, 0u, {0u, 1u, 0u, 0u}, {}},
+            {"SameName", 2u, Stage::FixedUpdate, 0u, {0u, 2u, 0u, 0u}, {}},
+        };
+        jobs::Chain diag{};
+        Result<jobs::Plan> r = jobs::Compile(Span<const jobs::System>(dup, 2u), diag, false);
+        CHECK04_ASSERT(r.Code() == ErrorCode::AlreadyExists);
+    }
+    {
+        const jobs::System mixed[2] = {
+            {"SysA", 1u, Stage::FixedUpdate, 0u, {0u, 1u, 0u, 0u}, {}},
+            {"SysB", 2u, Stage::Update, 0u, {0u, 2u, 0u, 0u}, {}},
+        };
+        jobs::Chain diag{};
+        Result<jobs::Plan> r = jobs::Compile(Span<const jobs::System>(mixed, 2u), diag, false);
+        CHECK04_ASSERT(r.Code() == ErrorCode::InvalidState);
+    }
+
+    // 3) ParallelFor >kMaxNodes rejection, double Cancel(), and double Stop() with zero leaks
+    HeapAllocator heap;
+    {
+        const AllocatorContext alloc = heap.Context();
+        jobs::JobSystem jobs;
+        CHECK04_ASSERT(jobs.Start(alloc, 0u).IsOk());
+        jobs::Batch batch(alloc);
+        // Exceeding kMaxNodes (33 chunks > 32) on single-wave ParallelFor must fail with OutOfCapacity.
+        Array<uint32_t> overIdx(alloc);
+        CHECK04_ASSERT(scene::PrepareColumn(overIdx, 33u));
+        for (uint32_t i = 0u; i < 33u; ++i) {
+            overIdx.Data()[i] = i;
+        }
+        auto noop = [](void*, unsigned, jobs::Chunk, Span<const uint32_t>, Span<jobs::Output>) -> Result<void> {
+            return {};
+        };
+        const jobs::Identity overTicket{kSessionId + 600u, UINT64_C(0x10001), 1u, 1u};
+        CHECK04_ASSERT(batch.ParallelFor(jobs, overTicket, overIdx.AsSpan(), 33u, noop, nullptr, 1u).Code() ==
+                       ErrorCode::OutOfCapacity);
+        // Cancel on an idle batch is idempotent (returns Ok without side effects or leaks).
+        CHECK04_ASSERT(batch.Cancel().IsOk());
+        CHECK04_ASSERT(batch.Cancel().IsOk());
+        CHECK04_ASSERT(jobs.Stop());
+        CHECK04_ASSERT(jobs.Stop());
+    }
+    CHECK04_ASSERT(heap.ActiveCount() == 0u);
+    CHECK04_ASSERT(heap.ActiveBytes() == 0u);
+    CHECK04_ASSERT(heap.InvalidDeallocationCount() == 0u);
+    return true;
+}
+
 void PrintRunReport(const char* modeLabel, const RunReport& r) noexcept {
     printf("MODE_SUMMARY mode=%s scheduled=%u req=%u workers=%u dispatches=%llu claimed=%llu returned=%llu "
            "stolen=%llu sleeps=%llu peak_ready=%u pumps=%llu confirmed=%llu destroys=%u reparents=%u "
@@ -1077,13 +1413,15 @@ int main() {
     bool allOk = true;
     {
         Array<scene::Bytes> refCanonical(refHeap.Context());
+        Array<ActorState> refFinalActors(refHeap.Context());
         if (!refCanonical.Reserve(kTotalTicks)) {
             fprintf(stderr, "CHECK04_FAIL: reserve refCanonical\n");
             return 1;
         }
 
         // 1) Scheduled inline reference (workers=0).
-        if (!RunGameplayTrajectory(true, 0u, &refCanonical, refHeap.Context(), nullptr, inlineRef)) {
+        if (!RunGameplayTrajectory(true, 0u, &refCanonical, refHeap.Context(), nullptr, &refFinalActors, nullptr,
+                                   inlineRef)) {
             return 1;
         }
         PrintRunReport("sched_w0", inlineRef);
@@ -1091,7 +1429,8 @@ int main() {
 
         // 2) Separate non-scheduler baseline (direct loop, 0 JobSystem calls) for explicit comparison.
         RunReport baselineReport{};
-        if (!RunGameplayTrajectory(false, 0u, nullptr, AllocatorContext{}, &refCanonical, baselineReport)) {
+        if (!RunGameplayTrajectory(false, 0u, nullptr, AllocatorContext{}, &refCanonical, nullptr, &refFinalActors,
+                                   baselineReport)) {
             return 1;
         }
         if (!VerifyStepDigestsEqual(inlineRef, baselineReport, "no_scheduler")) {
@@ -1113,7 +1452,8 @@ int main() {
         };
         for (unsigned i = 0; i < 4u; ++i) {
             RunReport r{};
-            if (!RunGameplayTrajectory(true, specs[i].req, nullptr, AllocatorContext{}, &refCanonical, r)) {
+            if (!RunGameplayTrajectory(true, specs[i].req, nullptr, AllocatorContext{}, &refCanonical, nullptr,
+                                       &refFinalActors, r)) {
                 return 1;
             }
             if (!VerifyStepDigestsEqual(inlineRef, r, specs[i].name)) {
@@ -1152,7 +1492,8 @@ int main() {
             break;
         }
     }
-    if (!allOk || !TestDagCycleAndConflict() || !TestReclaimLifecycle()) {
+    if (!allOk || !TestDagCycleAndConflict() || !TestReclaimLifecycle() || !TestMergeParityDeterminism() ||
+        !TestEdgeCasesZeroLeaks()) {
         return 1;
     }
 

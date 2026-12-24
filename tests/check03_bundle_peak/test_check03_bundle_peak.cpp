@@ -1486,16 +1486,28 @@ void RunScenarioS4MultiCyclePingPongAndDeferredPeak() noexcept {
     }
     C03_CHECK(rig.runtimeAlloc.IsZeroLeakClean());
 
-    // Direct engine DomainBoundAllocator deferred-free reserved peak check (docs/memory.md §3):
+    // Direct engine DomainBoundAllocator deferred-free reserved peak + negative guards check (docs/memory.md §3):
     // Retire 64 B deferred -> allocate 64 B -> active=64, pendingFree=64, reserved=128, peakReserved=128!
     {
         MemoryAccounting deferAcc;
         const MemoryDomainId dRoot = deferAcc.CreateDomain("DeferRoot");
         const MemoryDomainId dScratch = deferAcc.CreateDomain("DeferScratch", dRoot);
+        const MemoryDomainId dOther = deferAcc.CreateDomain("DeferOther", dRoot);
         DomainBoundAllocator alloc(deferAcc, dScratch);
+        DomainBoundAllocator otherAlloc(deferAcc, dOther);
         void* p1 = alloc.Allocate(64u, 16u);
         C03_CHECK(p1 != nullptr);
+        // Invalid/negative deferred-free & cross-domain checks
+        C03_CHECK(alloc.Allocate(64u, 0u) == nullptr);
+        C03_CHECK(alloc.Allocate(64u, 3u) == nullptr);
+        C03_CHECK(alloc.Allocate(std::numeric_limits<size_t>::max(), 16u) == nullptr);
+        C03_CHECK(!alloc.CompleteDeferredFree(p1, 64u, 16u)); // Not marked deferred yet
+        C03_CHECK(!otherAlloc.Deallocate(p1, 64u, 16u));
+        C03_CHECK(otherAlloc.CrossDomainFreeCount() == 1u);
+
         C03_CHECK(alloc.MarkDeferredFree(p1, 64u, 16u));
+        C03_CHECK(!alloc.MarkDeferredFree(p1, 64u, 16u)); // Double deferred mark rejected
+        C03_CHECK(!alloc.Deallocate(p1, 64u, 16u));       // Direct dealloc of deferred block rejected
         void* p2 = alloc.Allocate(64u, 16u);
         C03_CHECK(p2 != nullptr);
 
@@ -1509,8 +1521,196 @@ void RunScenarioS4MultiCyclePingPongAndDeferredPeak() noexcept {
         C03_CHECK(deferAcc.Stats(dScratch).reservedBytes == 0u && alloc.PeakReservedBytes() == 128u);
     }
 
-    g_state.Fold(0x5404u ^ completedSwaps);
-    printf("CHECK03-S4 PASS pingpong_swaps=%u zero_creep_a=1 zero_creep_b=1 deferred_reserved_peak_exact=1 leaks=0\n",
+    // Comprehensive ScopedDomainBudgetAllocator & SimultaneousPeakOracle guard verification:
+    // alignment, size/address overflow, pointer/counter underflow, budget boundary, OOM, cross-context.
+    {
+        DomainRig guardRig;
+        ScopedDomainBudgetAllocator& alloc = guardRig.runtimeAlloc;
+        MemoryAccounting& acc = guardRig.accounting;
+
+        // 1) Invalid domains & invalid alignments rejected cleanly without touching active bytes
+        const size_t badAligns[5] = {0u, 3u, 5u, 6u, 12u};
+        for (size_t i = 0; i < 5u; ++i) {
+            C03_CHECK(alloc.AllocateInDomain(guardRig.bundleA, 64u, badAligns[i]) == nullptr);
+        }
+        C03_CHECK(alloc.InvalidAllocFailures() == 5u);
+        C03_CHECK(acc.FailureRecordCount() == 5u);
+        C03_CHECK(acc.FailureRecords()[0].error == ErrorCode::InvalidAlignment);
+
+        C03_CHECK(alloc.AllocateInDomain(kInvalidMemoryDomain, 64u, 16u) == nullptr);
+        C03_CHECK(alloc.AllocateInDomain(static_cast<MemoryDomainId>(acc.DomainCount()), 64u, 16u) == nullptr);
+        C03_CHECK(alloc.AllocateInDomain(static_cast<MemoryDomainId>(MemoryAccounting::kMaxDomains), 64u, 16u) ==
+                  nullptr);
+        C03_CHECK(alloc.InvalidAllocFailures() == 8u);
+
+        // 2) Size & alignment overflow guards
+        const size_t maxSize = std::numeric_limits<size_t>::max();
+        const size_t highPow2Align = size_t(1) << (sizeof(size_t) * 8u - 1u);
+        C03_CHECK(alloc.AllocateInDomain(guardRig.bundleA, maxSize, 16u) == nullptr);
+        C03_CHECK(alloc.AllocateInDomain(guardRig.bundleA, maxSize - 1u, 16u) == nullptr);
+        C03_CHECK(alloc.AllocateInDomain(guardRig.bundleA, maxSize - sizeof(void*), 16u) == nullptr);
+        C03_CHECK(alloc.AllocateInDomain(guardRig.bundleA, 1u, highPow2Align) == nullptr);
+        C03_CHECK(alloc.InvalidAllocFailures() == 12u);
+        C03_CHECK(acc.FailureRecords()[acc.FailureRecordCount() - 1u].error == ErrorCode::SizeOverflow);
+        C03_CHECK(alloc.ActiveBlocks() == 0u && acc.Global().activeBytes == 0u);
+
+        // 3) Zero-size allocation + power-of-two alignments up to 4096 bytes
+        void* pZero = alloc.AllocateInDomain(guardRig.bundleA, 0u, 16u);
+        C03_CHECK(pZero != nullptr);
+        C03_CHECK((reinterpret_cast<uintptr_t>(pZero) & 15u) == 0u);
+        C03_CHECK(acc.Stats(guardRig.bundleA).activeBytes > 0u);
+        C03_CHECK(alloc.Deallocate(pZero, 0u, 16u));
+        C03_CHECK(acc.Stats(guardRig.bundleA).activeBytes == 0u);
+
+        const size_t goodAligns[12] = {1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u, 256u, 512u, 1024u, 4096u};
+        for (size_t i = 0; i < 12u; ++i) {
+            const size_t align = goodAligns[i];
+            const size_t req = 17u + i * 19u;
+            void* p = alloc.AllocateInDomain(guardRig.bundleB, req, align);
+            C03_CHECK(p != nullptr);
+            C03_CHECK((reinterpret_cast<uintptr_t>(p) & (align - 1u)) == 0u);
+            memset(p, static_cast<int>(0xA0u + i), req);
+            C03_CHECK(static_cast<uint8_t*>(p)[0] == static_cast<uint8_t>(0xA0u + i));
+            C03_CHECK(static_cast<uint8_t*>(p)[req - 1u] == static_cast<uint8_t>(0xA0u + i));
+            C03_CHECK(alloc.Deallocate(p, req, align));
+        }
+        C03_CHECK(alloc.ActiveBlocks() == 0u && acc.Global().activeBytes == 0u);
+
+        // 4) Hard budget exact boundary & sibling-domain isolation
+        const size_t unitReserved = DomainBoundAllocator::ReservedSizeFor(128u, 16u);
+        C03_CHECK(unitReserved >= 128u);
+        alloc.SetDomainBudget(guardRig.bundles, 0u);
+        C03_CHECK(alloc.AllocateInDomain(guardRig.bundleA, 128u, 16u) == nullptr);
+        C03_CHECK(alloc.BudgetFailures() == 1u);
+        // Host domain is NOT under Bundles, so it must still succeed under Bundles budget=0!
+        void* pHost = guardRig.hostAlloc.Allocate(128u, 16u);
+        C03_CHECK(pHost != nullptr);
+        C03_CHECK(acc.Stats(guardRig.host).activeBytes == unitReserved);
+        C03_CHECK(guardRig.hostAlloc.Deallocate(pHost, 128u, 16u));
+
+        alloc.SetDomainBudget(guardRig.bundles, static_cast<uint64_t>(unitReserved) - 1u);
+        C03_CHECK(alloc.AllocateInDomain(guardRig.bundleA, 128u, 16u) == nullptr);
+        C03_CHECK(alloc.BudgetFailures() == 2u);
+
+        alloc.SetDomainBudget(guardRig.bundles, static_cast<uint64_t>(unitReserved));
+        void* pExact = alloc.AllocateInDomain(guardRig.bundleA, 128u, 16u);
+        C03_CHECK(pExact != nullptr);
+        // Second allocation exceeds exact cap -> rejected while first stays intact
+        C03_CHECK(alloc.AllocateInDomain(guardRig.bundleB, 16u, 16u) == nullptr);
+        C03_CHECK(alloc.BudgetFailures() == 3u);
+        C03_CHECK(alloc.Deallocate(pExact, 128u, 16u));
+        alloc.ClearBudget();
+
+        // 5) Targeted N-th fault injection ignores non-target domains
+        alloc.ArmFailOnNth(2u, guardRig.bundleB);
+        void* pIgnoreA = alloc.AllocateInDomain(guardRig.bundleA, 64u, 16u);
+        C03_CHECK(pIgnoreA != nullptr && alloc.ArmedCounter() == 0u);
+        void* pB1 = alloc.AllocateInDomain(guardRig.bundleB, 64u, 16u);
+        C03_CHECK(pB1 != nullptr && alloc.ArmedCounter() == 1u);
+        C03_CHECK(alloc.AllocateInDomain(guardRig.bundleB, 64u, 16u) == nullptr);
+        C03_CHECK(alloc.NthFailures() == 1u && alloc.ArmedCounter() == 2u);
+        void* pB3 = alloc.AllocateInDomain(guardRig.bundleB, 64u, 16u);
+        C03_CHECK(pB3 != nullptr);
+        C03_CHECK(alloc.Deallocate(pIgnoreA, 64u, 16u));
+        C03_CHECK(alloc.Deallocate(pB1, 64u, 16u));
+        C03_CHECK(alloc.Deallocate(pB3, 64u, 16u));
+        alloc.DisarmFailOnNth();
+
+        // 6) Simulated backend malloc() OOM guard
+        alloc.SetForceBackendOom(true);
+        C03_CHECK(alloc.ForceBackendOom());
+        const uint64_t liveBeforeOom = acc.Global().activeBytes;
+        C03_CHECK(alloc.AllocateInDomain(guardRig.bundleA, 256u, 16u) == nullptr);
+        C03_CHECK(alloc.BackendOomFailures() == 1u);
+        C03_CHECK(acc.Global().activeBytes == liveBeforeOom);
+        alloc.SetForceBackendOom(false);
+        void* pAfterOom = alloc.AllocateInDomain(guardRig.bundleA, 256u, 16u);
+        C03_CHECK(pAfterOom != nullptr);
+        C03_CHECK(alloc.Deallocate(pAfterOom, 256u, 16u));
+
+        // 7) FixedDomainView routes to pinned leaf regardless of active DomainScope
+        {
+            DomainScope scopeB(alloc, guardRig.bundleB);
+            void* pScratchView = guardRig.scratchAlloc.Allocate(96u, 32u);
+            C03_CHECK(pScratchView != nullptr);
+            C03_CHECK(acc.Stats(guardRig.scratch).activeBytes >= 96u);
+            C03_CHECK(acc.Stats(guardRig.bundleB).activeBytes == 0u);
+            C03_CHECK(guardRig.scratchAlloc.Deallocate(pScratchView, 96u, 32u));
+            C03_CHECK(acc.Stats(guardRig.scratch).activeBytes == 0u);
+        }
+
+        // 8) Deallocate negative guards (null, bad align, low-address underflow, misaligned ptr,
+        //    size/align mismatch, forged header magic, cross-allocator free)
+        {
+            MemoryAccounting auxAcc;
+            const MemoryDomainId auxDom = auxAcc.CreateDomain("Aux");
+            ScopedDomainBudgetAllocator auxAlloc(auxAcc, auxDom);
+
+            void* pLive = alloc.AllocateInDomain(guardRig.bundleA, 64u, 32u);
+            C03_CHECK(pLive != nullptr);
+            const uint64_t invalidBefore = alloc.InvalidFreeCount();
+
+            C03_CHECK(!alloc.Deallocate(nullptr, 64u, 32u));
+            C03_CHECK(!alloc.Deallocate(pLive, 64u, 0u));
+            C03_CHECK(!alloc.Deallocate(pLive, 64u, 3u));
+            // Pointer < sizeof(BlockHeader): must reject before subtracting sizeof(BlockHeader)!
+            C03_CHECK(!alloc.Deallocate(reinterpret_cast<void*>(static_cast<uintptr_t>(4u)), 64u, 32u));
+            // Misaligned pointer: must reject before reading BlockHeader!
+            C03_CHECK(!alloc.Deallocate(static_cast<uint8_t*>(pLive) + 1u, 64u, 32u));
+            // Size mismatch & alignment mismatch
+            C03_CHECK(!alloc.Deallocate(pLive, 32u, 32u));
+            C03_CHECK(!alloc.Deallocate(pLive, 64u, 16u));
+            // Forged aligned buffer with bad magic
+            alignas(64) uint8_t fakeStack[128]{};
+            C03_CHECK(!alloc.Deallocate(fakeStack + 64u, 16u, 16u));
+            C03_CHECK(alloc.InvalidFreeCount() == invalidBefore + 8u);
+
+            // Cross-allocator free must fail and leave block intact in original allocator
+            C03_CHECK(!auxAlloc.Deallocate(pLive, 64u, 32u));
+            C03_CHECK(auxAlloc.CrossContextFreeCount() == 1u);
+            C03_CHECK(alloc.ActiveBlocks() == 1u);
+
+            // Valid deallocation still succeeds cleanly
+            C03_CHECK(alloc.Deallocate(pLive, 64u, 32u));
+            C03_CHECK(alloc.ActiveBlocks() == 0u && acc.Global().activeBytes == 0u);
+        }
+
+        // 9) SimultaneousPeakOracle overflow & underflow guards
+        {
+            SimultaneousPeakOracle testOracle{};
+            testOracle.Configure(0u, 1u, 2u);
+            testOracle.OnAlloc(0u, 100u);
+            testOracle.OnFree(0u, 150u); // Underflow!
+            C03_CHECK(testOracle.liveA == 0u && testOracle.underflowCount == 1u);
+            testOracle.OnAlloc(1u, 64u);
+            testOracle.OnFree(1u, 128u);
+            C03_CHECK(testOracle.liveB == 0u && testOracle.underflowCount == 2u);
+            testOracle.OnAlloc(2u, 32u);
+            testOracle.OnFree(2u, 64u);
+            C03_CHECK(testOracle.liveScratch == 0u && testOracle.underflowCount == 3u);
+
+            const uint64_t maxU64 = std::numeric_limits<uint64_t>::max();
+            testOracle.OnAlloc(0u, maxU64 - 10u);
+            testOracle.OnAlloc(0u, 20u); // Per-domain overflow must not wrap!
+            C03_CHECK(testOracle.liveA == maxU64 - 10u && testOracle.overflowCount == 1u);
+            testOracle.OnAlloc(1u, 100u); // Combined sum overflow must saturate, not wrap!
+            C03_CHECK(testOracle.overflowCount == 2u && testOracle.peakSimultaneous == maxU64);
+        }
+
+        // 10) Malformed manifest rejected without perturbing active mount or leaking
+        {
+            DomainRig badManifestRig;
+            BundleRuntime runtime(badManifestRig.runtimeAlloc.Context(), 0xC0300006ull);
+            C03_CHECK(runtime.AtomicCommit().Code() == ErrorCode::InvalidState);
+            C03_CHECK(runtime.Prepare("{not valid json").IsErr());
+            C03_CHECK(runtime.Active() == nullptr);
+            C03_CHECK(badManifestRig.runtimeAlloc.IsZeroLeakClean());
+        }
+    }
+
+    g_state.Fold(0x5404u ^ completedSwaps ^ 0xA110C03u);
+    printf("CHECK03-S4 PASS pingpong_swaps=%u zero_creep_a=1 zero_creep_b=1 deferred_reserved_peak_exact=1 "
+           "alloc_guards_ok=1 leaks=0\n",
            completedSwaps);
 }
 

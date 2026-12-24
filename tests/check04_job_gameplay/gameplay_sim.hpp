@@ -120,7 +120,11 @@ struct RunReport {
 
 [[nodiscard]] inline uint64_t NowMicros() noexcept {
     timespec ts{};
+#if defined(_MSC_VER)
+    (void)timespec_get(&ts, TIME_UTC);
+#else
     clock_gettime(CLOCK_MONOTONIC, &ts);
+#endif
     return static_cast<uint64_t>(ts.tv_sec) * UINT64_C(1000000) + static_cast<uint64_t>(ts.tv_nsec) / UINT64_C(1000);
 }
 
@@ -573,6 +577,69 @@ inline void SortFactsInPlace(Span<jobs::Fact> facts) noexcept {
         facts[end - 1u] = top;
         sift(0u, end - 1u);
     }
+}
+
+[[nodiscard]] inline bool VerifyFactsSorted(Span<const jobs::Fact> facts) noexcept {
+    for (size_t i = 1u; i < facts.Size(); ++i) {
+        if (facts[i].Before(facts[i - 1u])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] inline bool ActorStatesEqual(const ActorState& a, const ActorState& b) noexcept {
+    return a.id == b.id && a.x == b.x && a.y == b.y && a.vx == b.vx && a.vy == b.vy && a.hp == b.hp &&
+           a.energy == b.energy && a.hits == b.hits && a.pickups == b.pickups && a.kind == b.kind &&
+           a.squad == b.squad && a.alive == b.alive;
+}
+
+[[nodiscard]] inline bool VerifyActorArraysEqual(Span<const ActorState> a, Span<const ActorState> b) noexcept {
+    if (a.Size() != b.Size()) {
+        return false;
+    }
+    for (size_t i = 0u; i < a.Size(); ++i) {
+        if (!ActorStatesEqual(a[i], b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] inline bool VerifyU32ArraysEqual(Span<const uint32_t> a, Span<const uint32_t> b) noexcept {
+    if (a.Size() != b.Size()) {
+        return false;
+    }
+    for (size_t i = 0u; i < a.Size(); ++i) {
+        if (a[i] != b[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] inline bool VerifyFactArraysEqual(Span<const jobs::Fact> a, Span<const jobs::Fact> b) noexcept {
+    if (a.Size() != b.Size()) {
+        return false;
+    }
+    for (size_t i = 0u; i < a.Size(); ++i) {
+        if (!(a[i] == b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] inline bool VerifyDagOutputsEqual(const GameplayDagContext& a, const GameplayDagContext& b) noexcept {
+    for (unsigned i = 0u; i < 4u; ++i) {
+        if (a.quadrantCounts[i] != b.quadrantCounts[i]) {
+            return false;
+        }
+    }
+    return a.hazardDamage == b.hazardDamage && a.pickupBonus == b.pickupBonus &&
+           a.squadCohesion == b.squadCohesion && a.threatDigest == b.threatDigest &&
+           a.scorePhaseA == b.scorePhaseA && a.scorePhaseB == b.scorePhaseB &&
+           a.finalTickScoreDelta == b.finalTickScoreDelta;
 }
 
 [[nodiscard]] inline uint64_t HashSimulationState(Span<const ActorState> actors, Span<const uint32_t> batchValues,
