@@ -21,6 +21,24 @@ das::Context* g_context = nullptr;
 das::SimFunction* g_fnInit = nullptr;
 das::SimFunction* g_fnStep = nullptr;
 das::SimFunction* g_fnPanic = nullptr;
+StepDigestTrace g_stepTrace{};
+StepDigest g_lastDigest{};
+BridgeEdgeCaseReport g_edgeReport{};
+uint32_t g_traceRunSeq = 0u;
+bool g_inSelfCheck = false;
+
+void EmitTraceSummaryIfActive() noexcept {
+    if (!g_inSelfCheck && g_stepTrace.totalRecorded > 0u) {
+        printf("BRIDGE_TRACE_SUMMARY mode=interpreter run=%u steps=%u total=%u "
+               "initialDigest=%016llx rollingDigest=%016llx lastStepDigest=%016llx\n",
+               static_cast<unsigned>(g_traceRunSeq),
+               static_cast<unsigned>(g_stepTrace.count),
+               static_cast<unsigned>(g_stepTrace.totalRecorded),
+               static_cast<unsigned long long>(g_stepTrace.initialStateDigest),
+               static_cast<unsigned long long>(g_stepTrace.rollingDigest),
+               static_cast<unsigned long long>(g_lastDigest.stepDigest));
+    }
+}
 
 void InitAotInterpCore() {
     das::setDasRoot(".");
@@ -194,6 +212,27 @@ int32_t InitializeScriptBridge(const char* scriptSource, uint32_t scriptLength) 
             return kCompileFailed;
         }
         g_runtimeInit = true;
+        g_edgeReport = RunBridgeEdgeCaseSelfChecks();
+        printf("BRIDGE_EDGE_CHECKS mode=interpreter ok=%d uuid128=%d uuidHiBit=%d nullHandle=%d "
+               "staleHandle=%d emptyWorld=%d unbound=%d rollback=%d uuidDigest=%016llx "
+               "emptyDigest=%016llx summaryDigest=%016llx\n",
+               g_edgeReport.passed ? 1 : 0,
+               g_edgeReport.uuid128RoundTripOk ? 1 : 0,
+               g_edgeReport.uuid128HighBitSensitiveOk ? 1 : 0,
+               g_edgeReport.nullHandleRejectedOk ? 1 : 0,
+               g_edgeReport.staleHandleRejectedOk ? 1 : 0,
+               g_edgeReport.emptyWorldStepOk ? 1 : 0,
+               g_edgeReport.unboundWorldRejectedOk ? 1 : 0,
+               g_edgeReport.errorRollbackParityOk ? 1 : 0,
+               static_cast<unsigned long long>(g_edgeReport.uuid128StepDigest),
+               static_cast<unsigned long long>(g_edgeReport.emptyWorldRollingDigest),
+               static_cast<unsigned long long>(g_edgeReport.summaryDigest));
+        ResetStepTrace();
+        g_traceRunSeq = 0u;
+        if (!g_edgeReport.passed) {
+            ShutdownScriptBridge();
+            return kCompileFailed;
+        }
         return kOk;
     } catch (const das::exception& ex) {
         fprintf(stderr, "[interp das::exception] %s\n", ex.what());
@@ -227,7 +266,13 @@ int32_t ResetGameplay(GameState& state, uint64_t seed, uint64_t worldKey, uint64
         if (rc != kOk) {
             return rc;
         }
+        EmitTraceSummaryIfActive();
         state = candidate;
+        ResetTrace(g_stepTrace, ComputeCanonicalGameStateDigest(state));
+        g_lastDigest = StepDigest{};
+        if (!g_inSelfCheck) {
+            ++g_traceRunSeq;
+        }
         return kOk;
     } catch (...) {
         g_context->restart();
@@ -235,12 +280,19 @@ int32_t ResetGameplay(GameState& state, uint64_t seed, uint64_t worldKey, uint64
     }
 }
 
+int32_t ResetGameplayUuid128(GameState& state, uint64_t seed, Uuid128 worldAndPlayerUuid) noexcept {
+    if (!worldAndPlayerUuid.HasBothHalves()) {
+        return kMissingBinding;
+    }
+    return ResetGameplay(state, seed, worldAndPlayerUuid.hi, worldAndPlayerUuid.lo);
+}
+
 int32_t StepGameplay(GameState& state, int32_t tick, const InputSample& input, RenderBatch& batch) noexcept {
+    memset(&batch, 0, sizeof(RenderBatch));
     if (!g_runtimeInit || !g_context || !g_fnStep) {
         return kNotReady;
     }
     const GameState rollback = state;
-    memset(&batch, 0, sizeof(RenderBatch));
     try {
         vec4f args[6];
         args[0] = das::cast<void*>::from(&state);
@@ -253,14 +305,43 @@ int32_t StepGameplay(GameState& state, int32_t tick, const InputSample& input, R
         if (g_context->getException() != nullptr) {
             g_context->restart();
             state = rollback;
+            memset(&batch, 0, sizeof(RenderBatch));
+            g_lastDigest = RecordTraceStep(g_stepTrace, tick, kScriptPanic, state, batch);
             return kScriptPanic;
         }
-        return das::cast<int32_t>::to(result);
+        const int32_t rc = das::cast<int32_t>::to(result);
+        if (rc != kOk) {
+            state = rollback;
+            memset(&batch, 0, sizeof(RenderBatch));
+            g_lastDigest = RecordTraceStep(g_stepTrace, tick, rc, state, batch);
+            return rc;
+        }
+        g_lastDigest = RecordTraceStep(g_stepTrace, tick, kOk, state, batch);
+        return kOk;
     } catch (...) {
         g_context->restart();
         state = rollback;
+        memset(&batch, 0, sizeof(RenderBatch));
+        g_lastDigest = RecordTraceStep(g_stepTrace, tick, kScriptPanic, state, batch);
         return kScriptPanic;
     }
+}
+
+int32_t StepGameplayWithHandleCheck(GameState& state,
+                                    int32_t tick,
+                                    const InputSample& input,
+                                    RenderBatch& batch,
+                                    EntityHandle expectedHandle) noexcept {
+    memset(&batch, 0, sizeof(RenderBatch));
+    if (!g_runtimeInit || !g_context || !g_fnStep) {
+        return kNotReady;
+    }
+    const int32_t handleRc = ValidateActiveEntityHandle(state, expectedHandle);
+    if (handleRc != kOk) {
+        g_lastDigest = RecordTraceStep(g_stepTrace, tick, handleRc, state, batch);
+        return handleRc;
+    }
+    return StepGameplay(state, tick, input, batch);
 }
 
 int32_t TriggerScriptPanic(GameState& state) noexcept {
@@ -307,7 +388,38 @@ int32_t VerifyPolicyGuard() noexcept {
     return kPolicyRejected;
 }
 
+const StepDigestTrace& GetLastStepTrace() noexcept {
+    return g_stepTrace;
+}
+
+StepDigest GetLastStepDigest() noexcept {
+    return g_lastDigest;
+}
+
+void ResetStepTrace() noexcept {
+    ResetTrace(g_stepTrace, 0u);
+    g_lastDigest = StepDigest{};
+}
+
+BridgeEdgeCaseReport RunBridgeEdgeCaseSelfChecks() noexcept {
+    if (!g_runtimeInit || !g_context || !g_fnInit || !g_fnStep) {
+        return BridgeEdgeCaseReport{};
+    }
+    const bool prevSelfCheck = g_inSelfCheck;
+    g_inSelfCheck = true;
+    const BridgeEdgeCaseReport report = ExecuteStandardBridgeEdgeCases();
+    g_inSelfCheck = prevSelfCheck;
+    return report;
+}
+
+BridgeEdgeCaseReport GetLastEdgeCaseReport() noexcept {
+    return g_edgeReport;
+}
+
 void ShutdownScriptBridge() noexcept {
+    EmitTraceSummaryIfActive();
+    ResetStepTrace();
+    g_traceRunSeq = 0u;
     try {
         g_fnInit = nullptr;
         g_fnStep = nullptr;

@@ -100,6 +100,179 @@ class SealedInputTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "missing library"):
             self.v.verify_sealed_shell("pre-test")
 
+    def test_uriparser_library_tamper_truncation_and_deletion_rejected(self):
+        self.make_fixture()
+        path = self.v.RESTORE_BUILD / "libnova_das_uriparser.a"
+        orig = path.read_bytes()
+        flipped = bytearray(orig)
+        flipped[0] ^= 0x01
+        path.write_bytes(bytes(flipped))
+        with self.assertRaisesRegex(RuntimeError, "libnova_das_uriparser.a SHA-256 mismatch"):
+            self.v.verify_sealed_shell("pre-test")
+        path.write_bytes(b"")
+        with self.assertRaisesRegex(RuntimeError, "libnova_das_uriparser.a SHA-256 mismatch"):
+            self.v.verify_sealed_shell("pre-test")
+        path.unlink()
+        with self.assertRaisesRegex(RuntimeError, "missing library"):
+            self.v.verify_sealed_shell("pre-test")
+
+    def test_tampered_c41_wasm_rejected_with_and_without_seal_resign(self):
+        self.make_fixture()
+        wasm_path = self.v.SEALED_SHELL / "C41.wasm"
+        orig = wasm_path.read_bytes()
+
+        # Single-bit flip caught by seal file hash tree.
+        flipped = bytearray(orig)
+        flipped[-1] ^= 0x80
+        wasm_path.write_bytes(bytes(flipped))
+        with self.assertRaisesRegex(RuntimeError, "sealed shell file hashes differ"):
+            self.v.verify_sealed_shell("pre-test")
+
+        # Even if seal.json is rewritten to match the tampered wasm, pinned EXPECTED_C41_WASM_SHA256 rejects it.
+        files = self.v.hash_tree(self.v.SEALED_SHELL)
+        seal_path = self.v.SEALED_ROOT / "seal.json"
+        seal_path.write_text(
+            json.dumps({"files": files, "inventory": {"objects": self.v.hash_tree(self.v.RESTORE_BUILD)}}),
+            encoding="utf-8",
+        )
+        self.v.EXPECTED_SEAL_SHA256 = self.v.sha256_file(seal_path)
+        with self.assertRaisesRegex(RuntimeError, "C41.wasm SHA-256 mismatch"):
+            self.v.verify_sealed_shell("pre-test")
+
+        # Truncated wasm with updated hash pins still caught by raw byte length check.
+        wasm_path.write_bytes(orig[:-1])
+        files = self.v.hash_tree(self.v.SEALED_SHELL)
+        seal_path.write_text(
+            json.dumps({"files": files, "inventory": {"objects": self.v.hash_tree(self.v.RESTORE_BUILD)}}),
+            encoding="utf-8",
+        )
+        self.v.EXPECTED_SEAL_SHA256 = self.v.sha256_file(seal_path)
+        self.v.EXPECTED_C41_WASM_SHA256 = files["C41.wasm"]
+        with self.assertRaisesRegex(RuntimeError, "C41.wasm raw bytes="):
+            self.v.verify_sealed_shell("pre-test")
+
+        # Brotli length drift & budget cap checks fail closed.
+        self.v.EXPECTED_C41_RAW_BYTES = len(orig) - 1
+        self.v.EXPECTED_C41_BROTLI_BYTES = 999999
+        with self.assertRaisesRegex(RuntimeError, "C41.wasm Brotli q11/lgwin22="):
+            self.v.verify_sealed_shell("pre-test")
+
+        actual_br = len(self.v.brotli.compress(orig[:-1], quality=11, lgwin=22))
+        self.v.EXPECTED_C41_BROTLI_BYTES = actual_br
+        self.v.BROTLI_BUDGET_BYTES = actual_br
+        with self.assertRaisesRegex(RuntimeError, "exceeds 1.2 MB budget"):
+            self.v.verify_sealed_shell("pre-test")
+
+    def test_tampered_c41_js_and_a_nvprog_rejected_even_if_seal_resigned(self):
+        self.make_fixture()
+        for fname, err_pat in (("C41.js", "C41.js SHA-256 mismatch"), ("A.nvprog", "A.nvprog SHA-256 mismatch")):
+            with self.subTest(file=fname):
+                target = self.v.SEALED_SHELL / fname
+                saved = target.read_bytes()
+                seal_path = self.v.SEALED_ROOT / "seal.json"
+                saved_seal = seal_path.read_bytes()
+                saved_expected_seal = self.v.EXPECTED_SEAL_SHA256
+                try:
+                    target.write_bytes(b"tampered-bytes")
+                    files = self.v.hash_tree(self.v.SEALED_SHELL)
+                    seal_path.write_text(
+                        json.dumps({"files": files, "inventory": {"objects": self.v.hash_tree(self.v.RESTORE_BUILD)}}),
+                        encoding="utf-8",
+                    )
+                    self.v.EXPECTED_SEAL_SHA256 = self.v.sha256_file(seal_path)
+                    with self.assertRaisesRegex(RuntimeError, err_pat):
+                        self.v.verify_sealed_shell("post-test")
+                finally:
+                    target.write_bytes(saved)
+                    seal_path.write_bytes(saved_seal)
+                    self.v.EXPECTED_SEAL_SHA256 = saved_expected_seal
+
+    def test_deleted_or_injected_sealed_shell_files_rejected(self):
+        self.make_fixture()
+        extra = self.v.SEALED_SHELL / "injected.js"
+        extra.write_bytes(b"console.log('tamper');")
+        with self.assertRaisesRegex(RuntimeError, "sealed shell file hashes differ"):
+            self.v.verify_sealed_shell("post-test")
+        extra.unlink()
+
+        nested = self.v.SEALED_SHELL / "sub/extra.nvprog"
+        nested.parent.mkdir()
+        nested.write_bytes(b"NVPROG01")
+        with self.assertRaisesRegex(RuntimeError, "sealed shell file hashes differ"):
+            self.v.verify_sealed_shell("post-test")
+        nested.unlink()
+        nested.parent.rmdir()
+
+        for fname in ("C41.wasm", "C41.js", "A.nvprog"):
+            with self.subTest(deleted=fname):
+                target = self.v.SEALED_SHELL / fname
+                saved = target.read_bytes()
+                target.unlink()
+                with self.assertRaisesRegex(RuntimeError, "sealed shell file hashes differ"):
+                    self.v.verify_sealed_shell("post-test")
+                target.write_bytes(saved)
+
+    def test_malformed_seal_json_fails_closed(self):
+        self.make_fixture()
+        seal_path = self.v.SEALED_ROOT / "seal.json"
+        for payload, exc_type in (
+            (b"{truncated", json.JSONDecodeError),
+            (b'{"inventory":{"objects":{}}}', KeyError),
+            (json.dumps({"files": self.v.hash_tree(self.v.SEALED_SHELL)}).encode(), KeyError),
+        ):
+            with self.subTest(payload=payload[:20]):
+                seal_path.write_bytes(payload)
+                self.v.EXPECTED_SEAL_SHA256 = self.v.sha256_file(seal_path)
+                with self.assertRaises(exc_type):
+                    self.v.verify_sealed_shell("pre-test")
+
+    def test_overlap_checks_cover_nested_and_parent_paths(self):
+        for option, path in (
+            ("--output", self.root / "restore/sub"),
+            ("--profile", self.root / "active/shell/prof"),
+            ("--output", self.base),
+        ):
+            with self.subTest(option=option, path=path), patch.object(sys, "argv", ["verify.py", option, str(path)]):
+                with self.assertRaisesRegex(RuntimeError, "overlaps read-only"):
+                    self.v.main()
+        for em_cache in (self.root / "active", self.base):
+            with self.subTest(em_cache=em_cache), patch.dict(os.environ, EM_CACHE=str(em_cache)), \
+                    patch.object(sys, "argv", ["verify.py", "--output", str(self.base / "isolated_out")]):
+                with self.assertRaisesRegex(RuntimeError, "overlaps read-only"):
+                    self.v.main()
+
+    def test_prepare_environment_requires_node_and_scrubs_f_drive(self):
+        with self.assertRaisesRegex(RuntimeError, "Missing Node executable"):
+            self.v.prepare_environment(self.base / "out")
+
+        node_path = self.base / "node.exe"
+        node_path.write_bytes(b"stub")
+        cache_dir = self.base / "em_cache_existing"
+        cache_dir.mkdir()
+        with patch.dict(os.environ, {"PATH": r"F:\bad\bin;C:\Windows\System32", "EM_CACHE": str(cache_dir)}):
+            env = self.v.prepare_environment(self.base / "out")
+        self.assertEqual(env["PYTHONDONTWRITEBYTECODE"], "1")
+        path_entries = [p.lower() for p in env["PATH"].split(os.pathsep)]
+        self.assertFalse(any(p.startswith("f:") for p in path_entries))
+
+    def test_audit_adr0012_passes_repo_and_rejects_stl(self):
+        res = self.v.audit_adr0012()
+        self.assertTrue(res["passed"])
+        self.assertIn("tests/c41_swap/nvprog_writer.cpp", res["checkedFiles"])
+
+        fake_here = self.base / "fake_c41"
+        fake_here.mkdir()
+        for snippet in ("#include <vector>\n", "std::string s;\n", "using namespace std;\n"):
+            with self.subTest(snippet=snippet.strip()):
+                (fake_here / "bad.cpp").write_text(snippet, encoding="utf-8")
+                old_here = self.v.HERE
+                try:
+                    self.v.HERE = fake_here
+                    with self.assertRaisesRegex(RuntimeError, "ADR-0012 violation"):
+                        self.v.audit_adr0012()
+                finally:
+                    self.v.HERE = old_here
+
 
 if __name__ == "__main__":
     unittest.main()

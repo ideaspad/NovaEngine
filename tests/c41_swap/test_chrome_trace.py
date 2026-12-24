@@ -96,6 +96,204 @@ class ChromeTraceTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "touch"):
             self.validate()
 
+    def test_top_level_invariants_reject_reloads_instances_errors_and_leaks(self):
+        cases = [
+            ("pageLoadCount", 0, "pageLoadCount"),
+            ("pageLoadCount", 2, "pageLoadCount"),
+            ("instances", 0, "instances"),
+            ("instances", 2, "instances"),
+            ("errors", ["GL_INVALID_OPERATION"], "GL errors"),
+            ("uiLiveGeometries", 1, "geometry leak"),
+            ("uiLiveGeometries", -1, "geometry leak"),
+            ("leaks", 1, "Foundation/GL leak"),
+        ]
+        for field, bad_val, pattern in cases:
+            with self.subTest(field=field, bad_val=bad_val):
+                orig = self.trace[field]
+                self.trace[field] = bad_val
+                try:
+                    with self.assertRaisesRegex(RuntimeError, pattern):
+                        self.validate()
+                finally:
+                    self.trace[field] = orig
+
+    def test_requests_reject_denied_and_das_source_fetches(self):
+        req_file = self.root / "chrome_run/requests.txt"
+        orig = req_file.read_text(encoding="utf8")
+        for extra_line, pattern in (
+            ("secret.bin\tdenied", "Denied HTTP request"),
+            ("game_b.das\tbundle", r"\.das source fetch"),
+            ("A.das\tsealed", r"\.das source fetch"),
+        ):
+            with self.subTest(extra=extra_line):
+                req_file.write_text(orig + "\n" + extra_line + "\n", encoding="utf8")
+                with self.assertRaisesRegex(RuntimeError, pattern):
+                    self.validate()
+        req_file.write_text(orig, encoding="utf8")
+
+    def test_requests_reject_missing_or_duplicate_required_assets(self):
+        req_file = self.root / "chrome_run/requests.txt"
+        orig_lines = req_file.read_text(encoding="utf8").splitlines()
+
+        # Removing any required file (once-only, A.nvprog, B.nvprog, or negative fixture) must fail.
+        for name in (
+            "index.html",
+            "swap_driver.js",
+            "host_bridge.js",
+            "C41.js",
+            "C41.wasm",
+            "A.nvprog",
+            "B.nvprog",
+            "B_bad_envelope.nvprog",
+            "B_bad_magic.nvprog",
+            "B_bad_binding.nvprog",
+            "B_altered_modhash.nvprog",
+        ):
+            with self.subTest(removed=name):
+                removed_once = list(orig_lines)
+                idx = next(i for i, line in enumerate(removed_once) if line.startswith(name + "\t"))
+                removed_once.pop(idx)
+                req_file.write_text("\n".join(removed_once), encoding="utf8")
+                with self.assertRaisesRegex(RuntimeError, name.replace(".", r"\.")):
+                    self.validate()
+
+        # Duplicating C41.wasm, A.nvprog (3rd fetch), or B.nvprog must fail.
+        for extra_line, name in (
+            ("C41.wasm\tsealed", "C41.wasm"),
+            ("A.nvprog\tsealed", "A.nvprog"),
+            ("B.nvprog\tbundle", "B.nvprog"),
+            ("B_bad_magic.nvprog\tbundle", "B_bad_magic.nvprog"),
+        ):
+            with self.subTest(duplicated=name):
+                req_file.write_text("\n".join(orig_lines + [extra_line]), encoding="utf8")
+                with self.assertRaisesRegex(RuntimeError, name.replace(".", r"\.")):
+                    self.validate()
+
+        req_file.write_text("\n".join(orig_lines), encoding="utf8")
+
+    def test_requests_malformed_lines_and_blank_line_tolerance(self):
+        req_file = self.root / "chrome_run/requests.txt"
+        orig = req_file.read_text(encoding="utf8")
+
+        # Blank lines in requests.txt should be skipped cleanly.
+        req_file.write_text("\n" + orig + "\n\n", encoding="utf8")
+        self.assertEqual(self.validate()["frameCount"], 13)
+
+        # Malformed tab columns fail cleanly instead of silently passing.
+        for bad_line in ("malformed_no_tab", "a.wasm\tsealed\textra_col"):
+            with self.subTest(bad_line=bad_line):
+                req_file.write_text(orig + "\n" + bad_line + "\n", encoding="utf8")
+                with self.assertRaises(ValueError):
+                    self.validate()
+
+        req_file.unlink()
+        with self.assertRaises(FileNotFoundError):
+            self.validate()
+        req_file.write_text(orig, encoding="utf8")
+
+    def test_loads_reject_wrong_rc_order_or_length(self):
+        orig_loads = [dict(item) for item in self.trace["loads"]]
+
+        # Negative fixtures returning 0 or wrong error code must fail.
+        for idx, bad_rc in ((1, 0), (1, -60), (2, -66), (3, 0), (4, -65), (5, -67)):
+            with self.subTest(idx=idx, bad_rc=bad_rc):
+                self.trace["loads"] = [dict(item) for item in orig_loads]
+                self.trace["loads"][idx]["rc"] = bad_rc
+                with self.assertRaisesRegex(RuntimeError, "Unexpected load sequence"):
+                    self.validate()
+
+        # Swapped load order or truncated/extra load entries must fail.
+        swapped = [dict(item) for item in orig_loads]
+        swapped[5], swapped[6] = swapped[6], swapped[5]
+        for bad_loads in (swapped, orig_loads[:-1], orig_loads + [orig_loads[-1]]):
+            with self.subTest(count=len(bad_loads)):
+                self.trace["loads"] = bad_loads
+                with self.assertRaisesRegex(RuntimeError, "Unexpected load sequence"):
+                    self.validate()
+        self.trace["loads"] = orig_loads
+
+    def test_frames_reject_booleans_reordering_wrong_program_and_bad_scores(self):
+        orig_frames = [dict(f) for f in self.trace["frames"]]
+
+        # Non-list or wrong-length frames.
+        for bad in (None, {}, orig_frames[:-1], orig_frames + [dict(orig_frames[-1])]):
+            with self.subTest(bad_type=type(bad).__name__, bad_len=len(bad) if isinstance(bad, list) else -1):
+                self.trace["frames"] = bad
+                with self.assertRaisesRegex(RuntimeError, "Expected 13 swap frames"):
+                    self.validate()
+
+        # Booleans masquerading as ints in generation, tick, or score must be rejected.
+        self.trace["frames"] = [dict(f) for f in orig_frames]
+        for idx, field, bad_val in ((0, "generation", True), (0, "tick", False), (0, "score", False)):
+            with self.subTest(field=field, bad_val=bad_val):
+                old = self.trace["frames"][idx][field]
+                self.trace["frames"][idx][field] = bad_val
+                with self.assertRaisesRegex(RuntimeError, "Expected frame"):
+                    self.validate()
+                self.trace["frames"][idx][field] = old
+
+        # Wrong program tag, score drift on B burst, or swapped frame order.
+        self.trace["frames"][4]["program"] = "A"
+        with self.assertRaisesRegex(RuntimeError, "B_initial"):
+            self.validate()
+        self.trace["frames"][4]["program"] = "B"
+
+        self.trace["frames"][7]["score"] = 141
+        with self.assertRaisesRegex(RuntimeError, "B_tick3_burst"):
+            self.validate()
+        self.trace["frames"][7]["score"] = 140
+
+        self.trace["frames"][5], self.trace["frames"][6] = self.trace["frames"][6], self.trace["frames"][5]
+        with self.assertRaisesRegex(RuntimeError, "Expected frame"):
+            self.validate()
+        self.trace["frames"] = orig_frames
+
+    def test_touches_reject_untrusted_wrong_kind_missed_or_duplicate(self):
+        orig_touches = [dict(t) for t in self.trace["touches"]]
+        for field, bad_val in (("trusted", False), ("trusted", 1), ("kind", "mouse"), ("hit", 0), ("duplicate", 1)):
+            with self.subTest(field=field, bad_val=bad_val):
+                self.trace["touches"] = [dict(t) for t in orig_touches]
+                self.trace["touches"][1][field] = bad_val
+                with self.assertRaisesRegex(RuntimeError, "Invalid touch record"):
+                    self.validate()
+
+        for bad_list in (orig_touches[:-1], orig_touches + [dict(orig_touches[-1])]):
+            with self.subTest(count=len(bad_list)):
+                self.trace["touches"] = bad_list
+                with self.assertRaisesRegex(RuntimeError, "Unexpected touch sequence"):
+                    self.validate()
+        self.trace["touches"] = orig_touches
+
+    def test_screenshots_reject_missing_empty_and_undersized_boundary(self):
+        run = self.root / "chrome_run"
+        for png in ("a_initial.png", "a_after_touch.png", "b_initial.png", "b_active.png", "a_restored.png"):
+            path = run / png
+            orig = path.read_bytes()
+            with self.subTest(png=png):
+                path.unlink()
+                with self.assertRaisesRegex(RuntimeError, f"Missing/empty screenshot {png}"):
+                    self.validate()
+                path.write_bytes(b"")
+                with self.assertRaisesRegex(RuntimeError, f"Missing/empty screenshot {png}"):
+                    self.validate()
+                # Exact <= 1000 byte boundary must fail, 1001 bytes must pass.
+                path.write_bytes(bytes(1000))
+                with self.assertRaisesRegex(RuntimeError, f"Missing/empty screenshot {png}"):
+                    self.validate()
+                path.write_bytes(orig)
+
+    def test_missing_top_level_trace_keys_fail_cleanly(self):
+        with self.assertRaises(KeyError):
+            validate_chrome_trace(self.root, {})
+        for key in ("pageLoadCount", "instances", "errors", "loads", "touches"):
+            with self.subTest(missing=key):
+                saved = self.trace.pop(key)
+                try:
+                    with self.assertRaises(KeyError):
+                        self.validate()
+                finally:
+                    self.trace[key] = saved
+
 
 if __name__ == "__main__":
     unittest.main()
