@@ -1,5 +1,9 @@
 #pragma once
 
+#include <stddef.h>
+#include <stdint.h>
+#include <type_traits>
+
 #include "device/handles.hpp"
 #include "device/rhi_types.hpp"
 #include "memory/allocator.hpp"
@@ -157,5 +161,86 @@ private:
     u64 m_commitCount = 0;
     u64 m_abortCount = 0;
 };
+
+inline constexpr size_t kDefaultTrackerPendingUseCapacity = 64u;
+inline constexpr u32 kMaxTrackerTextureMipLevels = 32u;
+
+[[nodiscard]] constexpr bool IsDefaultResourceSnapshot(const ResourceSnapshot& snapshot) noexcept {
+    return snapshot.frontierStages == PipelineStage::None && snapshot.frontierAccess == AccessFlags::None &&
+           snapshot.layout == ResourceLayout::Undefined && !snapshot.hasReaders && !snapshot.lastWasWrite &&
+           !snapshot.contentsValid;
+}
+
+[[nodiscard]] constexpr bool IsValidResourceSnapshot(const ResourceSnapshot& snapshot) noexcept {
+    return IsValidPipelineStageMask(snapshot.frontierStages) && IsValidAccessFlags(snapshot.frontierAccess) &&
+           IsKnownResourceLayout(snapshot.layout) && !(snapshot.hasReaders && snapshot.lastWasWrite);
+}
+
+[[nodiscard]] constexpr bool ResourceSnapshotsEqual(const ResourceSnapshot& a, const ResourceSnapshot& b) noexcept {
+    return a.frontierStages == b.frontierStages && a.frontierAccess == b.frontierAccess && a.layout == b.layout &&
+           a.hasReaders == b.hasReaders && a.lastWasWrite == b.lastWasWrite && a.contentsValid == b.contentsValid;
+}
+
+[[nodiscard]] constexpr bool IsValidTrackerBufferRange(u64 bufferSize, u64 offset, u64 sizeBytes) noexcept {
+    if (bufferSize == 0u) {
+        return false;
+    }
+    if (sizeBytes == 0u) {
+        return offset == 0u;
+    }
+    return offset <= bufferSize && sizeBytes <= bufferSize - offset;
+}
+
+[[nodiscard]] constexpr bool TrackerBufferRangesOverlap(u64 aOffset, u64 aSize, u64 bOffset, u64 bSize) noexcept {
+    if (aSize == 0u || bSize == 0u) {
+        return false;
+    }
+    if (aOffset < bOffset) {
+        return aSize > bOffset - aOffset;
+    }
+    return bSize > aOffset - bOffset;
+}
+
+[[nodiscard]] constexpr bool IsValidTrackerTextureSubresource(u32 mipLevels, u32 arrayLayers, u32 mipLevel,
+                                                              u32 arrayLayer, TextureAspect aspect) noexcept {
+    return mipLevels != 0u && mipLevels <= kMaxTrackerTextureMipLevels && arrayLayers != 0u &&
+           mipLevel < mipLevels && arrayLayer < arrayLayers && IsKnownTextureAspect(aspect);
+}
+
+[[nodiscard]] constexpr bool IsValidTrackerTextureRegion(u32 mipWidth, u32 mipHeight, u32 mipDepth, Origin3D origin,
+                                                         Extent3D extent) noexcept {
+    if (mipWidth == 0u || mipHeight == 0u || mipDepth == 0u || extent.width == 0u || extent.height == 0u ||
+        extent.depth == 0u) {
+        return false;
+    }
+    return origin.x <= mipWidth && extent.width <= mipWidth - origin.x && origin.y <= mipHeight &&
+           extent.height <= mipHeight - origin.y && origin.z <= mipDepth && extent.depth <= mipDepth - origin.z;
+}
+
+// ABI / layout, ownership, and constexpr validator invariants.
+static_assert(std::is_trivially_copyable_v<ResourceSnapshot> && std::is_standard_layout_v<ResourceSnapshot>,
+              "ResourceSnapshot must remain trivially copyable and standard layout");
+static_assert(sizeof(ResourceSnapshot) == 24u && alignof(ResourceSnapshot) == 8u,
+              "ResourceSnapshot ABI layout mismatch");
+static_assert(!std::is_copy_constructible_v<ResourceStateTracker> && !std::is_copy_assignable_v<ResourceStateTracker> &&
+                      !std::is_move_constructible_v<ResourceStateTracker> &&
+                      !std::is_move_assignable_v<ResourceStateTracker>,
+              "ResourceStateTracker must be non-copyable and non-movable");
+
+static_assert(IsDefaultResourceSnapshot(ResourceSnapshot{}) && IsValidResourceSnapshot(ResourceSnapshot{}));
+static_assert(!IsValidResourceSnapshot(ResourceSnapshot{PipelineStage::Transfer, AccessFlags::TransferWrite,
+                                                        ResourceLayout::CopyDst, true, true, true}));
+static_assert(!IsValidResourceSnapshot(
+        ResourceSnapshot{static_cast<PipelineStage>(UINT64_C(1) << 10), AccessFlags::None, ResourceLayout::Undefined}));
+static_assert(IsValidTrackerBufferRange(1024u, 0u, 0u) && !IsValidTrackerBufferRange(1024u, 16u, 0u));
+static_assert(IsValidTrackerBufferRange(1024u, 512u, 512u) && !IsValidTrackerBufferRange(1024u, 512u, 513u));
+static_assert(!IsValidTrackerBufferRange(1024u, UINT64_MAX, 1u) && !IsValidTrackerBufferRange(0u, 0u, 0u));
+static_assert(TrackerBufferRangesOverlap(0u, 64u, 32u, 64u) && !TrackerBufferRangesOverlap(0u, 64u, 64u, 64u));
+static_assert(TrackerBufferRangesOverlap(UINT64_MAX - 10u, 10u, UINT64_MAX - 5u, 5u));
+static_assert(IsValidTrackerTextureSubresource(4u, 2u, 3u, 1u, TextureAspect::Color));
+static_assert(!IsValidTrackerTextureSubresource(33u, 1u, 0u, 0u, TextureAspect::Color));
+static_assert(!IsValidTrackerTextureSubresource(4u, 2u, 4u, 0u, TextureAspect::Color));
+static_assert(IsValidTrackerTextureRegion(64u, 32u, 1u, Origin3D{16u, 8u, 0u}, Extent3D{48u, 24u, 1u}));
+static_assert(!IsValidTrackerTextureRegion(64u, 32u, 1u, Origin3D{UINT32_MAX, 0u, 0u}, Extent3D{1u, 1u, 1u}));
 
 } // namespace nova::rhi
