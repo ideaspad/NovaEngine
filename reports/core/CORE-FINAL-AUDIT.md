@@ -307,3 +307,9 @@
 - **B 组（`rev-r14-b` 3/3 PASS）**：
   - `401491f`（`r14-verify-sys-a`）与 `e2d5143`（`r14-verify-sys-b`）：加固最后 14 份核心/系统 `verify.py`（复核拦下并修复 `tests/final-device/verify.py` Chrome `Popen` 未置于 `finally:` 的进程泄漏缺陷；严守 `blind`/`device`/`asan_native`/`rhi_gles3`/`vulkan_android`/`final-device` 诚实边界与主机构建声明）。
   - `bd143a9`（`r14-docs-tasks-sync`）：同步 `docs/TASKS.md` 与 Rounds 1–13 实测台账（保留全部原有编号与 L3 25/25、`product_release_gate = BLOCKED` 诚实评级）。
+
+### 13.3 Post-R14 最终主线全绿收口联验（`r15-final-verify` on `3b47727`，4 大组 28/28 全部 PASS，0 失败 0 泄漏）
+- **MSVC VS 17 2022 x64 Release（11/11 PASS）**：`nova_verify_foundation_links`（36/36 单头、46 C++、330 includes、0 违规）、`nova_foundation_tests`（68/9,136）、`nova_runtime_2d_tests`、`nova_runtime_ui_components_tests`、`nova_runtime_gameplay_w10_tests`、`nova_wave_integration_tests`（12,940）、`nova_runtime_telemetry_tests`（96）、`nova_runtime_2d_purity_probe`、`nova_headless_tests`（18/18）、Win32 `win32_*` 5/5、`tests/authoring`（0 `LNK4044`）。
+- **真机双 GPU（RTX 3060 Ti）与跨后端像素一致（3/3 PASS）**：真机 D3D12 `run_d3d12_hardening.py`（`passed_hardware_d3d12` 0 错 0 警 0 泄漏）、真机 Chrome ANGLE `webgl2/verify.py`（22/22 / 982 项 + `WEBGL_lose_context` + Shipping 0 符号 + 尾部 `scripts` 176/176 全过）、真机 `gpu_pixel_parity/run_pixel_parity.py`（**12/12 场景全过**，0 错 0 泄漏）。
+- **回归清零与核心套件（10/10 PASS）**：`diagnostics`（7 公共头、0 意外 WASM 导入、0 Shipping DebugDraw 符号）、`sust01_container_san`（ASan/UBSan/LSan 实爆 3/3）、`P04`/`P18`/`P19`/`P20`、真机 Chrome `bundle`（268/268）/`dascript_aot`（80 步 0 像素差）/`data03_ui_autobind`/`device`（14/14，`performance=blocked` 诚实标注）。
+- **CI、CMake、脚本与文档门禁（4/4 PASS）**：`ci`（60/60）、`cmake/test_nova_platform.py`（12/12）、`scripts`（176/176）、`board.py` & `check_docs.py`（211 文档，0 错误），仓库 0 `__pycache__`、工作区洁净。
