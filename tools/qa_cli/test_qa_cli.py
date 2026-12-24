@@ -1182,6 +1182,183 @@ class TestQaCli(unittest.TestCase):
         self.assertTrue(payload["preflight"]["ok"])
         self.assertTrue((out_dir / "preflight_report.json").is_file())
 
+    def test_project_preflight_locale_audit_passes_clean_multi_locale_project(self) -> None:
+        project_dir = self._scaffold_external_project("qa_preflight_i18n_ok")
+        cfg_path = project_dir / "nova.project.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+
+        # Add a third locale (ja-JP) with matching {placeholder} tokens across all locales.
+        (project_dir / "locales" / "en.csv").write_text(
+            "key,text\n"
+            "ui.title,Nova Arena\n"
+            "ui.score,\"Score: {score, number}\"\n"
+            "ui.coins,\"{count, plural, one {# coin} other {# coins}}\"\n"
+            "ui.combo,\"{player} x{combo}\"\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (project_dir / "locales" / "zh-CN.csv").write_text(
+            "key,text\n"
+            "ui.title,星穹竞技场\n"
+            "ui.score,\"得分：{score, number}\"\n"
+            "ui.coins,\"{count, number} 枚金币\"\n"
+            "ui.combo,\"{player} 连击 x{combo}\"\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (project_dir / "locales" / "ja-JP.csv").write_text(
+            "key,text\n"
+            "ui.title,ノヴァアリーナ\n"
+            "ui.score,\"スコア：{score, number}\"\n"
+            "ui.coins,\"コイン {count, number} 枚\"\n"
+            "ui.combo,\"{player} コンボ x{combo}\"\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        cfg["locales"] = {
+            "en": "locales/en.csv",
+            "zh-CN": "locales/zh-CN.csv",
+            "ja-JP": "locales/ja-JP.csv",
+        }
+        if "locales/ja-JP.csv" not in cfg["requiredProjectFiles"]:
+            cfg["requiredProjectFiles"].append("locales/ja-JP.csv")
+        cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8", newline="\n")
+
+        graph_path = project_dir / "locales" / "locale_graph.json"
+        if graph_path.is_file():
+            graph_obj = json.loads(graph_path.read_text(encoding="utf-8"))
+            graph_obj["locales"] = dict(cfg["locales"])
+            graph_obj["defaultLocale"] = "en"
+            graph_obj["fallbackEdges"] = [
+                {"from": "zh-CN", "to": "en"},
+                {"from": "ja-JP", "to": "en"},
+            ]
+            graph_path.write_text(json.dumps(graph_obj, indent=2) + "\n", encoding="utf-8", newline="\n")
+
+        out_dir = self.tmp / "i18n_ok_out"
+        rc, report = run_project_preflight(project_dir=project_dir, tier=0, out_dir=out_dir)
+        self.assertEqual(rc, 0, report)
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["errorCount"], 0)
+        self.assertEqual(report["failedStages"], [])
+
+        loc_audit = report["localeAudit"]
+        self.assertEqual(report["checks"]["localeAudit"], loc_audit)
+        self.assertTrue(loc_audit["ok"])
+        self.assertTrue(loc_audit["audited"])
+        self.assertEqual(loc_audit["baseLocale"], "en")
+        self.assertEqual(loc_audit["localeCount"], 3)
+        self.assertEqual(loc_audit["baseKeyCount"], 4)
+        self.assertEqual(loc_audit["placeholderErrorCount"], 0)
+        self.assertEqual(loc_audit["placeholderErrors"], [])
+        self.assertEqual(loc_audit["missingKeyWarningCount"], 0)
+        self.assertEqual(loc_audit["warningCount"], 0)
+        for tag in ("en", "zh-CN", "ja-JP"):
+            self.assertEqual(loc_audit["locales"][tag]["coverageRate"], 1.0)
+            self.assertEqual(loc_audit["locales"][tag]["missingKeys"], [])
+
+        loaded = json.loads((out_dir / "preflight_report.json").read_text(encoding="utf-8"))
+        self.assertEqual(loaded["localeAudit"], loc_audit)
+
+    def test_project_preflight_fails_deterministically_on_broken_placeholder_parity(self) -> None:
+        project_dir = self._scaffold_external_project("qa_preflight_i18n_bad_ph")
+        (project_dir / "locales" / "en.csv").write_text(
+            "key,text\n"
+            "ui.title,Nova Arena\n"
+            "ui.combo,\"Combo x{count} ({player})\"\n"
+            "ui.coins,\"{coins, number} coins\"\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (project_dir / "locales" / "zh-CN.csv").write_text(
+            "key,text\n"
+            "ui.title,星穹竞技场\n"
+            "ui.combo,\"连击 x{wrong_arg}\"\n"
+            "ui.coins,\"{coins, number 枚金币\"\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+
+        rc1, report1 = run_project_preflight(project_dir=project_dir, tier=0)
+        rc2, report2 = run_project_preflight(project_dir=project_dir, tier=0)
+        self.assertEqual(rc1, 1, report1)
+        self.assertEqual(rc2, 1, report2)
+        self.assertEqual(report1, report2)
+
+        self.assertFalse(report1["ok"])
+        self.assertIn("check", report1["failedStages"])
+        self.assertIn("locale-audit", report1["failedStages"])
+        self.assertGreaterEqual(report1["errorCount"], 2)
+
+        loc_audit = report1["localeAudit"]
+        self.assertFalse(loc_audit["ok"])
+        self.assertTrue(loc_audit["audited"])
+        self.assertEqual(loc_audit["placeholderErrorCount"], 2)
+        by_key = {item["key"]: item for item in loc_audit["placeholderErrors"]}
+        self.assertIn("ui.combo", by_key)
+        self.assertEqual(by_key["ui.combo"]["code"], "locale_placeholder_mismatch")
+        self.assertEqual(by_key["ui.combo"]["missing"], ["count", "player"])
+        self.assertEqual(by_key["ui.combo"]["extra"], ["wrong_arg"])
+        self.assertIn("ui.coins", by_key)
+        self.assertEqual(by_key["ui.coins"]["code"], "locale_malformed_placeholder")
+
+        # `nova_qa.py build --preflight` must fail closed and refuse to publish out_dir.
+        out_dir = self.tmp / "blocked_i18n_build_out"
+        with mock.patch("nova_qa._emit") as emit:
+            cli_rc = qa_main([
+                "build",
+                "--project", str(project_dir),
+                "--out", str(out_dir),
+                "--preflight",
+            ])
+        self.assertEqual(cli_rc, 2)
+        payload = emit.call_args.args[0]
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["code"], "project_preflight_failed")
+        self.assertFalse(payload["details"]["localeAudit"]["ok"])
+        self.assertEqual(payload["details"]["localeAudit"]["placeholderErrorCount"], 2)
+        self.assertFalse(out_dir.exists())
+
+    def test_project_preflight_surfaces_missing_key_coverage_warnings_without_failing(self) -> None:
+        project_dir = self._scaffold_external_project("qa_preflight_i18n_warn")
+        (project_dir / "locales" / "en.csv").write_text(
+            "key,text\n"
+            "ui.title,Nova Arena\n"
+            "ui.score,\"Score: {score}\"\n"
+            "ui.bonus,\"Bonus +{amount}\"\n"
+            "ui.tip,Press Space\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (project_dir / "locales" / "zh-CN.csv").write_text(
+            "key,text\n"
+            "ui.title,星穹竞技场\n"
+            "ui.score,\"得分：{score}\"\n"
+            "ui.tip,\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+
+        rc, report = run_project_preflight(project_dir=project_dir, tier=0)
+        self.assertEqual(rc, 0, report)
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["errorCount"], 0)
+        self.assertGreaterEqual(report["warningCount"], 2)
+        self.assertEqual(report["failedStages"], [])
+
+        loc_audit = report["localeAudit"]
+        self.assertTrue(loc_audit["ok"])
+        self.assertTrue(loc_audit["audited"])
+        self.assertEqual(loc_audit["placeholderErrorCount"], 0)
+        self.assertGreaterEqual(loc_audit["missingKeyWarningCount"], 2)
+        self.assertEqual(loc_audit["locales"]["en"]["coverageRate"], 1.0)
+        self.assertEqual(loc_audit["locales"]["zh-CN"]["missingKeys"], ["ui.bonus"])
+        self.assertEqual(loc_audit["locales"]["zh-CN"]["emptyKeys"], ["ui.tip"])
+        self.assertEqual(loc_audit["locales"]["zh-CN"]["coverageRate"], 0.5)
+        warn_codes = {w["code"] for w in loc_audit["missingKeyWarnings"]}
+        self.assertIn("locale_missing_keys", warn_codes)
+        self.assertIn("locale_empty_translation", warn_codes)
+
 
 if __name__ == "__main__":
     unittest.main()

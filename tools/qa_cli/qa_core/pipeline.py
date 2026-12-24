@@ -28,6 +28,12 @@ EM_TOOLCHAIN = Path("F:/emsdk/upstream/emscripten/cmake/Modules/Platform/Emscrip
 if str(BUILDER_CLI.parent) not in sys.path:
     sys.path.insert(0, str(BUILDER_CLI.parent))
 from nova_builder.baker_bridge import BakerBridgeError, verify_cooked_bundle_dir
+from nova_builder.locale_graph import (
+    FIXED_LOCALES,
+    audit_locale_tables,
+    parse_locale_csv,
+)
+from nova_builder.path_safety import PathTraversalError, safe_join
 from nova_builder.pipeline import install_staged_directory
 from nova_builder.profiles import ResolveError, resolve_feature_profile
 
@@ -292,6 +298,274 @@ def _collect_vfx_diagnostics(
     return diagnostics
 
 
+def _run_project_locale_audit(
+    project: Path,
+    check_diags: list[dict[str, Any]],
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Run structured i18n coverage & placeholder parity audit for QA preflight reports."""
+    check_locale_errors = [
+        d for d in check_diags
+        if d.get("category") == "locales" and d.get("severity") == "error"
+    ]
+    check_locale_warnings = [
+        d for d in check_diags
+        if d.get("category") == "locales" and d.get("severity") == "warning"
+    ]
+
+    locale_parsed_tables: dict[str, tuple[str, dict[str, dict[str, Any]]]] = {}
+    parse_errors: list[dict[str, Any]] = []
+    validated_deps: dict[str, Path] = {}
+    audit_base: str | None = None
+
+    cfg_path = project / "nova.project.json"
+    if cfg_path.is_file() and not cfg_path.is_symlink():
+        try:
+            project_cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            project_cfg = None
+
+        if isinstance(project_cfg, dict):
+            req_files = project_cfg.get("requiredProjectFiles")
+            if isinstance(req_files, list):
+                for rel in req_files:
+                    if not isinstance(rel, str) or not rel.strip():
+                        continue
+                    try:
+                        resolved = safe_join(project, rel)
+                    except PathTraversalError:
+                        continue
+                    if resolved.is_file() and not resolved.is_symlink():
+                        validated_deps[rel] = resolved
+
+            r2d_raw = project_cfg.get("runtime2d")
+            if not isinstance(r2d_raw, dict):
+                r2d_raw = {}
+
+            loc_cfg = project_cfg.get("locales")
+            locale_files: dict[str, str] = {}
+            if isinstance(loc_cfg, dict):
+                for tag, loc_rel in loc_cfg.items():
+                    if isinstance(tag, str) and isinstance(loc_rel, str):
+                        locale_files[tag] = loc_rel
+                for tag in FIXED_LOCALES.values():
+                    if tag not in locale_files:
+                        matches = [
+                            p for p in validated_deps
+                            if p.rsplit("/", 1)[-1].lower() == tag.lower() + ".csv"
+                        ]
+                        if len(matches) == 1:
+                            locale_files[tag] = matches[0]
+
+            for tag, loc_rel in sorted(locale_files.items()):
+                if loc_rel not in validated_deps:
+                    continue
+                try:
+                    entries = parse_locale_csv(validated_deps[loc_rel].read_bytes())
+                except (OSError, ValueError) as exc:
+                    parse_errors.append({
+                        "locale": tag,
+                        "file": loc_rel,
+                        "message": str(exc),
+                    })
+                    continue
+                locale_parsed_tables[tag] = (loc_rel, entries)
+
+            graph_rel = r2d_raw.get("localeFallbackGraphJson")
+            if isinstance(graph_rel, str) and graph_rel in validated_deps:
+                try:
+                    graph_obj = json.loads(validated_deps[graph_rel].read_text(encoding="utf-8-sig"))
+                except (OSError, ValueError):
+                    graph_obj = None
+                if isinstance(graph_obj, dict):
+                    cand_default = graph_obj.get("defaultLocale")
+                    if isinstance(cand_default, str) and cand_default in locale_parsed_tables:
+                        audit_base = cand_default
+            if audit_base is None:
+                cand_initial = r2d_raw.get("initialLocale")
+                if isinstance(cand_initial, str) and cand_initial in locale_parsed_tables:
+                    audit_base = cand_initial
+
+    locales_summary: dict[str, dict[str, Any]] = {}
+    placeholder_errors: list[dict[str, Any]] = []
+    missing_key_warnings: list[dict[str, Any]] = []
+    base_locale: str | None = None
+    base_key_count = 0
+    audited = False
+
+    if locale_parsed_tables:
+        source_texts: dict[str, str] = {}
+        for dep_rel, dep_path in sorted(validated_deps.items()):
+            if dep_rel.lower().endswith((".rml", ".das")) and dep_path.is_file():
+                try:
+                    source_texts[dep_rel] = dep_path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    pass
+
+        audit_res = audit_locale_tables(
+            {tag: entries for tag, (_, entries) in locale_parsed_tables.items()},
+            base_locale=audit_base,
+            source_files=source_texts,
+        )
+        audited = True
+        base_locale = audit_res["baseLocale"]
+        base_key_count = audit_res["baseKeyCount"]
+
+        for tag, stats in sorted(audit_res["locales"].items()):
+            loc_rel, entries = locale_parsed_tables[tag]
+            locales_summary[tag] = {
+                "file": loc_rel,
+                **stats,
+            }
+            if stats["missingKeys"]:
+                sample = ", ".join(stats["missingKeys"][:5])
+                suffix = f" (+{len(stats['missingKeys']) - 5} more)" if len(stats["missingKeys"]) > 5 else ""
+                missing_key_warnings.append({
+                    "kind": "missing_keys",
+                    "code": "locale_missing_keys",
+                    "locale": tag,
+                    "file": loc_rel,
+                    "line": 1,
+                    "keys": list(stats["missingKeys"]),
+                    "count": len(stats["missingKeys"]),
+                    "message": (
+                        f"Locale '{tag}' is missing {len(stats['missingKeys'])} key(s) "
+                        f"from base '{base_locale}': {sample}{suffix}"
+                    ),
+                })
+            for empty_key in stats["emptyKeys"]:
+                missing_key_warnings.append({
+                    "kind": "empty_translation",
+                    "code": "locale_empty_translation",
+                    "locale": tag,
+                    "file": loc_rel,
+                    "line": entries[empty_key].get("line") or 1,
+                    "key": empty_key,
+                    "message": f"Locale '{tag}' key '{empty_key}' has an empty translation",
+                })
+
+        for issue in audit_res["placeholderIssues"]:
+            tag = issue["locale"]
+            loc_rel = locale_parsed_tables[tag][0]
+            diag_code = (
+                "locale_malformed_placeholder"
+                if issue["kind"] == "malformed_placeholder"
+                else "locale_placeholder_mismatch"
+            )
+            placeholder_errors.append({
+                "locale": tag,
+                "key": issue["key"],
+                "file": loc_rel,
+                "line": issue.get("line") or 1,
+                "kind": issue["kind"],
+                "code": diag_code,
+                "missing": list(issue.get("missing", [])),
+                "extra": list(issue.get("extra", [])),
+                "typeMismatches": dict(issue.get("typeMismatches", {})),
+                "syntaxErrors": list(issue.get("syntaxErrors", [])),
+                "message": issue["message"],
+            })
+
+        for ref in audit_res["missingReferencedKeys"]:
+            missing_key_warnings.append({
+                "kind": "missing_referenced_key",
+                "code": "locale_missing_referenced_key",
+                "key": ref["key"],
+                "file": ref["file"],
+                "line": ref["line"],
+                "refKind": ref["kind"],
+                "message": f"Referenced locale key '{ref['key']}' ({ref['kind']}) is not defined in any locale table",
+            })
+
+    # Merge any placeholder errors or coverage warnings reported by `nova_build check`
+    # that were not already captured by the direct table audit (e.g., keys missing in base).
+    seen_ph_keys = {
+        (e["code"], e.get("file"), e.get("line"), e.get("message"))
+        for e in placeholder_errors
+    }
+    for diag in check_locale_errors:
+        code = diag.get("code")
+        if code in ("locale_placeholder_mismatch", "locale_malformed_placeholder"):
+            sig = (code, diag.get("file"), diag.get("line") or 1, diag.get("message"))
+            if sig not in seen_ph_keys:
+                seen_ph_keys.add(sig)
+                placeholder_errors.append({
+                    "locale": None,
+                    "key": None,
+                    "file": diag.get("file"),
+                    "line": diag.get("line") or 1,
+                    "kind": "malformed_placeholder" if code == "locale_malformed_placeholder" else "placeholder_mismatch",
+                    "code": code,
+                    "missing": [],
+                    "extra": [],
+                    "typeMismatches": {},
+                    "syntaxErrors": [],
+                    "message": diag.get("message", ""),
+                })
+
+    seen_warn_keys = {
+        (w["code"], w.get("file"), w.get("line"))
+        for w in missing_key_warnings
+    }
+    for diag in check_locale_warnings:
+        code = diag.get("code")
+        if code in ("locale_missing_keys", "locale_empty_translation", "locale_missing_referenced_key"):
+            sig = (code, diag.get("file"), diag.get("line") or 1)
+            if sig not in seen_warn_keys:
+                seen_warn_keys.add(sig)
+                missing_key_warnings.append({
+                    "kind": code.removeprefix("locale_"),
+                    "code": code,
+                    "file": diag.get("file"),
+                    "line": diag.get("line") or 1,
+                    "message": diag.get("message", ""),
+                })
+
+    # Emit extra diagnostics only for placeholder parity failures not already present in check_diags.
+    existing_error_sigs = {
+        (d.get("code"), d.get("file"), d.get("line") or 1, d.get("message"))
+        for d in check_locale_errors
+    }
+    extra_diags: list[dict[str, Any]] = []
+    for err in placeholder_errors:
+        sig = (err["code"], err.get("file"), err.get("line") or 1, err.get("message"))
+        if sig not in existing_error_sigs:
+            existing_error_sigs.add(sig)
+            extra_diags.append({
+                "source": "locale-audit",
+                "severity": "error",
+                "category": "locales",
+                "code": err["code"],
+                "file": err.get("file"),
+                "line": err.get("line") or 1,
+                "message": err["message"],
+            })
+
+    total_locale_errors = len(check_locale_errors) + len(extra_diags)
+    locale_ok = (
+        len(placeholder_errors) == 0
+        and len(parse_errors) == 0
+        and total_locale_errors == 0
+    )
+
+    summary: dict[str, Any] = {
+        "ok": locale_ok,
+        "audited": audited,
+        "baseLocale": base_locale,
+        "baseKeyCount": base_key_count,
+        "localeCount": len(locales_summary),
+        "locales": locales_summary,
+        "placeholderErrorCount": len(placeholder_errors),
+        "placeholderErrors": placeholder_errors,
+        "missingKeyWarningCount": len(missing_key_warnings),
+        "missingKeyWarnings": missing_key_warnings,
+        "parseErrorCount": len(parse_errors),
+        "parseErrors": parse_errors,
+        "errorCount": total_locale_errors,
+        "warningCount": len(missing_key_warnings),
+    }
+    return summary, extra_diags
+
+
 def run_project_preflight(
     *,
     project_dir: Path,
@@ -361,6 +635,8 @@ def run_project_preflight(
 
     check_diags = _collect_check_diagnostics(check_payload, check_rc, check_out, check_err)
     vfx_diags = _collect_vfx_diagnostics(vfx_payload, vfx_rc, vfx_out, vfx_err)
+    locale_audit, extra_locale_diags = _run_project_locale_audit(project, check_diags)
+    locale_ok = bool(locale_audit["ok"])
 
     check_errors = (
         int(check_payload.get("errorCount", 0))
@@ -388,22 +664,28 @@ def run_project_preflight(
         else sum(1 for d in vfx_diags if d.get("severity") == "warning")
     )
 
+    extra_locale_errors = sum(1 for d in extra_locale_diags if d.get("severity") == "error")
+    extra_locale_warnings = sum(1 for d in extra_locale_diags if d.get("severity") == "warning")
+
     failed_stages: list[str] = []
     if not check_ok:
         failed_stages.append("check")
     if not vfx_ok:
         failed_stages.append("vfx-preflight")
+    if not locale_ok:
+        failed_stages.append("locale-audit")
 
-    overall_ok = check_ok and vfx_ok
+    overall_ok = check_ok and vfx_ok and locale_ok
     report: dict[str, Any] = {
         "ok": overall_ok,
         "mode": "preflight",
         "step": "00_preflight",
         "project": str(project),
         "tier": tier,
-        "errorCount": check_errors + vfx_errors,
-        "warningCount": check_warnings + vfx_warnings,
+        "errorCount": check_errors + vfx_errors + extra_locale_errors,
+        "warningCount": check_warnings + vfx_warnings + extra_locale_warnings,
         "failedStages": failed_stages,
+        "localeAudit": locale_audit,
         "checks": {
             "projectCheck": {
                 "ok": check_ok,
@@ -428,8 +710,9 @@ def run_project_preflight(
                 "effects": vfx_payload.get("effects", []) if isinstance(vfx_payload, dict) else [],
                 "diagnostics": vfx_diags,
             },
+            "localeAudit": locale_audit,
         },
-        "diagnostics": [*check_diags, *vfx_diags],
+        "diagnostics": [*check_diags, *vfx_diags, *extra_locale_diags],
     }
 
     if out_path is not None:

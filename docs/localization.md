@@ -183,8 +183,9 @@ Wave 1 在 [复杂文本契约](../engine/localization/complex_text.hpp)（实�
    - CLI 支持字符串表搜索、上下文/截图附注、未翻译率统计、参数校验、多语言实时预览与文本溢出检查；
    - 导出 Translator Pack（CSV/PO/JSON），回导按稳定 Key 合并并保留冲突标记供人工确认；
    - CI 静态抽取脚本/场景/`.rml` 模板中显式标记的 Key（动态拼接 Key 需在 manifest 显式声明），同时扫描模板硬编码文案；绝不自动翻译用户生成内容（UGC）。
+   - **Wave 6 / Wave 7 工具链实装（`3920ca0` 及 QA 预检门禁）**：[locale_graph.py](../tools/project_builder/nova_builder/locale_graph.py) 已实现 CSV 规范读写（`parse_locale_csv` / `serialize_locale_csv`）、ICU MessageFormat 子集 `{placeholder}` 解析与对等审计（`parse_message_placeholders` / `audit_locale_tables`）、`.rml`（`data-loc`、`tr()`）与 `.das`（`tr()`）静态键引用扫描（`scan_project_locale_references`），以及带 SHA-256 内容摘要与源/译文漂移冲突检测的 JSON Translator Pack 导出/回导（`export_translator_pack_json` / `import_translator_pack_json`，覆盖 [test_locale_graph.py](../tools/project_builder/test_locale_graph.py)）；[nova_build.py check](../tools/project_builder/nova_builder/pipeline.py) 与 [nova_qa.py preflight](../tools/qa_cli/qa_core/pipeline.py)（`localeAudit`，[test_qa_cli.py](../tools/qa_cli/test_qa_cli.py)）已接通 `{placeholder}` 失配/语法畸形硬失败门禁，同时清晰上报缺键、空译文与未定义键引用覆盖率告警（仍保持复杂文本 `certified = false`）。
 2. **伪本地化（Pseudo-Localization）自动化质检 `[配合 AI Probe]`**：
-   - 内置虚拟语言 `pseudo`：自动将文案拉长 30%–50%（默认 35%）、添加重音变体字符与方括号边界（如 `"[Şćőŕé: 30 ~~~]"`），并可选开启伪 RTL 模式；
+   - 内置虚拟语言 `pseudo`：自动将文案拉长 30%–50%（默认 35%）、添加重音变体字符与方括号边界（如 `"[Şćőŕé: 30 ~~~]"`），并可选开启伪 RTL 模式；Wave 6（`3920ca0`）已在 [locale_graph.py](../tools/project_builder/nova_builder/locale_graph.py) 落地确定性伪本地化生成器 `generate_pseudo_locale_text` 与 `generate_pseudo_locale_csv`（保留 `{placeholder}` 原样、默认 35% 扩长并支持 BiDi 隔离伪 RTL）；
    - 配合 [ai-probe.md](./ai-probe.md) `InspectSceneJson()` 自动遍历所有 UI 界面，批量检测文本溢出、按钮截断、缺字与安全区遮挡。
 3. **偏好校验与离线兜底**：
    - 运行期语言切换只接受合法 `LocaleTag` 与回退图校验，损坏或缺失配置平滑回退内置默认语言包（跨进程存档槽已按 [ADR-0016](./adr/0016-drop-save.md) 移出）；
