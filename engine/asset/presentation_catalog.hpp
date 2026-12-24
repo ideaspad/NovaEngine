@@ -167,6 +167,47 @@ public:
         uint32_t variant = 0u;
     };
 
+    PresentationCatalog() noexcept = default;
+    PresentationCatalog(const PresentationCatalog&) = delete;
+    PresentationCatalog& operator=(const PresentationCatalog&) = delete;
+    PresentationCatalog(PresentationCatalog&& other) noexcept
+        : m_major(other.m_major),
+          m_minor(other.m_minor),
+          m_featureFlags(other.m_featureFlags),
+          m_totalPayloadBytes(other.m_totalPayloadBytes),
+          m_catalogDigest(other.m_catalogDigest),
+          m_records(std::move(other.m_records)),
+          m_edges(std::move(other.m_edges)),
+          m_roots(std::move(other.m_roots)),
+          m_topoOrder(std::move(other.m_topoOrder)),
+          m_closureDigests(std::move(other.m_closureDigests)) {
+        other.m_major = 0u;
+        other.m_minor = 0u;
+        other.m_featureFlags = 0u;
+        other.m_totalPayloadBytes = 0u;
+        other.m_catalogDigest = {};
+    }
+    PresentationCatalog& operator=(PresentationCatalog&& other) noexcept {
+        if (this != &other) {
+            m_major = other.m_major;
+            m_minor = other.m_minor;
+            m_featureFlags = other.m_featureFlags;
+            m_totalPayloadBytes = other.m_totalPayloadBytes;
+            m_catalogDigest = other.m_catalogDigest;
+            m_records = std::move(other.m_records);
+            m_edges = std::move(other.m_edges);
+            m_roots = std::move(other.m_roots);
+            m_topoOrder = std::move(other.m_topoOrder);
+            m_closureDigests = std::move(other.m_closureDigests);
+            other.m_major = 0u;
+            other.m_minor = 0u;
+            other.m_featureFlags = 0u;
+            other.m_totalPayloadBytes = 0u;
+            other.m_catalogDigest = {};
+        }
+        return *this;
+    }
+
     [[nodiscard]] static Result<PresentationCatalog> Parse(AllocatorContext allocator, Bytes catalogBytes,
                                                            bool hasPayloadTotalBytes = false,
                                                            uint64_t payloadTotalBytes = 0u, CatalogLimits limits = {},
