@@ -9,20 +9,33 @@ Both feed NovaEngine `Graphics2D` + `Batcher2D` -> real WebGL2 offscreen RGBA8Un
 read back framebuffers, export PNGs, and assert 0-pixel divergence across Interpreter vs Standalone AOT,
 plus controlled negative perturbed-input divergence and panic recovery.
 """
+from __future__ import annotations
+
+import sys
+
+sys.dont_write_bytecode = True
+
 import argparse
 import base64
 import hashlib
+import http.server
 import json
+import math
 import os
 from pathlib import Path
 import re
 import runpy
 import shutil
+import stat
 import subprocess
-import sys
 import tempfile
+import threading
 
-from PIL import Image, ImageChops
+try:
+    from PIL import Image, ImageChops
+except ImportError:
+    Image = None
+    ImageChops = None
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -67,7 +80,6 @@ CAPTURE_STEMS = ("tick01", "tick24", "tick48", "tick80", "perturbed48")
 FRAME_SIZE = 256
 FRAME_BYTES = FRAME_SIZE * FRAME_SIZE * 4
 
-RHI_HELPER = runpy.run_path(str(ROOT / "tests/rhi/verify.py"))
 DOCS_CHECK = runpy.run_path(str(ROOT / "scripts/check_docs.py"))
 
 WEBGL2_VERT_GLSL = """#version 300 es
@@ -134,6 +146,285 @@ def require(cond, msg):
         raise RuntimeError(str(msg))
 
 
+def _is_reparse_point(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    if hasattr(path, "is_junction") and path.is_junction():
+        return True
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(getattr(st, "st_file_attributes", 0) & reparse_flag)
+
+
+def validate_output_dir(raw_output: Path | str, repo_root: Path) -> Path:
+    text = str(raw_output)
+    if not text or not text.strip():
+        raise ValueError("--output must be a non-empty path")
+    if "\x00" in text or any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        raise ValueError("--output contains NUL or control characters")
+    if len(text) >= 2 and text[1] == ":":
+        if not text[0].isascii() or not text[0].isalpha():
+            raise ValueError(f"--output contains invalid drive prefix: {raw_output}")
+        if len(text) == 2 or text[2] not in ("\\", "/"):
+            raise ValueError(f"--output must not be a drive-relative path: {raw_output}")
+        if ":" in text[2:]:
+            raise ValueError(f"--output contains invalid colon or alternate data stream: {raw_output}")
+    elif ":" in text:
+        raise ValueError(f"--output contains invalid colon or alternate data stream: {raw_output}")
+
+    raw_path = Path(text)
+    if raw_path.drive and not raw_path.root:
+        raise ValueError(f"--output must not be a drive-relative path: {raw_output}")
+    non_drive = raw_path.parts[1:] if raw_path.drive else raw_path.parts
+    if any(":" in part for part in non_drive):
+        raise ValueError(f"--output contains invalid colon or alternate data stream: {raw_output}")
+
+    probe = raw_path if raw_path.is_absolute() else (Path.cwd() / raw_path)
+    anchor_str = probe.anchor
+    cur = Path(anchor_str) if anchor_str else Path()
+    for part in (probe.parts[1:] if anchor_str else probe.parts):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            cur = cur.parent
+            continue
+        cur = cur / part
+        if sys.platform == "darwin" and str(cur) in ("/var", "/tmp", "/etc"):
+            continue
+        if _is_reparse_point(cur):
+            raise ValueError(f"--output must not be or traverse a symlink/junction: {cur}")
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            st = None
+        if st is not None and not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"--output path component exists and is not a directory: {cur}")
+
+    abs_path = Path(os.path.abspath(text))
+    if abs_path == abs_path.parent or not abs_path.name:
+        raise ValueError(f"--output must not be a drive or filesystem root: {abs_path}")
+
+    anchor = Path(abs_path.anchor) if abs_path.anchor else None
+    for ancestor in (abs_path, *abs_path.parents):
+        if anchor is not None and ancestor == anchor:
+            break
+        if sys.platform == "darwin" and str(ancestor) in ("/var", "/tmp", "/etc"):
+            continue
+        if _is_reparse_point(ancestor):
+            raise ValueError(f"--output must not be or traverse a symlink/junction: {ancestor}")
+
+    try:
+        st = os.lstat(abs_path)
+    except FileNotFoundError:
+        st = None
+    if st is not None and not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"--output exists and is not a directory: {abs_path}")
+
+    resolved = abs_path.resolve()
+    if resolved == resolved.parent or not resolved.name:
+        raise ValueError(f"--output resolves to a drive or filesystem root: {resolved}")
+
+    roots = [repo_root.resolve()]
+    if (repo_root.parent / ".git").exists():
+        roots.append(repo_root.parent.resolve())
+    for root in roots:
+        if resolved == root or resolved.is_relative_to(root) or root.is_relative_to(resolved):
+            raise ValueError(f"--output must be out-of-repo ({root}): {resolved}")
+
+    return resolved
+
+
+def _unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON key not allowed: {key!r}")
+        result[key] = value
+    return result
+
+
+def strict_json_loads(text: str):
+    def _reject_constant(token: str):
+        raise ValueError(f"Non-standard JSON constant not allowed: {token}")
+
+    def _strict_float(token: str) -> float:
+        val = float(token)
+        if not math.isfinite(val):
+            raise ValueError(f"Non-finite JSON number not allowed: {token}")
+        return val
+
+    return json.loads(
+        text,
+        object_pairs_hook=_unique_json_object,
+        parse_constant=_reject_constant,
+        parse_float=_strict_float,
+    )
+
+
+def strict_json_dumps(obj, **kwargs) -> str:
+    kwargs["allow_nan"] = False
+    return json.dumps(obj, **kwargs)
+
+
+def _validate_timeout(timeout: int | float) -> int | float:
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError(f"subprocess timeout must be a positive finite number, got {timeout!r}")
+    return timeout
+
+
+def _validate_cmd(cmd: list[str]) -> list[str]:
+    if not cmd or not isinstance(cmd[0], str) or not cmd[0] or "\x00" in cmd[0]:
+        raise ValueError(f"invalid subprocess executable: {cmd[0] if cmd else None!r}")
+    for item in cmd[1:]:
+        if not isinstance(item, str) or "\x00" in item:
+            raise ValueError(f"invalid subprocess argument: {item!r}")
+    return cmd
+
+
+def _child_env(env: dict[str, str] | None = None) -> dict[str, str]:
+    merged = dict(os.environ if env is None else env)
+    merged["PYTHONDONTWRITEBYTECODE"] = "1"
+    return merged
+
+
+def file_version(path: Path, env: dict[str, str] | None = None) -> str | None:
+    try:
+        ps_path = str(path).replace("'", "''")
+        completed = subprocess.run(
+            _validate_cmd([
+                "powershell", "-NoProfile", "-Command",
+                f"(Get-Item -LiteralPath '{ps_path}').VersionInfo.ProductVersion",
+            ]),
+            env=_child_env(env),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            shell=False,
+            timeout=_validate_timeout(20),
+        )
+        if completed.returncode == 0 and completed.stdout.strip():
+            return completed.stdout.strip().splitlines()[-1].strip()
+    except Exception:
+        pass
+    return None
+
+
+def _terminate_process_tree(proc: subprocess.Popen, env: dict[str, str] | None = None) -> None:
+    if proc.poll() is None:
+        if os.name == "nt":
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                    env=_child_env(env),
+                    capture_output=True,
+                    shell=False,
+                    timeout=_validate_timeout(20),
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        else:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+    try:
+        proc.wait(timeout=_validate_timeout(15))
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=_validate_timeout(10))
+        except subprocess.TimeoutExpired:
+            pass
+
+
+class ResultServer:
+    def __init__(self, serve_dir: Path):
+        self.serve_dir = serve_dir.resolve()
+        self.result = None
+        self.body = None
+        self.event = threading.Event()
+        self.requests = []
+        server_self = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                server_self.requests.append(fmt % args)
+
+            def do_GET(self):
+                name = "harness.html" if self.path in ("/", "") else self.path.split("?", 1)[0].lstrip("/")
+                candidate = (server_self.serve_dir / name).resolve()
+                try:
+                    candidate.relative_to(server_self.serve_dir)
+                except ValueError:
+                    self.send_error(403)
+                    return
+                if not candidate.is_file():
+                    self.send_error(404)
+                    return
+                data = candidate.read_bytes()
+                content_type = "application/octet-stream"
+                if candidate.suffix == ".html":
+                    content_type = "text/html; charset=utf-8"
+                elif candidate.suffix == ".js":
+                    content_type = "application/javascript; charset=utf-8"
+                elif candidate.suffix == ".wasm":
+                    content_type = "application/wasm"
+                elif candidate.suffix == ".json":
+                    content_type = "application/json; charset=utf-8"
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_POST(self):
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    length = -1
+                if length < 0:
+                    self.send_error(400)
+                    return
+                body = self.rfile.read(length)
+                server_self.body = body.decode("utf-8", "replace")
+                try:
+                    server_self.result = strict_json_loads(server_self.body)
+                except (json.JSONDecodeError, ValueError) as exc:
+                    server_self.result = {"error": f"invalid JSON result: {exc}", "raw": server_self.body}
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"OK")
+                server_self.event.set()
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def stop(self):
+        try:
+            self.httpd.shutdown()
+        except Exception:
+            pass
+        try:
+            self.httpd.server_close()
+        except Exception:
+            pass
+        if self.thread.is_alive():
+            self.thread.join(timeout=5)
+
+
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -144,7 +435,7 @@ def sha256_file(path: Path) -> str:
 
 def save_json(path: Path, data) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    path.write_text(strict_json_dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
 def bytes_to_c_array(blob: bytes) -> str:
@@ -154,7 +445,8 @@ def bytes_to_c_array(blob: bytes) -> str:
 class Runner:
     def __init__(self, out_dir: Path, skip_build: bool, das_dir: Path = DAS_DIR, das_cache: Path = DAS_CACHE,
                  tc_root: Path | None = None, chrome: Path = CHROME, allow_custom_archives: bool = False):
-        self.out = out_dir.resolve()
+        require(Image is not None and ImageChops is not None, "Pillow (PIL) is required")
+        self.out = validate_output_dir(out_dir, ROOT)
         self.skip_build = skip_build
         self.das_dir = das_dir.resolve()
         self.das_cache = das_cache.resolve()
@@ -224,17 +516,20 @@ class Runner:
         cmd[0] = resolved
         if cmd[0].lower().endswith((".bat", ".cmd")):
             cmd = ["cmd.exe", "/c", *cmd]
+        cmd = _validate_cmd(cmd)
+        validated_timeout = _validate_timeout(timeout)
         self.commands.append({"name": label, "cmd": cmd, "cwd": str(cwd or self.out)})
         save_json(self.out / "commands.json", self.commands)
         print(f"[{label}]", flush=True)
         proc = subprocess.run(
             cmd,
             cwd=cwd or self.out,
-            env=self.env,
+            env=_child_env(self.env),
             capture_output=True,
             encoding="utf-8",
             errors="replace",
-            timeout=timeout,
+            shell=False,
+            timeout=validated_timeout,
         )
         combined = (proc.stdout or "") + (proc.stderr or "")
         (self.logs_dir / f"{label}.log").write_text(combined, encoding="utf-8")
@@ -412,7 +707,7 @@ class Runner:
         return bdir
 
     def audit_target(self, bdir: Path) -> dict:
-        db = json.loads((bdir / "compile_commands.json").read_text(encoding="utf-8"))
+        db = strict_json_loads((bdir / "compile_commands.json").read_text(encoding="utf-8"))
         runner_cmd = next(row["command"] for row in db if row["file"].endswith("aot_webgl2_main.cpp"))
         require("dascript-886801f9" not in runner_cmd, "wasm runner leaked daScript include path")
         require("-fno-exceptions" in runner_cmd and "-fno-rtti" in runner_cmd, "wasm runner missing -fno-exceptions/-fno-rtti")
@@ -465,47 +760,37 @@ class Runner:
             ("gl_interp", "interp", "interpreter"),
             ("gl_aot", "aot", "standalone_aot"),
         ):
-            server = RHI_HELPER["ResultServer"](bin_dir)
+            server = ResultServer(bin_dir)
             server.start()
-            profile_dir = self.out / f"chrome_profile_{mode}"
-            if profile_dir.exists():
-                shutil.rmtree(profile_dir, ignore_errors=True)
-            cmd = [
-                str(self.chrome),
-                "--headless=new",
-                "--enable-webgl",
-                "--ignore-gpu-blocklist",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--disable-background-networking",
-                f"--user-data-dir={profile_dir}",
-                f"http://127.0.0.1:{server.port}/harness.html?mode={query_mode}",
-            ]
-            save_json(self.logs_dir / f"chrome_{mode}_cmd.json", cmd)
             try:
+                profile_dir = self.out / f"chrome_profile_{mode}"
+                if profile_dir.exists():
+                    shutil.rmtree(profile_dir, ignore_errors=True)
+                cmd = _validate_cmd([
+                    str(self.chrome),
+                    "--headless=new",
+                    "--enable-webgl",
+                    "--ignore-gpu-blocklist",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    "--disable-background-networking",
+                    f"--user-data-dir={profile_dir}",
+                    f"http://127.0.0.1:{server.port}/harness.html?mode={query_mode}",
+                ])
+                save_json(self.logs_dir / f"chrome_{mode}_cmd.json", cmd)
                 with (self.logs_dir / f"chrome_{mode}.log").open("wb") as clog:
-                    proc = subprocess.Popen(cmd, cwd=self.out, env=self.env, stdout=clog, stderr=clog)
+                    proc = subprocess.Popen(
+                        cmd,
+                        cwd=self.out,
+                        env=_child_env(self.env),
+                        stdout=clog,
+                        stderr=clog,
+                        shell=False,
+                    )
                     try:
-                        require(server.event.wait(120), f"Chrome timeout for {mode}: {server.requests}")
+                        require(server.event.wait(_validate_timeout(120)), f"Chrome timeout for {mode}: {server.requests}")
                     finally:
-                        if proc.poll() is None:
-                            try:
-                                subprocess.run(
-                                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                                    capture_output=True,
-                                    timeout=20,
-                                    env=self.env,
-                                )
-                            except (OSError, subprocess.TimeoutExpired):
-                                pass
-                        try:
-                            proc.wait(timeout=15)
-                        except subprocess.TimeoutExpired:
-                            proc.kill()
-                            try:
-                                proc.wait(timeout=5)
-                            except subprocess.TimeoutExpired:
-                                pass
+                        _terminate_process_tree(proc, self.env)
             finally:
                 server.stop()
 
@@ -661,8 +946,7 @@ def main():
     parser.add_argument("--allow-custom-archives", action="store_true")
     args = parser.parse_args()
 
-    out = args.output.resolve()
-    require(not out.is_relative_to(ROOT), f"Output must be out-of-repo: {out}")
+    out = validate_output_dir(args.output, ROOT)
     runner = Runner(
         out,
         args.skip_build,
@@ -703,7 +987,7 @@ def main():
         "em++": runner.exec("ver_emxx", runner.cxx, "--version").splitlines()[0],
         "cmake": runner.exec("ver_cmake", "cmake", "--version").splitlines()[0],
         "ninja": runner.exec("ver_ninja", runner.ninja, "--version").splitlines()[0],
-        "chrome": RHI_HELPER["file_version"](runner.chrome),
+        "chrome": file_version(runner.chrome, runner.env),
         "python": sys.version.split()[0],
         "pillow": Image.__version__,
         "gpu": gpu_info,

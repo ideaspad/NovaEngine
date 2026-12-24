@@ -8,15 +8,20 @@ over a local HTTP server. CROSS-05 is retired under ADR-0020.
 """
 from __future__ import annotations
 
+import sys
+
+sys.dont_write_bytecode = True
+
 import argparse
 import hashlib
 import http.server
 import json
+import math
 import os
 import re
 import shutil
+import stat
 import subprocess
-import sys
 import threading
 from pathlib import Path
 
@@ -170,13 +175,19 @@ class ResultServer:
                 self.wfile.write(data)
 
             def do_POST(self):
-                length = int(self.headers.get("Content-Length", "0"))
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    length = -1
+                if length < 0:
+                    self.send_error(400)
+                    return
                 body = self.rfile.read(length)
                 parent.body = body.decode("utf-8", "replace")
                 try:
-                    parent.result = json.loads(parent.body)
-                except json.JSONDecodeError:
-                    parent.result = {"error": "invalid JSON result", "raw": parent.body}
+                    parent.result = strict_json_loads(parent.body)
+                except (json.JSONDecodeError, ValueError) as exc:
+                    parent.result = {"error": f"invalid JSON result: {exc}", "raw": parent.body}
                 self.send_response(200)
                 self.send_header("Content-Length", "2")
                 self.end_headers()
@@ -198,6 +209,183 @@ class ResultServer:
         try:
             self.httpd.server_close()
         except Exception:
+            pass
+        if self.thread.is_alive():
+            self.thread.join(timeout=5)
+
+
+def _is_reparse_point(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    if hasattr(path, "is_junction") and path.is_junction():
+        return True
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(getattr(st, "st_file_attributes", 0) & reparse_flag)
+
+
+def validate_output_dir(raw_output: Path | str, repo_root: Path) -> Path:
+    text = str(raw_output)
+    if not text or not text.strip():
+        raise ValueError("--output must be a non-empty path")
+    if "\x00" in text or any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        raise ValueError("--output contains NUL or control characters")
+    if len(text) >= 2 and text[1] == ":":
+        if not text[0].isascii() or not text[0].isalpha():
+            raise ValueError(f"--output contains invalid drive prefix: {raw_output}")
+        if len(text) == 2 or text[2] not in ("\\", "/"):
+            raise ValueError(f"--output must not be a drive-relative path: {raw_output}")
+        if ":" in text[2:]:
+            raise ValueError(f"--output contains invalid colon or alternate data stream: {raw_output}")
+    elif ":" in text:
+        raise ValueError(f"--output contains invalid colon or alternate data stream: {raw_output}")
+
+    raw_path = Path(text)
+    if raw_path.drive and not raw_path.root:
+        raise ValueError(f"--output must not be a drive-relative path: {raw_output}")
+    non_drive = raw_path.parts[1:] if raw_path.drive else raw_path.parts
+    if any(":" in part for part in non_drive):
+        raise ValueError(f"--output contains invalid colon or alternate data stream: {raw_output}")
+
+    probe = raw_path if raw_path.is_absolute() else (Path.cwd() / raw_path)
+    anchor_str = probe.anchor
+    cur = Path(anchor_str) if anchor_str else Path()
+    for part in (probe.parts[1:] if anchor_str else probe.parts):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            cur = cur.parent
+            continue
+        cur = cur / part
+        if sys.platform == "darwin" and str(cur) in ("/var", "/tmp", "/etc"):
+            continue
+        if _is_reparse_point(cur):
+            raise ValueError(f"--output must not be or traverse a symlink/junction: {cur}")
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            st = None
+        if st is not None and not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"--output path component exists and is not a directory: {cur}")
+
+    abs_path = Path(os.path.abspath(text))
+    if abs_path == abs_path.parent or not abs_path.name:
+        raise ValueError(f"--output must not be a drive or filesystem root: {abs_path}")
+
+    anchor = Path(abs_path.anchor) if abs_path.anchor else None
+    for ancestor in (abs_path, *abs_path.parents):
+        if anchor is not None and ancestor == anchor:
+            break
+        if sys.platform == "darwin" and str(ancestor) in ("/var", "/tmp", "/etc"):
+            continue
+        if _is_reparse_point(ancestor):
+            raise ValueError(f"--output must not be or traverse a symlink/junction: {ancestor}")
+
+    try:
+        st = os.lstat(abs_path)
+    except FileNotFoundError:
+        st = None
+    if st is not None and not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"--output exists and is not a directory: {abs_path}")
+
+    resolved = abs_path.resolve()
+    if resolved == resolved.parent or not resolved.name:
+        raise ValueError(f"--output resolves to a drive or filesystem root: {resolved}")
+
+    roots = [repo_root.resolve()]
+    if (repo_root.parent / ".git").exists():
+        roots.append(repo_root.parent.resolve())
+    for root in roots:
+        if resolved == root or resolved.is_relative_to(root) or root.is_relative_to(resolved):
+            raise ValueError(f"--output must be out-of-repo ({root}): {resolved}")
+
+    return resolved
+
+
+def _unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON key not allowed: {key!r}")
+        result[key] = value
+    return result
+
+
+def strict_json_loads(text: str):
+    def _reject_constant(token: str):
+        raise ValueError(f"Non-standard JSON constant not allowed: {token}")
+
+    def _strict_float(token: str) -> float:
+        val = float(token)
+        if not math.isfinite(val):
+            raise ValueError(f"Non-finite JSON number not allowed: {token}")
+        return val
+
+    return json.loads(
+        text,
+        object_pairs_hook=_unique_json_object,
+        parse_constant=_reject_constant,
+        parse_float=_strict_float,
+    )
+
+
+def strict_json_dumps(obj, **kwargs) -> str:
+    kwargs["allow_nan"] = False
+    return json.dumps(obj, **kwargs)
+
+
+def _validate_timeout(timeout: int | float) -> int | float:
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError(f"subprocess timeout must be a positive finite number, got {timeout!r}")
+    return timeout
+
+
+def _validate_cmd(cmd: list[str]) -> list[str]:
+    if not cmd or not isinstance(cmd[0], str) or not cmd[0] or "\x00" in cmd[0]:
+        raise ValueError(f"invalid subprocess executable: {cmd[0] if cmd else None!r}")
+    for item in cmd[1:]:
+        if not isinstance(item, str) or "\x00" in item:
+            raise ValueError(f"invalid subprocess argument: {item!r}")
+    return cmd
+
+
+def _child_env(env: dict[str, str] | None = None) -> dict[str, str]:
+    merged = dict(os.environ if env is None else env)
+    merged["PYTHONDONTWRITEBYTECODE"] = "1"
+    return merged
+
+
+def _terminate_process_tree(proc: subprocess.Popen, env: dict[str, str] | None = None) -> None:
+    if proc.poll() is None:
+        if os.name == "nt":
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                    env=_child_env(env),
+                    capture_output=True,
+                    shell=False,
+                    timeout=_validate_timeout(20),
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        else:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+    try:
+        proc.wait(timeout=_validate_timeout(15))
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=_validate_timeout(10))
+        except subprocess.TimeoutExpired:
             pass
 
 
@@ -299,9 +487,17 @@ def build_env(out):
 
 
 def run_logged(logs_dir, name, command, cwd, env, timeout=240):
-    values = wrap_command(command)
+    values = _validate_cmd(wrap_command(command))
+    validated_timeout = _validate_timeout(timeout)
     try:
-        completed = subprocess.run(values, cwd=str(cwd), env=env, capture_output=True, timeout=timeout)
+        completed = subprocess.run(
+            values,
+            cwd=str(cwd),
+            env=_child_env(env),
+            capture_output=True,
+            shell=False,
+            timeout=validated_timeout,
+        )
         stdout = completed.stdout.decode("utf-8", "replace")
         stderr = completed.stderr.decode("utf-8", "replace")
         code = completed.returncode
@@ -330,7 +526,7 @@ def snapshot_sources():
 
 
 def engine_manifest(game_id, title, width, height):
-    return json.dumps({
+    return strict_json_dumps({
         "bundleFormatVersion": 1,
         "engineAbiMajor": 1,
         "engineAbiMinorMin": 0,
@@ -356,7 +552,7 @@ def make_package(package_format, version, bundle_id, game_id, ruleset, entry, ru
         file_entries.append({"path": path, "sha256": sha256_bytes(data), "size": len(data)})
     if extra_files:
         file_entries.extend(extra_files)
-    return json.dumps({
+    return strict_json_dumps({
         "packageFormat": package_format,
         "version": version,
         "bundleId": bundle_id,
@@ -465,7 +661,7 @@ def generate_bundles(out):
     for bundle in BUNDLES:
         for vpath, disk in disk_names.items():
             index["files"].append({"bundle": bundle, "vpath": vpath, "url": f"{bundle}/{disk}"})
-    (root / "index.json").write_text(json.dumps(index, indent=2) + "\n", encoding="utf-8", newline="\n")
+    (root / "index.json").write_text(strict_json_dumps(index, indent=2) + "\n", encoding="utf-8", newline="\n")
     return root
 
 
@@ -607,7 +803,7 @@ def build_wasm_direct(logs_dir, wasm_build, env):
     if code != 0:
         return False, f"link: {(stderr + stdout)[-1800:]}"
 
-    (wasm_build / "compile_commands.json").write_text(json.dumps(compile_db, indent=2) + "\n", encoding="utf-8", newline="\n")
+    (wasm_build / "compile_commands.json").write_text(strict_json_dumps(compile_db, indent=2) + "\n", encoding="utf-8", newline="\n")
     return True, ""
 
 
@@ -627,9 +823,7 @@ def main():
     parser.add_argument("--software-webgl", action="store_true",
                         help="Run a functional-only Chrome check with SwiftShader.")
     args = parser.parse_args()
-    out = args.output.resolve()
-    if out.is_relative_to(ROOT):
-        parser.error("--output must be outside the repository")
+    out = validate_output_dir(args.output, ROOT)
     out.mkdir(parents=True, exist_ok=True)
     for name in ("wasm", "bundles", "serve", "logs", "chrome-profile", "outputs"):
         target = out / name
@@ -640,7 +834,7 @@ def main():
     (out / "outputs").mkdir(parents=True, exist_ok=True)
     env = build_env(out)
     before = snapshot_sources()
-    (out / "sources_before.json").write_text(json.dumps(before, indent=2), encoding="utf-8", newline="\n")
+    (out / "sources_before.json").write_text(strict_json_dumps(before, indent=2), encoding="utf-8", newline="\n")
 
     checks = []
     failures = []
@@ -690,10 +884,20 @@ def main():
     tool_versions["chrome"] = None
     if chrome:
         try:
+            ps_path = str(chrome).replace("'", "''")
             completed = subprocess.run(
-                ["powershell", "-NoProfile", "-Command",
-                 f"(Get-Item -LiteralPath '{chrome}').VersionInfo.ProductVersion"],
-                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20)
+                _validate_cmd([
+                    "powershell", "-NoProfile", "-Command",
+                    f"(Get-Item -LiteralPath '{ps_path}').VersionInfo.ProductVersion",
+                ]),
+                env=_child_env(env),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                shell=False,
+                timeout=_validate_timeout(20),
+            )
             if completed.returncode == 0:
                 tool_versions["chrome"] = completed.stdout.strip().splitlines()[-1].strip()
         except Exception:
@@ -731,7 +935,7 @@ def main():
     for abi, build_dir in (("wasm", wasm_build),):
         commands_path = build_dir / "compile_commands.json"
         if commands_path.is_file():
-            commands = json.loads(commands_path.read_text(encoding="utf-8"))
+            commands = strict_json_loads(commands_path.read_text(encoding="utf-8"))
             flagged = 0
             for item in commands:
                 source = Path(item["file"]).resolve()
@@ -760,7 +964,7 @@ def main():
                      "size": wasm_wasm.stat().st_size if wasm_wasm.is_file() else 0},
         },
     }
-    (out / "shell_manifest.json").write_text(json.dumps(shell_manifest, indent=2) + "\n",
+    (out / "shell_manifest.json").write_text(strict_json_dumps(shell_manifest, indent=2) + "\n",
                                              encoding="utf-8", newline="\n")
     record(shell_manifest["browser_shell"]["js"]["sha256"] is not None and
            shell_manifest["browser_shell"]["wasm"]["sha256"] is not None,
@@ -803,33 +1007,36 @@ def main():
     (serve / "harness.html").write_text(HARNESS_HTML, encoding="utf-8", newline="\n")
     server = ResultServer(serve)
     server.start()
-    profile = out / "chrome-profile"
-    url = f"http://127.0.0.1:{server.port}/"
-    chrome_cmd = [
-        chrome, "--headless=new", "--enable-webgl", "--ignore-gpu-blocklist", "--no-first-run",
-        "--no-default-browser-check", "--disable-background-networking", "--disable-features=Translate",
-        f"--user-data-dir={profile}", url,
-    ]
-    if args.software_webgl:
-        chrome_cmd[1:1] = ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"]
     chrome_out = logs_dir / "chrome_stdout.log"
     chrome_err = logs_dir / "chrome_stderr.log"
     web_result = None
     web_requests = []
-    if chrome:
-        with chrome_out.open("wb") as out_file, chrome_err.open("wb") as err_file:
-            proc = subprocess.Popen([str(x) for x in chrome_cmd], stdout=out_file, stderr=err_file)
-            server.event.wait(150)
-            if proc.poll() is None:
-                if os.name == "nt":
-                    subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, timeout=20)
-                else:
-                    proc.terminate()
+    try:
+        profile = out / "chrome-profile"
+        url = f"http://127.0.0.1:{server.port}/"
+        if chrome:
+            chrome_cmd = [
+                chrome, "--headless=new", "--enable-webgl", "--ignore-gpu-blocklist", "--no-first-run",
+                "--no-default-browser-check", "--disable-background-networking", "--disable-features=Translate",
+                f"--user-data-dir={profile}", url,
+            ]
+            if args.software_webgl:
+                chrome_cmd[1:1] = ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"]
+            chrome_argv = _validate_cmd([str(x) for x in chrome_cmd])
+            with chrome_out.open("wb") as out_file, chrome_err.open("wb") as err_file:
+                proc = subprocess.Popen(
+                    chrome_argv,
+                    env=_child_env(env),
+                    stdout=out_file,
+                    stderr=err_file,
+                    shell=False,
+                )
                 try:
-                    proc.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-    server.stop()
+                    server.event.wait(_validate_timeout(150))
+                finally:
+                    _terminate_process_tree(proc, env)
+    finally:
+        server.stop()
     web_requests = list(server.requests)
     (logs_dir / "http_requests.log").write_text("\n".join(web_requests) + "\n", encoding="utf-8")
     web_result = server.result
@@ -838,7 +1045,7 @@ def main():
         failures.append("no web result from Headless Chrome; chrome stderr tail: " +
                         (chrome_err.read_text(encoding="utf-8", errors="replace")[-1200:] if chrome_err.is_file() else ""))
     else:
-        (out / "web_result.json").write_text(json.dumps(web_result, indent=2) + "\n", encoding="utf-8", newline="\n")
+        (out / "web_result.json").write_text(strict_json_dumps(web_result, indent=2) + "\n", encoding="utf-8", newline="\n")
         cpp_logs = "\n".join(str(x) for x in web_result.get("cppLogs", []))
         (out / "outputs" / "web_cpp_logs.txt").write_text(cpp_logs + "\n", encoding="utf-8", newline="\n")
         record(web_result.get("error") is None, f"web harness error none ({str(web_result.get('error'))[:200]})")
@@ -939,7 +1146,7 @@ def finish(out, checks, failures, before, shell_manifest, web_result, tool_versi
         "tools": tool_versions or {},
         "checks": checks,
     }
-    (out / "verification_summary.json").write_text(json.dumps(summary, indent=2) + "\n",
+    (out / "verification_summary.json").write_text(strict_json_dumps(summary, indent=2) + "\n",
                                                    encoding="utf-8", newline="\n")
     print("----")
     print(f"checks={summary['checks_passed']}/{summary['checks_total']} failures={len(failures)}")

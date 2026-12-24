@@ -17,18 +17,26 @@ headers. NOVA_NODE overrides Node discovery on PATH. The verifier proves:
 """
 from __future__ import annotations
 
+import sys
+
+sys.dont_write_bytecode = True
+
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
-import sys
 import time
 
-import brotli
+try:
+    import brotli
+except ImportError:
+    brotli = None
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -63,6 +71,200 @@ def check(condition: bool, message: str) -> None:
         raise RuntimeError(message)
 
 
+def _is_reparse_point(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    if hasattr(path, "is_junction") and path.is_junction():
+        return True
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(getattr(st, "st_file_attributes", 0) & reparse_flag)
+
+
+def validate_output_dir(raw_output: Path | str, repo_root: Path) -> Path:
+    text = str(raw_output)
+    if not text or not text.strip():
+        raise ValueError("--output must be a non-empty path")
+    if "\x00" in text or any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        raise ValueError("--output contains NUL or control characters")
+    if len(text) >= 2 and text[1] == ":":
+        if not text[0].isascii() or not text[0].isalpha():
+            raise ValueError(f"--output contains invalid drive prefix: {raw_output}")
+        if len(text) == 2 or text[2] not in ("\\", "/"):
+            raise ValueError(f"--output must not be a drive-relative path: {raw_output}")
+        if ":" in text[2:]:
+            raise ValueError(f"--output contains invalid colon or alternate data stream: {raw_output}")
+    elif ":" in text:
+        raise ValueError(f"--output contains invalid colon or alternate data stream: {raw_output}")
+
+    raw_path = Path(text)
+    if raw_path.drive and not raw_path.root:
+        raise ValueError(f"--output must not be a drive-relative path: {raw_output}")
+    non_drive = raw_path.parts[1:] if raw_path.drive else raw_path.parts
+    if any(":" in part for part in non_drive):
+        raise ValueError(f"--output contains invalid colon or alternate data stream: {raw_output}")
+
+    probe = raw_path if raw_path.is_absolute() else (Path.cwd() / raw_path)
+    anchor_str = probe.anchor
+    cur = Path(anchor_str) if anchor_str else Path()
+    for part in (probe.parts[1:] if anchor_str else probe.parts):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            cur = cur.parent
+            continue
+        cur = cur / part
+        if sys.platform == "darwin" and str(cur) in ("/var", "/tmp", "/etc"):
+            continue
+        if _is_reparse_point(cur):
+            raise ValueError(f"--output must not be or traverse a symlink/junction: {cur}")
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            st = None
+        if st is not None and not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"--output path component exists and is not a directory: {cur}")
+
+    abs_path = Path(os.path.abspath(text))
+    if abs_path == abs_path.parent or not abs_path.name:
+        raise ValueError(f"--output must not be a drive or filesystem root: {abs_path}")
+
+    anchor = Path(abs_path.anchor) if abs_path.anchor else None
+    for ancestor in (abs_path, *abs_path.parents):
+        if anchor is not None and ancestor == anchor:
+            break
+        if sys.platform == "darwin" and str(ancestor) in ("/var", "/tmp", "/etc"):
+            continue
+        if _is_reparse_point(ancestor):
+            raise ValueError(f"--output must not be or traverse a symlink/junction: {ancestor}")
+
+    try:
+        st = os.lstat(abs_path)
+    except FileNotFoundError:
+        st = None
+    if st is not None and not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"--output exists and is not a directory: {abs_path}")
+
+    resolved = abs_path.resolve()
+    if resolved == resolved.parent or not resolved.name:
+        raise ValueError(f"--output resolves to a drive or filesystem root: {resolved}")
+
+    roots = [repo_root.resolve()]
+    if (repo_root.parent / ".git").exists():
+        roots.append(repo_root.parent.resolve())
+    for root in roots:
+        if resolved == root or resolved.is_relative_to(root) or root.is_relative_to(resolved):
+            raise ValueError(f"--output must be out-of-repo ({root}): {resolved}")
+
+    return resolved
+
+
+def _unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON key not allowed: {key!r}")
+        result[key] = value
+    return result
+
+
+def strict_json_loads(text: str):
+    def _reject_constant(token: str):
+        raise ValueError(f"Non-standard JSON constant not allowed: {token}")
+
+    def _strict_float(token: str) -> float:
+        val = float(token)
+        if not math.isfinite(val):
+            raise ValueError(f"Non-finite JSON number not allowed: {token}")
+        return val
+
+    return json.loads(
+        text,
+        object_pairs_hook=_unique_json_object,
+        parse_constant=_reject_constant,
+        parse_float=_strict_float,
+    )
+
+
+def strict_json_dumps(obj: object, **kwargs) -> str:
+    kwargs["allow_nan"] = False
+    return json.dumps(obj, **kwargs)
+
+
+def _validate_timeout(timeout: int | float) -> int | float:
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError(f"subprocess timeout must be a positive finite number, got {timeout!r}")
+    return timeout
+
+
+def _validate_cmd(cmd: list[str]) -> list[str]:
+    if not cmd or not isinstance(cmd[0], str) or not cmd[0] or "\x00" in cmd[0]:
+        raise ValueError(f"invalid subprocess executable: {cmd[0] if cmd else None!r}")
+    for item in cmd[1:]:
+        if not isinstance(item, str) or "\x00" in item:
+            raise ValueError(f"invalid subprocess argument: {item!r}")
+    return cmd
+
+
+def _child_env(env: dict[str, str] | None = None) -> dict[str, str]:
+    merged = dict(os.environ if env is None else env)
+    merged["PYTHONDONTWRITEBYTECODE"] = "1"
+    return merged
+
+
+def _terminate_process_tree(proc: subprocess.Popen, env: dict[str, str] | None = None,
+                            extra_pids: list[int] | None = None) -> None:
+    pids = [proc.pid]
+    if extra_pids:
+        for pid in extra_pids:
+            if isinstance(pid, int) and pid > 0 and pid != proc.pid and pid not in pids:
+                pids.append(pid)
+    if proc.poll() is None:
+        if os.name == "nt":
+            for pid in pids:
+                try:
+                    subprocess.run(
+                        ["taskkill", "/PID", str(pid), "/T", "/F"],
+                        env=_child_env(env),
+                        capture_output=True,
+                        shell=False,
+                        timeout=_validate_timeout(20),
+                    )
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+        else:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+    elif os.name == "nt" and extra_pids:
+        for pid in pids[1:]:
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(pid), "/T", "/F"],
+                    env=_child_env(env),
+                    capture_output=True,
+                    shell=False,
+                    timeout=_validate_timeout(20),
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+    try:
+        proc.wait(timeout=_validate_timeout(15))
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=_validate_timeout(10))
+        except subprocess.TimeoutExpired:
+            pass
+
+
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -81,7 +283,7 @@ def hash_tree(folder: Path) -> dict[str, str]:
 
 def write_json(path: Path, value: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf8")
+    path.write_text(strict_json_dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf8")
 
 
 def prepare_environment(out_root: Path) -> dict[str, str]:
@@ -113,11 +315,12 @@ def prepare_environment(out_root: Path) -> dict[str, str]:
 
 
 def verify_sealed_shell(tag: str) -> dict[str, object]:
+    check(brotli is not None, f"{tag}: missing brotli module")
     seal_path = SEALED_ROOT / "seal.json"
     check(seal_path.is_file(), f"Missing seal.json: {seal_path}")
     seal_sha = sha256_file(seal_path)
     check(seal_sha == EXPECTED_SEAL_SHA256, f"{tag}: seal.json SHA-256 mismatch: {seal_sha}")
-    seal = json.loads(seal_path.read_text(encoding="utf8"))
+    seal = strict_json_loads(seal_path.read_text(encoding="utf8"))
 
     actual_files = hash_tree(SEALED_SHELL)
     check(actual_files == seal["files"], f"{tag}: sealed shell file hashes differ from seal.json")
@@ -173,15 +376,26 @@ def audit_adr0012() -> dict[str, object]:
     return {"passed": True, "checkedFiles": checked_files}
 
 
-def run_logged(log_dir: Path, name: str, argv: list[str], env: dict[str, str], cwd: Path) -> subprocess.CompletedProcess[bytes]:
+def run_logged(log_dir: Path, name: str, argv: list[str], env: dict[str, str], cwd: Path,
+               timeout: int | float = 600) -> subprocess.CompletedProcess[bytes]:
     log_dir.mkdir(parents=True, exist_ok=True)
     log_path = log_dir / f"{name}.log"
+    cmd = _validate_cmd(list(argv))
+    validated_timeout = _validate_timeout(timeout)
     t0 = time.monotonic()
-    result = subprocess.run(argv, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, shell=False)
+    result = subprocess.run(
+        cmd,
+        cwd=cwd,
+        env=_child_env(env),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        shell=False,
+        timeout=validated_timeout,
+    )
     elapsed = round(time.monotonic() - t0, 3)
     log_path.write_bytes(result.stdout)
     with (log_dir / "commands.jsonl").open("a", encoding="utf8") as f:
-        print(json.dumps({"name": name, "argv": argv, "exit": result.returncode, "elapsedSec": elapsed}), file=f)
+        print(strict_json_dumps({"name": name, "argv": cmd, "exit": result.returncode, "elapsedSec": elapsed}), file=f)
     check(
         result.returncode == 0,
         f"{name} failed (exit={result.returncode}), see {log_path}\n"
@@ -213,7 +427,7 @@ def build_offline_writer(out_root: Path, env: dict[str, str], force_rebuild: boo
         and writer_js.is_file()
         and writer_wasm.is_file()
         and stamp_path.is_file()
-        and json.loads(stamp_path.read_text(encoding="utf8")) == input_hashes
+        and strict_json_loads(stamp_path.read_text(encoding="utf8")) == input_hashes
     ):
         print("[1/5] Reusing cached offline wasm32 nvprog serializer (input SHA-256 unchanged)...", flush=True)
         return writer_js, writer_wasm
@@ -289,8 +503,9 @@ def build_game_b_bundles(out_root: Path, writer_js: Path, writer_wasm: Path, env
         (SEALED_SHELL / "lock.json").as_posix(),
     ]
     print("[2/5] Compiling game_b.das -> B.nvprog & negative fixtures...", flush=True)
+    check(brotli is not None, "Missing brotli module")
     res = run_logged(out_root / "logs", "build_bundles", argv, env, out_root)
-    meta = json.loads(res.stdout.decode("utf8"))
+    meta = strict_json_loads(res.stdout.decode("utf8"))
     check(meta.get("status") == "ok", f"Unexpected bundle metadata: {meta}")
     b_bytes = (bundle_dir / "B.nvprog").read_bytes()
     a_bytes = (SEALED_SHELL / "A.nvprog").read_bytes()
@@ -311,7 +526,7 @@ def run_chrome_swap(out_root: Path, profile_dir: Path, env: dict[str, str]) -> d
         shutil.rmtree(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    argv = [
+    argv = _validate_cmd([
         NODE.as_posix(),
         (HERE / "chrome_runner.cjs").as_posix(),
         CHROME.as_posix(),
@@ -320,34 +535,54 @@ def run_chrome_swap(out_root: Path, profile_dir: Path, env: dict[str, str]) -> d
         (out_root / "bundles").as_posix(),
         run_dir.as_posix(),
         profile_dir.as_posix(),
-    ]
+    ])
     print("[3/5] Running Headless Chrome WebGL2 single-page A -> B -> A swap...", flush=True)
     t0 = time.monotonic()
+    swap_timeout = _validate_timeout(180)
+    deadline = t0 + swap_timeout
     rss_samples: list[dict[str, int]] = []
     with (run_dir / "driver.log").open("wb") as log_file:
-        proc = subprocess.Popen(argv, cwd=run_dir, env=env, stdout=log_file, stderr=subprocess.STDOUT, shell=False)
+        proc = subprocess.Popen(
+            argv,
+            cwd=run_dir,
+            env=_child_env(env),
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            shell=False,
+        )
         pid_file = run_dir / "pid.txt"
-        while proc.poll() is None:
+        try:
+            while proc.poll() is None:
+                if time.monotonic() > deadline:
+                    raise RuntimeError(f"Chrome swap timed out after {swap_timeout}s")
+                if pid_file.exists() and pid_file.stat().st_size > 0:
+                    try:
+                        root_proc = psutil.Process(int(pid_file.read_text(encoding="utf8").strip()))
+                        tree = [root_proc, *root_proc.children(recursive=True)]
+                        rss_total = sum(p.memory_info().rss for p in tree)
+                        rss_samples.append({
+                            "epochMs": time.time_ns() // 1_000_000,
+                            "rssBytes": rss_total,
+                            "processes": len(tree),
+                        })
+                    except (psutil.Error, ValueError):
+                        pass
+                time.sleep(0.05)
+            rc = proc.wait(timeout=_validate_timeout(120))
+        finally:
+            extra_pids: list[int] = []
             if pid_file.exists() and pid_file.stat().st_size > 0:
                 try:
-                    root_proc = psutil.Process(int(pid_file.read_text(encoding="utf8").strip()))
-                    tree = [root_proc, *root_proc.children(recursive=True)]
-                    rss_total = sum(p.memory_info().rss for p in tree)
-                    rss_samples.append({
-                        "epochMs": time.time_ns() // 1_000_000,
-                        "rssBytes": rss_total,
-                        "processes": len(tree),
-                    })
-                except (psutil.Error, ValueError):
+                    extra_pids.append(int(pid_file.read_text(encoding="utf8").strip()))
+                except (OSError, ValueError):
                     pass
-            time.sleep(0.05)
-        rc = proc.wait(timeout=120)
+            _terminate_process_tree(proc, env, extra_pids=extra_pids)
     elapsed = round(time.monotonic() - t0, 3)
     write_json(run_dir / "rss.json", rss_samples)
 
     raw_path = run_dir / "raw.json"
     check(raw_path.is_file(), f"Chrome runner did not write raw.json (rc={rc})")
-    raw = json.loads(raw_path.read_text(encoding="utf8"))
+    raw = strict_json_loads(raw_path.read_text(encoding="utf8"))
     check(rc == 0 and not raw.get("failure"), f"Chrome run failed (rc={rc}): {raw.get('failure')} | console={raw.get('console')}")
     raw["rssSummary"] = {
         "samples": len(rss_samples),
@@ -462,8 +697,8 @@ def main() -> None:
     parser.add_argument("--rebuild-writer", action="store_true", help="Force rebuild of offline wasm32 writer")
     args = parser.parse_args()
 
-    out_root = args.output.resolve()
-    profile_dir = args.profile.resolve() if args.profile else (out_root / "chrome-profile")
+    out_root = validate_output_dir(args.output, ROOT)
+    profile_dir = validate_output_dir(args.profile, ROOT) if args.profile else (out_root / "chrome-profile")
     cache_dir = Path(os.environ["EM_CACHE"]).resolve() if os.environ.get("EM_CACHE") else out_root / "em_cache"
     for target in (out_root, profile_dir, cache_dir):
         for source in (SEALED_ROOT.resolve(), RESTORE_BUILD.resolve()):
