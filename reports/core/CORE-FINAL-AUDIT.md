@@ -357,3 +357,7 @@
 ### 15.3 Round 16 暴露的未占用回归（立即排入 Round 17 当轮清零）
 - `engine/foundation/text/utf8.hpp` vs `tests/harden_strings`：Round 13 `741c674` 修改 `ValidateUtf8` 截断前缀错误码后，`tests/harden_strings` 出现 13/40,197 处 `ValidateUtf8` 断言不匹配。
 - `tests/presentation/P18/verify_d3d12_hw.py:validate_output_dir`：未拒绝混合斜杠 UNC 前缀（`\/127.0.0.1\...`、`/\\127.0.0.1\...`）。
+
+### 15.4 Round 17 回归清零与全绿复验（`61dad44`，`rev-r17` 独立复核 PASS）
+- `61dad44`（`r17-fix-utf8-unc`）：零测试削弱，在 `engine/foundation/text/utf8.hpp` 恢复既有 `DecodeUtf8` 错误码优先级契约（保留全部 Table 3-7 合法性、`constexpr`、`EncodeUtf8` 边界校验与 ABI 静态断言），并在 `tests/presentation/P18/verify_d3d12_hw.py` 拦截全部混合斜杠 UNC 与设备路径前缀。
+- 独立复核全量通过：`tests/harden_strings/verify.py`（3 档 **40,197/40,197**，0 失败 0 泄漏，哈希 `c1d25e5695b5130a`）、`nova_verify_foundation_links`（36/36）、`nova_foundation_tests`（68/9,136）、`stress_unicode_i18n`（24,311/24,311）、真机 RTX 3060 Ti D3D12 `P18/verify_d3d12_hw.py`（8/229 + 18/18 负例拦截）、含 Wave 13 RenderGraph 的 `engine/rendering/rhi/verify.py` 双端一致（`render_core` 17/947 + `RHI` 56/6,807）、`ci` 60/60、`scripts` 176/176、`check_docs.py` 211 文档。
