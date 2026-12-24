@@ -835,6 +835,637 @@ void Sync06ExternalTextureWriteFrontier(TestContext& context) {
     NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
 }
 
+[[nodiscard]] NormalizedTextureDesc DepthStencilTextureInfo() noexcept {
+    NormalizedTextureDesc desc;
+    desc.dimension = TextureDimension::Dim2D;
+    desc.format = Format::D24UnormS8Uint;
+    desc.extent = Extent3D{16, 16, 1};
+    desc.mipLevels = 3;
+    desc.arrayLayers = 2;
+    desc.sampleCount = 1;
+    desc.usage = TextureUsage::DepthStencilAttachment | TextureUsage::Sampled;
+    return desc;
+}
+
+void Sync07HandlesBoundsOverflowAndValidation(TestContext& context) {
+    TestAllocator allocator;
+    {
+        // Uninitialized tracker rejects registration and scopes cleanly.
+        ResourceStateTracker uninit;
+        NOVA_CHECK(context, uninit.RegisterBuffer(0x1001, 64).Code() == ErrorCode::InvalidState);
+        NOVA_CHECK(context, uninit.RegisterTexture(0x2001, ColorTextureInfo()).Code() == ErrorCode::InvalidState);
+        NOVA_CHECK(context, uninit.BeginScope(1).Code() == ErrorCode::InvalidState);
+        NOVA_CHECK(context, uninit.Initialize(allocator.Context(), 0).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(context, uninit.Initialize(allocator.Context(), static_cast<size_t>(-1)).Code() ==
+                                   ErrorCode::OutOfMemory);
+
+        ResourceStateTracker tracker;
+        NOVA_CHECK(context, tracker.Initialize(allocator.Context(), 32).IsOk());
+
+        // Malformed texture descriptors are rejected at registration.
+        NormalizedTextureDesc badMips = ColorTextureInfo();
+        badMips.mipLevels = 33u;
+        NOVA_CHECK(context, tracker.RegisterTexture(0x2100, badMips).Code() == ErrorCode::InvalidArgument);
+        NormalizedTextureDesc badExtent = ColorTextureInfo();
+        badExtent.extent.width = 0u;
+        NOVA_CHECK(context, tracker.RegisterTexture(0x2101, badExtent).Code() == ErrorCode::InvalidArgument);
+        NormalizedTextureDesc badFormat = ColorTextureInfo();
+        badFormat.format = Format::Undefined;
+        NOVA_CHECK(context, tracker.RegisterTexture(0x2102, badFormat).Code() == ErrorCode::InvalidArgument);
+
+        // Generational / epoch handles: stale generation or old epoch at same slot is rejected.
+        const BufferHandle bufEpoch1Gen1 = MakeHandle<BufferTag>(1u, 5u, 1u);
+        const BufferHandle bufEpoch1Gen2 = MakeHandle<BufferTag>(1u, 5u, 2u);
+        const BufferHandle bufEpoch2Gen1 = MakeHandle<BufferTag>(2u, 5u, 1u);
+        const TextureHandle texColor = MakeHandle<TextureTag>(1u, 7u, 1u);
+        const TextureHandle texDS = MakeHandle<TextureTag>(1u, 8u, 1u);
+        NOVA_CHECK(context, tracker.RegisterBuffer(bufEpoch1Gen1.value, 256).IsOk());
+        NOVA_CHECK(context, tracker.UnregisterBuffer(bufEpoch1Gen1.value));
+        NOVA_CHECK(context, !tracker.UnregisterBuffer(bufEpoch1Gen1.value));
+        NOVA_CHECK(context, tracker.RegisterBuffer(bufEpoch1Gen2.value, 256).IsOk());
+        NOVA_CHECK(context, !tracker.HasResource(ResourceKind::Buffer, bufEpoch1Gen1.value));
+        NOVA_CHECK(context, !tracker.HasResource(ResourceKind::Buffer, bufEpoch2Gen1.value));
+        NOVA_CHECK(context, tracker.HasResource(ResourceKind::Buffer, bufEpoch1Gen2.value));
+        NOVA_CHECK(context, tracker.Query(ResourceKind::Buffer, bufEpoch1Gen1.value).Code() == ErrorCode::NotFound);
+        NOVA_CHECK(context, tracker.Query(ResourceKind::Buffer, 0u).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(context, tracker.IsBufferRangeValid(0u, 0, 16).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(context, tracker.IsBufferRangeValid(bufEpoch1Gen1.value, 0, 16).Code() == ErrorCode::NotFound);
+        NOVA_CHECK(context, tracker.MarkExternalBufferWritten(bufEpoch1Gen1, 0, 16).Code() == ErrorCode::NotFound);
+        NOVA_CHECK(context, tracker.MarkExternalBufferWritten(BufferHandle{0u}, 0, 16).Code() ==
+                                   ErrorCode::InvalidArgument);
+
+        NOVA_CHECK(context, tracker.RegisterTexture(texColor.value, ColorTextureInfo()).IsOk());
+        NOVA_CHECK(context, tracker.RegisterTexture(texDS.value, DepthStencilTextureInfo()).IsOk());
+
+        // Query bounds and aspect validation.
+        NOVA_CHECK(context, tracker.Query(ResourceKind::Texture, 0u, 0, 0).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(context, tracker.Query(ResourceKind::Texture, texColor.value, 4u, 0u, TextureAspect::Color).Code() ==
+                                   ErrorCode::InvalidArgument);
+        NOVA_CHECK(context, tracker.Query(ResourceKind::Texture, texColor.value, 0u, 2u, TextureAspect::Color).Code() ==
+                                   ErrorCode::InvalidArgument);
+        NOVA_CHECK(context, tracker.Query(ResourceKind::Texture, texColor.value, 0u, 0u, TextureAspect::Depth).Code() ==
+                                   ErrorCode::InvalidArgument);
+        NOVA_CHECK(context, tracker.Query(ResourceKind::Texture, texDS.value, 0u, 0u, TextureAspect::All).Code() ==
+                                   ErrorCode::InvalidArgument);
+        // Single-aspect TextureAspect::All resolves to Color on RGBA8Unorm.
+        NOVA_CHECK(context,
+                   tracker.MarkExternalTextureRegionWritten(texColor, 0, 0, TextureAspect::Color, Origin3D{0, 0, 0},
+                                                            Extent3D{16, 16, 1}, ResourceLayout::CopyDst, true)
+                           .IsOk());
+        const Result<ResourceSnapshot> allAsColor =
+                tracker.Query(ResourceKind::Texture, texColor.value, 0u, 0u, TextureAspect::All, false);
+        NOVA_CHECK(context, allAsColor.IsOk() && allAsColor.Value().layout == ResourceLayout::CopyDst &&
+                                   allAsColor.Value().contentsValid);
+
+        // Overflowing external texture regions and invalid layout enum.
+        NOVA_CHECK(context,
+                   tracker.MarkExternalTextureRegionWritten(texColor, 0, 0, TextureAspect::Color, Origin3D{8, 0, 0},
+                                                            Extent3D{UINT32_MAX, 1, 1}, ResourceLayout::CopyDst, true)
+                           .Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(context,
+                   tracker.MarkExternalTextureRegionWritten(texColor, 0, 0, TextureAspect::Color, Origin3D{0, 0, 0},
+                                                            Extent3D{4, 4, 1}, static_cast<ResourceLayout>(99), true)
+                           .Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(context,
+                   tracker.IsTextureRegionValid(texColor, 0, 0, TextureAspect::Color, Origin3D{8, 0, 0},
+                                                Extent3D{UINT32_MAX, 1, 1}, true)
+                           .Code() == ErrorCode::InvalidArgument);
+
+        // RecordUse: overflow in mip/layer/buffer ranges, stale handles, unknown bits, read+write mismatch.
+        NOVA_CHECK(context, tracker.BeginScope(100).IsOk());
+        NOVA_CHECK(context, tracker.RecordUse(MakeBufferUse(bufEpoch1Gen1.value, 0, 64, PipelineStage::Transfer,
+                                                            AccessFlags::TransferWrite, ResourceLayout::Undefined, true,
+                                                            false, true, true))
+                                   .Code() == ErrorCode::NotFound);
+        NOVA_CHECK(context, tracker.RecordUse(MakeBufferUse(bufEpoch1Gen2.value, 200u, UINT64_MAX - 100u,
+                                                            PipelineStage::Transfer, AccessFlags::TransferWrite,
+                                                            ResourceLayout::Undefined, true, false, false, false))
+                                   .Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(context, tracker.RecordUse(MakeTextureUse(texColor.value, 2u, UINT32_MAX, 0u, 1u,
+                                                             TextureAspect::Color, PipelineStage::Transfer,
+                                                             AccessFlags::TransferWrite, ResourceLayout::CopyDst, true,
+                                                             false, true, true, false))
+                                   .Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(context, tracker.RecordUse(MakeTextureUse(texColor.value, 0u, 1u, 1u, UINT32_MAX,
+                                                             TextureAspect::Color, PipelineStage::Transfer,
+                                                             AccessFlags::TransferWrite, ResourceLayout::CopyDst, true,
+                                                             false, true, true, false))
+                                   .Code() == ErrorCode::InvalidArgument);
+        // Unknown stage/access bits and invalid layout enum.
+        NOVA_CHECK(context, tracker.RecordUse(MakeBufferUse(bufEpoch1Gen2.value, 0, 64,
+                                                            static_cast<PipelineStage>(UINT64_C(1) << 40),
+                                                            AccessFlags::TransferWrite, ResourceLayout::Undefined, true,
+                                                            false, true, true))
+                                   .Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(context, tracker.RecordUse(MakeBufferUse(bufEpoch1Gen2.value, 0, 64, PipelineStage::Transfer,
+                                                            static_cast<AccessFlags>(UINT64_C(1) << 40),
+                                                            ResourceLayout::Undefined, false, false, false, false))
+                                   .Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(context, tracker.RecordUse(MakeTextureUse(texColor.value, 0, 1, 0, 1, TextureAspect::Color,
+                                                             PipelineStage::Transfer, AccessFlags::TransferWrite,
+                                                             static_cast<ResourceLayout>(77), true, false, true, true,
+                                                             false))
+                                   .Code() == ErrorCode::InvalidArgument);
+        // Read use (writes==false) declaring write access or discardContents must be rejected.
+        NOVA_CHECK(context, tracker.RecordUse(MakeBufferUse(bufEpoch1Gen2.value, 0, 64, PipelineStage::Transfer,
+                                                            AccessFlags::TransferWrite, ResourceLayout::Undefined,
+                                                            false, false, false, false))
+                                   .Code() == ErrorCode::InvalidArgument);
+        ResourceUse readDiscard = MakeBufferUse(bufEpoch1Gen2.value, 0, 64, PipelineStage::VertexInput,
+                                                AccessFlags::VertexBufferRead, ResourceLayout::Undefined, false, false,
+                                                false, false);
+        readDiscard.discardContents = true;
+        NOVA_CHECK(context, tracker.RecordUse(readDiscard).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(context, tracker.PendingUseCount() == 0u);
+        tracker.AbortSubmission();
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
+}
+
+void Sync08SameScopeHazardsAndBarrierElision(TestContext& context) {
+    TestAllocator allocator;
+    {
+        ResourceStateTracker tracker;
+        NOVA_CHECK(context, SetupTracker(tracker, allocator.Context()));
+        NOVA_CHECK(context, tracker.RegisterTexture(0x2003, DepthStencilTextureInfo()).IsOk());
+
+        // Initialize buffer and color texture so subsequent reads are valid.
+        NOVA_CHECK(context, tracker.BeginScope(1).IsOk());
+        NOVA_CHECK(context, tracker.RecordUse(MakeBufferUse(0x1001, 0, 0, PipelineStage::Transfer,
+                                                            AccessFlags::TransferWrite, ResourceLayout::CopyDst, true,
+                                                            false, true, true))
+                                   .IsOk());
+        NOVA_CHECK(context, tracker.RecordUse(TextureColorUse(0x2001, 0, 0, PipelineStage::Transfer,
+                                                              AccessFlags::TransferWrite, ResourceLayout::CopyDst, true,
+                                                              false, true, true))
+                                   .IsOk());
+        NOVA_CHECK(context, tracker.EndScope().IsOk());
+        tracker.CommitSubmission();
+        // Buffer layout remains Undefined even if caller passed a texture layout.
+        const Result<ResourceSnapshot> bufSnap = tracker.Query(ResourceKind::Buffer, 0x1001);
+        NOVA_CHECK(context, bufSnap.IsOk() && bufSnap.Value().layout == ResourceLayout::Undefined);
+
+        // Multi-write (WAW) hazard in same scope on overlapping buffer range is rejected.
+        NOVA_CHECK(context, tracker.BeginScope(2).IsOk());
+        NOVA_CHECK(context, tracker.RecordUse(MakeBufferUse(0x1001, 0, 128, PipelineStage::ComputeShader,
+                                                            AccessFlags::StorageWrite, ResourceLayout::Undefined, true,
+                                                            false, false, false))
+                                   .IsOk());
+        NOVA_CHECK(context, tracker.RecordUse(MakeBufferUse(0x1001, 64, 128, PipelineStage::Transfer,
+                                                            AccessFlags::TransferWrite, ResourceLayout::Undefined, true,
+                                                            false, false, false))
+                                   .Code() == ErrorCode::InvalidState);
+        tracker.AbortSubmission();
+
+        // Multi-write (WAW) on DepthStencil texture: All vs Depth overlaps -> rejected;
+        // Depth vs Stencil are disjoint aspects -> allowed!
+        NOVA_CHECK(context, tracker.BeginScope(3).IsOk());
+        NOVA_CHECK(context, tracker.RecordUse(MakeTextureUse(0x2003, 0, 1, 0, 1, TextureAspect::All,
+                                                             PipelineStage::DepthStencilAttachment,
+                                                             AccessFlags::DepthStencilWrite,
+                                                             ResourceLayout::DepthStencilAttachment, true, false, true,
+                                                             true, false))
+                                   .IsOk());
+        NOVA_CHECK(context, tracker.RecordUse(MakeTextureUse(0x2003, 0, 1, 0, 1, TextureAspect::Depth,
+                                                             PipelineStage::DepthStencilAttachment,
+                                                             AccessFlags::DepthStencilWrite,
+                                                             ResourceLayout::DepthStencilAttachment, true, false, true,
+                                                             true, false))
+                                   .Code() == ErrorCode::InvalidState);
+        tracker.AbortSubmission();
+
+        NOVA_CHECK(context, tracker.BeginScope(4).IsOk());
+        NOVA_CHECK(context, tracker.RecordUse(MakeTextureUse(0x2003, 0, 1, 0, 1, TextureAspect::Depth,
+                                                             PipelineStage::DepthStencilAttachment,
+                                                             AccessFlags::DepthStencilWrite,
+                                                             ResourceLayout::DepthStencilAttachment, true, false, true,
+                                                             true, false))
+                                   .IsOk());
+        NOVA_CHECK(context, tracker.RecordUse(MakeTextureUse(0x2003, 0, 1, 0, 1, TextureAspect::Stencil,
+                                                             PipelineStage::DepthStencilAttachment,
+                                                             AccessFlags::DepthStencilWrite,
+                                                             ResourceLayout::DepthStencilAttachment, true, false, true,
+                                                             true, false))
+                                   .IsOk());
+        NOVA_CHECK(context, tracker.EndScope().IsOk());
+        NOVA_CHECK(context, tracker.LastScopeBarriers().Size() == 2u);
+        tracker.CommitSubmission();
+
+        // Same-scope overlapping reads with CONFLICTING layouts must be rejected!
+        NOVA_CHECK(context, tracker.BeginScope(5).IsOk());
+        NOVA_CHECK(context, tracker.RecordUse(TextureColorUse(0x2001, 0, 0, PipelineStage::FragmentShader,
+                                                              AccessFlags::SampledTextureRead,
+                                                              ResourceLayout::ShaderReadOnly, false, true, false, false))
+                                   .IsOk());
+        NOVA_CHECK(context, tracker.RecordUse(TextureColorUse(0x2001, 0, 0, PipelineStage::Transfer,
+                                                              AccessFlags::TransferRead, ResourceLayout::CopySrc, false,
+                                                              true, false, false))
+                                   .Code() == ErrorCode::InvalidState);
+        tracker.AbortSubmission();
+
+        // Same-scope overlapping reads with IDENTICAL layout are allowed and elide redundant barrier.
+        NOVA_CHECK(context, tracker.BeginScope(6).IsOk());
+        NOVA_CHECK(context, tracker.RecordUse(TextureColorUse(0x2001, 0, 0, PipelineStage::VertexShader,
+                                                              AccessFlags::SampledTextureRead,
+                                                              ResourceLayout::ShaderReadOnly, false, true, false, false))
+                                   .IsOk());
+        NOVA_CHECK(context, tracker.RecordUse(TextureColorUse(0x2001, 0, 0, PipelineStage::FragmentShader,
+                                                              AccessFlags::SampledTextureRead,
+                                                              ResourceLayout::ShaderReadOnly, false, true, false, false))
+                                   .IsOk());
+        NOVA_CHECK(context, tracker.EndScope().IsOk());
+        NOVA_CHECK(context, tracker.LastScopeBarriers().Size() == 1u);
+        const Result<ResourceSnapshot> dualRead = tracker.Query(ResourceKind::Texture, 0x2001, 0, 0);
+        NOVA_CHECK(context, dualRead.IsOk() && dualRead.Value().hasReaders && !dualRead.Value().lastWasWrite &&
+                                   dualRead.Value().frontierStages ==
+                                           (PipelineStage::VertexShader | PipelineStage::FragmentShader));
+        tracker.CommitSubmission();
+
+        // Subsequent same-layout read elides barrier completely (0 barriers).
+        NOVA_CHECK(context, tracker.BeginScope(7).IsOk());
+        NOVA_CHECK(context, tracker.RecordUse(TextureColorUse(0x2001, 0, 0, PipelineStage::ComputeShader,
+                                                              AccessFlags::SampledTextureRead,
+                                                              ResourceLayout::ShaderReadOnly, false, true, false, false))
+                                   .IsOk());
+        NOVA_CHECK(context, tracker.EndScope().IsOk());
+        NOVA_CHECK(context, tracker.LastScopeBarriers().IsEmpty());
+        tracker.CommitSubmission();
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
+}
+
+void Sync09BarrierCompilerHardening(TestContext& context) {
+    TestAllocator allocator;
+    {
+        auto makeBufBarrier = [](u64 handle, u64 off, u64 size, PipelineStage srcStg, AccessFlags srcAcc,
+                                 PipelineStage dstStg, AccessFlags dstAcc) noexcept -> Barrier {
+            Barrier b{};
+            b.kind = ResourceKind::Buffer;
+            b.handle = handle;
+            b.bufferOffset = off;
+            b.bufferSize = size;
+            b.srcStageMask = srcStg;
+            b.srcAccessMask = srcAcc;
+            b.dstStageMask = dstStg;
+            b.dstAccessMask = dstAcc;
+            return b;
+        };
+        auto makeTexBarrier = [](u64 handle, u32 baseMip, u32 mipCount, u32 baseLayer, u32 layerCount,
+                                 TextureAspect aspect, ResourceLayout oldL, ResourceLayout newL) noexcept -> Barrier {
+            Barrier b{};
+            b.kind = ResourceKind::Texture;
+            b.handle = handle;
+            b.baseMipLevel = baseMip;
+            b.mipLevelCount = mipCount;
+            b.baseArrayLayer = baseLayer;
+            b.layerCount = layerCount;
+            b.aspect = aspect;
+            b.srcStageMask = PipelineStage::Transfer;
+            b.srcAccessMask = AccessFlags::TransferWrite;
+            b.dstStageMask = PipelineStage::FragmentShader;
+            b.dstAccessMask = AccessFlags::SampledTextureRead;
+            b.oldLayout = oldL;
+            b.newLayout = newL;
+            return b;
+        };
+
+        // 1. Invalid handles, invalid kinds, zero sizes/counts, and u64/u32 overflows are rejected.
+        const Barrier nullBuf = makeBufBarrier(0u, 0, 64, PipelineStage::Transfer, AccessFlags::TransferWrite,
+                                               PipelineStage::AllCommands, AccessFlags::MemoryRead);
+        const Barrier zeroBuf = makeBufBarrier(0x1001, 0, 0, PipelineStage::Transfer, AccessFlags::TransferWrite,
+                                               PipelineStage::AllCommands, AccessFlags::MemoryRead);
+        const Barrier ovfBuf = makeBufBarrier(0x1001, UINT64_MAX - 10u, 20u, PipelineStage::Transfer,
+                                              AccessFlags::TransferWrite, PipelineStage::AllCommands,
+                                              AccessFlags::MemoryRead);
+        const Barrier ovfMip = makeTexBarrier(0x2001, UINT32_MAX - 1u, 4u, 0u, 1u, TextureAspect::Color,
+                                              ResourceLayout::CopyDst, ResourceLayout::ShaderReadOnly);
+        const Barrier ovfLayer = makeTexBarrier(0x2001, 0u, 1u, UINT32_MAX - 1u, 4u, TextureAspect::Color,
+                                                ResourceLayout::CopyDst, ResourceLayout::ShaderReadOnly);
+        const Barrier zeroMip = makeTexBarrier(0x2001, 0u, 0u, 0u, 1u, TextureAspect::Color, ResourceLayout::CopyDst,
+                                               ResourceLayout::ShaderReadOnly);
+        Barrier badKind = nullBuf;
+        badKind.handle = 0x3001;
+        badKind.kind = ResourceKind::Sampler;
+
+        NOVA_CHECK(context, !BarrierCompiler::CanMerge(nullBuf, nullBuf));
+        NOVA_CHECK(context, !BarrierCompiler::CanMerge(zeroBuf, zeroBuf));
+        NOVA_CHECK(context, !BarrierCompiler::CanMerge(ovfBuf, ovfBuf));
+        NOVA_CHECK(context, !BarrierCompiler::CanMerge(ovfMip, ovfMip));
+        NOVA_CHECK(context, !BarrierCompiler::CanMerge(ovfLayer, ovfLayer));
+        NOVA_CHECK(context, !BarrierCompiler::CanMerge(zeroMip, zeroMip));
+        NOVA_CHECK(context, !BarrierCompiler::CanMerge(badKind, badKind));
+        NOVA_CHECK(context, !BarrierCompiler::Conflicts(ovfBuf, ovfBuf));
+        NOVA_CHECK(context, !BarrierCompiler::Conflicts(ovfMip, ovfMip));
+        NOVA_CHECK(context, !BarrierCompiler::Conflicts(badKind, badKind));
+
+        // Merge with an invalid input leaves pre-existing output completely untouched.
+        const Barrier validBuf = makeBufBarrier(0x1001, 0, 64, PipelineStage::Transfer, AccessFlags::TransferWrite,
+                                                PipelineStage::AllCommands, AccessFlags::MemoryRead);
+        Array<Barrier> existingOut(allocator.Context());
+        NOVA_CHECK(context, existingOut.Reserve(4) && existingOut.TryPushBack(validBuf));
+        const Barrier mixedInvalid[2] = {validBuf, ovfMip};
+        const Result<void> invalidRes = BarrierCompiler::Merge(Span<const Barrier>(mixedInvalid, 2), existingOut);
+        NOVA_CHECK(context, invalidRes.IsErr() && invalidRes.Code() == ErrorCode::InvalidArgument &&
+                                   invalidRes.GetError().position == 2u && existingOut.Size() == 1u &&
+                                   BarriersEqual(*existingOut.TryGet(0), validBuf));
+
+        // Exact UINT64_MAX non-overflowing adjacent merge succeeds without wraparound.
+        const Barrier hiA = makeBufBarrier(0x1001, UINT64_MAX - 128u, 64u, PipelineStage::Transfer,
+                                           AccessFlags::TransferWrite, PipelineStage::AllCommands,
+                                           AccessFlags::MemoryRead);
+        const Barrier hiB = makeBufBarrier(0x1001, UINT64_MAX - 64u, 64u, PipelineStage::Transfer,
+                                           AccessFlags::TransferWrite, PipelineStage::AllCommands,
+                                           AccessFlags::MemoryRead);
+        NOVA_CHECK(context, BarrierCompiler::CanMerge(hiA, hiB));
+        const Barrier hiPair[2] = {hiA, hiB};
+        Array<Barrier> hiOut(allocator.Context());
+        NOVA_CHECK(context, BarrierCompiler::Merge(Span<const Barrier>(hiPair, 2), hiOut).IsOk());
+        NOVA_CHECK(context, hiOut.Size() == 1u && hiOut.TryGet(0)->bufferOffset == UINT64_MAX - 128u &&
+                                   hiOut.TryGet(0)->bufferSize == 128u);
+
+        // 2. Conflicts precision: disjoint adjacent ranges do NOT conflict; diagonal 2D overlap DOES conflict.
+        const Barrier bufLeft = makeBufBarrier(0x1001, 0, 64, PipelineStage::Transfer, AccessFlags::TransferWrite,
+                                               PipelineStage::AllCommands, AccessFlags::MemoryRead);
+        const Barrier bufRightDiff = makeBufBarrier(0x1001, 64, 64, PipelineStage::VertexInput,
+                                                    AccessFlags::VertexBufferRead, PipelineStage::Transfer,
+                                                    AccessFlags::TransferWrite);
+        NOVA_CHECK(context, !BarrierCompiler::Conflicts(bufLeft, bufRightDiff));
+
+        const Barrier mip0Copy = makeTexBarrier(0x2001, 0, 1, 0, 1, TextureAspect::Color, ResourceLayout::Undefined,
+                                                ResourceLayout::CopyDst);
+        const Barrier mip1Color = makeTexBarrier(0x2001, 1, 1, 0, 1, TextureAspect::Color, ResourceLayout::Undefined,
+                                                 ResourceLayout::ColorAttachment);
+        NOVA_CHECK(context, !BarrierCompiler::Conflicts(mip0Copy, mip1Color));
+
+        const Barrier depthOnly = makeTexBarrier(0x2003, 0, 1, 0, 1, TextureAspect::Depth, ResourceLayout::Undefined,
+                                                 ResourceLayout::DepthStencilAttachment);
+        const Barrier stencilOnly = makeTexBarrier(0x2003, 0, 1, 0, 1, TextureAspect::Stencil,
+                                                   ResourceLayout::Undefined, ResourceLayout::DepthStencilReadOnly);
+        const Barrier allAspect = makeTexBarrier(0x2003, 0, 1, 0, 1, TextureAspect::All, ResourceLayout::Undefined,
+                                                 ResourceLayout::DepthStencilReadOnly);
+        NOVA_CHECK(context, !BarrierCompiler::Conflicts(depthOnly, stencilOnly));
+        NOVA_CHECK(context, BarrierCompiler::Conflicts(depthOnly, allAspect));
+
+        // Diagonal 2D overlap on (mip=1, layer=0) with conflicting transitions MUST report Conflicts == true.
+        const Barrier diagA = makeTexBarrier(0x2001, 0, 2, 0, 1, TextureAspect::Color, ResourceLayout::CopyDst,
+                                             ResourceLayout::ShaderReadOnly);
+        const Barrier diagB = makeTexBarrier(0x2001, 1, 2, 0, 2, TextureAspect::Color, ResourceLayout::CopyDst,
+                                             ResourceLayout::ColorAttachment);
+        NOVA_CHECK(context, !BarrierCompiler::CanMerge(diagA, diagB) && BarrierCompiler::Conflicts(diagA, diagB));
+
+        // 3. CRITICAL ordering preservation: never pull a barrier backwards across a conflicting barrier.
+        const Barrier raw1 = makeBufBarrier(0x1001, 0, 64, PipelineStage::Transfer, AccessFlags::TransferWrite,
+                                            PipelineStage::AllCommands, AccessFlags::MemoryRead);
+        const Barrier war1 = makeBufBarrier(0x1001, 0, 64, PipelineStage::VertexInput, AccessFlags::VertexBufferRead,
+                                            PipelineStage::Transfer, AccessFlags::TransferWrite);
+        const Barrier raw2 = raw1;
+        const Barrier seqHazards[3] = {raw1, war1, raw2};
+        Array<Barrier> orderedBufs(allocator.Context());
+        NOVA_CHECK(context, BarrierCompiler::Merge(Span<const Barrier>(seqHazards, 3), orderedBufs).IsOk());
+        NOVA_CHECK(context, orderedBufs.Size() == 3u && BarriersEqual(*orderedBufs.TryGet(0), raw1) &&
+                                   BarriersEqual(*orderedBufs.TryGet(1), war1) &&
+                                   BarriersEqual(*orderedBufs.TryGet(2), raw2));
+
+        // Texture diagonal-overlap conflict prevents backward merge across conflicting middle barrier.
+        const Barrier texSeq[3] = {diagA, diagB, diagA};
+        detail::PodVec<Barrier> orderedTex(allocator.Context());
+        NOVA_CHECK(context, BarrierCompiler::Merge(Span<const Barrier>(texSeq, 3), orderedTex).IsOk());
+        NOVA_CHECK(context, orderedTex.Size() == 3u);
+
+        // Non-conflicting disjoint range CAN safely coalesce past a barrier on a disjoint byte range.
+        const Barrier rawRight = makeBufBarrier(0x1001, 64, 64, PipelineStage::Transfer, AccessFlags::TransferWrite,
+                                                PipelineStage::AllCommands, AccessFlags::MemoryRead);
+        const Barrier disjointCoalesce[3] = {raw1, war1, rawRight};
+        Array<Barrier> coalescedOut(allocator.Context());
+        NOVA_CHECK(context, BarrierCompiler::Merge(Span<const Barrier>(disjointCoalesce, 3), coalescedOut).IsOk());
+        NOVA_CHECK(context, coalescedOut.Size() == 2u && coalescedOut.TryGet(0)->bufferOffset == 0u &&
+                                   coalescedOut.TryGet(0)->bufferSize == 128u &&
+                                   BarriersEqual(*coalescedOut.TryGet(1), war1));
+
+        // 4. Full 2D grid coalescing and redundant inner sub-barrier elision.
+        const Barrier grid2x2[4] = {
+                makeTexBarrier(0x2001, 0, 1, 0, 1, TextureAspect::Color, ResourceLayout::Undefined,
+                               ResourceLayout::CopyDst),
+                makeTexBarrier(0x2001, 0, 1, 1, 1, TextureAspect::Color, ResourceLayout::Undefined,
+                               ResourceLayout::CopyDst),
+                makeTexBarrier(0x2001, 1, 1, 0, 1, TextureAspect::Color, ResourceLayout::Undefined,
+                               ResourceLayout::CopyDst),
+                makeTexBarrier(0x2001, 1, 1, 1, 1, TextureAspect::Color, ResourceLayout::Undefined,
+                               ResourceLayout::CopyDst),
+        };
+        Array<Barrier> gridMerged(allocator.Context());
+        NOVA_CHECK(context, BarrierCompiler::Merge(Span<const Barrier>(grid2x2, 4), gridMerged).IsOk());
+        NOVA_CHECK(context, gridMerged.Size() == 1u && gridMerged.TryGet(0)->baseMipLevel == 0u &&
+                                   gridMerged.TryGet(0)->mipLevelCount == 2u &&
+                                   gridMerged.TryGet(0)->baseArrayLayer == 0u &&
+                                   gridMerged.TryGet(0)->layerCount == 2u);
+
+        const Barrier outerTex = makeTexBarrier(0x2001, 0, 2, 0, 2, TextureAspect::Color, ResourceLayout::Undefined,
+                                                ResourceLayout::CopyDst);
+        const Barrier innerTex = makeTexBarrier(0x2001, 1, 1, 1, 1, TextureAspect::Color, ResourceLayout::Undefined,
+                                                ResourceLayout::CopyDst);
+        const Barrier nestedTex[2] = {outerTex, innerTex};
+        Array<Barrier> elidedTex(allocator.Context());
+        NOVA_CHECK(context, BarrierCompiler::Merge(Span<const Barrier>(nestedTex, 2), elidedTex).IsOk());
+        NOVA_CHECK(context, elidedTex.Size() == 1u && BarriersEqual(*elidedTex.TryGet(0), outerTex));
+
+        // 5. OOM in BarrierCompiler::Merge preserves pre-existing output cleanly.
+        Array<Barrier> oomArr(allocator.Context());
+        detail::PodVec<Barrier> oomPod(allocator.Context());
+        NOVA_CHECK(context, oomArr.Reserve(1) && oomArr.TryPushBack(validBuf));
+        NOVA_CHECK(context, oomPod.Reserve(1) && oomPod.TryPushBack(validBuf));
+        allocator.FailAll();
+        NOVA_CHECK(context, BarrierCompiler::Merge(Span<const Barrier>(seqHazards, 3), oomArr).Code() ==
+                                   ErrorCode::OutOfMemory);
+        NOVA_CHECK(context, oomArr.Size() == 1u && BarriersEqual(*oomArr.TryGet(0), validBuf));
+        NOVA_CHECK(context, BarrierCompiler::Merge(Span<const Barrier>(seqHazards, 3), oomPod).Code() ==
+                                   ErrorCode::OutOfMemory);
+        NOVA_CHECK(context, oomPod.Size() == 1u && BarriersEqual(*oomPod.TryGet(0), validBuf));
+        allocator.AllowAll();
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
+}
+
+void Sync10OomRollbackAndEpochReset(TestContext& context) {
+    TestAllocator allocator;
+    {
+        // 1. OOM during Initialize preserves previously initialized tracker intact.
+        ResourceStateTracker tracker;
+        NOVA_CHECK(context, tracker.Initialize(allocator.Context(), 4).IsOk());
+        const uint64_t baselineBlocks = allocator.ActiveBlocks();
+        NOVA_CHECK(context, baselineBlocks > 0u);
+
+        const BufferHandle buf = MakeHandle<BufferTag>(1u, 1u, 1u);
+        const TextureHandle texColor = MakeHandle<TextureTag>(1u, 2u, 1u);
+        const TextureHandle texDS = MakeHandle<TextureTag>(1u, 3u, 1u);
+        NOVA_CHECK(context, tracker.RegisterBuffer(buf.value, 1024).IsOk());
+        NOVA_CHECK(context, tracker.RegisterTexture(texColor.value, ColorTextureInfo()).IsOk());
+        NOVA_CHECK(context, tracker.RegisterTexture(texDS.value, DepthStencilTextureInfo()).IsOk());
+
+        allocator.FailAll();
+        NOVA_CHECK(context, tracker.Initialize(allocator.Context(), 16).Code() == ErrorCode::OutOfMemory);
+        allocator.AllowAll();
+        NOVA_CHECK(context, tracker.BufferCount() == 1u && tracker.TextureCount() == 2u &&
+                                   tracker.HasResource(ResourceKind::Buffer, buf.value));
+
+        // 2. Exhaustive OOM fault injection on EndScope leaves candidate state & barriers 100% unchanged.
+        // Force barrier & subresource growth by recording a multi-resource scope exceeding initial barrier cap (8).
+        NOVA_CHECK(context, tracker.BeginScope(1).IsOk());
+        NOVA_CHECK(context, tracker.RecordUse(MakeBufferUse(buf.value, 0, 64, PipelineStage::Transfer,
+                                                            AccessFlags::TransferWrite, ResourceLayout::Undefined, true,
+                                                            false, true, true))
+                                   .IsOk());
+        NOVA_CHECK(context, tracker.RecordUse(MakeTextureUse(texColor.value, 0, 4, 0, 2, TextureAspect::Color,
+                                                             PipelineStage::Transfer, AccessFlags::TransferWrite,
+                                                             ResourceLayout::CopyDst, true, false, true, true, false))
+                                   .IsOk());
+        NOVA_CHECK(context, tracker.RecordUse(MakeTextureUse(texDS.value, 0, 3, 0, 2, TextureAspect::All,
+                                                             PipelineStage::DepthStencilAttachment,
+                                                             AccessFlags::DepthStencilWrite,
+                                                             ResourceLayout::DepthStencilAttachment, true, false, true,
+                                                             true, false))
+                                   .IsOk());
+        uint64_t oomHits = 0;
+        for (uint64_t step = 1; step <= 64; ++step) {
+            const uint64_t targetAttempt = allocator.Attempts() + step;
+            allocator.FailOnAttempt(targetAttempt);
+            const Result<void> res = tracker.EndScope();
+            allocator.AllowAll();
+            if (res.IsErr()) {
+                ++oomHits;
+                NOVA_CHECK(context, res.Code() == ErrorCode::OutOfMemory);
+                NOVA_CHECK(context, tracker.IsScopeActive() && tracker.PendingUseCount() == 3u &&
+                                           tracker.Barriers().IsEmpty() && tracker.LastScopeBarriers().IsEmpty());
+                NOVA_CHECK(context, !tracker.IsBufferRangeValid(buf.value, 0, 64, true).Value());
+                const Result<ResourceSnapshot> cSnap =
+                        tracker.Query(ResourceKind::Texture, texColor.value, 0, 0, TextureAspect::Color, true);
+                const Result<ResourceSnapshot> dSnap =
+                        tracker.Query(ResourceKind::Texture, texDS.value, 0, 0, TextureAspect::Depth, true);
+                NOVA_CHECK(context, cSnap.IsOk() && cSnap.Value().layout == ResourceLayout::Undefined &&
+                                           !cSnap.Value().contentsValid);
+                NOVA_CHECK(context, dSnap.IsOk() && dSnap.Value().layout == ResourceLayout::Undefined &&
+                                           !dSnap.Value().contentsValid);
+            } else {
+                break;
+            }
+        }
+        NOVA_CHECK(context, oomHits > 0u);
+        NOVA_CHECK(context, !tracker.IsScopeActive() && tracker.PendingUseCount() == 0u &&
+                                   tracker.LastScopeBarriers().Size() == 20u);
+        NOVA_CHECK(context, tracker.IsBufferRangeValid(buf.value, 0, 64, true).Value());
+        tracker.CommitSubmission();
+
+        // 3. OOM rollback on MarkExternalBufferWritten (exceeding initial 16-interval capacity) and
+        //    infallible CommitSubmission / AbortSubmission under FailAll().
+        for (u64 i = 0; i < 16u; ++i) {
+            NOVA_CHECK(context, tracker.MarkExternalBufferWritten(buf, 64u + i * 32u, 16u, true).IsOk());
+        }
+        // Buffer now has 17 disjoint intervals (> initial cap 16); next growth triggers reallocation.
+        for (u64 extra = 16u; extra < 20u; ++extra) {
+            const u64 off = 64u + extra * 32u;
+            allocator.FailOnAttempt(allocator.Attempts() + 1u);
+            const Result<void> extRes = tracker.MarkExternalBufferWritten(buf, off, 16u, true);
+            allocator.AllowAll();
+            if (extRes.IsErr()) {
+                NOVA_CHECK(context, extRes.Code() == ErrorCode::OutOfMemory);
+                NOVA_CHECK(context, !tracker.IsBufferRangeValid(buf.value, off, 16u, true).Value());
+                NOVA_CHECK(context, !tracker.IsBufferRangeValid(buf.value, off, 16u, false).Value());
+            }
+            NOVA_CHECK(context, tracker.MarkExternalBufferWritten(buf, off, 16u, false).IsOk());
+        }
+        // CommitSubmission and AbortSubmission MUST succeed with ZERO allocations even under FailAll().
+        allocator.FailAll();
+        tracker.CommitSubmission();
+        allocator.AllowAll();
+        NOVA_CHECK(context, tracker.IsBufferRangeValid(buf.value, 64u + 19u * 32u, 16u, false).Value());
+
+        // Add another uncommitted interval, then AbortSubmission under FailAll().
+        NOVA_CHECK(context, tracker.MarkExternalBufferWritten(buf, 900u, 16u, false).IsOk());
+        NOVA_CHECK(context, tracker.IsBufferRangeValid(buf.value, 900u, 16u, true).Value());
+        NOVA_CHECK(context, !tracker.IsBufferRangeValid(buf.value, 900u, 16u, false).Value());
+        allocator.FailAll();
+        tracker.AbortSubmission();
+        allocator.AllowAll();
+        NOVA_CHECK(context, !tracker.IsBufferRangeValid(buf.value, 900u, 16u, true).Value());
+        NOVA_CHECK(context, tracker.IsBufferRangeValid(buf.value, 64u + 19u * 32u, 16u, true).Value());
+
+        // 4. OOM rollback on MarkExternalTextureRegionWritten for multi-aspect D24S8 texture.
+        const TextureHandle texDS2 = MakeHandle<TextureTag>(1u, 4u, 1u);
+        NOVA_CHECK(context, tracker.RegisterTexture(texDS2.value, DepthStencilTextureInfo()).IsOk());
+        uint64_t texOomHits = 0;
+        for (uint64_t step = 1; step <= 16; ++step) {
+            allocator.FailOnAttempt(allocator.Attempts() + step);
+            const Result<void> res = tracker.MarkExternalTextureRegionWritten(
+                    texDS2, 0, 0, TextureAspect::All, Origin3D{0, 0, 0}, Extent3D{16, 16, 1},
+                    ResourceLayout::DepthStencilAttachment, true);
+            allocator.AllowAll();
+            if (res.IsErr()) {
+                ++texOomHits;
+                NOVA_CHECK(context, res.Code() == ErrorCode::OutOfMemory);
+                const Result<ResourceSnapshot> dCand =
+                        tracker.Query(ResourceKind::Texture, texDS2.value, 0, 0, TextureAspect::Depth, true);
+                const Result<ResourceSnapshot> sCand =
+                        tracker.Query(ResourceKind::Texture, texDS2.value, 0, 0, TextureAspect::Stencil, true);
+                const Result<ResourceSnapshot> dComm =
+                        tracker.Query(ResourceKind::Texture, texDS2.value, 0, 0, TextureAspect::Depth, false);
+                NOVA_CHECK(context, dCand.IsOk() && !dCand.Value().contentsValid &&
+                                           dCand.Value().layout == ResourceLayout::Undefined);
+                NOVA_CHECK(context, sCand.IsOk() && !sCand.Value().contentsValid &&
+                                           sCand.Value().layout == ResourceLayout::Undefined);
+                NOVA_CHECK(context, dComm.IsOk() && !dComm.Value().contentsValid &&
+                                           dComm.Value().layout == ResourceLayout::Undefined);
+            } else {
+                break;
+            }
+        }
+        NOVA_CHECK(context, texOomHits > 0u);
+        NOVA_CHECK(context, tracker.IsTextureSubresourceValid(texDS2, 0, 0, TextureAspect::All, false).Value());
+
+        // 5. Device-lost / epoch Reset() clears all tracked state, active scope, and frees per-resource blocks.
+        NOVA_CHECK(context, tracker.BeginScope(99).IsOk());
+        NOVA_CHECK(context, tracker.RecordUse(MakeBufferUse(buf.value, 0, 64, PipelineStage::VertexInput,
+                                                            AccessFlags::VertexBufferRead, ResourceLayout::Undefined,
+                                                            false, true, false, false))
+                                   .IsOk());
+        NOVA_CHECK(context, allocator.ActiveBlocks() > baselineBlocks);
+        tracker.Reset();
+        NOVA_CHECK(context, tracker.BufferCount() == 0u && tracker.TextureCount() == 0u &&
+                                   tracker.PendingUseCount() == 0u && tracker.Barriers().IsEmpty() &&
+                                   tracker.LastScopeBarriers().IsEmpty() && !tracker.IsScopeActive() &&
+                                   tracker.CurrentScope() == 0u && tracker.CommitCount() == 0u &&
+                                   tracker.AbortCount() == 0u);
+        NOVA_CHECK(context, !tracker.HasResource(ResourceKind::Buffer, buf.value) &&
+                                   !tracker.HasResource(ResourceKind::Texture, texColor.value) &&
+                                   !tracker.HasResource(ResourceKind::Texture, texDS.value) &&
+                                   !tracker.HasResource(ResourceKind::Texture, texDS2.value));
+        NOVA_CHECK(context, tracker.Query(ResourceKind::Buffer, buf.value).Code() == ErrorCode::NotFound);
+        NOVA_CHECK(context, allocator.ActiveBlocks() == baselineBlocks);
+
+        // Epoch 2 resources reuse the reset tracker cleanly with same slot indices and new epoch.
+        const BufferHandle bufEpoch2 = MakeHandle<BufferTag>(2u, 1u, 1u);
+        const TextureHandle texEpoch2 = MakeHandle<TextureTag>(2u, 2u, 1u);
+        NOVA_CHECK(context, tracker.RegisterBuffer(bufEpoch2.value, 128).IsOk());
+        NOVA_CHECK(context, tracker.RegisterTexture(texEpoch2.value, ColorTextureInfo()).IsOk());
+        NOVA_CHECK(context, tracker.BeginScope(1).IsOk());
+        NOVA_CHECK(context, tracker.RecordUse(MakeBufferUse(bufEpoch2.value, 0, 128, PipelineStage::Transfer,
+                                                            AccessFlags::TransferWrite, ResourceLayout::Undefined, true,
+                                                            false, true, true))
+                                   .IsOk());
+        NOVA_CHECK(context, tracker.RecordUse(TextureColorUse(texEpoch2.value, 0, 0, PipelineStage::Transfer,
+                                                              AccessFlags::TransferWrite, ResourceLayout::CopyDst, true,
+                                                              false, true, true))
+                                   .IsOk());
+        NOVA_CHECK(context, tracker.EndScope().IsOk());
+        NOVA_CHECK(context, tracker.LastScopeBarriers().Size() == 1u);
+        tracker.CommitSubmission();
+        NOVA_CHECK(context, tracker.CommitCount() == 1u &&
+                                   tracker.IsBufferRangeValid(bufEpoch2.value, 0, 128, false).Value() &&
+                                   tracker.IsTextureSubresourceValid(texEpoch2, 0, 0, TextureAspect::Color, false)
+                                           .Value());
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0u && allocator.ActiveBytes() == 0u);
+}
+
 } // namespace
 
 void RunSyncTests(TestContext& context) {
@@ -849,6 +1480,14 @@ void RunSyncTests(TestContext& context) {
             Sync05CandidateStateCommitAbort);
     RunCase(context, "SYNC-06 MarkExternalTextureRegionWritten frontier stage/access propagation",
             Sync06ExternalTextureWriteFrontier);
+    RunCase(context, "SYNC-07 invalid/stale handles, subresource overflow and descriptor validation",
+            Sync07HandlesBoundsOverflowAndValidation);
+    RunCase(context, "SYNC-08 same-scope hazards (WAW/layout conflict) and redundant barrier elision",
+            Sync08SameScopeHazardsAndBarrierElision);
+    RunCase(context, "SYNC-09 BarrierCompiler overflow, 2D conflicts, ordering hazards and OOM preservation",
+            Sync09BarrierCompilerHardening);
+    RunCase(context, "SYNC-10 OOM rollback, infallible commit/abort and epoch/device-lost reset",
+            Sync10OomRollbackAndEpochReset);
 }
 
 } // namespace nova::rhi::test
