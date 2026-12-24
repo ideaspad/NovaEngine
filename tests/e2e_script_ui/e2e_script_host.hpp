@@ -11,6 +11,9 @@ inline constexpr uint32_t kHudProgramId = 11u;
 inline constexpr uint32_t kPeerProgramId = 22u;
 inline constexpr uint32_t kHudClickEventId = 17u;
 
+inline constexpr size_t kMaxScriptPathBytes = 512u;
+inline constexpr size_t kMaxScriptSourceBytes = 256u * 1024u;
+
 inline constexpr uint64_t kFieldScore = 7ull;
 inline constexpr uint64_t kFieldHp = 11ull;
 inline constexpr uint64_t kFieldAlive = 19ull;
@@ -70,6 +73,21 @@ struct ScriptReflectStats {
     uint32_t reflectedPropertyCount = 0;
 };
 
+// Generation-stamped UI binding token tying a UI consumer to a specific host
+// lifecycle epoch, bind generation, active script version, and callback subscription.
+// Any hot-reload commit, explicit revocation, or host shutdown invalidates prior handles.
+struct UiBindHandle {
+    uint64_t hostEpoch = 0u;
+    uint64_t bindGeneration = 0u;
+    uint64_t hudVersion = 0u;
+    uint64_t subscriptionId = 0u;
+
+    [[nodiscard]] bool IsValid() const noexcept {
+        return hostEpoch != 0u && bindGeneration != 0u && hudVersion != 0u && subscriptionId != 0u;
+    }
+    [[nodiscard]] bool operator==(const UiBindHandle&) const noexcept = default;
+};
+
 struct ScriptReflectHostImpl;
 
 // Pure Foundation-facing facade over real ClassDB + ReloadSession + daScript 0.6.6.
@@ -113,9 +131,21 @@ public:
     [[nodiscard]] bool IsCallbackActive(uint64_t subscriptionId) const noexcept;
     [[nodiscard]] uint64_t ActiveSchemaAddressTag() const noexcept;
 
+    // UI bind-handle lifecycle & stale-handle rejection.
+    [[nodiscard]] Result<UiBindHandle> AcquireUiBindHandle() const noexcept;
+    [[nodiscard]] bool IsUiBindHandleValid(UiBindHandle handle) const noexcept;
+    [[nodiscard]] Result<void> ValidateUiBindHandle(UiBindHandle handle,
+                                                    ReloadDiagSnapshot& outDiag) const noexcept;
+    void RevokeUiBindings() noexcept;
+    [[nodiscard]] Result<HudScriptSnapshot> ReadHudStateWithBind(UiBindHandle handle,
+                                                                 ReloadDiagSnapshot& outDiag) const noexcept;
+    [[nodiscard]] Result<int64_t> DispatchActionWithBind(UiBindHandle handle, int64_t rawActionMode, int64_t delta,
+                                                         bool usePtrCall, ReloadDiagSnapshot& outDiag) noexcept;
+
 private:
     AllocatorContext m_allocator{};
     ScriptReflectHostImpl* m_impl = nullptr;
+    uint64_t m_hostEpoch = 0u;
 };
 
 } // namespace nova::e2e_script_ui

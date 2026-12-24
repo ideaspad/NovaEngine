@@ -485,13 +485,120 @@ void VerifyGroup3CookedAssets(AllocatorContext allocator,
 
     Array<uint8_t> manifestRaw = ReadFileBytes(allocator, baseDir, "cooked/cooked_manifest.json");
     const StringView manifestJson{reinterpret_cast<const char*>(manifestRaw.Data()), manifestRaw.Size()};
-    // Truncated JSON rejected
+    // 3A. Corrupt CookedBundle catalog rejection (bounds, NUL, UTF-8, trailing, schema, profile, tree)
+    unsigned corruptRejects = 0;
+    E2E_CHECK(!CookedBundle::Parse(allocator, ""));
+    ++corruptRejects;
+    E2E_CHECK(!CookedBundle::Parse(AllocatorContext{}, manifestJson));
+    ++corruptRejects;
     E2E_CHECK(!CookedBundle::Parse(allocator, {manifestJson.Data(), manifestJson.Size() - 3}));
+    ++corruptRejects;
+
+    {
+        // Embedded NUL inside manifest JSON
+        Array<char> nulManifest(allocator);
+        E2E_CHECK(nulManifest.Reserve(manifestRaw.Size()));
+        for (size_t i = 0; i < manifestRaw.Size(); ++i) {
+            E2E_CHECK(nulManifest.TryPushBack(static_cast<char>(manifestRaw.Data()[i])));
+        }
+        nulManifest.Data()[manifestRaw.Size() / 2] = '\0';
+        E2E_CHECK(!CookedBundle::Parse(allocator, StringView{nulManifest.Data(), nulManifest.Size()}));
+        ++corruptRejects;
+
+        // Invalid UTF-8 bytes in manifest JSON
+        Array<char> badUtf8(allocator);
+        E2E_CHECK(badUtf8.Reserve(manifestRaw.Size()));
+        for (size_t i = 0; i < manifestRaw.Size(); ++i) {
+            E2E_CHECK(badUtf8.TryPushBack(static_cast<char>(manifestRaw.Data()[i])));
+        }
+        badUtf8.Data()[manifestRaw.Size() / 2] = static_cast<char>(0xFFu);
+        E2E_CHECK(!CookedBundle::Parse(allocator, StringView{badUtf8.Data(), badUtf8.Size()}));
+        ++corruptRejects;
+
+        // Trailing garbage byte after canonical JSON
+        Array<char> trailingManifest(allocator);
+        E2E_CHECK(trailingManifest.Reserve(manifestRaw.Size() + 1u));
+        for (size_t i = 0; i < manifestRaw.Size(); ++i) {
+            E2E_CHECK(trailingManifest.TryPushBack(static_cast<char>(manifestRaw.Data()[i])));
+        }
+        E2E_CHECK(trailingManifest.TryPushBack('!'));
+        E2E_CHECK(!CookedBundle::Parse(allocator, StringView{trailingManifest.Data(), trailingManifest.Size()}));
+        ++corruptRejects;
+
+        // Helper to replace a literal substring once in manifest JSON
+        auto mutateSubstr = [&](const char* from, const char* to) noexcept {
+            const size_t fromLen = strlen(from);
+            const size_t toLen = strlen(to);
+            E2E_CHECK(fromLen == toLen);
+            Array<char> copy(allocator);
+            E2E_CHECK(copy.Reserve(manifestRaw.Size()));
+            for (size_t i = 0; i < manifestRaw.Size(); ++i) {
+                E2E_CHECK(copy.TryPushBack(static_cast<char>(manifestRaw.Data()[i])));
+            }
+            bool replaced = false;
+            for (size_t i = 0; i + fromLen <= copy.Size(); ++i) {
+                if (memcmp(copy.Data() + i, from, fromLen) == 0) {
+                    memcpy(copy.Data() + i, to, toLen);
+                    replaced = true;
+                    break;
+                }
+            }
+            E2E_CHECK(replaced);
+            return copy;
+        };
+
+        // Unsupported schema version (schema:2)
+        Array<char> badSchema = mutateSubstr("\"schema\":1", "\"schema\":2");
+        E2E_CHECK(!CookedBundle::Parse(allocator, StringView{badSchema.Data(), badSchema.Size()}));
+        ++corruptRejects;
+
+        // Retired / unknown target profile (minigame_w -> same length as web_webgl2)
+        Array<char> badProfile = mutateSubstr("\"web_webgl2\"", "\"minigame_w\"");
+        E2E_CHECK(!CookedBundle::Parse(allocator, StringView{badProfile.Data(), badProfile.Size()}));
+        ++corruptRejects;
+
+        // Corrupt non-hex tree hash
+        Array<char> badTree(allocator);
+        E2E_CHECK(badTree.Reserve(manifestRaw.Size()));
+        for (size_t i = 0; i < manifestRaw.Size(); ++i) {
+            E2E_CHECK(badTree.TryPushBack(static_cast<char>(manifestRaw.Data()[i])));
+        }
+        const char* treeNeedle = "\"tree\":\"";
+        const size_t treeNeedleLen = strlen(treeNeedle);
+        bool treeMutated = false;
+        for (size_t i = 0; i + treeNeedleLen < badTree.Size(); ++i) {
+            if (memcmp(badTree.Data() + i, treeNeedle, treeNeedleLen) == 0) {
+                badTree.Data()[i + treeNeedleLen] = 'g';
+                treeMutated = true;
+                break;
+            }
+        }
+        E2E_CHECK(treeMutated);
+        E2E_CHECK(!CookedBundle::Parse(allocator, StringView{badTree.Data(), badTree.Size()}));
+        ++corruptRejects;
+    }
 
     CookedBundle bundle = E2E_GET(CookedBundle::Parse(allocator, manifestJson));
     E2E_CHECK(bundle.Profile() == desc.profile.View());
     E2E_CHECK(bundle.Entries().Size() == desc.cookedAssetCount);
     E2E_CHECK(bundle.Find(0x9999u) == nullptr);
+    {
+        const uint8_t dummyByte = 0xAAu;
+        E2E_CHECK(bundle.Verify(0x9999u, {&dummyByte, 1u}).Code() == ErrorCode::NotFound);
+        ++corruptRejects;
+
+        // Closure resolution & fail-closed capacity pre-check
+        const uint64_t sceneRoot = 8u;
+        const Array<uint32_t> sceneClosure = E2E_GET(bundle.CollectClosure(allocator, {&sceneRoot, 1u}, 64u));
+        E2E_CHECK(sceneClosure.Size() >= 4u && sceneClosure.Size() <= bundle.Entries().Size());
+        E2E_CHECK(bundle.Entries()[sceneClosure.Data()[sceneClosure.Size() - 1u]].guid == 8u);
+        E2E_CHECK(bundle.CollectClosure(allocator, {&sceneRoot, 1u}, 0u).Code() == ErrorCode::InvalidArgument);
+        E2E_CHECK(bundle.CollectClosure(allocator, {&sceneRoot, 1u}, sceneClosure.Size() - 1u).Code() ==
+                  ErrorCode::OutOfCapacity);
+        const uint64_t missingRoot = 0x9999u;
+        E2E_CHECK(bundle.CollectClosure(allocator, {&missingRoot, 1u}, 64u).Code() == ErrorCode::NotFound);
+        corruptRejects += 3u;
+    }
     FoldFp(Fnv1a64(manifestRaw.Data(), manifestRaw.Size()));
 
     bool sawAtlas = false;
@@ -524,6 +631,52 @@ void VerifyGroup3CookedAssets(AllocatorContext allocator,
         if (entry.guid == 1u) {
             // Real hero.png cooked NRG1 texture -> pass to Group 5 AssetManager/Hydration!
             E2E_CHECK(entry.kind == Kind::Texture && data.Size() >= 8 && memcmp(data.Data(), "NRG1", 4) == 0);
+            const Nrg1View heroView = E2E_GET(Nrg1View::Parse(data.AsSpan()));
+            E2E_CHECK(heroView.Width() == 2u && heroView.Height() == 2u && heroView.Pixels().Size() == 16u);
+            // Corrupt NRG1 & NBL1 artifact rejection
+            E2E_CHECK(Nrg1View::Parse(data.AsSpan(), 1u).Code() == ErrorCode::IncompatibleContent);
+            E2E_CHECK(Nrg1View::Parse(data.AsSpan(), 0u).Code() == ErrorCode::IncompatibleContent);
+            E2E_CHECK(Nrg1View::Parse({}).Code() == ErrorCode::IncompatibleContent);
+            E2E_CHECK(Nrg1View::Parse({data.Data(), 4u}).Code() == ErrorCode::IncompatibleContent);
+            E2E_CHECK(Nrg1View::Parse({data.Data(), data.Size() - 1u}).Code() == ErrorCode::IncompatibleContent);
+            E2E_CHECK(!bundle.Verify(entry.guid, {data.Data(), data.Size() - 1u}));
+            {
+                Array<uint8_t> badNrg(allocator);
+                E2E_CHECK(badNrg.Reserve(data.Size() + 1u));
+                for (size_t k = 0; k < data.Size(); ++k) {
+                    E2E_CHECK(badNrg.TryPushBack(data.Data()[k]));
+                }
+                // Oversized trailing byte
+                E2E_CHECK(badNrg.TryPushBack(0x00u));
+                E2E_CHECK(Nrg1View::Parse(badNrg.AsSpan()).Code() == ErrorCode::IncompatibleContent);
+                E2E_CHECK(!bundle.Verify(entry.guid, badNrg.AsSpan()));
+                badNrg.PopBack();
+                // Bad magic ("NRG2")
+                badNrg.Data()[3] = '2';
+                E2E_CHECK(Nrg1View::Parse(badNrg.AsSpan()).Code() == ErrorCode::IncompatibleContent);
+                badNrg.Data()[3] = '1';
+                // Zero width & zero height
+                const uint8_t savedW0 = badNrg.Data()[4];
+                const uint8_t savedW1 = badNrg.Data()[5];
+                badNrg.Data()[4] = 0u;
+                badNrg.Data()[5] = 0u;
+                E2E_CHECK(Nrg1View::Parse(badNrg.AsSpan()).Code() == ErrorCode::IncompatibleContent);
+                badNrg.Data()[4] = savedW0;
+                badNrg.Data()[5] = savedW1;
+                badNrg.Data()[6] = 0u;
+                badNrg.Data()[7] = 0u;
+                E2E_CHECK(Nrg1View::Parse(badNrg.AsSpan()).Code() == ErrorCode::IncompatibleContent);
+                // NBL1 envelope validation
+                const uint8_t validNbl1[] = {'N', 'B', 'L', '1', 0x11u, 0x22u};
+                const Bytes unwrapped = E2E_GET(UnwrapNbl1({validNbl1, sizeof(validNbl1)}));
+                E2E_CHECK(unwrapped.Size() == 2u && unwrapped[0] == 0x11u && unwrapped[1] == 0x22u);
+                const uint8_t emptyNbl1[] = {'N', 'B', 'L', '1'};
+                const uint8_t badNbl1[] = {'N', 'B', 'L', '0', 0x11u};
+                E2E_CHECK(!UnwrapNbl1({}));
+                E2E_CHECK(!UnwrapNbl1({emptyNbl1, sizeof(emptyNbl1)}));
+                E2E_CHECK(!UnwrapNbl1({badNbl1, sizeof(badNbl1)}));
+                corruptRejects += 13u;
+            }
             E2E_CHECK(outHeroTextureNrg1.Reserve(data.Size()));
             for (size_t k = 0; k < data.Size(); ++k) {
                 E2E_CHECK(outHeroTextureNrg1.TryPushBack(data.Data()[k]));
@@ -539,23 +692,108 @@ void VerifyGroup3CookedAssets(AllocatorContext allocator,
                       heroTile.uv.size.ApproxEquals({2.0f / 7.0f, 0.5f}));
             const Tile starTile = E2E_GET(atlas.Find(2));
             E2E_CHECK(starTile.x == 5 && starTile.y == 1 && !atlas.Find(99));
+            E2E_CHECK(!atlas.TileAt(atlas.Count()));
+            E2E_CHECK(!atlas.Page(atlas.PageCount()));
             // Verify premultiplied alpha pixel (200,100,50,128 -> 100,50,25,128)
             const uint8_t expectedPixel[4] = {100, 50, 25, 128};
             E2E_CHECK(memcmp(atlas.Pixels().Data() + 32, expectedPixel, 4) == 0);
-            // Negative: truncated NAT1 rejected
+            // Negative: truncated & corrupt NAT1/NAT2 rejected
             E2E_CHECK(!AtlasView::Parse({data.Data(), data.Size() - 1}));
+            {
+                Array<uint8_t> badNat(allocator);
+                E2E_CHECK(badNat.Reserve(data.Size() + 1u));
+                for (size_t k = 0; k < data.Size(); ++k) {
+                    E2E_CHECK(badNat.TryPushBack(data.Data()[k]));
+                }
+                // Trailing byte rejected
+                E2E_CHECK(badNat.TryPushBack(0u));
+                E2E_CHECK(!AtlasView::Parse(badNat.AsSpan()));
+                badNat.PopBack();
+                // Bad magic ("NAT0")
+                badNat.Data()[3] = '0';
+                E2E_CHECK(!AtlasView::Parse(badNat.AsSpan()));
+                badNat.Data()[3] = '1';
+                // Invalid premul flag (>1)
+                badNat.Data()[8] = 2u;
+                E2E_CHECK(!AtlasView::Parse(badNat.AsSpan()));
+                badNat.Data()[8] = data.Data()[8];
+                // Zero tile count
+                badNat.Data()[12] = 0u;
+                E2E_CHECK(!AtlasView::Parse(badNat.AsSpan()));
+                badNat.Data()[12] = data.Data()[12];
+                // Undersized width (<3)
+                badNat.Data()[4] = 2u;
+                E2E_CHECK(!AtlasView::Parse(badNat.AsSpan()));
+                badNat.Data()[4] = data.Data()[4];
+                // Out-of-bounds tile (tile 0 x = atlas width)
+                badNat.Data()[16 + 8] = 7u;
+                E2E_CHECK(!AtlasView::Parse(badNat.AsSpan()));
+                badNat.Data()[16 + 8] = data.Data()[16 + 8];
+                // Duplicate / non-monotonic tile GUID (tile 1 guid = tile 0 guid)
+                memcpy(badNat.Data() + 32, badNat.Data() + 16, 8u);
+                E2E_CHECK(!AtlasView::Parse(badNat.AsSpan()));
+                memcpy(badNat.Data() + 32, data.Data() + 32, 8u);
+                // Overlapping tiles violating 2px padding (tile 1 x = tile 0 x)
+                badNat.Data()[32 + 8] = badNat.Data()[16 + 8];
+                E2E_CHECK(!AtlasView::Parse(badNat.AsSpan()));
+                badNat.Data()[32 + 8] = data.Data()[32 + 8];
+
+                // Corrupt NAT2 headers (reserved != 0, bad flags, pageCount == 0, truncated page table)
+                uint8_t badNat2[24]{'N', 'A', 'T', '2', 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0};
+                E2E_CHECK(!AtlasView::Parse({badNat2, sizeof(badNat2)})); // reserved=1
+                badNat2[16] = 0u;
+                badNat2[4] = 4u;
+                E2E_CHECK(!AtlasView::Parse({badNat2, sizeof(badNat2)})); // invalid flags
+                badNat2[4] = 0u;
+                badNat2[8] = 0u;
+                E2E_CHECK(!AtlasView::Parse({badNat2, sizeof(badNat2)})); // pageCount=0
+                badNat2[8] = 1u;
+                E2E_CHECK(!AtlasView::Parse({badNat2, sizeof(badNat2)})); // truncated page/tile table
+                corruptRejects += 14u;
+            }
             sawAtlas = true;
         } else if (entry.guid == 6u) {
             // Real player.prefab (NPF1 rebased from base v1 -> v2)
             const PrefabView prefab = E2E_GET(PrefabView::Parse(data.AsSpan()));
             E2E_CHECK(prefab.Base() == 5 && prefab.Version() == 2 && prefab.Count() == 4);
             const Field speed = E2E_GET(prefab.Find(101));
-            E2E_CHECK(speed.overridden && E2E_GET(speed.Integer()) == 42 && !speed.Text());
+            E2E_CHECK(speed.overridden && E2E_GET(speed.Integer()) == 42 && !speed.Text() && !speed.Boolean() &&
+                      !speed.Number());
             const Field state = E2E_GET(prefab.Find(102));
-            E2E_CHECK(!state.overridden && E2E_GET(state.Text()) == "jump");
+            E2E_CHECK(!state.overridden && E2E_GET(state.Text()) == "jump" && !state.Integer() && !state.Boolean());
             E2E_CHECK(E2E_GET(E2E_GET(prefab.Find(103)).Number()) == 1.25);
             E2E_CHECK(E2E_GET(E2E_GET(prefab.Find(104)).Boolean()));
             E2E_CHECK(!prefab.Find(999) && !PrefabView::Parse({data.Data(), data.Size() - 1}));
+            {
+                Array<uint8_t> badNpf(allocator);
+                E2E_CHECK(badNpf.Reserve(data.Size() + 1u));
+                for (size_t k = 0; k < data.Size(); ++k) {
+                    E2E_CHECK(badNpf.TryPushBack(data.Data()[k]));
+                }
+                // Trailing byte rejected
+                E2E_CHECK(badNpf.TryPushBack(0u));
+                E2E_CHECK(!PrefabView::Parse(badNpf.AsSpan()));
+                badNpf.PopBack();
+                // Bad magic ("NPF0")
+                badNpf.Data()[3] = '0';
+                E2E_CHECK(!PrefabView::Parse(badNpf.AsSpan()));
+                badNpf.Data()[3] = '1';
+                // Truncated header
+                E2E_CHECK(!PrefabView::Parse({badNpf.Data(), 8u}));
+                // Inflated field count exceeding payload
+                badNpf.Data()[16] = 0xFFu;
+                E2E_CHECK(!PrefabView::Parse(badNpf.AsSpan()));
+                badNpf.Data()[16] = data.Data()[16];
+                // Corrupt field type tag on first field (offset 20 + 8 = 28)
+                if (badNpf.Size() > 28u) {
+                    badNpf.Data()[28] = 0u;
+                    E2E_CHECK(!PrefabView::Parse(badNpf.AsSpan()));
+                    badNpf.Data()[28] = 99u;
+                    E2E_CHECK(!PrefabView::Parse(badNpf.AsSpan()));
+                    badNpf.Data()[28] = data.Data()[28];
+                }
+                corruptRejects += 6u;
+            }
             sawPrefab = true;
         } else if (entry.guid == 8u) {
             // Real arena.scene JSON embedding sprite reflection and shader references
@@ -569,8 +807,9 @@ void VerifyGroup3CookedAssets(AllocatorContext allocator,
         }
     }
     E2E_CHECK(sawAtlas && sawPrefab && sawHeroTex && sawScene);
-    printf("G3_COOKED_ASSETS ok assets=%u tamper_rejects=%u atlas=7x4 prefab_v2=42\n", desc.cookedAssetCount,
-           tamperRejects);
+    FoldFp(uint64_t(corruptRejects) ^ (uint64_t(tamperRejects) << 16));
+    printf("G3_COOKED_ASSETS ok assets=%u tamper_rejects=%u corrupt_rejects=%u atlas=7x4 prefab_v2=42\n",
+           desc.cookedAssetCount, tamperRejects, corruptRejects);
 }
 
 // ---------------------------------------------------------------------------
@@ -631,17 +870,24 @@ struct RuntimeBinderCtx {
     Span<const uint8_t> shaderBlob{};
     bool failOnFinalize = false;
     asset::AssetKey textureKey{};
+    asset::AssetHandle<asset::Texture> capturedTextureHandle{};
     asset::LoadTicket capturedShaderTicket{};
+    asset::Subscription capturedShaderSub{};
+    asset::UploadTicket capturedUploadTicket{};
     asset::ReadLease capturedTextureLease{};
 
     template <class T>
     static Result<asset::ReadLease> LoadAndPublish(TestBundleMount& m,
                                                    const asset::BundleEntry& entry,
                                                    Span<const uint8_t> bytes,
-                                                   asset::LoadTicket* outTicket = nullptr) noexcept {
+                                                   asset::LoadTicket* outTicket = nullptr,
+                                                   asset::Subscription* outSub = nullptr) noexcept {
         auto req = E2E_GET(m.Assets().Load<T>(entry.key, MakeContentSpec(1, bytes)));
         if (outTicket) {
             *outTicket = req.subscription.ticket;
+        }
+        if (outSub) {
+            *outSub = req.subscription;
         }
         E2E_CHECK(m.Assets().Complete(req.subscription.ticket, bytes));
         E2E_CHECK(m.Assets().Publish(req.subscription.ticket));
@@ -662,6 +908,7 @@ struct RuntimeBinderCtx {
                 E2E_CHECK(m.Assets().Publish(pending.request.subscription.ticket));
                 auto acquired = E2E_GET(m.Assets().Acquire(pending.request.handle));
                 textureKey = entry.key;
+                capturedTextureHandle = pending.request.handle;
                 capturedTextureLease = acquired;
                 lease = Result<asset::ReadLease>::Success(std::move(acquired));
             } else if (entry.key.type == asset::AssetType::Scene) {
@@ -670,7 +917,7 @@ struct RuntimeBinderCtx {
             } else if (entry.key.type == asset::AssetType::Script) {
                 lease = LoadAndPublish<asset::Script>(m, entry, scriptDas);
             } else {
-                lease = LoadAndPublish<asset::Blob>(m, entry, shaderBlob, &capturedShaderTicket);
+                lease = LoadAndPublish<asset::Blob>(m, entry, shaderBlob, &capturedShaderTicket, &capturedShaderSub);
             }
             if (!lease) {
                 return lease.GetError();
@@ -684,6 +931,7 @@ struct RuntimeBinderCtx {
         if (!ticket) {
             return ticket.GetError();
         }
+        capturedUploadTicket = ticket.Value();
         device->CompleteAllSubmissions();
         return m.Hydrator().Finish(ticket.Value());
     }
@@ -751,11 +999,188 @@ void VerifyGroup5RuntimeMount(AllocatorContext allocator,
         const TextureVisual v1Vis = active->Hydrator().Visual(ctx.textureKey);
         E2E_CHECK(v1Vis.IsValid() && !v1Vis.isPlaceholder && v1Vis.width == 2u && v1Vis.height == 2u);
         const LoadTicket v1ShaderTicket = ctx.capturedShaderTicket;
+        const Subscription v1ShaderSub = ctx.capturedShaderSub;
+        const UploadTicket v1UploadTicket = ctx.capturedUploadTicket;
+        const AssetHandle<Texture> v1TextureHandle = ctx.capturedTextureHandle;
         const ReadLease v1PinnedLease = ctx.capturedTextureLease;
         E2E_CHECK(bool(v1PinnedLease) && v1PinnedLease.Bytes().Size() == heroNrg1.Size() &&
                   memcmp(v1PinnedLease.Bytes().Data(), heroNrg1.Data(), heroNrg1.Size()) == 0);
         const uint32_t liveTexAfterV1 = device->LiveTextureCount();
         E2E_CHECK(liveTexAfterV1 >= 1u);
+
+        // 5A. Stale & corrupt catalog Manifest::Parse rejection while v1 remains active & untouched
+        {
+            static constexpr const char* kBadFormatVer = R"json({
+"bundleFormatVersion":2,"engineAbiMajor":1,"engineAbiMinorMin":0,
+"scriptMode":"source","requiredFeatures":["scene"],"gameId":"e2e.bake.bad","logicalResolution":[640,480],"fixedTickHz":60,
+"entryScript":"res://scripts/main.das","initialScene":"res://scenes/arena.scene",
+"assets":[
+{"guid":"0x02","type":"Scene","path":"res://scenes/arena.scene","dependencies":["0x01"]},
+{"guid":"0x01","type":"Script","path":"res://scripts/main.das"}
+]})json";
+            static constexpr const char* kBadAbiMajor = R"json({
+"bundleFormatVersion":1,"engineAbiMajor":2,"engineAbiMinorMin":0,
+"scriptMode":"source","requiredFeatures":["scene"],"gameId":"e2e.bake.bad","logicalResolution":[640,480],"fixedTickHz":60,
+"entryScript":"res://scripts/main.das","initialScene":"res://scenes/arena.scene",
+"assets":[
+{"guid":"0x02","type":"Scene","path":"res://scenes/arena.scene","dependencies":["0x01"]},
+{"guid":"0x01","type":"Script","path":"res://scripts/main.das"}
+]})json";
+            static constexpr const char* kBadScriptMode = R"json({
+"bundleFormatVersion":1,"engineAbiMajor":1,"engineAbiMinorMin":0,
+"scriptMode":"bytecode","requiredFeatures":["scene"],"gameId":"e2e.bake.bad","logicalResolution":[640,480],"fixedTickHz":60,
+"entryScript":"res://scripts/main.das","initialScene":"res://scenes/arena.scene",
+"assets":[
+{"guid":"0x02","type":"Scene","path":"res://scenes/arena.scene","dependencies":["0x01"]},
+{"guid":"0x01","type":"Script","path":"res://scripts/main.das"}
+]})json";
+            static constexpr const char* kMissingDep = R"json({
+"bundleFormatVersion":1,"engineAbiMajor":1,"engineAbiMinorMin":0,
+"scriptMode":"source","requiredFeatures":["scene"],"gameId":"e2e.bake.bad","logicalResolution":[640,480],"fixedTickHz":60,
+"entryScript":"res://scripts/main.das","initialScene":"res://scenes/arena.scene",
+"assets":[
+{"guid":"0x02","type":"Scene","path":"res://scenes/arena.scene","dependencies":["0x01","0x99"]},
+{"guid":"0x01","type":"Script","path":"res://scripts/main.das"}
+]})json";
+            static constexpr const char* kCyclicDep = R"json({
+"bundleFormatVersion":1,"engineAbiMajor":1,"engineAbiMinorMin":0,
+"scriptMode":"source","requiredFeatures":["scene"],"gameId":"e2e.bake.bad","logicalResolution":[640,480],"fixedTickHz":60,
+"entryScript":"res://scripts/main.das","initialScene":"res://scenes/arena.scene",
+"assets":[
+{"guid":"0x02","type":"Scene","path":"res://scenes/arena.scene","dependencies":["0x01"]},
+{"guid":"0x01","type":"Script","path":"res://scripts/main.das","dependencies":["0x02"]}
+]})json";
+            static constexpr const char* kDupGuid = R"json({
+"bundleFormatVersion":1,"engineAbiMajor":1,"engineAbiMinorMin":0,
+"scriptMode":"source","requiredFeatures":["scene"],"gameId":"e2e.bake.bad","logicalResolution":[640,480],"fixedTickHz":60,
+"entryScript":"res://scripts/main.das","initialScene":"res://scenes/arena.scene",
+"assets":[
+{"guid":"0x02","type":"Scene","path":"res://scenes/arena.scene","dependencies":["0x01"]},
+{"guid":"0x01","type":"Script","path":"res://scripts/main.das"},
+{"guid":"0x01","type":"Blob","path":"res://shaders/extra.es"}
+]})json";
+            static constexpr const char* kDupPathCase = R"json({
+"bundleFormatVersion":1,"engineAbiMajor":1,"engineAbiMinorMin":0,
+"scriptMode":"source","requiredFeatures":["scene"],"gameId":"e2e.bake.bad","logicalResolution":[640,480],"fixedTickHz":60,
+"entryScript":"res://scripts/main.das","initialScene":"res://scenes/arena.scene",
+"assets":[
+{"guid":"0x02","type":"Scene","path":"res://scenes/arena.scene","dependencies":["0x01"]},
+{"guid":"0x01","type":"Script","path":"res://scripts/main.das"},
+{"guid":"0x05","type":"Blob","path":"res://scripts/Main.das"}
+]})json";
+            static constexpr const char* kPathTraversal = R"json({
+"bundleFormatVersion":1,"engineAbiMajor":1,"engineAbiMinorMin":0,
+"scriptMode":"source","requiredFeatures":["scene"],"gameId":"e2e.bake.bad","logicalResolution":[640,480],"fixedTickHz":60,
+"entryScript":"res://../escape.das","initialScene":"res://scenes/arena.scene",
+"assets":[
+{"guid":"0x02","type":"Scene","path":"res://scenes/arena.scene"},
+{"guid":"0x01","type":"Script","path":"res://../escape.das"}
+]})json";
+
+            E2E_CHECK(Manifest::Parse(allocator, kBadFormatVer).Code() == ErrorCode::VersionMismatch);
+            E2E_CHECK(Manifest::Parse(allocator, kBadAbiMajor).Code() == ErrorCode::VersionMismatch);
+            E2E_CHECK(Manifest::Parse(allocator, kBadScriptMode).Code() == ErrorCode::UnsupportedPlatform);
+
+            DependencyDiagnostic depDiag{};
+            E2E_CHECK(Manifest::Parse(allocator, kMissingDep, false, &depDiag).Code() == ErrorCode::MissingDependency);
+            E2E_CHECK(depDiag.ownerGuid == 0x02u && depDiag.missingGuid == 0x99u && depDiag.count == 2u);
+
+            depDiag = {};
+            E2E_CHECK(Manifest::Parse(allocator, kCyclicDep, false, &depDiag).Code() == ErrorCode::CyclicDependency);
+            E2E_CHECK(depDiag.count >= 3u && depDiag.chain[0] == depDiag.chain[depDiag.count - 1u]);
+
+            E2E_CHECK(Manifest::Parse(allocator, kDupGuid).Code() == ErrorCode::DuplicateKey);
+            E2E_CHECK(Manifest::Parse(allocator, kDupPathCase).Code() == ErrorCode::DuplicateKey);
+            E2E_CHECK(Manifest::Parse(allocator, kPathTraversal).Code() == ErrorCode::InvalidEncoding);
+
+            // Embedded NUL in manifest JSON rejected
+            const char nulJson[] = "{\"bundleFormatVersion\":1\0}";
+            E2E_CHECK(Manifest::Parse(allocator, StringView{nulJson, sizeof(nulJson) - 1u}).Code() ==
+                      ErrorCode::InvalidEncoding);
+
+            // Active v1 state and GPU texture count must be 100% untouched
+            E2E_CHECK(active->Registry().GameId() == "e2e.bake.v1");
+            E2E_CHECK(active->Hydrator().Visual(ctx.textureKey).texture == v1Vis.texture);
+            E2E_CHECK(active->Hydrator().Visual(ctx.textureKey).view == v1Vis.view);
+            E2E_CHECK(device->LiveTextureCount() == liveTexAfterV1);
+        }
+
+        // 5B. Failed candidate mount from corrupt cooked texture & mismatched shader blob -> rollback + 0 leaked GPU textures
+        {
+            Manifest m2Corrupt = E2E_GET(Manifest::Parse(allocator, kManifestV2));
+            Unique<TestBundleMount> candCorrupt =
+                MakeUnique<TestBundleMount>(allocator, allocator, Domain{1001u, nextEpoch++, 2u},
+                                            std::move(m2Corrupt), pipeline.sdfFragEsSha);
+            E2E_CHECK(bool(candCorrupt));
+            E2E_CHECK(candCorrupt->Hydrator().Rebuild(*device));
+
+            // Corrupt NRG1 magic payload must be rejected cleanly with PendingBytes == 0
+            Array<uint8_t> corruptTex(allocator);
+            E2E_CHECK(corruptTex.Reserve(heroNrg1.Size()));
+            for (size_t k = 0; k < heroNrg1.Size(); ++k) {
+                E2E_CHECK(corruptTex.TryPushBack(heroNrg1.Data()[k]));
+            }
+            corruptTex.Data()[3] = '2'; // "NRG2"
+            auto texReq = E2E_GET(candCorrupt->Hydrator().RequestTexture(ctx.textureKey, MakeContentSpec(1, corruptTex.AsSpan())));
+            E2E_CHECK(candCorrupt->Assets().Complete(texReq.request.subscription.ticket, corruptTex.AsSpan()).Code() ==
+                      ErrorCode::IncompatibleContent);
+            E2E_CHECK(candCorrupt->Assets().PendingBytes() == 0u);
+
+            // Mismatched shader blob (spriteShader supplied when v2 expects sdfFragEsSha) must be rejected
+            const BundleEntry* shaderEntry = candCorrupt->Registry().Find(4u);
+            E2E_CHECK(shaderEntry != nullptr);
+            auto blobReq = E2E_GET(candCorrupt->Assets().Load<Blob>(shaderEntry->key, MakeContentSpec(1, spriteShader)));
+            E2E_CHECK(candCorrupt->Assets().Complete(blobReq.subscription.ticket, spriteShader).Code() ==
+                      ErrorCode::IncompatibleContent);
+            E2E_CHECK(candCorrupt->Assets().PendingBytes() == 0u);
+            // Discard candCorrupt before commit
+        }
+        device->CompleteAllSubmissions();
+        E2E_CHECK(device->LiveTextureCount() == liveTexAfterV1);
+        E2E_CHECK(active->Registry().GameId() == "e2e.bake.v1");
+        E2E_CHECK(active->Hydrator().Visual(ctx.textureKey).texture == v1Vis.texture);
+
+        // 5C. Transactional live asset reload rollback & stale transaction rejection on active v1
+        {
+            Array<uint8_t> badReloadNrg(allocator);
+            E2E_CHECK(badReloadNrg.Reserve(heroNrg1.Size()));
+            for (size_t k = 0; k < heroNrg1.Size(); ++k) {
+                E2E_CHECK(badReloadNrg.TryPushBack(heroNrg1.Data()[k]));
+            }
+            badReloadNrg.Data()[0] = 'X';
+            E2E_CHECK(active->Assets().BeginAssetReload(v1TextureHandle, badReloadNrg.AsSpan()).Code() ==
+                      ErrorCode::IncompatibleContent);
+            E2E_CHECK(active->Assets().PendingBytes() == 0u);
+
+            Array<uint8_t> altHeroNrg(allocator);
+            E2E_CHECK(altHeroNrg.Reserve(heroNrg1.Size()));
+            for (size_t k = 0; k < heroNrg1.Size(); ++k) {
+                E2E_CHECK(altHeroNrg.TryPushBack(heroNrg1.Data()[k]));
+            }
+            altHeroNrg.Data()[8] ^= 0x3Cu; // valid 2x2 NRG1 with modified pixel
+
+            // Begin reload, then Rollback -> live version & bytes untouched, pending bytes == 0
+            const ReloadTransaction txRoll = E2E_GET(active->Assets().BeginAssetReload(v1TextureHandle, altHeroNrg.AsSpan()));
+            E2E_CHECK(txRoll.IsValid() && txRoll.baseVersion == 1u && txRoll.stagedVersion == 2u);
+            E2E_CHECK(active->Assets().RollbackAssetReload(txRoll));
+            E2E_CHECK(active->Assets().PendingBytes() == 0u);
+            // Replay of rolled-back transaction must be rejected as StaleLease
+            E2E_CHECK(active->Assets().CommitAssetReload(txRoll).Code() == ErrorCode::StaleLease);
+            E2E_CHECK(active->Assets().RollbackAssetReload(txRoll).Code() == ErrorCode::StaleLease);
+            const ReadLease postRollbackLease = E2E_GET(active->Assets().Acquire(v1TextureHandle));
+            E2E_CHECK(postRollbackLease.Ticket().version == 1u &&
+                      memcmp(postRollbackLease.Bytes().Data(), heroNrg1.Data(), heroNrg1.Size()) == 0);
+
+            // Begin reload and Commit -> bumps version to 2 while v1PinnedLease retains v1 bytes intact
+            const ReloadTransaction txCommit = E2E_GET(active->Assets().BeginAssetReload(v1TextureHandle, altHeroNrg.AsSpan()));
+            E2E_CHECK(E2E_GET(active->Assets().CommitAssetReload(txCommit)) == 2u);
+            E2E_CHECK(active->Assets().PendingBytes() == 0u);
+            const ReadLease v2ReloadLease = E2E_GET(active->Assets().Acquire(v1TextureHandle));
+            E2E_CHECK(v2ReloadLease.Ticket().version == 2u &&
+                      memcmp(v2ReloadLease.Bytes().Data(), altHeroNrg.Data(), altHeroNrg.Size()) == 0);
+            E2E_CHECK(memcmp(v1PinnedLease.Bytes().Data(), heroNrg1.Data(), heroNrg1.Size()) == 0);
+            FoldFp(Fnv1a64(v2ReloadLease.Bytes().Data(), v2ReloadLease.Bytes().Size()) ^ txCommit.stagedVersion);
+        }
 
         // Failed candidate mount (GPU submit error) -> Rollback keeps v1 completely untouched!
         ctx.shaderBlob = sdfShader;
@@ -763,12 +1188,14 @@ void VerifyGroup5RuntimeMount(AllocatorContext allocator,
         {
             Manifest m2Fail = E2E_GET(Manifest::Parse(allocator, kManifestV2));
             Unique<TestBundleMount> candFail =
-                MakeUnique<TestBundleMount>(allocator, allocator, Domain{1001u, nextEpoch++, 2u}, std::move(m2Fail),
+                MakeUnique<TestBundleMount>(allocator, allocator, Domain{1001u, nextEpoch++, 3u}, std::move(m2Fail),
                                             pipeline.sdfFragEsSha);
             E2E_CHECK(bool(candFail));
             E2E_CHECK(!ctx.BindAndFinalize(*candFail));
             // Rollback by discarding candidate before commit
         }
+        device->CompleteAllSubmissions();
+        E2E_CHECK(device->LiveTextureCount() == liveTexAfterV1);
         E2E_CHECK(active->Registry().GameId() == "e2e.bake.v1");
         E2E_CHECK(active->Hydrator().Visual(ctx.textureKey).texture == v1Vis.texture);
         E2E_CHECK(active->Hydrator().Visual(ctx.textureKey).view == v1Vis.view);
@@ -778,7 +1205,7 @@ void VerifyGroup5RuntimeMount(AllocatorContext allocator,
         {
             Manifest m2Ok = E2E_GET(Manifest::Parse(allocator, kManifestV2));
             Unique<TestBundleMount> candOk =
-                MakeUnique<TestBundleMount>(allocator, allocator, Domain{1001u, nextEpoch++, 3u}, std::move(m2Ok),
+                MakeUnique<TestBundleMount>(allocator, allocator, Domain{1001u, nextEpoch++, 4u}, std::move(m2Ok),
                                             pipeline.sdfFragEsSha);
             E2E_CHECK(bool(candOk));
             E2E_CHECK(ctx.BindAndFinalize(*candOk));
@@ -787,8 +1214,25 @@ void VerifyGroup5RuntimeMount(AllocatorContext allocator,
         E2E_CHECK(active->Registry().GameId() == "e2e.bake.v2");
         E2E_CHECK(active->Hydrator().DestroyErrorCount() == 0u);
 
-        // Stale v1 ticket delivered after v2 swap MUST be rejected (StaleLease)
+        // Stale v1 ticket/subscription/upload delivered after v2 swap MUST all be rejected (StaleLease)
         E2E_CHECK(active->Assets().Complete(v1ShaderTicket, spriteShader).Code() == ErrorCode::StaleLease);
+        E2E_CHECK(active->Assets().Publish(v1ShaderTicket).Code() == ErrorCode::StaleLease);
+        E2E_CHECK(active->Assets().Fail(v1ShaderTicket, ErrorCode::IOError).Code() == ErrorCode::StaleLease);
+        E2E_CHECK(active->Assets().Cancel(v1ShaderSub).Code() == ErrorCode::StaleLease);
+        E2E_CHECK(active->Hydrator().Finish(v1UploadTicket).Code() == ErrorCode::StaleLease);
+        UploadTicket wrongEpochUpload = ctx.capturedUploadTicket;
+        wrongEpochUpload.gpu.epoch += 77u;
+        E2E_CHECK(active->Hydrator().Finish(wrongEpochUpload).Code() == ErrorCode::StaleLease);
+
+        // Reader-lease retirement gate: canceled texture stays resident until reader lease releases
+        active->Hydrator().AcquireReaderLease();
+        E2E_CHECK(active->Hydrator().ActiveReaderLeaseCount() == 1u);
+        E2E_CHECK(active->Hydrator().Cancel(ctx.textureKey));
+        E2E_CHECK(active->Hydrator().PendingRetiredCount() >= 1u && active->Hydrator().PendingRetiredBytes() > 0u);
+        active->Hydrator().ReleaseReaderLease();
+        E2E_CHECK(active->Hydrator().ActiveReaderLeaseCount() == 0u);
+        E2E_CHECK(active->Hydrator().PendingRetiredCount() == 0u && active->Hydrator().PendingRetiredBytes() == 0u);
+        E2E_CHECK(active->Hydrator().DestroyErrorCount() == 0u);
 
         // Reclaim unused memory while v1PinnedLease still survives unmount!
         (void)active->Assets().Reclaim(UINT64_MAX);
@@ -800,7 +1244,66 @@ void VerifyGroup5RuntimeMount(AllocatorContext allocator,
     device->CompleteAllSubmissions();
     E2E_CHECK(device->LiveTextureCount() == 0 && device->LiveBufferCount() == 0 &&
               device->PendingDeferredCount() == 0);
-    printf("G5_RUNTIME_MOUNT ok v1_to_v2=1 rollback_preserved=1 stale_rejected=1 gpu_live=0\n");
+
+    // 5D. Multi-round isolated zero-leak mount -> rollback -> swap -> teardown verification
+    for (uint32_t round = 0u; round < 4u; ++round) {
+        HeapAllocator subHeap;
+        const AllocatorContext subAlloc = subHeap.Context();
+        {
+            rhi::DeviceDesc subDesc{};
+            subDesc.uploadRingBytes = 4096;
+            Unique<rhi::NullDevice> subDev = E2E_GET(rhi::NullDevice::Create(subAlloc, subDesc));
+            {
+                RuntimeBinderCtx subCtx{};
+                subCtx.device = subDev.Get();
+                subCtx.heroNrg1 = heroNrg1;
+                subCtx.sceneJson = sceneJson;
+                subCtx.scriptDas = scriptDas;
+                subCtx.shaderBlob = spriteShader;
+
+                Manifest m1 = E2E_GET(Manifest::Parse(subAlloc, kManifestV1));
+                Unique<TestBundleMount> act =
+                    MakeUnique<TestBundleMount>(subAlloc, subAlloc, Domain{2000u + round, 1u, 1u}, std::move(m1),
+                                                pipeline.spriteFragEsSha);
+                E2E_CHECK(bool(act));
+                E2E_CHECK(subCtx.BindAndFinalize(*act));
+
+                // Inject failed candidate rollback each round
+                subCtx.shaderBlob = sdfShader;
+                subCtx.failOnFinalize = true;
+                {
+                    Manifest mFail = E2E_GET(Manifest::Parse(subAlloc, kManifestV2));
+                    Unique<TestBundleMount> failCand =
+                        MakeUnique<TestBundleMount>(subAlloc, subAlloc, Domain{2000u + round, 2u, 2u}, std::move(mFail),
+                                                    pipeline.sdfFragEsSha);
+                    E2E_CHECK(bool(failCand));
+                    E2E_CHECK(!subCtx.BindAndFinalize(*failCand));
+                }
+                E2E_CHECK(act->Registry().GameId() == "e2e.bake.v1");
+
+                // Commit clean swap to v2 then tear down completely
+                subCtx.failOnFinalize = false;
+                Manifest m2 = E2E_GET(Manifest::Parse(subAlloc, kManifestV2));
+                Unique<TestBundleMount> okCand =
+                    MakeUnique<TestBundleMount>(subAlloc, subAlloc, Domain{2000u + round, 3u, 3u}, std::move(m2),
+                                                pipeline.sdfFragEsSha);
+                E2E_CHECK(bool(okCand));
+                E2E_CHECK(subCtx.BindAndFinalize(*okCand));
+                act = std::move(okCand);
+                E2E_CHECK(act->Registry().GameId() == "e2e.bake.v2");
+                E2E_CHECK(act->Assets().PendingBytes() == 0u);
+                E2E_CHECK(act->Hydrator().DestroyErrorCount() == 0u);
+            }
+            subDev->CompleteAllSubmissions();
+            E2E_CHECK(subDev->LiveTextureCount() == 0u && subDev->LiveBufferCount() == 0u &&
+                      subDev->PendingDeferredCount() == 0u);
+        }
+        E2E_CHECK(subHeap.ActiveCount() == 0u && subHeap.ActiveBytes() == 0u &&
+                  subHeap.InvalidDeallocationCount() == 0u && subHeap.CrossContextDeallocationCount() == 0u);
+        FoldFp(uint64_t(round + 1u) * UINT64_C(0x9E3779B97F4A7C15));
+    }
+
+    printf("G5_RUNTIME_MOUNT ok v1_to_v2=1 rollback_preserved=1 stale_rejected=1 zero_leak_cycles=4 gpu_live=0\n");
 }
 
 void RunAll(AllocatorContext allocator, const char* payloadDir) noexcept {

@@ -1,5 +1,6 @@
 #include "e2e_script_host.hpp"
 
+#include <limits.h>
 #include <new>
 #include <stdint.h>
 #include <string.h>
@@ -14,6 +15,81 @@ inline constexpr TypeGUID kHudControllerTypeGuid = UINT64_C(0x4E4F564100001001);
 inline constexpr TypeGUID kHudActionModeEnumGuid = UINT64_C(0x4E4F564100002001);
 inline constexpr reload::ModuleId kRootModuleId = 1u;
 inline constexpr reload::ModuleId kPeerModuleId = 2u;
+
+uint64_t NextNonZeroEpoch(uint64_t current) noexcept {
+    const uint64_t next = current + 1u;
+    return next == 0u ? 1u : next;
+}
+
+bool IsValidHudActionMode(int64_t rawMode) noexcept {
+    return rawMode == static_cast<int64_t>(HudActionMode::PanicProbe) ||
+           rawMode == static_cast<int64_t>(HudActionMode::Normal) ||
+           rawMode == static_cast<int64_t>(HudActionMode::Boost);
+}
+
+Result<int32_t> ComputeCheckedScriptArg(int64_t rawMode, int64_t deltaRaw) noexcept {
+    if (!IsValidHudActionMode(rawMode)) {
+        return Result<int32_t>::Failure(Error{ErrorCode::InvalidArgument, StringView("E2E.Reflect"),
+                                              StringView("invalid HudActionMode enum value"), 0});
+    }
+    if (deltaRaw < static_cast<int64_t>(INT32_MIN) || deltaRaw > static_cast<int64_t>(INT32_MAX)) {
+        return Result<int32_t>::Failure(Error{ErrorCode::Overflow, StringView("E2E.Reflect"),
+                                              StringView("action delta out of int32 range"), 0});
+    }
+    int32_t scriptArg = static_cast<int32_t>(deltaRaw);
+    if (rawMode == static_cast<int64_t>(HudActionMode::Boost)) {
+        if (deltaRaw < static_cast<int64_t>(INT32_MIN / 2) || deltaRaw > static_cast<int64_t>(INT32_MAX / 2)) {
+            return Result<int32_t>::Failure(Error{ErrorCode::Overflow, StringView("E2E.Reflect"),
+                                                  StringView("boosted action delta overflows int32"), 0});
+        }
+        scriptArg = static_cast<int32_t>(deltaRaw * 2);
+    } else if (rawMode == static_cast<int64_t>(HudActionMode::PanicProbe) && scriptArg >= 0) {
+        scriptArg = -1;
+    }
+    return Result<int32_t>::Success(scriptArg);
+}
+
+Result<void> ValidateScriptPathInput(StringView path, const char* emptyMessage) noexcept {
+    if (path.Data() == nullptr || path.IsEmpty()) {
+        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("E2E.Host"),
+                                           StringView(emptyMessage), 0});
+    }
+    if (path.Size() > kMaxScriptPathBytes) {
+        const uint32_t pos = path.Size() > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(path.Size());
+        return Result<void>::Failure(Error{ErrorCode::OutOfCapacity, StringView("E2E.Host"),
+                                           StringView("script path exceeds maximum byte limit"), pos});
+    }
+    if (path.ContainsEmbeddedNul() || !path.CheckUtf8().IsValid()) {
+        return Result<void>::Failure(Error{ErrorCode::InvalidEncoding, StringView("E2E.Host"),
+                                           StringView("script path contains NUL or invalid UTF-8"), 0});
+    }
+    for (size_t i = 0u; i < path.Size(); ++i) {
+        const uint8_t b = static_cast<uint8_t>(path[i]);
+        if (b < 0x20u || b == 0x7Fu) {
+            return Result<void>::Failure(Error{ErrorCode::InvalidEncoding, StringView("E2E.Host"),
+                                               StringView("script path contains control character"),
+                                               static_cast<uint32_t>(i)});
+        }
+    }
+    return Result<void>::Success();
+}
+
+Result<void> ValidateScriptSourceInput(StringView source, const char* emptyMessage) noexcept {
+    if (source.Data() == nullptr || source.IsEmpty()) {
+        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("E2E.Host"),
+                                           StringView(emptyMessage), 0});
+    }
+    if (source.Size() > kMaxScriptSourceBytes) {
+        const uint32_t pos = source.Size() > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(source.Size());
+        return Result<void>::Failure(Error{ErrorCode::OutOfCapacity, StringView("E2E.Host"),
+                                           StringView("script source exceeds maximum byte limit"), pos});
+    }
+    if (source.ContainsEmbeddedNul() || !source.CheckUtf8().IsValid()) {
+        return Result<void>::Failure(Error{ErrorCode::InvalidEncoding, StringView("E2E.Host"),
+                                           StringView("script source contains NUL or invalid UTF-8"), 0});
+    }
+    return Result<void>::Success();
+}
 
 uint64_t Fnv1a64Bytes(const void* data, size_t size, uint64_t seed = UINT64_C(0xCBF29CE484222325)) noexcept {
     uint64_t hash = seed;
@@ -51,13 +127,33 @@ struct HudDispatchBinding {
     reload::InstanceHandle hudActor{};
     reload::ReloadDiagnostic* diag = nullptr;
     uint32_t* signalEmitCount = nullptr;
+    uint64_t expectedHudVersion = 0u;
+    uint64_t expectedSubId = 0u;
+    Error ptrCallError{};
 };
+
+Result<void> ValidateDispatchBinding(const HudDispatchBinding* binding, bool requireDiag) noexcept {
+    if (binding == nullptr || binding->session == nullptr || !binding->hudActor.IsValid() ||
+        (requireDiag && binding->diag == nullptr)) {
+        return Result<void>::Failure(Error{ErrorCode::InvalidState, StringView("E2E.Reflect"),
+                                           StringView("invalid dispatch binding"), 0});
+    }
+    if (binding->expectedHudVersion != 0u &&
+        binding->session->ProgramVersion(kHudProgramId) != binding->expectedHudVersion) {
+        return Result<void>::Failure(Error{ErrorCode::StaleLease, StringView("E2E.Reflect"),
+                                           StringView("stale dispatch binding version"), 0});
+    }
+    if (binding->expectedSubId != 0u && !binding->session->IsCallbackActive(binding->expectedSubId)) {
+        return Result<void>::Failure(Error{ErrorCode::StaleLease, StringView("E2E.Reflect"),
+                                           StringView("stale dispatch callback subscription"), 0});
+    }
+    return Result<void>::Success();
+}
 
 Result<Variant> ReadStateFieldVariant(const void* instance, uint64_t fieldId, VariantType expectedType) noexcept {
     const auto* binding = static_cast<const HudDispatchBinding*>(instance);
-    if (binding == nullptr || binding->session == nullptr) {
-        return Result<Variant>::Failure(Error{ErrorCode::InvalidState, StringView("E2E.Reflect"),
-                                              StringView("null binding"), 0});
+    if (const Result<void> valid = ValidateDispatchBinding(binding, false); valid.IsErr()) {
+        return Result<Variant>::Failure(valid.GetError());
     }
     const reload::StateInstance* state = binding->session->InstanceState(binding->hudActor);
     if (state == nullptr) {
@@ -85,9 +181,8 @@ Result<Variant> GetShieldProp(const void* inst) noexcept { return ReadStateField
 
 Result<Variant> DispatchHudClickVariant(void* instance, Span<const Variant> args) noexcept {
     auto* binding = static_cast<HudDispatchBinding*>(instance);
-    if (binding == nullptr || binding->session == nullptr || binding->diag == nullptr) {
-        return Result<Variant>::Failure(Error{ErrorCode::InvalidState, StringView("E2E.Reflect"),
-                                              StringView("invalid dispatch binding"), 0});
+    if (const Result<void> valid = ValidateDispatchBinding(binding, true); valid.IsErr()) {
+        return Result<Variant>::Failure(valid.GetError());
     }
     if (args.Size() != 2u) {
         return Result<Variant>::Failure(Error{ErrorCode::InvalidArgument, StringView("E2E.Reflect"),
@@ -99,14 +194,12 @@ Result<Variant> DispatchHudClickVariant(void* instance, Span<const Variant> args
         return Result<Variant>::Failure(Error{ErrorCode::InvalidArgument, StringView("E2E.Reflect"),
                                               StringView("expected Int64 mode and delta"), 0});
     }
-    int32_t scriptArg = static_cast<int32_t>(deltaRaw);
-    if (modeRaw == static_cast<int64_t>(HudActionMode::Boost)) {
-        scriptArg *= 2;
-    } else if (modeRaw == static_cast<int64_t>(HudActionMode::PanicProbe) && scriptArg >= 0) {
-        scriptArg = -1;
+    const Result<int32_t> checkedArg = ComputeCheckedScriptArg(modeRaw, deltaRaw);
+    if (checkedArg.IsErr()) {
+        return Result<Variant>::Failure(checkedArg.GetError());
     }
     const Result<uint32_t> delivered =
-        binding->session->DispatchCallback(kHudClickEventId, scriptArg, binding->diag);
+        binding->session->DispatchCallback(kHudClickEventId, checkedArg.Value(), binding->diag);
     if (delivered.IsErr()) {
         return Result<Variant>::Failure(delivered.GetError());
     }
@@ -129,27 +222,50 @@ Result<Variant> DispatchHudClickVariant(void* instance, Span<const Variant> args
 
 void DispatchHudClickPtr(void* instance, const void* const* rawArgs, void* rawRet) noexcept {
     auto* binding = static_cast<HudDispatchBinding*>(instance);
-    if (binding == nullptr || binding->session == nullptr || binding->diag == nullptr || rawArgs == nullptr ||
-        rawRet == nullptr) {
+    if (rawRet != nullptr) {
+        *static_cast<int64_t*>(rawRet) = -1;
+    }
+    if (binding == nullptr) {
+        return;
+    }
+    binding->ptrCallError = Error{};
+    if (const Result<void> valid = ValidateDispatchBinding(binding, true); valid.IsErr()) {
+        binding->ptrCallError = valid.GetError();
+        return;
+    }
+    if (rawArgs == nullptr || rawArgs[0] == nullptr || rawArgs[1] == nullptr || rawRet == nullptr) {
+        binding->ptrCallError =
+            Error{ErrorCode::InvalidArgument, StringView("E2E.Reflect"), StringView("null ptrcall slot"), 0};
         return;
     }
     const int64_t modeRaw = *static_cast<const int64_t*>(rawArgs[0]);
     const int64_t deltaRaw = *static_cast<const int64_t*>(rawArgs[1]);
-    int32_t scriptArg = static_cast<int32_t>(deltaRaw);
-    if (modeRaw == static_cast<int64_t>(HudActionMode::Boost)) {
-        scriptArg *= 2;
+    const Result<int32_t> checkedArg = ComputeCheckedScriptArg(modeRaw, deltaRaw);
+    if (checkedArg.IsErr()) {
+        binding->ptrCallError = checkedArg.GetError();
+        return;
     }
     const Result<uint32_t> delivered =
-        binding->session->DispatchCallback(kHudClickEventId, scriptArg, binding->diag);
-    int64_t score = -1;
-    if (delivered.IsOk() && delivered.Value() == 1u) {
-        const reload::StateInstance* state = binding->session->InstanceState(binding->hudActor);
-        const Variant* scoreField = state != nullptr ? state->Find(kFieldScore) : nullptr;
-        if (scoreField != nullptr && scoreField->TryGetInt64(score)) {
-            if (binding->signalEmitCount != nullptr) {
-                ++(*binding->signalEmitCount);
-            }
-        }
+        binding->session->DispatchCallback(kHudClickEventId, checkedArg.Value(), binding->diag);
+    if (delivered.IsErr()) {
+        binding->ptrCallError = delivered.GetError();
+        return;
+    }
+    if (delivered.Value() != 1u) {
+        binding->ptrCallError = Error{ErrorCode::InvalidState, StringView("E2E.Reflect"),
+                                      StringView("unexpected callback delivery count"), delivered.Value()};
+        return;
+    }
+    const reload::StateInstance* state = binding->session->InstanceState(binding->hudActor);
+    const Variant* scoreField = state != nullptr ? state->Find(kFieldScore) : nullptr;
+    int64_t score = 0;
+    if (scoreField == nullptr || !scoreField->TryGetInt64(score)) {
+        binding->ptrCallError = Error{ErrorCode::InvalidState, StringView("E2E.Reflect"),
+                                      StringView("score field unreadable after dispatch"), 0};
+        return;
+    }
+    if (binding->signalEmitCount != nullptr) {
+        ++(*binding->signalEmitCount);
     }
     *static_cast<int64_t*>(rawRet) = score;
 }
@@ -191,48 +307,80 @@ struct ScriptReflectHostImpl {
     uint64_t schemaHash = 0;
     uint32_t schemaBytes = 0;
     uint32_t signalEmitCount = 0;
+    uint64_t bindGeneration = 1u;
 
     explicit ScriptReflectHostImpl(AllocatorContext alloc) noexcept
         : allocator(alloc), classDb(alloc), session(alloc), graph(alloc) {}
 };
 
+namespace {
+void DestroyHostImpl(AllocatorContext allocator, ScriptReflectHostImpl*& impl) noexcept {
+    if (impl != nullptr) {
+        impl->heldLease.End();
+        impl->session.CancelPrepared();
+        impl->~ScriptReflectHostImpl();
+        allocator.DeallocateRaw(impl, sizeof(ScriptReflectHostImpl), alignof(ScriptReflectHostImpl));
+        impl = nullptr;
+    }
+}
+} // namespace
+
 ScriptReflectHost::~ScriptReflectHost() { Shutdown(); }
 
 void ScriptReflectHost::Shutdown() noexcept {
     if (m_impl != nullptr) {
-        m_impl->heldLease.End();
-        m_impl->~ScriptReflectHostImpl();
-        m_allocator.DeallocateRaw(m_impl, sizeof(ScriptReflectHostImpl), alignof(ScriptReflectHostImpl));
-        m_impl = nullptr;
+        DestroyHostImpl(m_allocator, m_impl);
+        m_hostEpoch = NextNonZeroEpoch(m_hostEpoch);
     }
     m_allocator = AllocatorContext{};
 }
 
 Result<void> ScriptReflectHost::Initialize(AllocatorContext allocator, StringView v1Path, StringView v1Source,
                                            ReloadDiagSnapshot& outDiag) noexcept {
-    Shutdown();
     outDiag = ReloadDiagSnapshot{};
     if (!allocator.IsValid()) {
-        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("E2E.Host"),
-                                           StringView("invalid allocator"), 0});
+        const Error err{ErrorCode::InvalidArgument, StringView("E2E.Host"), StringView("invalid allocator"), 0};
+        CopyErrorToDiag(err, outDiag);
+        return Result<void>::Failure(err);
     }
+    if (const Result<void> pathOk = ValidateScriptPathInput(v1Path, "empty or null initial script path");
+        pathOk.IsErr()) {
+        CopyErrorToDiag(pathOk.GetError(), outDiag);
+        return pathOk;
+    }
+    if (const Result<void> srcOk = ValidateScriptSourceInput(v1Source, "empty or null initial script source");
+        srcOk.IsErr()) {
+        CopyErrorToDiag(srcOk.GetError(), outDiag);
+        return srcOk;
+    }
+
+    // Build into a fresh candidate so any failure preserves prior live state with 0 leaks.
     void* mem = allocator.AllocateRaw(sizeof(ScriptReflectHostImpl), alignof(ScriptReflectHostImpl));
     if (mem == nullptr) {
-        return Result<void>::Failure(Error{ErrorCode::OutOfMemory, StringView("E2E.Host"),
-                                           StringView("failed to allocate host impl"), 0});
+        const Error err{ErrorCode::OutOfMemory, StringView("E2E.Host"), StringView("failed to allocate host impl"), 0};
+        CopyErrorToDiag(err, outDiag);
+        return Result<void>::Failure(err);
     }
-    m_allocator = allocator;
-    m_impl = ::new (mem) ScriptReflectHostImpl(allocator);
+    ScriptReflectHostImpl* candidate = ::new (mem) ScriptReflectHostImpl(allocator);
+
+    auto failCandidate = [&](const Error& err) noexcept -> Result<void> {
+        CopyErrorToDiag(err, outDiag);
+        DestroyHostImpl(allocator, candidate);
+        return Result<void>::Failure(err);
+    };
+    auto failCandidateDiag = [&](const reload::ReloadDiagnostic& diag, const Error& err) noexcept -> Result<void> {
+        CopyDiag(diag, outDiag);
+        DestroyHostImpl(allocator, candidate);
+        return Result<void>::Failure(err);
+    };
 
     // 1. Register EnumInfo HudActionMode in ClassDB.
     {
         EnumInfo actionEnum{};
         actionEnum.enumGuid = kHudActionModeEnumGuid;
-        Result<StringName> enumName = m_impl->classDb.InternName(StringView("HudActionMode"));
+        Result<StringName> enumName = candidate->classDb.InternName(StringView("HudActionMode"));
         if (enumName.IsErr()) {
-            CopyErrorToDiag(enumName.GetError(), outDiag);
-            Shutdown();
-            return Result<void>::Failure(enumName.GetError());
+            return failCandidate(enumName.GetError());
         }
         actionEnum.name = enumName.Value();
         actionEnum.values = Array<EnumValueInfo>(allocator);
@@ -245,19 +393,16 @@ Result<void> ScriptReflectHost::Initialize(AllocatorContext allocator, StringVie
             {"Boost", static_cast<int64_t>(HudActionMode::Boost)},
         };
         for (size_t i = 0; i < sizeof(kEnumVals) / sizeof(kEnumVals[0]); ++i) {
-            Result<StringName> vn = m_impl->classDb.InternName(StringView(kEnumVals[i].label));
+            Result<StringName> vn = candidate->classDb.InternName(StringView(kEnumVals[i].label));
             if (vn.IsErr() || !actionEnum.values.Reserve(actionEnum.values.Size() + 1u) ||
                 !actionEnum.values.TryPushBack(EnumValueInfo{vn.Value(), kEnumVals[i].val})) {
-                Shutdown();
-                return Result<void>::Failure(Error{ErrorCode::OutOfMemory, StringView("E2E.Reflect"),
-                                                   StringView("enum value push failed"), 0});
+                return failCandidate(Error{ErrorCode::OutOfMemory, StringView("E2E.Reflect"),
+                                           StringView("enum value push failed"), 0});
             }
         }
-        const Result<void> regEnum = m_impl->classDb.RegisterEnum(actionEnum);
+        const Result<void> regEnum = candidate->classDb.RegisterEnum(actionEnum);
         if (regEnum.IsErr()) {
-            CopyErrorToDiag(regEnum.GetError(), outDiag);
-            Shutdown();
-            return regEnum;
+            return failCandidate(regEnum.GetError());
         }
     }
 
@@ -266,11 +411,9 @@ Result<void> ScriptReflectHost::Initialize(AllocatorContext allocator, StringVie
         TypeInfo hudType{};
         hudType.typeGuid = kHudControllerTypeGuid;
         hudType.schemaVersion = 1u;
-        Result<StringName> tn = m_impl->classDb.InternName(StringView("HudController"));
+        Result<StringName> tn = candidate->classDb.InternName(StringView("HudController"));
         if (tn.IsErr()) {
-            CopyErrorToDiag(tn.GetError(), outDiag);
-            Shutdown();
-            return Result<void>::Failure(tn.GetError());
+            return failCandidate(tn.GetError());
         }
         hudType.name = tn.Value();
         hudType.size = 64u;
@@ -280,39 +423,37 @@ Result<void> ScriptReflectHost::Initialize(AllocatorContext allocator, StringVie
         hudType.methods = Array<MethodInfo>(allocator);
         hudType.signals = Array<SignalInfo>(allocator);
 
-        if (PushProperty(allocator, m_impl->classDb, hudType.properties, kFieldScore, "score", VariantType::Int64,
+        if (PushProperty(allocator, candidate->classDb, hudType.properties, kFieldScore, "score", VariantType::Int64,
                          Variant::FromInt64(0), &GetScoreProp)
                 .IsErr() ||
-            PushProperty(allocator, m_impl->classDb, hudType.properties, kFieldHp, "hp", VariantType::Int64,
+            PushProperty(allocator, candidate->classDb, hudType.properties, kFieldHp, "hp", VariantType::Int64,
                          Variant::FromInt64(100), &GetHpProp)
                 .IsErr() ||
-            PushProperty(allocator, m_impl->classDb, hudType.properties, kFieldAlive, "alive", VariantType::Bool,
+            PushProperty(allocator, candidate->classDb, hudType.properties, kFieldAlive, "alive", VariantType::Bool,
                          Variant::FromBool(true), &GetAliveProp)
                 .IsErr() ||
-            PushProperty(allocator, m_impl->classDb, hudType.properties, kFieldBonus, "bonus", VariantType::Int64,
+            PushProperty(allocator, candidate->classDb, hudType.properties, kFieldBonus, "bonus", VariantType::Int64,
                          Variant::FromInt64(5), &GetBonusProp)
                 .IsErr() ||
-            PushProperty(allocator, m_impl->classDb, hudType.properties, kFieldCombo, "combo", VariantType::Int64,
+            PushProperty(allocator, candidate->classDb, hudType.properties, kFieldCombo, "combo", VariantType::Int64,
                          Variant::FromInt64(2), &GetComboProp)
                 .IsErr() ||
-            PushProperty(allocator, m_impl->classDb, hudType.properties, kFieldShield, "shield", VariantType::Bool,
+            PushProperty(allocator, candidate->classDb, hudType.properties, kFieldShield, "shield", VariantType::Bool,
                          Variant::FromBool(true), &GetShieldProp)
                 .IsErr()) {
-            Shutdown();
-            return Result<void>::Failure(Error{ErrorCode::OutOfMemory, StringView("E2E.Reflect"),
-                                               StringView("failed to populate HudController properties"), 0});
+            return failCandidate(Error{ErrorCode::OutOfMemory, StringView("E2E.Reflect"),
+                                       StringView("failed to populate HudController properties"), 0});
         }
 
         MethodInfo dispatchMethod{};
-        Result<StringName> mn = m_impl->classDb.InternName(StringView("DispatchHudClick"));
-        Result<StringName> p0n = m_impl->classDb.InternName(StringView("actionMode"));
-        Result<StringName> p1n = m_impl->classDb.InternName(StringView("delta"));
+        Result<StringName> mn = candidate->classDb.InternName(StringView("DispatchHudClick"));
+        Result<StringName> p0n = candidate->classDb.InternName(StringView("actionMode"));
+        Result<StringName> p1n = candidate->classDb.InternName(StringView("delta"));
         if (mn.IsErr() || p0n.IsErr() || p1n.IsErr()) {
-            Shutdown();
-            return Result<void>::Failure(Error{ErrorCode::OutOfMemory, StringView("E2E.Reflect"),
-                                               StringView("intern method names failed"), 0});
+            return failCandidate(Error{ErrorCode::OutOfMemory, StringView("E2E.Reflect"),
+                                       StringView("intern method names failed"), 0});
         }
-        m_impl->dispatchMethodName = mn.Value();
+        candidate->dispatchMethodName = mn.Value();
         dispatchMethod.name = mn.Value();
         dispatchMethod.returnType = VariantType::Int64;
         dispatchMethod.hasSideEffects = true;
@@ -334,19 +475,17 @@ Result<void> ScriptReflectHost::Initialize(AllocatorContext allocator, StringVie
         if (!dispatchMethod.parameters.Reserve(2u) || !dispatchMethod.parameters.TryPushBack(pMode) ||
             !dispatchMethod.parameters.TryPushBack(pDelta) || !hudType.methods.Reserve(1u) ||
             !hudType.methods.TryPushBack(static_cast<MethodInfo&&>(dispatchMethod))) {
-            Shutdown();
-            return Result<void>::Failure(Error{ErrorCode::OutOfMemory, StringView("E2E.Reflect"),
-                                               StringView("method registration failed"), 0});
+            return failCandidate(Error{ErrorCode::OutOfMemory, StringView("E2E.Reflect"),
+                                       StringView("method registration failed"), 0});
         }
 
         SignalInfo sig{};
-        Result<StringName> sn = m_impl->classDb.InternName(StringView("OnHudUpdated"));
-        Result<StringName> sp0 = m_impl->classDb.InternName(StringView("score"));
-        Result<StringName> sp1 = m_impl->classDb.InternName(StringView("hp"));
+        Result<StringName> sn = candidate->classDb.InternName(StringView("OnHudUpdated"));
+        Result<StringName> sp0 = candidate->classDb.InternName(StringView("score"));
+        Result<StringName> sp1 = candidate->classDb.InternName(StringView("hp"));
         if (sn.IsErr() || sp0.IsErr() || sp1.IsErr()) {
-            Shutdown();
-            return Result<void>::Failure(Error{ErrorCode::OutOfMemory, StringView("E2E.Reflect"),
-                                               StringView("signal intern failed"), 0});
+            return failCandidate(Error{ErrorCode::OutOfMemory, StringView("E2E.Reflect"),
+                                       StringView("signal intern failed"), 0});
         }
         sig.name = sn.Value();
         sig.payloadFields = Array<ParameterInfo>(allocator);
@@ -359,43 +498,34 @@ Result<void> ScriptReflectHost::Initialize(AllocatorContext allocator, StringVie
         if (!sig.payloadFields.Reserve(2u) || !sig.payloadFields.TryPushBack(sf0) ||
             !sig.payloadFields.TryPushBack(sf1) || !hudType.signals.Reserve(1u) ||
             !hudType.signals.TryPushBack(static_cast<SignalInfo&&>(sig))) {
-            Shutdown();
-            return Result<void>::Failure(Error{ErrorCode::OutOfMemory, StringView("E2E.Reflect"),
-                                               StringView("signal push failed"), 0});
+            return failCandidate(Error{ErrorCode::OutOfMemory, StringView("E2E.Reflect"),
+                                       StringView("signal push failed"), 0});
         }
 
-        Result<TypeID> regType = m_impl->classDb.RegisterType(hudType);
+        Result<TypeID> regType = candidate->classDb.RegisterType(hudType);
         if (regType.IsErr()) {
-            CopyErrorToDiag(regType.GetError(), outDiag);
-            Shutdown();
-            return Result<void>::Failure(regType.GetError());
+            return failCandidate(regType.GetError());
         }
-        m_impl->hudTypeId = regType.Value();
-        const Result<void> frozen = m_impl->classDb.Freeze();
+        candidate->hudTypeId = regType.Value();
+        const Result<void> frozen = candidate->classDb.Freeze();
         if (frozen.IsErr()) {
-            CopyErrorToDiag(frozen.GetError(), outDiag);
-            Shutdown();
-            return frozen;
+            return failCandidate(frozen.GetError());
         }
         const VariantType argTypes[] = {VariantType::Int64, VariantType::Int64};
-        Result<MethodID> mid = m_impl->classDb.ResolveMethod(
-            m_impl->hudTypeId, m_impl->dispatchMethodName, Span<const VariantType>(argTypes, 2u));
+        Result<MethodID> mid = candidate->classDb.ResolveMethod(
+            candidate->hudTypeId, candidate->dispatchMethodName, Span<const VariantType>(argTypes, 2u));
         if (mid.IsErr()) {
-            CopyErrorToDiag(mid.GetError(), outDiag);
-            Shutdown();
-            return Result<void>::Failure(mid.GetError());
+            return failCandidate(mid.GetError());
         }
-        m_impl->dispatchMethodId = mid.Value();
+        candidate->dispatchMethodId = mid.Value();
 
-        Result<String> schemaJson = m_impl->classDb.ExportApiSchemaJson();
+        Result<String> schemaJson = candidate->classDb.ExportApiSchemaJson();
         if (schemaJson.IsErr()) {
-            CopyErrorToDiag(schemaJson.GetError(), outDiag);
-            Shutdown();
-            return Result<void>::Failure(schemaJson.GetError());
+            return failCandidate(schemaJson.GetError());
         }
         const StringView sv = schemaJson.Value().View();
-        m_impl->schemaBytes = static_cast<uint32_t>(sv.Size());
-        m_impl->schemaHash = Fnv1a64Bytes(sv.Data(), sv.Size());
+        candidate->schemaBytes = static_cast<uint32_t>(sv.Size());
+        candidate->schemaHash = Fnv1a64Bytes(sv.Data(), sv.Size());
     }
 
     // 3. Register real daScript v1 programs in ReloadSession & build DependencyGraph.
@@ -404,56 +534,51 @@ Result<void> ScriptReflectHost::Initialize(AllocatorContext allocator, StringVie
         {kHudProgramId, kHudControllerTypeGuid, v1Path, v1Source},
         {kPeerProgramId, kHudControllerTypeGuid + 1ull, v1Path, v1Source},
     };
-    reload::DaScriptReloadFactory factory(allocator, m_impl->session, Span<const reload::DaScriptSource>(initial, 2u));
+    reload::DaScriptReloadFactory factory(allocator, candidate->session,
+                                          Span<const reload::DaScriptSource>(initial, 2u));
     if (const Result<void> r = factory.Register(kHudProgramId, diag); r.IsErr()) {
-        CopyDiag(diag, outDiag);
-        Shutdown();
-        return r;
+        return failCandidateDiag(diag, r.GetError());
     }
     if (const Result<void> r = factory.Register(kPeerProgramId, diag); r.IsErr()) {
-        CopyDiag(diag, outDiag);
-        Shutdown();
-        return r;
+        return failCandidateDiag(diag, r.GetError());
     }
 
-    Result<reload::InstanceHandle> hudInst = m_impl->session.CreateInstance(kHudProgramId, &diag);
+    Result<reload::InstanceHandle> hudInst = candidate->session.CreateInstance(kHudProgramId, &diag);
     if (hudInst.IsErr()) {
-        CopyDiag(diag, outDiag);
-        Shutdown();
-        return Result<void>::Failure(hudInst.GetError());
+        return failCandidateDiag(diag, hudInst.GetError());
     }
-    Result<reload::InstanceHandle> peerInst = m_impl->session.CreateInstance(kPeerProgramId, &diag);
+    Result<reload::InstanceHandle> peerInst = candidate->session.CreateInstance(kPeerProgramId, &diag);
     if (peerInst.IsErr()) {
-        CopyDiag(diag, outDiag);
-        Shutdown();
-        return Result<void>::Failure(peerInst.GetError());
+        return failCandidateDiag(diag, peerInst.GetError());
     }
-    m_impl->hudActor = hudInst.Value();
-    m_impl->peerActor = peerInst.Value();
+    candidate->hudActor = hudInst.Value();
+    candidate->peerActor = peerInst.Value();
 
     Result<uint64_t> sub =
-        m_impl->session.ConnectCallback(kHudClickEventId, m_impl->hudActor, reload::kDaScriptClick, &diag);
+        candidate->session.ConnectCallback(kHudClickEventId, candidate->hudActor, reload::kDaScriptClick, &diag);
     if (sub.IsErr()) {
-        CopyDiag(diag, outDiag);
-        Shutdown();
-        return Result<void>::Failure(sub.GetError());
+        return failCandidateDiag(diag, sub.GetError());
     }
 
-    if (const Result<void> g1 =
-            m_impl->graph.AddModule(kRootModuleId, kHudProgramId, StringView("res://hud.das"), {}, {}, {}, &diag);
+    if (const Result<void> g1 = candidate->graph.AddModule(kRootModuleId, kHudProgramId, StringView("res://hud.das"),
+                                                           {}, {}, {}, &diag);
         g1.IsErr()) {
-        CopyDiag(diag, outDiag);
-        Shutdown();
-        return g1;
+        return failCandidateDiag(diag, g1.GetError());
     }
     const reload::ModuleId depRoot = kRootModuleId;
-    if (const Result<void> g2 = m_impl->graph.AddModule(kPeerModuleId, kPeerProgramId, StringView("res://peer.das"),
-                                                        Span<const reload::ModuleId>(&depRoot, 1u), {}, {}, &diag);
+    if (const Result<void> g2 = candidate->graph.AddModule(kPeerModuleId, kPeerProgramId, StringView("res://peer.das"),
+                                                           Span<const reload::ModuleId>(&depRoot, 1u), {}, {}, &diag);
         g2.IsErr()) {
-        CopyDiag(diag, outDiag);
-        Shutdown();
-        return g2;
+        return failCandidateDiag(diag, g2.GetError());
     }
+
+    // Atomic commit of candidate host: tear down any prior impl and advance host epoch.
+    if (m_impl != nullptr) {
+        DestroyHostImpl(m_allocator, m_impl);
+    }
+    m_allocator = allocator;
+    m_impl = candidate;
+    m_hostEpoch = NextNonZeroEpoch(m_hostEpoch);
     return Result<void>::Success();
 }
 
@@ -558,17 +683,28 @@ Result<int64_t> ScriptReflectHost::DispatchActionViaReflection(int64_t rawAction
                                                                ReloadDiagSnapshot& outDiag) noexcept {
     outDiag = ReloadDiagSnapshot{};
     if (m_impl == nullptr) {
-        return Result<int64_t>::Failure(Error{ErrorCode::InvalidState, StringView("E2E.Host"),
-                                              StringView("host not initialized"), 0});
+        const Error err{ErrorCode::InvalidState, StringView("E2E.Host"), StringView("host not initialized"), 0};
+        CopyErrorToDiag(err, outDiag);
+        return Result<int64_t>::Failure(err);
     }
     reload::ReloadDiagnostic diag{};
-    HudDispatchBinding binding{&m_impl->session, m_impl->hudActor, &diag, &m_impl->signalEmitCount};
+    const uint64_t activeVer = m_impl->session.ProgramVersion(kHudProgramId);
+    const uint64_t activeSub =
+        m_impl->session.ActiveCallbackId(kHudClickEventId, m_impl->hudActor, reload::kDaScriptClick.method);
+    HudDispatchBinding binding{&m_impl->session, m_impl->hudActor, &diag, &m_impl->signalEmitCount, activeVer,
+                               activeSub, Error{}};
 
     if (usePtrCall) {
+        const Result<int32_t> checkedArg = ComputeCheckedScriptArg(rawActionMode, delta);
+        if (checkedArg.IsErr()) {
+            CopyErrorToDiag(checkedArg.GetError(), outDiag);
+            return Result<int64_t>::Failure(checkedArg.GetError());
+        }
         const MethodInfo* method = m_impl->classDb.FindMethod(m_impl->hudTypeId, m_impl->dispatchMethodId);
         if (method == nullptr) {
-            return Result<int64_t>::Failure(Error{ErrorCode::NotFound, StringView("E2E.Reflect"),
-                                                  StringView("missing dispatch method"), 0});
+            const Error err{ErrorCode::NotFound, StringView("E2E.Reflect"), StringView("missing dispatch method"), 0};
+            CopyErrorToDiag(err, outDiag);
+            return Result<int64_t>::Failure(err);
         }
         int64_t outScore = -1;
         const PtrArgSlot slots[2] = {
@@ -584,6 +720,10 @@ Result<int64_t> ScriptReflectHost::DispatchActionViaReflection(int64_t rawAction
         if (diag.error.code != ErrorCode::Ok) {
             CopyDiag(diag, outDiag);
             return Result<int64_t>::Failure(diag.error);
+        }
+        if (binding.ptrCallError.code != ErrorCode::Ok) {
+            CopyErrorToDiag(binding.ptrCallError, outDiag);
+            return Result<int64_t>::Failure(binding.ptrCallError);
         }
         return Result<int64_t>::Success(outScore);
     }
@@ -601,8 +741,9 @@ Result<int64_t> ScriptReflectHost::DispatchActionViaReflection(int64_t rawAction
     }
     int64_t score = 0;
     if (!res.Value().TryGetInt64(score)) {
-        return Result<int64_t>::Failure(Error{ErrorCode::IncompatibleContent, StringView("E2E.Reflect"),
-                                              StringView("non-int64 return"), 0});
+        const Error err{ErrorCode::IncompatibleContent, StringView("E2E.Reflect"), StringView("non-int64 return"), 0};
+        CopyErrorToDiag(err, outDiag);
+        return Result<int64_t>::Failure(err);
     }
     return Result<int64_t>::Success(score);
 }
@@ -610,8 +751,9 @@ Result<int64_t> ScriptReflectHost::DispatchActionViaReflection(int64_t rawAction
 Result<int32_t> ScriptReflectHost::CallPeerDirect(int32_t delta, ReloadDiagSnapshot& outDiag) noexcept {
     outDiag = ReloadDiagSnapshot{};
     if (m_impl == nullptr) {
-        return Result<int32_t>::Failure(Error{ErrorCode::InvalidState, StringView("E2E.Host"),
-                                              StringView("host not initialized"), 0});
+        const Error err{ErrorCode::InvalidState, StringView("E2E.Host"), StringView("host not initialized"), 0};
+        CopyErrorToDiag(err, outDiag);
+        return Result<int32_t>::Failure(err);
     }
     reload::ReloadDiagnostic diag{};
     Result<int32_t> res = m_impl->session.Call(m_impl->peerActor, reload::kDaScriptClick, delta, &diag);
@@ -625,9 +767,28 @@ Result<void> ScriptReflectHost::PrepareClosure(StringView hudPath, StringView hu
                                                StringView peerSource, ReloadDiagSnapshot& outDiag) noexcept {
     outDiag = ReloadDiagSnapshot{};
     if (m_impl == nullptr) {
-        return Result<void>::Failure(Error{ErrorCode::InvalidState, StringView("E2E.Host"),
-                                           StringView("host not initialized"), 0});
+        const Error err{ErrorCode::InvalidState, StringView("E2E.Host"), StringView("host not initialized"), 0};
+        CopyErrorToDiag(err, outDiag);
+        return Result<void>::Failure(err);
     }
+    if (const Result<void> r = ValidateScriptPathInput(hudPath, "empty or null hud script path"); r.IsErr()) {
+        CopyErrorToDiag(r.GetError(), outDiag);
+        return r;
+    }
+    if (const Result<void> r = ValidateScriptSourceInput(hudSource, "empty or null hud script source"); r.IsErr()) {
+        CopyErrorToDiag(r.GetError(), outDiag);
+        return r;
+    }
+    if (const Result<void> r = ValidateScriptPathInput(peerPath, "empty or null peer script path"); r.IsErr()) {
+        CopyErrorToDiag(r.GetError(), outDiag);
+        return r;
+    }
+    if (const Result<void> r = ValidateScriptSourceInput(peerSource, "empty or null peer script source"); r.IsErr()) {
+        CopyErrorToDiag(r.GetError(), outDiag);
+        return r;
+    }
+
+    const bool hadPreparedBefore = m_impl->session.HasPrepared();
     reload::ReloadDiagnostic diag{};
     const reload::DaScriptSource batch[] = {
         {kHudProgramId, kHudControllerTypeGuid, hudPath, hudSource},
@@ -640,6 +801,9 @@ Result<void> ScriptReflectHost::PrepareClosure(StringView hudPath, StringView hu
         m_impl->session.PrepareFromClosure(m_impl->graph, Span<const reload::ModuleId>(&root, 1u), factory.Factory(),
                                            &diag);
     if (res.IsErr()) {
+        if (!hadPreparedBefore && m_impl->session.HasPrepared()) {
+            m_impl->session.CancelPrepared();
+        }
         CopyDiag(diag, outDiag);
     }
     return res;
@@ -648,13 +812,16 @@ Result<void> ScriptReflectHost::PrepareClosure(StringView hudPath, StringView hu
 Result<void> ScriptReflectHost::CommitPrepared(uint64_t nextTick, ReloadDiagSnapshot& outDiag) noexcept {
     outDiag = ReloadDiagSnapshot{};
     if (m_impl == nullptr) {
-        return Result<void>::Failure(Error{ErrorCode::InvalidState, StringView("E2E.Host"),
-                                           StringView("host not initialized"), 0});
+        const Error err{ErrorCode::InvalidState, StringView("E2E.Host"), StringView("host not initialized"), 0};
+        CopyErrorToDiag(err, outDiag);
+        return Result<void>::Failure(err);
     }
     reload::ReloadDiagnostic diag{};
     const Result<void> res = m_impl->session.CommitPrepared(nextTick, &diag);
     if (res.IsErr()) {
         CopyDiag(diag, outDiag);
+    } else {
+        m_impl->bindGeneration = NextNonZeroEpoch(m_impl->bindGeneration);
     }
     return res;
 }
@@ -751,6 +918,91 @@ uint64_t ScriptReflectHost::ActiveSchemaAddressTag() const noexcept {
     }
     const reload::StateSchema* schema = m_impl->session.ActiveSchema(kHudProgramId);
     return reinterpret_cast<uintptr_t>(schema);
+}
+
+Result<UiBindHandle> ScriptReflectHost::AcquireUiBindHandle() const noexcept {
+    if (m_impl == nullptr || m_hostEpoch == 0u) {
+        return Result<UiBindHandle>::Failure(Error{ErrorCode::InvalidState, StringView("E2E.Host"),
+                                                   StringView("host not initialized"), 0});
+    }
+    const uint64_t hudVer = m_impl->session.ProgramVersion(kHudProgramId);
+    const uint64_t activeSub =
+        m_impl->session.ActiveCallbackId(kHudClickEventId, m_impl->hudActor, reload::kDaScriptClick.method);
+    if (hudVer == 0u || activeSub == 0u || !m_impl->session.IsCallbackActive(activeSub)) {
+        return Result<UiBindHandle>::Failure(Error{ErrorCode::InvalidState, StringView("E2E.Host"),
+                                                   StringView("active ui callback unavailable"), 0});
+    }
+    UiBindHandle handle{};
+    handle.hostEpoch = m_hostEpoch;
+    handle.bindGeneration = m_impl->bindGeneration;
+    handle.hudVersion = hudVer;
+    handle.subscriptionId = activeSub;
+    return Result<UiBindHandle>::Success(handle);
+}
+
+bool ScriptReflectHost::IsUiBindHandleValid(UiBindHandle handle) const noexcept {
+    if (!handle.IsValid() || m_impl == nullptr || m_hostEpoch == 0u) {
+        return false;
+    }
+    if (handle.hostEpoch != m_hostEpoch || handle.bindGeneration != m_impl->bindGeneration) {
+        return false;
+    }
+    if (m_impl->session.ProgramVersion(kHudProgramId) != handle.hudVersion) {
+        return false;
+    }
+    const uint64_t activeSub =
+        m_impl->session.ActiveCallbackId(kHudClickEventId, m_impl->hudActor, reload::kDaScriptClick.method);
+    return activeSub != 0u && activeSub == handle.subscriptionId &&
+           m_impl->session.IsCallbackActive(handle.subscriptionId);
+}
+
+Result<void> ScriptReflectHost::ValidateUiBindHandle(UiBindHandle handle,
+                                                     ReloadDiagSnapshot& outDiag) const noexcept {
+    outDiag = ReloadDiagSnapshot{};
+    if (!handle.IsValid()) {
+        const Error err{ErrorCode::InvalidArgument, StringView("E2E.Host"), StringView("invalid ui bind handle"), 0};
+        CopyErrorToDiag(err, outDiag);
+        return Result<void>::Failure(err);
+    }
+    if (m_impl == nullptr || m_hostEpoch == 0u) {
+        const Error err{ErrorCode::StaleLease, StringView("E2E.Host"),
+                        StringView("ui bind handle expired after host shutdown"), 0};
+        CopyErrorToDiag(err, outDiag);
+        return Result<void>::Failure(err);
+    }
+    if (!IsUiBindHandleValid(handle)) {
+        const Error err{ErrorCode::StaleLease, StringView("E2E.Host"),
+                        StringView("stale ui bind handle rejected"), 0};
+        CopyErrorToDiag(err, outDiag);
+        return Result<void>::Failure(err);
+    }
+    return Result<void>::Success();
+}
+
+void ScriptReflectHost::RevokeUiBindings() noexcept {
+    if (m_impl != nullptr) {
+        m_impl->bindGeneration = NextNonZeroEpoch(m_impl->bindGeneration);
+    }
+}
+
+Result<HudScriptSnapshot> ScriptReflectHost::ReadHudStateWithBind(UiBindHandle handle,
+                                                                  ReloadDiagSnapshot& outDiag) const noexcept {
+    if (const Result<void> valid = ValidateUiBindHandle(handle, outDiag); valid.IsErr()) {
+        return Result<HudScriptSnapshot>::Failure(valid.GetError());
+    }
+    Result<HudScriptSnapshot> snap = ReadHudState();
+    if (snap.IsErr()) {
+        CopyErrorToDiag(snap.GetError(), outDiag);
+    }
+    return snap;
+}
+
+Result<int64_t> ScriptReflectHost::DispatchActionWithBind(UiBindHandle handle, int64_t rawActionMode, int64_t delta,
+                                                          bool usePtrCall, ReloadDiagSnapshot& outDiag) noexcept {
+    if (const Result<void> valid = ValidateUiBindHandle(handle, outDiag); valid.IsErr()) {
+        return Result<int64_t>::Failure(valid.GetError());
+    }
+    return DispatchActionViaReflection(rawActionMode, delta, usePtrCall, outDiag);
 }
 
 } // namespace nova::e2e_script_ui
