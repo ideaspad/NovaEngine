@@ -1,12 +1,13 @@
 #include "hash/hash.hpp"
 
+#include <limits.h>
 #include <new>
-
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "memory/allocator.hpp"
+#include "memory/capacity.hpp"
 #include "sequence/array.hpp"
 
 #if !defined(NOVA_DEVICE_HEADLESS)
@@ -28,7 +29,14 @@ struct SpriteInstance {
     float a;
 };
 
-constexpr uint32_t kTicks = 140;
+constexpr uint32_t kTicks = 140u;
+constexpr uint32_t kStarCount = 1000u;
+constexpr uint32_t kMaxSprites = 50000u;
+constexpr uint32_t kMaxFrames = 100000u;
+
+static_assert(sizeof(SpriteInstance) == 24u, "SpriteInstance layout must stay 24 bytes");
+static_assert(static_cast<uint64_t>(kMaxSprites) * sizeof(SpriteInstance) <= static_cast<uint64_t>(UINT32_MAX),
+              "Sprite instance buffer size must fit in 32-bit upload sizes");
 
 struct DeviceState {
     HeapAllocator heap;
@@ -52,6 +60,18 @@ struct DeviceState {
 
 DeviceState* g_state = nullptr;
 
+uint32_t SaturateU32(uint64_t value) noexcept {
+    return value > static_cast<uint64_t>(UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(value);
+}
+
+uint64_t SaturateAddU64(uint64_t a, uint64_t b) noexcept {
+    return (UINT64_MAX - a < b) ? UINT64_MAX : (a + b);
+}
+
+int SaturateLeaks(uint64_t value) noexcept {
+    return value > static_cast<uint64_t>(INT_MAX) ? INT_MAX : static_cast<int>(value);
+}
+
 void UpdatePeak(DeviceState& st) noexcept {
     const uint64_t cur = st.heap.ActiveBytes();
     if (cur > st.peakBytes) {
@@ -72,12 +92,13 @@ uint64_t ReplayStarfield(DeviceState& st) noexcept {
         uint16_t y;
     };
     st.lastFingerprint = 0;
+    memset(st.trace, 0, sizeof(st.trace));
     Array<Star> stars(st.alloc);
-    if (!stars.Reserve(1000u)) {
+    if (!stars.Reserve(kStarCount)) {
         return 0;
     }
     uint32_t seed = 0x53544152u;
-    for (uint32_t i = 0; i < 1000u; ++i) {
+    for (uint32_t i = 0; i < kStarCount; ++i) {
         Star star{static_cast<uint16_t>(NextLcg(seed) >> 16), static_cast<uint16_t>(NextLcg(seed) >> 16)};
         if (!stars.TryPushBack(star)) {
             return 0;
@@ -86,14 +107,14 @@ uint64_t ReplayStarfield(DeviceState& st) noexcept {
     UpdatePeak(st);
     uint64_t hash = kFnvOffsetBasis64;
     for (uint32_t tick = 0; tick < kTicks; ++tick) {
-        const uint32_t speed = (tick >= 10 && tick < 35) ? 7u : 1u;
-        const uint32_t turn = (tick >= 35 && tick < 70) ? 17u : 0u;
+        const uint32_t speed = (tick >= 10u && tick < 35u) ? 7u : 1u;
+        const uint32_t turn = (tick >= 35u && tick < 70u) ? 17u : 0u;
         for (uint32_t i = 0; i < stars.Size(); ++i) {
             Star& star = stars.Data()[i];
             star.x = static_cast<uint16_t>(star.x + speed * (1u + i % 13u));
             star.y = static_cast<uint16_t>(star.y + turn);
             const uint32_t packed = star.x | (static_cast<uint32_t>(star.y) << 16);
-            for (uint32_t shift = 0; shift < 32; shift += 8) {
+            for (uint32_t shift = 0; shift < 32u; shift += 8u) {
                 hash = (hash ^ ((packed >> shift) & 0xffu)) * kFnvPrime64;
             }
         }
@@ -110,12 +131,47 @@ void DrainGlErrors(DeviceState& st) noexcept {
         if (err == GL_NO_ERROR) {
             break;
         }
-        st.glErrors += 1u;
+        if (st.glErrors < UINT32_MAX) {
+            st.glErrors += 1u;
+        }
+    }
+}
+
+void CleanupGlResources(DeviceState& st) noexcept {
+    if (st.glCtx > 0) {
+        (void)emscripten_webgl_make_context_current(st.glCtx);
+    }
+    if (st.instVbo != 0) {
+        glDeleteBuffers(1, &st.instVbo);
+        st.instVbo = 0;
+    }
+    if (st.quadVbo != 0) {
+        glDeleteBuffers(1, &st.quadVbo);
+        st.quadVbo = 0;
+    }
+    if (st.vao != 0) {
+        glDeleteVertexArrays(1, &st.vao);
+        st.vao = 0;
+    }
+    if (st.program != 0) {
+        glDeleteProgram(st.program);
+        st.program = 0;
+    }
+    st.instCapacity = 0;
+    if (st.glCtx > 0) {
+        (void)emscripten_webgl_destroy_context(st.glCtx);
+        st.glCtx = 0;
     }
 }
 
 GLuint CompileShader(GLenum type, const char* src) noexcept {
+    if (src == nullptr) {
+        return 0;
+    }
     const GLuint sh = glCreateShader(type);
+    if (sh == 0) {
+        return 0;
+    }
     glShaderSource(sh, 1, &src, nullptr);
     glCompileShader(sh);
     GLint ok = GL_FALSE;
@@ -138,9 +194,11 @@ bool InitWebGL2(DeviceState& st) noexcept {
     attrs.preserveDrawingBuffer = EM_TRUE;
     st.glCtx = emscripten_webgl_create_context("#nova-device-canvas", &attrs);
     if (st.glCtx <= 0) {
+        st.glCtx = 0;
         return false;
     }
     if (emscripten_webgl_make_context_current(st.glCtx) != EMSCRIPTEN_RESULT_SUCCESS) {
+        CleanupGlResources(st);
         return false;
     }
 
@@ -165,11 +223,18 @@ bool InitWebGL2(DeviceState& st) noexcept {
     const GLuint vs = CompileShader(GL_VERTEX_SHADER, kVs);
     const GLuint fs = CompileShader(GL_FRAGMENT_SHADER, kFs);
     if (vs == 0 || fs == 0) {
-        if (vs) glDeleteShader(vs);
-        if (fs) glDeleteShader(fs);
+        if (vs != 0) glDeleteShader(vs);
+        if (fs != 0) glDeleteShader(fs);
+        CleanupGlResources(st);
         return false;
     }
     st.program = glCreateProgram();
+    if (st.program == 0) {
+        glDeleteShader(vs);
+        glDeleteShader(fs);
+        CleanupGlResources(st);
+        return false;
+    }
     glAttachShader(st.program, vs);
     glAttachShader(st.program, fs);
     glLinkProgram(st.program);
@@ -178,8 +243,7 @@ bool InitWebGL2(DeviceState& st) noexcept {
     GLint linked = GL_FALSE;
     glGetProgramiv(st.program, GL_LINK_STATUS, &linked);
     if (linked != GL_TRUE) {
-        glDeleteProgram(st.program);
-        st.program = 0;
+        CleanupGlResources(st);
         return false;
     }
 
@@ -188,19 +252,29 @@ bool InitWebGL2(DeviceState& st) noexcept {
         -1.0f, -1.0f,  1.0f,  1.0f, -1.0f,  1.0f,
     };
     glGenVertexArrays(1, &st.vao);
-    glBindVertexArray(st.vao);
     glGenBuffers(1, &st.quadVbo);
+    glGenBuffers(1, &st.instVbo);
+    if (st.vao == 0 || st.quadVbo == 0 || st.instVbo == 0) {
+        CleanupGlResources(st);
+        return false;
+    }
+
+    size_t instBytes = 0;
+    if (!CheckByteSize(kMaxSprites, sizeof(SpriteInstance), instBytes)) {
+        CleanupGlResources(st);
+        return false;
+    }
+
+    glBindVertexArray(st.vao);
     glBindBuffer(GL_ARRAY_BUFFER, st.quadVbo);
     glBufferData(GL_ARRAY_BUFFER, sizeof(kQuad), kQuad, GL_STATIC_DRAW);
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(float), nullptr);
     glVertexAttribDivisor(0, 0);
 
-    glGenBuffers(1, &st.instVbo);
     glBindBuffer(GL_ARRAY_BUFFER, st.instVbo);
-    st.instCapacity = 50000u;
-    glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(st.instCapacity * sizeof(SpriteInstance)), nullptr,
-                 GL_DYNAMIC_DRAW);
+    st.instCapacity = kMaxSprites;
+    glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(instBytes), nullptr, GL_DYNAMIC_DRAW);
     glEnableVertexAttribArray(1);
     glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(SpriteInstance), nullptr);
     glVertexAttribDivisor(1, 1);
@@ -212,12 +286,25 @@ bool InitWebGL2(DeviceState& st) noexcept {
     glViewport(0, 0, 256, 256);
     glUseProgram(st.program);
     DrainGlErrors(st);
-    return st.glErrors == 0;
+    if (st.glErrors != 0) {
+        CleanupGlResources(st);
+        return false;
+    }
+    return true;
 }
 #endif
 
 int RunSpriteTier(DeviceState& st, uint32_t spriteCount, uint32_t frames) noexcept {
-    if (spriteCount == 0 || spriteCount > 50000u || frames == 0) {
+    if (spriteCount == 0u || spriteCount > kMaxSprites || frames == 0u || frames > kMaxFrames) {
+        return -1;
+    }
+#if !defined(NOVA_DEVICE_HEADLESS)
+    if (spriteCount > st.instCapacity) {
+        return -1;
+    }
+#endif
+    size_t uploadSize = 0;
+    if (!CheckByteSize(spriteCount, sizeof(SpriteInstance), uploadSize)) {
         return -1;
     }
     Array<SpriteInstance> instances(st.alloc);
@@ -242,7 +329,6 @@ int RunSpriteTier(DeviceState& st, uint32_t spriteCount, uint32_t frames) noexce
     UpdatePeak(st);
 
     uint32_t checksum = 0;
-    const size_t uploadSize = static_cast<size_t>(spriteCount) * sizeof(SpriteInstance);
     for (uint32_t f = 0; f < frames; ++f) {
         const float dx = 0.002f * static_cast<float>((f & 15u) + 1u);
         SpriteInstance* ptr = instances.Data();
@@ -251,7 +337,7 @@ int RunSpriteTier(DeviceState& st, uint32_t spriteCount, uint32_t frames) noexce
             if (nx > 1.0f) nx -= 2.0f;
             ptr[i].x = nx;
         }
-        st.uploadedBytes += uploadSize;
+        st.uploadedBytes = SaturateAddU64(st.uploadedBytes, static_cast<uint64_t>(uploadSize));
 #if !defined(NOVA_DEVICE_HEADLESS)
         glClearColor(0.05f, 0.08f, 0.12f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);
@@ -282,7 +368,7 @@ extern "C" {
 
 int nova_device_init(void) {
     if (g_state != nullptr) {
-        return 0;
+        return g_state->initialized ? 0 : -2;
     }
     g_state = new (std::nothrow) DeviceState();
     if (g_state == nullptr) {
@@ -291,6 +377,9 @@ int nova_device_init(void) {
     g_state->alloc = MakeAllocatorContext(g_state->heap);
 #if !defined(NOVA_DEVICE_HEADLESS)
     if (!InitWebGL2(*g_state)) {
+        CleanupGlResources(*g_state);
+        delete g_state;
+        g_state = nullptr;
         return -2;
     }
 #endif
@@ -307,14 +396,14 @@ int nova_device_replay(void) {
 }
 
 int nova_device_run_tier(int spriteCount, int frames) {
-    if (g_state == nullptr || !g_state->initialized) {
+    if (g_state == nullptr || !g_state->initialized || spriteCount <= 0 || frames <= 0) {
         return -1;
     }
     return RunSpriteTier(*g_state, static_cast<uint32_t>(spriteCount), static_cast<uint32_t>(frames));
 }
 
 int nova_device_soak_round(int roundIdx, int frames) {
-    if (g_state == nullptr || !g_state->initialized) {
+    if (g_state == nullptr || !g_state->initialized || roundIdx < 0 || frames <= 0) {
         return -1;
     }
     // Each soak round runs sustained 5K sprite frames + a fresh starfield replay.
@@ -332,58 +421,65 @@ int nova_device_teardown(void) {
         return 0;
     }
 #if !defined(NOVA_DEVICE_HEADLESS)
-    if (g_state->instVbo) glDeleteBuffers(1, &g_state->instVbo);
-    if (g_state->quadVbo) glDeleteBuffers(1, &g_state->quadVbo);
-    if (g_state->vao) glDeleteVertexArrays(1, &g_state->vao);
-    if (g_state->program) glDeleteProgram(g_state->program);
-    if (g_state->glCtx > 0) emscripten_webgl_destroy_context(g_state->glCtx);
+    CleanupGlResources(*g_state);
 #endif
-    const int leaks = static_cast<int>(g_state->heap.ActiveCount());
+    const uint64_t active = g_state->heap.ActiveCount();
+    const uint64_t badDeallocs = SaturateAddU64(g_state->heap.InvalidDeallocationCount(),
+                                                g_state->heap.CrossContextDeallocationCount());
+    const int leaks = SaturateLeaks(SaturateAddU64(active, badDeallocs));
     delete g_state;
     g_state = nullptr;
     return leaks;
 }
 
 uint32_t nova_device_trace_word(uint32_t tick, uint32_t high) {
-    if (!g_state || tick >= kTicks || high > 1u) {
+    if (!g_state || !g_state->initialized || tick >= kTicks || high > 1u) {
         return 0;
     }
     return static_cast<uint32_t>(g_state->trace[tick] >> (high * 32u));
 }
 
 uint32_t nova_device_last_fingerprint_lo(void) {
-    return g_state ? static_cast<uint32_t>(g_state->lastFingerprint & 0xFFFFFFFFu) : 0u;
+    return (g_state && g_state->initialized) ? static_cast<uint32_t>(g_state->lastFingerprint & 0xFFFFFFFFu) : 0u;
 }
 
 uint32_t nova_device_last_fingerprint_hi(void) {
-    return g_state ? static_cast<uint32_t>(g_state->lastFingerprint >> 32u) : 0u;
+    return (g_state && g_state->initialized) ? static_cast<uint32_t>(g_state->lastFingerprint >> 32u) : 0u;
 }
 
 uint32_t nova_device_peak_bytes(void) {
-    return g_state ? static_cast<uint32_t>(g_state->peakBytes) : 0u;
+    return (g_state && g_state->initialized) ? SaturateU32(g_state->peakBytes) : 0u;
 }
 
 uint32_t nova_device_live_blocks(void) {
-    return g_state ? static_cast<uint32_t>(g_state->heap.ActiveCount()) : 0u;
+    return (g_state && g_state->initialized) ? SaturateU32(g_state->heap.ActiveCount()) : 0u;
 }
 
 uint32_t nova_device_gl_errors(void) {
-    return g_state ? g_state->glErrors : 0u;
+    return (g_state && g_state->initialized) ? g_state->glErrors : 0u;
 }
 
 uint32_t nova_device_last_pixel(void) {
-    return g_state ? g_state->lastPixelRgba : 0u;
+    return (g_state && g_state->initialized) ? g_state->lastPixelRgba : 0u;
 }
 
 uint32_t nova_device_uploaded_bytes(void) {
-    return g_state ? static_cast<uint32_t>(g_state->uploadedBytes) : 0u;
+    return (g_state && g_state->initialized) ? SaturateU32(g_state->uploadedBytes) : 0u;
 }
 
 } // extern "C"
 
 #if defined(NOVA_DEVICE_HEADLESS)
 int main() {
-    if (nova_device_init() != 0) {
+    // Pre-init calls must fail closed without allocating or mutating state.
+    if (nova_device_replay() != -1 || nova_device_run_tier(1000, 1) != -1 ||
+        nova_device_soak_round(0, 1) != -1 || nova_device_trace_word(0, 0) != 0 ||
+        nova_device_peak_bytes() != 0 || nova_device_live_blocks() != 0 ||
+        nova_device_uploaded_bytes() != 0 || nova_device_teardown() != 0) {
+        fprintf(stderr, "pre-init guard failed\n");
+        return 10;
+    }
+    if (nova_device_init() != 0 || nova_device_init() != 0) {
         fprintf(stderr, "init failed\n");
         return 1;
     }
@@ -396,8 +492,24 @@ int main() {
     for (uint32_t t = 0; t < kTicks; ++t) {
         printf("T %u %08x%08x\n", t, nova_device_trace_word(t, 1), nova_device_trace_word(t, 0));
     }
-    if (nova_device_run_tier(0, 1) != -1 || nova_device_run_tier(50001, 1) != -1 ||
-        nova_device_run_tier(1, 0) != -1) {
+    // Out-of-bounds trace queries must return 0 safely.
+    if (nova_device_trace_word(kTicks, 0) != 0 || nova_device_trace_word(0, 2) != 0 ||
+        nova_device_trace_word(UINT32_MAX, 1) != 0) {
+        fprintf(stderr, "trace bounds guard failed\n");
+        return 7;
+    }
+    // Bounds, negative-argument, and overflow guards on tier and soak entry points.
+    if (nova_device_run_tier(0, 1) != -1 || nova_device_run_tier(-1, 1) != -1 ||
+        nova_device_run_tier(INT32_MIN, 1) != -1 || nova_device_run_tier(static_cast<int>(kMaxSprites) + 1, 1) != -1 ||
+        nova_device_run_tier(1, 0) != -1 || nova_device_run_tier(1, -1) != -1 ||
+        nova_device_run_tier(1, INT32_MIN) != -1 ||
+        nova_device_run_tier(1, static_cast<int>(kMaxFrames) + 1) != -1 ||
+        nova_device_soak_round(-1, 1) != -1 || nova_device_soak_round(INT32_MIN, 1) != -1 ||
+        nova_device_soak_round(0, 0) != -1 || nova_device_soak_round(0, -1) != -1 ||
+        nova_device_soak_round(0, INT32_MIN) != -1 ||
+        nova_device_soak_round(0, static_cast<int>(kMaxFrames) + 1) != -1 ||
+        nova_device_uploaded_bytes() != 0 || nova_device_live_blocks() != 0) {
+        fprintf(stderr, "tier/soak bounds guard failed\n");
         return 6;
     }
     constexpr int tiers[] = {1000, 5000, 10000, 20000, 50000};
@@ -413,11 +525,28 @@ int main() {
             return 4;
         }
     }
+    if (g_state->heap.InvalidDeallocationCount() != 0 || g_state->heap.CrossContextDeallocationCount() != 0) {
+        fprintf(stderr, "allocator accounting error\n");
+        return 8;
+    }
     const uint32_t peak = nova_device_peak_bytes();
     const uint32_t uploaded = nova_device_uploaded_bytes();
     const int leaks = nova_device_teardown();
-    if (leaks != 0 || nova_device_replay() != -1) {
+    if (leaks != 0 || nova_device_teardown() != 0 || nova_device_replay() != -1 ||
+        nova_device_run_tier(1000, 1) != -1 || nova_device_soak_round(0, 1) != -1) {
         return 5;
+    }
+    // Verify clean re-initialization and deterministic replay after teardown with zero leaks.
+    if (nova_device_init() != 0 || nova_device_replay() != 0) {
+        fprintf(stderr, "re-init replay failed\n");
+        return 9;
+    }
+    const uint64_t fp2 = (static_cast<uint64_t>(nova_device_last_fingerprint_hi()) << 32u) |
+                         static_cast<uint64_t>(nova_device_last_fingerprint_lo());
+    const int leaks2 = nova_device_teardown();
+    if (fp2 != fp || leaks2 != 0) {
+        fprintf(stderr, "re-init parity/leak check failed\n");
+        return 11;
     }
     printf("NOVA_DEVICE_HEADLESS PASS fp=%016llx peak_bytes=%u uploaded_bytes=%u leaks=%d\n",
            static_cast<unsigned long long>(fp), peak, uploaded, leaks);
