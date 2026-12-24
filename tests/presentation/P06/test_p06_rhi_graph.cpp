@@ -1,3 +1,4 @@
+#include <limits>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -8,11 +9,13 @@
 #include "commands/command_encoder.hpp"
 #include "core/render_pipeline.hpp"
 #include "core/render_target.hpp"
+#include "core/viewport.hpp"
 #include "device/device.hpp"
 #include "device/rhi_types.hpp"
 #include "gles3_device.hpp"
 #include "memory/allocator.hpp"
 #include "resources/format.hpp"
+#include "sync/barrier_compiler.hpp"
 #include "sync/resource_state.hpp"
 #include "sync/tracker.hpp"
 
@@ -130,6 +133,7 @@ public:
     TextureHandle colorTex{};
     TextureViewHandle colorView{};
     PassFlags extraFlags = PassFlags::HasSideEffect;
+    bool transientColor = false;
     bool executed = false;
 
     StringView Name() const noexcept override { return nameView; }
@@ -144,7 +148,9 @@ public:
             }
         }
         if (colorTex.IsValid()) {
-            const Result<void> r = outUses.Add(PassUsage::ColorAttachmentClear(colorTex.value));
+            const PassUsage colorUse = transientColor ? PassUsage::TransientColorAttachmentClear(colorTex.value)
+                                                      : PassUsage::ColorAttachmentClear(colorTex.value);
+            const Result<void> r = outUses.Add(colorUse);
             if (r.IsErr()) {
                 return r;
             }
@@ -1302,6 +1308,606 @@ void TestP06_07_DynamicSizePlanCacheHitWithExactRangeCheck(AllocatorContext allo
     dev.CollectGarbage();
 }
 
+void TestP06_08_SyncResourceStateAndBarrierCompiler(AllocatorContext alloc) noexcept {
+    // 1. Round 8 resource_state.hpp bitmask, range, layout, aspect, and contract validators.
+    Check(IsValidPipelineStageMask(PipelineStage::AllCommands), "p08_stage_all_valid");
+    Check(!IsValidPipelineStageMask(static_cast<PipelineStage>(UINT64_C(1) << 10)), "p08_stage_bit10_invalid");
+    Check(!HasAllPipelineStages(PipelineStage::AllCommands, PipelineStage::None), "p08_has_all_stages_none_false");
+    Check(HasAllPipelineStages(PipelineStage::VertexInput | PipelineStage::FragmentShader, PipelineStage::VertexInput),
+          "p08_has_all_stages_subset");
+    Check(!HasAllPipelineStages(PipelineStage::VertexInput, PipelineStage::VertexInput | PipelineStage::Transfer),
+          "p08_has_all_stages_missing");
+
+    Check(IsValidAccessFlags(AllKnownAccess()), "p08_access_all_valid");
+    Check(!IsValidAccessFlags(static_cast<AccessFlags>(UINT64_C(1) << 16)), "p08_access_bit16_invalid");
+    Check(HasReadAccess(AccessFlags::VertexBufferRead) && !HasWriteAccess(AccessFlags::VertexBufferRead),
+          "p08_access_read_only");
+    Check(HasWriteAccess(AccessFlags::ColorAttachmentWrite) && !HasReadAccess(AccessFlags::ColorAttachmentWrite),
+          "p08_access_write_only");
+    Check(!HasAllAccess(AllKnownAccess(), AccessFlags::None), "p08_has_all_access_none_false");
+
+    Check(IsKnownResourceLayout(ResourceLayout::Undefined) && !IsValidTargetResourceLayout(ResourceLayout::Undefined),
+          "p08_layout_undefined_not_target");
+    Check(IsValidTargetResourceLayout(ResourceLayout::ShaderReadOnly) &&
+                  IsValidTargetResourceLayout(ResourceLayout::Present),
+          "p08_layout_valid_targets");
+    Check(!IsKnownResourceLayout(static_cast<ResourceLayout>(9u)), "p08_layout_9_invalid");
+    Check(IsKnownTextureAspect(TextureAspect::All) && !IsKnownTextureAspect(static_cast<TextureAspect>(4u)),
+          "p08_aspect_bounds");
+
+    // Checked range & subresource overflow guards.
+    Check(HasValidBufferBarrierRange(0u, 64u) && HasValidBufferBarrierRange(UINT64_MAX - 64u, 64u),
+          "p08_buf_barrier_range_ok");
+    Check(!HasValidBufferBarrierRange(0u, 0u) && !HasValidBufferBarrierRange(UINT64_MAX - 63u, 64u),
+          "p08_buf_barrier_range_reject_zero_and_overflow");
+    Check(HasValidResourceUseBufferRange(0u, 0u) && !HasValidResourceUseBufferRange(1u, 0u) &&
+                  !HasValidResourceUseBufferRange(UINT64_MAX, 1u),
+          "p08_use_buf_range_guards");
+    Check(HasValidTextureSubresourceRange(0u, 1u, 0u, 1u) &&
+                  !HasValidTextureSubresourceRange(0u, 0u, 0u, 1u) &&
+                  !HasValidTextureSubresourceRange(0u, 1u, 0u, 0u) &&
+                  !HasValidTextureSubresourceRange(UINT32_MAX, 1u, 0u, 1u) &&
+                  !HasValidTextureSubresourceRange(0u, 1u, UINT32_MAX, 1u),
+          "p08_tex_subresource_range_guards");
+
+    // ResourceState / Barrier / ResourceUse structural validation.
+    ResourceState badState{static_cast<PipelineStage>(UINT64_C(1) << 11), AccessFlags::None, ResourceLayout::General};
+    Check(!IsValidResourceState(badState), "p08_invalid_resource_state_stage");
+    Check(IsValidResourceState(ResourceState{PipelineStage::Transfer, AccessFlags::TransferWrite, ResourceLayout::CopyDst}),
+          "p08_valid_resource_state");
+
+    Barrier validBufBar{};
+    validBufBar.kind = ResourceKind::Buffer;
+    validBufBar.handle = 100u;
+    validBufBar.bufferOffset = 0u;
+    validBufBar.bufferSize = 64u;
+    validBufBar.srcStageMask = PipelineStage::Transfer;
+    validBufBar.dstStageMask = PipelineStage::VertexInput;
+    validBufBar.srcAccessMask = AccessFlags::TransferWrite;
+    validBufBar.dstAccessMask = AccessFlags::VertexBufferRead;
+    Check(IsValidBarrier(validBufBar), "p08_valid_buf_barrier");
+    Barrier badBar = validBufBar;
+    badBar.handle = 0u;
+    Check(!IsValidBarrier(badBar), "p08_zero_handle_barrier_rejected");
+    badBar = validBufBar;
+    badBar.bufferOffset = UINT64_MAX - 8u;
+    badBar.bufferSize = 16u;
+    Check(!IsValidBarrier(badBar), "p08_overflow_buf_barrier_rejected");
+
+    Barrier texBar{};
+    texBar.kind = ResourceKind::Texture;
+    texBar.handle = 200u;
+    texBar.baseMipLevel = 0u;
+    texBar.mipLevelCount = 1u;
+    texBar.baseArrayLayer = 0u;
+    texBar.layerCount = 1u;
+    texBar.aspect = TextureAspect::Color;
+    texBar.srcStageMask = PipelineStage::ColorAttachmentOutput;
+    texBar.dstStageMask = PipelineStage::FragmentShader;
+    texBar.srcAccessMask = AccessFlags::ColorAttachmentWrite;
+    texBar.dstAccessMask = AccessFlags::SampledTextureRead;
+    texBar.oldLayout = ResourceLayout::ColorAttachment;
+    texBar.newLayout = ResourceLayout::ShaderReadOnly;
+    Check(IsValidBarrier(texBar), "p08_valid_tex_barrier");
+    Barrier badTexBar = texBar;
+    badTexBar.newLayout = ResourceLayout::Undefined;
+    Check(!IsValidBarrier(badTexBar), "p08_tex_barrier_undef_new_layout_rejected");
+
+    // ResourceUse write-flag vs access consistency.
+    const ResourceUse goodRead = MakeBufferUse(100u, 0u, 64u, PipelineStage::VertexInput,
+                                               AccessFlags::VertexBufferRead, ResourceLayout::Undefined, false);
+    Check(IsValidResourceUse(goodRead), "p08_valid_buf_read_use");
+    ResourceUse mismatchedWrite = goodRead;
+    mismatchedWrite.writes = true; // claims write without any write AccessFlags!
+    Check(!IsValidResourceUse(mismatchedWrite), "p08_write_flag_without_write_access_rejected");
+    ResourceUse sneakyWrite = MakeBufferUse(100u, 0u, 64u, PipelineStage::Transfer, AccessFlags::TransferWrite,
+                                            ResourceLayout::Undefined, false);
+    Check(!IsValidResourceUse(sneakyWrite), "p08_write_access_without_write_flag_rejected");
+    ResourceUse readWithDiscard = goodRead;
+    readWithDiscard.discardContents = true;
+    Check(!IsValidResourceUse(readWithDiscard), "p08_read_with_discard_rejected");
+    const ResourceUse badTexUse = MakeTextureUse(200u, 0u, 1u, 0u, 1u, TextureAspect::Color,
+                                                 PipelineStage::FragmentShader, AccessFlags::SampledTextureRead,
+                                                 ResourceLayout::Undefined, false);
+    Check(!IsValidResourceUse(badTexUse), "p08_tex_use_undef_layout_rejected");
+
+    // 2. BarrierCompiler: transitive buffer coalescing, conflict commute guard, texture subresource rules & errors.
+    {
+        Barrier b0 = validBufBar;
+        b0.bufferOffset = 0u;
+        b0.bufferSize = 64u;
+        Barrier b2 = validBufBar;
+        b2.bufferOffset = 128u;
+        b2.bufferSize = 64u;
+        Barrier b1 = validBufBar;
+        b1.bufferOffset = 64u;
+        b1.bufferSize = 64u; // Bridges [0,64) and [128,192) transitively into [0,192)!
+        Barrier seq[3] = {b0, b2, b1};
+        Array<Barrier> merged(alloc);
+        Check(BarrierCompiler::Merge(Span<const Barrier>(seq, 3u), merged).IsOk(), "p08_bc_transitive_merge_ok");
+        Check(merged.Size() == 1u && merged[0].bufferOffset == 0u && merged[0].bufferSize == 192u,
+              "p08_bc_transitive_merged_0_192");
+
+        // Conflicting barrier on overlapping range MUST prevent merging across it!
+        Barrier conflict = validBufBar;
+        conflict.bufferOffset = 32u;
+        conflict.bufferSize = 64u;
+        conflict.srcStageMask = PipelineStage::ComputeShader;
+        conflict.srcAccessMask = AccessFlags::StorageWrite;
+        Check(BarrierCompiler::Conflicts(b0, conflict), "p08_bc_detects_overlap_conflict");
+        Barrier seqConflict[3] = {b0, conflict, b1};
+        Array<Barrier> mergedConflict(alloc);
+        Check(BarrierCompiler::Merge(Span<const Barrier>(seqConflict, 3u), mergedConflict).IsOk(),
+              "p08_bc_conflict_merge_ok");
+        Check(mergedConflict.Size() == 3u, "p08_bc_conflict_blocks_commutation");
+
+        // Texture subresources: adjacent layers merge, containment elides, diagonal does NOT merge, aspect conflicts.
+        Barrier tL0 = texBar;
+        tL0.baseArrayLayer = 0u;
+        tL0.layerCount = 1u;
+        Barrier tL1 = texBar;
+        tL1.baseArrayLayer = 1u;
+        tL1.layerCount = 1u;
+        Barrier tSub = texBar;
+        tSub.baseArrayLayer = 0u;
+        tSub.layerCount = 1u;
+        Check(BarrierCompiler::CanMerge(tL0, tL1), "p08_bc_tex_adjacent_layers_mergeable");
+        Barrier tDiag = texBar;
+        tDiag.baseMipLevel = 1u;
+        tDiag.mipLevelCount = 1u;
+        tDiag.baseArrayLayer = 1u;
+        tDiag.layerCount = 1u;
+        Check(!BarrierCompiler::CanMerge(tL0, tDiag), "p08_bc_tex_diagonal_not_mergeable");
+        Barrier tDepth = texBar;
+        tDepth.aspect = TextureAspect::Depth;
+        Barrier tAll = texBar;
+        tAll.aspect = TextureAspect::All;
+        Check(!BarrierCompiler::CanMerge(tDepth, tAll) && BarrierCompiler::Conflicts(tDepth, tAll),
+              "p08_bc_tex_aspect_conflict");
+        Barrier tSeq[3] = {tL0, tL1, tSub};
+        Array<Barrier> tMerged(alloc);
+        Check(BarrierCompiler::Merge(Span<const Barrier>(tSeq, 3u), tMerged).IsOk(), "p08_bc_tex_merge_ok");
+        Check(tMerged.Size() == 1u && tMerged[0].baseArrayLayer == 0u && tMerged[0].layerCount == 2u,
+              "p08_bc_tex_merged_layers_0_2");
+
+        // Invalid barrier inputs rejected atomically.
+        Barrier badOverflow = validBufBar;
+        badOverflow.bufferOffset = UINT64_MAX - 4u;
+        badOverflow.bufferSize = 8u;
+        Array<Barrier> badOut(alloc);
+        Check(BarrierCompiler::Merge(Span<const Barrier>(&badOverflow, 1u), badOut).Code() == ErrorCode::InvalidArgument,
+              "p08_bc_reject_overflow_barrier");
+        Barrier badZeroSize = validBufBar;
+        badZeroSize.bufferSize = 0u;
+        Check(BarrierCompiler::Merge(Span<const Barrier>(&badZeroSize, 1u), badOut).Code() == ErrorCode::InvalidArgument,
+              "p08_bc_reject_zero_size_barrier");
+        Barrier badMipOverflow = texBar;
+        badMipOverflow.baseMipLevel = UINT32_MAX;
+        badMipOverflow.mipLevelCount = 1u;
+        Check(BarrierCompiler::Merge(Span<const Barrier>(&badMipOverflow, 1u), badOut).Code() ==
+                      ErrorCode::InvalidArgument,
+              "p08_bc_reject_mip_overflow_barrier");
+    }
+
+    // 3. ResourceStateTracker direct byte-interval coalescing, partial invalidation & abort/commit isolation.
+    {
+        ResourceStateTracker tracker;
+        Check(tracker.Initialize(alloc, 16u).IsOk(), "p08_tracker_init");
+        const BufferHandle hBuf = MakeHandle<BufferTag>(77u, 1u, 1u);
+        Check(tracker.RegisterBuffer(hBuf.value, 256u).IsOk(), "p08_tracker_reg_buf");
+        Check(!tracker.IsBufferRangeValid(hBuf.value, 0u, 32u, true).Value(), "p08_tracker_initial_invalid");
+
+        // Reading unwritten buffer range inside a scope MUST be rejected at EndScope!
+        Check(tracker.BeginScope(1u).IsOk(), "p08_tracker_begin_s1");
+        const ResourceUse badRead = MakeBufferUse(hBuf.value, 0u, 32u, PipelineStage::VertexInput,
+                                                  AccessFlags::VertexBufferRead, ResourceLayout::Undefined, false, true);
+        Check(tracker.RecordUse(badRead).IsOk(), "p08_tracker_record_unwritten_read");
+        Check(tracker.EndScope().IsErr(), "p08_tracker_endscope_rejects_unwritten_read");
+        tracker.AbortSubmission();
+
+        // Mark [0,32) and [32,64) written (candidate only), verify [0,96) coalesced, committed stays false until commit!
+        Check(tracker.MarkExternalBufferWritten(hBuf, 0u, 32u, false).IsOk(), "p08_tracker_mark_0_32");
+        Check(tracker.MarkExternalBufferWritten(hBuf, 32u, 64u, false).IsOk(), "p08_tracker_mark_32_64");
+        Check(tracker.IsBufferRangeValid(hBuf.value, 0u, 96u, true).Value(), "p08_tracker_cand_0_96_valid");
+        Check(!tracker.IsBufferRangeValid(hBuf.value, 0u, 97u, true).Value(), "p08_tracker_cand_0_97_invalid");
+        Check(!tracker.IsBufferRangeValid(hBuf.value, 0u, 32u, false).Value(), "p08_tracker_committed_still_false");
+
+        tracker.CommitSubmission();
+        Check(tracker.IsBufferRangeValid(hBuf.value, 0u, 96u, false).Value(), "p08_tracker_committed_0_96_valid");
+
+        // Partial invalidation of middle [32, 32) splits [0,96) into [0,32) and [64,32).
+        tracker.InvalidateResourceContents(ResourceKind::Buffer, hBuf.value, 32u, 32u);
+        Check(tracker.IsBufferRangeValid(hBuf.value, 0u, 32u, false).Value(), "p08_tracker_left_slice_still_valid");
+        Check(!tracker.IsBufferRangeValid(hBuf.value, 32u, 32u, false).Value(), "p08_tracker_mid_slice_invalidated");
+        Check(tracker.IsBufferRangeValid(hBuf.value, 64u, 32u, false).Value(), "p08_tracker_right_slice_still_valid");
+
+        Check(tracker.UnregisterBuffer(hBuf.value), "p08_tracker_unreg_buf");
+        Check(!tracker.HasResource(ResourceKind::Buffer, hBuf.value), "p08_tracker_buf_gone");
+    }
+}
+
+void TestP06_09_ViewportSafeAreaAndClampingHardening() noexcept {
+    const float kNaN = std::numeric_limits<float>::quiet_NaN();
+    const float kInf = std::numeric_limits<float>::infinity();
+
+    // 1. Viewport setter validation.
+    Viewport vp;
+    Check(vp.SetReferenceExtent(1280u, 0u).Code() == ErrorCode::InvalidArgument, "p09_vp_asym_ref_zero_w");
+    Check(vp.SetReferenceExtent(0u, 720u).Code() == ErrorCode::InvalidArgument, "p09_vp_asym_ref_zero_h");
+    Check(vp.SetReferenceExtent(1280u, 720u).IsOk(), "p09_vp_ref_1280_720");
+    Check(vp.SetRect(-1, 0, 100u, 100u).Code() == ErrorCode::InvalidArgument, "p09_vp_neg_x_rejected");
+    Check(vp.SetRect(0, -1, 100u, 100u).Code() == ErrorCode::InvalidArgument, "p09_vp_neg_y_rejected");
+    Check(vp.SetRect(0, 0, 1280u, 720u).IsOk(), "p09_vp_rect_ok");
+    Check(vp.SetScale(0.0f).Code() == ErrorCode::InvalidArgument, "p09_vp_scale_zero_rejected");
+    Check(vp.SetScale(-1.0f).Code() == ErrorCode::InvalidArgument, "p09_vp_scale_neg_rejected");
+    Check(vp.SetScale(kNaN).Code() == ErrorCode::InvalidArgument, "p09_vp_scale_nan_rejected");
+    Check(vp.SetScale(kInf).Code() == ErrorCode::InvalidArgument, "p09_vp_scale_inf_rejected");
+    Check(vp.SetScale(1.0e31f).Code() == ErrorCode::InvalidArgument, "p09_vp_scale_huge_rejected");
+    Check(vp.SetScale(1.0f).IsOk(), "p09_vp_scale_1_ok");
+
+    const u32 overI32 = static_cast<u32>(INT32_MAX) + 1u;
+    Check(vp.SetTargetExtent(Extent2D{overI32, 720u}).Code() == ErrorCode::InvalidArgument,
+          "p09_vp_target_over_i32_rejected");
+    Check(vp.SetTargetExtent(Extent2D{1280u, 720u}).IsOk(), "p09_vp_target_ok");
+
+    Check(vp.SetSafeAreaInsets(SafeAreaInsets{-1.0f, 0.0f, 0.0f, 0.0f}).Code() == ErrorCode::InvalidArgument,
+          "p09_vp_safe_neg_rejected");
+    Check(vp.SetSafeAreaInsets(SafeAreaInsets{0.0f, kNaN, 0.0f, 0.0f}).Code() == ErrorCode::InvalidArgument,
+          "p09_vp_safe_nan_rejected");
+    Check(vp.SetSafeAreaInsets(SafeAreaInsets{0.0f, 0.0f, kInf, 0.0f}).Code() == ErrorCode::InvalidArgument,
+          "p09_vp_safe_inf_rejected");
+    Check(vp.SetSafeAreaInsets(SafeAreaInsets{-0.0f, 0.0f, 0.0f, 0.0f}).IsOk(), "p09_vp_safe_neg_zero_ok");
+
+    // ResolveForTarget must NOT mutate stored TargetExtent.
+    const ViewportRect halfOffscreen = vp.ResolveForTarget(Extent2D{640u, 360u});
+    Check(halfOffscreen.width == 640.0f && halfOffscreen.height == 360.0f, "p09_vp_resolve_half_offscreen");
+    Check(vp.TargetExtent().width == 1280u && vp.TargetExtent().height == 720u, "p09_vp_target_extent_unchanged");
+
+    // 2. Static ClampViewportRect & ClampScissorRect negative/OOB/safe-area guards.
+    Check(Viewport::ClampViewportRect(ViewportRect{kNaN, 0.0f, 100.0f, 100.0f, 0.0f, 1.0f}, Extent2D{200u, 200u})
+                  .Code() == ErrorCode::InvalidArgument,
+          "p09_clamp_vp_nan_rejected");
+    Check(Viewport::ClampViewportRect(ViewportRect{0.0f, 0.0f, -10.0f, 100.0f, 0.0f, 1.0f}, Extent2D{200u, 200u})
+                  .Code() == ErrorCode::InvalidArgument,
+          "p09_clamp_vp_neg_w_rejected");
+    Check(Viewport::ClampViewportRect(ViewportRect{0.0f, 0.0f, 100.0f, 100.0f, 0.8f, 0.2f}, Extent2D{200u, 200u})
+                  .Code() == ErrorCode::InvalidArgument,
+          "p09_clamp_vp_inverted_depth_rejected");
+    Check(Viewport::ClampViewportRect(ViewportRect{0.0f, 0.0f, 100.0f, 100.0f, -0.1f, 1.0f}, Extent2D{200u, 200u})
+                  .Code() == ErrorCode::InvalidArgument,
+          "p09_clamp_vp_neg_mindepth_rejected");
+    Check(Viewport::ClampViewportRect(ViewportRect{0.0f, 0.0f, 100.0f, 100.0f, 0.0f, 1.1f}, Extent2D{200u, 200u})
+                  .Code() == ErrorCode::InvalidArgument,
+          "p09_clamp_vp_maxdepth_gt1_rejected");
+
+    // OOB viewport + notched mobile safe area (1080x2340, top notch 88px, bottom bar 68px).
+    const Extent2D phone{1080u, 2340u};
+    const SafeAreaInsets notch{0.0f, 88.0f, 0.0f, 68.0f};
+    const auto clampedVp =
+            Viewport::ClampViewportRect(ViewportRect{-50.0f, -20.0f, 1300.0f, 2500.0f, 0.0f, 1.0f}, phone, notch);
+    Check(clampedVp.IsOk() && clampedVp.Value().x == 0.0f && clampedVp.Value().y == 88.0f &&
+                  clampedVp.Value().width == 1080.0f && clampedVp.Value().height == 2184.0f,
+          "p09_clamp_vp_mobile_notch_exact");
+
+    // Collapsed safe area (left + right >= width) yields empty clamped rect cleanly.
+    const auto collapsedVp = Viewport::ClampViewportRect(
+            ViewportRect{0.0f, 0.0f, 100.0f, 100.0f, 0.0f, 1.0f}, Extent2D{100u, 100u},
+            SafeAreaInsets{60.0f, 0.0f, 50.0f, 0.0f});
+    Check(collapsedVp.IsOk() && collapsedVp.Value().width == 0.0f && collapsedVp.Value().height == 0.0f,
+          "p09_clamp_vp_collapsed_safe_area_empty");
+
+    // ClampScissorRect with negative origin and OOB extent.
+    const auto clampedSc = Viewport::ClampScissorRect(Rect2D{-10, 50, 2000u, 3000u}, phone, notch);
+    Check(clampedSc.IsOk() && clampedSc.Value().x == 0 && clampedSc.Value().y == 88 &&
+                  clampedSc.Value().width == 1080u && clampedSc.Value().height == 2184u,
+          "p09_clamp_scissor_mobile_notch_exact");
+
+    // 3. ResolveClampedForTarget, ClampSubScissorForTarget, disabled state, and ContainsPixel.
+    Viewport phoneVp;
+    Check(phoneVp.SetReferenceExtent(1080u, 2340u).IsOk(), "p09_phone_ref");
+    Check(phoneVp.SetRect(0, 0, 1080u, 2340u).IsOk(), "p09_phone_rect");
+    Check(phoneVp.SetTargetExtent(phone).IsOk(), "p09_phone_target");
+    Check(phoneVp.SetSafeAreaInsets(notch).IsOk(), "p09_phone_notch");
+
+    const auto resPhone = phoneVp.ResolveClampedForTarget(phone);
+    Check(resPhone.IsOk() && resPhone.Value().valid && resPhone.Value().scissor.y == 88 &&
+                  resPhone.Value().scissor.height == 2184u,
+          "p09_resolve_clamped_phone");
+    Check(!phoneVp.ContainsPixel(100u, 87u) && phoneVp.ContainsPixel(100u, 88u) &&
+                  phoneVp.ContainsPixel(100u, 2271u) && !phoneVp.ContainsPixel(100u, 2272u),
+          "p09_contains_pixel_notch_edges");
+
+    const auto subSc = phoneVp.ClampSubScissorForTarget(Rect2D{-20, 40, 200u, 200u}, phone);
+    Check(subSc.IsOk() && subSc.Value().x == 0 && subSc.Value().y == 88 && subSc.Value().width == 180u &&
+                  subSc.Value().height == 152u,
+          "p09_sub_scissor_clamped_to_notch_and_vp");
+    const auto disjointSub = phoneVp.ClampSubScissorForTarget(Rect2D{0, 0, 100u, 50u}, phone);
+    Check(disjointSub.IsOk() && disjointSub.Value().width == 0u && disjointSub.Value().height == 0u,
+          "p09_disjoint_sub_scissor_empty");
+
+    phoneVp.SetEnabled(false);
+    const auto disabledRes = phoneVp.ResolveClampedForTarget(phone);
+    Check(disabledRes.IsOk() && !disabledRes.Value().valid && disabledRes.Value().scissor.width == 0u,
+          "p09_disabled_vp_not_valid");
+    Check(phoneVp.IsEmpty(), "p09_disabled_vp_is_empty");
+}
+
+void TestP06_10_RenderTargetPoolOutputRouteAndGraphHardening(AllocatorContext alloc) noexcept {
+    // 1. Round 8 RenderTargetDesc static/constexpr validators & checked pixel/sample math.
+    RenderTargetDesc desc{};
+    desc.extent = {64u, 32u};
+    desc.colorFormat = Format::RGBA8Unorm;
+    desc.hasDepth = true;
+    desc.depthFormat = Format::D24UnormS8Uint;
+    desc.sampleCount = 1u;
+    Check(IsValidRenderTargetDescBasic(desc), "p10_rt_desc_valid_base");
+
+    RenderTargetDesc badDesc = desc;
+    badDesc.extent = {0u, 32u};
+    Check(!IsValidRenderTargetDescBasic(badDesc), "p10_rt_desc_zero_extent_rejected");
+    badDesc = desc;
+    badDesc.sampleCount = 3u;
+    Check(!IsValidRenderTargetDescBasic(badDesc), "p10_rt_desc_non_pot_samples_rejected");
+    badDesc = desc;
+    badDesc.colorFormat = Format::D32Float;
+    Check(!IsValidRenderTargetDescBasic(badDesc), "p10_rt_desc_depth_as_color_rejected");
+    badDesc = desc;
+    badDesc.sampleCount = 4u;
+    badDesc.colorUsage = TextureUsage::ColorAttachment | TextureUsage::Sampled;
+    Check(!IsValidRenderTargetDescBasic(badDesc), "p10_rt_desc_msaa_sampled_color_rejected");
+    badDesc = desc;
+    badDesc.depthFormat = Format::D32Float;
+    badDesc.hasStencilView = true;
+    Check(!IsValidRenderTargetDescBasic(badDesc), "p10_rt_desc_stencil_view_on_d32f_rejected");
+    badDesc = desc;
+    badDesc.depthViewAspect = TextureAspect::Color;
+    Check(!IsValidRenderTargetDescBasic(badDesc), "p10_rt_desc_color_aspect_on_depth_rejected");
+    badDesc = desc;
+    badDesc.depthUsage = TextureUsage::DepthStencilAttachment | TextureUsage::ColorAttachment;
+    Check(!IsValidRenderTargetDescBasic(badDesc), "p10_rt_desc_color_usage_on_depth_rejected");
+
+    u64 pxCount = 0u;
+    u64 sampleTotal = 0u;
+    Check(CheckedRenderTargetPixelCountU64(Extent2D{64u, 32u}, pxCount) && pxCount == 2048u, "p10_checked_pixels_ok");
+    Check(!CheckedRenderTargetPixelCountU64(Extent2D{0u, 32u}, pxCount), "p10_checked_pixels_zero_fail");
+    Check(CheckedRenderTargetSampleCountU64(Extent2D{64u, 32u}, 4u, sampleTotal) && sampleTotal == 8192u,
+          "p10_checked_samples_4x_ok");
+    Check(!CheckedRenderTargetSampleCountU64(Extent2D{64u, 32u}, 16u, sampleTotal), "p10_checked_samples_16x_fail");
+
+    // 2. SelectOutputTargetRoute exhaustive DirectOutputBlocker verification.
+    {
+        OutputTargetRequest baseReq{};
+        baseReq.surfaceExtent = {1280u, 720u};
+        baseReq.renderExtent = {1280u, 720u};
+        baseReq.targetSampleCount = 1u;
+        baseReq.surfaceSampleCount = 1u;
+        baseReq.allowDirectDefaultFramebuffer = true;
+        baseReq.surfaceAvailable = true;
+
+        const OutputTargetDecision direct = SelectOutputTargetRoute(baseReq);
+        Check(IsValidOutputTargetDecision(direct) && direct.route == OutputTargetRoute::DirectDefaultFramebuffer &&
+                      direct.blockers == DirectOutputBlocker::None && direct.singlePresenterConfirmed,
+              "p10_route_direct_clean");
+
+        OutputTargetRequest zeroReq = baseReq;
+        zeroReq.surfaceExtent = {0u, 720u};
+        const OutputTargetDecision zeroDec = SelectOutputTargetRoute(zeroReq);
+        Check(IsValidOutputTargetDecision(zeroDec) && zeroDec.route == OutputTargetRoute::SuspendedZeroArea &&
+                      HasDirectOutputBlocker(zeroDec.blockers, DirectOutputBlocker::ZeroExtent),
+              "p10_route_zero_extent_suspended");
+
+        auto checkBlocker = [&](OutputTargetRequest req, DirectOutputBlocker expectedFlag, const char* name) {
+            const OutputTargetDecision dec = SelectOutputTargetRoute(req);
+            Check(IsValidOutputTargetDecision(dec) && dec.route == OutputTargetRoute::ManagedOffscreenTarget &&
+                          HasDirectOutputBlocker(dec.blockers, expectedFlag),
+                  name);
+        };
+        OutputTargetRequest r = baseReq;
+        r.allowDirectDefaultFramebuffer = false;
+        checkBlocker(r, DirectOutputBlocker::DirectOutputDisabled, "p10_blocker_direct_disabled");
+        r = baseReq;
+        r.surfaceAvailable = false;
+        checkBlocker(r, DirectOutputBlocker::SurfaceUnavailable, "p10_blocker_surface_unavailable");
+        r = baseReq;
+        r.hasPostProcess = true;
+        checkBlocker(r, DirectOutputBlocker::RequiresPostProcess, "p10_blocker_post_process");
+        r = baseReq;
+        r.requiresIntermediateSample = true;
+        checkBlocker(r, DirectOutputBlocker::RequiresIntermediateSample, "p10_blocker_intermediate_sample");
+        r = baseReq;
+        r.renderExtent = {640u, 360u};
+        checkBlocker(r, DirectOutputBlocker::RequiresResolutionScaling, "p10_blocker_res_scaling");
+        r = baseReq;
+        r.requiresColorConversion = true;
+        checkBlocker(r, DirectOutputBlocker::RequiresColorConversion, "p10_blocker_color_conversion");
+        r = baseReq;
+        r.hasReadback = true;
+        checkBlocker(r, DirectOutputBlocker::RequiresReadback, "p10_blocker_readback");
+        r = baseReq;
+        r.requiresRollbackIsolation = true;
+        checkBlocker(r, DirectOutputBlocker::RequiresRollbackIsolation, "p10_blocker_rollback");
+        r = baseReq;
+        r.hostBlitActive = true;
+        checkBlocker(r, DirectOutputBlocker::HostBlitActive, "p10_blocker_host_blit");
+        r = baseReq;
+        r.targetSampleCount = 4u;
+        checkBlocker(r, DirectOutputBlocker::SampleCountMismatch, "p10_blocker_sample_mismatch");
+    }
+
+    // 3. TransientRenderTargetPool fence-gated reuse, capacity/residency budget, cross-epoch & WindowRenderTargets.
+    auto devRes = NullDevice::Create(alloc, DeviceDesc{});
+    Check(devRes.IsOk(), "p10_dev_create");
+    if (!devRes) {
+        return;
+    }
+    NullDevice& dev = *devRes.Value();
+
+    TransientRenderTargetPool pool;
+    Check(pool.Initialize(alloc, 0u, 1024u).Code() == ErrorCode::InvalidArgument, "p10_pool_zero_entries_rejected");
+    Check(pool.Initialize(alloc, 4u, 0u).Code() == ErrorCode::InvalidArgument, "p10_pool_zero_bytes_rejected");
+    // 32x32 RGBA8 (4 KiB) + no depth = 4096 B per entry; cap residency at 10 KiB (fits 2 entries, rejects 3rd).
+    Check(pool.Initialize(alloc, 4u, 10240u).IsOk(), "p10_pool_init_ok");
+
+    RenderTargetDesc smallRt{};
+    smallRt.extent = {32u, 32u};
+    smallRt.colorFormat = Format::RGBA8Unorm;
+    smallRt.hasDepth = false;
+
+    const auto slot0 = pool.Acquire(dev, smallRt);
+    Check(slot0.IsOk() && pool.ActiveCount() == 1u && pool.AcquireMisses() == 1u && pool.ResidentBytes() == 4096u,
+          "p10_pool_acquire_slot0");
+
+    // Submit a real command buffer to obtain a pending (incomplete) submission token.
+    CommandEncoder fenceEnc;
+    Check(fenceEnc.Initialize(dev, alloc).IsOk(), "p10_fence_enc_init");
+    RenderPassColorAttachment ca{};
+    ca.view = pool.TryGet(slot0.Value())->ColorView();
+    ca.loadOp = LoadOp::Clear;
+    ca.storeOp = StoreOp::Store;
+    RenderPassDesc passD{};
+    passD.colorAttachments = Span<const RenderPassColorAttachment>(&ca, 1u);
+    Check(fenceEnc.BeginRenderPass(passD).IsOk() && fenceEnc.EndRenderPass().IsOk(), "p10_fence_rp");
+    auto fenceCb = fenceEnc.Finish();
+    Check(fenceCb.IsOk(), "p10_fence_cb");
+    auto fenceTok = dev.Submit(fenceCb.Value());
+    Check(fenceTok.IsOk() && !dev.IsComplete(fenceTok.Value()), "p10_fence_pending");
+
+    // Release slot0 with pending fence -> re-Acquire MUST NOT reuse slot0 before GPU completion!
+    Check(pool.Release(slot0.Value(), fenceTok.Value()).IsOk(), "p10_pool_release_slot0_pending");
+    Check(pool.Release(slot0.Value(), fenceTok.Value()).Code() == ErrorCode::InvalidState,
+          "p10_pool_double_release_rejected");
+    const auto slot1 = pool.Acquire(dev, smallRt);
+    Check(slot1.IsOk() && slot1.Value() != slot0.Value() && pool.AcquireHits() == 0u && pool.AcquireMisses() == 2u,
+          "p10_pool_no_reuse_while_fence_pending");
+
+    // 3rd concurrent allocation would need 12 KiB > 10 KiB residency budget (slot0 still pending, slot1 active) -> OutOfCapacity!
+    const auto slotFail = pool.Acquire(dev, smallRt);
+    Check(slotFail.Code() == ErrorCode::OutOfCapacity, "p10_pool_residency_budget_enforced");
+
+    // Complete fence -> Acquire reuses slot0 cleanly (`AcquireHits == 1`)!
+    dev.CompleteSubmissionsUpTo(fenceTok.Value().value);
+    const auto slotReused = pool.Acquire(dev, smallRt);
+    Check(slotReused.IsOk() && slotReused.Value() == slot0.Value() && pool.AcquireHits() == 1u,
+          "p10_pool_reuses_after_fence_complete");
+
+    // Release both and ReclaimCompleted(dev, 0) frees resident memory cleanly.
+    Check(pool.Release(slotReused.Value(), SubmissionToken{}).IsOk(), "p10_pool_release_reused");
+    Check(pool.Release(slot1.Value(), SubmissionToken{}).IsOk(), "p10_pool_release_slot1");
+    Check(pool.ReclaimCompleted(dev, 0u).IsOk() && pool.ResidentBytes() == 0u && pool.ActiveCount() == 0u,
+          "p10_pool_reclaim_all_resident_zero");
+    Check(pool.Reset(dev).IsOk(), "p10_pool_reset_ok");
+
+    // 4. WindowRenderTargets resize/error-preserve/cross-epoch/zero-release hardening.
+    {
+        WindowRenderTargets wrt;
+        Check(wrt.Resize(dev, Extent2D{64u, 64u}).IsOk() && wrt.IsValid() && wrt.Generation() == 1u &&
+                      wrt.ResizeCount() == 1u,
+              "p10_wrt_resize_64");
+        const TextureHandle oldColor = wrt.Current().ColorTexture();
+        // Invalid format resize fails closed and preserves previous valid target!
+        Check(wrt.Resize(dev, Extent2D{128u, 128u}, Format::Undefined).IsErr(), "p10_wrt_invalid_format_rejected");
+        Check(wrt.IsValid() && wrt.Current().ColorTexture() == oldColor && wrt.Extent().width == 64u,
+              "p10_wrt_preserves_previous_on_failed_resize");
+
+        // Cross-epoch release MUST be rejected with CrossContext!
+        auto dev2Res = NullDevice::Create(alloc, DeviceDesc{});
+        Check(dev2Res.IsOk(), "p10_dev2_create");
+        if (dev2Res.IsOk()) {
+            Check(wrt.Release(*dev2Res.Value()).Code() == ErrorCode::CrossContext, "p10_wrt_cross_epoch_release_rejected");
+        }
+        // Zero-extent resize releases cleanly; subsequent Release is idempotent.
+        Check(wrt.Resize(dev, Extent2D{0u, 0u}).IsOk() && !wrt.IsValid(), "p10_wrt_zero_resize_releases");
+        Check(wrt.Release(dev).IsOk(), "p10_wrt_release_idempotent");
+    }
+
+    // 5. RenderPipeline dead-pass culling toggle, UnregisterPass invalidation, on-demand BuildDiagnosticEdges, null guards.
+    {
+        RenderTarget rtA, rtB;
+        RenderTargetDesc rtD{};
+        rtD.extent = {16u, 16u};
+        rtD.colorFormat = Format::RGBA8Unorm;
+        rtD.hasDepth = false;
+        Check(rtA.Create(dev, rtD).IsOk() && rtB.Create(dev, rtD).IsOk(), "p10_graph_rts_create");
+
+        RenderPipeline graph;
+        Check(graph.Initialize(alloc).IsOk(), "p10_graph_init");
+
+        // Null device / null encoder fail closed.
+        RenderContext nullCtx{};
+        Check(graph.Render(nullCtx).IsErr(), "p10_graph_null_ctx_rejected");
+
+        // Dead transient-only pass (AllowCulling + transient output, no consumer) vs live side-effect pass.
+        SampleToColorPass deadPass;
+        deadPass.nameView = StringView("DeadTransient");
+        deadPass.slotValue = PassSlot::PreWorld2D;
+        deadPass.colorTex = rtA.ColorTexture();
+        deadPass.colorView = rtA.ColorView();
+        deadPass.extraFlags = PassFlags::AllowCulling;
+        deadPass.transientColor = true;
+
+        SampleToColorPass livePass;
+        livePass.nameView = StringView("LiveSideEffect");
+        livePass.slotValue = PassSlot::World2DOpaque;
+        livePass.colorTex = rtB.ColorTexture();
+        livePass.colorView = rtB.ColorView();
+        livePass.extraFlags = PassFlags::HasSideEffect;
+
+        Check(graph.RegisterPass(&deadPass).IsOk() && graph.RegisterPass(&livePass).IsOk(), "p10_graph_reg_passes");
+        CommandEncoder gEnc1;
+        Check(gEnc1.Initialize(dev, alloc).IsOk(), "p10_genc1");
+        RenderContext gCtx{};
+        gCtx.device = &dev;
+        gCtx.encoder = &gEnc1;
+        gCtx.sceneColorView = rtB.ColorView();
+        gCtx.enableDeadPassCulling = true;
+        gCtx.generateDiagnosticEdges = false;
+        Check(graph.Render(gCtx).IsOk(), "p10_graph_cull_render_ok");
+        Check(!deadPass.executed && livePass.executed && graph.LastPlanStats().culledPassCount == 1u,
+              "p10_graph_dead_pass_culled");
+
+        // Disable dead-pass culling -> invalidates cache with CullingPolicyChanged and executes deadPass!
+        deadPass.executed = false;
+        livePass.executed = false;
+        CommandEncoder gEnc2;
+        Check(gEnc2.Initialize(dev, alloc).IsOk(), "p10_genc2");
+        gCtx.encoder = &gEnc2;
+        gCtx.enableDeadPassCulling = false;
+        Check(graph.Render(gCtx).IsOk(), "p10_graph_nocull_render_ok");
+        Check(deadPass.executed && livePass.executed && graph.LastPlanStats().culledPassCount == 0u &&
+                      HasInvalidation(graph.LastPlanStats().invalidationReasons,
+                                      PlanInvalidationReason::CullingPolicyChanged),
+              "p10_graph_culling_toggle_invalidates_and_runs");
+
+        // Connect livePass to sample rtA -> BuildDiagnosticEdges produces RAW edge on demand!
+        livePass.sampledTex = rtA.ColorTexture();
+        CommandEncoder gEnc3;
+        Check(gEnc3.Initialize(dev, alloc).IsOk(), "p10_genc3");
+        gCtx.encoder = &gEnc3;
+        gCtx.enableDeadPassCulling = true;
+        gCtx.generateDiagnosticEdges = false;
+        Check(graph.Render(gCtx).IsOk() && graph.CompiledEdges().IsEmpty(), "p10_graph_diag_edges_off_initially");
+        Check(graph.BuildDiagnosticEdges().IsOk() && graph.CompiledEdges().Size() >= 1u &&
+                      graph.CompiledEdges()[0].kind == DependencyKind::ReadAfterWrite,
+              "p10_graph_on_demand_raw_edge_built");
+
+        // UnregisterPass invalidates plan cache with PassRegistrationChanged.
+        Check(graph.UnregisterPass(&deadPass).IsOk(), "p10_graph_unreg_dead");
+        livePass.sampledTex = TextureHandle{};
+        CommandEncoder gEnc4;
+        Check(gEnc4.Initialize(dev, alloc).IsOk(), "p10_genc4");
+        gCtx.encoder = &gEnc4;
+        Check(graph.Render(gCtx).IsOk() &&
+                      HasInvalidation(graph.LastPlanStats().invalidationReasons,
+                                      PlanInvalidationReason::PassRegistrationChanged),
+              "p10_graph_unreg_invalidates_cache");
+
+        Check(rtA.Destroy(dev).IsOk() && rtB.Destroy(dev).IsOk(), "p10_graph_rts_destroy");
+    }
+
+    Check(dev.WaitIdle().IsOk(), "p10_wait_idle");
+    dev.CollectGarbage();
+}
+
 } // namespace
 
 int main() {
@@ -1315,6 +1921,9 @@ int main() {
     TestP06_05_Td014PreflightAndMidExecRecovery(alloc);
     TestP06_06_V08StencilAndV13ReadbackFeedbackMsaa(alloc);
     TestP06_07_DynamicSizePlanCacheHitWithExactRangeCheck(alloc);
+    TestP06_08_SyncResourceStateAndBarrierCompiler(alloc);
+    TestP06_09_ViewportSafeAreaAndClampingHardening();
+    TestP06_10_RenderTargetPoolOutputRouteAndGraphHardening(alloc);
 
     const uint64_t leaks = heap.ActiveCount();
     Check(leaks == 0u, "p06_foundation_zero_leaks");

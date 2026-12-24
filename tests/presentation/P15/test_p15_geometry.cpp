@@ -1,8 +1,10 @@
 #include "geometry.hpp"
+#include "../../../engine/runtime_2d/presentation/sprites/sprite_geometry.hpp"
 #include "tests/test_harness.hpp"
 
 #include <cmath>
 #include <cstdio>
+#include <limits>
 
 namespace {
 
@@ -976,6 +978,427 @@ void TestAAFringeStateMachineAndCache(TestContext& ctx) {
     P15_CHECK(ctx, alloc.ActiveBytes() == 0u);
 }
 
+// ---- Test 10: Round 8 sprite_geometry.hpp 9-slice, UV, degenerate & overflow guards ----
+void TestRound8SpriteGeometryGuards(TestContext& ctx) {
+    namespace spr = nova::presentation::sprites;
+    const float kNaN = std::numeric_limits<float>::quiet_NaN();
+    const float kInf = std::numeric_limits<float>::infinity();
+    const float kNegInf = -std::numeric_limits<float>::infinity();
+
+    // 1. 9-slice axis partition: normal (with PPU), exact boundary, proportional compression & invalid rejections.
+    {
+        // Normal non-compressed: src=100, borders=(10, 20), ppu=2 -> natural=(5, 10), target=50 -> [0, 5, 40, 50].
+        const spr::NineSliceAxisLayout normal = spr::ComputeSafeNineSliceAxisLayout(100.0f, 10.0f, 20.0f, 2.0f, 50.0f);
+        P15_CHECK(ctx, normal.valid && !normal.bordersCompressed);
+        P15_CHECK(ctx, ApproxF(normal.srcBounds[0], 0.0f) && ApproxF(normal.srcBounds[1], 10.0f) &&
+                           ApproxF(normal.srcBounds[2], 80.0f) && ApproxF(normal.srcBounds[3], 100.0f));
+        P15_CHECK(ctx, ApproxF(normal.dstBounds[0], 0.0f) && ApproxF(normal.dstBounds[1], 5.0f) &&
+                           ApproxF(normal.dstBounds[2], 40.0f) && ApproxF(normal.dstBounds[3], 50.0f));
+
+        // Exact source border sum == srcTotal, exact natural border sum == targetTotal -> valid, zero-width center, not compressed.
+        const spr::NineSliceAxisLayout exactFit = spr::ComputeSafeNineSliceAxisLayout(30.0f, 10.0f, 20.0f, 1.0f, 30.0f);
+        P15_CHECK(ctx, exactFit.valid && !exactFit.bordersCompressed &&
+                           ApproxF(exactFit.dstBounds[1], 10.0f) && ApproxF(exactFit.dstBounds[2], 10.0f));
+
+        // Proportional compression: borders (6, 18) = 24 > target 8 -> ratio 1:3 => (2, 6) => [0, 2, 2, 8].
+        const spr::NineSliceAxisLayout comp = spr::ComputeSafeNineSliceAxisLayout(40.0f, 6.0f, 18.0f, 1.0f, 8.0f);
+        P15_CHECK(ctx, comp.valid && comp.bordersCompressed);
+        P15_CHECK(ctx, ApproxF(comp.dstBounds[0], 0.0f) && ApproxF(comp.dstBounds[1], 2.0f) &&
+                           ApproxF(comp.dstBounds[2], 2.0f) && ApproxF(comp.dstBounds[3], 8.0f));
+
+        // Zero borders -> full center stretch [0, 0, target, target].
+        const spr::NineSliceAxisLayout zeroB = spr::ComputeSafeNineSliceAxisLayout(32.0f, 0.0f, 0.0f, 1.0f, 64.0f);
+        P15_CHECK(ctx, zeroB.valid && !zeroB.bordersCompressed &&
+                           ApproxF(zeroB.dstBounds[1], 0.0f) && ApproxF(zeroB.dstBounds[2], 64.0f));
+
+        // Reject invalid/NaN/Inf/zero/negative/border-overflow inputs.
+        P15_CHECK(ctx, !spr::ComputeSafeNineSliceAxisLayout(0.0f, 0.0f, 0.0f, 1.0f, 10.0f).valid);
+        P15_CHECK(ctx, !spr::ComputeSafeNineSliceAxisLayout(10.0f, 0.0f, 0.0f, 0.0f, 10.0f).valid);
+        P15_CHECK(ctx, !spr::ComputeSafeNineSliceAxisLayout(10.0f, 0.0f, 0.0f, 1.0f, 0.0f).valid);
+        P15_CHECK(ctx, !spr::ComputeSafeNineSliceAxisLayout(10.0f, -1.0f, 0.0f, 1.0f, 10.0f).valid);
+        P15_CHECK(ctx, !spr::ComputeSafeNineSliceAxisLayout(10.0f, 0.0f, -1.0f, 1.0f, 10.0f).valid);
+        P15_CHECK(ctx, !spr::ComputeSafeNineSliceAxisLayout(10.0f, 6.0f, 5.0f, 1.0f, 20.0f).valid);
+        P15_CHECK(ctx, !spr::ComputeSafeNineSliceAxisLayout(kNaN, 1.0f, 1.0f, 1.0f, 10.0f).valid);
+        P15_CHECK(ctx, !spr::ComputeSafeNineSliceAxisLayout(10.0f, kInf, 1.0f, 1.0f, 10.0f).valid);
+        P15_CHECK(ctx, !spr::ComputeSafeNineSliceAxisLayout(10.0f, 1.0f, 1.0f, kNegInf, 10.0f).valid);
+        P15_CHECK(ctx, !spr::ComputeSafeNineSliceAxisLayout(10.0f, 1.0f, 1.0f, 1.0f, kInf).valid);
+
+        // Source border u16 sum checks (including uint16 max sum 65535 + 65535 = 131070).
+        P15_CHECK(ctx, spr::IsValidNineSliceSourceBorders(100u, 100u, 50u, 50u, 25u, 75u));
+        P15_CHECK(ctx, !spr::IsValidNineSliceSourceBorders(100u, 100u, 51u, 50u, 0u, 0u));
+        P15_CHECK(ctx, !spr::IsValidNineSliceSourceBorders(0u, 100u, 0u, 0u, 0u, 0u));
+        P15_CHECK(ctx, spr::IsValidNineSliceSourceBorders(131070u, 10u, 65535u, 65535u, 5u, 5u));
+        P15_CHECK(ctx, !spr::IsValidNineSliceSourceBorders(131069u, 10u, 65535u, 65535u, 5u, 5u));
+    }
+
+    // 2. Extent, UV bounds, source crop, and atlas physical rect guards.
+    {
+        P15_CHECK(ctx, spr::IsValidPositiveExtent(Vec2(1.0f, 1.0f)));
+        P15_CHECK(ctx, !spr::IsValidPositiveExtent(Vec2(0.0f, 1.0f)));
+        P15_CHECK(ctx, !spr::IsValidPositiveExtent(Vec2(1.0f, -0.0f)));
+        P15_CHECK(ctx, !spr::IsValidPositiveExtent(Vec2(-1.0f, 1.0f)));
+        P15_CHECK(ctx, !spr::IsValidPositiveExtent(Vec2(kNaN, 1.0f)));
+        P15_CHECK(ctx, !spr::IsValidPositiveExtent(Vec2(1.0f, kInf)));
+        P15_CHECK(ctx, spr::IsValidNonNegativeExtent(Vec2(0.0f, 0.0f)));
+        P15_CHECK(ctx, !spr::IsValidNonNegativeExtent(Vec2(0.0f, -1e-6f)));
+        P15_CHECK(ctx, !spr::IsValidNonNegativeExtent(Vec2(kNegInf, 1.0f)));
+
+        P15_CHECK(ctx, spr::IsValidNormalizedUvBounds(Vec2(0.0f, 0.0f), Vec2(1.0f, 1.0f)));
+        P15_CHECK(ctx, spr::IsValidNormalizedUvBounds(Vec2(0.25f, 0.1f), Vec2(0.75f, 0.9f)));
+        P15_CHECK(ctx, !spr::IsValidNormalizedUvBounds(Vec2(0.5f, 0.0f), Vec2(0.5f, 1.0f)));
+        P15_CHECK(ctx, !spr::IsValidNormalizedUvBounds(Vec2(0.6f, 0.0f), Vec2(0.4f, 1.0f)));
+        P15_CHECK(ctx, !spr::IsValidNormalizedUvBounds(Vec2(-0.001f, 0.0f), Vec2(1.0f, 1.0f)));
+        P15_CHECK(ctx, !spr::IsValidNormalizedUvBounds(Vec2(0.0f, 0.0f), Vec2(1.0f, 1.001f)));
+        P15_CHECK(ctx, !spr::IsValidNormalizedUvBounds(Vec2(0.0f, kNaN), Vec2(1.0f, 1.0f)));
+
+        P15_CHECK(ctx, spr::IsValidSourceCropRect(64u, 64u, 16u, 16u, 48u, 48u));
+        P15_CHECK(ctx, spr::IsValidSourceCropRect(64u, 64u, 64u, 64u, 0u, 0u));
+        P15_CHECK(ctx, !spr::IsValidSourceCropRect(0u, 64u, 0u, 0u, 0u, 0u));
+        P15_CHECK(ctx, !spr::IsValidSourceCropRect(64u, 64u, UINT32_MAX, 0u, 2u, 1u)); // u32 wraparound!
+        P15_CHECK(ctx, !spr::IsValidSourceCropRect(64u, 64u, 0u, UINT32_MAX, 1u, 2u));
+        P15_CHECK(ctx, !spr::IsValidSourceCropRect(64u, 64u, 32u, 0u, 33u, 10u));
+
+        P15_CHECK(ctx, spr::IsValidAtlasPhysicalRect(spr::kMinAtlasDimension, spr::kMinAtlasDimension, 0u, 0u, 3u, 3u));
+        P15_CHECK(ctx, spr::IsValidAtlasPhysicalRect(spr::kMaxAtlasDimension, spr::kMaxAtlasDimension, 4000u, 4000u,
+                                                     96u, 96u));
+        P15_CHECK(ctx, !spr::IsValidAtlasPhysicalRect(2u, 64u, 0u, 0u, 1u, 1u));   // below kMinAtlasDimension
+        P15_CHECK(ctx, !spr::IsValidAtlasPhysicalRect(4097u, 64u, 0u, 0u, 1u, 1u)); // above kMaxAtlasDimension
+        P15_CHECK(ctx, !spr::IsValidAtlasPhysicalRect(64u, 64u, 0u, 0u, 0u, 4u));   // zero tile width
+        P15_CHECK(ctx, !spr::IsValidAtlasPhysicalRect(64u, 64u, 60u, 0u, 5u, 4u));  // exceeds pageWidth
+    }
+
+    // 3. Degenerate transforms, large-coordinate double-precision quad area, and contour topology guards.
+    {
+        P15_CHECK(ctx, !spr::IsDegenerateTransform2D(Transform2D::Identity()));
+        P15_CHECK(ctx, !spr::IsDegenerateTransform2D(Transform2D::Scaling(Vec2(-1.0f, 1.0f))));
+        P15_CHECK(ctx, spr::IsDegenerateTransform2D(Transform2D(1.0f, 2.0f, 0.0f, 2.0f, 4.0f, 0.0f))); // det == 0
+        P15_CHECK(ctx, spr::IsDegenerateTransform2D(Transform2D(kNaN, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f)));
+        P15_CHECK(ctx, spr::IsDegenerateTransform2D(Transform2D::Identity(), -1.0)); // negative detEps
+
+        // Large coordinates (1e7f + unit square) must still compute exact double-precision area = 1.0!
+        const float big = 1.0e7f;
+        P15_CHECK(ctx, !spr::IsDegenerateQuad(Vec2(big, big), Vec2(big + 2.0f, big), Vec2(big + 2.0f, big + 2.0f),
+                                              Vec2(big, big + 2.0f)));
+        P15_CHECK(ctx, spr::IsDegenerateQuad(Vec2(0.0f, 0.0f), Vec2(5.0f, 5.0f), Vec2(10.0f, 10.0f), Vec2(2.0f, 2.0f)));
+        P15_CHECK(ctx, spr::IsDegenerateQuad(Vec2(0.0f, 0.0f), Vec2(1.0f, 0.0f), Vec2(1.0f, 1.0f), Vec2(0.0f, 1.0f),
+                                             -1.0)); // negative areaEps rejected
+
+        const Vec2 quadV[4] = {Vec2(0.0f, 0.0f), Vec2(4.0f, 0.0f), Vec2(4.0f, 4.0f), Vec2(0.0f, 4.0f)};
+        const uint32_t quadI[6] = {0u, 1u, 2u, 0u, 2u, 3u};
+        const uint32_t badMod3[4] = {0u, 1u, 2u, 3u};
+        const uint32_t dupVert[3] = {0u, 2u, 2u};
+        const uint32_t oobVert[3] = {0u, 1u, 4u};
+        const Vec2 nanV[3] = {Vec2(0.0f, 0.0f), Vec2(kNaN, 0.0f), Vec2(0.0f, 4.0f)};
+        P15_CHECK(ctx, spr::IsValidContourMeshTopology(Span<const Vec2>(quadV, 4u), Span<const uint32_t>(quadI, 6u)));
+        P15_CHECK(ctx, !spr::IsValidContourMeshTopology(Span<const Vec2>(quadV, 2u), Span<const uint32_t>(quadI, 3u)));
+        P15_CHECK(ctx, !spr::IsValidContourMeshTopology(Span<const Vec2>(quadV, 4u), Span<const uint32_t>(badMod3, 4u)));
+        P15_CHECK(ctx, !spr::IsValidContourMeshTopology(Span<const Vec2>(quadV, 4u), Span<const uint32_t>(dupVert, 3u)));
+        P15_CHECK(ctx, !spr::IsValidContourMeshTopology(Span<const Vec2>(quadV, 4u), Span<const uint32_t>(oobVert, 3u)));
+        P15_CHECK(ctx, !spr::IsValidContourMeshTopology(Span<const Vec2>(nanV, 3u), Span<const uint32_t>(quadI, 3u)));
+    }
+
+    // 4. Checked integer overflow, quad/polygon counts, chunk bounds & ValidateResolvedSpriteSourceGeometry.
+    {
+        uint32_t u32Out = 0u;
+        uint64_t u64Out = 0u;
+        P15_CHECK(ctx, !spr::CheckedAddGeomU32(UINT32_MAX, 1u, u32Out));
+        P15_CHECK(ctx, !spr::CheckedMulGeomU32(0x10000u, 0x10000u, u32Out));
+        P15_CHECK(ctx, !spr::CheckedAddGeomU64(UINT64_MAX, 1u, u64Out));
+        P15_CHECK(ctx, !spr::CheckedMulGeomU64(UINT64_MAX, 2u, u64Out));
+
+        spr::SpriteGeometryBudget budget{};
+        spr::SpriteQuadGeometryCounts qCounts{};
+        P15_CHECK(ctx, spr::TryComputeQuadMeshCounts(0u, 5u, budget, qCounts) && qCounts.cellCount == 0u &&
+                           qCounts.vertexCount == 0u && qCounts.indexCount == 0u);
+        P15_CHECK(ctx, spr::TryComputeQuadMeshCounts(3u, 3u, budget, qCounts) && qCounts.cellCount == 9u &&
+                           qCounts.vertexCount == 36u && qCounts.indexCount == 54u);
+        P15_CHECK(ctx, !spr::TryComputeQuadMeshCounts(0x10000u, 0x10000u, budget, qCounts));
+        spr::SpriteGeometryBudget tightCells = budget;
+        tightCells.maxTiledCells = 8u;
+        P15_CHECK(ctx, !spr::TryComputeQuadMeshCounts(3u, 3u, tightCells, qCounts));
+        spr::SpriteGeometryBudget tightVerts = budget;
+        tightVerts.remainingFrameVertices = 35u;
+        P15_CHECK(ctx, !spr::TryComputeQuadMeshCounts(3u, 3u, tightVerts, qCounts));
+        spr::SpriteGeometryBudget tightIdx = budget;
+        tightIdx.remainingFrameIndices = 53u;
+        P15_CHECK(ctx, !spr::TryComputeQuadMeshCounts(3u, 3u, tightIdx, qCounts));
+
+        uint32_t polyIdx = 0u;
+        P15_CHECK(ctx, !spr::TryComputePolygonTriangleIndexCount(0u, polyIdx));
+        P15_CHECK(ctx, !spr::TryComputePolygonTriangleIndexCount(2u, polyIdx));
+        P15_CHECK(ctx, spr::TryComputePolygonTriangleIndexCount(3u, polyIdx) && polyIdx == 3u);
+        P15_CHECK(ctx, !spr::TryComputePolygonTriangleIndexCount(static_cast<size_t>(0x55555558u), polyIdx));
+
+        P15_CHECK(ctx, spr::IsValidSpriteMeshChunk(spr::SpriteMeshChunk{4u, 4u, 6u, 6u}, 8u, 12u));
+        P15_CHECK(ctx, !spr::IsValidSpriteMeshChunk(spr::SpriteMeshChunk{UINT32_MAX, 4u, 0u, 6u}, 16u, 24u));
+        P15_CHECK(ctx, !spr::IsValidSpriteMeshChunk(spr::SpriteMeshChunk{0u, 2u, 0u, 6u}, 16u, 24u));
+        P15_CHECK(ctx, !spr::IsValidSpriteMeshChunk(spr::SpriteMeshChunk{0u, 4u, 0u, 5u}, 16u, 24u));
+        P15_CHECK(ctx, !spr::IsValidSpriteMeshChunk(spr::SpriteMeshChunk{6u, 4u, 0u, 6u}, 8u, 24u));
+
+        // ValidateResolvedSpriteSourceGeometry end-to-end checks.
+        spr::ResolvedSpriteSource src{};
+        src.sourceWidth = 64u;
+        src.sourceHeight = 32u;
+        src.cropX = 4u;
+        src.cropY = 4u;
+        src.cropW = 56u;
+        src.cropH = 24u;
+        src.pixelsPerUnit = 16.0f;
+        src.defaultPivot = Vec2(0.5f, 0.5f);
+        src.borderLeft = 8u;
+        src.borderRight = 8u;
+        src.borderTop = 4u;
+        src.borderBottom = 4u;
+        src.usesAtlasPixels = false;
+        src.uvMin = Vec2(0.0f, 0.0f);
+        src.uvMax = Vec2(1.0f, 1.0f);
+        P15_CHECK(ctx, spr::ValidateResolvedSpriteSourceGeometry(src).IsOk());
+
+        spr::ResolvedSpriteSource bad = src;
+        bad.pixelsPerUnit = 0.0f;
+        P15_CHECK(ctx, spr::ValidateResolvedSpriteSourceGeometry(bad).IsErr());
+        bad = src;
+        bad.defaultPivot = Vec2(kNaN, 0.5f);
+        P15_CHECK(ctx, spr::ValidateResolvedSpriteSourceGeometry(bad).IsErr());
+        bad = src;
+        bad.cropX = 20u; // 20 + 56 > 64
+        P15_CHECK(ctx, spr::ValidateResolvedSpriteSourceGeometry(bad).IsErr());
+        bad = src;
+        bad.borderLeft = 40u;
+        bad.borderRight = 30u; // 70 > 64
+        P15_CHECK(ctx, spr::ValidateResolvedSpriteSourceGeometry(bad).IsErr());
+        bad = src;
+        bad.uvMin = Vec2(0.5f, 0.0f);
+        bad.uvMax = Vec2(0.5f, 1.0f);
+        P15_CHECK(ctx, spr::ValidateResolvedSpriteSourceGeometry(bad).IsErr());
+
+        // Atlas pixel path validation + fullyTransparent bypass.
+        spr::ResolvedSpriteSource atlasSrc = src;
+        atlasSrc.usesAtlasPixels = true;
+        atlasSrc.pageWidth = 256u;
+        atlasSrc.pageHeight = 256u;
+        atlasSrc.physX = 10u;
+        atlasSrc.physY = 10u;
+        atlasSrc.physW = 56u;
+        atlasSrc.physH = 24u;
+        P15_CHECK(ctx, spr::ValidateResolvedSpriteSourceGeometry(atlasSrc).IsOk());
+        atlasSrc.physX = 220u; // 220 + 56 > 256
+        P15_CHECK(ctx, spr::ValidateResolvedSpriteSourceGeometry(atlasSrc).IsErr());
+        atlasSrc.fullyTransparent = true; // Transparent sprite has no physical tile to sample -> allowed!
+        P15_CHECK(ctx, spr::ValidateResolvedSpriteSourceGeometry(atlasSrc).IsOk());
+    }
+}
+
+// ---- Test 11: P15 BuildNineSliceMesh, DynamicMesh2D 9-slice & Painter2D procedural shape guards ----
+void TestNineSliceAndProceduralShapeGuards(TestContext& ctx) {
+    TestAllocator alloc;
+    AllocatorContext ac = MakeAllocatorContext(alloc);
+    const float kNaN = std::numeric_limits<float>::quiet_NaN();
+
+    // 1. Standalone BuildNineSliceMesh: exact 16 verts, 54 indices, monotonic grid, proportional clamping, rejections.
+    {
+        NineSliceDesc desc{};
+        desc.targetRect = Rect2(Vec2(10.0f, 20.0f), Vec2(100.0f, 60.0f));
+        desc.uvRect = Rect2(Vec2(0.0f, 0.0f), Vec2(1.0f, 1.0f));
+        desc.margins = NineSliceMargins{10.0f, 8.0f, 20.0f, 12.0f};
+        desc.sourceSize = Vec2(50.0f, 40.0f);
+        FixedArray<Vertex2D, 16> verts{};
+        FixedArray<uint16_t, 54> indices{};
+        GeometryRejectInfo reject{};
+        P15_CHECK(ctx, BuildNineSliceMesh(desc, verts, indices, &reject).IsOk());
+
+        // Verify monotonic X/Y & U/V and positive signed area across all 18 triangles.
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            for (uint32_t c = 0u; c < 3u; ++c) {
+                P15_CHECK(ctx, verts[r * 4u + c].x <= verts[r * 4u + c + 1u].x);
+                P15_CHECK(ctx, verts[r * 4u + c].u <= verts[r * 4u + c + 1u].u);
+            }
+        }
+        for (uint32_t t = 0u; t < 54u; t += 3u) {
+            const Vertex2D& a = verts[indices[t]];
+            const Vertex2D& b = verts[indices[t + 1u]];
+            const Vertex2D& c = verts[indices[t + 2u]];
+            const float area2 = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+            P15_CHECK(ctx, area2 >= 0.0f);
+        }
+
+        // Proportional clamping when margins exceed target size (left=10, right=30 on width=20 -> 5 & 15, zero center).
+        NineSliceDesc cramped = desc;
+        cramped.targetRect = Rect2(Vec2(0.0f, 0.0f), Vec2(20.0f, 10.0f));
+        cramped.margins = NineSliceMargins{10.0f, 10.0f, 30.0f, 10.0f};
+        P15_CHECK(ctx, BuildNineSliceMesh(cramped, verts, indices, &reject).IsOk());
+        P15_CHECK(ctx, ApproxF(verts[1].x, 5.0f) && ApproxF(verts[2].x, 5.0f) && ApproxF(verts[3].x, 20.0f));
+        P15_CHECK(ctx, ApproxF(verts[4].y, 5.0f) && ApproxF(verts[8].y, 5.0f) && ApproxF(verts[12].y, 10.0f));
+
+        // Reject NaN, zero target size, negative margin, negative uvMargin.
+        NineSliceDesc bad = desc;
+        bad.targetRect.size.x = 0.0f;
+        P15_CHECK(ctx, BuildNineSliceMesh(bad, verts, indices, &reject).IsErr() &&
+                           reject.kind == GeometryRejectKind::InvalidInput);
+        bad = desc;
+        bad.margins.left = -1.0f;
+        P15_CHECK(ctx, BuildNineSliceMesh(bad, verts, indices, &reject).IsErr());
+        bad = desc;
+        bad.uvMargins.top = kNaN;
+        P15_CHECK(ctx, BuildNineSliceMesh(bad, verts, indices, &reject).IsErr() &&
+                           reject.kind == GeometryRejectKind::NonFiniteValue);
+
+        // DynamicMesh2D::BuildNineSliceMesh & Painter2D::DrawNineSlice produce exact 16 verts / 54 indices.
+        DynamicMesh2D dm;
+        P15_CHECK(ctx, dm.Initialize(ac).IsOk());
+        P15_CHECK(ctx, dm.BuildNineSliceMesh(desc, 1u, &reject).IsOk());
+        P15_CHECK(ctx, dm.Vertices().Size() == kNineSliceVertexCount && dm.Indices16().Size() == kNineSliceIndexCount);
+
+        Painter2D painter;
+        MemoryGeometrySink sink;
+        P15_CHECK(ctx, painter.Initialize(ac).IsOk() && sink.Initialize(ac).IsOk());
+        P15_CHECK(ctx, painter.DrawNineSlice(bad, &reject).IsErr()); // fails eagerly at record time
+        P15_CHECK(ctx, painter.DrawNineSlice(desc, &reject).IsOk());
+        const auto pRes = painter.Submit(sink, GeometrySubmitMeta{});
+        P15_CHECK(ctx, pRes.IsOk() && pRes.Value().totalVertices == 16u && pRes.Value().totalIndices == 54u);
+    }
+
+    // 2. Painter2D procedural shapes: FillRoundedRectAA, FillRadialCooldown, StrokeCubicBezier, StrokeDashedPolyline.
+    {
+        Painter2D painter;
+        MemoryGeometrySink sink;
+        P15_CHECK(ctx, painter.Initialize(ac).IsOk() && sink.Initialize(ac).IsOk());
+        GeometryRejectInfo reject{};
+
+        // Reject negative/zero/NaN parameters fail-closed.
+        P15_CHECK(ctx, painter.FillRoundedRectAA(Rect2(Vec2(0, 0), Vec2(0, 20)), 4.0f, FillStyle2D{}, 1.0f, &reject).IsErr());
+        P15_CHECK(ctx, painter.FillRoundedRectAA(Rect2(Vec2(0, 0), Vec2(20, 20)), 4.0f, FillStyle2D{}, 0.0f, &reject).IsErr());
+        P15_CHECK(ctx, painter.FillRadialCooldown(Vec2(0, 0), 20.0f, 20.0f, 0.5f, FillStyle2D{}, -kHalfPiF, true, 0u, &reject).IsErr());
+        P15_CHECK(ctx, painter.FillRadialCooldown(Vec2(0, 0), 10.0f, 20.0f, kNaN, FillStyle2D{}, -kHalfPiF, true, 0u, &reject).IsErr());
+        P15_CHECK(ctx, painter.StrokeCubicBezier(Vec2(0, 0), Vec2(kNaN, 0), Vec2(5, 5), Vec2(10, 0), StrokeStyle2D{}, 8u, &reject).IsErr());
+        const Vec2 onePt[1] = {Vec2(0, 0)};
+        P15_CHECK(ctx, painter.StrokeDashedPolyline(Span<const Vec2>(onePt, 1u), false, 4.0f, 2.0f, 0.0f,
+                                                    StrokeStyle2D{}, &reject)
+                           .IsErr());
+
+        // Valid calls: FillRadialCooldown progress==0 emits 0 commands; progress==0.5 emits geometry; AA rounded rect & dashed polyline succeed.
+        P15_CHECK(ctx, painter.FillRadialCooldown(Vec2(0, 0), 10.0f, 20.0f, 0.0f, FillStyle2D{}).IsOk());
+        P15_CHECK(ctx, painter.RecordedCommandCount() == 0u);
+        P15_CHECK(ctx, painter.FillRadialCooldown(Vec2(0, 0), 10.0f, 20.0f, 0.5f, FillStyle2D{}).IsOk());
+        P15_CHECK(ctx, painter.FillRoundedRectAA(Rect2(Vec2(0, 0), Vec2(40, 20)), 50.0f, FillStyle2D{}).IsOk());
+        StrokeStyle2D st{};
+        st.strip.widthStart = 2.0f;
+        st.strip.widthEnd = 2.0f;
+        const Vec2 dashLine[3] = {Vec2(0, 0), Vec2(20, 0), Vec2(20, 20)};
+        P15_CHECK(ctx, painter.StrokeDashedPolyline(Span<const Vec2>(dashLine, 3u), false, 5.0f, 3.0f, 0.0f, st).IsOk());
+        const auto stRes = painter.Submit(sink, GeometrySubmitMeta{});
+        P15_CHECK(ctx, stRes.IsOk() && stRes.Value().totalVertices > 0u && stRes.Value().totalIndices > 0u);
+    }
+
+    P15_CHECK(ctx, alloc.ActiveBlocks() == 0u && alloc.ActiveBytes() == 0u);
+}
+
+// ---- Test 12: MemoryGeometrySink overflow/cancel & DynamicMesh2D OOM atomic rollback ----
+void TestSinkOverflowAndDynamicMeshOomRollback(TestContext& ctx) {
+    TestAllocator alloc;
+    AllocatorContext ac = MakeAllocatorContext(alloc);
+
+    // 1. MemoryGeometrySink: overflow, stale device gen, nested reservation, over-write, CancelReservation.
+    {
+        MemoryGeometrySink sink;
+        P15_CHECK(ctx, sink.Initialize(ac).IsOk());
+        sink.SetDeviceGeneration(7u);
+
+        GeometryRejectInfo reject{};
+        GeometryReservationRequest staleReq{};
+        staleReq.segmentCount = 1u;
+        staleReq.totalVertices = 3u;
+        staleReq.totalIndices16 = 3u;
+        staleReq.totalPayloadBytes = 66u;
+        staleReq.deviceGeneration = 6u;
+        P15_CHECK(ctx, sink.BeginAtomicReservation(staleReq, &reject).Code() == ErrorCode::VersionMismatch);
+        P15_CHECK(ctx, reject.kind == GeometryRejectKind::StaleGeneration);
+
+        // Integer overflow in reservation addition (UINT64_MAX) -> SizeOverflow.
+        GeometryReservationRequest okReq = staleReq;
+        okReq.deviceGeneration = 7u;
+        const auto tok1 = sink.BeginAtomicReservation(okReq, &reject);
+        P15_CHECK(ctx, tok1.IsOk());
+        // Nested reservation rejected!
+        P15_CHECK(ctx, sink.BeginAtomicReservation(okReq, &reject).Code() == ErrorCode::InvalidState);
+
+        const Vertex2D triV[3] = {
+            {0.0f, 0.0f, 0xFFFFFFFFu, 0.0f, 0.0f},
+            {4.0f, 0.0f, 0xFFFFFFFFu, 1.0f, 0.0f},
+            {0.0f, 4.0f, 0xFFFFFFFFu, 0.0f, 1.0f},
+        };
+        const uint16_t triI[3] = {0u, 1u, 2u};
+        GeometrySegmentView seg{};
+        seg.vertices = Span<const Vertex2D>(triV, 3u);
+        seg.indices16 = Span<const uint16_t>(triI, 3u);
+        seg.indexFormat = rhi::IndexFormat::Uint16;
+        P15_CHECK(ctx, sink.WriteReservedSegment(tok1.Value(), seg).IsOk());
+        // 2nd segment exceeds reserved segmentCount=1 -> OutOfCapacity!
+        P15_CHECK(ctx, sink.WriteReservedSegment(tok1.Value(), seg).Code() == ErrorCode::OutOfCapacity);
+        // Cancel rolls back all staged verts/indices/segments cleanly!
+        sink.CancelReservation(tok1.Value());
+        P15_CHECK(ctx, !sink.HasActiveReservation() && sink.Segments().IsEmpty() && sink.Vertices().IsEmpty() &&
+                           sink.Indices16().IsEmpty() && sink.CommittedPayloadBytes() == 0u);
+
+        // Commit 1 segment, then attempt reservation whose totalPayloadBytes overflows UINT64_MAX.
+        const auto tok2 = sink.BeginAtomicReservation(okReq, &reject);
+        P15_CHECK(ctx, tok2.IsOk() && sink.WriteReservedSegment(tok2.Value(), seg).IsOk() &&
+                           sink.CommitReservation(tok2.Value()).IsOk());
+        P15_CHECK(ctx, sink.CommittedPayloadBytes() == 66u);
+        GeometryReservationRequest overflowReq = okReq;
+        overflowReq.totalPayloadBytes = UINT64_MAX;
+        P15_CHECK(ctx, sink.BeginAtomicReservation(overflowReq, &reject).Code() == ErrorCode::SizeOverflow);
+        P15_CHECK(ctx, reject.kind == GeometryRejectKind::IndexOverflow);
+    }
+
+    // 2. DynamicMesh2D OOM rollback during SetMeshData and ApplyPartialUpdate preserves prior mesh atomically!
+    {
+        DynamicMesh2D mesh;
+        P15_CHECK(ctx, mesh.Initialize(ac).IsOk());
+        const Vertex2D v[3] = {
+            {0.0f, 0.0f, 0xFFFFFFFFu, 0.0f, 0.0f},
+            {8.0f, 0.0f, 0xFFFFFFFFu, 1.0f, 0.0f},
+            {0.0f, 8.0f, 0xFFFFFFFFu, 0.0f, 1.0f},
+        };
+        const uint16_t idx[3] = {0u, 1u, 2u};
+        const SubMeshRange sub[1] = {{0u, 3u, 0u, 0u}};
+        P15_CHECK(ctx, mesh.SetMeshData(Span<const Vertex2D>(v, 3u), rhi::IndexFormat::Uint16,
+                                        Span<const uint16_t>(idx, 3u), Span<const uint32_t>{},
+                                        Span<const SubMeshRange>(sub, 1u), 1u)
+                           .IsOk());
+        P15_CHECK(ctx, mesh.ContentVersion() == 1u && ApproxF(mesh.LocalBounds().size.x, 8.0f));
+
+        // Inject OOM during replacement SetMeshData -> returns OutOfMemory and leaves v1 intact!
+        const Vertex2D v2[3] = {
+            {0.0f, 0.0f, 0xFF0000FFu, 0.0f, 0.0f},
+            {99.0f, 0.0f, 0xFF0000FFu, 1.0f, 0.0f},
+            {0.0f, 99.0f, 0xFF0000FFu, 0.0f, 1.0f},
+        };
+        GeometryRejectInfo reject{};
+        alloc.FailAll();
+        const auto oomSet = mesh.SetMeshData(Span<const Vertex2D>(v2, 3u), rhi::IndexFormat::Uint16,
+                                             Span<const uint16_t>(idx, 3u), Span<const uint32_t>{},
+                                             Span<const SubMeshRange>(sub, 1u), 1u, &reject);
+        P15_CHECK(ctx, oomSet.Code() == ErrorCode::OutOfMemory && reject.kind == GeometryRejectKind::CapacityExceeded);
+        P15_CHECK(ctx, mesh.ContentVersion() == 1u && ApproxF(mesh.LocalBounds().size.x, 8.0f) &&
+                           ApproxF(mesh.Vertices()[1].x, 8.0f));
+
+        // Inject OOM during ApplyPartialUpdate -> leaves v1 intact!
+        const VertexRangePatch patch[1] = {{0u, Span<const Vertex2D>(v2, 1u)}};
+        DynamicMeshUpdate upd{};
+        upd.expectedSourceVersion = 1u;
+        upd.vertexPatches = Span<const VertexRangePatch>(patch, 1u);
+        P15_CHECK(ctx, mesh.ApplyPartialUpdate(upd, 1u, &reject).Code() == ErrorCode::OutOfMemory);
+        P15_CHECK(ctx, mesh.ContentVersion() == 1u && ApproxF(mesh.Vertices()[0].x, 0.0f));
+
+        // Restore allocations -> update succeeds cleanly!
+        alloc.AllowAll();
+        P15_CHECK(ctx, mesh.ApplyPartialUpdate(upd, 1u, &reject).IsOk() && mesh.ContentVersion() == 2u);
+    }
+
+    P15_CHECK(ctx, alloc.ActiveBlocks() == 0u && alloc.ActiveBytes() == 0u);
+}
+
 } // namespace
 
 int main() {
@@ -990,6 +1413,12 @@ int main() {
     RunCase(ctx, "P15-08 Primitives Subdivision & Gradients (V14 5.1-5.2)",
             TestPainterPrimitivesSubdivisionAndGradients);
     RunCase(ctx, "P15-09 AA Fringe StateMachine & Cache (V14 5.3 6.2)", TestAAFringeStateMachineAndCache);
+    RunCase(ctx, "P15-10 Round 8 sprite_geometry.hpp 9-Slice UV Degenerate & Overflow",
+            TestRound8SpriteGeometryGuards);
+    RunCase(ctx, "P15-11 BuildNineSliceMesh DynamicMesh & Painter2D Shape Guards",
+            TestNineSliceAndProceduralShapeGuards);
+    RunCase(ctx, "P15-12 Sink Overflow Cancel & DynamicMesh OOM Rollback",
+            TestSinkOverflowAndDynamicMeshOomRollback);
 
     printf("P15 summary cases=%llu checks=%llu failures=%llu failed_cases=%llu\n",
            static_cast<unsigned long long>(ctx.cases), static_cast<unsigned long long>(ctx.checks),

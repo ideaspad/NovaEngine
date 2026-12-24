@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <utility>
 
 #include "memory/allocator.hpp"
@@ -699,14 +700,14 @@ void TestP11V06SortingGroups(TestContext& ctx) {
 
             // Groups: 1=A, 2=AC(child of A), 3=B, 4=BC(child of B, clipChain=77).
             SortingGroupNode2D groups[4]{};
-            groups[0] = SortingGroupNode2D{1u, 0u, 2, 0, SortingMode2D::NormalPainterOrder, {0, 1}, {0, aY}, 0.0f,
-                                           SourceOrderKey2D{10u, 0u, 0u}, 11u, true, false};
-            groups[1] = SortingGroupNode2D{2u, 1u, 2, -1, SortingMode2D::NormalPainterOrder, {0, 1}, {0, aY}, 0.0f,
-                                           SourceOrderKey2D{10u, 1u, 0u}, 0u, true, false};
-            groups[2] = SortingGroupNode2D{3u, 0u, 2, 0, SortingMode2D::NormalPainterOrder, {0, 1}, {0, bY}, 0.0f,
-                                           SourceOrderKey2D{20u, 0u, 0u}, 77u, true, false};
-            groups[3] = SortingGroupNode2D{4u, 3u, 2, -1, SortingMode2D::NormalPainterOrder, {0, 1}, {0, bY}, 0.0f,
-                                           SourceOrderKey2D{20u, 1u, 0u}, 0u, true, bcSortAtRoot};
+            groups[0] = SortingGroupNode2D{1u, 0u, 2, 0, SortingMode2D::NormalPainterOrder, {0, 1}, YSortRange2D{},
+                                           {0, aY}, 0.0f, SourceOrderKey2D{10u, 0u, 0u}, 11u, true, false};
+            groups[1] = SortingGroupNode2D{2u, 1u, 2, -1, SortingMode2D::NormalPainterOrder, {0, 1}, YSortRange2D{},
+                                           {0, aY}, 0.0f, SourceOrderKey2D{10u, 1u, 0u}, 0u, true, false};
+            groups[2] = SortingGroupNode2D{3u, 0u, 2, 0, SortingMode2D::NormalPainterOrder, {0, 1}, YSortRange2D{},
+                                           {0, bY}, 0.0f, SourceOrderKey2D{20u, 0u, 0u}, 77u, true, false};
+            groups[3] = SortingGroupNode2D{4u, 3u, 2, -1, SortingMode2D::NormalPainterOrder, {0, 1}, YSortRange2D{},
+                                           {0, bY}, 0.0f, SourceOrderKey2D{20u, 1u, 0u}, 0u, true, bcSortAtRoot};
 
             SortingLeafItem2D leaves[9]{};
             // A parts
@@ -772,8 +773,10 @@ void TestP11V06SortingGroups(TestContext& ctx) {
         // --- Negative checks: cycle, duplicate key, zero axis, out-of-order plan to Batcher2D ---
         SortingDomainDesc2D simpleDom{};
         SortingGroupNode2D cyclic[2]{};
-        cyclic[0] = SortingGroupNode2D{1u, 2u, 0, 0, SortingMode2D::NormalPainterOrder, {0, 1}, {0, 0}, 0, {1, 0, 0}};
-        cyclic[1] = SortingGroupNode2D{2u, 1u, 0, 0, SortingMode2D::NormalPainterOrder, {0, 1}, {0, 0}, 0, {2, 0, 0}};
+        cyclic[0] = SortingGroupNode2D{1u, 2u, 0, 0, SortingMode2D::NormalPainterOrder, {0, 1}, YSortRange2D{},
+                                       {0, 0}, 0, {1, 0, 0}};
+        cyclic[1] = SortingGroupNode2D{2u, 1u, 0, 0, SortingMode2D::NormalPainterOrder, {0, 1}, YSortRange2D{},
+                                       {0, 0}, 0, {2, 0, 0}};
         NOVA_CHECK(ctx, sorter.BuildPlan(simpleDom, Span<const SortingGroupNode2D>(cyclic, 2u),
                                          Span<const SortingLeafItem2D>{})
                             .Code() == ErrorCode::InvalidArgument);
@@ -1141,8 +1144,8 @@ void TestP11Td020AndDiagnostics(TestContext& ctx) {
 
         // Path B/C: Ordered segment with physicalPassBoundaryBefore=true blocks physical pass merge!
         OrderedDrawEntry2D entries[2]{};
-        entries[0] = OrderedDrawEntry2D{1u, 0u, 10u, 0u, 0, 0, 0.0f, {1u, 0u, 0u}, 0u};
-        entries[1] = OrderedDrawEntry2D{2u, 1u, 20u, 0u, 0, 0, 0.0f, {2u, 0u, 0u}, 0u};
+        entries[0] = OrderedDrawEntry2D{1u, 0u, 10u, 0u, 0, 0, 0.0f, 0u, {1u, 0u, 0u}, 0u};
+        entries[1] = OrderedDrawEntry2D{2u, 1u, 20u, 0u, 0, 0, 0.0f, 0u, {2u, 0u, 0u}, 0u};
         OrderedSegment2D segs[2]{};
         segs[0] = OrderedSegment2D{0u, 1u, 1u, 1u, 10u, 0u, SortingMode2D::NormalPainterOrder, 1u, 1u, false};
         segs[1] = OrderedSegment2D{1u, 1u, 2u, 2u, 20u, 0u, SortingMode2D::NormalPainterOrder, 2u, 1u, true};
@@ -1154,6 +1157,343 @@ void TestP11Td020AndDiagnostics(TestContext& ctx) {
                             batcher.Stats().physicalPassBoundaryCount == 1u);
     }
     NOVA_CHECK(ctx, alloc.ActiveBlocks() == 0u);
+}
+
+// ============================================================================
+// P11-07: Quantized Y-Sort Keys, ComposedSortKey2D & SortingDomain2D Hardening
+// ============================================================================
+void TestP11QuantizedYSortAndDepthGuards(TestContext& ctx) {
+    TestAllocator alloc;
+    {
+        const float kNaN = std::numeric_limits<float>::quiet_NaN();
+        const float kInf = std::numeric_limits<float>::infinity();
+
+        // 1. ValidateYSortRange2D & ComputeQuantizedSortKey / ComputeYSortKey fail-closed guards.
+        NOVA_CHECK(ctx, ValidateYSortRange2D(YSortRange2D{-100.0f, 100.0f, 24u, false}).IsOk());
+        NOVA_CHECK(ctx, ValidateYSortRange2D(YSortRange2D{100.0f, 100.0f, 24u, false}).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(ctx, ValidateYSortRange2D(YSortRange2D{100.0f, -100.0f, 24u, false}).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(ctx, ValidateYSortRange2D(YSortRange2D{kNaN, 100.0f, 24u, false}).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(ctx, ValidateYSortRange2D(YSortRange2D{-100.0f, kInf, 24u, false}).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(ctx, ValidateYSortRange2D(YSortRange2D{-100.0f, 100.0f, 0u, false}).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(ctx, ValidateYSortRange2D(YSortRange2D{-100.0f, 100.0f, 33u, false}).Code() == ErrorCode::InvalidArgument);
+
+        NOVA_CHECK(ctx, ComputeYSortKey(kNaN, 0.0f, 100.0f).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(ctx, ComputeYSortKey(kInf, 0.0f, 100.0f).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(ctx, ComputeQuantizedSortKey(50.0f, 100.0f, 0.0f, 24u, false).Code() == ErrorCode::InvalidArgument);
+
+        // Endpoint clamping, 1-bit & 32-bit extrema, and exact invertY reversal.
+        const auto qLo = ComputeQuantizedSortKey(-500.0f, 0.0f, 100.0f, 24u, false);
+        const auto qHi = ComputeQuantizedSortKey(500.0f, 0.0f, 100.0f, 24u, false);
+        const auto qMid = ComputeQuantizedSortKey(25.0f, 0.0f, 100.0f, 24u, false);
+        const auto qMidInv = ComputeQuantizedSortKey(25.0f, 0.0f, 100.0f, 24u, true);
+        constexpr uint32_t kMax24 = (1u << 24u) - 1u;
+        NOVA_CHECK(ctx, qLo.IsOk() && qLo.Value() == 0u);
+        NOVA_CHECK(ctx, qHi.IsOk() && qHi.Value() == kMax24);
+        NOVA_CHECK(ctx, qMid.IsOk() && qMidInv.IsOk() && (qMid.Value() + qMidInv.Value() == kMax24));
+
+        const auto q32Hi = ComputeQuantizedSortKey(100.0f, 0.0f, 100.0f, 32u, false);
+        const auto q32Lo = ComputeQuantizedSortKey(0.0f, 0.0f, 100.0f, 32u, false);
+        const auto q1Hi = ComputeQuantizedSortKey(100.0f, 0.0f, 100.0f, 1u, false);
+        NOVA_CHECK(ctx, q32Lo.IsOk() && q32Lo.Value() == 0u && q32Hi.IsOk() && q32Hi.Value() == UINT32_MAX);
+        NOVA_CHECK(ctx, q1Hi.IsOk() && q1Hi.Value() == 1u);
+
+        // 2. ComposedSortKey2D signed layer/order bias total-order & SourceOrderKey2D tie-break.
+        const ComposedSortKey2D kNegLayer = ComposeSortingGroupKey(INT16_MIN, INT16_MAX, UINT32_MAX, 99u);
+        const ComposedSortKey2D kMinusOne = ComposeSortingGroupKey(-1, 0, 0u, 1u);
+        const ComposedSortKey2D kZeroA = ComposeSortingGroupKey(0, -10, 500u, 1u);
+        const ComposedSortKey2D kZeroB = ComposeSortingGroupKey(0, -10, 500u, 2u);
+        const ComposedSortKey2D kMaxLayer = ComposeSortingGroupKey(INT16_MAX, INT16_MIN, 0u, 1u);
+        NOVA_CHECK(ctx, kNegLayer.SortingLayer() == INT16_MIN && kNegLayer.OrderInLayer() == INT16_MAX &&
+                            kNegLayer.QuantizedKey() == UINT32_MAX);
+        NOVA_CHECK(ctx, kNegLayer < kMinusOne && kMinusOne < kZeroA && kZeroA < kZeroB && kZeroB < kMaxLayer);
+
+        // 3. SortingDomain2D with SortingMode2D::QuantizedYSort (forward, inverted, shuffled stability, NaN reject).
+        SortingDomain2D sorter;
+        NOVA_CHECK(ctx, sorter.Initialize(alloc.Context(), 16u, 32u).IsOk());
+
+        SortingDomainDesc2D qDom{};
+        qDom.rootSortMode = SortingMode2D::QuantizedYSort;
+        qDom.rootYSortRange = YSortRange2D{-100.0f, 100.0f, 24u, false};
+
+        SortingLeafItem2D qLeaves[4]{};
+        qLeaves[0] = SortingLeafItem2D{0u, 0u, 0, 0, {0.0f, 50.0f}, 0.0f, {10u, 0u, 0u}, 0u, 0u, false, true};
+        qLeaves[1] = SortingLeafItem2D{1u, 0u, 0, 0, {0.0f, -20.0f}, 0.0f, {20u, 0u, 0u}, 0u, 0u, false, true};
+        qLeaves[2] = SortingLeafItem2D{2u, 0u, 0, 0, {0.0f, 10.0f}, 0.0f, {30u, 0u, 0u}, 0u, 0u, false, true};
+        qLeaves[3] = SortingLeafItem2D{3u, 0u, 0, 0, {0.0f, 10.0f}, 0.0f, {15u, 0u, 0u}, 0u, 0u, false, true};
+
+        NOVA_CHECK(ctx, sorter.BuildPlan(qDom, Span<const SortingGroupNode2D>{},
+                                         Span<const SortingLeafItem2D>(qLeaves, 4u))
+                            .IsOk());
+        // Expected ascending Y with tie-break by creationOrder: 1 (-20), 3 (10, c=15), 2 (10, c=30), 0 (50).
+        NOVA_CHECK(ctx, sorter.Entries().Size() == 4u && sorter.Entries()[0].itemIndex == 1u &&
+                            sorter.Entries()[1].itemIndex == 3u && sorter.Entries()[2].itemIndex == 2u &&
+                            sorter.Entries()[3].itemIndex == 0u);
+        NOVA_CHECK(ctx, sorter.Entries()[0].quantizedSortKey < sorter.Entries()[1].quantizedSortKey &&
+                            sorter.Entries()[1].quantizedSortKey == sorter.Entries()[2].quantizedSortKey &&
+                            sorter.Entries()[2].quantizedSortKey < sorter.Entries()[3].quantizedSortKey);
+        const uint64_t fwdHash = sorter.OrderHash();
+
+        // Reversed input order must yield identical OrderHash!
+        SortingLeafItem2D revLeaves[4] = {qLeaves[3], qLeaves[2], qLeaves[1], qLeaves[0]};
+        NOVA_CHECK(ctx, sorter.BuildPlan(qDom, Span<const SortingGroupNode2D>{},
+                                         Span<const SortingLeafItem2D>(revLeaves, 4u))
+                            .IsOk());
+        NOVA_CHECK(ctx, sorter.OrderHash() == fwdHash);
+
+        // Inverted Y sort reverses Y order while keeping equal-Y tie-break (3 before 2): 0 (50), 3 (10), 2 (10), 1 (-20).
+        qDom.rootYSortRange.invertY = true;
+        NOVA_CHECK(ctx, sorter.BuildPlan(qDom, Span<const SortingGroupNode2D>{},
+                                         Span<const SortingLeafItem2D>(qLeaves, 4u))
+                            .IsOk());
+        NOVA_CHECK(ctx, sorter.Entries().Size() == 4u && sorter.Entries()[0].itemIndex == 0u &&
+                            sorter.Entries()[1].itemIndex == 3u && sorter.Entries()[2].itemIndex == 2u &&
+                            sorter.Entries()[3].itemIndex == 1u);
+
+        // NaN leaf Y rejected fail-closed!
+        SortingLeafItem2D nanLeaf = qLeaves[0];
+        nanLeaf.anchorPos.y = kNaN;
+        NOVA_CHECK(ctx, sorter.BuildPlan(qDom, Span<const SortingGroupNode2D>{},
+                                         Span<const SortingLeafItem2D>(&nanLeaf, 1u))
+                            .Code() == ErrorCode::InvalidArgument);
+
+        // Direct helpers ComposeSortingGroupYSortKey / ComposeSortingLeafYSortKey.
+        const auto leafKeyA = ComposeSortingLeafYSortKey(qLeaves[3], -100.0f, 100.0f, false);
+        const auto leafKeyB = ComposeSortingLeafYSortKey(qLeaves[2], -100.0f, 100.0f, false);
+        NOVA_CHECK(ctx, leafKeyA.IsOk() && leafKeyB.IsOk() && leafKeyA.Value() < leafKeyB.Value());
+
+        // Exceeding maxGroupDepth rejected cleanly.
+        SortingDomainDesc2D shallowDom{};
+        shallowDom.maxGroupDepth = 2u;
+        SortingGroupNode2D deepChain[3]{};
+        deepChain[0] = SortingGroupNode2D{1u, 0u, 0, 0, SortingMode2D::NormalPainterOrder, {0, 1}, YSortRange2D{},
+                                          {0, 0}, 0.0f, {1u, 0u, 0u}, 0u, true, false};
+        deepChain[1] = SortingGroupNode2D{2u, 1u, 0, 0, SortingMode2D::NormalPainterOrder, {0, 1}, YSortRange2D{},
+                                          {0, 0}, 0.0f, {2u, 0u, 0u}, 0u, true, false};
+        deepChain[2] = SortingGroupNode2D{3u, 2u, 0, 0, SortingMode2D::NormalPainterOrder, {0, 1}, YSortRange2D{},
+                                          {0, 0}, 0.0f, {3u, 0u, 0u}, 0u, true, false};
+        NOVA_CHECK(ctx, sorter.BuildPlan(shallowDom, Span<const SortingGroupNode2D>(deepChain, 3u),
+                                         Span<const SortingLeafItem2D>{})
+                            .Code() == ErrorCode::OutOfCapacity);
+    }
+    NOVA_CHECK(ctx, alloc.ActiveBlocks() == 0u);
+}
+
+// ============================================================================
+// P11-08: BatchBreakStats Telemetry, K-Slot Overflow, Clipping & Stencil Guards
+// ============================================================================
+void TestP11BatchBreakTelemetryAndClipping(TestContext& ctx) {
+    TestAllocator alloc;
+    {
+        P11NullFixture fx;
+        const bool fxOk = fx.Create(alloc.Context());
+        NOVA_CHECK(ctx, fxOk);
+        if (!fxOk) return;
+
+        const auto tex0 = fx.MakeTex();
+        const auto tex1 = fx.MakeTex();
+        const auto tex2 = fx.MakeTex();
+
+        Graphics2D g;
+        Batcher2D batcher;
+        NOVA_CHECK(ctx, g.Initialize(alloc.Context(), 32u, 64u, 64u).IsOk());
+        NOVA_CHECK(ctx, batcher.Initialize(alloc.Context(), 32u, 64u, 64u).IsOk());
+        g.SetDefaultPipelines(fx.quadPipe, fx.meshPipe);
+        g.SetDefaultSampler(fx.sampler);
+
+        // Empty clip pop MUST fail with InvalidState.
+        NOVA_CHECK(ctx, g.PopClipRect().Code() == ErrorCode::InvalidState);
+        NOVA_CHECK(ctx, g.TryGetClipState(0u) == nullptr && g.TryGetClipState(999u) == nullptr);
+
+        // Item 0 + Item 1 (same state, tex0 & tex1 with K=2 -> merged!).
+        NOVA_CHECK(ctx, g.DrawImage(tex0, Rect2(Vec2(0, 0), Vec2(1, 1)), Rect2(Vec2(0, 0), Vec2(16, 16)), 0, 0, 0xFFFFFFFFu)
+                            .IsOk());
+        NOVA_CHECK(ctx, g.DrawImage(tex1, Rect2(Vec2(0, 0), Vec2(1, 1)), Rect2(Vec2(16, 0), Vec2(16, 16)), 0, 0, 0xFFFFFFFFu)
+                            .IsOk());
+        // Item 2: 3rd texture tex2 overflows K=2 -> TextureSlotsFull (breaksByTexture += 1).
+        NOVA_CHECK(ctx, g.DrawImage(tex2, Rect2(Vec2(0, 0), Vec2(1, 1)), Rect2(Vec2(32, 0), Vec2(16, 16)), 0, 0, 0xFFFFFFFFu)
+                            .IsOk());
+        // Item 3: Blend mode change -> Blend (breaksByBlend += 1).
+        DrawSubmitOptions addOpt{};
+        addOpt.blendMode = static_cast<uint8_t>(BlendMode2D::Additive);
+        NOVA_CHECK(ctx, g.DrawImage(tex2, Rect2(Vec2(0, 0), Vec2(1, 1)), Rect2(Vec2(48, 0), Vec2(16, 16)), 0, 0, 0xFFFFFFFFu,
+                                    addOpt)
+                            .IsOk());
+        // Item 4: Nested clip intersection [10,10,50,50] ∩ [30,20,50,50] = [30,20,30,40] -> Clip (breaksByScissorClip += 1).
+        NOVA_CHECK(ctx, g.PushClipRect(rhi::Rect2D{10, 10, 50u, 50u}).IsOk());
+        NOVA_CHECK(ctx, g.PushClipRect(rhi::Rect2D{30, 20, 50u, 50u}).IsOk());
+        const ClipState2D* nestedClip = g.TryGetClipState(g.CurrentClipStateId());
+        NOVA_CHECK(ctx, nestedClip != nullptr && nestedClip->rect.x == 30 && nestedClip->rect.y == 20 &&
+                            nestedClip->rect.width == 30u && nestedClip->rect.height == 40u);
+        NOVA_CHECK(ctx, g.DrawImage(tex2, Rect2(Vec2(0, 0), Vec2(1, 1)), Rect2(Vec2(32, 24), Vec2(16, 16)), 0, 0,
+                                    0xFFFFFFFFu, addOpt)
+                            .IsOk());
+        // Disjoint nested clip produces empty clip rect cleanly.
+        NOVA_CHECK(ctx, g.PushClipRect(rhi::Rect2D{200, 200, 10u, 10u}).IsOk());
+        const ClipState2D* disjointClip = g.TryGetClipState(g.CurrentClipStateId());
+        NOVA_CHECK(ctx, disjointClip != nullptr && disjointClip->rect.width == 0u && disjointClip->rect.height == 0u);
+        NOVA_CHECK(ctx, g.PopClipRect().IsOk() && g.PopClipRect().IsOk() && g.PopClipRect().IsOk());
+
+        // Item 5: Pipeline change (quadParamPipe) -> Pipeline (breaksByPipeline += 1).
+        DrawSubmitOptions pipeOpt = addOpt;
+        pipeOpt.pipeline = fx.quadParamPipe;
+        pipeOpt.usesInlineParamStream = true;
+        pipeOpt.inlineParamWord = 0x00FF0000u;
+        NOVA_CHECK(ctx, g.DrawImage(tex2, Rect2(Vec2(0, 0), Vec2(1, 1)), Rect2(Vec2(64, 0), Vec2(16, 16)), 0, 0,
+                                    0xFFFFFFFFu, pipeOpt)
+                            .IsOk());
+        // Item 6: Material binding change -> Material (breaksByMaterialParams += 1).
+        DrawSubmitOptions matOpt = pipeOpt;
+        matOpt.materialBindingId = 42u;
+        NOVA_CHECK(ctx, g.DrawImage(tex2, Rect2(Vec2(0, 0), Vec2(1, 1)), Rect2(Vec2(80, 0), Vec2(16, 16)), 0, 0,
+                                    0xFFFFFFFFu, matOpt)
+                            .IsOk());
+
+        BatcherConfig cfg{};
+        cfg.maxTextureSlots = 2u;
+        NOVA_CHECK(ctx, batcher.Compile(g, cfg).IsOk());
+
+        const BatchBreakStats& bs = batcher.BreakStats();
+        const BatchBreakStats projected = SummarizeBatchBreakStats(batcher.Stats());
+        NOVA_CHECK(ctx, bs.totalBatches == 6u && bs.mergedDrawCalls == 1u);
+        NOVA_CHECK(ctx, bs.breaksByTexture == 1u && bs.breaksByBlend == 1u && bs.breaksByScissorClip == 1u &&
+                            bs.breaksByPipeline == 1u && bs.breaksByMaterialParams == 1u);
+        NOVA_CHECK(ctx, bs.TotalBreaks() + 1u == bs.totalBatches);
+        NOVA_CHECK(ctx, projected.totalBatches == bs.totalBatches && projected.TotalBreaks() == bs.TotalBreaks() &&
+                            projected.mergedDrawCalls == bs.mergedDrawCalls);
+
+        // SelectTextureSlotVariant & ApplyTextureVariantSelection negative edge cases.
+        const uint32_t pubAll[4] = {1u, 2u, 4u, 8u};
+        TextureVariantSelection badSel{};
+        NOVA_CHECK(ctx, SelectTextureSlotVariant(2u, 2u, Span<const uint32_t>(pubAll, 4u), badSel).IsErr());
+        NOVA_CHECK(ctx, SelectTextureSlotVariant(8u, 0u, Span<const uint32_t>{}, badSel).IsErr());
+        BatcherConfig badCfg{};
+        NOVA_CHECK(ctx, ApplyTextureVariantSelection(badCfg, badSel).IsErr());
+
+        // Stencil & continuous mask negative guards.
+        NOVA_CHECK(ctx, MakeStencilPipelineSpec2D(StencilOpRole2D::TestVisibleInside, 0x01u, 0x02u, 0x04u).Code() ==
+                            ErrorCode::InvalidArgument); // parentRef outside parentReadMask
+        NOVA_CHECK(ctx, MakeStencilPipelineSpec2D(StencilOpRole2D::TestVisibleInside, 0x01u, 0x01u, 0x01u).Code() ==
+                            ErrorCode::InvalidArgument); // localBit overlaps parentReadMask
+        NOVA_CHECK(ctx, MakeStencilPipelineSpec2D(StencilOpRole2D::TestVisibleInside, 0x01u, 0x01u, 0x06u).Code() ==
+                            ErrorCode::InvalidArgument); // non-power-of-two localBit
+        NOVA_CHECK(ctx, MakeStencilPipelineSpec2D(StencilOpRole2D::TestVisibleInside, 0x01u, 0x01u, 0x02u,
+                                                  rhi::Format::D32Float)
+                            .Code() == ErrorCode::InvalidArgument); // format has no stencil
+
+        StencilBitAllocator2D sba(0x03u);
+        NOVA_CHECK(ctx, sba.ReleaseBit(0x01u).IsErr()); // not allocated
+        NOVA_CHECK(ctx, sba.ReleaseBit(0x04u).IsErr()); // outside writableMask
+        const auto covOut = EvaluateSoftRectCoverage2D(Vec2(0.0f, 0.0f), Rect2(Vec2(10.0f, 10.0f), Vec2(20.0f, 20.0f)),
+                                                       SoftEdgeWidths2D{2.0f, 2.0f, 2.0f, 2.0f});
+        NOVA_CHECK(ctx, covOut.IsOk() && ApproxEq(covOut.Value(), 0.0f));
+        const auto invScale = EvaluateContinuousMaskScale2D(0.25f, 0.5f, 0.8f, true);
+        NOVA_CHECK(ctx, invScale.IsOk() && ApproxEq(invScale.Value(), 0.75f * 0.5f * 0.8f));
+        const auto clampedScale = EvaluateContinuousMaskScale2D(1.5f, 0.5f, 0.8f, false);
+        NOVA_CHECK(ctx, clampedScale.IsOk() && ApproxEq(clampedScale.Value(), 0.4f));
+        NOVA_CHECK(ctx, EvaluateContinuousMaskScale2D(std::numeric_limits<float>::quiet_NaN(), 0.5f, 0.8f, false)
+                            .Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(ctx, EvaluateContinuousMaskScale2D(0.5f, std::numeric_limits<float>::infinity(), 0.8f, false)
+                            .Code() == ErrorCode::InvalidArgument);
+        const ColorRGBAF2D straightOut = ApplyContinuousCoverageStraight2D(ColorRGBAF2D{0.8f, 0.4f, 0.2f, 0.5f}, 0.5f);
+        NOVA_CHECK(ctx, ApproxEq(straightOut.r, 0.8f) && ApproxEq(straightOut.g, 0.4f) &&
+                            ApproxEq(straightOut.b, 0.2f) && ApproxEq(straightOut.a, 0.25f));
+    }
+    NOVA_CHECK(ctx, alloc.ActiveBlocks() == 0u);
+}
+
+// ============================================================================
+// P11-09: Deterministic OOM Fault Injection & Atomic Rollback / Zero-Leak Checks
+// ============================================================================
+void TestP11OomRollbackAndZeroLeaks(TestContext& ctx) {
+    TestAllocator oomAlloc;
+    {
+        // 1. Subsystems reject OOM cleanly during Initialize with zero leaked blocks.
+        oomAlloc.FailAll();
+        {
+            Graphics2D g;
+            NOVA_CHECK(ctx, g.Initialize(oomAlloc.Context(), 16u, 32u, 32u).Code() == ErrorCode::OutOfMemory);
+            Batcher2D b;
+            NOVA_CHECK(ctx, b.Initialize(oomAlloc.Context(), 16u, 32u, 32u).Code() == ErrorCode::OutOfMemory);
+            SortingDomain2D s;
+            NOVA_CHECK(ctx, s.Initialize(oomAlloc.Context(), 16u, 32u).Code() == ErrorCode::OutOfMemory);
+            MaskSweepResolver2D m;
+            NOVA_CHECK(ctx, m.Initialize(oomAlloc.Context(), 16u).Code() == ErrorCode::OutOfMemory);
+            MaterialParamPagePool2D p;
+            NOVA_CHECK(ctx, p.Initialize(oomAlloc.Context(), 8u).Code() == ErrorCode::OutOfMemory);
+            MaterialSlotTable2D mt;
+            NOVA_CHECK(ctx, mt.Initialize(oomAlloc.Context(), 8u).Code() == ErrorCode::OutOfMemory);
+            CompositeSlotTable2D cs;
+            NOVA_CHECK(ctx, cs.Initialize(oomAlloc.Context(), 8u).Code() == ErrorCode::OutOfMemory);
+        }
+        NOVA_CHECK(ctx, oomAlloc.ActiveBlocks() == 0u);
+        oomAlloc.AllowAll();
+
+        // 2. Atomic multi-segment SubmitSegmentsAtomic rollback on mid-growth OOM (zero half-character!).
+        Graphics2D g;
+        NOVA_CHECK(ctx, g.Initialize(oomAlloc.Context(), 2u, 4u, 6u).IsOk());
+        const rhi::TextureHandle fakeTex = rhi::MakeHandle<rhi::TextureTag>(1u, 1u, 1u);
+        const rhi::RenderPipelineHandle fakePipe = rhi::MakeHandle<rhi::RenderPipelineTag>(1u, 1u, 1u);
+        const rhi::SamplerHandle fakeSamp = rhi::MakeHandle<rhi::SamplerTag>(1u, 1u, 1u);
+        g.SetDefaultPipelines(fakePipe, fakePipe);
+        g.SetDefaultSampler(fakeSamp);
+
+        // Pre-populate 1 baseline sprite.
+        NOVA_CHECK(ctx, g.DrawImage(fakeTex, Rect2(Vec2(0, 0), Vec2(1, 1)), Rect2(Vec2(0, 0), Vec2(8, 8)), 0, 0,
+                                    0xFFFFFFFFu)
+                            .IsOk());
+        const size_t baseItems = g.Items().Size();
+        const size_t baseVerts = g.MeshVertices().Size();
+
+        const Vertex2D triVerts[4] = {
+            {0.0f, 0.0f, 0xFFFFFFFFu, 0.0f, 0.0f},
+            {10.0f, 0.0f, 0xFFFFFFFFu, 1.0f, 0.0f},
+            {10.0f, 10.0f, 0xFFFFFFFFu, 1.0f, 1.0f},
+            {0.0f, 10.0f, 0xFFFFFFFFu, 0.0f, 1.0f},
+        };
+        const uint16_t triIdx[6] = {0u, 1u, 2u, 0u, 2u, 3u};
+        MultiSegmentEntry2D segs[4]{};
+        for (int i = 0; i < 4; ++i) {
+            segs[i].kind = Draw2DKind::IndexedMesh20B;
+            segs[i].mesh.vertices = Span<const Vertex2D>(triVerts, 4u);
+            segs[i].mesh.indices16 = Span<const uint16_t>(triIdx, 6u);
+            segs[i].mesh.texture = fakeTex;
+            segs[i].mesh.pipeline = fakePipe;
+        }
+
+        // Force growth allocation failure during 4-segment (16-vert, 24-index) submit -> must fail with OutOfMemory
+        // and leave baseline item intact with zero partial mesh vertices/indices!
+        oomAlloc.FailAll();
+        const auto oomSegRes = g.SubmitSegmentsAtomic(Span<const MultiSegmentEntry2D>(segs, 4u));
+        NOVA_CHECK(ctx, oomSegRes.Code() == ErrorCode::OutOfMemory);
+        NOVA_CHECK(ctx, g.Items().Size() == baseItems && g.MeshVertices().Size() == baseVerts &&
+                            g.MeshIndices16().IsEmpty() && g.MeshPayloads().IsEmpty());
+
+        // Recovery after OOM clears -> full 4 segments commit cleanly!
+        oomAlloc.AllowAll();
+        const auto recSegRes = g.SubmitSegmentsAtomic(Span<const MultiSegmentEntry2D>(segs, 4u));
+        NOVA_CHECK(ctx, recSegRes.IsOk() && recSegRes.Value() == 4u);
+        NOVA_CHECK(ctx, g.Items().Size() == baseItems + 4u && g.MeshVertices().Size() == 16u &&
+                            g.MeshIndices16().Size() == 24u);
+
+        // 3. SortingDomain2D growth OOM fails cleanly and recovers on retry.
+        SortingDomain2D sorter;
+        NOVA_CHECK(ctx, sorter.Initialize(oomAlloc.Context(), 2u, 2u).IsOk());
+        SortingLeafItem2D manyLeaves[16]{};
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            manyLeaves[i] = SortingLeafItem2D{i, 0u, 0, static_cast<int16_t>(15u - i), {0, 0}, 0.0f,
+                                              {static_cast<uint64_t>(i + 1u), 0u, 0u}, 0u, 0u, false, true};
+        }
+        oomAlloc.FailAll();
+        NOVA_CHECK(ctx, sorter.BuildPlan(SortingDomainDesc2D{}, Span<const SortingGroupNode2D>{},
+                                         Span<const SortingLeafItem2D>(manyLeaves, 16u))
+                            .Code() == ErrorCode::OutOfMemory);
+        oomAlloc.AllowAll();
+        NOVA_CHECK(ctx, sorter.BuildPlan(SortingDomainDesc2D{}, Span<const SortingGroupNode2D>{},
+                                         Span<const SortingLeafItem2D>(manyLeaves, 16u))
+                            .IsOk() &&
+                            sorter.Entries().Size() == 16u);
+    }
+    NOVA_CHECK(ctx, oomAlloc.ActiveBlocks() == 0u && oomAlloc.ActiveBytes() == 0u);
 }
 
 } // namespace
@@ -1174,6 +1514,12 @@ int main() {
                                     nova::render::p11_test::TestP11V08MasksAndStencil);
     nova::render::p11_test::RunCase(ctx, "P11-06 TD-020 RecordDrawsRange single-pass merge & break diagnostics",
                                     nova::render::p11_test::TestP11Td020AndDiagnostics);
+    nova::render::p11_test::RunCase(ctx, "P11-07 quantized Y-sort keys, ComposedSortKey2D & depth guards",
+                                    nova::render::p11_test::TestP11QuantizedYSortAndDepthGuards);
+    nova::render::p11_test::RunCase(ctx, "P11-08 BatchBreakStats telemetry, K-slot overflow, clipping & stencil",
+                                    nova::render::p11_test::TestP11BatchBreakTelemetryAndClipping);
+    nova::render::p11_test::RunCase(ctx, "P11-09 deterministic OOM injection, rollback & zero-leak checks",
+                                    nova::render::p11_test::TestP11OomRollbackAndZeroLeaks);
 
     std::printf("NOVA_P11_RENDERER2D_TESTS summary cases=%llu checks=%llu failures=%llu failed_cases=%llu\n",
                 static_cast<unsigned long long>(ctx.cases), static_cast<unsigned long long>(ctx.checks),
