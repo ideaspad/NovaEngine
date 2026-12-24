@@ -3,12 +3,32 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <atomic>
 
 #include "allocator.hpp"
 #include "capacity.hpp"
 #include "linear_arena.hpp"
 
 namespace nova {
+
+namespace detail {
+
+// Monotonic non-zero 32-bit LeaseSpace identity embedded in the upper 32 bits of
+// every issued Lease::token so tickets from foreign or previously destroyed
+// LeaseSpace instances are rejected in O(1) even if backing storage addresses
+// are reused.
+[[nodiscard]] inline uint64_t NextLeaseSpaceTokenBase() noexcept {
+    static std::atomic<uint64_t> counter{0};
+    for (;;) {
+        const uint64_t id = counter.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        const uint32_t spaceId = static_cast<uint32_t>(id & UINT64_C(0xFFFFFFFF));
+        if (spaceId != 0u) {
+            return static_cast<uint64_t>(spaceId) << 32u;
+        }
+    }
+}
+
+} // namespace detail
 
 // Frame and cross-frame lease tokens (MEM-07). Frame allocations are released
 // when the frame ends; cross-frame leases survive frame boundaries until they
@@ -56,6 +76,7 @@ public:
     [[nodiscard]] bool ResetCrossFrameIfIdle() noexcept;
 
     [[nodiscard]] uint64_t FrameEpoch() const noexcept { return m_frameEpoch; }
+    [[nodiscard]] uint64_t CrossFrameEpoch() const noexcept { return m_crossEpoch; }
     [[nodiscard]] size_t FrameUsedBytes() const noexcept { return m_frameArena.UsedBytes(); }
     [[nodiscard]] size_t FrameCapacityBytes() const noexcept { return m_frameArena.CapacityBytes(); }
     [[nodiscard]] size_t CrossFrameUsedBytes() const noexcept { return m_crossArena.UsedBytes(); }
@@ -77,13 +98,14 @@ private:
 
     static constexpr uint64_t kMagic = UINT64_C(0x4E4F56414C454153);
 
-    [[nodiscard]] bool AllocateInternal(LinearArena& arena, LeaseKind kind, size_t sizeBytes, size_t alignment,
-                                        Lease& outLease) noexcept;
+    [[nodiscard]] bool AllocateInternal(LinearArena& arena, LeaseKind kind, uint64_t epoch, size_t sizeBytes,
+                                        size_t alignment, Lease& outLease) noexcept;
     [[nodiscard]] const unsigned char* HeaderAddress(const Lease& lease) const noexcept;
 
     LinearArena m_frameArena;
     LinearArena m_crossArena;
     uint64_t m_frameEpoch = 0;
+    uint64_t m_crossEpoch = 0;
     uint64_t m_nextToken = 0;
     size_t m_frameLeaseCount = 0;
     size_t m_crossLeaseCount = 0;
@@ -96,10 +118,13 @@ inline LeaseSpace::LeaseSpace(AllocatorContext allocator, size_t frameCapacityBy
       m_crossArena(m_frameArena.IsValid() ? allocator : AllocatorContext{}, crossFrameCapacityBytes,
                    kMaxLeaseAlignment) {
     if (!m_crossArena.IsValid()) {
-        // Partial construction rollback: never retain the frame arena or allow
-        // partial use when the cross-frame arena fails to allocate.
+        // Partial construction rollback (CORE-12): never retain the frame arena or
+        // allow partial use when the cross-frame arena fails to allocate.
         m_frameArena = LinearArena{};
+        return;
     }
+    m_crossEpoch = 1u;
+    m_nextToken = detail::NextLeaseSpaceTokenBase();
 }
 
 inline bool LeaseSpace::BeginFrame() noexcept {
@@ -112,9 +137,11 @@ inline bool LeaseSpace::BeginFrame() noexcept {
     return true;
 }
 
-inline bool LeaseSpace::AllocateInternal(LinearArena& arena, LeaseKind kind, size_t sizeBytes, size_t alignment,
-                                         Lease& outLease) noexcept {
-    if (!IsValidAlignment(alignment) || alignment > kMaxLeaseAlignment || m_nextToken == UINT64_MAX) {
+inline bool LeaseSpace::AllocateInternal(LinearArena& arena, LeaseKind kind, uint64_t epoch, size_t sizeBytes,
+                                         size_t alignment, Lease& outLease) noexcept {
+    const uint64_t localSeq = m_nextToken & UINT64_C(0xFFFFFFFF);
+    if (!IsValidAlignment(alignment) || alignment > kMaxLeaseAlignment || (m_nextToken >> 32u) == 0u ||
+        localSeq == UINT64_C(0xFFFFFFFF)) {
         return false;
     }
     size_t totalBytes = 0;
@@ -129,13 +156,13 @@ inline bool LeaseSpace::AllocateInternal(LinearArena& arena, LeaseKind kind, siz
     LeaseHeader header{};
     header.magic = kMagic;
     header.token = token;
-    header.epoch = m_frameEpoch;
+    header.epoch = epoch;
     header.payloadBytes = sizeBytes;
     header.kind = static_cast<uint8_t>(kind);
     memcpy(block, &header, sizeof(LeaseHeader));
     Lease lease;
     lease.token = token;
-    lease.epoch = m_frameEpoch;
+    lease.epoch = epoch;
     lease.sizeBytes = sizeBytes;
     lease.payload = static_cast<unsigned char*>(block) + sizeof(LeaseHeader);
     lease.kind = kind;
@@ -147,7 +174,7 @@ inline bool LeaseSpace::AllocateFrame(size_t sizeBytes, size_t alignment, Lease&
     if (!IsValid() || m_frameEpoch == 0) {
         return false;
     }
-    if (!AllocateInternal(m_frameArena, LeaseKind::Frame, sizeBytes, alignment, outLease)) {
+    if (!AllocateInternal(m_frameArena, LeaseKind::Frame, m_frameEpoch, sizeBytes, alignment, outLease)) {
         return false;
     }
     ++m_frameLeaseCount;
@@ -155,10 +182,10 @@ inline bool LeaseSpace::AllocateFrame(size_t sizeBytes, size_t alignment, Lease&
 }
 
 inline bool LeaseSpace::AllocateCrossFrame(size_t sizeBytes, size_t alignment, Lease& outLease) noexcept {
-    if (!IsValid()) {
+    if (!IsValid() || m_crossEpoch == 0) {
         return false;
     }
-    if (!AllocateInternal(m_crossArena, LeaseKind::CrossFrame, sizeBytes, alignment, outLease)) {
+    if (!AllocateInternal(m_crossArena, LeaseKind::CrossFrame, m_crossEpoch, sizeBytes, alignment, outLease)) {
         return false;
     }
     ++m_crossLeaseCount;
@@ -173,7 +200,11 @@ inline const unsigned char* LeaseSpace::HeaderAddress(const Lease& lease) const 
 }
 
 inline void* LeaseSpace::Resolve(const Lease& lease) const noexcept {
-    if (!lease.IsValid()) {
+    if (!IsValid() || !lease.IsValid()) {
+        return nullptr;
+    }
+    const uint64_t spaceTag = m_nextToken >> 32u;
+    if (spaceTag == 0u || (lease.token >> 32u) != spaceTag || (lease.token & UINT64_C(0xFFFFFFFF)) == 0u) {
         return nullptr;
     }
     const LinearArena* arena = nullptr;
@@ -183,6 +214,9 @@ inline void* LeaseSpace::Resolve(const Lease& lease) const noexcept {
         }
         arena = &m_frameArena;
     } else if (lease.kind == LeaseKind::CrossFrame) {
+        if (m_crossEpoch == 0 || lease.epoch != m_crossEpoch) {
+            return nullptr;
+        }
         arena = &m_crossArena;
     } else {
         return nullptr;
@@ -229,9 +263,10 @@ inline bool LeaseSpace::Release(const Lease& lease) noexcept {
 }
 
 inline bool LeaseSpace::ResetCrossFrameIfIdle() noexcept {
-    if (!IsValid() || m_crossLeaseCount != 0) {
+    if (!IsValid() || m_crossLeaseCount != 0 || m_crossEpoch == UINT64_MAX) {
         return false;
     }
+    ++m_crossEpoch;
     m_crossArena.Reset();
     return true;
 }
