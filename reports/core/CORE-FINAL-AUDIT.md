@@ -2,7 +2,7 @@
 
 - **汇总日期**：2026-12-24
 - **起始基线**：`bc8b5af`（合并自 `ad91a17`）
-- **本轮收口提交**：`f05f033`（Round 1–6 累计 50 份独立复核证据报告 `reports/core/CORE-01.md`～`CORE-50.md`、38 组未占用源码深度修复与安全/边界加固、7 组强化回归套件；**18 Done / 32 Blocked**）
+- **本轮收口提交**：`3219a9f`（Round 1–7 累计 50 份独立复核证据报告 `reports/core/CORE-01.md`～`CORE-50.md`、54 组未占用源码与工具链深度修复/加固、11 组强化回归套件；**18 Done / 32 Blocked**）
 - **协作登记负责人**：`7ec40b9c-a2ca-406b-9d93-fde2418fe34c`（严格遵守 [AGENTS.md](../../AGENTS.md) 与 [COLLABORATION.md](../../docs/engineering/COLLABORATION.md)，未冒用 2026-12-21 `high20-*` 持有人解锁、未改写任何历史受占文件）
 - **诚实成熟度边界**：25 个核心领域正式评级保持 **25/25 L3（0 L4 / 0 L5）**，**`product_release_gate = BLOCKED`**，复杂文本保持 **`certified = false` / `certifiedShaping = false`**；macOS / Xcode 27 / iOS Metal & Safari、物理 Android NDK/Mali/Immortalis、移动端浏览器实测、第 2 款外部游戏、盲测与商业签名发布均维持未测/阻塞，不外推。
 
@@ -124,3 +124,36 @@
    - `2adc823`（`r6-shader-comp`）：`tools/shader_compiler` NVSH v1/v2、Container v3 与缓存安全校验（45/45 + G06 21 负例 + `test_dx_workflow` 38/38）。
    - `cc34271`（`r6-asset-baker`）：`tools/asset_baker` 路径/符号链接/图集/Prefab DAG 炸弹与原子发布回滚（35/35 + `COOK-01..06` + `asset_stress` 全过）。
    - `f05f033`（`r6-shells-hl`）：`shells/headless/runner.{hpp,cpp}`、`shells/android/game/startup_diagnostics.{hpp,cpp}`、`android_vulkan_surface.{hpp,cpp}`（18 组 + 189 项主机契约，诚实标注仅 Windows 主机契约非真机 Android 运行）。
+
+---
+
+## 六、Round 7 未占用核心引擎与工具链深度加固收口（`cfddd81..3219a9f`，16/16 独立复核全过）
+
+全部 16 组均经 3 名独立复核人（`rev-r7-a` 5/5、`rev-r7-b` 6/6、`rev-r7-c` 5/5）在仓外独立重编、复跑及对抗性探针验证通过（复核中途拦下并修复 `r7-spine-ext-hdrs` 与 `r7-builder-dx` 共 4 处缺陷），零冲突合入主线（115 个文件，`+19,241 / -1,930` 行）：
+
+1. **Foundation、RHI 绑定/设备与 Presentation 调度（Group A，5/5 PASS）**：
+   - `7a73752`（`r7-found-math-text`）：`mat4`/`rect2`/`transform2d`/`vec2` 非规格化数、退化矩形、`+Inf ApproxEquals` 与空指针保护（`harden_math` 3,886、`harden_strings` 40,141）。
+   - `7060e30`（`r7-found-seq-mem`）：`allocator`/`linear_arena`/`ownership`/`paged_pool`/`slab_allocator` 与 `error`/`optional`/`queue`/`small_vector`/`snapshot`/`span` OOM 回滚、对齐与重入加固（`harden_containers` 5,225、`sust01` 3 档 ASan/LSan/UBSan）。
+   - `a1feb80`（`r7-found-acct-trim`）：`memory_accounting` 无撕裂并发拷贝、`domain_bound_allocator` 对齐与跨域释放记账、`host_memory_trim` 异常枚举保护、`hash.hpp` `RotateLeft64` 移位 UB 修复（3 路联合 `nova_foundation_tests` MSVC 64/8,901 + WASM ASan/UBSan 64/9,921 全部通过）。
+   - `05a5eb9`（`r7-rhi-binding-dev`）：`binding.cpp`、`device_factory`/`frame_preflight`/`handles`/`surface` 与 `vulkan_requirements`（RHI 双端 56/6,807 + RenderCore 15/809 逐位一致；主机端 `test_vulkan_requirements` 8/8 双端一致）。
+   - `367d05c`（`r7-pres-sched-queue`）：`confirmation_queue`/`marker_crossing`/`presentation_scheduler`/`contract/*` 溢出、乒乓跨圈、未确认读拦截与代次重置（P01 3,657、P05 1,080、P07 105,585、P12 1,461、P22 9,541/9,535、R2D 12,940）。
+2. **诊断、UI 呈现桥接、脚本核心、Spine 头、平台壳层与压力套件（Group B，6/6 PASS）**：
+   - `8dec081`（`r7-diag-profile`）：`diag_profile.{hpp,cpp}` 宏短路与 Shipping 脱敏、`memory_pressure.hpp` 迟滞判定（严守 `engine/diagnostics/` 恰好 7 个公共头与 Shipping 0 符号泄漏，`sust04` 4 档 316/313、`diagnostics` 1,060/1,058/817）。
+   - `74e98e4`（`r7-bridges-ui-elem`）：`ui_presentation_math.hpp`、`presentation_rmlui_element.{h,cpp}` 与场景反射描述符边界校验（`nova_runtime_ui_components_tests`、`nova_runtime_2d_tests`、`nova_wave_integration_tests` 12,940、`nova_p20_tests` 10/10）。
+   - `2300eb7`（`r7-script-core`）：`scripting.{hpp,cpp}` 活跃上下文引用计数与首错锁存、`reload_types.{hpp,cpp}` 修复拷贝/移动悬空 `error.message`（`test_vm` 1,482、`stress_hot_reload` 4,308、`reload_dascript` 全过）。
+   - `83d2b19`（`r7-spine-ext-hdrs`）：`spn1_format.hpp`/`spine_config.hpp`/`spine_vendor_42_admission.hpp` 跨 32/64 位统一上限、`>64` 事件溢出显式报告契约与负例编禁（P03/P16/contracts + 双端 2 万次模糊探针）。
+   - `f9f2688`（`r7-android-web-shells`）：`android_gles3_surface`/`android_jni`/`android_shell` 代次会话表与 EGL 丢失保护、`web_bridge.js`/`web_shell.hpp`/`native_package.hpp` 输入与清单校验（诚实标注：仅 Windows 主机与 Node 契约复验，无物理 Android 真机或移动端 Safari 实跑）。
+   - `ba7ab75`（`r7-stress-suites`）：4 套核心回归大幅扩容（`entity_handle_compat` 17→337 + 1,368→1,507、`sust01` 1,062→1,905、`vfx2d` 2,054→3,158、`vfx_stress` 2,600→29,806，全部 0 泄漏 0 失败）。
+3. **工具链与差分验证（Group C，5/5 PASS）**：
+   - `871aa83`（`r7-builder-dx`）：`path_safety`（NTFS Junction/保留名/大小写冲突）、`scaffold`/`plugin_scaffold` 原子回滚、`templates_engine` 注入防护、`sdk_pack` 确定性归档与严格 JSON 校验、`crypto`/`dev_watch`/`doctor`（94/94）。
+   - `304ffb8`（`r7-builder-prewarm`）：`prewarm`/`prewarm_v2`/`prewarm_metal`/`profiles`/`shader_inspect` 确定性、strict JSON 与 C++ 读取器上限对齐（联合 `project_builder` 146/146，仅 1 项 macOS Metal 诚实跳过）。
+   - `0943628`（`r7-shader-backends`）：`toolchain`/`dxil`/`metal`/`request`/`catalog`/`fragments`/`reflection`/`cross`/`package_v2` 全面对齐 C++ 读取器限制与安全防护（88 测 72 过 16 缺外置 SDK 跳过、G06 21 负例全拦）。
+   - `295f7eb`（`r7-baker-mat`）：`material`/`registry`/`sprite_map`/`demo` 与 C++ `ParseNsm1` 逐项对齐（35/35 + 12/12 + `COOK-01..06`）。
+   - `3219a9f`（`r7-shader-c41-aot`）：`shader_stress`、`c41_swap`、`dascript_aot` 逐帧状态摘要差分（58/58 + 真机 Chrome WebGL2 80 tick 0 像素差 + 双端摘要一致）。
+
+### Round 7 新暴露但受历史 `high20-lead` 锁阻塞的引擎内部缺陷（已建档待解锁修复）
+
+1. `engine/diagnostics/memory_pressure.cpp:290-326, 369-372, 402-405`（锁：`C26-1221-strict-gnu`）：`cpuLiveBeforeBytes == softThresholdBytes` 触发 `Soft` 但 `initialTarget=0`、`RegisterCallback/ClearCallbacks` 缺 `m_inReclaim` 重入保护、汇总字段无溢出保护。
+2. `engine/diagnostics/telemetry.cpp:228, 1055-1113`（锁：`C23-1220-diagnostics`）：`CpuProfiler::BeginScope` 未判空直接 `memchr`；`TelemetryCollector` 多写者 seqlock 并发产生偶数代次及 64 次重试后无保护回读。
+3. `engine/vfx/vfx_cpu_runtime.cpp:189-192`（锁：`C18-1220-vfx`）：`VfxRateDistanceSim::SampleAnchorAt` 在末尾瞬移关键帧提前返回漏设 `outTeleported = curve[last].teleport`（已在 `tests/vfx2d/test_vfx2d.cpp` 以 `NOVA_VFX2D_EXPECT_DEFECT_RATE_DIST_TERMINAL_TELEPORT` 留档）。
+4. `engine/vfx/vfx_system.cpp:1351-1370`（锁：`C18-1220-vfx`）：`VfxSystem::StopEffect(h, true)` 未清空 `slot->overrides.pendingBurstCount`，重启后误放旧突发粒子（已以 `NOVA_VFX2D_EXPECT_DEFECT_STOP_PENDING_BURST` 留档）。

@@ -738,4 +738,3 @@ class PackageV2HardeningTests(unittest.TestCase):
                     self._expect("shader_artifact", _publish_pair, root, dest, bad_name, b"bundle", b"manifest")
             with patch.object(Path, "is_symlink", lambda p: p == dest):
                 self._expect("shader_artifact", _publish_pair, root, dest, "shaders.nvsh", b"bundle", b"manifest")
-
