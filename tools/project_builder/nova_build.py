@@ -2,6 +2,8 @@
 
 Subcommands:
   nova_build.py init          <out-dir> --name <game_id> [--template minimal|starter-2d] [--force]
+  nova_build.py plugin-init   <out-dir> --name <plugin_id> [--force] [--json]
+  nova_build.py vfx-init      <out-file> --preset burst_sparks|smoke_plume|hit_flash|weapon_trail [--force] [--json]
   nova_build.py doctor        [--json]
   nova_build.py check         --project <dir> [--json]
   nova_build.py dev           --project <dir> [--interval 0.5] [--once] [--json]
@@ -43,6 +45,14 @@ from nova_builder.pipeline import (
     run_export_pipeline,
     run_project_check,
 )
+from nova_builder.plugin_scaffold import (
+    VFX_PRESETS,
+    PluginScaffoldError,
+    format_plugin_scaffold_report,
+    format_vfx_init_report,
+    init_vfx_preset,
+    scaffold_plugin,
+)
 from nova_builder.profiles import FEATURE_PROFILES, PLATFORM_POLICIES
 from nova_builder.scaffold import TEMPLATES as SCAFFOLD_TEMPLATES
 from nova_builder.scaffold import ScaffoldError, format_scaffold_report, scaffold_project
@@ -70,6 +80,35 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_init.add_argument("--force", action="store_true", help="Allow scaffolding into a non-empty directory")
     p_init.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+
+    p_plugin_init = sub.add_parser(
+        "plugin-init",
+        help="Scaffold a buildable external C99 native NovaEngine plugin project (ADR-0022)",
+    )
+    p_plugin_init.add_argument("out_dir", type=Path, help="Target output directory outside the NovaEngine repository")
+    p_plugin_init.add_argument(
+        "--name", required=True, dest="plugin_id",
+        help="Safe pluginId ([A-Za-z0-9][A-Za-z0-9_-]{0,46})",
+    )
+    p_plugin_init.add_argument("--force", action="store_true", help="Allow scaffolding into a non-empty directory")
+    p_plugin_init.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+
+    p_vfx_init = sub.add_parser(
+        "vfx-init",
+        help="Generate a Wave 3 Schema-2 VFX authoring preset outside the NovaEngine repository (ADR-0022)",
+    )
+    p_vfx_init.add_argument("out_file", type=Path, help="Target .effect.json output path outside the NovaEngine repo")
+    p_vfx_init.add_argument(
+        "--preset", required=True,
+        metavar="|".join(VFX_PRESETS),
+        help=f"Preset name ({', '.join(VFX_PRESETS)})",
+    )
+    p_vfx_init.add_argument("--force", action="store_true", help="Allow overwriting an existing output file")
+    p_vfx_init.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+    p_vfx_init.add_argument(
+        "--effect-compiler", type=Path, default=None,
+        help="Optional local nova_vfx_cook_cli (falls back to deterministic pure-Python preset generator when absent)",
+    )
 
     p_doc = sub.add_parser("doctor", help="Inspect local environment toolchains and per-target readiness")
     p_doc.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON report")
@@ -238,6 +277,29 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(format_scaffold_report(res))
             return 0
+        if args.command == "plugin-init":
+            res = scaffold_plugin(
+                args.out_dir,
+                plugin_id=args.plugin_id,
+                force=args.force,
+            )
+            if args.as_json:
+                print(json.dumps(res, indent=2, sort_keys=True))
+            else:
+                print(format_plugin_scaffold_report(res))
+            return 0
+        if args.command == "vfx-init":
+            res = init_vfx_preset(
+                args.out_file,
+                preset=args.preset,
+                force=args.force,
+                effect_compiler=args.effect_compiler,
+            )
+            if args.as_json:
+                print(json.dumps(res, indent=2, sort_keys=True))
+            else:
+                print(format_vfx_init_report(res))
+            return 0
         if args.command == "doctor":
             res = run_doctor()
             if args.as_json:
@@ -382,6 +444,10 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     except SdkPackError as exc:
         err = {"ok": False, "stage": "sdk", "code": exc.code, "message": exc.message, "details": exc.details}
+        print(json.dumps(err, indent=2, sort_keys=True), file=sys.stderr)
+        return 2
+    except PluginScaffoldError as exc:
+        err = {"ok": False, "stage": args.command, "code": exc.code, "message": exc.message, "details": exc.details}
         print(json.dumps(err, indent=2, sort_keys=True), file=sys.stderr)
         return 2
     except ScaffoldError as exc:

@@ -26,6 +26,13 @@ from nova_builder.dev_watch import (
 from nova_builder.doctor import format_doctor_report, run_doctor
 from nova_builder.manifest import validate_manifest
 from nova_builder.pipeline import PipelineError, format_check_report, run_export_pipeline, run_project_check
+from nova_builder.plugin_scaffold import (
+    VFX_PRESETS,
+    PluginScaffoldError,
+    init_vfx_preset,
+    scaffold_plugin,
+    validate_plugin_id,
+)
 from nova_builder.profiles import (
     ResolveError,
     resolve_feature_profile,
@@ -1083,6 +1090,286 @@ class VfxPreflightCliTests(unittest.TestCase):
             mock_run.assert_called_once()
             invoked_argv = mock_run.call_args[0][0]
             self.assertEqual(invoked_argv[1], "preflight")
+
+
+class PluginInitCliTests(unittest.TestCase):
+    def test_plugin_init_scaffolds_valid_c99_project_and_manifest(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nova-dx-plug-") as tmp:
+            out_dir = Path(tmp) / "my_physics_ext"
+            rc, out, err = _run_cli([
+                "plugin-init",
+                str(out_dir),
+                "--name",
+                "physics_bridge",
+                "--json",
+            ])
+            self.assertEqual(rc, 0, err)
+            res = json.loads(out)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["pluginId"], "physics_bridge")
+            self.assertEqual(res["displayName"], "PhysicsBridge")
+            self.assertEqual(res["cmakeTarget"], "nova_plugin_physics_bridge")
+            self.assertEqual(res["entrySymbol"], "nova_extension_get_entry")
+            self.assertEqual(res["contractSymbol"], "nova_extension_get_contract")
+            self.assertEqual(res["abi"], {"major": 1, "minMinor": 0, "maxMinor": 0})
+
+            expected_files = ("CMakeLists.txt", "README.md", "plugin.manifest.json", "src/plugin_main.c")
+            self.assertEqual(tuple(res["files"]), expected_files)
+            for rel in expected_files:
+                self.assertTrue((out_dir / rel).is_file(), f"Missing scaffolded plugin file {rel}")
+
+            manifest = json.loads((out_dir / "plugin.manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["schemaVersion"], 1)
+            self.assertEqual(manifest["pluginId"], "physics_bridge")
+            self.assertEqual(manifest["entrySymbol"], "nova_extension_get_entry")
+            self.assertEqual(manifest["contractSymbol"], "nova_extension_get_contract")
+            self.assertEqual(manifest["abi"], {"major": 1, "minMinor": 0, "maxMinor": 0})
+            self.assertTrue(manifest["hotUpgrade"]["supported"])
+            self.assertEqual(manifest["hotUpgrade"]["stateExportHook"], "nova_plugin_export_state")
+            self.assertEqual(manifest["hotUpgrade"]["stateImportHook"], "nova_plugin_import_state")
+            self.assertEqual(manifest["build"]["standard"], "c99")
+            self.assertEqual(manifest["build"]["stl"], "forbidden")
+            self.assertEqual(manifest["build"]["cmakeTarget"], "nova_plugin_physics_bridge")
+            self.assertEqual(manifest["build"]["sources"], ["src/plugin_main.c"])
+            self.assertIn("transactional_upgrade", manifest["capabilities"]["requiredHost"])
+
+            c_src = (out_dir / "src/plugin_main.c").read_text(encoding="utf-8")
+            for symbol in (
+                '#include "nova_extension_api.h"',
+                '#include "nova_extension_loader.h"',
+                "NOVA_EXTENSION_EXPORT int32_t nova_extension_get_entry(const NovaExtensionInitInfo* init_info)",
+                "NOVA_EXTENSION_EXPORT int32_t nova_extension_get_contract(NovaPluginContract* out_contract)",
+                "NOVA_EXTENSION_EXPORT int32_t nova_plugin_export_state(",
+                "NOVA_EXTENSION_EXPORT int32_t nova_plugin_import_state(",
+                "NovaPluginContract",
+                "NOVA_EXT_ERR_ABI_MAJOR_MISMATCH",
+                "NOVA_EXT_ERR_ABI_RANGE_UNSUPPORTED",
+                "plugin_snapshot",
+                "plugin_restore",
+                "NOVA_LANG_CAP_HOT_RELOAD | NOVA_LANG_CAP_STATE_MIGRATION",
+            ):
+                self.assertIn(symbol, c_src)
+            for forbidden in ("<vector>", "<string>", "std::", "namespace "):
+                self.assertNotIn(forbidden, c_src)
+
+            cmake = (out_dir / "CMakeLists.txt").read_text(encoding="utf-8")
+            for needle in ("LANGUAGES C", "C_STANDARD 99", "nova_plugin_physics_bridge", "src/plugin_main.c", "nova_extension_api.h"):
+                self.assertIn(needle, cmake)
+
+            readme = (out_dir / "README.md").read_text(encoding="utf-8")
+            for needle in ("ADR-0022", "nova_extension_get_entry", "nova_extension_get_contract", "cmake -S . -B build"):
+                self.assertIn(needle, readme)
+
+    def test_plugin_init_refuses_inside_engine_repo_per_adr0022(self) -> None:
+        inside_dir = REPO_ROOT / "tmp_forbidden_external_plugin"
+        rc, _, err = _run_cli(["plugin-init", str(inside_dir), "--name", "bad_location"])
+        self.assertEqual(rc, 2)
+        payload = json.loads(err)
+        self.assertEqual(payload["stage"], "plugin-init")
+        self.assertEqual(payload["code"], "inside_engine_repo")
+        self.assertIn("ADR-0022", payload["message"])
+        self.assertFalse(inside_dir.exists())
+
+    def test_plugin_init_rejects_unsafe_plugin_ids(self) -> None:
+        bad_ids = (
+            "",
+            "-leading_dash",
+            "_leading_underscore",
+            "com.has.dots",
+            "has space",
+            "path/sep",
+            r"win\sep",
+            "../escape",
+            "con",
+            "NUL",
+            "x" * 48,
+        )
+        with tempfile.TemporaryDirectory(prefix="nova-dx-plug-badid-") as tmp:
+            for idx, bad in enumerate(bad_ids):
+                with self.subTest(plugin_id=bad):
+                    with self.assertRaises(PluginScaffoldError) as ctx:
+                        validate_plugin_id(bad)
+                    self.assertEqual(ctx.exception.code, "invalid_plugin_id")
+                    out_dir = Path(tmp) / f"plug_{idx}"
+                    rc, _, err = _run_cli(["plugin-init", str(out_dir), f"--name={bad}"])
+                    self.assertEqual(rc, 2)
+                    self.assertEqual(json.loads(err)["code"], "invalid_plugin_id")
+                    self.assertFalse(out_dir.exists())
+
+    def test_plugin_init_refuses_non_empty_dir_unless_force(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nova-dx-plug-nonempty-") as tmp:
+            target = Path(tmp) / "existing_plugin"
+            target.mkdir()
+            sentinel = target / "keep.txt"
+            sentinel.write_text("do not overwrite", encoding="utf-8")
+
+            rc, _, err = _run_cli(["plugin-init", str(target), "--name", "demo_plug"])
+            self.assertEqual(rc, 2)
+            self.assertEqual(json.loads(err)["code"], "non_empty_target_dir")
+            self.assertFalse((target / "plugin.manifest.json").exists())
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "do not overwrite")
+
+            rc_force, out_force, err_force = _run_cli([
+                "plugin-init", str(target), "--name", "demo_plug", "--force",
+            ])
+            self.assertEqual(rc_force, 0, err_force)
+            self.assertIn("Scaffolded NovaEngine C99 native plugin", out_force)
+            self.assertTrue((target / "plugin.manifest.json").is_file())
+            self.assertTrue((target / "src/plugin_main.c").is_file())
+
+    def test_plugin_init_rejects_file_as_target_dir(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nova-dx-plug-file-") as tmp:
+            file_path = Path(tmp) / "not_a_dir"
+            file_path.write_text("plain file", encoding="utf-8")
+            with self.assertRaises(PluginScaffoldError) as ctx:
+                scaffold_plugin(file_path, plugin_id="valid_plugin")
+            self.assertEqual(ctx.exception.code, "target_not_directory")
+
+
+class VfxInitCliTests(unittest.TestCase):
+    def test_vfx_init_all_four_presets_pass_vfx_preflight(self) -> None:
+        expected_meta = {
+            "burst_sparks": ("c300000000000001", 2),
+            "smoke_plume": ("c300000000000002", 2),
+            "hit_flash": ("c300000000000003", 3),
+            "weapon_trail": ("c300000000000004", 2),
+        }
+        self.assertEqual(set(VFX_PRESETS), set(expected_meta))
+
+        with tempfile.TemporaryDirectory(prefix="nova-dx-vfx-init-") as tmp:
+            root = Path(tmp)
+            for preset in VFX_PRESETS:
+                with self.subTest(preset=preset):
+                    out_file = root / "effects" / f"{preset}.effect.json"
+                    with patch("nova_builder.plugin_scaffold._resolve_optional_vfx_cli", return_value=None):
+                        rc, out, err = _run_cli([
+                            "vfx-init",
+                            str(out_file),
+                            "--preset",
+                            preset,
+                            "--json",
+                        ])
+                    self.assertEqual(rc, 0, err)
+                    init_res = json.loads(out)
+                    exp_guid, exp_emitters = expected_meta[preset]
+                    self.assertTrue(init_res["ok"])
+                    self.assertEqual(init_res["preset"], preset)
+                    self.assertEqual(init_res["schema"], 2)
+                    self.assertEqual(init_res["assetGuid"], exp_guid)
+                    self.assertEqual(init_res["emitterCount"], exp_emitters)
+                    self.assertEqual(init_res["generator"], "python_fallback")
+                    self.assertTrue(out_file.is_file())
+
+                    # Generated preset MUST immediately pass `nova_build.py vfx-preflight --json`.
+                    with patch("nova_builder.dev_watch._resolve_optional_effect_compiler", return_value=None):
+                        pf_rc, pf_out, pf_err = _run_cli([
+                            "vfx-preflight",
+                            "--effect",
+                            str(out_file),
+                            "--json",
+                        ])
+                    self.assertEqual(pf_rc, 0, f"{preset} preflight failed: {pf_out}\n{pf_err}")
+                    pf_res = json.loads(pf_out)
+                    self.assertTrue(pf_res["ok"], pf_res)
+                    self.assertEqual(pf_res["passedCount"], 1)
+                    self.assertEqual(pf_res["failedCount"], 0)
+                    self.assertEqual(pf_res["errorCount"], 0)
+                    self.assertEqual(pf_res["effects"][0]["assetGuid"], exp_guid)
+                    self.assertEqual(pf_res["effects"][0]["emitterCount"], exp_emitters)
+
+    def test_vfx_init_rejects_invalid_preset_and_adr0022_and_existing_file(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nova-dx-vfx-err-") as tmp:
+            root = Path(tmp)
+            # 1. Invalid preset refused cleanly with rc=2
+            bad_out = root / "bad.effect.json"
+            rc_bad, _, err_bad = _run_cli(["vfx-init", str(bad_out), "--preset", "plasma_nova"])
+            self.assertEqual(rc_bad, 2)
+            payload_bad = json.loads(err_bad)
+            self.assertEqual(payload_bad["stage"], "vfx-init")
+            self.assertEqual(payload_bad["code"], "invalid_vfx_preset")
+            self.assertFalse(bad_out.exists())
+
+            # 2. ADR-0022 inside-repo refusal
+            inside_file = REPO_ROOT / "tmp_forbidden_preset.effect.json"
+            rc_in, _, err_in = _run_cli(["vfx-init", str(inside_file), "--preset", "burst_sparks"])
+            self.assertEqual(rc_in, 2)
+            payload_in = json.loads(err_in)
+            self.assertEqual(payload_in["code"], "inside_engine_repo")
+            self.assertIn("ADR-0022", payload_in["message"])
+            self.assertFalse(inside_file.exists())
+
+            # 3. Existing file refused without --force, overwritten with --force
+            existing = root / "sparks.effect.json"
+            existing.write_text('{"sentinel": true}\n', encoding="utf-8")
+            rc_ex, _, err_ex = _run_cli(["vfx-init", str(existing), "--preset", "burst_sparks"])
+            self.assertEqual(rc_ex, 2)
+            self.assertEqual(json.loads(err_ex)["code"], "target_file_exists")
+            self.assertEqual(existing.read_text(encoding="utf-8"), '{"sentinel": true}\n')
+
+            with patch("nova_builder.plugin_scaffold._resolve_optional_vfx_cli", return_value=None):
+                rc_ov, out_ov, err_ov = _run_cli([
+                    "vfx-init", str(existing), "--preset", "weapon_trail", "--force",
+                ])
+            self.assertEqual(rc_ov, 0, err_ov)
+            self.assertIn("weapon_trail", out_ov)
+            self.assertEqual(json.loads(existing.read_text(encoding="utf-8"))["assetGuid"], "c300000000000004")
+
+            # 4. Existing directory target rejected
+            as_dir = root / "is_a_dir"
+            as_dir.mkdir()
+            with self.assertRaises(PluginScaffoldError) as ctx_dir:
+                init_vfx_preset(as_dir, preset="hit_flash")
+            self.assertEqual(ctx_dir.exception.code, "target_is_directory")
+
+    def test_vfx_init_delegates_to_native_nef1_cook_cli_when_available(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nova-dx-vfx-cli-") as tmp:
+            root = Path(tmp)
+            fake_cli = root / "nova_vfx_cook_cli"
+            fake_cli.write_text("#!/bin/sh\n", encoding="utf-8")
+            out_file = root / "native_smoke.effect.json"
+
+            canned_doc = {
+                "schema": 2,
+                "assetGuid": "c300000000000002",
+                "clock": "visual",
+                "stepHz": 60,
+                "seed": 2002,
+                "mode": "auto",
+                "recovery": "continuous",
+                "emitters": [{
+                    "emitterId": 10,
+                    "space": "world",
+                    "maxParticles": 16,
+                    "bursts": [{"time": 0, "count": 8}],
+                    "lifetime": 1.0,
+                    "outputs": [{
+                        "kind": "quad",
+                        "order": 0,
+                        "material": "c300000000000102",
+                        "texture": "c300000000000203",
+                    }],
+                }],
+            }
+
+            class _Proc:
+                returncode = 0
+                stdout = b'{"ok":true}\n'
+                stderr = b""
+
+            def _fake_run(argv: list[str], **_kwargs: object) -> _Proc:
+                self.assertEqual(argv[1], "init-preset")
+                self.assertEqual(argv[2], "smoke_plume")
+                self.assertEqual(argv[3], "--out")
+                Path(argv[4]).write_text(json.dumps(canned_doc, indent=2) + "\n", encoding="utf-8")
+                return _Proc()
+
+            with patch("nova_builder.plugin_scaffold.subprocess.run", side_effect=_fake_run) as mock_run:
+                res = init_vfx_preset(out_file, preset="smoke_plume", effect_compiler=fake_cli)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["generator"], "nef1_cook_cli")
+            self.assertEqual(res["assetGuid"], "c300000000000002")
+            self.assertEqual(res["emitterCount"], 1)
+            mock_run.assert_called_once()
 
 
 if __name__ == "__main__":
