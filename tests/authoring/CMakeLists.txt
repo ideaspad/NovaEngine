@@ -68,10 +68,16 @@ foreach(target nova_qa_runner nova_qa_purity_probe)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_options(${target} PRIVATE -ffp-contract=off)
     endif()
-    target_link_options(${target} PRIVATE
-        -O2
-        "-Wl,-Map=${CMAKE_BINARY_DIR}/${target}.map"
-    )
+    if(NOT MSVC)
+        target_link_options(${target} PRIVATE
+            -O2
+            "-Wl,-Map=${CMAKE_BINARY_DIR}/${target}.map"
+        )
+    else()
+        target_link_options(${target} PRIVATE
+            "/MAP:${CMAKE_BINARY_DIR}/${target}.map"
+        )
+    endif()
     if(EMSCRIPTEN)
         target_link_options(${target} PRIVATE
             -sENVIRONMENT=node

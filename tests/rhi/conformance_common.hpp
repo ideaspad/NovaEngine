@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -26,6 +27,12 @@ inline constexpr u32 kHeight = 64;
 inline constexpr u32 kPixelCount = kWidth * kHeight;
 inline constexpr u32 kImageBytes = kPixelCount * 4u;
 
+static_assert(kWidth > 0u && kHeight > 0u, "Conformance image dimensions must be positive");
+static_assert((kWidth % 2u) == 0u && (kHeight % 2u) == 0u, "Conformance image dimensions must be even");
+static_assert(kWidth <= UINT32_MAX / kHeight, "Conformance pixel count must not overflow u32");
+static_assert(kPixelCount <= UINT32_MAX / 4u, "Conformance byte size must not overflow u32");
+static_assert(kImageBytes == kPixelCount * 4u, "Conformance RGBA8 byte size mismatch");
+
 // Pre-registered golden policy for batchId m2-rhi-conformance-20261215-v1.
 // Must match golden_manifest.json and verify.py PINNED_BATCHES.
 inline constexpr u32 kSceneAMaxChannelDiff = 2;
@@ -36,6 +43,142 @@ inline constexpr u32 kSceneCMaxChannelDiff = 3;
 inline constexpr u32 kSceneCMaxDiffPixels = 512;
 inline constexpr u32 kRecoveryMaxChannelDiff = 2;
 inline constexpr u32 kRecoveryMaxDiffPixels = 32;
+
+[[nodiscard]] constexpr bool IsPowerOfTwo(size_t value) noexcept {
+    return value != 0u && (value & (value - 1u)) == 0u;
+}
+
+[[nodiscard]] constexpr bool IsAligned(size_t value, size_t alignment) noexcept {
+    return IsPowerOfTwo(alignment) && (value & (alignment - 1u)) == 0u;
+}
+
+[[nodiscard]] inline bool IsPointerAligned(const void* ptr, size_t alignment) noexcept {
+    return ptr != nullptr && IsPowerOfTwo(alignment) &&
+           (reinterpret_cast<uintptr_t>(ptr) & (alignment - 1u)) == 0u;
+}
+
+[[nodiscard]] constexpr bool AlignUpChecked(size_t value, size_t alignment, size_t& outAligned) noexcept {
+    outAligned = 0u;
+    if (!IsPowerOfTwo(alignment)) {
+        return false;
+    }
+    const size_t mask = alignment - 1u;
+    if (value > SIZE_MAX - mask) {
+        return false;
+    }
+    outAligned = (value + mask) & ~mask;
+    return true;
+}
+
+[[nodiscard]] constexpr bool CheckedMulSize(size_t a, size_t b, size_t& outProduct) noexcept {
+    outProduct = 0u;
+    if (a != 0u && b > SIZE_MAX / a) {
+        return false;
+    }
+    outProduct = a * b;
+    return true;
+}
+
+[[nodiscard]] constexpr bool CheckedSubrange(size_t totalSize, size_t offset, size_t count) noexcept {
+    if (offset > totalSize) {
+        return false;
+    }
+    return count <= totalSize - offset;
+}
+
+[[nodiscard]] constexpr bool CheckedRgbaImageBytes(u32 width, u32 height, size_t& outBytes) noexcept {
+    outBytes = 0u;
+    if (width == 0u || height == 0u) {
+        return false;
+    }
+    size_t pixels = 0u;
+    if (!CheckedMulSize(static_cast<size_t>(width), static_cast<size_t>(height), pixels)) {
+        return false;
+    }
+    return CheckedMulSize(pixels, 4u, outBytes);
+}
+
+[[nodiscard]] constexpr bool CheckedPixelOffset(u32 x, u32 y, u32 width, u32 height, size_t& outOffset) noexcept {
+    outOffset = 0u;
+    if (width == 0u || height == 0u || x >= width || y >= height) {
+        return false;
+    }
+    size_t imageBytes = 0u;
+    if (!CheckedRgbaImageBytes(width, height, imageBytes)) {
+        return false;
+    }
+    const size_t pixelIndex = static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x);
+    outOffset = pixelIndex * 4u;
+    return CheckedSubrange(imageBytes, outOffset, 4u);
+}
+
+[[nodiscard]] constexpr bool IsValidGoldenPolicy(u32 maxChannelDiff, u32 maxDiffPixels,
+                                                 u32 totalPixels = kPixelCount) noexcept {
+    return totalPixels > 0u && maxChannelDiff <= 255u && maxDiffPixels <= totalPixels;
+}
+
+[[nodiscard]] constexpr bool IsSafeArtifactStem(const char* stem) noexcept {
+    if (stem == nullptr || stem[0] == '\0' || stem[0] == '.') {
+        return false;
+    }
+    size_t len = 0u;
+    for (; stem[len] != '\0'; ++len) {
+        if (len >= 128u) {
+            return false;
+        }
+        const unsigned char ch = static_cast<unsigned char>(stem[len]);
+        const bool allowed = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                             (ch >= '0' && ch <= '9') || ch == '_' || ch == '-';
+        if (!allowed) {
+            return false;
+        }
+    }
+    return len > 0u;
+}
+
+[[nodiscard]] inline const char* SafeCString(const char* value, const char* fallback = "unknown") noexcept {
+    return (value != nullptr && value[0] != '\0') ? value : fallback;
+}
+
+[[nodiscard]] constexpr u32 SaturateSizeToU32(size_t value) noexcept {
+    return value > static_cast<size_t>(UINT32_MAX) ? UINT32_MAX : static_cast<u32>(value);
+}
+
+static_assert(IsPowerOfTwo(kCommandRecordAlignment) && kCommandRecordAlignment == 64u,
+              "RHI command records require 64-byte power-of-two alignment");
+static_assert(sizeof(CommandRecordHeader) + sizeof(CommandBarriersPayload) <= kCommandRecordAlignment,
+              "Barriers record header + payload must fit within one aligned command record slot");
+static_assert(IsValidGoldenPolicy(kSceneAMaxChannelDiff, kSceneAMaxDiffPixels), "Invalid Scene A golden policy");
+static_assert(IsValidGoldenPolicy(kSceneBMaxChannelDiff, kSceneBMaxDiffPixels), "Invalid Scene B golden policy");
+static_assert(IsValidGoldenPolicy(kSceneCMaxChannelDiff, kSceneCMaxDiffPixels), "Invalid Scene C golden policy");
+static_assert(IsValidGoldenPolicy(kRecoveryMaxChannelDiff, kRecoveryMaxDiffPixels), "Invalid Recovery golden policy");
+static_assert(!IsValidGoldenPolicy(256u, 0u), "Channel tolerance > 255 must be rejected");
+static_assert(!IsValidGoldenPolicy(0u, kPixelCount + 1u), "Diff pixel tolerance > totalPixels must be rejected");
+static_assert(!IsValidGoldenPolicy(0u, 0u, 0u), "Zero-pixel policy must be rejected");
+static_assert(IsSafeArtifactStem("scene_a") && IsSafeArtifactStem("webgl2-recovery_01"),
+              "Valid artifact stems must be accepted");
+static_assert(!IsSafeArtifactStem(nullptr) && !IsSafeArtifactStem("") && !IsSafeArtifactStem(".hidden") &&
+              !IsSafeArtifactStem("../escape") && !IsSafeArtifactStem("a/b") && !IsSafeArtifactStem("a\\b"),
+              "Unsafe artifact stems must be rejected");
+static_assert([]() constexpr {
+    size_t out = 0u;
+    if (!CheckedRgbaImageBytes(kWidth, kHeight, out) || out != kImageBytes) return false;
+    if (CheckedRgbaImageBytes(0u, kHeight, out) || CheckedRgbaImageBytes(kWidth, 0u, out)) return false;
+    if constexpr (sizeof(size_t) == 4u) {
+        if (CheckedRgbaImageBytes(65536u, 65536u, out)) return false;
+    }
+    if (!CheckedPixelOffset(0u, 0u, kWidth, kHeight, out) || out != 0u) return false;
+    if (!CheckedPixelOffset(kWidth - 1u, kHeight - 1u, kWidth, kHeight, out) || out != kImageBytes - 4u) return false;
+    if (CheckedPixelOffset(kWidth, 0u, kWidth, kHeight, out) || CheckedPixelOffset(0u, kHeight, kWidth, kHeight, out)) {
+        return false;
+    }
+    if (!CheckedSubrange(64u, 64u, 0u) || CheckedSubrange(64u, 65u, 0u) || CheckedSubrange(64u, 1u, SIZE_MAX)) {
+        return false;
+    }
+    if (!AlignUpChecked(65u, 64u, out) || out != 128u) return false;
+    if (AlignUpChecked(1u, 3u, out) || AlignUpChecked(SIZE_MAX, 64u, out)) return false;
+    return IsAligned(kImageBytes, 4u) && !IsAligned(3u, 4u) && !IsAligned(4u, 3u);
+}(), "Conformance overflow/alignment/bounds compile-time self-test failed");
 
 enum class SceneId : u8 {
     SceneA = 0,
@@ -55,7 +198,11 @@ inline const char* SceneName(SceneId id) noexcept {
 }
 
 inline void PutPixel(u8* image, u32 x, u32 y, u8 r, u8 g, u8 b, u8 a) noexcept {
-    u8* p = image + (static_cast<size_t>(y) * kWidth + x) * 4u;
+    size_t offset = 0u;
+    if (image == nullptr || !CheckedPixelOffset(x, y, kWidth, kHeight, offset)) {
+        return;
+    }
+    u8* p = image + offset;
     p[0] = r;
     p[1] = g;
     p[2] = b;
@@ -63,12 +210,19 @@ inline void PutPixel(u8* image, u32 x, u32 y, u8 r, u8 g, u8 b, u8 a) noexcept {
 }
 
 inline const u8* ImagePixel(const u8* image, u32 x, u32 y) noexcept {
-    return image + (static_cast<size_t>(y) * kWidth + x) * 4u;
+    size_t offset = 0u;
+    if (image == nullptr || !CheckedPixelOffset(x, y, kWidth, kHeight, offset)) {
+        return nullptr;
+    }
+    return image + offset;
 }
 
 // Scene A: four solid quadrants matching a four-corner colored quad
 // (TL red, TR green, BL blue, BR yellow) re-sampled through a second pass.
 inline void FillSceneAReference(u8* image) noexcept {
+    if (image == nullptr) {
+        return;
+    }
     for (u32 y = 0; y < kHeight; ++y) {
         for (u32 x = 0; x < kWidth; ++x) {
             if (y < kHeight / 2u) {
@@ -90,6 +244,9 @@ inline void FillSceneAReference(u8* image) noexcept {
 
 // Scene B: near green quad [16,48) in front of a far red full-screen quad.
 inline void FillSceneBReference(u8* image) noexcept {
+    if (image == nullptr) {
+        return;
+    }
     for (u32 y = 0; y < kHeight; ++y) {
         for (u32 x = 0; x < kWidth; ++x) {
             const bool nearQuad = x >= 16u && x < 48u && y >= 16u && y < 48u;
@@ -106,6 +263,9 @@ inline void FillSceneBReference(u8* image) noexcept {
 // semi-transparent foreground (0.8, 0.2, 0.4, 0.5, SrcAlpha/OneMinusSrcAlpha,
 // alpha One/Zero).
 inline void FillSceneCReference(u8* image) noexcept {
+    if (image == nullptr) {
+        return;
+    }
     for (u32 y = 0; y < kHeight; ++y) {
         for (u32 x = 0; x < kWidth; ++x) {
             const bool inside = x >= 8u && x < 32u && y >= 8u && y < 28u;
@@ -119,18 +279,31 @@ inline void FillSceneCReference(u8* image) noexcept {
 }
 
 inline void FillReference(SceneId id, u8* image) noexcept {
-    if (id == SceneId::SceneA || id == SceneId::Recovery) {
-        FillSceneAReference(image);
-    } else if (id == SceneId::SceneB) {
-        FillSceneBReference(image);
-    } else {
-        FillSceneCReference(image);
+    if (image == nullptr) {
+        return;
+    }
+    switch (id) {
+        case SceneId::SceneA:
+        case SceneId::Recovery:
+            FillSceneAReference(image);
+            break;
+        case SceneId::SceneB:
+            FillSceneBReference(image);
+            break;
+        case SceneId::SceneC:
+            FillSceneCReference(image);
+            break;
     }
 }
 
 inline void PrintPixel(const char* tag, const u8* image, u32 x, u32 y) noexcept {
+    const char* safeTag = SafeCString(tag, "pixel");
     const u8* p = ImagePixel(image, x, y);
-    printf("%s=(%u,%u,%u,%u)\n", tag, static_cast<unsigned>(p[0]), static_cast<unsigned>(p[1]),
+    if (p == nullptr) {
+        printf("%s=(invalid)\n", safeTag);
+        return;
+    }
+    printf("%s=(%u,%u,%u,%u)\n", safeTag, static_cast<unsigned>(p[0]), static_cast<unsigned>(p[1]),
            static_cast<unsigned>(p[2]), static_cast<unsigned>(p[3]));
 }
 
@@ -147,9 +320,11 @@ struct ImageDiff {
 
 inline ImageDiff CompareImages(Span<const u8> left, Span<const u8> right) noexcept {
     ImageDiff result;
-    if (left.Size() < kImageBytes || right.Size() < kImageBytes) {
+    if (left.Data() == nullptr || right.Data() == nullptr ||
+        left.Size() < kImageBytes || right.Size() < kImageBytes) {
         result.maxChannelDiff = 255;
         result.diffPixels = kPixelCount;
+        result.totalPixels = 0;
         return result;
     }
     result.totalPixels = kPixelCount;
@@ -181,27 +356,74 @@ inline ImageDiff CompareImages(Span<const u8> left, Span<const u8> right) noexce
     return result;
 }
 
-inline bool WithinGolden(const ImageDiff& diff, u32 maxChannelDiff, u32 maxDiffPixels) noexcept {
+[[nodiscard]] constexpr bool WithinGolden(const ImageDiff& diff, u32 maxChannelDiff, u32 maxDiffPixels) noexcept {
+    if (diff.totalPixels != kPixelCount) {
+        return false;
+    }
+    if (!IsValidGoldenPolicy(maxChannelDiff, maxDiffPixels, diff.totalPixels)) {
+        return false;
+    }
+    if (diff.maxChannelDiff > 255u || diff.diffPixels > diff.totalPixels) {
+        return false;
+    }
     return diff.maxChannelDiff <= maxChannelDiff && diff.diffPixels <= maxDiffPixels;
 }
+
+static_assert(!WithinGolden(ImageDiff{}, kSceneAMaxChannelDiff, kSceneAMaxDiffPixels),
+              "Uncompared default ImageDiff must fail closed");
+static_assert(WithinGolden(ImageDiff{2u, 32u, kPixelCount, 0u, 0u, 0u, 0u, 0u},
+                           kSceneAMaxChannelDiff, kSceneAMaxDiffPixels),
+              "Exact boundary ImageDiff must pass WithinGolden");
+static_assert(!WithinGolden(ImageDiff{3u, 32u, kPixelCount, 0u, 0u, 0u, 0u, 0u},
+                            kSceneAMaxChannelDiff, kSceneAMaxDiffPixels),
+              "Exceeded channel diff must fail WithinGolden");
+static_assert(!WithinGolden(ImageDiff{2u, 33u, kPixelCount, 0u, 0u, 0u, 0u, 0u},
+                            kSceneAMaxChannelDiff, kSceneAMaxDiffPixels),
+              "Exceeded diff pixel count must fail WithinGolden");
+static_assert(!WithinGolden(ImageDiff{255u, kPixelCount, 0u, 0u, 0u, 0u, 0u, 0u}, 255u, kPixelCount),
+              "Invalid comparison sentinel (totalPixels==0) must fail closed even at max tolerances");
+static_assert(!WithinGolden(ImageDiff{0u, 0u, kPixelCount, 0u, 0u, 0u, 0u, 0u}, 256u, 0u),
+              "Out-of-range channel tolerance must fail closed");
 
 inline void PrintSceneCheck(const char* backend, SceneId scene, const ImageDiff& diff, u32 maxChannelDiff,
                             u32 maxDiffPixels) noexcept {
     const bool pass = WithinGolden(diff, maxChannelDiff, maxDiffPixels);
     printf("CONF03_SCENE backend=%s scene=%s maxChannelDiff=%u diffPixels=%u allowedChannelDiff=%u "
            "allowedDiffPixels=%u worstX=%u worstY=%u status=%s\n",
-           backend, SceneName(scene), diff.maxChannelDiff, diff.diffPixels, maxChannelDiff, maxDiffPixels,
-           diff.worstX, diff.worstY, pass ? "PASS" : "FAIL");
+           SafeCString(backend), SceneName(scene), diff.maxChannelDiff, diff.diffPixels, maxChannelDiff,
+           maxDiffPixels, diff.worstX, diff.worstY, pass ? "PASS" : "FAIL");
+}
+
+inline FILE* OpenBinaryWrite(const char* path) noexcept {
+    if (path == nullptr || path[0] == '\0') {
+        return nullptr;
+    }
+#if defined(_MSC_VER)
+    FILE* file = nullptr;
+    if (fopen_s(&file, path, "wb") != 0) {
+        return nullptr;
+    }
+    return file;
+#else
+    return fopen(path, "wb");
+#endif
 }
 
 inline bool WriteRgbaFile(const char* path, const u8* pixels, u32 width = kWidth, u32 height = kHeight) noexcept {
-    FILE* file = fopen(path, "wb");
+    size_t bytes = 0u;
+    if (path == nullptr || path[0] == '\0' || pixels == nullptr ||
+        !CheckedRgbaImageBytes(width, height, bytes)) {
+        fprintf(stderr, "invalid RGBA write arguments\n");
+        return false;
+    }
+    FILE* file = OpenBinaryWrite(path);
     if (file == nullptr) {
         fprintf(stderr, "cannot open RGBA output %s\n", path);
         return false;
     }
-    const size_t bytes = static_cast<size_t>(width) * height * 4u;
-    const bool ok = fwrite(pixels, 1, bytes, file) == bytes && fclose(file) == 0;
+    const bool wrote = fwrite(pixels, 1, bytes, file) == bytes;
+    const bool closed = fclose(file) == 0;
+    const bool ok = wrote && closed;
     if (!ok) {
         fprintf(stderr, "cannot write RGBA output %s\n", path);
     }
@@ -209,14 +431,21 @@ inline bool WriteRgbaFile(const char* path, const u8* pixels, u32 width = kWidth
 }
 
 inline bool WritePpmFile(const char* path, const u8* pixels, u32 width = kWidth, u32 height = kHeight) noexcept {
-    FILE* file = fopen(path, "wb");
+    size_t totalBytes = 0u;
+    if (path == nullptr || path[0] == '\0' || pixels == nullptr ||
+        !CheckedRgbaImageBytes(width, height, totalBytes)) {
+        fprintf(stderr, "invalid PPM write arguments\n");
+        return false;
+    }
+    FILE* file = OpenBinaryWrite(path);
     if (file == nullptr) {
         fprintf(stderr, "cannot open PPM output %s\n", path);
         return false;
     }
     bool ok = fprintf(file, "P6\n%u %u\n255\n", width, height) > 0;
     if (ok) {
-        for (u32 i = 0; i < width * height; ++i) {
+        const size_t pixelCount = totalBytes / 4u;
+        for (size_t i = 0u; i < pixelCount; ++i) {
             if (fwrite(pixels + i * 4u, 1, 3, file) != 3) {
                 ok = false;
                 break;
@@ -233,13 +462,17 @@ inline bool WritePpmFile(const char* path, const u8* pixels, u32 width = kWidth,
 }
 
 inline bool WriteArtifactPair(const char* directory, const char* stem, const u8* pixels) noexcept {
-    if (directory == nullptr || directory[0] == '\0') {
+    if (directory == nullptr || directory[0] == '\0' || !IsSafeArtifactStem(stem) || pixels == nullptr) {
         return false;
     }
     char rgbaPath[512];
     char ppmPath[512];
-    snprintf(rgbaPath, sizeof(rgbaPath), "%s/%s.rgba", directory, stem);
-    snprintf(ppmPath, sizeof(ppmPath), "%s/%s.ppm", directory, stem);
+    const int rgbaLen = snprintf(rgbaPath, sizeof(rgbaPath), "%s/%s.rgba", directory, stem);
+    const int ppmLen = snprintf(ppmPath, sizeof(ppmPath), "%s/%s.ppm", directory, stem);
+    if (rgbaLen <= 0 || static_cast<size_t>(rgbaLen) >= sizeof(rgbaPath) ||
+        ppmLen <= 0 || static_cast<size_t>(ppmLen) >= sizeof(ppmPath)) {
+        return false;
+    }
     return WriteRgbaFile(rgbaPath, pixels) && WritePpmFile(ppmPath, pixels);
 }
 
@@ -265,7 +498,7 @@ struct CommandTraceCounts {
 inline CommandTraceCounts CountCommandTrace(const CommandBuffer& commandBuffer) noexcept {
     CommandTraceCounts counts;
     counts.commands = commandBuffer.CommandCount();
-    counts.barriers = static_cast<u32>(commandBuffer.Barriers().Size());
+    counts.barriers = SaturateSizeToU32(commandBuffer.Barriers().Size());
     size_t orderLen = 0;
     counts.barrierOrder[0] = '\0';
     CommandStreamReader reader = commandBuffer.Reader();
@@ -287,12 +520,15 @@ inline CommandTraceCounts CountCommandTrace(const CommandBuffer& commandBuffer) 
             case CommandOp::Barriers: {
                 ++counts.barrierOps;
                 CommandBarriersPayload bp{};
-                if (record.ReadPayload(bp) && orderLen + 12u < sizeof(counts.barrierOrder)) {
-                    const int wrote = snprintf(counts.barrierOrder + orderLen,
-                                               sizeof(counts.barrierOrder) - orderLen, "%s%u:%u",
+                if (record.ReadPayload(bp) && orderLen + 1u < sizeof(counts.barrierOrder)) {
+                    const size_t remaining = sizeof(counts.barrierOrder) - orderLen;
+                    const int wrote = snprintf(counts.barrierOrder + orderLen, remaining, "%s%u:%u",
                                                orderLen > 0 ? "," : "", bp.first, bp.count);
-                    if (wrote > 0) {
+                    if (wrote > 0 && static_cast<size_t>(wrote) < remaining) {
                         orderLen += static_cast<size_t>(wrote);
+                    } else {
+                        counts.barrierOrder[orderLen] = '\0';
+                        orderLen = sizeof(counts.barrierOrder) - 1u;
                     }
                 }
                 break;
@@ -317,21 +553,21 @@ inline void PrintValidTrace(const char* backend, const CommandTraceCounts& count
            "setVertexBuffer=%u setIndexBuffer=%u setViewport=%u setScissor=%u draw=%u drawIndexed=%u "
            "copyBufferToBuffer=%u copyBufferToTexture=%u barriers=%u barrierOps=%u barrierOrder=%s "
            "commands=%u status=PASS\n",
-           backend, counts.beginPass, counts.endPass, counts.setPipeline, counts.setBindGroup, counts.setVertexBuffer,
-           counts.setIndexBuffer, counts.setViewport, counts.setScissor, counts.draw, counts.drawIndexed,
-           counts.copyBufferToBuffer, counts.copyBufferToTexture, counts.barriers, counts.barrierOps,
-           counts.barrierOrder[0] != '\0' ? counts.barrierOrder : "none", counts.commands);
+           SafeCString(backend), counts.beginPass, counts.endPass, counts.setPipeline, counts.setBindGroup,
+           counts.setVertexBuffer, counts.setIndexBuffer, counts.setViewport, counts.setScissor, counts.draw,
+           counts.drawIndexed, counts.copyBufferToBuffer, counts.copyBufferToTexture, counts.barriers,
+           counts.barrierOps, counts.barrierOrder[0] != '\0' ? counts.barrierOrder : "none", counts.commands);
 }
 
 inline void PrintInvalidTrace(const char* backend, const char* caseName, const Error& error) noexcept {
-    printf("CONF02_INVALID backend=%s case=%s code=%u position=%u status=REJECTED\n", backend, caseName,
-           static_cast<unsigned>(error.code), static_cast<unsigned>(error.position));
+    printf("CONF02_INVALID backend=%s case=%s code=%u position=%u status=REJECTED\n", SafeCString(backend),
+           SafeCString(caseName), static_cast<unsigned>(error.code), static_cast<unsigned>(error.position));
 }
 
 inline void PrintZeroWriteCheck(const char* backend, const char* caseName, ErrorCode code, size_t byteOffset,
                                 u32 publishedSegments, bool unchanged, bool pass) noexcept {
-    printf("CONF02_ZERO_WRITE backend=%s case=%s code=%u byteOffset=%u published=%u unchanged=%u status=%s\n",
-           backend, caseName, static_cast<unsigned>(code), static_cast<unsigned>(byteOffset), publishedSegments,
+    printf("CONF02_ZERO_WRITE backend=%s case=%s code=%u byteOffset=%zu published=%u unchanged=%u status=%s\n",
+           SafeCString(backend), SafeCString(caseName), static_cast<unsigned>(code), byteOffset, publishedSegments,
            unchanged ? 1u : 0u, pass ? "PASS" : "FAIL");
 }
 
@@ -400,6 +636,7 @@ inline Result<BufferHandle> CreateAndWriteBuffer(IDevice& device, const void* da
         Result<void> written =
                 device.WriteBuffer(buffer.Value(), 0, Span<const u8>(static_cast<const u8*>(data), bytes));
         if (written.IsErr()) {
+            (void)device.DestroyBuffer(buffer.Value());
             return Result<BufferHandle>::Failure(written.GetError());
         }
     }
@@ -426,6 +663,12 @@ inline Result<RenderPipelineHandle> CreatePipelineSimple(
         const VertexAttribute* attributes, size_t attributeCount, const ColorTargetState* colors,
         size_t colorCount, Format depthFormat = Format::Undefined, CompareOp depthCompare = CompareOp::Always,
         bool depthWriteEnabled = false, PrimitiveTopology topology = PrimitiveTopology::TriangleStrip) noexcept {
+    if ((buffers == nullptr && bufferCount != 0u) ||
+        (attributes == nullptr && attributeCount != 0u) ||
+        (colors == nullptr && colorCount != 0u)) {
+        return Result<RenderPipelineHandle>::Failure(
+                Error{ErrorCode::InvalidArgument, StringView("CONF"), StringView("null array with nonzero count"), 0});
+    }
     RenderPipelineDesc desc;
     desc.label = StringView("conformance_pipeline");
     desc.layout = layout;
@@ -611,12 +854,20 @@ struct TraceSupportResources {
         if (copyDestination.IsValid()) (void)device.DestroyBuffer(copyDestination);
         if (pipeline.IsValid()) (void)device.DestroyRenderPipeline(pipeline);
         if (layout.IsValid()) (void)device.DestroyPipelineLayout(layout);
+        view = {};
+        texture = {};
+        vertexBuffer = {};
+        copySource = {};
+        copyDestination = {};
+        pipeline = {};
+        layout = {};
     }
 };
 
 // Shared valid command sequence used by CONF-02 across Null, Vulkan and WebGL2.
 inline bool RunValidCommandTrace(IDevice& device, AllocatorContext allocator, ShaderModuleHandle vertexShader,
                                  ShaderModuleHandle fragmentShader, const char* backend) noexcept {
+    const char* safeBackend = SafeCString(backend);
     const float quad[24] = {
             -1.0f, -1.0f, 0.0f, 0.0f, 1.0f, 1.0f,
              1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 1.0f,
@@ -627,7 +878,7 @@ inline bool RunValidCommandTrace(IDevice& device, AllocatorContext allocator, Sh
     TraceSupportResources res;
     bool ok = true;
     auto fail = [&](const char* what, const Error& error) {
-        printf("FAIL CONF02_VALID backend=%s step=%s code=%u position=%u\n", backend, what,
+        printf("FAIL CONF02_VALID backend=%s step=%s code=%u position=%u\n", safeBackend, SafeCString(what),
                static_cast<unsigned>(error.code), static_cast<unsigned>(error.position));
         ok = false;
     };
@@ -787,6 +1038,7 @@ inline bool RunValidCommandTrace(IDevice& device, AllocatorContext allocator, Sh
 // Shared invalid command sequence used by CONF-02 across Null, Vulkan and WebGL2.
 inline bool RunInvalidCommandTrace(DeviceBase& device, AllocatorContext allocator, ShaderModuleHandle vertexShader,
                                    ShaderModuleHandle fragmentShader, const char* backend) noexcept {
+    const char* safeBackend = SafeCString(backend);
     TraceSupportResources res;
     bool ok = true;
     Result<PipelineLayoutHandle> layout = CreateEmptyPipelineLayout(device);
@@ -810,7 +1062,7 @@ inline bool RunInvalidCommandTrace(DeviceBase& device, AllocatorContext allocato
         if (pipeline.IsOk()) res.pipeline = pipeline.Value();
     }
     if (!res.layout.IsValid() || !res.view.IsValid() || !res.pipeline.IsValid()) {
-        printf("FAIL CONF02_INVALID backend=%s setup_failed\n", backend);
+        printf("FAIL CONF02_INVALID backend=%s setup_failed\n", safeBackend);
         ok = false;
     } else {
         RenderPassColorAttachment attachment;
@@ -830,15 +1082,16 @@ inline bool RunInvalidCommandTrace(DeviceBase& device, AllocatorContext allocato
             } else {
                 Result<void> step = encoder.BeginRenderPass(pass);
                 if (step.IsErr()) {
-                    printf("FAIL CONF02_INVALID backend=%s begin_failed code=%u position=%u\n", backend,
+                    printf("FAIL CONF02_INVALID backend=%s begin_failed code=%u position=%u\n", safeBackend,
                            static_cast<unsigned>(step.Code()), step.GetError().position);
                     ok = false;
                 } else {
                     Result<void> draw = encoder.Draw(4, 1, 0, 0);
                     if (draw.IsErr()) {
-                        PrintInvalidTrace(backend, "draw_without_pipeline", draw.GetError());
+                        PrintInvalidTrace(safeBackend, "draw_without_pipeline", draw.GetError());
                     } else {
-                        printf("FAIL CONF02_INVALID backend=%s draw_without_pipeline unexpectedly accepted\n", backend);
+                        printf("FAIL CONF02_INVALID backend=%s draw_without_pipeline unexpectedly accepted\n",
+                               safeBackend);
                         ok = false;
                     }
                     encoder.Abort();
@@ -854,15 +1107,15 @@ inline bool RunInvalidCommandTrace(DeviceBase& device, AllocatorContext allocato
             } else {
                 Result<void> step = encoder.BeginRenderPass(pass);
                 if (step.IsErr()) {
-                    printf("FAIL CONF02_INVALID backend=%s finish_begin_failed code=%u position=%u\n", backend,
+                    printf("FAIL CONF02_INVALID backend=%s finish_begin_failed code=%u position=%u\n", safeBackend,
                            static_cast<unsigned>(step.Code()), step.GetError().position);
                     ok = false;
                 } else {
                     Result<CommandBuffer> finished = encoder.Finish();
                     if (finished.IsErr()) {
-                        PrintInvalidTrace(backend, "unfinished_pass", finished.GetError());
+                        PrintInvalidTrace(safeBackend, "unfinished_pass", finished.GetError());
                     } else {
-                        printf("FAIL CONF02_INVALID backend=%s unfinished_pass unexpectedly finished\n", backend);
+                        printf("FAIL CONF02_INVALID backend=%s unfinished_pass unexpectedly finished\n", safeBackend);
                         ok = false;
                     }
                     encoder.Abort();
@@ -886,9 +1139,10 @@ inline bool RunInvalidCommandTrace(DeviceBase& device, AllocatorContext allocato
                     insideBarrier.handle = res.texture.value;
                     Result<void> br = encoder.RecordBarriers(Span<const Barrier>(&insideBarrier, 1));
                     if (br.IsErr()) {
-                        PrintInvalidTrace(backend, "barrier_inside_pass", br.GetError());
+                        PrintInvalidTrace(safeBackend, "barrier_inside_pass", br.GetError());
                     } else {
-                        printf("FAIL CONF02_INVALID backend=%s barrier_inside_pass unexpectedly accepted\n", backend);
+                        printf("FAIL CONF02_INVALID backend=%s barrier_inside_pass unexpectedly accepted\n",
+                               safeBackend);
                         ok = false;
                     }
                     encoder.Abort();
@@ -897,7 +1151,7 @@ inline bool RunInvalidCommandTrace(DeviceBase& device, AllocatorContext allocato
         }
 #if NOVA_RHI_ENABLE_TEST_HOOKS
         {
-            // G03 / RFC-0013 搂07 full-stream pre-validation & segmented-submit zero-write negatives.
+            // G03 / RFC-0013 §07 full-stream pre-validation & segmented-submit zero-write negatives.
             const u8 dummyBytes[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
             Result<BufferHandle> srcBuf = CreateAndWriteBuffer(device, dummyBytes, sizeof(dummyBytes),
                                                                BufferUsage::CopySrc | BufferUsage::CopyDst);
@@ -924,10 +1178,14 @@ inline bool RunInvalidCommandTrace(DeviceBase& device, AllocatorContext allocato
                 CommandEncoderDescriptor encDesc;
                 encDesc.label = StringView("conf02_barriers_base");
                 CommandBuffer baseBuf;
+                constexpr size_t kTwoRecordsBytes = 2u * kCommandRecordAlignment;
                 bool baseOk = baseEnc.Initialize(device, allocator, encDesc).IsOk() &&
                               baseEnc.RecordBarriers(Span<const Barrier>(three, 2)).IsOk() &&
                               baseEnc.RecordBarriers(Span<const Barrier>(three + 2, 1)).IsOk() &&
-                              baseEnc.FinishInto(baseBuf).IsOk() && baseBuf.Bytes().Size() == 128u;
+                              baseEnc.FinishInto(baseBuf).IsOk() &&
+                              baseBuf.Bytes().Data() != nullptr &&
+                              baseBuf.Bytes().Size() == kTwoRecordsBytes &&
+                              IsPointerAligned(baseBuf.Bytes().Data(), kCommandRecordAlignment);
                 const u32 epoch = device.GetEpoch();
                 if (!baseOk) {
                     ok = false;
@@ -940,7 +1198,7 @@ inline bool RunInvalidCommandTrace(DeviceBase& device, AllocatorContext allocato
                                 allocator, bytes, baseBuf.Barriers(), baseBuf.UsageSummary(),
                                 baseBuf.ReferencedHandles(), cmdCount, epoch);
                         if (syn.IsErr()) {
-                            PrintZeroWriteCheck(backend, caseName, syn.Code(), 0u, 0u, false, false);
+                            PrintZeroWriteCheck(safeBackend, caseName, syn.Code(), 0u, 0u, false, false);
                             ok = false;
                             return;
                         }
@@ -949,7 +1207,7 @@ inline bool RunInvalidCommandTrace(DeviceBase& device, AllocatorContext allocato
                         const bool unchanged = device.LastSubmittedToken().value == tokBefore;
                         const bool pass = sub.IsErr() && sub.Code() == expectedCode && !pre.ok &&
                                           pre.byteOffset == expectedByteOffset && unchanged;
-                        PrintZeroWriteCheck(backend, caseName, sub.IsErr() ? sub.Code() : ErrorCode::Ok,
+                        PrintZeroWriteCheck(safeBackend, caseName, sub.IsErr() ? sub.Code() : ErrorCode::Ok,
                                             pre.byteOffset, 0u, unchanged, pass);
                         if (!pass) {
                             ok = false;
@@ -958,30 +1216,31 @@ inline bool RunInvalidCommandTrace(DeviceBase& device, AllocatorContext allocato
 
                     // Unknown opcode at offset 64.
                     {
-                        u8 mutated[128]{};
-                        memcpy(mutated, baseBuf.Bytes().Data(), 128u);
+                        alignas(kCommandRecordAlignment) u8 mutated[kTwoRecordsBytes]{};
+                        memcpy(mutated, baseBuf.Bytes().Data(), kTwoRecordsBytes);
                         CommandRecordHeader hdr{};
-                        memcpy(&hdr, mutated + 64u, sizeof(hdr));
+                        memcpy(&hdr, mutated + kCommandRecordAlignment, sizeof(hdr));
                         hdr.op = 99u;
-                        memcpy(mutated + 64u, &hdr, sizeof(hdr));
-                        runSyntheticCase("unknown_op_zero_write", Span<const u8>(mutated, 128u), 2u,
-                                         ErrorCode::InvalidArgument, 64u);
+                        memcpy(mutated + kCommandRecordAlignment, &hdr, sizeof(hdr));
+                        runSyntheticCase("unknown_op_zero_write", Span<const u8>(mutated, kTwoRecordsBytes), 2u,
+                                         ErrorCode::InvalidArgument, kCommandRecordAlignment);
                     }
                     // Bad barrier ranges (1,1), (3,1), (2,0) at offset 64.
                     const char* rangeNames[3] = {"bad_barrier_overlap_1_1", "bad_barrier_oob_3_1",
                                                  "bad_barrier_zero_2_0"};
                     const CommandBarriersPayload badPayloads[3] = {{1u, 1u}, {3u, 1u}, {2u, 0u}};
                     for (u32 ri = 0; ri < 3u; ++ri) {
-                        u8 mutated[128]{};
-                        memcpy(mutated, baseBuf.Bytes().Data(), 128u);
-                        memcpy(mutated + 64u + sizeof(CommandRecordHeader), &badPayloads[ri],
+                        alignas(kCommandRecordAlignment) u8 mutated[kTwoRecordsBytes]{};
+                        memcpy(mutated, baseBuf.Bytes().Data(), kTwoRecordsBytes);
+                        memcpy(mutated + kCommandRecordAlignment + sizeof(CommandRecordHeader), &badPayloads[ri],
                                sizeof(CommandBarriersPayload));
-                        runSyntheticCase(rangeNames[ri], Span<const u8>(mutated, 128u), 2u,
-                                         ErrorCode::InvalidArgument, 64u);
+                        runSyntheticCase(rangeNames[ri], Span<const u8>(mutated, kTwoRecordsBytes), 2u,
+                                         ErrorCode::InvalidArgument, kCommandRecordAlignment);
                     }
                     // Deleted 2nd barrier op -> unconsumed tail at bytes.Size() == 64.
-                    runSyntheticCase("bad_barrier_tail_missing", Span<const u8>(baseBuf.Bytes().Data(), 64u), 1u,
-                                     ErrorCode::InvalidState, 64u);
+                    runSyntheticCase("bad_barrier_tail_missing",
+                                     Span<const u8>(baseBuf.Bytes().Data(), kCommandRecordAlignment), 1u,
+                                     ErrorCode::InvalidState, kCommandRecordAlignment);
 
                     // Valid prefix + bad tail command (stale buffer on 2nd copy) -> zero writes.
                     CommandEncoder tailEnc;
@@ -998,6 +1257,8 @@ inline bool RunInvalidCommandTrace(DeviceBase& device, AllocatorContext allocato
                     bool segOk = seg0Enc.Initialize(device, allocator, encDesc).IsOk() &&
                                  seg0Enc.CopyBufferToBuffer(srcBuf.Value(), 0, dstBuf.Value(), 0, 8).IsOk() &&
                                  seg0Enc.FinishInto(seg0Buf).IsOk() &&
+                                 seg0Buf.Bytes().Data() != nullptr &&
+                                 seg0Buf.Bytes().Size() == kCommandRecordAlignment &&
                                  seg1StaleEnc.Initialize(device, allocator, encDesc).IsOk() &&
                                  seg1StaleEnc.CopyBufferToBuffer(staleBuf.Value(), 0, dstBuf.Value(), 8, 8).IsOk() &&
                                  seg1StaleEnc.FinishInto(seg1StaleBuf).IsOk();
@@ -1015,9 +1276,9 @@ inline bool RunInvalidCommandTrace(DeviceBase& device, AllocatorContext allocato
                         const bool tailUnchanged = device.LastSubmittedToken().value == tokBeforeTail;
                         const bool tailPass = tailSub.IsErr() && tailSub.Code() == ErrorCode::InvalidHandle &&
                                               !tailPreflight.ok && tailPreflight.error.code == tailSub.Code() &&
-                                              tailPreflight.errorByteOffset == 64u &&
+                                              tailPreflight.errorByteOffset == kCommandRecordAlignment &&
                                               tailPreflight.errorCommandPosition == 2u && tailUnchanged;
-                        PrintZeroWriteCheck(backend, "bad_tail_command_zero_write",
+                        PrintZeroWriteCheck(safeBackend, "bad_tail_command_zero_write",
                                             tailPreflight.error.code, tailPreflight.errorByteOffset,
                                             tailPreflight.publishedSegmentCount, tailUnchanged, tailPass);
                         if (!tailPass) {
@@ -1025,14 +1286,14 @@ inline bool RunInvalidCommandTrace(DeviceBase& device, AllocatorContext allocato
                         }
 
                         // Segmented submit: corrupted 2nd segment -> 0 segments published, exact byteOffset 0.
-                        u8 badSegBytes[64]{};
-                        memcpy(badSegBytes, seg0Buf.Bytes().Data(), 64u);
+                        alignas(kCommandRecordAlignment) u8 badSegBytes[kCommandRecordAlignment]{};
+                        memcpy(badSegBytes, seg0Buf.Bytes().Data(), kCommandRecordAlignment);
                         CommandRecordHeader badHdr{};
                         memcpy(&badHdr, badSegBytes, sizeof(badHdr));
                         badHdr.op = 77u;
                         memcpy(badSegBytes, &badHdr, sizeof(badHdr));
                         Result<CommandBuffer> seg1Bad = CommandBuffer::CreateSyntheticForTest(
-                                allocator, Span<const u8>(badSegBytes, 64u), Span<const Barrier>(),
+                                allocator, Span<const u8>(badSegBytes, kCommandRecordAlignment), Span<const Barrier>(),
                                 seg0Buf.UsageSummary(), seg0Buf.ReferencedHandles(), 1u, epoch);
                         if (seg1Bad.IsErr()) {
                             ok = false;
@@ -1047,7 +1308,7 @@ inline bool RunInvalidCommandTrace(DeviceBase& device, AllocatorContext allocato
                             const bool segPass = !sr.ok && sr.publishedSegmentCount == 0u &&
                                                  sr.failedSegmentIndex == 1u && sr.errorByteOffset == 0u &&
                                                  sr.error.code == ErrorCode::InvalidArgument && segUnchanged;
-                            PrintZeroWriteCheck(backend, "segmented_bad_second_zero_write", sr.error.code,
+                            PrintZeroWriteCheck(safeBackend, "segmented_bad_second_zero_write", sr.error.code,
                                                 sr.errorByteOffset, sr.publishedSegmentCount, segUnchanged, segPass);
                             if (!segPass) {
                                 ok = false;
@@ -1063,12 +1324,13 @@ inline bool RunInvalidCommandTrace(DeviceBase& device, AllocatorContext allocato
                                     device, Span<const PlannedSegmentDesc>(stalePair, 2),
                                     Span<SubmissionToken>(outToks, 2));
                             const bool unchanged = device.LastSubmittedToken().value == before;
-                            const bool pass = !stale.ok && stale.publishedSegmentCount == 0u &&
-                                              stale.failedSegmentIndex == 1u && stale.errorByteOffset == 0u &&
-                                              stale.error.code == ErrorCode::InvalidHandle && unchanged;
-                            PrintZeroWriteCheck(backend, "segmented_stale_second_zero_write", stale.error.code,
-                                                stale.errorByteOffset, stale.publishedSegmentCount, unchanged, pass);
-                            ok = ok && pass;
+                            const bool stalePass = !stale.ok && stale.publishedSegmentCount == 0u &&
+                                                   stale.failedSegmentIndex == 1u && stale.errorByteOffset == 0u &&
+                                                   stale.error.code == ErrorCode::InvalidHandle && unchanged;
+                            PrintZeroWriteCheck(safeBackend, "segmented_stale_second_zero_write", stale.error.code,
+                                                stale.errorByteOffset, stale.publishedSegmentCount, unchanged,
+                                                stalePass);
+                            ok = ok && stalePass;
                         }
 
                         // Both segments are valid at preflight. Drop the source only after the first submission.
@@ -1077,6 +1339,9 @@ inline bool RunInvalidCommandTrace(DeviceBase& device, AllocatorContext allocato
                             SegmentFaultInjection inject{};
                             inject.context = &res.copySource;
                             inject.beforeSubmit = [](IDevice& target, u32 index, void* data) {
+                                if (data == nullptr) {
+                                    return;
+                                }
                                 auto* source = static_cast<BufferHandle*>(data);
                                 if (index == 1u && target.DestroyBuffer(*source).IsOk()) {
                                     *source = BufferHandle{};
@@ -1093,7 +1358,7 @@ inline bool RunInvalidCommandTrace(DeviceBase& device, AllocatorContext allocato
                                                   pr.error.code == ErrorCode::InvalidHandle &&
                                                   outToks[0].value == tokBeforePart + 1u && outToks[1].value == 0u &&
                                                   prefixOnly;
-                            PrintZeroWriteCheck(backend, "segmented_runtime_second_prefix", pr.error.code,
+                            PrintZeroWriteCheck(safeBackend, "segmented_runtime_second_prefix", pr.error.code,
                                                 pr.errorByteOffset, pr.publishedSegmentCount, prefixOnly, partPass);
                             if (!partPass) {
                                 ok = false;
@@ -1164,8 +1429,11 @@ struct StressFrameResources {
 inline bool RunDestroyStress(DeviceBase& device, AllocatorContext allocator, ShaderModuleHandle vertexShader,
                              ShaderModuleHandle fragmentShader, u32 frames, StressResult& out) noexcept {
     out = StressResult{};
+    if (frames == 0u) {
+        return false;
+    }
     bool ok = true;
-    u8 uploadPixels[64];
+    alignas(16) u8 uploadPixels[64]{};
     for (u32 i = 0; i < 64u; ++i) {
         uploadPixels[i] = static_cast<u8>((i * 7u + 3u) & 0xFFu);
     }
@@ -1348,7 +1616,7 @@ inline bool RunDestroyStress(DeviceBase& device, AllocatorContext allocator, Sha
 
         // Destroy immediately after Submit while the token is still in flight.
         res.DestroyAll(device);
-        const u32 pending = static_cast<u32>(device.PendingDeferredCount());
+        const u32 pending = SaturateSizeToU32(device.PendingDeferredCount());
         if (pending > out.maxPendingDeferred) {
             out.maxPendingDeferred = pending;
         }
