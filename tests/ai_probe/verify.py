@@ -239,17 +239,21 @@ def main() -> None:
         )
         require(rc != 0 and token in output, f"NOVA_SHIPPING=1 failed to reject {token}")
 
-    # 5. Shipping TU symbol leak audit: 0 leaked symbols across ai_probe & telemetry TUs.
+    # 5. Shipping TU symbol leak audit: 0 leaked symbols across ai_probe & diagnostics TUs.
     nm_tool = "llvm-nm" if shutil.which("llvm-nm", path=full_path) else "emnm"
     leak_pattern = re.compile(
         r"LocalProbe|WorldStateSource|ObservedEntity|nova::probe::detail|"
-        r"TelemetryCollector|JobPoolTelemetry|UiSubsystemTelemetry|VfxSubsystemTelemetry|ScriptHotReloadTelemetry",
+        r"TelemetryCollector|JobPoolTelemetry|UiSubsystemTelemetry|VfxSubsystemTelemetry|ScriptHotReloadTelemetry|"
+        r"MemoryResidencyTelemetry|MemoryPressureTrimBridge|BuildMemoryResidencyTelemetry|"
+        r"PublishMemoryResidencyTelemetry|HostTrimReclaimCallback|RegisterHostTrimCallback|"
+        r"EvaluatePressureAndPublishResidency|HostMemoryTrimCoordinator|MemoryDomainResidencyReport",
         re.I,
     )
     shipping_tus = (
         MODULE / "ai_probe.cpp",
         MODULE / "compiler.cpp",
         MODULE / "png.cpp",
+        DIAG_MODULE / "memory_pressure.cpp",
         DIAG_MODULE / "telemetry.cpp",
     )
     leaked_total = 0
@@ -344,12 +348,15 @@ def main() -> None:
         parsed_payloads[prefix.strip()] = json.loads(line[len(prefix) :])
 
     baseline = parsed_payloads["JSON_BASELINE"]
-    for absent in ("jobs", "uiTheme", "vfx", "scripting"):
+    for absent in ("jobs", "uiTheme", "vfx", "scripting", "memoryResidency"):
         require(absent not in baseline, f"baseline InspectSceneJson unexpectedly contained {absent}")
 
     partial = parsed_payloads["JSON_PARTIAL"]
     require("jobs" in partial and "vfx" in partial, "partial InspectSceneJson missing jobs/vfx")
-    require("uiTheme" not in partial and "scripting" not in partial, "partial InspectSceneJson leaked unpopulated keys")
+    require(
+        "uiTheme" not in partial and "scripting" not in partial and "memoryResidency" not in partial,
+        "partial InspectSceneJson leaked unpopulated keys",
+    )
 
     full = parsed_payloads["JSON_FULL"]
     require(full["jobs"]["requestedPolicy"] == -1, "full jobs.requestedPolicy mismatch")
@@ -368,6 +375,18 @@ def main() -> None:
     require(full["scripting"]["lastReloadDurationUs"] == "850", "full scripting.lastReloadDurationUs mismatch")
     require(full["scripting"]["structuredErrorCount"] == 1, "full scripting.structuredErrorCount mismatch")
     require(full["scripting"]["activeAliasCount"] == 8, "full scripting.activeAliasCount mismatch")
+    require("memoryResidency" in full, "full InspectSceneJson missing memoryResidency")
+    mem_res = full["memoryResidency"]
+    require(mem_res["totalActiveBytes"] == "9007199254742124", "full memoryResidency.totalActiveBytes lossless mismatch")
+    require(mem_res["globalPeakBytes"] == "9007199254749000", "full memoryResidency.globalPeakBytes lossless mismatch")
+    require(mem_res["liveAllocCount"] == "4220", "full memoryResidency.liveAllocCount mismatch")
+    require(mem_res["refusedFreeRetries"] == "4", "full memoryResidency.refusedFreeRetries mismatch")
+    require(mem_res["lastTrimReclaimedBytes"] == "1048576", "full memoryResidency.lastTrimReclaimedBytes mismatch")
+    require(mem_res["lastTrimSkippedPinnedPools"] == 2, "full memoryResidency.lastTrimSkippedPinnedPools mismatch")
+    require(
+        mem_res["sizeHistogram"] == ["64", "256", "1024", "4096", "16384", "65536", "262144", "524288"],
+        "full memoryResidency.sizeHistogram mismatch",
+    )
 
     # 8. Run Shipping binary & verify WASM imports + link map purity.
     ship_js = build_dev / "nova_ai_probe_shipping_tests.js"
@@ -413,15 +432,15 @@ def main() -> None:
                 "shipping_negative_cases": len(neg_cases),
                 "shipping_leaked_symbols": leaked_total,
                 "deterministic": True,
-                "json_sections_verified": ["jobs", "uiTheme", "vfx", "scripting"],
+                "json_sections_verified": ["jobs", "uiTheme", "vfx", "scripting", "memoryResidency"],
             },
             indent=2,
         ),
         encoding="utf-8",
     )
     print(
-        f"PASS ai_probe_wave3_telemetry sources={len(own_sources)} shipping_leaked_symbols={leaked_total} "
-        "deterministic=true sections=jobs,uiTheme,vfx,scripting"
+        f"PASS ai_probe_wave10_telemetry sources={len(own_sources)} shipping_leaked_symbols={leaked_total} "
+        "deterministic=true sections=jobs,uiTheme,vfx,scripting,memoryResidency"
     )
 
 

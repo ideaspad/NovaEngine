@@ -564,6 +564,30 @@ struct Json {
         UInt32(t.activeAliasCount);
         Add("}");
     }
+    void MemoryResidencyTelemetryJson(uint64_t seq, const diag::MemoryResidencyTelemetry& t) {
+        Add("{\"sequence\":");
+        Id(seq);
+        Add(",\"totalActiveBytes\":");
+        Id(t.totalActiveBytes);
+        Add(",\"globalPeakBytes\":");
+        Id(t.globalPeakBytes);
+        Add(",\"liveAllocCount\":");
+        Id(t.liveAllocCount);
+        Add(",\"refusedFreeRetries\":");
+        Id(t.refusedFreeRetries);
+        Add(",\"lastTrimReclaimedBytes\":");
+        Id(t.lastTrimReclaimedBytes);
+        Add(",\"lastTrimSkippedPinnedPools\":");
+        UInt32(t.lastTrimSkippedPinnedPools);
+        Add(",\"sizeHistogram\":[");
+        for (size_t i = 0u; i < diag::MemoryResidencyTelemetry::kSizeHistogramBuckets; ++i) {
+            if (i > 0u) {
+                Add(",");
+            }
+            Id(t.sizeHistogram[i]);
+        }
+        Add("]}");
+    }
 #endif
 };
 void ResetPatch(detail::Patch& p) noexcept {
@@ -1333,6 +1357,10 @@ Result<String> LocalProbe::InspectSceneImpl(Request r, const uint64_t* presented
         if (telemetry.HasScripting()) {
             j.Add(",\"scripting\":");
             j.ScriptHotReloadTelemetryJson(telemetry.scriptingSequence, telemetry.scripting);
+        }
+        if (telemetry.HasMemoryResidency()) {
+            j.Add(",\"memoryResidency\":");
+            j.MemoryResidencyTelemetryJson(telemetry.memoryResidencySequence, telemetry.memoryResidency);
         }
     }
 #endif

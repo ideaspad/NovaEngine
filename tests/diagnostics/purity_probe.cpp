@@ -64,6 +64,7 @@ int main() {
     NOVA_TELEMETRY_UPDATE_UI(telemetryCollector, (++telemetrySideEffect, UiSubsystemTelemetry{}));
     NOVA_TELEMETRY_UPDATE_VFX(telemetryCollector, (++telemetrySideEffect, VfxSubsystemTelemetry{}));
     NOVA_TELEMETRY_UPDATE_SCRIPTING(telemetryCollector, (++telemetrySideEffect, ScriptHotReloadTelemetry{}));
+    NOVA_TELEMETRY_UPDATE_MEMORY_RESIDENCY(telemetryCollector, (++telemetrySideEffect, MemoryResidencyTelemetry{}));
 
     const ErrorCode verifyResult = NOVA_VERIFY((++verifySideEffect, true), ErrorCode::InvalidState, "purity verify");
     if (verifyResult != ErrorCode::Ok || verifySideEffect != 1) {
@@ -76,7 +77,7 @@ int main() {
     }
 
 #if NOVA_DIAG_ENABLE_DEBUG_DRAW
-    if (debugDrawSideEffect != 1 || telemetrySideEffect != 4) {
+    if (debugDrawSideEffect != 1 || telemetrySideEffect != 5) {
         return 4;
     }
     collector.Shutdown();

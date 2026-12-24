@@ -436,9 +436,26 @@ struct ScriptHotReloadTelemetry {
     uint32_t activeAliasCount = 0u;
 };
 
+struct MemoryResidencyTelemetry {
+    static constexpr size_t kSizeHistogramBuckets = 8u;
+    uint64_t totalActiveBytes = 0u;
+    uint64_t globalPeakBytes = 0u;
+    uint64_t liveAllocCount = 0u;
+    uint64_t refusedFreeRetries = 0u;
+    uint64_t lastTrimReclaimedBytes = 0u;
+    uint32_t lastTrimSkippedPinnedPools = 0u;
+    uint64_t sizeHistogram[kSizeHistogramBuckets]{};
+};
+
 } // namespace nova::diag
 
 #if NOVA_DIAG_ENABLE_HEAVY_TRACE
+namespace nova {
+struct MemoryTrimResult;
+class MemoryDomainResidencyReport;
+class HostMemoryTrimCoordinator;
+} // namespace nova
+
 namespace nova::diag {
 
 enum class SubsystemTelemetryMask : uint32_t {
@@ -447,7 +464,8 @@ enum class SubsystemTelemetryMask : uint32_t {
     Ui = 1u << 1u,
     Vfx = 1u << 2u,
     Scripting = 1u << 3u,
-    All = Jobs | Ui | Vfx | Scripting,
+    MemoryResidency = 1u << 4u,
+    All = Jobs | Ui | Vfx | Scripting | MemoryResidency,
 };
 
 struct SubsystemTelemetrySnapshot {
@@ -456,11 +474,13 @@ struct SubsystemTelemetrySnapshot {
     uint64_t uiSequence = 0u;
     uint64_t vfxSequence = 0u;
     uint64_t scriptingSequence = 0u;
+    uint64_t memoryResidencySequence = 0u;
     uint32_t presentMask = 0u;
     JobPoolTelemetry jobs{};
     UiSubsystemTelemetry ui{};
     VfxSubsystemTelemetry vfx{};
     ScriptHotReloadTelemetry scripting{};
+    MemoryResidencyTelemetry memoryResidency{};
 
     [[nodiscard]] constexpr bool HasJobs() const noexcept {
         return (presentMask & static_cast<uint32_t>(SubsystemTelemetryMask::Jobs)) != 0u;
@@ -473,6 +493,9 @@ struct SubsystemTelemetrySnapshot {
     }
     [[nodiscard]] constexpr bool HasScripting() const noexcept {
         return (presentMask & static_cast<uint32_t>(SubsystemTelemetryMask::Scripting)) != 0u;
+    }
+    [[nodiscard]] constexpr bool HasMemoryResidency() const noexcept {
+        return (presentMask & static_cast<uint32_t>(SubsystemTelemetryMask::MemoryResidency)) != 0u;
     }
     [[nodiscard]] constexpr bool HasAny() const noexcept { return presentMask != 0u; }
 };
@@ -495,6 +518,7 @@ public:
                       uint32_t virtualListActiveCount, uint32_t activeToastCount) noexcept;
     uint64_t UpdateVfx(const VfxSubsystemTelemetry& snapshot) noexcept;
     uint64_t UpdateScripting(const ScriptHotReloadTelemetry& snapshot) noexcept;
+    uint64_t UpdateMemoryResidency(const MemoryResidencyTelemetry& snapshot) noexcept;
 
     [[nodiscard]] SubsystemTelemetrySnapshot CaptureSnapshot() const noexcept;
     [[nodiscard]] uint64_t Sequence() const noexcept;
@@ -512,6 +536,9 @@ public:
     [[nodiscard]] bool HasScripting() const noexcept {
         return (PresentMask() & static_cast<uint32_t>(SubsystemTelemetryMask::Scripting)) != 0u;
     }
+    [[nodiscard]] bool HasMemoryResidency() const noexcept {
+        return (PresentMask() & static_cast<uint32_t>(SubsystemTelemetryMask::MemoryResidency)) != 0u;
+    }
 
     // Writes canonical, deterministic JSON into caller buffer with zero heap allocations.
     // Always NUL-terminates when capacity > 0. Returns byte count written (excluding NUL).
@@ -524,6 +551,40 @@ private:
     std::atomic<uint64_t> m_sequence{0u};
     SubsystemTelemetrySnapshot m_snapshot{};
 };
+
+// Non-owning bridge connecting MemoryPressureController transitions to Wave 9
+// HostMemoryTrimCoordinator, MemoryDomainResidencyReport, and TelemetryCollector.
+// Strictly compiled out under NOVA_DIAG_SHIPPING / NOVA_SHIPPING.
+struct MemoryPressureTrimBridge {
+    HostMemoryTrimCoordinator* trimCoordinator = nullptr;
+    const MemoryDomainResidencyReport* residencyReport = nullptr;
+    TelemetryCollector* telemetry = nullptr;
+    MemoryTag trimTag = MemoryTag::Asset;
+    bool trimOnSoftPressure = true;
+    uint64_t lastTrimReclaimedBytes = 0u;
+    uint32_t lastTrimSkippedPinnedPools = 0u;
+    uint64_t lastTrimRefusedRetries = 0u;
+    uint64_t pressureTransitionCount = 0u;
+    PressureLevel lastObservedLevel = PressureLevel::Normal;
+};
+
+[[nodiscard]] MemoryResidencyTelemetry BuildMemoryResidencyTelemetry(
+        const MemoryDomainResidencyReport* report, const MemoryTrimResult* lastTrimResult = nullptr) noexcept;
+
+uint64_t PublishMemoryResidencyTelemetry(TelemetryCollector& collector, const MemoryDomainResidencyReport* report,
+                                         const MemoryTrimResult* lastTrimResult = nullptr) noexcept;
+
+[[nodiscard]] ReclaimCallbackResult HostTrimReclaimCallback(void* userData, const ReclaimRequest& request,
+                                                            MemoryTagRegistry& registry) noexcept;
+
+[[nodiscard]] ErrorCode RegisterHostTrimCallback(MemoryPressureController& controller, MemoryPressureTrimBridge& bridge,
+                                                 int32_t priority = 10,
+                                                 StringView name = StringView("HostMemoryTrim")) noexcept;
+
+[[nodiscard]] ErrorCode EvaluatePressureAndPublishResidency(MemoryPressureController& controller,
+                                                            MemoryTagRegistry& registry,
+                                                            MemoryPressureTrimBridge& bridge,
+                                                            ReclaimPassSummary& outSummary) noexcept;
 
 // Owned and called exclusively by the runtime thread. An advance may fail or skip
 // presentation, so attempts, presentation IDs and delayed GPU submissions are distinct.
@@ -638,6 +699,8 @@ private:
 #    define NOVA_TELEMETRY_UPDATE_UI(collector, snapshot) ((void)(collector).UpdateUi((snapshot)))
 #    define NOVA_TELEMETRY_UPDATE_VFX(collector, snapshot) ((void)(collector).UpdateVfx((snapshot)))
 #    define NOVA_TELEMETRY_UPDATE_SCRIPTING(collector, snapshot) ((void)(collector).UpdateScripting((snapshot)))
+#    define NOVA_TELEMETRY_UPDATE_MEMORY_RESIDENCY(collector, snapshot)                                                \
+        ((void)(collector).UpdateMemoryResidency((snapshot)))
 #else
 #    define NOVA_PROFILE_FRAME(profiler, frameId, intervalMs) ((void)0)
 #    define NOVA_PROFILE_SCOPE(profiler, name, frameId, threadId, clockFn, clockUserData) ((void)0)
@@ -645,4 +708,5 @@ private:
 #    define NOVA_TELEMETRY_UPDATE_UI(collector, snapshot) ((void)0)
 #    define NOVA_TELEMETRY_UPDATE_VFX(collector, snapshot) ((void)0)
 #    define NOVA_TELEMETRY_UPDATE_SCRIPTING(collector, snapshot) ((void)0)
+#    define NOVA_TELEMETRY_UPDATE_MEMORY_RESIDENCY(collector, snapshot) ((void)0)
 #endif

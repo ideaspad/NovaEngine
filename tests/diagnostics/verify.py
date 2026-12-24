@@ -199,8 +199,8 @@ def main():
             list(pool.map(compile_header, header_jobs))
 
         # Verify -DNOVA_SHIPPING=1 alone (without NOVA_DIAG_SHIPPING) strips DebugDraw, ScopedCpuZone,
-        # WebDevConsole, FrameProfiler & TelemetryCollector.
-        for tu_name in ("debug_draw.cpp", "log_crash.cpp", "telemetry.cpp"):
+        # WebDevConsole, FrameProfiler, TelemetryCollector & Wave 10 MemoryResidency bridge.
+        for tu_name in ("debug_draw.cpp", "log_crash.cpp", "memory_pressure.cpp", "telemetry.cpp"):
             ship_obj = out / f"global_shipping_{Path(tu_name).stem}.o"
             run(
                 f"global_shipping_{Path(tu_name).stem}",
@@ -219,26 +219,34 @@ def main():
                 for s in ship_syms
                 if re.search(
                     r"DebugDraw|ScopedCpuZone|WebDevConsole|FrameProfiler|TelemetryCollector|"
-                    r"JobPoolTelemetry|UiSubsystemTelemetry|VfxSubsystemTelemetry|ScriptHotReloadTelemetry",
+                    r"JobPoolTelemetry|UiSubsystemTelemetry|VfxSubsystemTelemetry|ScriptHotReloadTelemetry|"
+                    r"MemoryResidencyTelemetry|MemoryPressureTrimBridge|BuildMemoryResidencyTelemetry|"
+                    r"PublishMemoryResidencyTelemetry|HostTrimReclaimCallback|RegisterHostTrimCallback|"
+                    r"EvaluatePressureAndPublishResidency|HostMemoryTrimCoordinator|MemoryDomainResidencyReport",
                     s,
                     re.I,
                 )
             ]
             require(not bad, f"-DNOVA_SHIPPING=1 alone leaked symbols in {tu_name}: {bad}")
 
-        # Negative-compile check: TelemetryCollector MUST NOT exist under NOVA_DIAG_SHIPPING=1 or NOVA_SHIPPING=1.
-        neg_tc = out / "shipping_telemetry_collector_neg.cpp"
-        neg_tc.write_text('#include "telemetry.hpp"\nnova::diag::TelemetryCollector forbidden;\n', encoding="utf-8")
-        for neg_flag in ("-DNOVA_DIAG_SHIPPING=1", "-DNOVA_SHIPPING=1"):
-            neg_cmd = [shutil.which(compiler, path=full_path) or compiler, *FLAGS, neg_flag, *include, "-fsyntax-only", str(neg_tc)]
-            if neg_cmd[0].lower().endswith((".bat", ".cmd")):
-                neg_cmd = ["cmd", "/c", *neg_cmd]
-            neg_res = subprocess.run(neg_cmd, cwd=out, env=env, timeout=120, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            neg_out = neg_res.stdout.decode(errors="replace")
-            require(
-                neg_res.returncode != 0 and "TelemetryCollector" in neg_out,
-                f"{neg_flag} failed to reject TelemetryCollector instantiation",
-            )
+        # Negative-compile check: TelemetryCollector & MemoryPressureTrimBridge MUST NOT exist under
+        # NOVA_DIAG_SHIPPING=1 or NOVA_SHIPPING=1.
+        for neg_name, neg_code, neg_token in (
+            ("shipping_telemetry_collector_neg.cpp", '#include "telemetry.hpp"\nnova::diag::TelemetryCollector forbidden;\n', "TelemetryCollector"),
+            ("shipping_residency_bridge_neg.cpp", '#include "telemetry.hpp"\nnova::diag::MemoryPressureTrimBridge forbidden;\n', "MemoryPressureTrimBridge"),
+        ):
+            neg_tc = out / neg_name
+            neg_tc.write_text(neg_code, encoding="utf-8")
+            for neg_flag in ("-DNOVA_DIAG_SHIPPING=1", "-DNOVA_SHIPPING=1"):
+                neg_cmd = [shutil.which(compiler, path=full_path) or compiler, *FLAGS, neg_flag, *include, "-fsyntax-only", str(neg_tc)]
+                if neg_cmd[0].lower().endswith((".bat", ".cmd")):
+                    neg_cmd = ["cmd", "/c", *neg_cmd]
+                neg_res = subprocess.run(neg_cmd, cwd=out, env=env, timeout=120, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                neg_out = neg_res.stdout.decode(errors="replace")
+                require(
+                    neg_res.returncode != 0 and neg_token in neg_out,
+                    f"{neg_flag} failed to reject {neg_token} instantiation",
+                )
 
     det_results = {profile: {} for profile in PROFILES}
     bench_checksums = set()
@@ -383,7 +391,10 @@ def main():
                 s
                 for s in lib_syms
                 if re.search(
-                    r"TelemetryCollector|JobPoolTelemetry|UiSubsystemTelemetry|VfxSubsystemTelemetry|ScriptHotReloadTelemetry",
+                    r"TelemetryCollector|JobPoolTelemetry|UiSubsystemTelemetry|VfxSubsystemTelemetry|ScriptHotReloadTelemetry|"
+                    r"MemoryResidencyTelemetry|MemoryPressureTrimBridge|BuildMemoryResidencyTelemetry|"
+                    r"PublishMemoryResidencyTelemetry|HostTrimReclaimCallback|RegisterHostTrimCallback|"
+                    r"EvaluatePressureAndPublishResidency|HostMemoryTrimCoordinator|MemoryDomainResidencyReport",
                     s,
                     re.I,
                 )
@@ -433,7 +444,10 @@ def main():
                         s
                         for s in obj_syms
                         if re.search(
-                            r"TelemetryCollector|JobPoolTelemetry|UiSubsystemTelemetry|VfxSubsystemTelemetry|ScriptHotReloadTelemetry",
+                            r"TelemetryCollector|JobPoolTelemetry|UiSubsystemTelemetry|VfxSubsystemTelemetry|ScriptHotReloadTelemetry|"
+                            r"MemoryResidencyTelemetry|MemoryPressureTrimBridge|BuildMemoryResidencyTelemetry|"
+                            r"PublishMemoryResidencyTelemetry|HostTrimReclaimCallback|RegisterHostTrimCallback|"
+                            r"EvaluatePressureAndPublishResidency|HostMemoryTrimCoordinator|MemoryDomainResidencyReport",
                             s,
                             re.I,
                         )

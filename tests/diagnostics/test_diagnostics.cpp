@@ -4,6 +4,10 @@
 #include <type_traits>
 
 #include "diagnostics.hpp"
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+#include "accounting/host_memory_trim.hpp"
+#include "accounting/memory_residency.hpp"
+#endif
 #include "memory/allocator.hpp"
 
 namespace {
@@ -645,6 +649,8 @@ void TestWave3SubsystemTelemetry(HeapAllocator& allocator) {
     static_assert(std::is_trivially_copyable_v<VfxSubsystemTelemetry>, "VfxSubsystemTelemetry must be trivially copyable");
     static_assert(std::is_trivially_copyable_v<ScriptHotReloadTelemetry>,
                   "ScriptHotReloadTelemetry must be trivially copyable");
+    static_assert(std::is_trivially_copyable_v<MemoryResidencyTelemetry>,
+                  "MemoryResidencyTelemetry must be trivially copyable");
 
 #if NOVA_DIAG_ENABLE_HEAVY_TRACE
     const uint64_t allocsBefore = allocator.TotalAllocationCount();
@@ -737,8 +743,9 @@ void TestWave3SubsystemTelemetry(HeapAllocator& allocator) {
               ContainsSubstring(jsonView, "\"reloadGeneration\":\"9\"") &&
               ContainsSubstring(jsonView, "\"lastReloadDurationUs\":\"420\"") &&
               ContainsSubstring(jsonView, "\"structuredErrorCount\":2") &&
-              ContainsSubstring(jsonView, "\"activeAliasCount\":6"),
-          "C23-W3 ExportJson contains all canonical escaped fields and lossless 64-bit values");
+              ContainsSubstring(jsonView, "\"activeAliasCount\":6") &&
+              !ContainsSubstring(jsonView, "\"memoryResidency\":"),
+          "C23-W3 ExportJson contains all canonical escaped fields and omits unpopulated memoryResidency");
 
     // Second independent collector with identical sequence produces byte-identical JSON.
     TelemetryCollector mirror;
@@ -789,9 +796,245 @@ void TestWave3SubsystemTelemetry(HeapAllocator& allocator) {
         NOVA_TELEMETRY_UPDATE_SCRIPTING(collector, script);
     }
     Check(collector.Sequence() == 1006u, "C23-W3 1000 hot-path macro updates strictly monotonic");
+
+    // Wave 10: MemoryResidencyTelemetry direct updates, lossless 64-bit JSON export,
+    // ClearSubsystem, zero-alloc hot updates, and HostMemoryTrimCoordinator/Residency bridge.
+    {
+        MemoryResidencyTelemetry mem{};
+        mem.totalActiveBytes = UINT64_C(9007199254741234); // > 2^53 lossless check
+        mem.globalPeakBytes = UINT64_C(9007199254749999);
+        mem.liveAllocCount = 12345u;
+        mem.refusedFreeRetries = 7u;
+        mem.lastTrimReclaimedBytes = 2097152u;
+        mem.lastTrimSkippedPinnedPools = 2u;
+        const uint64_t expectedHist[MemoryResidencyTelemetry::kSizeHistogramBuckets] = {
+                64u, 256u, 1024u, 4096u, 16384u, 65536u, 262144u, 524288u};
+        for (size_t i = 0u; i < MemoryResidencyTelemetry::kSizeHistogramBuckets; ++i) {
+            mem.sizeHistogram[i] = expectedHist[i];
+        }
+
+        const uint64_t memSeq = collector.UpdateMemoryResidency(mem);
+        Check(memSeq == 1007u && collector.HasMemoryResidency(),
+              "C23-W10 UpdateMemoryResidency stamps monotonic sequence and sets mask");
+
+        const SubsystemTelemetrySnapshot memSnap = collector.CaptureSnapshot();
+        Check(memSnap.HasMemoryResidency() && memSnap.memoryResidencySequence == 1007u &&
+                      memSnap.memoryResidency.totalActiveBytes == UINT64_C(9007199254741234) &&
+                      memSnap.memoryResidency.globalPeakBytes == UINT64_C(9007199254749999) &&
+                      memSnap.memoryResidency.liveAllocCount == 12345u &&
+                      memSnap.memoryResidency.refusedFreeRetries == 7u &&
+                      memSnap.memoryResidency.lastTrimReclaimedBytes == 2097152u &&
+                      memSnap.memoryResidency.lastTrimSkippedPinnedPools == 2u &&
+                      memSnap.memoryResidency.sizeHistogram[0] == 64u &&
+                      memSnap.memoryResidency.sizeHistogram[7] == 524288u,
+              "C23-W10 CaptureSnapshot preserves MemoryResidencyTelemetry fields and 8-bucket histogram");
+
+        char memJsonA[1536]{};
+        char memJsonB[1536]{};
+        bool memTruncA = true;
+        bool memTruncB = true;
+        const size_t memLenA = collector.ExportJson(memJsonA, sizeof(memJsonA), &memTruncA);
+        const size_t memLenB = collector.ExportJson(memJsonB, sizeof(memJsonB), &memTruncB);
+        Check(!memTruncA && !memTruncB && memLenA == memLenB && memLenA == strlen(memJsonA) &&
+                      memcmp(memJsonA, memJsonB, memLenA + 1u) == 0,
+              "C23-W10 ExportJson with memoryResidency is byte-for-byte deterministic");
+        const StringView memView(memJsonA, memLenA);
+        Check(ContainsSubstring(memView, "\"memoryResidency\":{\"sequence\":\"1007\"") &&
+                      ContainsSubstring(memView, "\"totalActiveBytes\":\"9007199254741234\"") &&
+                      ContainsSubstring(memView, "\"globalPeakBytes\":\"9007199254749999\"") &&
+                      ContainsSubstring(memView, "\"liveAllocCount\":\"12345\"") &&
+                      ContainsSubstring(memView, "\"refusedFreeRetries\":\"7\"") &&
+                      ContainsSubstring(memView, "\"lastTrimReclaimedBytes\":\"2097152\"") &&
+                      ContainsSubstring(memView, "\"lastTrimSkippedPinnedPools\":2") &&
+                      ContainsSubstring(
+                              memView,
+                              "\"sizeHistogram\":[\"64\",\"256\",\"1024\",\"4096\",\"16384\",\"65536\",\"262144\",\"524288\"]}"),
+              "C23-W10 ExportJson emits canonical memoryResidency JSON with 8-bucket histogram");
+
+        // Clearing MemoryResidency restores byte-identical output without "memoryResidency" key.
+        collector.ClearSubsystem(SubsystemTelemetryMask::MemoryResidency);
+        Check(!collector.HasMemoryResidency() && collector.Sequence() == 1008u,
+              "C23-W10 ClearSubsystem(MemoryResidency) clears flag and advances sequence");
+        char clearedJson[1536]{};
+        bool clearedTrunc = true;
+        const size_t clearedLen = collector.ExportJson(clearedJson, sizeof(clearedJson), &clearedTrunc);
+        Check(!clearedTrunc && !ContainsSubstring(StringView(clearedJson, clearedLen), "\"memoryResidency\":"),
+              "C23-W10 ExportJson omits memoryResidency again after ClearSubsystem");
+
+        // Hot-path zero-allocation macro updates for MemoryResidency.
+        for (uint32_t i = 0u; i < 100u; ++i) {
+            mem.liveAllocCount = 100u + i;
+            NOVA_TELEMETRY_UPDATE_MEMORY_RESIDENCY(collector, mem);
+        }
+        Check(collector.Sequence() == 1108u && collector.HasMemoryResidency(),
+              "C23-W10 100 hot-path NOVA_TELEMETRY_UPDATE_MEMORY_RESIDENCY macro updates succeed");
+    }
+
+    // Wave 10 pressure-transition bridge: MemoryPressureController + HostMemoryTrimCoordinator +
+    // MemoryDomainResidencyReport -> TelemetryCollector (zero heap allocations).
+    {
+        struct MockTrimPool final : IReclaimableMemoryPool {
+            const char* name = "";
+            MemoryDomainId domain = kInvalidMemoryDomain;
+            uint64_t resident = 0u;
+            uint64_t reclaimable = 0u;
+            bool pinned = false;
+            bool refuseReturn = false;
+            uint64_t refuseRetries = 0u;
+            MemoryDomainResidencyReport* report = nullptr;
+
+            const char* PoolName() const noexcept override { return name; }
+            MemoryDomainId Domain() const noexcept override { return domain; }
+            uint64_t ResidentBytes() const noexcept override { return resident; }
+            uint64_t ReclaimableBytes() const noexcept override { return reclaimable; }
+            bool IsPinnedOrInFlight() const noexcept override { return pinned; }
+
+            MemoryPoolTrimOutcome TrimBytes(uint64_t targetBytes) noexcept override {
+                MemoryPoolTrimOutcome out{};
+                if (pinned) {
+                    out.status = MemoryPoolTrimStatus::PinnedOrInFlight;
+                    out.residentBytesAfter = resident;
+                    return out;
+                }
+                if (refuseReturn) {
+                    out.status = MemoryPoolTrimStatus::RefusedHostReturn;
+                    out.residentBytesAfter = resident;
+                    out.refusedHostReturnRetries = refuseRetries;
+                    return out;
+                }
+                const uint64_t freed = (targetBytes < reclaimable) ? targetBytes : reclaimable;
+                resident -= freed;
+                reclaimable -= freed;
+                if (report != nullptr && freed > 0u) {
+                    (void)report->RecordFree(domain, freed);
+                }
+                out.status = MemoryPoolTrimStatus::Trimmed;
+                out.reclaimedBytes = freed;
+                out.residentBytesAfter = resident;
+                return out;
+            }
+        };
+
+        static MemoryDomainResidencyReport residencyReport;
+        static HostMemoryTrimCoordinator trimCoordinator;
+        static MemoryTagRegistry pressureReg;
+        static MemoryPressureController pressureCtrl;
+        static ReclaimPassSummary passSummary;
+        static TelemetryCollector bridgeTelemetry;
+
+        residencyReport.Reset();
+        pressureReg.Reset();
+        pressureCtrl.ClearCallbacks();
+        bridgeTelemetry.Reset();
+
+        const MemoryDomainId rootDomain = residencyReport.RegisterDomain("Root");
+        const MemoryDomainId cacheDomain = residencyReport.RegisterDomain("AssetCache", rootDomain);
+        const MemoryDomainId gpuPinnedDomain = residencyReport.RegisterDomain("PinnedAtlas", rootDomain);
+        const MemoryDomainId refusedDomain = residencyReport.RegisterDomain("LockedPages", rootDomain);
+
+        // Populate all 8 size buckets plus one reclaimable 2 MiB block in cacheDomain.
+        const uint64_t bucketSamples[8] = {32u, 128u, 512u, 2048u, 8192u, 32768u, 131072u, UINT64_C(2) * 1024u * 1024u};
+        for (size_t i = 0u; i < 8u; ++i) {
+            Check(residencyReport.RecordAllocate(cacheDomain, bucketSamples[i]),
+                  "C23-W10 residencyReport records allocation in size bucket");
+        }
+        Check(residencyReport.RecordAllocate(gpuPinnedDomain, UINT64_C(512) * 1024u),
+              "C23-W10 residencyReport records pinned pool allocation");
+        Check(residencyReport.RecordAllocate(refusedDomain, UINT64_C(256) * 1024u),
+              "C23-W10 residencyReport records refused pool allocation");
+
+        const uint64_t expectedPeakBytes = residencyReport.GlobalPeakHighWatermarkBytes();
+
+        MockTrimPool cachePool{};
+        cachePool.name = "AssetCachePool";
+        cachePool.domain = cacheDomain;
+        cachePool.resident = UINT64_C(2) * 1024u * 1024u;
+        cachePool.reclaimable = UINT64_C(2) * 1024u * 1024u;
+        cachePool.report = &residencyReport;
+
+        MockTrimPool pinnedPool{};
+        pinnedPool.name = "PinnedAtlasPool";
+        pinnedPool.domain = gpuPinnedDomain;
+        pinnedPool.resident = UINT64_C(512) * 1024u;
+        pinnedPool.reclaimable = UINT64_C(512) * 1024u;
+        pinnedPool.pinned = true;
+
+        MockTrimPool refusedPool{};
+        refusedPool.name = "LockedPagesPool";
+        refusedPool.domain = refusedDomain;
+        refusedPool.resident = UINT64_C(256) * 1024u;
+        refusedPool.reclaimable = UINT64_C(256) * 1024u;
+        refusedPool.refuseReturn = true;
+        refusedPool.refuseRetries = 3u;
+
+        trimCoordinator.AttachResidencyReport(&residencyReport);
+        const TrimPoolHandle hPinned = trimCoordinator.RegisterPool(&pinnedPool, kTrimPriorityCritical, true);
+        const TrimPoolHandle hCache = trimCoordinator.RegisterPool(&cachePool, kTrimPriorityHigh, false);
+        const TrimPoolHandle hRefused = trimCoordinator.RegisterPool(&refusedPool, kTrimPriorityNormal, false);
+        Check(hPinned.IsValid() && hCache.IsValid() && hRefused.IsValid(),
+              "C23-W10 HostMemoryTrimCoordinator registers all 3 test pools");
+
+        MemoryBudgetConfig budget{};
+        budget.softThresholdBytes = UINT64_C(4) * 1024u * 1024u;
+        budget.hardThresholdBytes = UINT64_C(6) * 1024u * 1024u;
+        Check(pressureCtrl.Configure(budget) == ErrorCode::Ok, "C23-W10 configure pressure budget");
+        Check(pressureReg.RecordAlloc(MemoryTag::Core, UINT64_C(4) * 1024u * 1024u) == ErrorCode::Ok &&
+                      pressureReg.RecordAlloc(MemoryTag::Asset, UINT64_C(3) * 1024u * 1024u) == ErrorCode::Ok,
+              "C23-W10 allocate 7 MiB into Hard pressure");
+
+        MemoryPressureTrimBridge bridge{};
+        bridge.trimCoordinator = &trimCoordinator;
+        bridge.residencyReport = &residencyReport;
+        bridge.telemetry = &bridgeTelemetry;
+        bridge.trimTag = MemoryTag::Asset;
+        Check(RegisterHostTrimCallback(pressureCtrl, bridge, 10, StringView("HostTrimBridge")) == ErrorCode::Ok,
+              "C23-W10 RegisterHostTrimCallback succeeds");
+
+        // Trigger Hard -> Soft pressure transition (7 MiB -> 5 MiB after reclaiming 2 MiB).
+        Check(EvaluatePressureAndPublishResidency(pressureCtrl, pressureReg, bridge, passSummary) == ErrorCode::Ok,
+              "C23-W10 EvaluatePressureAndPublishResidency succeeds on Hard->Soft transition");
+        Check(passSummary.levelBefore == PressureLevel::Hard && passSummary.levelAfter == PressureLevel::Soft &&
+                      passSummary.totalReclaimedNowBytes == UINT64_C(2) * 1024u * 1024u &&
+                      passSummary.totalRefusedPinnedObjects == 1u &&
+                      bridge.pressureTransitionCount == 2u &&
+                      bridge.lastObservedLevel == PressureLevel::Soft &&
+                      pressureReg.VerifyAllBalances(),
+              "C23-W10 Hard->Soft transition reclaims 2 MiB, skips 1 pinned pool, keeps tag balances");
+
+        const SubsystemTelemetrySnapshot bridgeSnap = bridgeTelemetry.CaptureSnapshot();
+        Check(bridgeSnap.HasMemoryResidency() && bridgeSnap.memoryResidencySequence == 1u &&
+                      bridgeSnap.memoryResidency.totalActiveBytes == residencyReport.GlobalActiveBytes() &&
+                      bridgeSnap.memoryResidency.globalPeakBytes == expectedPeakBytes &&
+                      bridgeSnap.memoryResidency.globalPeakBytes > bridgeSnap.memoryResidency.totalActiveBytes &&
+                      bridgeSnap.memoryResidency.liveAllocCount == 9u &&
+                      bridgeSnap.memoryResidency.refusedFreeRetries == 3u &&
+                      bridgeSnap.memoryResidency.lastTrimReclaimedBytes == UINT64_C(2) * 1024u * 1024u &&
+                      bridgeSnap.memoryResidency.lastTrimSkippedPinnedPools == 1u &&
+                      bridgeSnap.memoryResidency.sizeHistogram[0] == 32u &&
+                      bridgeSnap.memoryResidency.sizeHistogram[6] == UINT64_C(131072) + UINT64_C(262144) &&
+                      bridgeSnap.memoryResidency.sizeHistogram[7] == UINT64_C(512) * 1024u,
+              "C23-W10 bridge publishes exact residency histogram, peak, refused retries, and trim metrics");
+
+        // Free remaining Asset bytes to drop Soft -> Normal and verify transition publishes cleanly.
+        Check(pressureReg.RecordFree(MemoryTag::Asset, UINT64_C(1) * 1024u * 1024u) == ErrorCode::Ok &&
+                      pressureReg.RecordFree(MemoryTag::Core, UINT64_C(1) * 1024u * 1024u) == ErrorCode::Ok,
+              "C23-W10 release bytes back below soft threshold");
+        Check(EvaluatePressureAndPublishResidency(pressureCtrl, pressureReg, bridge, passSummary) == ErrorCode::Ok,
+              "C23-W10 EvaluatePressureAndPublishResidency succeeds on Soft->Normal transition");
+        Check(passSummary.levelBefore == PressureLevel::Normal && passSummary.levelAfter == PressureLevel::Normal &&
+                      bridge.pressureTransitionCount == 3u && bridge.lastObservedLevel == PressureLevel::Normal &&
+                      bridgeTelemetry.Sequence() == 2u,
+              "C23-W10 Soft->Normal transition increments transition count and publishes once");
+
+        Check(trimCoordinator.UnregisterPool(hPinned) && trimCoordinator.UnregisterPool(hCache) &&
+                      trimCoordinator.UnregisterPool(hRefused),
+              "C23-W10 unregister test trim pools cleanly");
+        trimCoordinator.AttachResidencyReport(nullptr);
+    }
+
     Check(allocator.TotalAllocationCount() == allocsBefore && allocator.ActiveCount() == activeBefore &&
               allocator.ActiveBytes() == bytesBefore,
-          "C23-W3 zero heap allocations across hot-path updates, snapshots, and JSON export");
+          "C23-W3/W10 zero heap allocations across hot-path updates, pressure bridge, snapshots, and JSON export");
 #else
     (void)allocator;
     int sideEffects = 0;
@@ -799,7 +1042,8 @@ void TestWave3SubsystemTelemetry(HeapAllocator& allocator) {
     NOVA_TELEMETRY_UPDATE_UI(dummyCollector, (++sideEffects, UiSubsystemTelemetry{}));
     NOVA_TELEMETRY_UPDATE_VFX(dummyCollector, (++sideEffects, VfxSubsystemTelemetry{}));
     NOVA_TELEMETRY_UPDATE_SCRIPTING(dummyCollector, (++sideEffects, ScriptHotReloadTelemetry{}));
-    Check(sideEffects == 0, "C23-W3 Shipping compiles out all NOVA_TELEMETRY_UPDATE_* macros with zero eval");
+    NOVA_TELEMETRY_UPDATE_MEMORY_RESIDENCY(dummyCollector, (++sideEffects, MemoryResidencyTelemetry{}));
+    Check(sideEffects == 0, "C23-W3/W10 Shipping compiles out all NOVA_TELEMETRY_UPDATE_* macros with zero eval");
 #endif
 }
 

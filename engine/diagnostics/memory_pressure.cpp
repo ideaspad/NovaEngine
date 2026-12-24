@@ -1,5 +1,12 @@
 #include "memory_pressure.hpp"
 
+#include "diag_profile.hpp"
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+#include "accounting/host_memory_trim.hpp"
+#include "accounting/memory_residency.hpp"
+#include "telemetry.hpp"
+#endif
+
 #include <limits>
 #include <new>
 #include <string.h>
@@ -437,5 +444,139 @@ bool MemoryPressureController::CanAdmitNonCriticalAllocation(const MemoryTagRegi
     }
     return projected <= m_config.hardThresholdBytes;
 }
+
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+MemoryResidencyTelemetry BuildMemoryResidencyTelemetry(const MemoryDomainResidencyReport* report,
+                                                       const MemoryTrimResult* lastTrimResult) noexcept {
+    static_assert(MemoryResidencyTelemetry::kSizeHistogramBuckets == AllocationSizeHistogram::kBucketCount,
+                  "MemoryResidencyTelemetry sizeHistogram bucket count must match AllocationSizeHistogram");
+    MemoryResidencyTelemetry out{};
+    if (report != nullptr) {
+        out.totalActiveBytes = report->GlobalActiveBytes();
+        out.globalPeakBytes = report->GlobalPeakHighWatermarkBytes();
+        out.liveAllocCount = report->GlobalLiveAllocationCount();
+        out.refusedFreeRetries = report->GlobalRefusedFreeRetryCount();
+        const AllocationSizeHistogram& hist = report->GlobalHistogram();
+        for (size_t i = 0u; i < MemoryResidencyTelemetry::kSizeHistogramBuckets; ++i) {
+            out.sizeHistogram[i] = hist.Bucket(i).activeBytes;
+        }
+    }
+    if (lastTrimResult != nullptr) {
+        out.lastTrimReclaimedBytes = lastTrimResult->reclaimedBytes;
+        out.lastTrimSkippedPinnedPools = lastTrimResult->skippedPinnedPools;
+        if (lastTrimResult->refusedHostReturnRetries > out.refusedFreeRetries) {
+            out.refusedFreeRetries = lastTrimResult->refusedHostReturnRetries;
+        }
+    }
+    return out;
+}
+
+uint64_t PublishMemoryResidencyTelemetry(TelemetryCollector& collector, const MemoryDomainResidencyReport* report,
+                                         const MemoryTrimResult* lastTrimResult) noexcept {
+    const MemoryResidencyTelemetry snapshot = BuildMemoryResidencyTelemetry(report, lastTrimResult);
+    return collector.UpdateMemoryResidency(snapshot);
+}
+
+ReclaimCallbackResult HostTrimReclaimCallback(void* userData, const ReclaimRequest& request,
+                                              MemoryTagRegistry& registry) noexcept {
+    ReclaimCallbackResult res{};
+    if (userData == nullptr) {
+        res.status = ErrorCode::InvalidArgument;
+        return res;
+    }
+    MemoryPressureTrimBridge* bridge = static_cast<MemoryPressureTrimBridge*>(userData);
+    res.tag = bridge->trimTag;
+    if (bridge->trimCoordinator == nullptr) {
+        res.status = ErrorCode::InvalidArgument;
+        return res;
+    }
+    if (request.level == PressureLevel::Soft && !bridge->trimOnSoftPressure) {
+        res.status = ErrorCode::Ok;
+        return res;
+    }
+
+    const uint64_t residentBefore = bridge->trimCoordinator->TotalResidentBytes();
+    uint64_t trimTarget = request.targetReleaseBytes;
+    if (trimTarget == 0u && request.level == PressureLevel::Hard) {
+        trimTarget = std::numeric_limits<uint64_t>::max();
+    }
+    res.requestedReleaseBytes = (trimTarget < residentBefore) ? trimTarget : residentBefore;
+
+    MemoryTrimResult trimResult{};
+    if (trimTarget > 0u) {
+        trimResult = bridge->trimCoordinator->TrimReclaimableMemory(trimTarget);
+    }
+
+    bridge->lastTrimReclaimedBytes = trimResult.reclaimedBytes;
+    bridge->lastTrimSkippedPinnedPools = trimResult.skippedPinnedPools;
+    bridge->lastTrimRefusedRetries = trimResult.refusedHostReturnRetries;
+
+    if (trimResult.reclaimedBytes > 0u) {
+        const MemoryTagStats tagStats = registry.TagStats(bridge->trimTag);
+        const uint64_t freeableInTag =
+                (tagStats.liveBytes > tagStats.pendingFenceBytes) ? (tagStats.liveBytes - tagStats.pendingFenceBytes)
+                                                                  : 0u;
+        const uint64_t toFree = (trimResult.reclaimedBytes < freeableInTag) ? trimResult.reclaimedBytes : freeableInTag;
+        if (toFree > 0u && registry.RecordFree(bridge->trimTag, toFree) == ErrorCode::Ok) {
+            res.reclaimedNowBytes = toFree;
+        }
+    }
+
+    res.refusedPinnedObjects = trimResult.skippedPinnedPools;
+    if ((trimResult.failedPools > 0u || trimResult.skippedPinnedPools > 0u) && trimResult.reclaimedBytes == 0u) {
+        res.status = ErrorCode::Canceled;
+    } else {
+        res.status = ErrorCode::Ok;
+    }
+
+    if (bridge->telemetry != nullptr) {
+        (void)PublishMemoryResidencyTelemetry(*bridge->telemetry, bridge->residencyReport, &trimResult);
+    }
+    return res;
+}
+
+ErrorCode RegisterHostTrimCallback(MemoryPressureController& controller, MemoryPressureTrimBridge& bridge,
+                                   int32_t priority, StringView name) noexcept {
+    if (bridge.trimCoordinator == nullptr) {
+        return ErrorCode::InvalidArgument;
+    }
+    return controller.RegisterCallback(bridge.trimTag, priority, name, &HostTrimReclaimCallback, &bridge);
+}
+
+ErrorCode EvaluatePressureAndPublishResidency(MemoryPressureController& controller, MemoryTagRegistry& registry,
+                                              MemoryPressureTrimBridge& bridge,
+                                              ReclaimPassSummary& outSummary) noexcept {
+    const uint64_t seqBefore = (bridge.telemetry != nullptr) ? bridge.telemetry->Sequence() : 0u;
+    const ErrorCode status = controller.EvaluateAndReclaim(registry, outSummary);
+    if (status != ErrorCode::Ok) {
+        return status;
+    }
+
+    const bool enteredNewLevel = (outSummary.levelBefore != bridge.lastObservedLevel);
+    const bool changedDuringPass = (outSummary.levelAfter != outSummary.levelBefore);
+    const bool transitioned = enteredNewLevel || changedDuringPass;
+    if (enteredNewLevel) {
+        ++bridge.pressureTransitionCount;
+    }
+    if (changedDuringPass) {
+        ++bridge.pressureTransitionCount;
+    }
+    bridge.lastObservedLevel = outSummary.levelAfter;
+
+    if (bridge.telemetry != nullptr) {
+        const bool alreadyPublishedInCallback = (bridge.telemetry->Sequence() != seqBefore);
+        if (!alreadyPublishedInCallback &&
+            (transitioned || outSummary.levelBefore != PressureLevel::Normal ||
+             !bridge.telemetry->HasMemoryResidency())) {
+            MemoryTrimResult lastTrim{};
+            lastTrim.reclaimedBytes = bridge.lastTrimReclaimedBytes;
+            lastTrim.skippedPinnedPools = bridge.lastTrimSkippedPinnedPools;
+            lastTrim.refusedHostReturnRetries = bridge.lastTrimRefusedRetries;
+            (void)PublishMemoryResidencyTelemetry(*bridge.telemetry, bridge.residencyReport, &lastTrim);
+        }
+    }
+    return ErrorCode::Ok;
+}
+#endif
 
 } // namespace nova::diag

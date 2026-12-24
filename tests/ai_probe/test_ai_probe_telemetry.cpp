@@ -70,8 +70,8 @@ int main() {
                       Contains(js, "\"capture\":"),
                   "C24-W3 baseline retains all existing InspectSceneJson fields");
             Check(!Contains(js, "\"jobs\":") && !Contains(js, "\"uiTheme\":") && !Contains(js, "\"vfx\":") &&
-                      !Contains(js, "\"scripting\":"),
-                  "C24-W3 baseline omits optional telemetry sections when unregistered");
+                      !Contains(js, "\"scripting\":") && !Contains(js, "\"memoryResidency\":"),
+                  "C24-W3/W10 baseline omits optional telemetry sections when unregistered");
             printf("JSON_BASELINE %.*s\n", static_cast<int>(js.Size()), js.Data());
         }
         Check(probe.Close().IsOk(), "C24-W3 close baseline probe");
@@ -117,8 +117,8 @@ int main() {
             Check(Contains(js, "\"diagnostics\":") && Contains(js, "cpu.tick_ms"),
                   "C24-W3 existing diagnostics section intact with telemetryCollector attached");
             Check(!Contains(js, "\"jobs\":") && !Contains(js, "\"uiTheme\":") && !Contains(js, "\"vfx\":") &&
-                      !Contains(js, "\"scripting\":"),
-                  "C24-W3 unpopulated telemetry sections omitted");
+                      !Contains(js, "\"scripting\":") && !Contains(js, "\"memoryResidency\":"),
+                  "C24-W3/W10 unpopulated telemetry sections omitted");
         }
 
         // Partial update: jobs + vfx only.
@@ -145,12 +145,13 @@ int main() {
         if (partialSnap) {
             const StringView js = partialSnap.Value().View();
             Check(Contains(js, "\"jobs\":{") && Contains(js, "\"vfx\":{") &&
-                      !Contains(js, "\"uiTheme\":") && !Contains(js, "\"scripting\":"),
-                  "C24-W3 partial registration exposes only populated jobs + vfx sections");
+                      !Contains(js, "\"uiTheme\":") && !Contains(js, "\"scripting\":") &&
+                      !Contains(js, "\"memoryResidency\":"),
+                  "C24-W3/W10 partial registration exposes only populated jobs + vfx sections");
             printf("JSON_PARTIAL %.*s\n", static_cast<int>(js.Size()), js.Data());
         }
 
-        // Zero-alloc hot updates check before populating uiTheme + scripting.
+        // Zero-alloc hot updates check before populating uiTheme + scripting + memoryResidency.
         const uint64_t allocsBefore = allocator.TotalAllocationCount();
         for (uint32_t i = 0u; i < 125u; ++i) {
             jobs.waves = 15u + i;
@@ -163,9 +164,25 @@ int main() {
             sc.structuredErrorCount = 1u;
             sc.activeAliasCount = 8u;
             (void)telemetry.UpdateScripting(sc);
+            diag::MemoryResidencyTelemetry mem{};
+            mem.totalActiveBytes = UINT64_C(9007199254742000) + i;
+            mem.globalPeakBytes = UINT64_C(9007199254749000);
+            mem.liveAllocCount = 4096u + i;
+            mem.refusedFreeRetries = 4u;
+            mem.lastTrimReclaimedBytes = 1048576u;
+            mem.lastTrimSkippedPinnedPools = 2u;
+            mem.sizeHistogram[0] = 64u;
+            mem.sizeHistogram[1] = 256u;
+            mem.sizeHistogram[2] = 1024u;
+            mem.sizeHistogram[3] = 4096u;
+            mem.sizeHistogram[4] = 16384u;
+            mem.sizeHistogram[5] = 65536u;
+            mem.sizeHistogram[6] = 262144u;
+            mem.sizeHistogram[7] = 524288u;
+            (void)telemetry.UpdateMemoryResidency(mem);
         }
         Check(allocator.TotalAllocationCount() == allocsBefore,
-              "C24-W3 500 hot telemetry updates perform zero heap allocations");
+              "C24-W3/W10 625 hot telemetry updates perform zero heap allocations");
 
         auto fullSnapA = probe.InspectSceneJson(Request{session.sessionId, session.worldEpoch, ++reqId});
         auto fullSnapB = probe.InspectSceneJson(Request{session.sessionId, session.worldEpoch, ++reqId});
@@ -186,8 +203,17 @@ int main() {
                       Contains(jsA, "\"activeGpuGroups\":5") && Contains(jsA, "\"activeCpuGroups\":2") &&
                       Contains(jsA, "\"droppedSpawns\":\"11\"") && Contains(jsA, "\"fallbackCount\":\"3\"") &&
                       Contains(jsA, "\"scripting\":{") && Contains(jsA, "\"lastReloadDurationUs\":\"850\"") &&
-                      Contains(jsA, "\"structuredErrorCount\":1") && Contains(jsA, "\"activeAliasCount\":8"),
-                  "C24-W3 full InspectSceneJson emits all 4 subsystem sections accurately");
+                      Contains(jsA, "\"structuredErrorCount\":1") && Contains(jsA, "\"activeAliasCount\":8") &&
+                      Contains(jsA, "\"memoryResidency\":{") &&
+                      Contains(jsA, "\"totalActiveBytes\":\"9007199254742124\"") &&
+                      Contains(jsA, "\"globalPeakBytes\":\"9007199254749000\"") &&
+                      Contains(jsA, "\"liveAllocCount\":\"4220\"") &&
+                      Contains(jsA, "\"refusedFreeRetries\":\"4\"") &&
+                      Contains(jsA, "\"lastTrimReclaimedBytes\":\"1048576\"") &&
+                      Contains(jsA, "\"lastTrimSkippedPinnedPools\":2") &&
+                      Contains(jsA,
+                               "\"sizeHistogram\":[\"64\",\"256\",\"1024\",\"4096\",\"16384\",\"65536\",\"262144\",\"524288\"]"),
+                  "C24-W3/W10 full InspectSceneJson emits all 5 subsystem sections accurately");
             printf("JSON_FULL %.*s\n", static_cast<int>(jsA.Size()), jsA.Data());
         }
 
@@ -198,8 +224,8 @@ int main() {
         if (detachedSnap) {
             const StringView js = detachedSnap.Value().View();
             Check(!Contains(js, "\"jobs\":") && !Contains(js, "\"uiTheme\":") && !Contains(js, "\"vfx\":") &&
-                      !Contains(js, "\"scripting\":"),
-                  "C24-W3 detached collector omits all 4 optional telemetry sections");
+                      !Contains(js, "\"scripting\":") && !Contains(js, "\"memoryResidency\":"),
+                  "C24-W3/W10 detached collector omits all 5 optional telemetry sections");
         }
 
         // Dynamic re-attach via SetTelemetryCollector(&telemetry).
@@ -222,10 +248,12 @@ int main() {
             diag::JobPoolTelemetry j{0, 0u, 3u, 12u, 12u, 0u, 4u};
             diag::VfxSubsystemTelemetry v{8u, 1u, 1u, 0u, 0u};
             diag::ScriptHotReloadTelemetry sc{2u, 125u, 0u, 3u};
+            diag::MemoryResidencyTelemetry mem{4096u, 8192u, 10u, 1u, 2048u, 1u, {32u, 64u, 128u, 256u, 512u, 1024u, 2048u, 0u}};
             (void)mirrorTelemetry.UpdateJobs(j);
             (void)mirrorTelemetry.UpdateUi("default_light", 1u, 0u, 1u, 0u);
             (void)mirrorTelemetry.UpdateVfx(v);
             (void)mirrorTelemetry.UpdateScripting(sc);
+            (void)mirrorTelemetry.UpdateMemoryResidency(mem);
 
             LocalProbe p;
             Config cfg{};

@@ -981,6 +981,10 @@ void TelemetryCollector::ClearSubsystem(SubsystemTelemetryMask mask) noexcept {
             m_snapshot.scripting = ScriptHotReloadTelemetry{};
             m_snapshot.scriptingSequence = 0u;
         }
+        if ((bits & static_cast<uint32_t>(SubsystemTelemetryMask::MemoryResidency)) != 0u) {
+            m_snapshot.memoryResidency = MemoryResidencyTelemetry{};
+            m_snapshot.memoryResidencySequence = 0u;
+        }
     }
     m_writeEpoch.fetch_add(1u, std::memory_order_acq_rel);
 }
@@ -1047,6 +1051,17 @@ uint64_t TelemetryCollector::UpdateScripting(const ScriptHotReloadTelemetry& sna
     m_snapshot.scriptingSequence = seq;
     m_snapshot.sequence = seq;
     m_snapshot.presentMask |= static_cast<uint32_t>(SubsystemTelemetryMask::Scripting);
+    m_writeEpoch.fetch_add(1u, std::memory_order_acq_rel);
+    return seq;
+}
+
+uint64_t TelemetryCollector::UpdateMemoryResidency(const MemoryResidencyTelemetry& snapshot) noexcept {
+    m_writeEpoch.fetch_add(1u, std::memory_order_acq_rel);
+    const uint64_t seq = NextSequence();
+    m_snapshot.memoryResidency = snapshot;
+    m_snapshot.memoryResidencySequence = seq;
+    m_snapshot.sequence = seq;
+    m_snapshot.presentMask |= static_cast<uint32_t>(SubsystemTelemetryMask::MemoryResidency);
     m_writeEpoch.fetch_add(1u, std::memory_order_acq_rel);
     return seq;
 }
@@ -1160,6 +1175,31 @@ size_t TelemetryCollector::ExportJson(char* outBuffer, size_t capacity, bool* ou
         w.PutChar('}');
     } else {
         w.AppendLiteral("null");
+    }
+
+    if (snap.HasMemoryResidency()) {
+        w.AppendLiteral(",\"memoryResidency\":{\"sequence\":");
+        w.AppendUInt64Quoted(snap.memoryResidencySequence);
+        w.AppendLiteral(",\"totalActiveBytes\":");
+        w.AppendUInt64Quoted(snap.memoryResidency.totalActiveBytes);
+        w.AppendLiteral(",\"globalPeakBytes\":");
+        w.AppendUInt64Quoted(snap.memoryResidency.globalPeakBytes);
+        w.AppendLiteral(",\"liveAllocCount\":");
+        w.AppendUInt64Quoted(snap.memoryResidency.liveAllocCount);
+        w.AppendLiteral(",\"refusedFreeRetries\":");
+        w.AppendUInt64Quoted(snap.memoryResidency.refusedFreeRetries);
+        w.AppendLiteral(",\"lastTrimReclaimedBytes\":");
+        w.AppendUInt64Quoted(snap.memoryResidency.lastTrimReclaimedBytes);
+        w.AppendLiteral(",\"lastTrimSkippedPinnedPools\":");
+        w.AppendUInt32(snap.memoryResidency.lastTrimSkippedPinnedPools);
+        w.AppendLiteral(",\"sizeHistogram\":[");
+        for (size_t i = 0u; i < MemoryResidencyTelemetry::kSizeHistogramBuckets; ++i) {
+            if (i > 0u) {
+                w.PutChar(',');
+            }
+            w.AppendUInt64Quoted(snap.memoryResidency.sizeHistogram[i]);
+        }
+        w.AppendLiteral("]}");
     }
 
     w.PutChar('}');
