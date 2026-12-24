@@ -1,0 +1,1004 @@
+// Wave 10 Runtime2D Gameplay Integration & Transaction Regression Test:
+// - Live SceneWorld 2D spatial queries via IScriptWorldContext:
+//   QueryEntitiesInRect, QueryEntitiesInRadius, FindNearestEntity
+//   (canonical UUID ordering & tie-breaking, bounded truncation, kind/tag/exclusion/bounds filters,
+//    NaN/Inf/negative radius fail-closed rejection with unmodified caller output span)
+// - Live Camera2D gameplay feel controls via IScriptWorldContext:
+//   AddCameraTrauma, ConfigureCameraShake, ConfigureCameraFollowDeadzone,
+//   SetCameraWorldBounds, SetCameraPixelSnap, ResetCameraShake
+//   (trauma shake visual isolation, reduced motion, zero-dt & paused invariance,
+//    zoom + bounds clamping with shake, pixel-perfect snapping without mutating authoritative fixed state,
+//    pre- and post-FixedSimulate failed-step rollback, Restart/LoadLevel reset, Shutdown zero-leak cleanup)
+// Strictly zero-STL (ADR-0012).
+
+#include <float.h>
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "backends/null/null_device.hpp"
+#include "memory/allocator.hpp"
+#include "runtime_app.hpp"
+#include "script_world_api.hpp"
+
+namespace {
+
+using namespace nova;
+using namespace nova::runtime2d;
+
+#define CHECK(expr)                                                     \
+    do {                                                                \
+        if (!(expr)) {                                                  \
+            fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #expr);     \
+            return false;                                               \
+        }                                                               \
+    } while (false)
+
+#define OK(expr)                                                                                             \
+    do {                                                                                                     \
+        auto _r = (expr);                                                                                    \
+        if (_r.IsErr()) {                                                                                    \
+            const Error& _e = _r.GetError();                                                                 \
+            fprintf(stderr, "FAIL line %d: %s (code=%u %.*s)\n", __LINE__, #expr,                            \
+                    static_cast<unsigned>(_e.code), static_cast<int>(_e.message.Size()), _e.message.Data()); \
+            return false;                                                                                    \
+        }                                                                                                    \
+    } while (false)
+
+[[nodiscard]] bool NearF(float a, float b, float eps = 1e-3f) noexcept {
+    return fabsf(a - b) <= eps;
+}
+
+[[nodiscard]] float MakeQuietNaN() noexcept {
+    uint32_t bits = 0x7FC00000u;
+    float f = 0.0f;
+    memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+[[nodiscard]] float MakePosInf() noexcept {
+    uint32_t bits = 0x7F800000u;
+    float f = 0.0f;
+    memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+constexpr ScriptEntityUuid kUuidAlpha{0u, 10u};
+constexpr ScriptEntityUuid kUuidBeta{0u, 20u};
+constexpr ScriptEntityUuid kUuidGamma{0u, 30u};
+constexpr ScriptEntityUuid kUuidDelta{0u, 40u};
+constexpr ScriptEntityUuid kUuidChild{0u, 50u};
+constexpr ScriptEntityUuid kUuidPlayer{1u, 100u};
+
+struct VisibilityFaultCtx {
+    bool failNext = false;
+};
+
+Result<void> VisibilityFaultHook(void* raw, uint64_t, uint32_t) noexcept {
+    auto* ctx = static_cast<VisibilityFaultCtx*>(raw);
+    if (ctx != nullptr && ctx->failNext) {
+        ctx->failNext = false;
+        return Result<void>::Failure(
+            Error{ErrorCode::InternalError, StringView("W10.Test"), StringView("injected StagePostUpdate failure"), 1u});
+    }
+    return Result<void>::Success();
+}
+
+struct GameplayW10ScriptHost final : IScriptHost2D {
+    enum class Mode : uint8_t {
+        Idle = 0u,
+        VerifySpatialQueries,
+        TriggerShakeAndTrauma,
+        ConfigureReducedMotionAndTrauma,
+        ResetShakeOnly,
+        ConfigureDeadzoneFollowEntity,
+        MovePlayerInsideDeadzone,
+        MovePlayerOutsideDeadzone,
+        TeleportFollowToPlayer,
+        DisableFollowAndSetPos,
+        ApplyBoundsAndEdgePos,
+        SetZoomOnly,
+        ApplyTinyBounds,
+        DisableBoundsAndSetFractionalPixelSnap,
+        DisablePixelSnap,
+        MutateCameraThenFailInScript,
+        MutateCameraForPostUpdateRollback,
+        InvalidTraumaNaN,
+        InvalidTraumaNegative,
+        InvalidShakeFreqZero,
+        InvalidBoundsNegative,
+        InvalidPixelSnapNegative,
+        InvalidFollowNegativeDeadzone,
+        ResetConfiguresBoundsAndPixelSnap,
+    };
+
+    Mode mode = Mode::Idle;
+    bool configureResetCameraFeel = false;
+    bool spatialPassed = false;
+    float targetZoom = 1.0f;
+    Vec2 targetPos{};
+    float pixelSnapPpu = 16.0f;
+    ScriptCameraSnapshot inStepObservedCam{};
+    IScriptWorldContext* escapedCtxForUnboundTest = nullptr;
+
+    Result<void> LoadSource(StringView, StringView) noexcept override { return Result<void>::Success(); }
+    Result<void> TryReload(StringView, StringView) noexcept override { return Result<void>::Success(); }
+    Result<void> Step(const ScriptTickInput&, ScriptTickOutput&) noexcept override { return Result<void>::Success(); }
+    Result<void> ExportState(Span<ScriptFieldKV>, uint32_t& out) const noexcept override {
+        out = 0u;
+        return Result<void>::Success();
+    }
+    Result<void> ImportState(Span<const ScriptFieldKV>) noexcept override { return Result<void>::Success(); }
+    Result<void> Reset() noexcept override { return Result<void>::Success(); }
+    uint32_t CurrentVersion() const noexcept override { return 1u; }
+    uint32_t BindingFailureCount() const noexcept override { return 0u; }
+    uint64_t BoundTypeGuid() const noexcept override { return UINT64_C(0x57313047414D4531); }
+    bool SupportsWorldContext() const noexcept override { return true; }
+
+    Result<void> ResetWorld(IScriptWorldContext& world) noexcept override {
+        // Spawn entities intentionally in non-UUID order to prove canonical UUID sorting & tie-breaking!
+        // Gamma (uuid 30) and Beta (uuid 20) are placed at the EXACT same distance (10.0) from origin (100, 100):
+        //   Gamma at (110, 100), Beta at (90, 100). Beta (uuid 20) must win tie-breaking!
+        // Alpha (uuid 10) at (150, 100) with wide bounds (width=60, height=20) so bounds reach x=120..180!
+        // Delta (uuid 40) at (500, 500), kind=2, flags=0x4.
+        // Child (uuid 50) parented to Gamma (110, 100) with local (0, 5) -> world (110, 105) (closest to (110, 106)!).
+        // Player (uuid 1:100) at (320, 192).
+        auto spawnOne = [&](ScriptEntityUuid id, ScriptEntityUuid parent, float x, float y, float w, float h,
+                            uint32_t kind, uint32_t flags) noexcept -> Result<void> {
+            ScriptSpawnEntityDesc d{};
+            d.uuid = id;
+            d.parentUuid = parent;
+            d.kind = kind;
+            d.flags = flags;
+            d.local = ScriptTransform2D{x, y, 0.0f, 1.0f, 1.0f};
+            d.width = w;
+            d.height = h;
+            return world.QueueSpawnEntity(d);
+        };
+
+        Result<void> r = spawnOne(kUuidDelta, {}, 500.0f, 500.0f, 20.0f, 20.0f, 2u, 0x4u);
+        if (r.IsOk()) r = spawnOne(kUuidGamma, {}, 110.0f, 100.0f, 10.0f, 10.0f, 1u, 0x1u);
+        if (r.IsOk()) r = spawnOne(kUuidAlpha, {}, 150.0f, 100.0f, 60.0f, 20.0f, 1u, 0x2u);
+        if (r.IsOk()) r = spawnOne(kUuidBeta, {}, 90.0f, 100.0f, 10.0f, 10.0f, 1u, 0x3u);
+        if (r.IsOk()) r = spawnOne(kUuidChild, kUuidGamma, 0.0f, 5.0f, 8.0f, 8.0f, 3u, 0x1u);
+        if (r.IsOk()) r = spawnOne(kUuidPlayer, {}, 320.0f, 192.0f, 16.0f, 16.0f, 9u, 0x8u);
+        if (r.IsErr()) {
+            return r;
+        }
+
+        if (configureResetCameraFeel) {
+            r = world.SetCameraWorldBounds(Rect2(Vec2(0.0f, 0.0f), Vec2(1000.0f, 600.0f)), true);
+            if (r.IsOk()) {
+                r = world.SetCameraPixelSnap(true, 8.0f);
+            }
+        }
+        return r;
+    }
+
+    bool RunSpatialChecks(const IScriptWorldContext& world) noexcept {
+        const float qnan = MakeQuietNaN();
+        const float pinf = MakePosInf();
+
+        // 1. Rect query covering [80, 130] x [90, 115]:
+        // Matches: Alpha (bounds [120, 180] overlaps [80, 130]!), Beta (90, 100), Gamma (110, 100), Child (110, 105).
+        // Canonical UUID order MUST be: Alpha (10), Beta (20), Gamma (30), Child (50)!
+        ScriptEntityRef refs[8]{};
+        const Rect2 queryRect(Vec2(80.0f, 90.0f), Vec2(50.0f, 25.0f));
+        const Result<ScriptSpatialQueryResult> rectRes =
+            world.QueryEntitiesInRect(queryRect, Span<ScriptEntityRef>(refs, 8u));
+        CHECK(rectRes.IsOk());
+        CHECK(rectRes.Value().written == 4u);
+        CHECK(rectRes.Value().totalMatched == 4u);
+        CHECK(!rectRes.Value().truncated);
+
+        // 2. PositionOnly rect query on same rect excludes Alpha (position x=150 > 130):
+        // Matches Beta (20), Gamma (30), Child (50) in canonical order.
+        ScriptSpatialQueryFilter posOnly{};
+        posOnly.boundsMode = ScriptSpatialBoundsMode::PositionOnly;
+        ScriptEntityRef posRefs[8]{};
+        const Result<ScriptSpatialQueryResult> posRectRes =
+            world.QueryEntitiesInRect(queryRect, Span<ScriptEntityRef>(posRefs, 8u), posOnly);
+        CHECK(posRectRes.IsOk());
+        CHECK(posRectRes.Value().written == 3u);
+        CHECK(posRectRes.Value().totalMatched == 3u);
+        CHECK(!posRectRes.Value().truncated);
+        // Since Alpha (10) was first in `refs`, refs[1..3] must exactly equal posRefs[0..2]!
+        CHECK(posRefs[0] == refs[1]);
+        CHECK(posRefs[1] == refs[2]);
+        CHECK(posRefs[2] == refs[3]);
+
+        // 3. Bounded truncation: buffer size 2 on 4 matches returns first 2 canonical UUIDs (Alpha, Beta) & truncated=true!
+        ScriptEntityRef truncRefs[2]{};
+        const Result<ScriptSpatialQueryResult> truncRes =
+            world.QueryEntitiesInRect(queryRect, Span<ScriptEntityRef>(truncRefs, 2u));
+        CHECK(truncRes.IsOk());
+        CHECK(truncRes.Value().written == 2u);
+        CHECK(truncRes.Value().totalMatched == 4u);
+        CHECK(truncRes.Value().truncated);
+        CHECK(truncRefs[0] == refs[0]);
+        CHECK(truncRefs[1] == refs[1]);
+
+        // 4. Counting-only query (empty output span) reports totalMatched & truncated accurately.
+        const Result<ScriptSpatialQueryResult> countOnly = world.QueryEntitiesInRect(queryRect, Span<ScriptEntityRef>{});
+        CHECK(countOnly.IsOk());
+        CHECK(countOnly.Value().written == 0u);
+        CHECK(countOnly.Value().totalMatched == 4u);
+        CHECK(countOnly.Value().truncated);
+
+        // 5. Filter by kind & tagMask & fail-closed layerMask == 0:
+        ScriptSpatialQueryFilter kindFilter{};
+        kindFilter.filterKind = true;
+        kindFilter.requiredKind = 3u; // Child only
+        ScriptEntityRef kindRefs[4]{};
+        const Result<ScriptSpatialQueryResult> kindRes =
+            world.QueryEntitiesInRect(queryRect, Span<ScriptEntityRef>(kindRefs, 4u), kindFilter);
+        CHECK(kindRes.IsOk() && kindRes.Value().written == 1u && kindRefs[0] == refs[3]);
+
+        ScriptSpatialQueryFilter tagFilter{};
+        tagFilter.tagMask = 0x2u; // Alpha (0x2) and Beta (0x3)
+        ScriptEntityRef tagRefs[4]{};
+        const Result<ScriptSpatialQueryResult> tagRes =
+            world.QueryEntitiesInRect(queryRect, Span<ScriptEntityRef>(tagRefs, 4u), tagFilter);
+        CHECK(tagRes.IsOk() && tagRes.Value().written == 2u && tagRefs[0] == refs[0] && tagRefs[1] == refs[1]);
+
+        ScriptSpatialQueryFilter zeroLayer{};
+        zeroLayer.layerMask = 0u;
+        const Result<ScriptSpatialQueryResult> zeroLayerRes =
+            world.QueryEntitiesInRect(queryRect, Span<ScriptEntityRef>(tagRefs, 4u), zeroLayer);
+        CHECK(zeroLayerRes.IsOk() && zeroLayerRes.Value().written == 0u && zeroLayerRes.Value().totalMatched == 0u);
+
+        // 6. Radius query around (100, 100), radius = 10.5 (PositionOnly):
+        // Beta at (90,100) dist=10, Gamma at (110,100) dist=10 -> both match!
+        // Child at (110,105) dist=sqrt(125)=11.18 > 10.5 -> excluded!
+        ScriptEntityRef radRefs[4]{};
+        const Result<ScriptSpatialQueryResult> radRes =
+            world.QueryEntitiesInRadius(Vec2(100.0f, 100.0f), 10.5f, Span<ScriptEntityRef>(radRefs, 4u), posOnly);
+        CHECK(radRes.IsOk() && radRes.Value().written == 2u && radRes.Value().totalMatched == 2u);
+        CHECK(radRefs[0] == refs[1]); // Beta (20)
+        CHECK(radRefs[1] == refs[2]); // Gamma (30)
+
+        // Radius query around (100, 100), radius = 21.0 with EntityBounds:
+        // Alpha bounds are [120..180, 90..110], closest point to (100,100) is (120,100), dist=20 <= 21 -> INCLUDED!
+        ScriptSpatialQueryFilter boundsOnly{};
+        boundsOnly.boundsMode = ScriptSpatialBoundsMode::EntityBounds;
+        ScriptEntityRef radBoundsRefs[8]{};
+        const Result<ScriptSpatialQueryResult> radBoundsRes =
+            world.QueryEntitiesInRadius(Vec2(100.0f, 100.0f), 21.0f, Span<ScriptEntityRef>(radBoundsRefs, 8u),
+                                        boundsOnly);
+        CHECK(radBoundsRes.IsOk() && radBoundsRes.Value().written == 4u);
+        CHECK(radBoundsRefs[0] == refs[0]); // Alpha (10)
+
+        // 7. FindNearestEntity canonical UUID tie-breaking!
+        // Origin (100, 100): Beta (20) at (90, 100) and Gamma (30) at (110, 100) are BOTH at distSq == 100.0f.
+        // Beta (uuid 20 < uuid 30) MUST win!
+        const Result<Optional<ScriptNearestEntityMatch>> nearestTie = world.FindNearestEntity(Vec2(100.0f, 100.0f));
+        CHECK(nearestTie.IsOk() && nearestTie.Value().HasValue());
+        CHECK(nearestTie.Value().Value().uuid == kUuidBeta);
+        CHECK(NearF(nearestTie.Value().Value().distanceSquared, 100.0f, 1e-2f));
+        CHECK(NearF(nearestTie.Value().Value().worldPosition.x, 90.0f));
+        CHECK(NearF(nearestTie.Value().Value().worldPosition.y, 100.0f));
+
+        // Exclude Beta by UUID -> Gamma (uuid 30) must now be nearest at exact distSq == 100.0f!
+        ScriptSpatialQueryFilter exclBeta{};
+        exclBeta.excludeUuid = kUuidBeta;
+        const Result<Optional<ScriptNearestEntityMatch>> nearestNoBeta =
+            world.FindNearestEntity(Vec2(100.0f, 100.0f), exclBeta);
+        CHECK(nearestNoBeta.IsOk() && nearestNoBeta.Value().HasValue());
+        CHECK(nearestNoBeta.Value().Value().uuid == kUuidGamma);
+
+        // Exclude BOTH Beta (by UUID) and Gamma (by ref) -> Child at (110, 105) distSq=125 must be nearest!
+        ScriptSpatialQueryFilter exclBoth{};
+        exclBoth.excludeUuid = kUuidBeta;
+        exclBoth.excludeRef = nearestNoBeta.Value().Value().ref;
+        const Result<Optional<ScriptNearestEntityMatch>> nearestChild =
+            world.FindNearestEntity(Vec2(100.0f, 100.0f), exclBoth);
+        CHECK(nearestChild.IsOk() && nearestChild.Value().HasValue());
+        CHECK(nearestChild.Value().Value().uuid == kUuidChild);
+        CHECK(NearF(nearestChild.Value().Value().worldPosition.x, 110.0f));
+        CHECK(NearF(nearestChild.Value().Value().worldPosition.y, 105.0f));
+
+        // Bounded maxRadius miss returns empty Optional (Ok, !HasValue):
+        const Result<Optional<ScriptNearestEntityMatch>> missNearest =
+            world.FindNearestEntity(Vec2(100.0f, 100.0f), 5.0f);
+        CHECK(missNearest.IsOk() && !missNearest.Value().HasValue());
+
+        // Stale worldKey in excludeRef fails closed with StaleLease!
+        ScriptSpatialQueryFilter staleExcl{};
+        staleExcl.excludeRef = ScriptEntityRef{999999u, refs[0].handleRaw};
+        CHECK(world.FindNearestEntity(Vec2(100.0f, 100.0f), staleExcl).Code() == ErrorCode::StaleLease);
+
+        // 8. NaN / Inf / negative radius fail-closed rejection (must leave outRefs completely unmodified!)
+        const ScriptEntityRef sentinel{0xABCDu, 0x1234u};
+        ScriptEntityRef guardBuf[2] = {sentinel, sentinel};
+        const Span<ScriptEntityRef> guardSpan(guardBuf, 2u);
+
+        CHECK(world.QueryEntitiesInRect(Rect2(Vec2(qnan, 0.0f), Vec2(10.0f, 10.0f)), guardSpan).Code() ==
+              ErrorCode::InvalidArgument);
+        CHECK(world.QueryEntitiesInRect(Rect2(Vec2(0.0f, 0.0f), Vec2(-5.0f, 10.0f)), guardSpan).Code() ==
+              ErrorCode::InvalidArgument);
+        CHECK(world.QueryEntitiesInRect(Rect2(Vec2(0.0f, 0.0f), Vec2(pinf, 10.0f)), guardSpan).Code() ==
+              ErrorCode::InvalidArgument);
+        CHECK(world.QueryEntitiesInRadius(Vec2(qnan, 0.0f), 10.0f, guardSpan).Code() == ErrorCode::InvalidArgument);
+        CHECK(world.QueryEntitiesInRadius(Vec2(0.0f, pinf), 10.0f, guardSpan).Code() == ErrorCode::InvalidArgument);
+        CHECK(world.QueryEntitiesInRadius(Vec2(0.0f, 0.0f), -0.001f, guardSpan).Code() == ErrorCode::InvalidArgument);
+        CHECK(world.QueryEntitiesInRadius(Vec2(0.0f, 0.0f), qnan, guardSpan).Code() == ErrorCode::InvalidArgument);
+        CHECK(world.QueryEntitiesInRadius(Vec2(0.0f, 0.0f), pinf, guardSpan).Code() == ErrorCode::InvalidArgument);
+        // Invalid boundsMode enum fails closed without mutating outRefs; nullptr Span normalizes to 0-cap counting query.
+        ScriptSpatialQueryFilter badBoundsMode{};
+        badBoundsMode.boundsMode = static_cast<ScriptSpatialBoundsMode>(99u);
+        CHECK(world.QueryEntitiesInRadius(Vec2(100.0f, 100.0f), 10.0f, guardSpan, badBoundsMode).Code() ==
+              ErrorCode::InvalidArgument);
+        const Result<ScriptSpatialQueryResult> nullSpanCount =
+            world.QueryEntitiesInRadius(Vec2(100.0f, 100.0f), 10.5f, Span<ScriptEntityRef>(nullptr, 2u), posOnly);
+        CHECK(nullSpanCount.IsOk() && nullSpanCount.Value().written == 0u && nullSpanCount.Value().totalMatched == 2u &&
+              nullSpanCount.Value().truncated);
+        CHECK(world.FindNearestEntity(Vec2(qnan, 0.0f)).Code() == ErrorCode::InvalidArgument);
+        CHECK(world.FindNearestEntity(Vec2(0.0f, pinf)).Code() == ErrorCode::InvalidArgument);
+        CHECK(world.FindNearestEntity(Vec2(0.0f, 0.0f), -1.0f).Code() == ErrorCode::InvalidArgument);
+        CHECK(world.FindNearestEntity(Vec2(0.0f, 0.0f), qnan).Code() == ErrorCode::InvalidArgument);
+        CHECK(world.FindNearestEntity(Vec2(0.0f, 0.0f), pinf).Code() == ErrorCode::InvalidArgument);
+
+        // Verify caller's output buffer was NEVER modified on any failed query!
+        CHECK(guardBuf[0] == sentinel && guardBuf[1] == sentinel);
+        return true;
+    }
+
+    Result<void> StepWorld(IScriptWorldContext& world) noexcept override {
+        escapedCtxForUnboundTest = &world;
+        inStepObservedCam = world.QueryCameraSnapshot();
+        const Mode active = mode;
+        mode = Mode::Idle;
+
+        switch (active) {
+            case Mode::Idle:
+                return Result<void>::Success();
+
+            case Mode::VerifySpatialQueries:
+                spatialPassed = RunSpatialChecks(world);
+                return spatialPassed
+                           ? Result<void>::Success()
+                           : Result<void>::Failure(
+                                 Error{ErrorCode::InternalError, StringView("W10.Test"),
+                                       StringView("spatial query assertions failed"), 1u});
+
+            case Mode::TriggerShakeAndTrauma: {
+                ScriptCameraShakeConfig sc{};
+                sc.maxOffsetX = 24.0f;
+                sc.maxOffsetY = 18.0f;
+                sc.maxRotationRadians = 0.08f;
+                sc.traumaDecayPerSecond = 2.0f;
+                sc.frequencyHz = 20.0f;
+                sc.reducedMotion = false;
+                sc.traumaCurve = ScriptCameraTraumaCurve::Quadratic;
+                Result<void> r = world.ConfigureCameraShake(sc);
+                if (r.IsOk()) {
+                    r = world.AddCameraTrauma(0.8f, 42u);
+                }
+                return r;
+            }
+
+            case Mode::ConfigureReducedMotionAndTrauma: {
+                ScriptCameraShakeConfig sc{};
+                sc.maxOffsetX = 24.0f;
+                sc.maxOffsetY = 18.0f;
+                sc.maxRotationRadians = 0.08f;
+                sc.traumaDecayPerSecond = 2.0f;
+                sc.frequencyHz = 20.0f;
+                sc.reducedMotion = true;
+                sc.traumaCurve = ScriptCameraTraumaCurve::Cubic;
+                Result<void> r = world.ConfigureCameraShake(sc);
+                if (r.IsOk()) {
+                    r = world.AddCameraTrauma(0.9f, 42u);
+                }
+                return r;
+            }
+
+            case Mode::ResetShakeOnly:
+                return world.ResetCameraShake(7u);
+
+            case Mode::ConfigureDeadzoneFollowEntity: {
+                ScriptCameraFollowDeadzoneConfig fc{};
+                fc.enabled = true;
+                fc.dampingTauSeconds = 0.1f;
+                fc.deadzoneHalfSize = Vec2(40.0f, 30.0f);
+                fc.deadzoneSoftness = 8.0f;
+                fc.lookaheadTime = 0.0f;
+                fc.targetEntityUuid = kUuidPlayer;
+                fc.teleportImmediate = true;
+                return world.ConfigureCameraFollowDeadzone(fc);
+            }
+
+            case Mode::MovePlayerInsideDeadzone:
+                return world.QueueSetLocalTransformByUuid(kUuidPlayer, ScriptTransform2D{345.0f, 205.0f, 0.0f, 1.0f, 1.0f});
+
+            case Mode::MovePlayerOutsideDeadzone:
+                return world.QueueSetLocalTransformByUuid(kUuidPlayer, ScriptTransform2D{460.0f, 260.0f, 0.0f, 1.0f, 1.0f});
+
+            case Mode::TeleportFollowToPlayer: {
+                ScriptCameraFollowDeadzoneConfig fc{};
+                fc.enabled = true;
+                fc.dampingTauSeconds = 0.1f;
+                fc.deadzoneHalfSize = Vec2(40.0f, 30.0f);
+                fc.targetEntityUuid = kUuidPlayer;
+                fc.teleportImmediate = true;
+                return world.ConfigureCameraFollowDeadzone(fc);
+            }
+
+            case Mode::DisableFollowAndSetPos: {
+                ScriptCameraFollowDeadzoneConfig fc{};
+                fc.enabled = false;
+                Result<void> r = world.ConfigureCameraFollowDeadzone(fc);
+                if (r.IsOk()) {
+                    ScriptCameraRequest req{};
+                    req.x = targetPos.x;
+                    req.y = targetPos.y;
+                    req.zoom = targetZoom;
+                    req.setPosition = true;
+                    req.setZoom = true;
+                    req.snapImmediate = true;
+                    r = world.StageCameraRequest(req);
+                }
+                return r;
+            }
+
+            case Mode::ApplyBoundsAndEdgePos: {
+                Result<void> r = world.SetCameraWorldBounds(Rect2(Vec2(0.0f, 0.0f), Vec2(1000.0f, 600.0f)), true);
+                if (r.IsOk()) {
+                    ScriptCameraRequest req{};
+                    req.x = 950.0f;
+                    req.y = 550.0f;
+                    req.zoom = 1.0f;
+                    req.setPosition = true;
+                    req.setZoom = true;
+                    req.snapImmediate = true;
+                    r = world.StageCameraRequest(req);
+                }
+                if (r.IsOk()) {
+                    ScriptCameraShakeConfig sc{};
+                    sc.maxOffsetX = 120.0f;
+                    sc.maxOffsetY = 120.0f;
+                    sc.maxRotationRadians = 0.0f;
+                    sc.traumaDecayPerSecond = 0.5f;
+                    sc.frequencyHz = 12.0f;
+                    sc.reducedMotion = false;
+                    r = world.ConfigureCameraShake(sc);
+                }
+                if (r.IsOk()) {
+                    r = world.AddCameraTrauma(1.0f, 101u);
+                }
+                return r;
+            }
+
+            case Mode::SetZoomOnly: {
+                ScriptCameraRequest req{};
+                req.zoom = targetZoom;
+                req.setZoom = true;
+                req.snapImmediate = true;
+                Result<void> r = world.StageCameraRequest(req);
+                if (r.IsOk()) {
+                    r = world.ResetCameraShake(1u);
+                }
+                return r;
+            }
+
+            case Mode::ApplyTinyBounds: {
+                ScriptCameraRequest req{};
+                req.zoom = 1.0f;
+                req.setZoom = true;
+                req.snapImmediate = true;
+                Result<void> r = world.StageCameraRequest(req);
+                if (r.IsOk()) {
+                    r = world.SetCameraWorldBounds(Rect2(Vec2(100.0f, 50.0f), Vec2(200.0f, 100.0f)), true);
+                }
+                return r;
+            }
+
+            case Mode::DisableBoundsAndSetFractionalPixelSnap: {
+                Result<void> r = world.SetCameraWorldBounds(Rect2{}, false);
+                if (r.IsOk()) {
+                    r = world.ResetCameraShake(1u);
+                }
+                if (r.IsOk()) {
+                    ScriptCameraRequest req{};
+                    req.x = 320.37f;
+                    req.y = 192.63f;
+                    req.zoom = 1.0f;
+                    req.setPosition = true;
+                    req.setZoom = true;
+                    req.snapImmediate = true;
+                    r = world.StageCameraRequest(req);
+                }
+                if (r.IsOk()) {
+                    r = world.SetCameraPixelSnap(true, pixelSnapPpu);
+                }
+                return r;
+            }
+
+            case Mode::DisablePixelSnap:
+                return world.SetCameraPixelSnap(false, 0.0f);
+
+            case Mode::MutateCameraThenFailInScript: {
+                Result<void> r = world.AddCameraTrauma(0.95f, 99u);
+                if (r.IsOk()) r = world.SetCameraWorldBounds(Rect2(Vec2(0.0f, 0.0f), Vec2(800.0f, 500.0f)), true);
+                if (r.IsOk()) r = world.SetCameraPixelSnap(true, 8.0f);
+                if (r.IsErr()) return r;
+                return Result<void>::Failure(
+                    Error{ErrorCode::InternalError, StringView("W10.Test"), StringView("script step aborted"), 99u});
+            }
+
+            case Mode::MutateCameraForPostUpdateRollback: {
+                Result<void> r = world.AddCameraTrauma(0.95f, 99u);
+                if (r.IsOk()) r = world.SetCameraWorldBounds(Rect2(Vec2(0.0f, 0.0f), Vec2(800.0f, 500.0f)), true);
+                if (r.IsOk()) r = world.SetCameraPixelSnap(true, 8.0f);
+                if (r.IsOk()) {
+                    ScriptCameraFollowDeadzoneConfig fc{};
+                    fc.enabled = true;
+                    fc.deadzoneHalfSize = Vec2(20.0f, 20.0f);
+                    r = world.ConfigureCameraFollowDeadzone(fc);
+                }
+                return r;
+            }
+
+            case Mode::InvalidTraumaNaN:
+                // Intentionally ignore return value to verify ErrorLatch aborts & rolls back step!
+                (void)world.AddCameraTrauma(MakeQuietNaN(), 1u);
+                return Result<void>::Success();
+
+            case Mode::InvalidTraumaNegative:
+                return world.AddCameraTrauma(-0.25f, 1u);
+
+            case Mode::InvalidShakeFreqZero: {
+                ScriptCameraShakeConfig bad{};
+                bad.frequencyHz = 0.0f;
+                return world.ConfigureCameraShake(bad);
+            }
+
+            case Mode::InvalidBoundsNegative:
+                return world.SetCameraWorldBounds(Rect2(Vec2(0.0f, 0.0f), Vec2(-10.0f, 100.0f)), true);
+
+            case Mode::InvalidPixelSnapNegative:
+                return world.SetCameraPixelSnap(true, -4.0f);
+
+            case Mode::InvalidFollowNegativeDeadzone: {
+                ScriptCameraFollowDeadzoneConfig bad{};
+                bad.deadzoneHalfSize = Vec2(-5.0f, 10.0f);
+                return world.ConfigureCameraFollowDeadzone(bad);
+            }
+
+            case Mode::ResetConfiguresBoundsAndPixelSnap:
+                return Result<void>::Success();
+        }
+        return Result<void>::Success();
+    }
+};
+
+bool RunRuntimeGameplayW10Tests(HeapAllocator& heap) noexcept {
+    rhi::DeviceDesc desc{};
+    desc.backend = rhi::BackendType::Null;
+    desc.uploadRingBytes = 4u * 1024u * 1024u;
+    auto devRes = rhi::NullDevice::Create(heap.Context(), desc);
+    CHECK(devRes.IsOk());
+    auto& dev = *devRes.Value();
+
+    {
+        GameplayW10ScriptHost host{};
+        VisibilityFaultCtx visFault{};
+        Runtime2DApp app;
+        ProjectConfig cfg{};
+        cfg.allocator = heap.Context();
+        cfg.device = &dev;
+        cfg.scriptHost = &host;
+        cfg.gameId = StringView("w10_gameplay_test");
+        cfg.buildId = StringView("w10-gameplay-1");
+        cfg.sessionId = 10010u;
+        cfg.initialSceneName = StringView("stage_01");
+        cfg.initialLocale = StringView("en-US");
+        cfg.width = 640u;
+        cfg.height = 384u;
+        cfg.enableUi = false;
+        cfg.headless = false;
+        cfg.workerThreadCount = 0u;
+        cfg.simulationMode = SimulationMode::ScriptDriven;
+        cfg.simulationModeExplicit = true;
+        cfg.driverPolicy = DriverSelectionPolicy::ExplicitRequired;
+        cfg.inputMappingPolicy = RuntimeInputMappingPolicy::ExplicitNoBindings;
+        cfg.visibilityJobHookContext = &visFault;
+        cfg.visibilityJobHook = &VisibilityFaultHook;
+
+        OK(app.Initialize(cfg));
+        auto drain = [&]() noexcept { dev.CompleteAllSubmissions(); };
+
+        // --------------------------------------------------------------------
+        // 1. Live Spatial 2D Gameplay Queries (rect, radius, nearest, tie-break, NaN)
+        // --------------------------------------------------------------------
+        host.mode = GameplayW10ScriptHost::Mode::VerifySpatialQueries;
+        OK(app.StepFixedTicks(1u));
+        drain();
+        CHECK(host.spatialPassed);
+
+        // Verify unbound context fails closed outside an active step!
+        CHECK(host.escapedCtxForUnboundTest != nullptr);
+        {
+            ScriptEntityRef dummy[2]{};
+            CHECK(host.escapedCtxForUnboundTest
+                      ->QueryEntitiesInRect(Rect2(Vec2(0.0f, 0.0f), Vec2(10.0f, 10.0f)),
+                                            Span<ScriptEntityRef>(dummy, 2u))
+                      .Code() == ErrorCode::InvalidState);
+            CHECK(host.escapedCtxForUnboundTest
+                      ->QueryEntitiesInRadius(Vec2(0.0f, 0.0f), 10.0f, Span<ScriptEntityRef>(dummy, 2u))
+                      .Code() == ErrorCode::InvalidState);
+            CHECK(host.escapedCtxForUnboundTest->FindNearestEntity(Vec2(0.0f, 0.0f)).Code() == ErrorCode::InvalidState);
+            CHECK(host.escapedCtxForUnboundTest->AddCameraTrauma(0.5f, 1u).Code() == ErrorCode::InvalidState);
+            CHECK(host.escapedCtxForUnboundTest->SetCameraPixelSnap(true, 16.0f).Code() == ErrorCode::InvalidState);
+        }
+
+        // --------------------------------------------------------------------
+        // 2. Live Camera2D Trauma Shake + Zero-dt Invariance + Decay + Reset + Reduced Motion
+        // --------------------------------------------------------------------
+        const ScriptCameraSnapshot baseCam = QueryScriptCameraSnapshot(app);
+        CHECK(baseCam.valid);
+        CHECK(NearF(baseCam.fixedPosition.x, 320.0f) && NearF(baseCam.fixedPosition.y, 192.0f));
+        CHECK(NearF(baseCam.shakeTrauma, 0.0f) && NearF(baseCam.shakeIntensity, 0.0f));
+
+        host.mode = GameplayW10ScriptHost::Mode::TriggerShakeAndTrauma;
+        OK(app.StepFixedTicks(1u));
+        drain();
+        const ScriptCameraSnapshot shaken0 = QueryScriptCameraSnapshot(app);
+        CHECK(shaken0.valid);
+        CHECK(NearF(shaken0.shakeTrauma, 0.8f, 1e-4f));
+        CHECK(NearF(shaken0.shakeIntensity, 0.64f, 1e-4f)); // Quadratic: 0.8^2 = 0.64
+        CHECK(fabsf(shaken0.shakeOffset.x) > 1e-4f || fabsf(shaken0.shakeOffset.y) > 1e-4f);
+        // Authoritative fixed state MUST remain completely unpolluted by shake!
+        CHECK(NearF(shaken0.fixedPosition.x, 320.0f) && NearF(shaken0.fixedPosition.y, 192.0f));
+        CHECK(NearF(shaken0.fixedRotation, 0.0f));
+        // Visual state & ScreenToWorld(InterpolatedVisual) reflect shake offset!
+        const Result<Vec2> fixedCenterW = app.ScreenToWorld(Vec2(320.0f, 192.0f), camera::CameraSample::FixedTick);
+        const Result<Vec2> visualCenterW =
+            app.ScreenToWorld(Vec2(320.0f, 192.0f), camera::CameraSample::InterpolatedVisual);
+        CHECK(fixedCenterW.IsOk() && visualCenterW.IsOk());
+        CHECK(NearF(fixedCenterW.Value().x, 320.0f) && NearF(fixedCenterW.Value().y, 192.0f));
+        CHECK(NearF(visualCenterW.Value().x, 320.0f + shaken0.shakeOffset.x, 1e-2f));
+        CHECK(NearF(visualCenterW.Value().y, 192.0f + shaken0.shakeOffset.y, 1e-2f));
+
+        // Zero-dt invariance via AdvanceFrame(0.0): trauma, shake, fixed & visual pose MUST be bit-for-bit identical!
+        for (int i = 0; i < 3; ++i) {
+            OK(app.AdvanceFrame(0.0));
+            drain();
+            const ScriptCameraSnapshot afterZeroDt = QueryScriptCameraSnapshot(app);
+            CHECK(afterZeroDt.shakeTrauma == shaken0.shakeTrauma);
+            CHECK(afterZeroDt.shakeIntensity == shaken0.shakeIntensity);
+            CHECK(afterZeroDt.shakeOffset.x == shaken0.shakeOffset.x);
+            CHECK(afterZeroDt.shakeOffset.y == shaken0.shakeOffset.y);
+            CHECK(afterZeroDt.shakeRotationRadians == shaken0.shakeRotationRadians);
+            CHECK(afterZeroDt.fixedPosition.x == shaken0.fixedPosition.x);
+            CHECK(afterZeroDt.fixedPosition.y == shaken0.fixedPosition.y);
+            CHECK(afterZeroDt.visualPosition.x == shaken0.visualPosition.x);
+            CHECK(afterZeroDt.visualPosition.y == shaken0.visualPosition.y);
+        }
+
+        // Paused invariance: SetPaused(true) + AdvanceFrame(0.05) -> visualDt == 0 -> zero decay, zero drift!
+        app.SetPaused(true);
+        for (int i = 0; i < 4; ++i) {
+            OK(app.AdvanceFrame(0.05));
+            drain();
+            const ScriptCameraSnapshot whilePaused = QueryScriptCameraSnapshot(app);
+            CHECK(whilePaused.shakeTrauma == shaken0.shakeTrauma);
+            CHECK(whilePaused.shakeOffset.x == shaken0.shakeOffset.x);
+            CHECK(whilePaused.shakeOffset.y == shaken0.shakeOffset.y);
+            CHECK(whilePaused.shakeRotationRadians == shaken0.shakeRotationRadians);
+        }
+        app.SetPaused(false);
+        // First realtime frame after unpause resets baseline (dt suppressed); subsequent frames advance visualDt.
+        OK(app.AdvanceFrame(0.005));
+        drain();
+        OK(app.AdvanceFrame(0.10)); // visualDt = 0.1s -> trauma decays by 2.0 * 0.1 = 0.2 -> ~0.6
+        drain();
+        const ScriptCameraSnapshot decayed1 = QueryScriptCameraSnapshot(app);
+        CHECK(decayed1.shakeTrauma < shaken0.shakeTrauma - 0.15f);
+        CHECK(decayed1.shakeTrauma > 0.50f && decayed1.shakeTrauma < 0.65f);
+        CHECK(NearF(decayed1.fixedPosition.x, 320.0f) && NearF(decayed1.fixedPosition.y, 192.0f));
+
+        // ResetCameraShake immediately zeroes trauma & visual shake!
+        host.mode = GameplayW10ScriptHost::Mode::ResetShakeOnly;
+        OK(app.StepFixedTicks(1u));
+        drain();
+        const ScriptCameraSnapshot afterResetShake = QueryScriptCameraSnapshot(app);
+        CHECK(NearF(afterResetShake.shakeTrauma, 0.0f) && NearF(afterResetShake.shakeIntensity, 0.0f));
+        CHECK(NearF(afterResetShake.shakeOffset.x, 0.0f) && NearF(afterResetShake.shakeOffset.y, 0.0f));
+        CHECK(NearF(afterResetShake.shakeRotationRadians, 0.0f));
+
+        // ReducedMotion guardrail: trauma accumulates, but visual shake offset/rotation/intensity remain strictly 0!
+        host.mode = GameplayW10ScriptHost::Mode::ConfigureReducedMotionAndTrauma;
+        OK(app.StepFixedTicks(1u));
+        drain();
+        const ScriptCameraSnapshot reduced = QueryScriptCameraSnapshot(app);
+        CHECK(reduced.reducedMotion);
+        CHECK(NearF(reduced.shakeTrauma, 0.9f, 1e-4f));
+        CHECK(NearF(reduced.shakeIntensity, 0.0f));
+        CHECK(NearF(reduced.shakeOffset.x, 0.0f) && NearF(reduced.shakeOffset.y, 0.0f));
+        CHECK(NearF(reduced.shakeRotationRadians, 0.0f));
+
+        host.mode = GameplayW10ScriptHost::Mode::ResetShakeOnly;
+        OK(app.StepFixedTicks(1u));
+        drain();
+
+        // --------------------------------------------------------------------
+        // 3. Live Camera2D Follow Deadzone + Entity Tracking + Zero-dt + Teleport
+        // --------------------------------------------------------------------
+        host.mode = GameplayW10ScriptHost::Mode::ConfigureDeadzoneFollowEntity;
+        OK(app.StepFixedTicks(1u));
+        drain();
+        const ScriptCameraSnapshot followStart = QueryScriptCameraSnapshot(app);
+        CHECK(followStart.followEnabled);
+        CHECK(NearF(followStart.fixedPosition.x, 320.0f) && NearF(followStart.fixedPosition.y, 192.0f));
+
+        // Move player to (345, 205): delta = (+25, +13), strictly inside deadzoneHalfSize = (40, 30)!
+        host.mode = GameplayW10ScriptHost::Mode::MovePlayerInsideDeadzone;
+        OK(app.StepFixedTicks(1u));
+        drain();
+        OK(app.StepFixedTicks(5u));
+        drain();
+        const ScriptCameraSnapshot stillInsideDz = QueryScriptCameraSnapshot(app);
+        CHECK(NearF(stillInsideDz.fixedPosition.x, 320.0f, 1e-4f));
+        CHECK(NearF(stillInsideDz.fixedPosition.y, 192.0f, 1e-4f));
+
+        // Move player outside deadzone to (460, 260) -> camera smoothly follows without overshooting!
+        host.mode = GameplayW10ScriptHost::Mode::MovePlayerOutsideDeadzone;
+        OK(app.StepFixedTicks(1u));
+        drain();
+        const ScriptCameraSnapshot followTick1 = QueryScriptCameraSnapshot(app);
+        CHECK(followTick1.fixedPosition.x > 320.0f && followTick1.fixedPosition.x < 420.0f);
+        CHECK(followTick1.fixedPosition.y > 192.0f && followTick1.fixedPosition.y < 230.0f);
+
+        // Zero-dt invariance while following!
+        OK(app.AdvanceFrame(0.0));
+        drain();
+        const ScriptCameraSnapshot followZeroDt = QueryScriptCameraSnapshot(app);
+        CHECK(followZeroDt.fixedPosition.x == followTick1.fixedPosition.x);
+        CHECK(followZeroDt.fixedPosition.y == followTick1.fixedPosition.y);
+
+        // Advance more ticks -> converges smoothly toward deadzone edge (460 - 40 = 420, 260 - 30 = 230) without overshoot!
+        OK(app.StepFixedTicks(120u));
+        drain();
+        const ScriptCameraSnapshot followSettled = QueryScriptCameraSnapshot(app);
+        CHECK(followSettled.fixedPosition.x > followTick1.fixedPosition.x && followSettled.fixedPosition.x <= 420.01f);
+        CHECK(followSettled.fixedPosition.y > followTick1.fixedPosition.y && followSettled.fixedPosition.y <= 230.01f);
+        CHECK(NearF(followSettled.fixedPosition.x, 420.0f, 1.0f));
+        CHECK(NearF(followSettled.fixedPosition.y, 230.0f, 1.0f));
+
+        // TeleportFollowToPlayer snaps immediately to exact player position (460, 260)!
+        host.mode = GameplayW10ScriptHost::Mode::TeleportFollowToPlayer;
+        OK(app.StepFixedTicks(1u));
+        drain();
+        const ScriptCameraSnapshot followTeleported = QueryScriptCameraSnapshot(app);
+        CHECK(NearF(followTeleported.fixedPosition.x, 460.0f, 1e-2f));
+        CHECK(NearF(followTeleported.fixedPosition.y, 260.0f, 1e-2f));
+
+        // Disable follow and restore direct camera positioning.
+        host.mode = GameplayW10ScriptHost::Mode::DisableFollowAndSetPos;
+        host.targetPos = Vec2(320.0f, 192.0f);
+        host.targetZoom = 1.0f;
+        OK(app.StepFixedTicks(1u));
+        drain();
+        const ScriptCameraSnapshot followOff = QueryScriptCameraSnapshot(app);
+        CHECK(!followOff.followEnabled);
+        CHECK(NearF(followOff.fixedPosition.x, 320.0f) && NearF(followOff.fixedPosition.y, 192.0f));
+
+        // --------------------------------------------------------------------
+        // 4. Live Camera2D Zoom + World Bounds Clamping (incl. Shaken Visual Clamp & Auto-Center)
+        // --------------------------------------------------------------------
+        // Viewport 640x384, bounds [0..1000] x [0..600]:
+        // At zoom=1.0, visible half is (320, 192) -> clamped center range is [320..680] x [192..408].
+        // Requesting (950, 550) + huge shake (120px) must clamp BOTH fixedPosition AND visualPosition!
+        host.mode = GameplayW10ScriptHost::Mode::ApplyBoundsAndEdgePos;
+        OK(app.StepFixedTicks(1u));
+        drain();
+        const ScriptCameraSnapshot clampedZ1 = QueryScriptCameraSnapshot(app);
+        CHECK(clampedZ1.clampToBounds);
+        CHECK(NearF(clampedZ1.fixedPosition.x, 680.0f, 1e-2f));
+        CHECK(NearF(clampedZ1.fixedPosition.y, 408.0f, 1e-2f));
+        CHECK(clampedZ1.visualPosition.x >= 320.0f - 1e-2f && clampedZ1.visualPosition.x <= 680.0f + 1e-2f);
+        CHECK(clampedZ1.visualPosition.y >= 192.0f - 1e-2f && clampedZ1.visualPosition.y <= 408.0f + 1e-2f);
+
+        // Zoom in to 2.0 -> visible half shrinks to (160, 96) -> clamped max becomes (840, 504)!
+        host.mode = GameplayW10ScriptHost::Mode::SetZoomOnly;
+        host.targetZoom = 2.0f;
+        OK(app.StepFixedTicks(1u));
+        drain();
+        const ScriptCameraSnapshot clampedZ2 = QueryScriptCameraSnapshot(app);
+        CHECK(NearF(clampedZ2.fixedZoom, 2.0f, 1e-4f));
+        CHECK(NearF(clampedZ2.fixedPosition.x, 840.0f, 1e-2f));
+        CHECK(NearF(clampedZ2.fixedPosition.y, 504.0f, 1e-2f));
+
+        // Bounds smaller than visible view ([100..300] x [50..150] at zoom=1.0 on 640x384) -> auto-center (200, 100)!
+        host.mode = GameplayW10ScriptHost::Mode::ApplyTinyBounds;
+        OK(app.StepFixedTicks(1u));
+        drain();
+        const ScriptCameraSnapshot tinyClamped = QueryScriptCameraSnapshot(app);
+        CHECK(NearF(tinyClamped.fixedPosition.x, 200.0f, 1e-2f));
+        CHECK(NearF(tinyClamped.fixedPosition.y, 100.0f, 1e-2f));
+        CHECK(NearF(tinyClamped.visualPosition.x, 200.0f, 1e-2f));
+        CHECK(NearF(tinyClamped.visualPosition.y, 100.0f, 1e-2f));
+
+        // --------------------------------------------------------------------
+        // 5. Live Camera2D Pixel-Perfect Snapping (Visual-Only, Preserves Authoritative Fixed State)
+        // --------------------------------------------------------------------
+        host.mode = GameplayW10ScriptHost::Mode::DisableBoundsAndSetFractionalPixelSnap;
+        host.pixelSnapPpu = 16.0f;
+        OK(app.StepFixedTicks(1u));
+        drain();
+        const ScriptCameraSnapshot snapped = QueryScriptCameraSnapshot(app);
+        CHECK(snapped.pixelSnap && NearF(snapped.pixelsPerUnit, 16.0f));
+        CHECK(!snapped.clampToBounds);
+        // Authoritative fixed position MUST remain exact un-snapped (320.37, 192.63)!
+        CHECK(NearF(snapped.fixedPosition.x, 320.37f, 1e-4f));
+        CHECK(NearF(snapped.fixedPosition.y, 192.63f, 1e-4f));
+        // Visual projection ScreenToWorld(center, InterpolatedVisual) MUST be snapped to exact 1/16 = 0.0625 grid:
+        // floor(320.37*16 + 0.5)/16 = 320.375; floor(192.63*16 + 0.5)/16 = 192.625.
+        const Result<Vec2> fixedUnSnapped = app.ScreenToWorld(Vec2(320.0f, 192.0f), camera::CameraSample::FixedTick);
+        const Result<Vec2> visualSnapped =
+            app.ScreenToWorld(Vec2(320.0f, 192.0f), camera::CameraSample::InterpolatedVisual);
+        CHECK(fixedUnSnapped.IsOk() && visualSnapped.IsOk());
+        CHECK(NearF(fixedUnSnapped.Value().x, 320.37f, 1e-4f));
+        CHECK(NearF(fixedUnSnapped.Value().y, 192.63f, 1e-4f));
+        CHECK(NearF(visualSnapped.Value().x, 320.375f, 1e-4f));
+        CHECK(NearF(visualSnapped.Value().y, 192.625f, 1e-4f));
+
+        // Disable pixel snap -> visual center returns to exact (320.37, 192.63)!
+        host.mode = GameplayW10ScriptHost::Mode::DisablePixelSnap;
+        OK(app.StepFixedTicks(1u));
+        drain();
+        const ScriptCameraSnapshot unsnapped = QueryScriptCameraSnapshot(app);
+        CHECK(!unsnapped.pixelSnap);
+        const Result<Vec2> visualUnSnapped =
+            app.ScreenToWorld(Vec2(320.0f, 192.0f), camera::CameraSample::InterpolatedVisual);
+        CHECK(visualUnSnapped.IsOk());
+        CHECK(NearF(visualUnSnapped.Value().x, 320.37f, 1e-4f));
+        CHECK(NearF(visualUnSnapped.Value().y, 192.63f, 1e-4f));
+
+        // --------------------------------------------------------------------
+        // 6. Fail-Closed Parameter Validation & Failed-Step Rollback Safety
+        // --------------------------------------------------------------------
+        const ScriptCameraSnapshot beforeRollback = QueryScriptCameraSnapshot(app);
+        const uint64_t rolledBackBefore = app.RolledBackStepCount();
+
+        // 6a. Invalid arguments fail closed & roll back (including ignored NaN via ErrorLatch!).
+        const GameplayW10ScriptHost::Mode invalidModes[6] = {
+            GameplayW10ScriptHost::Mode::InvalidTraumaNaN,
+            GameplayW10ScriptHost::Mode::InvalidTraumaNegative,
+            GameplayW10ScriptHost::Mode::InvalidShakeFreqZero,
+            GameplayW10ScriptHost::Mode::InvalidBoundsNegative,
+            GameplayW10ScriptHost::Mode::InvalidPixelSnapNegative,
+            GameplayW10ScriptHost::Mode::InvalidFollowNegativeDeadzone,
+        };
+        for (size_t i = 0u; i < 6u; ++i) {
+            host.mode = invalidModes[i];
+            const Result<void> badRes = app.StepFixedTicks(1u);
+            drain();
+            CHECK(badRes.IsErr() && badRes.Code() == ErrorCode::InvalidArgument);
+            const ScriptCameraSnapshot afterBad = QueryScriptCameraSnapshot(app);
+            CHECK(afterBad.cameraGeneration == beforeRollback.cameraGeneration);
+            CHECK(afterBad.shakeTrauma == beforeRollback.shakeTrauma);
+            CHECK(afterBad.clampToBounds == beforeRollback.clampToBounds);
+            CHECK(afterBad.pixelSnap == beforeRollback.pixelSnap);
+            CHECK(afterBad.followEnabled == beforeRollback.followEnabled);
+            CHECK(afterBad.fixedPosition.x == beforeRollback.fixedPosition.x);
+            CHECK(afterBad.fixedPosition.y == beforeRollback.fixedPosition.y);
+        }
+
+        // 6b. Pre-FixedSimulate rollback (valid camera feel calls + later script failure).
+        host.mode = GameplayW10ScriptHost::Mode::MutateCameraThenFailInScript;
+        CHECK(app.StepFixedTicks(1u).IsErr());
+        drain();
+        {
+            const ScriptCameraSnapshot afterPreFail = QueryScriptCameraSnapshot(app);
+            CHECK(afterPreFail.cameraGeneration == beforeRollback.cameraGeneration);
+            CHECK(afterPreFail.shakeTrauma == beforeRollback.shakeTrauma);
+            CHECK(!afterPreFail.clampToBounds && !afterPreFail.pixelSnap && !afterPreFail.followEnabled);
+        }
+
+        // 6c. Post-FixedSimulate rollback (FixedSimulate ALREADY mutated camera, then StagePostUpdate fails!).
+        host.mode = GameplayW10ScriptHost::Mode::MutateCameraForPostUpdateRollback;
+        visFault.failNext = true;
+        CHECK(app.StepFixedTicks(1u).IsErr());
+        drain();
+        {
+            const ScriptCameraSnapshot afterPostFail = QueryScriptCameraSnapshot(app);
+            CHECK(afterPostFail.cameraGeneration == beforeRollback.cameraGeneration);
+            CHECK(afterPostFail.shakeTrauma == beforeRollback.shakeTrauma);
+            CHECK(afterPostFail.shakeOffset.x == beforeRollback.shakeOffset.x);
+            CHECK(afterPostFail.shakeOffset.y == beforeRollback.shakeOffset.y);
+            CHECK(!afterPostFail.clampToBounds);
+            CHECK(!afterPostFail.pixelSnap);
+            CHECK(!afterPostFail.followEnabled);
+            CHECK(afterPostFail.fixedPosition.x == beforeRollback.fixedPosition.x);
+            CHECK(afterPostFail.fixedPosition.y == beforeRollback.fixedPosition.y);
+        }
+        CHECK(app.RolledBackStepCount() == rolledBackBefore + 8u);
+
+        // Verify next clean step works with zero leftover staged camera ops from the rolled-back steps!
+        host.mode = GameplayW10ScriptHost::Mode::Idle;
+        OK(app.StepFixedTicks(1u));
+        drain();
+        {
+            const ScriptCameraSnapshot afterClean = QueryScriptCameraSnapshot(app);
+            CHECK(NearF(afterClean.shakeTrauma, 0.0f));
+            CHECK(!afterClean.clampToBounds && !afterClean.pixelSnap && !afterClean.followEnabled);
+        }
+
+        // --------------------------------------------------------------------
+        // 7. Restart / LoadLevel Clean Reset & ResetWorld Feel Configuration + Shutdown Zero-Leak
+        // --------------------------------------------------------------------
+        // Activate trauma, bounds, pixelSnap, and follow before Restart.
+        host.mode = GameplayW10ScriptHost::Mode::ApplyBoundsAndEdgePos;
+        OK(app.StepFixedTicks(1u));
+        drain();
+        host.mode = GameplayW10ScriptHost::Mode::DisableBoundsAndSetFractionalPixelSnap;
+        OK(app.StepFixedTicks(1u));
+        drain();
+        host.mode = GameplayW10ScriptHost::Mode::TriggerShakeAndTrauma;
+        OK(app.StepFixedTicks(1u));
+        drain();
+        CHECK(QueryScriptCameraSnapshot(app).shakeTrauma > 0.5f);
+        CHECK(QueryScriptCameraSnapshot(app).pixelSnap);
+
+        // Render one frame to exercise live render path with shake + pixelSnap.
+        OK(app.RenderFrame());
+        dev.CompleteAllSubmissions();
+
+        // Restart() without ResetWorld feel config -> MUST wipe trauma, shake, bounds, pixelSnap, follow!
+        host.configureResetCameraFeel = false;
+        OK(app.Restart());
+        {
+            const ScriptCameraSnapshot afterRestart = QueryScriptCameraSnapshot(app);
+            CHECK(afterRestart.valid);
+            CHECK(NearF(afterRestart.shakeTrauma, 0.0f));
+            CHECK(NearF(afterRestart.shakeIntensity, 0.0f));
+            CHECK(NearF(afterRestart.shakeOffset.x, 0.0f) && NearF(afterRestart.shakeOffset.y, 0.0f));
+            CHECK(!afterRestart.clampToBounds);
+            CHECK(!afterRestart.pixelSnap);
+            CHECK(!afterRestart.followEnabled);
+        }
+
+        // LoadLevel with ResetWorld configuring bounds + pixelSnap -> cleanly committed on new world!
+        host.configureResetCameraFeel = true;
+        OK(app.LoadLevel(2u, StringView("stage_02")));
+        {
+            const ScriptCameraSnapshot afterLevel2 = QueryScriptCameraSnapshot(app);
+            CHECK(afterLevel2.valid);
+            CHECK(afterLevel2.clampToBounds);
+            CHECK(afterLevel2.pixelSnap && NearF(afterLevel2.pixelsPerUnit, 8.0f));
+            CHECK(NearF(afterLevel2.shakeTrauma, 0.0f));
+        }
+
+        OK(app.RenderFrame());
+        dev.CompleteAllSubmissions();
+
+        app.Shutdown();
+        CHECK(!app.IsInitialized());
+        CHECK(!QueryScriptCameraSnapshot(app).valid);
+    }
+
+    devRes.Value().Reset();
+    CHECK(heap.ActiveCount() == 0u);
+    CHECK(heap.ActiveBytes() == 0u);
+    return true;
+}
+
+} // namespace
+
+int main() {
+    HeapAllocator heap;
+    if (!RunRuntimeGameplayW10Tests(heap)) {
+        fprintf(stderr, "nova_runtime_gameplay_w10_tests: FAILED\n");
+        return 1;
+    }
+    if (heap.ActiveCount() != 0u || heap.ActiveBytes() != 0u) {
+        fprintf(stderr, "nova_runtime_gameplay_w10_tests: MEMORY LEAK (allocs=%llu bytes=%llu)\n",
+                static_cast<unsigned long long>(heap.ActiveCount()),
+                static_cast<unsigned long long>(heap.ActiveBytes()));
+        return 1;
+    }
+    printf("nova_runtime_gameplay_w10_tests: ALL PASSED (0 leaks)\n");
+    return 0;
+}

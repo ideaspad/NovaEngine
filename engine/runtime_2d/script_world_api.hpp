@@ -1159,12 +1159,125 @@ struct ScriptUiVirtualListRangeFeedback {
 };
 
 // ============================================================================
+// Wave 10: Spatial 2D Gameplay Queries & Camera2D Feel Types
+// (Pure Foundation ABI: zero STL, zero raw SceneWorld/EntityHandle pointers)
+// ============================================================================
+
+enum class ScriptSpatialBoundsMode : uint8_t {
+    Auto = 0u,
+    PositionOnly = 1u,
+    EntityBounds = 2u,
+};
+
+struct ScriptSpatialQueryFilter {
+    // Bitmask checked against MetaComponent::layerMask (default all bits). Zero matches nothing (fail-closed).
+    uint32_t layerMask = 0xFFFFFFFFu;
+    // Optional bitmask checked against MetaComponent::flags: when non-zero, requires (entityFlags & tagMask) != 0.
+    uint32_t tagMask = 0u;
+    // Optional exact MetaComponent::kind filter enabled when filterKind == true.
+    uint32_t requiredKind = 0u;
+    bool filterKind = false;
+    // Optional exact MetaComponent::tag UTF-8 match when non-empty.
+    StringView requiredTag{};
+    // When true, skips entities whose MetaComponent::active is false.
+    bool activeOnly = true;
+    // Optional self/entity exclusion by UUID or ScriptEntityRef (zero/invalid = no exclusion).
+    ScriptEntityUuid excludeUuid{};
+    ScriptEntityRef excludeRef{};
+    // How entity world geometry is evaluated.
+    ScriptSpatialBoundsMode boundsMode = ScriptSpatialBoundsMode::Auto;
+};
+static_assert(std::is_trivially_copyable_v<ScriptSpatialQueryFilter>);
+
+struct ScriptSpatialQueryResult {
+    // Number of refs written into caller's output span (<= outRefs.Size()), sorted in canonical EntityUUID order.
+    uint32_t written = 0u;
+    // Total number of matching entities in the world (may exceed outRefs.Size()).
+    uint32_t totalMatched = 0u;
+    // True iff totalMatched > outRefs.Size().
+    bool truncated = false;
+};
+static_assert(std::is_trivially_copyable_v<ScriptSpatialQueryResult>);
+
+struct ScriptNearestEntityMatch {
+    ScriptEntityRef ref{};
+    ScriptEntityUuid uuid{};
+    Vec2 worldPosition{};
+    float distanceSquared = 0.0f;
+};
+static_assert(std::is_trivially_copyable_v<ScriptNearestEntityMatch>);
+
+enum class ScriptCameraTraumaCurve : uint8_t {
+    Quadratic = 2u, // intensity = trauma^2 (default)
+    Cubic = 3u,     // intensity = trauma^3
+};
+
+struct ScriptCameraShakeConfig {
+    float maxOffsetX = 16.0f;          // >= 0
+    float maxOffsetY = 16.0f;          // >= 0
+    float maxRotationRadians = 0.05f;  // >= 0
+    float traumaDecayPerSecond = 1.5f; // >= 0
+    float frequencyHz = 18.0f;         // > 0
+    bool reducedMotion = false;        // accessibility guardrail: zeroes visual shake when true
+    ScriptCameraTraumaCurve traumaCurve = ScriptCameraTraumaCurve::Quadratic;
+};
+static_assert(std::is_trivially_copyable_v<ScriptCameraShakeConfig>);
+
+struct ScriptCameraFollowDeadzoneConfig {
+    bool enabled = true;               // true activates controller follow in fixed steps; false returns to direct pos
+    float dampingTauSeconds = 0.2f;    // <= 0 -> immediate snap
+    Vec2 deadzoneHalfSize{};           // >= 0
+    float deadzoneSoftness = 0.0f;     // >= 0
+    float lookaheadTime = 0.0f;        // >= 0
+    float maxLookaheadDistance = 0.0f; // >= 0 (0 = unclamped)
+    float lookaheadTauSeconds = 0.15f; // <= 0 -> immediate
+    Vec2 deadzoneOffset{};             // offset of deadzone center relative to camera center
+    bool hasTarget = false;            // when true, updates follow target position/velocity
+    Vec2 targetWorldPos{};
+    Vec2 targetVelocity{};
+    ScriptEntityUuid targetEntityUuid{}; // when valid, tracks live entity world position & velocity each tick
+    bool teleportImmediate = false;      // snaps follow history immediately with zero flight
+};
+static_assert(std::is_trivially_copyable_v<ScriptCameraFollowDeadzoneConfig>);
+
+struct ScriptCameraSnapshot {
+    bool valid = false;
+    uint64_t cameraGeneration = 0u;
+    uint64_t tickIndex = 0u;
+    float interpolationAlpha = 1.0f;
+
+    Vec2 fixedPosition{};
+    float fixedRotation = 0.0f;
+    float fixedZoom = 1.0f;
+
+    Vec2 visualPosition{};
+    float visualRotation = 0.0f;
+    float visualZoom = 1.0f;
+
+    Vec2 shakeOffset{};
+    float shakeRotationRadians = 0.0f;
+    float shakeTrauma = 0.0f;
+    float shakeIntensity = 0.0f;
+
+    bool clampToBounds = false;
+    Rect2 worldBounds{};
+    bool pixelSnap = false;
+    float pixelsPerUnit = 0.0f;
+    bool followEnabled = false;
+    bool reducedMotion = false;
+};
+static_assert(std::is_trivially_copyable_v<ScriptCameraSnapshot>);
+
+// ============================================================================
 // Unified Script World Context (5 Core Primitive Groups)
 // ============================================================================
 
 class IScriptWorldContext {
 public:
     virtual ~IScriptWorldContext() {
+        if (m_gameplayProvider.onContextDestroy != nullptr) {
+            m_gameplayProvider.onContextDestroy(m_gameplayProvider.destroyUserData);
+        }
         if (m_uiFeedbackProvider.onContextDestroy != nullptr) {
             m_uiFeedbackProvider.onContextDestroy(m_uiFeedbackProvider.userData);
         }
@@ -1382,6 +1495,106 @@ public:
                   StringView("virtual list not found"), 54u});
     }
 
+    // ------------------------------------------------------------------------
+    // Wave 10: Spatial 2D Gameplay Queries & Camera2D Gameplay Feel Controls
+    // (Non-virtual: preserves frozen vtable & ABI; zero-STL; fail-closed)
+    // ------------------------------------------------------------------------
+    [[nodiscard]] Result<ScriptSpatialQueryResult> QueryEntitiesInRect(
+        const Rect2& rect, Span<ScriptEntityRef> outRefs,
+        const ScriptSpatialQueryFilter& filter = {}) const noexcept {
+        if (m_gameplayProvider.queryEntitiesInRect == nullptr) {
+            return Result<ScriptSpatialQueryResult>::Failure(
+                Error{ErrorCode::InvalidState, StringView("Runtime2D.Script"),
+                      StringView("spatial query unavailable outside active bound step"), 55u});
+        }
+        return m_gameplayProvider.queryEntitiesInRect(m_gameplayProvider.userData, rect, outRefs, filter);
+    }
+    [[nodiscard]] Result<ScriptSpatialQueryResult> QueryEntitiesInRadius(
+        Vec2 center, float radius, Span<ScriptEntityRef> outRefs,
+        const ScriptSpatialQueryFilter& filter = {}) const noexcept {
+        if (m_gameplayProvider.queryEntitiesInRadius == nullptr) {
+            return Result<ScriptSpatialQueryResult>::Failure(
+                Error{ErrorCode::InvalidState, StringView("Runtime2D.Script"),
+                      StringView("spatial query unavailable outside active bound step"), 55u});
+        }
+        return m_gameplayProvider.queryEntitiesInRadius(m_gameplayProvider.userData, center, radius, outRefs, filter);
+    }
+    [[nodiscard]] Result<Optional<ScriptNearestEntityMatch>> FindNearestEntity(
+        Vec2 origin, const ScriptSpatialQueryFilter& filter = {}) const noexcept {
+        if (m_gameplayProvider.findNearestEntity == nullptr) {
+            return Result<Optional<ScriptNearestEntityMatch>>::Failure(
+                Error{ErrorCode::InvalidState, StringView("Runtime2D.Script"),
+                      StringView("spatial query unavailable outside active bound step"), 55u});
+        }
+        return m_gameplayProvider.findNearestEntity(m_gameplayProvider.userData, origin, false, 0.0f, filter);
+    }
+    [[nodiscard]] Result<Optional<ScriptNearestEntityMatch>> FindNearestEntity(
+        Vec2 origin, float maxRadius, const ScriptSpatialQueryFilter& filter = {}) const noexcept {
+        if (m_gameplayProvider.findNearestEntity == nullptr) {
+            return Result<Optional<ScriptNearestEntityMatch>>::Failure(
+                Error{ErrorCode::InvalidState, StringView("Runtime2D.Script"),
+                      StringView("spatial query unavailable outside active bound step"), 55u});
+        }
+        return m_gameplayProvider.findNearestEntity(m_gameplayProvider.userData, origin, true, maxRadius, filter);
+    }
+
+    [[nodiscard]] Result<void> AddCameraTrauma(float traumaDelta, uint32_t seed = 0u) noexcept {
+        if (m_gameplayProvider.addCameraTrauma == nullptr) {
+            return Result<void>::Failure(
+                Error{ErrorCode::InvalidState, StringView("Runtime2D.Script"),
+                      StringView("camera feel control unavailable outside active bound step"), 56u});
+        }
+        return m_gameplayProvider.addCameraTrauma(m_gameplayProvider.userData, traumaDelta, seed);
+    }
+    [[nodiscard]] Result<void> ConfigureCameraShake(const ScriptCameraShakeConfig& config) noexcept {
+        if (m_gameplayProvider.configureCameraShake == nullptr) {
+            return Result<void>::Failure(
+                Error{ErrorCode::InvalidState, StringView("Runtime2D.Script"),
+                      StringView("camera feel control unavailable outside active bound step"), 56u});
+        }
+        return m_gameplayProvider.configureCameraShake(m_gameplayProvider.userData, config);
+    }
+    [[nodiscard]] Result<void> ConfigureCameraFollowDeadzone(
+        const ScriptCameraFollowDeadzoneConfig& config) noexcept {
+        if (m_gameplayProvider.configureCameraFollowDeadzone == nullptr) {
+            return Result<void>::Failure(
+                Error{ErrorCode::InvalidState, StringView("Runtime2D.Script"),
+                      StringView("camera feel control unavailable outside active bound step"), 56u});
+        }
+        return m_gameplayProvider.configureCameraFollowDeadzone(m_gameplayProvider.userData, config);
+    }
+    [[nodiscard]] Result<void> SetCameraWorldBounds(const Rect2& worldBounds, bool enabled = true) noexcept {
+        if (m_gameplayProvider.setCameraWorldBounds == nullptr) {
+            return Result<void>::Failure(
+                Error{ErrorCode::InvalidState, StringView("Runtime2D.Script"),
+                      StringView("camera feel control unavailable outside active bound step"), 56u});
+        }
+        return m_gameplayProvider.setCameraWorldBounds(m_gameplayProvider.userData, worldBounds, enabled);
+    }
+    [[nodiscard]] Result<void> SetCameraPixelSnap(bool enabled, float pixelsPerUnit = 0.0f) noexcept {
+        if (m_gameplayProvider.setCameraPixelSnap == nullptr) {
+            return Result<void>::Failure(
+                Error{ErrorCode::InvalidState, StringView("Runtime2D.Script"),
+                      StringView("camera feel control unavailable outside active bound step"), 56u});
+        }
+        return m_gameplayProvider.setCameraPixelSnap(m_gameplayProvider.userData, enabled, pixelsPerUnit);
+    }
+    [[nodiscard]] Result<void> ResetCameraShake(uint32_t seed = 1u) noexcept {
+        if (m_gameplayProvider.resetCameraShake == nullptr) {
+            return Result<void>::Failure(
+                Error{ErrorCode::InvalidState, StringView("Runtime2D.Script"),
+                      StringView("camera feel control unavailable outside active bound step"), 56u});
+        }
+        return m_gameplayProvider.resetCameraShake(m_gameplayProvider.userData, seed);
+    }
+    [[nodiscard]] ScriptCameraSnapshot QueryCameraSnapshot() const noexcept {
+        ScriptCameraSnapshot out{};
+        if (m_gameplayProvider.queryCameraSnapshot != nullptr) {
+            m_gameplayProvider.queryCameraSnapshot(m_gameplayProvider.userData, out);
+        }
+        return out;
+    }
+
 protected:
     struct UiFeedbackProvider {
         void* userData = nullptr;
@@ -1392,6 +1605,29 @@ protected:
         bool (*queryVirtualListRange)(void* userData, uint64_t worldKey, bool isResetCandidate, StringView listId,
                                       ScriptUiVirtualListRangeFeedback& outRange) noexcept = nullptr;
         void (*onContextDestroy)(void* userData) noexcept = nullptr;
+    };
+
+    struct GameplayProvider {
+        void* userData = nullptr;
+        void* destroyUserData = nullptr;
+        Result<ScriptSpatialQueryResult> (*queryEntitiesInRect)(
+            void* userData, const Rect2& rect, Span<ScriptEntityRef> outRefs,
+            const ScriptSpatialQueryFilter& filter) noexcept = nullptr;
+        Result<ScriptSpatialQueryResult> (*queryEntitiesInRadius)(
+            void* userData, Vec2 center, float radius, Span<ScriptEntityRef> outRefs,
+            const ScriptSpatialQueryFilter& filter) noexcept = nullptr;
+        Result<Optional<ScriptNearestEntityMatch>> (*findNearestEntity)(
+            void* userData, Vec2 origin, bool hasMaxRadius, float maxRadius,
+            const ScriptSpatialQueryFilter& filter) noexcept = nullptr;
+        Result<void> (*addCameraTrauma)(void* userData, float traumaDelta, uint32_t seed) noexcept = nullptr;
+        Result<void> (*configureCameraShake)(void* userData, const ScriptCameraShakeConfig& config) noexcept = nullptr;
+        Result<void> (*configureCameraFollowDeadzone)(
+            void* userData, const ScriptCameraFollowDeadzoneConfig& config) noexcept = nullptr;
+        Result<void> (*setCameraWorldBounds)(void* userData, const Rect2& worldBounds, bool enabled) noexcept = nullptr;
+        Result<void> (*setCameraPixelSnap)(void* userData, bool enabled, float pixelsPerUnit) noexcept = nullptr;
+        Result<void> (*resetCameraShake)(void* userData, uint32_t seed) noexcept = nullptr;
+        void (*queryCameraSnapshot)(void* userData, ScriptCameraSnapshot& outSnap) noexcept = nullptr;
+        void (*onContextDestroy)(void* destroyUserData) noexcept = nullptr;
     };
 
     void SetUiFeedbackProvider(UiFeedbackProvider provider) noexcept {
@@ -1405,15 +1641,35 @@ protected:
         m_uiFeedbackProvider.queryVirtualListRange = nullptr;
     }
 
+    void SetGameplayProvider(GameplayProvider provider) noexcept {
+        m_gameplayProvider = provider;
+    }
+
+    void ClearGameplayQueries() noexcept {
+        m_gameplayProvider.userData = nullptr;
+        m_gameplayProvider.queryEntitiesInRect = nullptr;
+        m_gameplayProvider.queryEntitiesInRadius = nullptr;
+        m_gameplayProvider.findNearestEntity = nullptr;
+        m_gameplayProvider.addCameraTrauma = nullptr;
+        m_gameplayProvider.configureCameraShake = nullptr;
+        m_gameplayProvider.configureCameraFollowDeadzone = nullptr;
+        m_gameplayProvider.setCameraWorldBounds = nullptr;
+        m_gameplayProvider.setCameraPixelSnap = nullptr;
+        m_gameplayProvider.resetCameraShake = nullptr;
+        m_gameplayProvider.queryCameraSnapshot = nullptr;
+    }
+
 private:
     UiFeedbackProvider m_uiFeedbackProvider{};
+    GameplayProvider m_gameplayProvider{};
 };
 
-// Host-side read-only UI component state feedback queries (zero-STL, zero-RmlUi public boundary).
+// Host-side read-only UI component & Camera2D state feedback queries (zero-STL, zero-RmlUi public boundary).
 class Runtime2DApp;
 
 [[nodiscard]] ScriptUiStateFeedback QueryScriptUiStateFeedback(const Runtime2DApp& app) noexcept;
 [[nodiscard]] Result<ScriptUiVirtualListRangeFeedback> QueryScriptUiVirtualListRange(
     const Runtime2DApp& app, StringView listId) noexcept;
+[[nodiscard]] ScriptCameraSnapshot QueryScriptCameraSnapshot(const Runtime2DApp& app) noexcept;
 
 } // namespace nova::runtime2d

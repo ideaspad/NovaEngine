@@ -1,6 +1,13 @@
 #include "runtime_app_internal.hpp"
 #include "runtime_transform.hpp"
 
+#if !defined(__EMSCRIPTEN__) && (!defined(NOVA_SINGLE_THREADED) || !NOVA_SINGLE_THREADED)
+#include <mutex>
+#define NOVA_RUNTIME2D_GAMEPLAY_LOCK 1
+#else
+#define NOVA_RUNTIME2D_GAMEPLAY_LOCK 0
+#endif
+
 namespace nova::runtime2d {
 
 using namespace internal;
@@ -15,10 +22,701 @@ void QueryRuntimeUiStateFeedbackInternal(const Runtime2DAppImpl* owner, uint64_t
                                                           bool isResetCandidate, StringView listId,
                                                           ScriptUiVirtualListRangeFeedback& outRange) noexcept;
 [[nodiscard]] Runtime2DAppImpl* LookupScriptUiBridgeHostByRenderer(const Renderer2D* rendererKey) noexcept;
+
+void RegisterGameplayCameraHost(Runtime2DAppImpl* owner) noexcept;
+void UnregisterGameplayCameraHost(Runtime2DAppImpl* owner) noexcept;
+void ClearStagedGameplayCameraOps(Runtime2DAppImpl* owner) noexcept;
+[[nodiscard]] bool HasStagedGameplayCameraOps(const Runtime2DAppImpl* owner) noexcept;
+void CaptureGameplayCameraBackup(Runtime2DAppImpl* owner) noexcept;
+void RestoreGameplayCameraBackup(Runtime2DAppImpl* owner) noexcept;
+[[nodiscard]] Result<void> ApplyStagedGameplayCameraStep(Runtime2DAppImpl& owner, WorldMetaState& targetMeta,
+                                                         float dt) noexcept;
+[[nodiscard]] Result<void> ApplyGameplayCameraForWorldTransition(Runtime2DAppImpl& owner,
+                                                                 camera::Camera2DSystem& targetCamera,
+                                                                 WorldMetaState& targetMeta,
+                                                                 const SceneWorld* targetScene,
+                                                                 bool runScriptReset) noexcept;
+void CommitGameplayCameraWorldTransition(Runtime2DAppImpl* owner) noexcept;
+void AbortGameplayCameraWorldTransition(Runtime2DAppImpl* owner) noexcept;
 } // namespace internal
 
 // Host calls read the candidate world and stage operations. Only the fixed step publishes them.
 namespace {
+
+constexpr size_t kMaxGameplayCameraHosts = 64u;
+constexpr uint32_t kMaxStagedCameraFeelOps = 64u;
+constexpr size_t kStackSpatialHandleCapacity = 512u;
+
+enum class StagedCameraFeelOpKind : uint8_t {
+    AddTrauma = 0u,
+    ConfigureShake = 1u,
+    ConfigureFollowDeadzone = 2u,
+    SetWorldBounds = 3u,
+    SetPixelSnap = 4u,
+    ResetShake = 5u,
+};
+
+struct StagedCameraFeelOp {
+    StagedCameraFeelOpKind kind = StagedCameraFeelOpKind::AddTrauma;
+    bool flag = false;
+    bool hasTarget = false;
+    bool teleportImmediate = false;
+    uint32_t seed = 0u;
+    float traumaDelta = 0.0f;
+    float pixelsPerUnit = 0.0f;
+    Rect2 worldBounds{};
+    camera::Shake2DConfig shakeConfig{};
+    camera::Follow2DConfig followConfig{};
+    Vec2 targetWorldPos{};
+    Vec2 targetVelocity{};
+    ScriptEntityUuid targetEntityUuid{};
+};
+
+struct GameplayCameraFeelState {
+    bool boundsEnabled = false;
+    Rect2 worldBounds{};
+    bool pixelSnapEnabled = false;
+    float pixelsPerUnit = 0.0f;
+    bool followEnabled = false;
+    camera::Follow2DConfig followConfig{};
+    bool hasFollowTargetPos = false;
+    Vec2 followTargetPos{};
+    Vec2 followTargetVel{};
+    ScriptEntityUuid followTargetUuid{};
+    camera::Shake2DConfig shakeConfig{};
+};
+
+struct GameplayCameraSlot {
+    Runtime2DAppImpl* owner = nullptr;
+    const Renderer2D* rendererKey = nullptr;
+    ScriptWorldContextAdapter* boundAdapter = nullptr;
+    const SceneWorld* boundScene = nullptr;
+    ScriptCallPhase boundPhase = ScriptCallPhase::FixedStep;
+    bool boundPausedUi = false;
+
+    GameplayCameraFeelState committed{};
+    GameplayCameraFeelState backup{};
+    bool hasBackup = false;
+    GameplayCameraFeelState transitionCandidate{};
+    bool hasTransitionCandidate = false;
+
+    FixedArray<StagedCameraFeelOp, kMaxStagedCameraFeelOps> stagedOps{};
+    uint32_t stagedCount = 0u;
+    bool hasStepCameraRequest = false;
+    ScriptCameraRequest stepCameraReq{};
+
+    void ResetAll() noexcept {
+        owner = nullptr;
+        rendererKey = nullptr;
+        boundAdapter = nullptr;
+        boundScene = nullptr;
+        boundPhase = ScriptCallPhase::FixedStep;
+        boundPausedUi = false;
+        committed = GameplayCameraFeelState{};
+        backup = GameplayCameraFeelState{};
+        hasBackup = false;
+        transitionCandidate = GameplayCameraFeelState{};
+        hasTransitionCandidate = false;
+        stagedCount = 0u;
+        hasStepCameraRequest = false;
+        stepCameraReq = ScriptCameraRequest{};
+    }
+};
+
+GameplayCameraSlot g_gameplayCameraSlots[kMaxGameplayCameraHosts]{};
+#if NOVA_RUNTIME2D_GAMEPLAY_LOCK
+std::mutex g_gameplayCameraMutex;
+#endif
+
+[[nodiscard]] GameplayCameraSlot* FindGameplaySlot(const Runtime2DAppImpl* owner) noexcept {
+    if (owner == nullptr) {
+        return nullptr;
+    }
+#if NOVA_RUNTIME2D_GAMEPLAY_LOCK
+    std::lock_guard<std::mutex> guard(g_gameplayCameraMutex);
+#endif
+    for (size_t i = 0u; i < kMaxGameplayCameraHosts; ++i) {
+        if (g_gameplayCameraSlots[i].owner == owner) {
+            return &g_gameplayCameraSlots[i];
+        }
+    }
+    return nullptr;
+}
+
+[[nodiscard]] GameplayCameraSlot* FindGameplaySlotByRenderer(const Renderer2D* rendererKey) noexcept {
+    if (rendererKey == nullptr) {
+        return nullptr;
+    }
+#if NOVA_RUNTIME2D_GAMEPLAY_LOCK
+    std::lock_guard<std::mutex> guard(g_gameplayCameraMutex);
+#endif
+    for (size_t i = 0u; i < kMaxGameplayCameraHosts; ++i) {
+        if (g_gameplayCameraSlots[i].owner != nullptr && g_gameplayCameraSlots[i].rendererKey == rendererKey) {
+            return &g_gameplayCameraSlots[i];
+        }
+    }
+    return nullptr;
+}
+
+[[nodiscard]] GameplayCameraSlot* EnsureGameplaySlot(Runtime2DAppImpl* owner) noexcept {
+    if (owner == nullptr) {
+        return nullptr;
+    }
+#if NOVA_RUNTIME2D_GAMEPLAY_LOCK
+    std::lock_guard<std::mutex> guard(g_gameplayCameraMutex);
+#endif
+    GameplayCameraSlot* freeSlot = nullptr;
+    for (size_t i = 0u; i < kMaxGameplayCameraHosts; ++i) {
+        if (g_gameplayCameraSlots[i].owner == owner) {
+            g_gameplayCameraSlots[i].rendererKey = &owner->renderer;
+            return &g_gameplayCameraSlots[i];
+        }
+        if (g_gameplayCameraSlots[i].owner == nullptr && freeSlot == nullptr) {
+            freeSlot = &g_gameplayCameraSlots[i];
+        }
+    }
+    if (freeSlot != nullptr) {
+        freeSlot->ResetAll();
+        freeSlot->owner = owner;
+        freeSlot->rendererKey = &owner->renderer;
+    }
+    return freeSlot;
+}
+
+void DestroyGameplayOwnerCallback(void* userData) noexcept {
+    UnregisterGameplayCameraHost(static_cast<Runtime2DAppImpl*>(userData));
+}
+
+struct SpatialBridgePredicateCtx {
+    bool filterKind = false;
+    uint32_t requiredKind = 0u;
+    StringView requiredTag{};
+    EntityHandle extraExclude{};
+};
+
+[[nodiscard]] bool SpatialBridgePredicate(const SceneWorld& world, EntityHandle h, void* raw) noexcept {
+    const auto* ctx = static_cast<const SpatialBridgePredicateCtx*>(raw);
+    if (ctx == nullptr) {
+        return true;
+    }
+    if (ctx->extraExclude.IsValid() && h == ctx->extraExclude) {
+        return false;
+    }
+    const MetaComponent* meta = world.GetMeta(h);
+    if (ctx->filterKind && (meta == nullptr || meta->kind != ctx->requiredKind)) {
+        return false;
+    }
+    if (!ctx->requiredTag.IsEmpty()) {
+        if (meta == nullptr || !meta->tag.IsValid() || !(meta->tag.View() == ctx->requiredTag)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] Result<void> TranslateSpatialFilter(const SceneWorld& scene, const ScriptSpatialQueryFilter& inFilter,
+                                                  SpatialQueryFilter& outFilter,
+                                                  SpatialBridgePredicateCtx& outPredCtx) noexcept {
+    const uint8_t modeRaw = static_cast<uint8_t>(inFilter.boundsMode);
+    if (modeRaw > static_cast<uint8_t>(ScriptSpatialBoundsMode::EntityBounds)) {
+        return MakeRuntimeError(ErrorCode::InvalidArgument, "invalid spatial boundsMode", 55u);
+    }
+    if (!inFilter.requiredTag.IsEmpty() && inFilter.requiredTag.Data() == nullptr) {
+        return MakeRuntimeError(ErrorCode::InvalidArgument, "invalid spatial requiredTag view", 55u);
+    }
+
+    outFilter = SpatialQueryFilter{};
+    outFilter.layerMask = inFilter.layerMask;
+    outFilter.tagMask = inFilter.tagMask;
+    outFilter.activeOnly = inFilter.activeOnly;
+    outFilter.boundsMode = static_cast<SpatialBoundsMode>(modeRaw);
+
+    outPredCtx = SpatialBridgePredicateCtx{};
+    outPredCtx.filterKind = inFilter.filterKind;
+    outPredCtx.requiredKind = inFilter.requiredKind;
+    outPredCtx.requiredTag = inFilter.requiredTag;
+
+    EntityHandle excludePrimary{};
+    EntityHandle excludeSecondary{};
+    if (inFilter.excludeRef.IsValid()) {
+        if (inFilter.excludeRef.worldKey != scene.Key()) {
+            return MakeRuntimeError(ErrorCode::StaleLease, "spatial filter excludeRef worldKey mismatch", 55u);
+        }
+        EntityHandle h{};
+        h.raw = inFilter.excludeRef.handleRaw;
+        excludePrimary = h;
+    }
+    if (inFilter.excludeUuid.IsValid()) {
+        const EntityHandle resolved = scene.Resolve(EntityUUID{inFilter.excludeUuid.high, inFilter.excludeUuid.low});
+        if (resolved.IsValid()) {
+            if (!excludePrimary.IsValid()) {
+                excludePrimary = resolved;
+            } else if (!(resolved == excludePrimary)) {
+                excludeSecondary = resolved;
+            }
+        }
+    }
+    outFilter.exclude = excludePrimary;
+    outPredCtx.extraExclude = excludeSecondary;
+
+    if (outPredCtx.filterKind || !outPredCtx.requiredTag.IsEmpty() || outPredCtx.extraExclude.IsValid()) {
+        outFilter.predicate = &SpatialBridgePredicate;
+        outFilter.predicateUserData = &outPredCtx;
+    }
+    return Result<void>::Success();
+}
+
+[[nodiscard]] Result<ScriptSpatialQueryResult> QueryEntitiesInRectBridgeCallback(
+    void* userData, const Rect2& rect, Span<ScriptEntityRef> outRefs,
+    const ScriptSpatialQueryFilter& filter) noexcept {
+    auto* owner = static_cast<Runtime2DAppImpl*>(userData);
+    GameplayCameraSlot* slot = FindGameplaySlot(owner);
+    if (slot == nullptr || slot->boundAdapter == nullptr || !slot->boundAdapter->IsBound() ||
+        slot->boundScene == nullptr) {
+        return Result<ScriptSpatialQueryResult>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidState, "spatial query used outside active bound step", 55u));
+    }
+    if (outRefs.Size() > 0u && outRefs.Data() == nullptr) {
+        return Result<ScriptSpatialQueryResult>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidArgument, "null outRefs span with non-zero size", 55u));
+    }
+    if (!rect.IsFinite() || !rect.End().IsFinite() || rect.size.x < 0.0f || rect.size.y < 0.0f) {
+        return Result<ScriptSpatialQueryResult>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidArgument, "invalid spatial query rect", 55u));
+    }
+
+    const SceneWorld& scene = *slot->boundScene;
+    SpatialQueryFilter sceneFilter{};
+    SpatialBridgePredicateCtx predCtx{};
+    const Result<void> translated = TranslateSpatialFilter(scene, filter, sceneFilter, predCtx);
+    if (translated.IsErr()) {
+        return Result<ScriptSpatialQueryResult>::Failure(translated.GetError());
+    }
+
+    const size_t wanted = outRefs.Size();
+    const size_t alive = static_cast<size_t>(scene.Entities().AliveCount());
+    const size_t need = wanted < alive ? wanted : alive;
+
+    EntityHandle stackHandles[kStackSpatialHandleCapacity]{};
+    Array<EntityHandle> heapHandles(owner->allocator);
+    Span<EntityHandle> handleSpan{};
+    if (need > 0u) {
+        if (need <= kStackSpatialHandleCapacity) {
+            handleSpan = Span<EntityHandle>(stackHandles, need);
+        } else {
+            if (!heapHandles.Reserve(need)) {
+                return Result<ScriptSpatialQueryResult>::Failure(
+                    MakeRuntimeError(ErrorCode::OutOfMemory, "spatial query scratch alloc failed", 55u));
+            }
+            for (size_t i = 0u; i < need; ++i) {
+                (void)heapHandles.TryPushBack(EntityHandle{});
+            }
+            handleSpan = heapHandles.AsSpan();
+        }
+    }
+
+    const Result<SpatialQueryResult> res = scene.QueryEntitiesInRect(rect, handleSpan, sceneFilter);
+    if (res.IsErr()) {
+        return Result<ScriptSpatialQueryResult>::Failure(res.GetError());
+    }
+    const SpatialQueryResult& sr = res.Value();
+    const uint64_t worldKey = scene.Key();
+    for (uint32_t i = 0u; i < sr.written; ++i) {
+        outRefs[i] = ScriptEntityRef{worldKey, handleSpan[i].raw};
+    }
+    return Result<ScriptSpatialQueryResult>::Success(
+        ScriptSpatialQueryResult{sr.written, sr.totalMatched, sr.totalMatched > wanted});
+}
+
+[[nodiscard]] Result<ScriptSpatialQueryResult> QueryEntitiesInRadiusBridgeCallback(
+    void* userData, Vec2 center, float radius, Span<ScriptEntityRef> outRefs,
+    const ScriptSpatialQueryFilter& filter) noexcept {
+    auto* owner = static_cast<Runtime2DAppImpl*>(userData);
+    GameplayCameraSlot* slot = FindGameplaySlot(owner);
+    if (slot == nullptr || slot->boundAdapter == nullptr || !slot->boundAdapter->IsBound() ||
+        slot->boundScene == nullptr) {
+        return Result<ScriptSpatialQueryResult>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidState, "spatial query used outside active bound step", 55u));
+    }
+    if (outRefs.Size() > 0u && outRefs.Data() == nullptr) {
+        return Result<ScriptSpatialQueryResult>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidArgument, "null outRefs span with non-zero size", 55u));
+    }
+    if (!center.IsFinite() || !isfinite(radius) || radius < 0.0f) {
+        return Result<ScriptSpatialQueryResult>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidArgument, "invalid spatial query center or radius", 55u));
+    }
+
+    const SceneWorld& scene = *slot->boundScene;
+    SpatialQueryFilter sceneFilter{};
+    SpatialBridgePredicateCtx predCtx{};
+    const Result<void> translated = TranslateSpatialFilter(scene, filter, sceneFilter, predCtx);
+    if (translated.IsErr()) {
+        return Result<ScriptSpatialQueryResult>::Failure(translated.GetError());
+    }
+
+    const size_t wanted = outRefs.Size();
+    const size_t alive = static_cast<size_t>(scene.Entities().AliveCount());
+    const size_t need = wanted < alive ? wanted : alive;
+
+    EntityHandle stackHandles[kStackSpatialHandleCapacity]{};
+    Array<EntityHandle> heapHandles(owner->allocator);
+    Span<EntityHandle> handleSpan{};
+    if (need > 0u) {
+        if (need <= kStackSpatialHandleCapacity) {
+            handleSpan = Span<EntityHandle>(stackHandles, need);
+        } else {
+            if (!heapHandles.Reserve(need)) {
+                return Result<ScriptSpatialQueryResult>::Failure(
+                    MakeRuntimeError(ErrorCode::OutOfMemory, "spatial query scratch alloc failed", 55u));
+            }
+            for (size_t i = 0u; i < need; ++i) {
+                (void)heapHandles.TryPushBack(EntityHandle{});
+            }
+            handleSpan = heapHandles.AsSpan();
+        }
+    }
+
+    const Result<SpatialQueryResult> res = scene.QueryEntitiesInRadius(center, radius, handleSpan, sceneFilter);
+    if (res.IsErr()) {
+        return Result<ScriptSpatialQueryResult>::Failure(res.GetError());
+    }
+    const SpatialQueryResult& sr = res.Value();
+    const uint64_t worldKey = scene.Key();
+    for (uint32_t i = 0u; i < sr.written; ++i) {
+        outRefs[i] = ScriptEntityRef{worldKey, handleSpan[i].raw};
+    }
+    return Result<ScriptSpatialQueryResult>::Success(
+        ScriptSpatialQueryResult{sr.written, sr.totalMatched, sr.totalMatched > wanted});
+}
+
+[[nodiscard]] Result<Optional<ScriptNearestEntityMatch>> FindNearestEntityBridgeCallback(
+    void* userData, Vec2 origin, bool hasMaxRadius, float maxRadius,
+    const ScriptSpatialQueryFilter& filter) noexcept {
+    auto* owner = static_cast<Runtime2DAppImpl*>(userData);
+    GameplayCameraSlot* slot = FindGameplaySlot(owner);
+    if (slot == nullptr || slot->boundAdapter == nullptr || !slot->boundAdapter->IsBound() ||
+        slot->boundScene == nullptr) {
+        return Result<Optional<ScriptNearestEntityMatch>>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidState, "spatial query used outside active bound step", 55u));
+    }
+    if (!origin.IsFinite() || (hasMaxRadius && (!isfinite(maxRadius) || maxRadius < 0.0f))) {
+        return Result<Optional<ScriptNearestEntityMatch>>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidArgument, "invalid nearest-entity query origin or maxRadius", 55u));
+    }
+
+    const SceneWorld& scene = *slot->boundScene;
+    SpatialQueryFilter sceneFilter{};
+    SpatialBridgePredicateCtx predCtx{};
+    const Result<void> translated = TranslateSpatialFilter(scene, filter, sceneFilter, predCtx);
+    if (translated.IsErr()) {
+        return Result<Optional<ScriptNearestEntityMatch>>::Failure(translated.GetError());
+    }
+
+    const Result<Optional<NearestEntityMatch>> res =
+        hasMaxRadius ? scene.FindNearestEntity(origin, maxRadius, sceneFilter)
+                     : scene.FindNearestEntity(origin, sceneFilter);
+    if (res.IsErr()) {
+        return Result<Optional<ScriptNearestEntityMatch>>::Failure(res.GetError());
+    }
+    if (!res.Value().HasValue()) {
+        return Result<Optional<ScriptNearestEntityMatch>>::Success(Optional<ScriptNearestEntityMatch>{});
+    }
+    const NearestEntityMatch& m = res.Value().Value();
+    ScriptNearestEntityMatch out{};
+    out.ref = ScriptEntityRef{scene.Key(), m.handle.raw};
+    out.uuid = ScriptEntityUuid{m.id.high, m.id.low};
+    out.worldPosition = m.worldPosition;
+    out.distanceSquared = m.distanceSquared;
+    return Result<Optional<ScriptNearestEntityMatch>>::Success(Optional<ScriptNearestEntityMatch>(out));
+}
+
+[[nodiscard]] Result<void> PushStagedCameraFeelOp(Runtime2DAppImpl* owner, const StagedCameraFeelOp& op) noexcept {
+    GameplayCameraSlot* slot = FindGameplaySlot(owner);
+    if (slot == nullptr || slot->boundAdapter == nullptr || !slot->boundAdapter->IsBound()) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidState, "camera feel control used outside active bound step", 56u));
+    }
+    if (slot->boundPausedUi) {
+        const Error err = MakeRuntimeError(ErrorCode::InvalidState, "paused UI cannot submit gameplay operations", 23u);
+        slot->boundAdapter->LatchScriptFault(err);
+        return Result<void>::Failure(err);
+    }
+    if (slot->stagedCount >= kMaxStagedCameraFeelOps) {
+        const Error err = MakeRuntimeError(ErrorCode::OutOfCapacity, "staged camera feel op queue full", 56u);
+        slot->boundAdapter->LatchScriptFault(err);
+        return Result<void>::Failure(err);
+    }
+    slot->stagedOps[slot->stagedCount++] = op;
+    return Result<void>::Success();
+}
+
+[[nodiscard]] Result<void> FailCameraFeelOp(Runtime2DAppImpl* owner, Error err) noexcept {
+    if (GameplayCameraSlot* slot = FindGameplaySlot(owner);
+        slot != nullptr && slot->boundAdapter != nullptr && slot->boundAdapter->IsBound()) {
+        slot->boundAdapter->LatchScriptFault(err);
+    }
+    return Result<void>::Failure(err);
+}
+
+[[nodiscard]] Result<void> AddCameraTraumaBridgeCallback(void* userData, float traumaDelta, uint32_t seed) noexcept {
+    auto* owner = static_cast<Runtime2DAppImpl*>(userData);
+    if (!isfinite(traumaDelta) || traumaDelta < 0.0f) {
+        return FailCameraFeelOp(
+            owner, MakeRuntimeError(ErrorCode::InvalidArgument, "camera traumaDelta must be finite and >= 0", 56u));
+    }
+    StagedCameraFeelOp op{};
+    op.kind = StagedCameraFeelOpKind::AddTrauma;
+    op.traumaDelta = traumaDelta;
+    op.seed = seed;
+    return PushStagedCameraFeelOp(owner, op);
+}
+
+[[nodiscard]] Result<void> ConfigureCameraShakeBridgeCallback(void* userData,
+                                                              const ScriptCameraShakeConfig& config) noexcept {
+    auto* owner = static_cast<Runtime2DAppImpl*>(userData);
+    camera::Shake2DConfig nativeCfg{};
+    nativeCfg.maxOffsetX = config.maxOffsetX;
+    nativeCfg.maxOffsetY = config.maxOffsetY;
+    nativeCfg.maxRotationRadians = config.maxRotationRadians;
+    nativeCfg.traumaDecayPerSecond = config.traumaDecayPerSecond;
+    nativeCfg.frequencyHz = config.frequencyHz;
+    nativeCfg.reducedMotion = config.reducedMotion;
+    nativeCfg.traumaCurve = static_cast<camera::TraumaCurve>(static_cast<uint8_t>(config.traumaCurve));
+    const Result<void> valid = camera::ValidateShake2DConfig(nativeCfg);
+    if (valid.IsErr()) {
+        return FailCameraFeelOp(owner, valid.GetError());
+    }
+    StagedCameraFeelOp op{};
+    op.kind = StagedCameraFeelOpKind::ConfigureShake;
+    op.shakeConfig = nativeCfg;
+    return PushStagedCameraFeelOp(owner, op);
+}
+
+[[nodiscard]] Result<void> ConfigureCameraFollowDeadzoneBridgeCallback(
+    void* userData, const ScriptCameraFollowDeadzoneConfig& config) noexcept {
+    auto* owner = static_cast<Runtime2DAppImpl*>(userData);
+    camera::Follow2DConfig nativeCfg{};
+    nativeCfg.dampingTauSeconds = config.dampingTauSeconds;
+    nativeCfg.deadzoneHalfSize = config.deadzoneHalfSize;
+    nativeCfg.deadzoneSoftness = config.deadzoneSoftness;
+    nativeCfg.lookaheadTime = config.lookaheadTime;
+    nativeCfg.maxLookaheadDistance = config.maxLookaheadDistance;
+    nativeCfg.lookaheadTauSeconds = config.lookaheadTauSeconds;
+    nativeCfg.deadzoneOffset = config.deadzoneOffset;
+    const Result<void> valid = camera::ValidateFollow2DConfig(nativeCfg);
+    if (valid.IsErr()) {
+        return FailCameraFeelOp(owner, valid.GetError());
+    }
+    if (!config.targetWorldPos.IsFinite() || !config.targetVelocity.IsFinite()) {
+        return FailCameraFeelOp(
+            owner, MakeRuntimeError(ErrorCode::InvalidArgument, "follow target position/velocity must be finite", 56u));
+    }
+    StagedCameraFeelOp op{};
+    op.kind = StagedCameraFeelOpKind::ConfigureFollowDeadzone;
+    op.flag = config.enabled;
+    op.followConfig = nativeCfg;
+    op.hasTarget = config.hasTarget;
+    op.targetWorldPos = config.targetWorldPos;
+    op.targetVelocity = config.targetVelocity;
+    op.targetEntityUuid = config.targetEntityUuid;
+    op.teleportImmediate = config.teleportImmediate;
+    return PushStagedCameraFeelOp(owner, op);
+}
+
+[[nodiscard]] Result<void> SetCameraWorldBoundsBridgeCallback(void* userData, const Rect2& worldBounds,
+                                                              bool enabled) noexcept {
+    auto* owner = static_cast<Runtime2DAppImpl*>(userData);
+    if (!worldBounds.IsFinite() || !worldBounds.End().IsFinite() || worldBounds.size.x < 0.0f ||
+        worldBounds.size.y < 0.0f) {
+        return FailCameraFeelOp(
+            owner,
+            MakeRuntimeError(ErrorCode::InvalidArgument, "camera worldBounds must be finite with non-negative size",
+                             56u));
+    }
+    StagedCameraFeelOp op{};
+    op.kind = StagedCameraFeelOpKind::SetWorldBounds;
+    op.flag = enabled;
+    op.worldBounds = worldBounds;
+    return PushStagedCameraFeelOp(owner, op);
+}
+
+[[nodiscard]] Result<void> SetCameraPixelSnapBridgeCallback(void* userData, bool enabled,
+                                                            float pixelsPerUnit) noexcept {
+    auto* owner = static_cast<Runtime2DAppImpl*>(userData);
+    if (!isfinite(pixelsPerUnit) || pixelsPerUnit < 0.0f) {
+        return FailCameraFeelOp(
+            owner,
+            MakeRuntimeError(ErrorCode::InvalidArgument, "camera pixelsPerUnit must be finite and >= 0", 56u));
+    }
+    StagedCameraFeelOp op{};
+    op.kind = StagedCameraFeelOpKind::SetPixelSnap;
+    op.flag = enabled;
+    op.pixelsPerUnit = pixelsPerUnit;
+    return PushStagedCameraFeelOp(owner, op);
+}
+
+[[nodiscard]] Result<void> ResetCameraShakeBridgeCallback(void* userData, uint32_t seed) noexcept {
+    auto* owner = static_cast<Runtime2DAppImpl*>(userData);
+    StagedCameraFeelOp op{};
+    op.kind = StagedCameraFeelOpKind::ResetShake;
+    op.seed = seed;
+    return PushStagedCameraFeelOp(owner, op);
+}
+
+void FillScriptCameraSnapshot(const Runtime2DAppImpl* owner, const GameplayCameraSlot* slot,
+                              ScriptCameraSnapshot& outSnap) noexcept {
+    outSnap = ScriptCameraSnapshot{};
+    if (owner == nullptr) {
+        return;
+    }
+    const camera::Camera2DSnapshot* snap = owner->camera.TryPeekPublishedSnapshot(kPrimaryViewportId);
+    if (snap == nullptr) {
+        return;
+    }
+    outSnap.valid = snap->valid;
+    outSnap.cameraGeneration = snap->cameraGeneration;
+    outSnap.tickIndex = snap->tickIndex;
+    outSnap.interpolationAlpha = snap->interpolationAlpha;
+    outSnap.fixedPosition = snap->fixedState.position;
+    outSnap.fixedRotation = snap->fixedState.rotation;
+    outSnap.fixedZoom = snap->fixedState.zoom;
+    outSnap.visualPosition = snap->visualState.position;
+    outSnap.visualRotation = snap->visualState.rotation;
+    outSnap.visualZoom = snap->visualState.zoom;
+    outSnap.shakeOffset = snap->shake.offset;
+    outSnap.shakeRotationRadians = snap->shake.rotationRadians;
+    outSnap.shakeTrauma = snap->shake.trauma;
+    outSnap.shakeIntensity = snap->shake.intensity;
+    outSnap.clampToBounds = snap->fixedState.clampToBounds;
+    outSnap.worldBounds = snap->fixedState.worldBounds;
+    outSnap.pixelSnap = snap->fixedState.pixelSnap;
+    outSnap.pixelsPerUnit = snap->fixedState.pixelsPerUnit;
+    if (slot != nullptr) {
+        outSnap.followEnabled = slot->committed.followEnabled;
+        outSnap.reducedMotion = slot->committed.shakeConfig.reducedMotion;
+    }
+}
+
+void QueryCameraSnapshotBridgeCallback(void* userData, ScriptCameraSnapshot& outSnap) noexcept {
+    auto* owner = static_cast<Runtime2DAppImpl*>(userData);
+    GameplayCameraSlot* slot = FindGameplaySlot(owner);
+    if (slot == nullptr || slot->boundAdapter == nullptr || !slot->boundAdapter->IsBound() ||
+        slot->boundPhase == ScriptCallPhase::ResetCandidate) {
+        outSnap = ScriptCameraSnapshot{};
+        return;
+    }
+    FillScriptCameraSnapshot(owner, slot, outSnap);
+}
+
+[[nodiscard]] bool TrySampleEntityFollowTarget(const SceneWorld* scene, ScriptEntityUuid uuid, Vec2& outPos,
+                                               Vec2& outVel) noexcept {
+    if (scene == nullptr || !uuid.IsValid()) {
+        return false;
+    }
+    const EntityHandle h = scene->Resolve(EntityUUID{uuid.high, uuid.low});
+    if (!h.IsValid() || !scene->Entities().IsAlive(h)) {
+        return false;
+    }
+    const auto* node = scene->Tree().Get(h);
+    if (node == nullptr) {
+        return false;
+    }
+    outPos = Vec2(node->worldMatrix.m02, node->worldMatrix.m12);
+    outVel = Vec2{};
+    if (const EntityPropsComponent* ep = scene->GetEntityProps(h)) {
+        outVel = ep->velocity;
+    }
+    return outPos.IsFinite() && outVel.IsFinite();
+}
+
+[[nodiscard]] Result<void> ReplayStagedCameraFeelOps(camera::Camera2DSystem& targetCamera, WorldMetaState& targetMeta,
+                                                     const SceneWorld* scene, GameplayCameraFeelState& state,
+                                                     const StagedCameraFeelOp* ops, uint32_t count) noexcept {
+    for (uint32_t i = 0u; i < count; ++i) {
+        const StagedCameraFeelOp& op = ops[i];
+        Result<void> r = Result<void>::Success();
+        switch (op.kind) {
+            case StagedCameraFeelOpKind::AddTrauma:
+                r = targetCamera.AddTrauma(kPrimaryViewportId, op.traumaDelta, op.seed);
+                break;
+            case StagedCameraFeelOpKind::ConfigureShake:
+                r = targetCamera.SetShakeConfig(kPrimaryViewportId, op.shakeConfig);
+                if (r.IsOk()) {
+                    state.shakeConfig = op.shakeConfig;
+                }
+                break;
+            case StagedCameraFeelOpKind::ResetShake:
+                r = targetCamera.ResetShake(kPrimaryViewportId, op.seed);
+                break;
+            case StagedCameraFeelOpKind::SetWorldBounds:
+                r = targetCamera.SetWorldBounds(kPrimaryViewportId, op.worldBounds, op.flag);
+                if (r.IsOk()) {
+                    state.boundsEnabled = op.flag;
+                    state.worldBounds = op.worldBounds;
+                }
+                break;
+            case StagedCameraFeelOpKind::SetPixelSnap:
+                r = targetCamera.SetPixelSnap(kPrimaryViewportId, op.flag, op.pixelsPerUnit);
+                if (r.IsOk()) {
+                    state.pixelSnapEnabled = op.flag;
+                    state.pixelsPerUnit = op.pixelsPerUnit;
+                }
+                break;
+            case StagedCameraFeelOpKind::ConfigureFollowDeadzone: {
+                const bool wasEnabled = state.followEnabled;
+                r = targetCamera.SetFollowConfig(kPrimaryViewportId, op.followConfig);
+                if (r.IsErr()) {
+                    return r;
+                }
+                state.followEnabled = op.flag;
+                state.followConfig = op.followConfig;
+                state.followTargetUuid = op.targetEntityUuid;
+                if (op.hasTarget) {
+                    state.hasFollowTargetPos = true;
+                    state.followTargetPos = op.targetWorldPos;
+                    state.followTargetVel = op.targetVelocity;
+                }
+                if (op.targetEntityUuid.IsValid()) {
+                    Vec2 ePos{};
+                    Vec2 eVel{};
+                    if (TrySampleEntityFollowTarget(scene, op.targetEntityUuid, ePos, eVel)) {
+                        state.hasFollowTargetPos = true;
+                        state.followTargetPos = ePos;
+                        state.followTargetVel = eVel;
+                    }
+                }
+                if (state.followEnabled) {
+                    if (op.teleportImmediate) {
+                        Vec2 tpPos(targetMeta.cameraX, targetMeta.cameraY);
+                        if (op.targetEntityUuid.IsValid()) {
+                            Vec2 ePos{};
+                            Vec2 eVel{};
+                            if (TrySampleEntityFollowTarget(scene, op.targetEntityUuid, ePos, eVel)) {
+                                tpPos = ePos;
+                            }
+                        } else if (op.hasTarget) {
+                            tpPos = op.targetWorldPos;
+                        }
+                        r = targetCamera.TeleportCamera(kPrimaryViewportId, tpPos);
+                        if (r.IsOk()) {
+                            targetMeta.cameraX = tpPos.x;
+                            targetMeta.cameraY = tpPos.y;
+                        }
+                    } else if (!wasEnabled) {
+                        r = targetCamera.TeleportCamera(kPrimaryViewportId,
+                                                        Vec2(targetMeta.cameraX, targetMeta.cameraY));
+                    }
+                }
+                break;
+            }
+        }
+        if (r.IsErr()) {
+            return r;
+        }
+    }
+    return Result<void>::Success();
+}
 
 void QueryUiStateBridgeCallback(void* userData, uint64_t worldKey, bool isResetCandidate,
                                 ScriptUiStateFeedback& outState) noexcept {
@@ -149,8 +847,35 @@ void ScriptWorldContextAdapter::Bind(Runtime2DAppImpl* owner, SceneWorld* target
         const uint64_t feedbackWorldKey = targetScene != nullptr ? targetScene->Key() : m_owner->activeWorldKey;
         SetUiFeedbackProvider(UiFeedbackProvider{m_owner, feedbackWorldKey, isReset, &QueryUiStateBridgeCallback,
                                                  &QueryUiVirtualListBridgeCallback, &DestroyUiBridgeOwnerCallback});
+        if (GameplayCameraSlot* gslot = EnsureGameplaySlot(m_owner)) {
+            gslot->boundAdapter = this;
+            gslot->boundScene = m_scene;
+            gslot->boundPhase = phase;
+            gslot->boundPausedUi = pausedUi;
+            gslot->stagedCount = 0u;
+            gslot->hasStepCameraRequest = false;
+            gslot->stepCameraReq = ScriptCameraRequest{};
+            SetGameplayProvider(GameplayProvider{
+                m_owner,
+                m_owner,
+                &QueryEntitiesInRectBridgeCallback,
+                &QueryEntitiesInRadiusBridgeCallback,
+                &FindNearestEntityBridgeCallback,
+                &AddCameraTraumaBridgeCallback,
+                &ConfigureCameraShakeBridgeCallback,
+                &ConfigureCameraFollowDeadzoneBridgeCallback,
+                &SetCameraWorldBoundsBridgeCallback,
+                &SetCameraPixelSnapBridgeCallback,
+                &ResetCameraShakeBridgeCallback,
+                &QueryCameraSnapshotBridgeCallback,
+                &DestroyGameplayOwnerCallback,
+            });
+        } else {
+            ClearGameplayQueries();
+        }
     } else {
         ClearUiFeedbackQueries();
+        ClearGameplayQueries();
     }
 
     if (m_owner != nullptr && phase == ScriptCallPhase::FixedStep) {
@@ -166,7 +891,13 @@ void ScriptWorldContextAdapter::Bind(Runtime2DAppImpl* owner, SceneWorld* target
 }
 
 void ScriptWorldContextAdapter::Unbind() noexcept {
+    if (GameplayCameraSlot* gslot = FindGameplaySlot(m_owner)) {
+        gslot->boundAdapter = nullptr;
+        gslot->boundScene = nullptr;
+        gslot->boundPausedUi = false;
+    }
     ClearUiFeedbackQueries();
+    ClearGameplayQueries();
     m_bound = false;
     m_owner = nullptr;
     m_scene = nullptr;
@@ -729,6 +1460,10 @@ Result<void> ScriptWorldContextAdapter::StageCameraRequest(const ScriptCameraReq
         }
         m_cameraReq.snapImmediate = m_cameraReq.snapImmediate || request.snapImmediate;
     }
+    if (GameplayCameraSlot* gslot = FindGameplaySlot(m_owner)) {
+        gslot->hasStepCameraRequest = true;
+        gslot->stepCameraReq = m_cameraReq;
+    }
     return Result<void>::Success();
 }
 
@@ -1267,7 +2002,288 @@ Result<void> ScriptWorldContextAdapter::ValidateTicketGeneration(
     return IScriptWorldContext::ValidateTicketGeneration(ticket);
 }
 
+void RegisterGameplayCameraHost(Runtime2DAppImpl* owner) noexcept {
+    (void)EnsureGameplaySlot(owner);
+}
+
+void UnregisterGameplayCameraHost(Runtime2DAppImpl* owner) noexcept {
+    if (owner == nullptr) {
+        return;
+    }
+#if NOVA_RUNTIME2D_GAMEPLAY_LOCK
+    std::lock_guard<std::mutex> guard(g_gameplayCameraMutex);
+#endif
+    for (size_t i = 0u; i < kMaxGameplayCameraHosts; ++i) {
+        if (g_gameplayCameraSlots[i].owner == owner) {
+            g_gameplayCameraSlots[i].ResetAll();
+        }
+    }
+}
+
+void ClearStagedGameplayCameraOps(Runtime2DAppImpl* owner) noexcept {
+    if (GameplayCameraSlot* slot = FindGameplaySlot(owner)) {
+        slot->stagedCount = 0u;
+        slot->hasStepCameraRequest = false;
+        slot->stepCameraReq = ScriptCameraRequest{};
+    }
+}
+
+bool HasStagedGameplayCameraOps(const Runtime2DAppImpl* owner) noexcept {
+    if (const GameplayCameraSlot* slot = FindGameplaySlot(owner)) {
+        return slot->stagedCount > 0u;
+    }
+    return false;
+}
+
+void CaptureGameplayCameraBackup(Runtime2DAppImpl* owner) noexcept {
+    if (GameplayCameraSlot* slot = EnsureGameplaySlot(owner)) {
+        slot->backup = slot->committed;
+        slot->hasBackup = true;
+    }
+}
+
+void RestoreGameplayCameraBackup(Runtime2DAppImpl* owner) noexcept {
+    if (GameplayCameraSlot* slot = FindGameplaySlot(owner)) {
+        if (slot->hasBackup) {
+            slot->committed = slot->backup;
+            slot->hasBackup = false;
+        }
+        slot->stagedCount = 0u;
+        slot->hasStepCameraRequest = false;
+        slot->stepCameraReq = ScriptCameraRequest{};
+    }
+}
+
+Result<void> ApplyStagedGameplayCameraStep(Runtime2DAppImpl& owner, WorldMetaState& targetMeta, float dt) noexcept {
+    GameplayCameraSlot* slot = EnsureGameplaySlot(&owner);
+    if (slot == nullptr) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::OutOfCapacity, "gameplay camera host table full", 56u));
+    }
+
+    GameplayCameraFeelState next = slot->committed;
+    const SceneWorld* scene = owner.ActiveSceneWorld();
+    const Result<void> replayed =
+        ReplayStagedCameraFeelOps(owner.camera, targetMeta, scene, next, slot->stagedOps.Data(), slot->stagedCount);
+    if (replayed.IsErr()) {
+        return replayed;
+    }
+
+    const float targetZoom = targetMeta.cameraZoom > 0.0f ? targetMeta.cameraZoom : 1.0f;
+    const float targetRot = targetMeta.cameraRotation;
+    const bool hasCamReq = slot->hasStepCameraRequest;
+    const ScriptCameraRequest camReq = slot->stepCameraReq;
+
+    if (next.followEnabled) {
+        if (hasCamReq && camReq.setPosition) {
+            if (camReq.snapImmediate) {
+                const Result<void> tp = owner.camera.TeleportCamera(kPrimaryViewportId, Vec2(camReq.x, camReq.y));
+                if (tp.IsErr()) {
+                    return tp;
+                }
+                next.hasFollowTargetPos = true;
+                next.followTargetPos = Vec2(camReq.x, camReq.y);
+                next.followTargetVel = Vec2{};
+            } else if (!next.followTargetUuid.IsValid()) {
+                next.hasFollowTargetPos = true;
+                next.followTargetPos = Vec2(camReq.x, camReq.y);
+                next.followTargetVel = Vec2{};
+            }
+        }
+
+        if (next.followTargetUuid.IsValid()) {
+            Vec2 ePos{};
+            Vec2 eVel{};
+            if (TrySampleEntityFollowTarget(scene, next.followTargetUuid, ePos, eVel)) {
+                const Result<void> st = owner.camera.SetFollowTarget(kPrimaryViewportId, ePos, eVel);
+                if (st.IsErr()) {
+                    return st;
+                }
+                next.hasFollowTargetPos = true;
+                next.followTargetPos = ePos;
+                next.followTargetVel = eVel;
+            }
+        } else if (next.hasFollowTargetPos) {
+            const Result<void> st =
+                owner.camera.SetFollowTarget(kPrimaryViewportId, next.followTargetPos, next.followTargetVel);
+            if (st.IsErr()) {
+                return st;
+            }
+        }
+
+        const camera::Camera2DSnapshot* curSnap = owner.camera.TryPeekPublishedSnapshot(kPrimaryViewportId);
+        if (curSnap == nullptr || curSnap->fixedState.zoom != targetZoom ||
+            curSnap->fixedState.rotation != targetRot || curSnap->fixedState.clampToBounds != next.boundsEnabled ||
+            curSnap->fixedState.pixelSnap != next.pixelSnapEnabled ||
+            curSnap->fixedState.pixelsPerUnit != next.pixelsPerUnit) {
+            camera::Camera2DState syncState = curSnap != nullptr ? curSnap->fixedState : camera::Camera2DState{};
+            syncState.zoom = targetZoom;
+            syncState.rotation = targetRot;
+            syncState.clampToBounds = next.boundsEnabled;
+            syncState.worldBounds = next.worldBounds;
+            syncState.pixelSnap = next.pixelSnapEnabled;
+            syncState.pixelsPerUnit = next.pixelsPerUnit;
+            const Result<void> sr = owner.camera.SetCameraState(kPrimaryViewportId, syncState);
+            if (sr.IsErr()) {
+                return sr;
+            }
+        }
+
+        const Result<void> stepped = owner.camera.StepControllerFixedTick(kPrimaryViewportId, dt);
+        if (stepped.IsErr()) {
+            return stepped;
+        }
+        if (const camera::Camera2DSnapshot* postSnap = owner.camera.TryPeekPublishedSnapshot(kPrimaryViewportId)) {
+            targetMeta.cameraX = postSnap->fixedState.position.x;
+            targetMeta.cameraY = postSnap->fixedState.position.y;
+        }
+    } else {
+        camera::Camera2DState nextCam{};
+        nextCam.position = Vec2(targetMeta.cameraX, targetMeta.cameraY);
+        nextCam.zoom = targetZoom;
+        nextCam.rotation = targetRot;
+        nextCam.clampToBounds = next.boundsEnabled;
+        nextCam.worldBounds = next.worldBounds;
+        nextCam.pixelSnap = next.pixelSnapEnabled;
+        nextCam.pixelsPerUnit = next.pixelsPerUnit;
+        if (hasCamReq && camReq.snapImmediate) {
+            const Result<void> sw = owner.camera.SwitchCamera(kPrimaryViewportId, nextCam);
+            if (sw.IsErr()) {
+                return sw;
+            }
+        }
+        const Result<void> stepped = owner.camera.StepFixedTick(kPrimaryViewportId, nextCam);
+        if (stepped.IsErr()) {
+            return stepped;
+        }
+    }
+
+    slot->committed = next;
+    slot->stagedCount = 0u;
+    slot->hasStepCameraRequest = false;
+    slot->stepCameraReq = ScriptCameraRequest{};
+    return Result<void>::Success();
+}
+
+Result<void> ApplyGameplayCameraForWorldTransition(Runtime2DAppImpl& owner, camera::Camera2DSystem& targetCamera,
+                                                   WorldMetaState& targetMeta, const SceneWorld* targetScene,
+                                                   bool runScriptReset) noexcept {
+    GameplayCameraSlot* slot = EnsureGameplaySlot(&owner);
+    if (slot == nullptr) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::OutOfCapacity, "gameplay camera host table full", 56u));
+    }
+
+    targetCamera = owner.camera;
+    Result<void> r =
+        targetCamera.ConfigureController(kPrimaryViewportId, camera::Follow2DConfig{}, camera::Shake2DConfig{});
+    if (r.IsOk()) {
+        r = targetCamera.ResetShake(kPrimaryViewportId, 1u);
+    }
+    if (r.IsErr()) {
+        return r;
+    }
+
+    camera::Camera2DState nextCamState{};
+    nextCamState.position = Vec2(targetMeta.cameraX, targetMeta.cameraY);
+    nextCamState.zoom = targetMeta.cameraZoom > 0.0f ? targetMeta.cameraZoom : 1.0f;
+    nextCamState.rotation = targetMeta.cameraRotation;
+    nextCamState.clampToBounds = false;
+    nextCamState.pixelSnap = false;
+    nextCamState.pixelsPerUnit = 0.0f;
+    r = targetCamera.SetCameraState(kPrimaryViewportId, nextCamState);
+    if (r.IsOk()) {
+        r = targetCamera.TeleportCamera(kPrimaryViewportId, nextCamState.position);
+    }
+    if (r.IsErr()) {
+        return r;
+    }
+
+    GameplayCameraFeelState cand{};
+    if (runScriptReset && slot->stagedCount > 0u) {
+        r = ReplayStagedCameraFeelOps(targetCamera, targetMeta, targetScene, cand, slot->stagedOps.Data(),
+                                      slot->stagedCount);
+        if (r.IsErr()) {
+            return r;
+        }
+        if (cand.followEnabled) {
+            if (cand.followTargetUuid.IsValid()) {
+                Vec2 ePos{};
+                Vec2 eVel{};
+                if (TrySampleEntityFollowTarget(targetScene, cand.followTargetUuid, ePos, eVel)) {
+                    r = targetCamera.SetFollowTarget(kPrimaryViewportId, ePos, eVel);
+                    if (r.IsErr()) {
+                        return r;
+                    }
+                    cand.hasFollowTargetPos = true;
+                    cand.followTargetPos = ePos;
+                    cand.followTargetVel = eVel;
+                }
+            } else if (cand.hasFollowTargetPos) {
+                r = targetCamera.SetFollowTarget(kPrimaryViewportId, cand.followTargetPos, cand.followTargetVel);
+                if (r.IsErr()) {
+                    return r;
+                }
+            }
+        }
+        // Publish snapshot with zero dt so any trauma/bounds/pixelSnap configured during ResetWorld
+        // are immediately visible on the published snapshot with zero decay.
+        if (targetCamera.TryPeekPublishedSnapshot(kPrimaryViewportId) != nullptr) {
+            r = targetCamera.StepVisualFrame(kPrimaryViewportId, 1.0f, 0.0f);
+            if (r.IsErr()) {
+                return r;
+            }
+        }
+    }
+
+    slot->transitionCandidate = cand;
+    slot->hasTransitionCandidate = true;
+    slot->stagedCount = 0u;
+    slot->hasStepCameraRequest = false;
+    slot->stepCameraReq = ScriptCameraRequest{};
+    return Result<void>::Success();
+}
+
+void CommitGameplayCameraWorldTransition(Runtime2DAppImpl* owner) noexcept {
+    if (GameplayCameraSlot* slot = FindGameplaySlot(owner)) {
+        if (slot->hasTransitionCandidate) {
+            slot->committed = slot->transitionCandidate;
+            slot->hasTransitionCandidate = false;
+        } else {
+            slot->committed = GameplayCameraFeelState{};
+        }
+        slot->hasBackup = false;
+        slot->stagedCount = 0u;
+        slot->hasStepCameraRequest = false;
+        slot->stepCameraReq = ScriptCameraRequest{};
+    }
+}
+
+void AbortGameplayCameraWorldTransition(Runtime2DAppImpl* owner) noexcept {
+    if (GameplayCameraSlot* slot = FindGameplaySlot(owner)) {
+        slot->hasTransitionCandidate = false;
+        slot->transitionCandidate = GameplayCameraFeelState{};
+        slot->stagedCount = 0u;
+        slot->hasStepCameraRequest = false;
+        slot->stepCameraReq = ScriptCameraRequest{};
+    }
+}
+
 } // namespace internal
+
+ScriptCameraSnapshot QueryScriptCameraSnapshot(const Runtime2DApp& app) noexcept {
+    ScriptCameraSnapshot out{};
+    if (!app.IsInitialized()) {
+        return out;
+    }
+    const Renderer2D* rkey = app.Renderer();
+    if (GameplayCameraSlot* slot = FindGameplaySlotByRenderer(rkey); slot != nullptr && slot->owner != nullptr) {
+        FillScriptCameraSnapshot(slot->owner, slot, out);
+        return out;
+    }
+    if (Runtime2DAppImpl* owner = internal::LookupScriptUiBridgeHostByRenderer(rkey)) {
+        FillScriptCameraSnapshot(owner, FindGameplaySlot(owner), out);
+    }
+    return out;
+}
 
 ScriptUiStateFeedback QueryScriptUiStateFeedback(const Runtime2DApp& app) noexcept {
     ScriptUiStateFeedback out{};

@@ -14,6 +14,22 @@ using namespace internal;
 
 namespace internal {
 
+void RegisterGameplayCameraHost(Runtime2DAppImpl* owner) noexcept;
+void UnregisterGameplayCameraHost(Runtime2DAppImpl* owner) noexcept;
+void ClearStagedGameplayCameraOps(Runtime2DAppImpl* owner) noexcept;
+[[nodiscard]] bool HasStagedGameplayCameraOps(const Runtime2DAppImpl* owner) noexcept;
+void CaptureGameplayCameraBackup(Runtime2DAppImpl* owner) noexcept;
+void RestoreGameplayCameraBackup(Runtime2DAppImpl* owner) noexcept;
+[[nodiscard]] Result<void> ApplyStagedGameplayCameraStep(Runtime2DAppImpl& owner, WorldMetaState& targetMeta,
+                                                         float dt) noexcept;
+[[nodiscard]] Result<void> ApplyGameplayCameraForWorldTransition(Runtime2DAppImpl& owner,
+                                                                 camera::Camera2DSystem& targetCamera,
+                                                                 WorldMetaState& targetMeta,
+                                                                 const SceneWorld* targetScene,
+                                                                 bool runScriptReset) noexcept;
+void CommitGameplayCameraWorldTransition(Runtime2DAppImpl* owner) noexcept;
+void AbortGameplayCameraWorldTransition(Runtime2DAppImpl* owner) noexcept;
+
 struct RuntimeJobPipelineState {
     int32_t configuredPolicy = 0;
     uint32_t transformJobGrain = 64u;
@@ -156,6 +172,7 @@ std::mutex gJobPipelineRegistryMutex;
 } // namespace
 
 void DestroyRuntimeJobPipelineState(Runtime2DAppImpl& impl) noexcept {
+    UnregisterGameplayCameraHost(&impl);
     RuntimeJobPipelineState* state = UnregisterRuntimeJobPipelineState(&impl);
     if (state != nullptr) {
         state->~RuntimeJobPipelineState();
@@ -188,6 +205,7 @@ Result<void> CreateRuntimeJobPipelineState(Runtime2DAppImpl& impl, int32_t confi
                                                alignof(RuntimeJobPipelineState));
         return Result<void>::Failure(MakeRuntimeError(ErrorCode::OutOfCapacity, "job pipeline registry full", 8u));
     }
+    RegisterGameplayCameraHost(&impl);
     return Result<void>::Success();
 }
 
@@ -1197,12 +1215,7 @@ Result<void> Runtime2DAppImpl::ApplyStagedScriptOpsToScene(SceneWorld& world, Wo
 // ============================================================================
 
 Result<void> Runtime2DAppImpl::StepCameraForCurrentDriver(WorldMetaState& targetMeta, float dt) noexcept {
-    (void)dt;
-    camera::Camera2DState nextCam{};
-    nextCam.position = Vec2(targetMeta.cameraX, targetMeta.cameraY);
-    nextCam.zoom = targetMeta.cameraZoom > 0.0f ? targetMeta.cameraZoom : 1.0f;
-    nextCam.rotation = targetMeta.cameraRotation;
-    return camera.StepFixedTick(kPrimaryViewportId, nextCam);
+    return ApplyStagedGameplayCameraStep(*this, targetMeta, dt);
 }
 
 uint64_t Runtime2DAppImpl::RecomputeCanonicalHash() noexcept {
@@ -1487,15 +1500,8 @@ Result<void> Runtime2DAppImpl::PrepareCandidateWorldTransition(
     }
 
     // Prepare isolated camera copy (never mutates live camera until commit!).
-    outTrans.cameraCopy = camera;
-    camera::Camera2DState nextCamState{};
-    nextCamState.position = Vec2(outTrans.meta.cameraX, outTrans.meta.cameraY);
-    nextCamState.zoom = outTrans.meta.cameraZoom > 0.0f ? outTrans.meta.cameraZoom : 1.0f;
-    nextCamState.rotation = outTrans.meta.cameraRotation;
-    r = outTrans.cameraCopy.SetCameraState(kPrimaryViewportId, nextCamState);
-    if (r.IsOk()) {
-        r = outTrans.cameraCopy.TeleportCamera(kPrimaryViewportId, nextCamState.position);
-    }
+    r = ApplyGameplayCameraForWorldTransition(*this, outTrans.cameraCopy, outTrans.meta, candScene.Get(),
+                                              runScriptReset);
     if (r.IsErr()) {
         AbortCandidateWorldTransition(outTrans, r.GetError());
         return r;
@@ -1588,6 +1594,7 @@ void Runtime2DAppImpl::CommitCandidateWorldTransitionNoFail(CandidateWorldTransi
     CommitCandidateVfx(activeWorldKey, trans.pendingVfxGeneration, trans.restoredVfxSteps, std::move(trans.nextVfxOutputs));
     trans.pendingVfxGeneration = 0u;
     camera = trans.cameraCopy;
+    CommitGameplayCameraWorldTransition(this);
     meta = trans.meta;
 #if defined(NOVA_RUNTIME2D_HAS_AI_PROBE) && (NOVA_RUNTIME2D_HAS_AI_PROBE == 1) && (!defined(NOVA_SHIPPING) || !NOVA_SHIPPING)
     devPumpedRaw = devCandidateRaw = devCommittedRaw = 0u;
@@ -1630,6 +1637,7 @@ void Runtime2DAppImpl::CommitCandidateWorldTransitionNoFail(CandidateWorldTransi
 void Runtime2DAppImpl::AbortCandidateWorldTransition(CandidateWorldTransition& trans, Error primaryErr) noexcept {
     candidateVisibilityValid = false;
     InvalidateRuntimeJobCandidates(*this);
+    AbortGameplayCameraWorldTransition(this);
     if (trans.pendingVfxGeneration != 0u) {
         CancelCandidateVfx(trans.pendingVfxGeneration);
     }
@@ -1950,6 +1958,7 @@ void Runtime2DAppImpl::OnFixedStepCommit(uint64_t /*committedTick*/) noexcept {
     lastScriptOut = candidateScriptOut;
     if (scriptWorldCtx) scriptWorldCtx->CommitPresentationAcks(*this);
     CommitStagedPresentationCommands(meta.simTick);
+    ClearStagedGameplayCameraOps(this);
 
     PublishCandidateVisibilityForActiveWorld();
     (void)RecomputeCanonicalHash();
@@ -1993,7 +2002,10 @@ void Runtime2DAppImpl::OnFixedStepRollback(uint64_t /*committedTick*/, Stage /*f
 
     if (stepCameraStepped) {
         camera = stepCameraBackup;
+        RestoreGameplayCameraBackup(this);
         stepCameraStepped = false;
+    } else {
+        ClearStagedGameplayCameraOps(this);
     }
 
     if (stepSceneSynced) {
@@ -2131,10 +2143,12 @@ Result<void> Runtime2DAppImpl::DispatchPausedScriptUi() noexcept {
     if (result && ctx.ErrorLatch().hasError) {
         result = ctx.ErrorLatch().firstError;
     }
-    if (result && (ctx.StagedSceneOps().Size() || ctx.StagedVfxEvents().Size() || ctx.HasCameraRequest())) {
+    if (result && (ctx.StagedSceneOps().Size() || ctx.StagedVfxEvents().Size() || ctx.HasCameraRequest() ||
+                   HasStagedGameplayCameraOps(this))) {
         result = MakeRuntimeError(ErrorCode::InvalidState, "paused UI cannot submit gameplay operations", 23u);
     }
     if (!result) {
+        ClearStagedGameplayCameraOps(this);
         ctx.Unbind();
         return result;
     }
@@ -2195,6 +2209,7 @@ void Runtime2DAppImpl::StageFirst(float dt) noexcept {
     }
 
     if (scriptLevels) scriptLevels->staged = {};
+    ClearStagedGameplayCameraOps(this);
     stepActive = true;
     stepHasScriptBackup = false;
     stepScriptMutated = false;
@@ -2542,6 +2557,7 @@ void Runtime2DAppImpl::FixedGatherInputs(float) noexcept {
     }
     if (!stepCameraStepped) {
         stepCameraBackup = camera;
+        CaptureGameplayCameraBackup(this);
         stepCameraStepped = true;
     }
 }
@@ -2552,6 +2568,7 @@ void Runtime2DAppImpl::FixedSimulate(float dt) noexcept {
     }
     if (!stepCameraStepped) {
         stepCameraBackup = camera;
+        CaptureGameplayCameraBackup(this);
         stepCameraStepped = true;
     }
     Result<void> camRes = StepCameraForCurrentDriver(candidateMeta, dt);
