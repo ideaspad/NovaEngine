@@ -223,3 +223,35 @@ $ python -B -m unittest discover -s scripts -p "test_*.py"
 Ran 122 tests in 25.226s — OK
 exit=0
 ```
+
+---
+
+## 9. Round 5 增量加固交付（生成器/布局门禁与 `schema_evolution` 边界闭合，基线 `670cb16`）
+
+> **Round 5 结论：`生成器与 Schema Evolution 门禁全绿（PASS）；遗留脚本桥与 `export_schema.py` 仍诚实保留阻塞标注`**
+> 在基线 `670cb16` 下，严守独占 8 文件写集（`tools/binding_generator/{generate.py,presentation_ops.py,verify_generated.py,tests/test_presentation_ops.py}`、`engine/reflection/registry/schema_evolution.{hpp,cpp}`、`engine/reflection/tests/test_schema_evolution.cpp`、`reports/core/CORE-27.md`，零触碰任何遗留认领文件），完成以下两项实质修复与仓外实测验证，全仓 `audit_script_bindings.py --repo .` 缺陷计数由 `23`（`P0=8, P1=11, P2=4`）降至 **`21`（`P0=8, P1=9, P2=4`）**（闭合原 `CORE27-L01` `StringView` 跨位宽布局断言缺口与 `CORE27-G02` `presentation_ops.py` 签名/操作码对等缺口；其余 21 项均位于遗留 `Review` 认领路径，保持诚实记录）。
+
+### 9.1 落地改动摘要（严格 ADR-0012 零 STL）
+
+1. **`tools/binding_generator/` 布局与门禁闭合**：
+   - [generate.py](../../tools/binding_generator/generate.py)：为 `NovaStringView`（C99 静态数组断言）与 `nova::generated::das_bindings::StringView`（C++20 `static_assert(sizeof/alignof/offsetof)`）补齐跨位宽 ABI 布局断言（`12 B / align 4` wasm32 vs `16 B / align 8` x64，关闭原 `CORE27-L01`）；新增 `validate_type_layouts`（拦截非对齐倍数 `size % alignment != 0`）、`check_schema_layout_and_compatibility`（包装 `export_schema.check_schema_compatibility` 并强制拦截 `size`/`alignment`/`triviallyRelocatable` 漂移）与 CLI `--baseline` fail-closed 拒载。
+   - [verify_generated.py](../../tools/binding_generator/verify_generated.py)：新增 `verify_string_view_layout_assertions` 静态检查与缺失断言负例自检，并在 C99/C++20/联合编译探针中实测 `NovaStringView` 与 `StringView` 的 `sizeof`/`alignof`/`offsetof` 跨端一致（`clang`/`clang++` x64 验证 16B/8B，`emcc`/`em++` wasm32 验证 12B/4B）。
+   - [presentation_ops.py](../../tools/binding_generator/presentation_ops.py)：保持冻结协议摘要 `9eabd05317606873d338d3a975e02adbfaa2e9566dea56cde54f330eb5653ae3` 不变；新增 fail-closed `validate_protocol_table`（拦截缺口/重复/非连续操作码、重复 `cppEnum`/`dasFn`/字段名、未知类型/家族/域、非法容量与错误码表）；加固 `verify_repo_parity` 逐项核对 `ScriptUnifiedOpCode`（1..64）、`ErrorCode`/`ContractError`（0..28）、重复符号/常量及解释桥 vs NanoAOT 190 项参数与返回类型签名对等（关闭原 `CORE27-G02`）；新增 `audit_bridge_width_truncations` 与 CLI `--strict-widths` 捕获 C++/双桥标量宽度截断。
+   - [test_presentation_ops.py](../../tools/binding_generator/tests/test_presentation_ops.py)：新增 4 组完整单测（`presentation_ops` 单元由 4 扩至 8，`tools/binding_generator/tests` 总计 **18/18 OK**），覆盖协议表负例、合成仓操作码/签名/错误码/重复符号漂移、`audit_bridge_width_truncations` 正负例、`StringView` 12B/16B 断言与 `generate.py --baseline` 错布局拒载。
+2. **`engine/reflection/registry/schema_evolution.{hpp,cpp}` 与 `test_schema_evolution.cpp` 边界加固（零 STL、零泄漏）**：
+   - [schema_evolution.hpp](../../engine/reflection/registry/schema_evolution.hpp) / [schema_evolution.cpp](../../engine/reflection/registry/schema_evolution.cpp)：新增 `kMaxSchemaFieldNameLength`（128）、`kMaxSchemaJsonBytes`（4 MiB）、`kExactTypeGuidInt8..Float64`、`IsNarrowingExactTypeChange` / `IsNarrowingPropertyTypeChange`（识别 `u64->u32`、`i64->i32`、`f64->f32`、`u64->i64`、`i32->u32`、`f64->i64` 等同 `VariantType` 宽度缩窄为 `PropertyTypeNarrowed`）、`SchemaChangeKind::PropertyAliasCycle`/`PropertyInvalidName`、`ValidateSchemaEvolutionName`、`ValidateTypeAliasesAndNames`、跨版本别名/重命名环（2 环/3 环/跨字段别名劫持，所有策略下均判 `Breaking` + `ErrorCode::CyclicDependency`）、`PropertyBag` 空/超长/控制字符名防线、`MigrateRecord` 版本降级/零版本拒载，以及 `ImportSchemaForEvolution`（零分配 O(N) 预扫描 NUL/未转义控制字符/截断不配平括号与引号 + 暂存 `ClassDB` 导入 + 名称/别名校验，任何失败均保持目标 `ClassDB` 零修改、零泄漏）。
+   - [test_schema_evolution.cpp](../../engine/reflection/tests/test_schema_evolution.cpp)：新增 4 组零 STL 回归用例（`C19-EVOL-06` 15 checks 重复别名环与自别名、`C19-EVOL-07` 18 checks 空/超长/NUL 名称、`C19-EVOL-08` 28 checks 版本降级与 `u64->u32`/`f64->f32` 缩窄、`C19-EVOL-09` 107 checks 全前缀截断与损坏 JSON 导入），全量 `TestAllocator::ActiveBlocks() == 0`。
+
+### 9.2 Round 5 仓外复测记录（`%TEMP%\nova-r5-core27`）
+
+| 运行号 | 目的 | 实际命令 | 退出码 | 实测结果 |
+| --- | --- | --- | :---: | --- |
+| `CORE27-R5-1` | `engine/reflection` 双端（MSVC x64 Release + Emscripten wasm32）全量回归 + `verify_generated`（`clang,emcc` / `clang++,em++`）+ `binding_generator` 单测 + `check_docs.py` | `. C:\nv41sdk\env.ps1; cmd /c "\"D:\UnityBuildTools2022\VC\Auxiliary\Build\vcvars64.bat\" >nul && python -B engine/reflection/verify.py --output \"%TEMP%\nova-r5-core27\reflection\""` | `0` | **`RESULT PASS`**：`nova_reflection_tests` MSVC x64 与 wasm32 逐字节一致 **`cases=24 checks=1008 failures=0`**（`C19-EVOL-01..09` 共 324 checks，0 泄漏）；`nova_extension_tests` 双端一致 `cases=12 checks=768 failures=0`；`verify_generated` 4 编译器（`clang`/`emcc`/`clang++`/`em++`）全 PASS；`binding_generator/tests` **`18/18 OK`**；`check_docs.py` exit 0（0 STL 违规） |
+| `CORE27-R5-2` | WIRE-07 端到端实跑（wasm32 + daScript `0.6.6` + RmlUi `6.1` + ASan + UBSan + 18 项生成器单测） | `. C:\nv41sdk\env.ps1; if (-not (Test-Path "$env:RMLUI_SOURCE_DIR\CMakeLists.txt")) { $env:RMLUI_SOURCE_DIR = "C:\AA\.temp\NovaEngine\deps\rmlui-58c75153" }; python -B tests/wire07_generated_bindings/verify.py --output "$env:TEMP\nova-r5-core27\w07"` | `0` | **`PASS`** `checks=306 failures=0 leaks=0 overall_hash=90c3a12502dcf83b schema_sha256=71482505058517ab`；ASan/UBSan 双探针全 PASS（28 checks, 0 leaks）；`binding_generator` 18/18 OK；新生成 `engine_c_api.h` SHA-256 `76f07bb8ca080a2e6cd6e04b36357fed4043fb6b52d0458526266ebef1b8534a`、`das_bindings.hpp` SHA-256 `7ca2d22d3949e155a4d2813ee578fe4a7301bffd76687abd73e8c391627fa80b`；WASM 制品 `28,658,755 B` SHA-256 `a4f08657cf357618d761108b3b6145dc8cef3d3808ddaa54f62e116ae1e697d8` |
+| `CORE27-R5-3` | 审计器单测 + 实仓全量复审 + 文档与脚本门禁 | `python -B -m unittest tests/wire07_generated_bindings/test_binding_audit.py -v; python -B tests/wire07_generated_bindings/audit_script_bindings.py --repo . --json-out "$env:TEMP\nova-r5-core27\audit_r5.json"; python -B scripts/check_docs.py; python -B -m unittest discover -s scripts -p "test_*.py"` | `0` | `test_binding_audit.py` **3/3 OK**；实仓审计 `findings=21 (P0=8, P1=9, P2=4)`（原 `L01`/`G02` 已关闭，其余 21 项均属遗留认领脚本桥/`export_schema.py` 阻塞）；`check_docs.py` 与 `scripts` 单测全 PASS |
+
+### 9.3 仍保留的遗留阻塞项（诚实标注，未越权修改）
+
+- `engine/runtime_2d/{script_world_api.hpp,script_bridge_das.cpp,runtime_script_world.cpp}`、`templates/web/{runtime2d_nano_aot_module.das,runtime2d_nano_aot_host.cpp.tmpl}`（`high20-lead` 遗留 `Review` 锁）：16 项缺失 `IScriptWorldContext` 绑定、0 个 `SCRIPT_ERR_*` 常量、双桥标量宽度截断（`comboId`/`ActionId` 64→32、`EntityUUID` 128→64、`fixedDt` f64→f32）及 `entity_custom` / 空间过滤双桥行为分歧仍待解阻按 `05→06→01→07→09→08→27→28` 顺序合入。
+- `tools/binding_generator/export_schema.py`、`engine/reflection/registry/{class_db.hpp,schema_export.cpp}`（`high20-memory` 遗留 `Review` 锁）：`export_schema.py::check_schema_compatibility` 本体布局检查待解阻同步合入（已先由 `generate.py::check_schema_layout_and_compatibility` / `--baseline` 与 `tests/wire07_generated_bindings/binding_gate.py` 闭合）。
+

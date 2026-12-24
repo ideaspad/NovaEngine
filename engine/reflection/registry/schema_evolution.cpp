@@ -294,11 +294,47 @@ constexpr const char* kSource = "Reflection.SchemaEvolution";
            HasFlag(flags, PropertyFlags::Export) || HasFlag(flags, PropertyFlags::Replicated);
 }
 
+[[nodiscard]] bool PropertyMatchesNameOrAlias(const PropertyInfo& prop, StringView candidate) noexcept {
+    if (candidate.IsEmpty()) {
+        return false;
+    }
+    if (prop.name.IsValid() && prop.name.View() == candidate) {
+        return true;
+    }
+    return prop.evolution.HasAlias(candidate);
+}
+
 [[nodiscard]] bool CompareSingleType(const ClassDB& candidate, const TypeInfo& baseType, const TypeInfo& curType,
                                      CompatibilityPolicy policy, SchemaDiffReport& report,
                                      AllocatorContext allocator) noexcept {
     const bool majorBumped = curType.semanticVersion.major > baseType.semanticVersion.major;
     const bool allowMajorBreak = (policy == CompatibilityPolicy::AllowMajorBreaking) && majorBumped;
+
+    // Validate identifier & alias invariants on both schemas fail-closed.
+    if (const Result<void> baseCheck = ValidateTypeAliasesAndNames(baseType); baseCheck.IsErr()) {
+        const SchemaChangeKind kind =
+                (baseCheck.Code() == ErrorCode::CyclicDependency || baseCheck.Code() == ErrorCode::AlreadyExists)
+                        ? SchemaChangeKind::PropertyAliasCycle
+                        : SchemaChangeKind::PropertyInvalidName;
+        if (!PushDiffEntry(report, allocator, kind, SchemaChangeSeverity::Breaking, baseCheck.Code(),
+                           baseType.typeGuid, 0, baseType.schemaVersion, curType.schemaVersion, VariantType::Nil,
+                           VariantType::Nil, PropertyFlags::None, PropertyFlags::None, baseType.name.View(),
+                           StringView(), StringView(), "baseline type failed name/alias invariant validation")) {
+            return false;
+        }
+    }
+    if (const Result<void> curCheck = ValidateTypeAliasesAndNames(curType); curCheck.IsErr()) {
+        const SchemaChangeKind kind =
+                (curCheck.Code() == ErrorCode::CyclicDependency || curCheck.Code() == ErrorCode::AlreadyExists)
+                        ? SchemaChangeKind::PropertyAliasCycle
+                        : SchemaChangeKind::PropertyInvalidName;
+        if (!PushDiffEntry(report, allocator, kind, SchemaChangeSeverity::Breaking, curCheck.Code(),
+                           curType.typeGuid, 0, baseType.schemaVersion, curType.schemaVersion, VariantType::Nil,
+                           VariantType::Nil, PropertyFlags::None, PropertyFlags::None, curType.name.View(),
+                           StringView(), StringView(), "candidate type failed name/alias invariant validation")) {
+            return false;
+        }
+    }
 
     if (curType.schemaVersion < baseType.schemaVersion) {
         if (!PushDiffEntry(report, allocator, SchemaChangeKind::SchemaVersionDowngraded, SchemaChangeSeverity::Breaking,
@@ -422,7 +458,8 @@ constexpr const char* kSource = "Reflection.SchemaEvolution";
 
         // Type & exactTypeGuid check.
         if (curProp->variantType != baseProp->variantType || curProp->exactTypeGuid != baseProp->exactTypeGuid) {
-            const bool narrowed = IsNarrowingVariantTypeChange(baseProp->variantType, curProp->variantType);
+            const bool narrowed = IsNarrowingPropertyTypeChange(baseProp->variantType, baseProp->exactTypeGuid,
+                                                                curProp->variantType, curProp->exactTypeGuid);
             const SchemaChangeKind kind =
                     narrowed ? SchemaChangeKind::PropertyTypeNarrowed : SchemaChangeKind::PropertyTypeChanged;
             const SchemaChangeSeverity sev =
@@ -484,6 +521,51 @@ constexpr const char* kSource = "Reflection.SchemaEvolution";
                                PropertyFlags::None, baseType.name.View(), curProp->name.View(), StringView(),
                                "property default value changed")) {
                 return false;
+            }
+        }
+    }
+
+    // Cross-field rename/alias cycle & hijack guard across baseline -> candidate (ALWAYS breaking).
+    // Rejects swaps (A->B, B->A), multi-hop cycles (A->B->C->A), or any candidate property
+    // claiming a canonical name or alias that belonged to a different stableFieldId in baseline.
+    uint64_t prevCycleBaseId = 0;
+    for (size_t bStep = 0; bStep < baseType.properties.Size(); ++bStep) {
+        const PropertyInfo* baseProp = nullptr;
+        for (size_t i = 0; i < baseType.properties.Size(); ++i) {
+            const PropertyInfo* cand = baseType.properties.TryGet(i);
+            if (cand->stableFieldId > prevCycleBaseId &&
+                (baseProp == nullptr || cand->stableFieldId < baseProp->stableFieldId)) {
+                baseProp = cand;
+            }
+        }
+        if (baseProp == nullptr) {
+            break;
+        }
+        prevCycleBaseId = baseProp->stableFieldId;
+
+        for (size_t ci = 0; ci < curType.properties.Size(); ++ci) {
+            const PropertyInfo* curProp = curType.properties.TryGet(ci);
+            if (curProp->stableFieldId == baseProp->stableFieldId) {
+                continue;
+            }
+            bool conflict = PropertyMatchesNameOrAlias(*curProp, baseProp->name.View());
+            StringView conflictingName = baseProp->name.View();
+            for (uint32_t a = 0; !conflict && a < baseProp->evolution.aliasCount; ++a) {
+                const StringView baseAlias = baseProp->evolution.aliases[a].View();
+                if (PropertyMatchesNameOrAlias(*curProp, baseAlias)) {
+                    conflict = true;
+                    conflictingName = baseAlias;
+                }
+            }
+            if (conflict) {
+                if (!PushDiffEntry(report, allocator, SchemaChangeKind::PropertyAliasCycle,
+                                   SchemaChangeSeverity::Breaking, ErrorCode::CyclicDependency, baseType.typeGuid,
+                                   curProp->stableFieldId, baseType.schemaVersion, curType.schemaVersion,
+                                   baseProp->variantType, curProp->variantType, PropertyFlags::None,
+                                   PropertyFlags::None, baseType.name.View(), curProp->name.View(), conflictingName,
+                                   "cross-field alias/rename cycle or collision with different baseline stableFieldId")) {
+                    return false;
+                }
             }
         }
     }
@@ -855,6 +937,209 @@ void AppendFlagsArrayJson(String& out, PropertyFlags flags, bool& ok) noexcept {
 
 } // namespace
 
+Result<void> ValidateSchemaEvolutionName(StringView name) noexcept {
+    if (name.IsEmpty() || name.Data() == nullptr) {
+        return Result<void>::Failure(MakeEvolError(ErrorCode::InvalidArgument, "schema identifier name is empty"));
+    }
+    if (name.Size() > kMaxSchemaFieldNameLength) {
+        return Result<void>::Failure(
+                MakeEvolError(ErrorCode::OutOfCapacity, "schema identifier name exceeds kMaxSchemaFieldNameLength"));
+    }
+    for (size_t i = 0; i < name.Size(); ++i) {
+        const unsigned char byte = static_cast<unsigned char>(name[i]);
+        if (byte < 0x20u || byte == 0x7Fu) {
+            return Result<void>::Failure(
+                    MakeEvolError(ErrorCode::InvalidEncoding, "schema identifier contains control or NUL byte",
+                                  static_cast<uint32_t>(i)));
+        }
+    }
+    return Result<void>::Success();
+}
+
+Result<void> ValidateTypeAliasesAndNames(const TypeInfo& type) noexcept {
+    if (!type.name.IsValid()) {
+        return Result<void>::Failure(MakeEvolError(ErrorCode::InvalidArgument, "type name is invalid"));
+    }
+    if (const Result<void> nameCheck = ValidateSchemaEvolutionName(type.name.View()); nameCheck.IsErr()) {
+        return nameCheck;
+    }
+    for (size_t i = 0; i < type.properties.Size(); ++i) {
+        const PropertyInfo& prop = *type.properties.TryGet(i);
+        if (!prop.name.IsValid()) {
+            return Result<void>::Failure(
+                    MakeEvolError(ErrorCode::InvalidArgument, "property name is invalid", static_cast<uint32_t>(i)));
+        }
+        if (const Result<void> propNameCheck = ValidateSchemaEvolutionName(prop.name.View()); propNameCheck.IsErr()) {
+            return propNameCheck;
+        }
+        if (prop.evolution.aliasCount > kMaxPropertyAliases) {
+            return Result<void>::Failure(
+                    MakeEvolError(ErrorCode::OutOfCapacity, "property alias count exceeds kMaxPropertyAliases",
+                                  static_cast<uint32_t>(i)));
+        }
+        for (uint32_t a = 0; a < prop.evolution.aliasCount; ++a) {
+            const StringName& alias = prop.evolution.aliases[a];
+            if (!alias.IsValid()) {
+                return Result<void>::Failure(
+                        MakeEvolError(ErrorCode::InvalidArgument, "property alias is invalid", static_cast<uint32_t>(i)));
+            }
+            if (const Result<void> aliasCheck = ValidateSchemaEvolutionName(alias.View()); aliasCheck.IsErr()) {
+                return aliasCheck;
+            }
+            if (alias.View() == prop.name.View()) {
+                return Result<void>::Failure(
+                        MakeEvolError(ErrorCode::InvalidArgument, "property self-alias rejected",
+                                      static_cast<uint32_t>(i)));
+            }
+            for (uint32_t prevA = 0; prevA < a; ++prevA) {
+                if (prop.evolution.aliases[prevA].View() == alias.View()) {
+                    return Result<void>::Failure(
+                            MakeEvolError(ErrorCode::AlreadyExists, "duplicate alias within property",
+                                          static_cast<uint32_t>(i)));
+                }
+            }
+        }
+        for (size_t j = 0; j < i; ++j) {
+            const PropertyInfo& prev = *type.properties.TryGet(j);
+            if (prev.name.IsValid() && prev.name.View() == prop.name.View()) {
+                return Result<void>::Failure(
+                        MakeEvolError(ErrorCode::AlreadyExists, "duplicate property name within type",
+                                      static_cast<uint32_t>(i)));
+            }
+            for (uint32_t a = 0; a < prop.evolution.aliasCount; ++a) {
+                const StringView aliasView = prop.evolution.aliases[a].View();
+                if (prev.name.IsValid() && prev.name.View() == aliasView) {
+                    return Result<void>::Failure(
+                            MakeEvolError(ErrorCode::CyclicDependency,
+                                          "property alias collides with another property's canonical name",
+                                          static_cast<uint32_t>(i)));
+                }
+                for (uint32_t pa = 0; pa < prev.evolution.aliasCount; ++pa) {
+                    if (prev.evolution.aliases[pa].View() == aliasView) {
+                        return Result<void>::Failure(
+                                MakeEvolError(ErrorCode::AlreadyExists, "duplicate alias across properties",
+                                              static_cast<uint32_t>(i)));
+                    }
+                }
+            }
+            for (uint32_t pa = 0; pa < prev.evolution.aliasCount; ++pa) {
+                if (prev.evolution.aliases[pa].View() == prop.name.View()) {
+                    return Result<void>::Failure(
+                            MakeEvolError(ErrorCode::CyclicDependency,
+                                          "property canonical name collides with another property's alias",
+                                          static_cast<uint32_t>(i)));
+                }
+            }
+        }
+    }
+    return Result<void>::Success();
+}
+
+Result<void> ImportSchemaForEvolution(ClassDB& targetDb, StringView json) noexcept {
+    if (targetDb.IsFrozen()) {
+        return Result<void>::Failure(MakeEvolError(ErrorCode::InvalidState, "target ClassDB is frozen"));
+    }
+    if (!targetDb.Allocator().IsValid()) {
+        return Result<void>::Failure(MakeEvolError(ErrorCode::OutOfMemory, "target ClassDB has no allocator"));
+    }
+    if (json.IsEmpty() || json.Data() == nullptr) {
+        return Result<void>::Failure(MakeEvolError(ErrorCode::InvalidArgument, "schema JSON is empty"));
+    }
+    if (json.Size() > kMaxSchemaJsonBytes) {
+        return Result<void>::Failure(
+                MakeEvolError(ErrorCode::OutOfCapacity, "schema JSON exceeds kMaxSchemaJsonBytes"));
+    }
+    bool inString = false;
+    bool escape = false;
+    int32_t braceDepth = 0;
+    int32_t bracketDepth = 0;
+    for (size_t i = 0; i < json.Size(); ++i) {
+        const unsigned char byte = static_cast<unsigned char>(json[i]);
+        if (byte == 0u) {
+            return Result<void>::Failure(MakeEvolError(ErrorCode::InvalidEncoding,
+                                                       "embedded NUL byte in schema JSON", static_cast<uint32_t>(i)));
+        }
+        if (inString) {
+            if (escape) {
+                escape = false;
+            } else if (byte == '\\') {
+                escape = true;
+            } else if (byte == '"') {
+                inString = false;
+            } else if (byte < 0x20u) {
+                return Result<void>::Failure(
+                        MakeEvolError(ErrorCode::InvalidEncoding, "unescaped control byte in JSON string",
+                                      static_cast<uint32_t>(i)));
+            }
+            continue;
+        }
+        if (byte == '"') {
+            inString = true;
+        } else if (byte == '{') {
+            ++braceDepth;
+        } else if (byte == '}') {
+            --braceDepth;
+            if (braceDepth < 0) {
+                return Result<void>::Failure(
+                        MakeEvolError(ErrorCode::InvalidEncoding, "unmatched closing brace in schema JSON",
+                                      static_cast<uint32_t>(i)));
+            }
+        } else if (byte == '[') {
+            ++bracketDepth;
+        } else if (byte == ']') {
+            --bracketDepth;
+            if (bracketDepth < 0) {
+                return Result<void>::Failure(
+                        MakeEvolError(ErrorCode::InvalidEncoding, "unmatched closing bracket in schema JSON",
+                                      static_cast<uint32_t>(i)));
+            }
+        }
+    }
+    if (inString || escape || braceDepth != 0 || bracketDepth != 0) {
+        return Result<void>::Failure(
+                MakeEvolError(ErrorCode::InvalidEncoding, "truncated or unbalanced schema JSON",
+                              static_cast<uint32_t>(json.Size() <= UINT32_MAX ? json.Size() : UINT32_MAX)));
+    }
+
+    ClassDB staged(targetDb.Allocator());
+    const Result<void> stagedImport = staged.ImportApiSchemaJson(json);
+    if (stagedImport.IsErr()) {
+        return stagedImport;
+    }
+
+    for (size_t i = 0; i < staged.EnumCount(); ++i) {
+        const EnumInfo* e = staged.EnumAt(i);
+        if (e == nullptr || !e->name.IsValid()) {
+            return Result<void>::Failure(MakeEvolError(ErrorCode::InvalidArgument, "imported enum name is invalid"));
+        }
+        if (const Result<void> enumNameCheck = ValidateSchemaEvolutionName(e->name.View()); enumNameCheck.IsErr()) {
+            return enumNameCheck;
+        }
+        for (size_t v = 0; v < e->values.Size(); ++v) {
+            const EnumValueInfo* val = e->values.TryGet(v);
+            if (val == nullptr || !val->name.IsValid()) {
+                return Result<void>::Failure(
+                        MakeEvolError(ErrorCode::InvalidArgument, "imported enum value name is invalid"));
+            }
+            if (const Result<void> valNameCheck = ValidateSchemaEvolutionName(val->name.View()); valNameCheck.IsErr()) {
+                return valNameCheck;
+            }
+        }
+    }
+
+    for (size_t i = 0; i < staged.TypeCount(); ++i) {
+        const TypeInfo* t = staged.TypeAt(i);
+        if (t == nullptr) {
+            return Result<void>::Failure(MakeEvolError(ErrorCode::InternalError, "staged type missing"));
+        }
+        if (const Result<void> typeCheck = ValidateTypeAliasesAndNames(*t); typeCheck.IsErr()) {
+            return typeCheck;
+        }
+    }
+
+    return targetDb.ImportApiSchemaJson(json);
+}
+
 Result<SchemaDiffReport> CompareSchemas(const ClassDB& baseline, const ClassDB& candidate, CompatibilityPolicy policy,
                                         AllocatorContext allocator) noexcept {
     if (!allocator.IsValid()) {
@@ -1180,6 +1465,11 @@ Result<void> PropertyBag::SetById(uint64_t stableFieldId, StringView name, const
     if (stableFieldId == 0) {
         return Result<void>::Failure(MakeEvolError(ErrorCode::InvalidArgument, "stableFieldId must be non-zero"));
     }
+    if (!name.IsEmpty()) {
+        if (const Result<void> nameCheck = ValidateSchemaEvolutionName(name); nameCheck.IsErr()) {
+            return nameCheck;
+        }
+    }
     Variant copied;
     if (!DeepCopyVariant(value, m_allocator, copied)) {
         return Result<void>::Failure(MakeEvolError(ErrorCode::OutOfMemory, "PropertyBag value copy failed"));
@@ -1213,8 +1503,8 @@ Result<void> PropertyBag::SetByName(StringView name, const Variant& value) noexc
     if (!m_allocator.IsValid()) {
         return Result<void>::Failure(MakeEvolError(ErrorCode::OutOfMemory, "PropertyBag has no allocator"));
     }
-    if (name.IsEmpty()) {
-        return Result<void>::Failure(MakeEvolError(ErrorCode::InvalidArgument, "property name must be non-empty"));
+    if (const Result<void> nameCheck = ValidateSchemaEvolutionName(name); nameCheck.IsErr()) {
+        return nameCheck;
     }
     Variant copied;
     if (!DeepCopyVariant(value, m_allocator, copied)) {
@@ -1458,6 +1748,14 @@ Result<void> MigrateRecord(const ClassDB& targetDb, const MigrationDescriptor& d
     if (!descriptor.isValid) {
         return failAndRollback(ErrorCode::InvalidArgument, 0, StringView(), "migration descriptor is invalid");
     }
+    if (descriptor.fromSchemaVersion == 0 || descriptor.toSchemaVersion < descriptor.fromSchemaVersion ||
+        descriptor.toSemanticVersion < descriptor.fromSemanticVersion) {
+        return failAndRollback(ErrorCode::VersionMismatch, 0, StringView(),
+                               "migration descriptor downgrades schema or semantic version");
+    }
+    if (record.schemaVersion == 0 || !record.semanticVersion.IsValid()) {
+        return failAndRollback(ErrorCode::VersionMismatch, 0, StringView(), "record schema or semantic version is zero");
+    }
     if (record.typeGuid != descriptor.typeGuid) {
         return failAndRollback(ErrorCode::IncompatibleContent, 0, StringView(),
                                "record typeGuid does not match migration descriptor");
@@ -1465,6 +1763,10 @@ Result<void> MigrateRecord(const ClassDB& targetDb, const MigrationDescriptor& d
     const TypeInfo* targetType = targetDb.FindByGuid(descriptor.typeGuid);
     if (targetType == nullptr) {
         return failAndRollback(ErrorCode::NotFound, 0, StringView(), "target type not registered in ClassDB");
+    }
+    if (const Result<void> targetValid = ValidateTypeAliasesAndNames(*targetType); targetValid.IsErr()) {
+        return failAndRollback(targetValid.Code(), 0, targetType->name.View(),
+                               "target schema failed alias/name validation");
     }
     if (record.schemaVersion > targetType->schemaVersion || record.semanticVersion > targetType->semanticVersion) {
         return failAndRollback(ErrorCode::VersionMismatch, 0, StringView(), "record version newer than target schema");

@@ -13,6 +13,22 @@
 
 namespace nova {
 
+inline constexpr size_t kMaxSchemaFieldNameLength = 128;
+inline constexpr size_t kMaxSchemaJsonBytes = 4u * 1024u * 1024u;
+
+// Canonical exactTypeGuid constants for fixed-width scalar properties carried
+// inside VariantType::Int64 / VariantType::Float64.
+inline constexpr TypeGUID kExactTypeGuidInt8 = UINT64_C(1000008);
+inline constexpr TypeGUID kExactTypeGuidInt16 = UINT64_C(1000016);
+inline constexpr TypeGUID kExactTypeGuidInt32 = UINT64_C(1000032);
+inline constexpr TypeGUID kExactTypeGuidInt64 = UINT64_C(1000064);
+inline constexpr TypeGUID kExactTypeGuidUInt8 = UINT64_C(2000008);
+inline constexpr TypeGUID kExactTypeGuidUInt16 = UINT64_C(2000016);
+inline constexpr TypeGUID kExactTypeGuidUInt32 = UINT64_C(2000032);
+inline constexpr TypeGUID kExactTypeGuidUInt64 = UINT64_C(2000064);
+inline constexpr TypeGUID kExactTypeGuidFloat32 = UINT64_C(3000032);
+inline constexpr TypeGUID kExactTypeGuidFloat64 = UINT64_C(3000064);
+
 enum class SchemaChangeSeverity : uint8_t {
     Info = 0,
     SafeAdditive = 1,
@@ -63,6 +79,8 @@ enum class SchemaChangeKind : uint8_t {
     MethodIncompatible,
     SignalAdded,
     SignalIncompatible,
+    PropertyAliasCycle,
+    PropertyInvalidName,
 };
 
 [[nodiscard]] constexpr const char* SchemaChangeKindName(SchemaChangeKind kind) noexcept {
@@ -99,6 +117,8 @@ enum class SchemaChangeKind : uint8_t {
         case SchemaChangeKind::MethodIncompatible: return "MethodIncompatible";
         case SchemaChangeKind::SignalAdded: return "SignalAdded";
         case SchemaChangeKind::SignalIncompatible: return "SignalIncompatible";
+        case SchemaChangeKind::PropertyAliasCycle: return "PropertyAliasCycle";
+        case SchemaChangeKind::PropertyInvalidName: return "PropertyInvalidName";
     }
     return "Unknown";
 }
@@ -126,6 +146,110 @@ enum class SchemaChangeKind : uint8_t {
     }
     return false;
 }
+
+// Returns true when changing a scalar exactTypeGuid from `fromExact` to `toExact`
+// narrows integer/floating bit width or loses sign/range representation
+// (e.g. u64->u32, i64->i32, f64->f32, u64->i64, f64->i64).
+[[nodiscard]] constexpr bool IsNarrowingExactTypeChange(TypeGUID fromExact, TypeGUID toExact) noexcept {
+    if (fromExact == toExact || fromExact == kInvalidTypeGuid || toExact == kInvalidTypeGuid) {
+        return false;
+    }
+    auto scalarBitWidth = [](TypeGUID g) noexcept -> uint32_t {
+        switch (g) {
+            case kExactTypeGuidInt8:
+            case kExactTypeGuidUInt8:
+                return 8u;
+            case kExactTypeGuidInt16:
+            case kExactTypeGuidUInt16:
+                return 16u;
+            case kExactTypeGuidInt32:
+            case kExactTypeGuidUInt32:
+            case kExactTypeGuidFloat32:
+                return 32u;
+            case kExactTypeGuidInt64:
+            case kExactTypeGuidUInt64:
+            case kExactTypeGuidFloat64:
+                return 64u;
+            default:
+                return 0u;
+        }
+    };
+    auto isSignedInt = [](TypeGUID g) noexcept -> bool {
+        return g == kExactTypeGuidInt8 || g == kExactTypeGuidInt16 || g == kExactTypeGuidInt32 ||
+               g == kExactTypeGuidInt64;
+    };
+    auto isUnsignedInt = [](TypeGUID g) noexcept -> bool {
+        return g == kExactTypeGuidUInt8 || g == kExactTypeGuidUInt16 || g == kExactTypeGuidUInt32 ||
+               g == kExactTypeGuidUInt64;
+    };
+    auto isFloat = [](TypeGUID g) noexcept -> bool {
+        return g == kExactTypeGuidFloat32 || g == kExactTypeGuidFloat64;
+    };
+
+    const uint32_t fromBits = scalarBitWidth(fromExact);
+    const uint32_t toBits = scalarBitWidth(toExact);
+    if (fromBits == 0u || toBits == 0u) {
+        return false;
+    }
+    if (isFloat(fromExact)) {
+        // Float -> narrower float, or float -> any integer loses fractional/exponent range.
+        return !isFloat(toExact) || toBits < fromBits;
+    }
+    if (isFloat(toExact)) {
+        // 64-bit integers cannot be represented losslessly in f32 or f64 (53-bit significand).
+        return fromBits >= 64u || (fromBits >= 32u && toBits <= 32u);
+    }
+    if (isSignedInt(fromExact) && isSignedInt(toExact)) {
+        return toBits < fromBits;
+    }
+    if (isUnsignedInt(fromExact) && isUnsignedInt(toExact)) {
+        return toBits < fromBits;
+    }
+    // Cross-sign integer conversion: unsigned -> signed of <= width loses top bit;
+    // signed -> unsigned of any width loses negative range.
+    if (isUnsignedInt(fromExact) && isSignedInt(toExact)) {
+        return toBits <= fromBits;
+    }
+    if (isSignedInt(fromExact) && isUnsignedInt(toExact)) {
+        return true;
+    }
+    return false;
+}
+
+// Returns true when changing a property's (VariantType, exactTypeGuid) narrows
+// representational width, dimensionality, sign range, or string domain.
+[[nodiscard]] constexpr bool IsNarrowingPropertyTypeChange(VariantType fromType, TypeGUID fromExact,
+                                                           VariantType toType, TypeGUID toExact) noexcept {
+    if (IsNarrowingVariantTypeChange(fromType, toType)) {
+        return true;
+    }
+    if (IsNarrowingExactTypeChange(fromExact, toExact)) {
+        return true;
+    }
+    if (fromType == VariantType::Int64 && fromExact == kInvalidTypeGuid && toType == VariantType::Int64 &&
+        (toExact == kExactTypeGuidInt8 || toExact == kExactTypeGuidInt16 || toExact == kExactTypeGuidInt32 ||
+         toExact == kExactTypeGuidUInt8 || toExact == kExactTypeGuidUInt16 || toExact == kExactTypeGuidUInt32)) {
+        return true;
+    }
+    if (fromType == VariantType::Float64 && fromExact == kInvalidTypeGuid && toType == VariantType::Float64 &&
+        toExact == kExactTypeGuidFloat32) {
+        return true;
+    }
+    return false;
+}
+
+// Validates a schema identifier/field/alias name (non-empty, bounded by
+// kMaxSchemaFieldNameLength, no embedded NUL or ASCII control characters).
+[[nodiscard]] Result<void> ValidateSchemaEvolutionName(StringView name) noexcept;
+
+// Validates all type, property, and alias names inside `type`, rejecting empty
+// or oversized names, self-aliases, duplicate aliases, and intra-type alias cycles.
+[[nodiscard]] Result<void> ValidateTypeAliasesAndNames(const TypeInfo& type) noexcept;
+
+// Fail-closed JSON schema import enforcing size bounds, NUL-free UTF-8,
+// structural JSON integrity, reflection ABI compatibility, bounded identifier
+// lengths, and alias/name invariants. Leaves `targetDb` untouched on any error.
+[[nodiscard]] Result<void> ImportSchemaForEvolution(ClassDB& targetDb, StringView json) noexcept;
 
 struct SchemaDiffEntry {
     SchemaChangeKind kind = SchemaChangeKind::None;

@@ -26,6 +26,7 @@ from export_schema import (
     canonical_digest,
     canonical_json,
     canonicalize,
+    check_schema_compatibility,
     load_json,
 )
 
@@ -354,6 +355,21 @@ def render_c_header(schema, types_info, api_schema_sha256):
     lines.append(
         "typedef struct NovaCallableRef { NovaEntityRef target; uint32_t method_id; uint32_t script_slot; } NovaCallableRef;"
     )
+    lines.append(
+        "typedef char nova_assert_string_view_ptr_width[(sizeof(const char*) == 4u || sizeof(const char*) == 8u) ? 1 : -1];"
+    )
+    lines.append(
+        "typedef char nova_assert_string_view_size[(sizeof(NovaStringView) == (sizeof(const char*) == 4u ? 12u : 16u)) ? 1 : -1];"
+    )
+    lines.append(
+        "typedef char nova_assert_string_view_data_off[(offsetof(NovaStringView, data) == 0u) ? 1 : -1];"
+    )
+    lines.append(
+        "typedef char nova_assert_string_view_len_off[(offsetof(NovaStringView, length) == sizeof(const char*)) ? 1 : -1];"
+    )
+    lines.append(
+        "typedef char nova_assert_string_view_res_off[(offsetof(NovaStringView, reserved) == sizeof(const char*) + 4u) ? 1 : -1];"
+    )
     lines.append("")
     lines.append("/* Reflected types */")
     for type_info in types_info:
@@ -440,6 +456,20 @@ def render_das_header(schema, types_info, enum_lookup, api_schema_sha256):
     lines.append("static_assert(sizeof(EntityRef) == 16, \"EntityRef layout\");")
     lines.append("static_assert(sizeof(AssetHandle) == 8, \"AssetHandle layout\");")
     lines.append("static_assert(sizeof(StringName) == 16, \"StringName layout\");")
+    lines.append("static_assert(sizeof(const char*) == 4u || sizeof(const char*) == 8u, \"StringView pointer width\");")
+    lines.append(
+        "static_assert(sizeof(StringView) == (sizeof(const char*) == 4u ? 12u : 16u), "
+        "\"StringView layout (12B wasm32 / 16B x64)\");"
+    )
+    lines.append(
+        "static_assert(alignof(StringView) == (sizeof(const char*) == 4u ? 4u : 8u), "
+        "\"StringView alignment (4B wasm32 / 8B x64)\");"
+    )
+    lines.append("static_assert(offsetof(StringView, data) == 0u, \"StringView::data offset\");")
+    lines.append("static_assert(offsetof(StringView, length) == sizeof(const char*), \"StringView::length offset\");")
+    lines.append(
+        "static_assert(offsetof(StringView, reserved) == sizeof(const char*) + 4u, \"StringView::reserved offset\");"
+    )
     lines.append("static_assert(sizeof(CallableRef) == 24, \"CallableRef layout\");")
     lines.append("")
     lines.append("struct EnumValueBinding {")
@@ -733,11 +763,52 @@ def render_markdown(schema, types_info, api_schema_sha256):
     return "\n".join(lines)
 
 
+def validate_type_layouts(schema):
+    """Fail-closed validation of reflected type size/alignment invariants."""
+    for type_obj in schema["types"]:
+        size = int(type_obj["size"])
+        alignment = int(type_obj["alignment"])
+        if alignment != 0 and (alignment & (alignment - 1)) != 0:
+            raise SchemaError(f"type '{type_obj['name']}': alignment {alignment} must be a power of two")
+        if size != 0 and alignment != 0 and (size % alignment) != 0:
+            raise SchemaError(
+                f"type '{type_obj['name']}': size {size} is not a multiple of alignment {alignment}"
+            )
+
+
+def check_schema_layout_and_compatibility(baseline_raw, candidate_raw):
+    """Fail-closed compatibility gate combining export_schema checks with type layout stability."""
+    baseline = canonicalize(baseline_raw)
+    candidate = canonicalize(candidate_raw)
+    validate_type_layouts(baseline)
+    validate_type_layouts(candidate)
+    errors = list(check_schema_compatibility(baseline, candidate))
+    cand_types = {t["guid"]: t for t in candidate["types"]}
+    for base_type in baseline["types"]:
+        cur_type = cand_types.get(base_type["guid"])
+        if cur_type is None:
+            continue
+        if (
+            cur_type["size"] != base_type["size"]
+            or cur_type["alignment"] != base_type["alignment"]
+            or cur_type["triviallyRelocatable"] != base_type["triviallyRelocatable"]
+        ):
+            errors.append(
+                f"type '{base_type['name']}' (guid={base_type['guid']}) layout changed: "
+                f"size={base_type['size']} alignment={base_type['alignment']} "
+                f"triviallyRelocatable={base_type['triviallyRelocatable']} -> "
+                f"size={cur_type['size']} alignment={cur_type['alignment']} "
+                f"triviallyRelocatable={cur_type['triviallyRelocatable']}"
+            )
+    return errors
+
+
 def generate_all(raw_schema):
     try:
         schema = canonicalize(raw_schema)
     except SchemaError:
         raise
+    validate_type_layouts(schema)
     if schema["abi"]["major"] != 1:
         raise SchemaError(
             f"unsupported ABI major {schema['abi']['major']} (generator supports major 1)"
@@ -761,11 +832,22 @@ def main(argv=None):
     parser.add_argument("--schema", required=True, type=Path, help="Canonical api_schema.json")
     parser.add_argument("--out-dir", required=True, type=Path, help="Output directory")
     parser.add_argument(
+        "--baseline",
+        type=Path,
+        default=None,
+        help="Optional baseline api_schema.json; rejects incompatible or layout-drifted schemas fail-closed",
+    )
+    parser.add_argument(
         "--manifest", type=Path, default=None, help="Optional JSON manifest with output SHA-256 digests"
     )
     args = parser.parse_args(argv)
     try:
         raw = load_json(args.schema)
+        if args.baseline is not None:
+            baseline_raw = load_json(args.baseline)
+            compat_errors = check_schema_layout_and_compatibility(baseline_raw, raw)
+            if compat_errors:
+                raise SchemaError("incompatible schema against baseline: " + "; ".join(compat_errors))
         api_schema_sha256 = canonical_digest(canonical_json(raw))
         outputs = generate_all(raw)
         args.out_dir.mkdir(parents=True, exist_ok=True)

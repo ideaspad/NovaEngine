@@ -860,6 +860,480 @@ void C19Evol05JsonSchemaExportRoundTrip(TestContext& context) {
     NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
 }
 
+void C19Evol06DuplicateAliasCyclesAndSelfAlias(TestContext& context) {
+    TestAllocator allocator;
+    {
+        // 1. Direct ValidateTypeAliasesAndNames checks: self-alias, duplicate alias, intra-type alias cycle.
+        {
+            ClassDB db(allocator.Context());
+            TypeInfo t{};
+            t.typeGuid = 9101;
+            t.name = Name(db, "AliasGuardType");
+            t.schemaVersion = 1;
+            t.properties = Array<PropertyInfo>(db.Allocator());
+            t.methods = Array<MethodInfo>(db.Allocator());
+            t.signals = Array<SignalInfo>(db.Allocator());
+
+            // 1a. Self-alias (hp aliases "hp") -> InvalidArgument
+            PropertyInfo selfProp = MakeEvolProperty(db, 1, "hp", VariantType::Int64, PropertyFlags::Save,
+                                                     Variant::FromInt64(10));
+            (void)selfProp.evolution.TryAddAlias(Name(db, "hp"));
+            (void)PushProp(t, selfProp);
+            const Result<void> selfRes = ValidateTypeAliasesAndNames(t);
+            NOVA_CHECK(context, selfRes.IsErr() && selfRes.Code() == ErrorCode::InvalidArgument);
+            const Result<TypeID> regSelf = db.RegisterType(t);
+            NOVA_CHECK(context, regSelf.IsErr() && regSelf.Code() == ErrorCode::InvalidArgument && db.TypeCount() == 0);
+
+            // 1b. Duplicate alias within same property (bypassing TryAddAlias) -> AlreadyExists
+            t.properties.Clear();
+            PropertyInfo dupAlias = MakeEvolProperty(db, 1, "hp", VariantType::Int64, PropertyFlags::Save,
+                                                     Variant::FromInt64(10));
+            dupAlias.evolution.aliases[0] = Name(db, "old_hp");
+            dupAlias.evolution.aliases[1] = Name(db, "old_hp");
+            dupAlias.evolution.aliasCount = 2;
+            (void)PushProp(t, dupAlias);
+            const Result<void> dupRes = ValidateTypeAliasesAndNames(t);
+            NOVA_CHECK(context, dupRes.IsErr() && dupRes.Code() == ErrorCode::AlreadyExists);
+
+            // 1c. Intra-type 2-cycle: prop1("alpha", alias="beta") <-> prop2("beta", alias="alpha") -> CyclicDependency
+            t.properties.Clear();
+            PropertyInfo p1 = MakeEvolProperty(db, 1, "alpha", VariantType::Int64, PropertyFlags::Save,
+                                               Variant::FromInt64(1));
+            PropertyInfo p2 = MakeEvolProperty(db, 2, "beta", VariantType::Int64, PropertyFlags::Save,
+                                               Variant::FromInt64(2));
+            (void)p1.evolution.TryAddAlias(Name(db, "beta"));
+            (void)p2.evolution.TryAddAlias(Name(db, "alpha"));
+            (void)PushProp(t, p1);
+            (void)PushProp(t, p2);
+            const Result<void> cycRes = ValidateTypeAliasesAndNames(t);
+            NOVA_CHECK(context, cycRes.IsErr() && cycRes.Code() == ErrorCode::CyclicDependency);
+
+            // 1d. Duplicate alias shared across two distinct properties -> AlreadyExists
+            t.properties.Clear();
+            PropertyInfo q1 = MakeEvolProperty(db, 1, "alpha", VariantType::Int64, PropertyFlags::Save,
+                                               Variant::FromInt64(1));
+            PropertyInfo q2 = MakeEvolProperty(db, 2, "beta", VariantType::Int64, PropertyFlags::Save,
+                                               Variant::FromInt64(2));
+            (void)q1.evolution.TryAddAlias(Name(db, "legacy_shared"));
+            (void)q2.evolution.TryAddAlias(Name(db, "legacy_shared"));
+            (void)PushProp(t, q1);
+            (void)PushProp(t, q2);
+            const Result<void> sharedRes = ValidateTypeAliasesAndNames(t);
+            NOVA_CHECK(context, sharedRes.IsErr() && sharedRes.Code() == ErrorCode::AlreadyExists);
+        }
+
+        // 2. Cross-version 2-cycle (id=10 "a"->"b", id=20 "b"->"a") rejected under ALL policies including AllowMajorBreaking.
+        {
+            ClassDB baseDb(allocator.Context());
+            ClassDB swapDb(allocator.Context());
+            auto buildPair = [](ClassDB& db, uint32_t ver, uint32_t maj, const char* n10, const char* n20) -> bool {
+                TypeInfo t{};
+                t.typeGuid = 9102;
+                t.name = Name(db, "SwapType");
+                t.schemaVersion = ver;
+                t.semanticVersion = SchemaSemVer{maj, 0, 0};
+                t.properties = Array<PropertyInfo>(db.Allocator());
+                t.methods = Array<MethodInfo>(db.Allocator());
+                t.signals = Array<SignalInfo>(db.Allocator());
+                (void)PushProp(t, MakeEvolProperty(db, 10, n10, VariantType::Int64, PropertyFlags::Save,
+                                                   Variant::FromInt64(1)));
+                (void)PushProp(t, MakeEvolProperty(db, 20, n20, VariantType::Int64, PropertyFlags::Save,
+                                                   Variant::FromInt64(2)));
+                return db.RegisterType(t).IsOk();
+            };
+            NOVA_CHECK(context, buildPair(baseDb, 1, 1, "a", "b") && baseDb.Freeze().IsOk());
+            NOVA_CHECK(context, buildPair(swapDb, 2, 2, "b", "a") && swapDb.Freeze().IsOk());
+
+            const Result<SchemaDiffReport> diffStrict =
+                    CompareSchemas(baseDb, swapDb, CompatibilityPolicy::StrictBackward, allocator.Context());
+            const Result<SchemaDiffReport> diffMajor =
+                    CompareSchemas(baseDb, swapDb, CompatibilityPolicy::AllowMajorBreaking, allocator.Context());
+            NOVA_CHECK(context, diffStrict.IsOk() && !diffStrict.Value().isCompatible);
+            NOVA_CHECK(context, diffMajor.IsOk() && !diffMajor.Value().isCompatible);
+            bool sawCycle = false;
+            for (size_t i = 0; diffMajor.IsOk() && i < diffMajor.Value().entries.Size(); ++i) {
+                const SchemaDiffEntry& e = *diffMajor.Value().entries.TryGet(i);
+                if (e.kind == SchemaChangeKind::PropertyAliasCycle && e.errorCode == ErrorCode::CyclicDependency) {
+                    sawCycle = true;
+                }
+            }
+            NOVA_CHECK(context, sawCycle);
+
+            const Result<MigrationDescriptor> desc = BuildMigrationDescriptor(
+                    baseDb, swapDb, 9102, CompatibilityPolicy::AllowMajorBreaking, allocator.Context());
+            NOVA_CHECK(context, desc.IsErr() && desc.Code() == ErrorCode::CyclicDependency);
+        }
+
+        // 3. Cross-version 3-cycle (a -> b -> c -> a) and alias hijack across fields -> CyclicDependency.
+        {
+            ClassDB baseDb(allocator.Context());
+            ClassDB rotDb(allocator.Context());
+            auto buildTri = [](ClassDB& db, uint32_t ver, const char* n1, const char* n2, const char* n3) -> bool {
+                TypeInfo t{};
+                t.typeGuid = 9103;
+                t.name = Name(db, "Cycle3Type");
+                t.schemaVersion = ver;
+                t.semanticVersion = SchemaSemVer{ver, 0, 0};
+                t.properties = Array<PropertyInfo>(db.Allocator());
+                t.methods = Array<MethodInfo>(db.Allocator());
+                t.signals = Array<SignalInfo>(db.Allocator());
+                (void)PushProp(t, MakeEvolProperty(db, 1, n1, VariantType::Int64, PropertyFlags::Save,
+                                                   Variant::FromInt64(1)));
+                (void)PushProp(t, MakeEvolProperty(db, 2, n2, VariantType::Int64, PropertyFlags::Save,
+                                                   Variant::FromInt64(2)));
+                (void)PushProp(t, MakeEvolProperty(db, 3, n3, VariantType::Int64, PropertyFlags::Save,
+                                                   Variant::FromInt64(3)));
+                return db.RegisterType(t).IsOk();
+            };
+            NOVA_CHECK(context, buildTri(baseDb, 1, "a", "b", "c"));
+            NOVA_CHECK(context, buildTri(rotDb, 2, "b", "c", "a"));
+            const Result<MigrationDescriptor> desc = BuildMigrationDescriptor(
+                    baseDb, rotDb, 9103, CompatibilityPolicy::AllowMajorBreaking, allocator.Context());
+            NOVA_CHECK(context, desc.IsErr() && desc.Code() == ErrorCode::CyclicDependency);
+        }
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
+}
+
+void C19Evol07EmptyAndOversizedFieldNames(TestContext& context) {
+    TestAllocator allocator;
+    {
+        // Build boundary strings: exact limit (128), oversized (129), embedded NUL, control char.
+        char exactName[kMaxSchemaFieldNameLength + 1];
+        memset(exactName, 'a', kMaxSchemaFieldNameLength);
+        exactName[kMaxSchemaFieldNameLength] = '\0';
+
+        char oversizedName[kMaxSchemaFieldNameLength + 2];
+        memset(oversizedName, 'b', kMaxSchemaFieldNameLength + 1);
+        oversizedName[kMaxSchemaFieldNameLength + 1] = '\0';
+
+        const char nulName[] = {'f', 'o', '\0', 'o'};
+        const char ctrlName[] = "bad\nname";
+
+        NOVA_CHECK(context, ValidateSchemaEvolutionName(StringView()).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(context, ValidateSchemaEvolutionName(StringView(exactName, kMaxSchemaFieldNameLength)).IsOk());
+        NOVA_CHECK(context,
+                   ValidateSchemaEvolutionName(StringView(oversizedName, kMaxSchemaFieldNameLength + 1)).Code() ==
+                           ErrorCode::OutOfCapacity);
+        NOVA_CHECK(context, ValidateSchemaEvolutionName(StringView(nulName, sizeof(nulName))).Code() ==
+                                    ErrorCode::InvalidEncoding);
+        NOVA_CHECK(context, ValidateSchemaEvolutionName(StringView(ctrlName)).Code() == ErrorCode::InvalidEncoding);
+
+        // PropertyBag SetByName / SetById guards (must not mutate bag on error).
+        PropertyBag bag(allocator.Context());
+        bag.typeGuid = 8001;
+        NOVA_CHECK(context, bag.SetByName(StringView(), Variant::FromInt64(1)).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(context, bag.SetByName(StringView(oversizedName, kMaxSchemaFieldNameLength + 1), Variant::FromInt64(1))
+                                    .Code() == ErrorCode::OutOfCapacity);
+        NOVA_CHECK(context, bag.SetByName(StringView(ctrlName), Variant::FromInt64(1)).Code() ==
+                                    ErrorCode::InvalidEncoding);
+        NOVA_CHECK(context, bag.SetById(10, StringView(oversizedName, kMaxSchemaFieldNameLength + 1),
+                                        Variant::FromInt64(1))
+                                    .Code() == ErrorCode::OutOfCapacity);
+        NOVA_CHECK(context, bag.SetById(10, StringView(nulName, sizeof(nulName)), Variant::FromInt64(1)).Code() ==
+                                    ErrorCode::InvalidEncoding);
+        NOVA_CHECK(context, bag.Count() == 0);
+        NOVA_CHECK(context, bag.SetByName(StringView(exactName, kMaxSchemaFieldNameLength), Variant::FromInt64(7)).IsOk());
+        NOVA_CHECK(context, bag.Count() == 1);
+
+        // CompareSchemas & BuildMigrationDescriptor fail-closed on oversized property name in candidate ClassDB.
+        ClassDB baseDb(allocator.Context());
+        ClassDB overDb(allocator.Context());
+        {
+            TypeInfo t1{};
+            t1.typeGuid = 9201;
+            t1.name = Name(baseDb, "NameBoundType");
+            t1.schemaVersion = 1;
+            t1.properties = Array<PropertyInfo>(baseDb.Allocator());
+            t1.methods = Array<MethodInfo>(baseDb.Allocator());
+            t1.signals = Array<SignalInfo>(baseDb.Allocator());
+            (void)PushProp(t1, MakeEvolProperty(baseDb, 1, "ok_name", VariantType::Int64, PropertyFlags::Save,
+                                                Variant::FromInt64(0)));
+            NOVA_CHECK(context, baseDb.RegisterType(t1).IsOk());
+
+            TypeInfo t2{};
+            t2.typeGuid = 9201;
+            t2.name = Name(overDb, "NameBoundType");
+            t2.schemaVersion = 2;
+            t2.properties = Array<PropertyInfo>(overDb.Allocator());
+            t2.methods = Array<MethodInfo>(overDb.Allocator());
+            t2.signals = Array<SignalInfo>(overDb.Allocator());
+            (void)PushProp(t2, MakeEvolProperty(overDb, 1, "ok_name", VariantType::Int64, PropertyFlags::Save,
+                                                Variant::FromInt64(0)));
+            PropertyInfo bigProp = MakeEvolProperty(overDb, 2, oversizedName, VariantType::Int64, PropertyFlags::Save,
+                                                    Variant::FromInt64(0));
+            (void)PushProp(t2, bigProp);
+            NOVA_CHECK(context, overDb.RegisterType(t2).IsOk());
+        }
+        const Result<SchemaDiffReport> overDiff =
+                CompareSchemas(baseDb, overDb, CompatibilityPolicy::StrictBackward, allocator.Context());
+        NOVA_CHECK(context, overDiff.IsOk() && !overDiff.Value().isCompatible);
+        const Result<MigrationDescriptor> overDesc = BuildMigrationDescriptor(
+                baseDb, overDb, 9201, CompatibilityPolicy::StrictBackward, allocator.Context());
+        NOVA_CHECK(context, overDesc.IsErr() && overDesc.Code() == ErrorCode::OutOfCapacity);
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
+}
+
+void C19Evol08VersionDowngradeAndScalarNarrowing(TestContext& context) {
+    TestAllocator allocator;
+    {
+        // 1. Direct scalar narrowing table verification: u64->u32, i64->i32, f64->f32, u64->i64, i32->u32, f64->i64.
+        NOVA_CHECK(context, IsNarrowingExactTypeChange(kExactTypeGuidUInt64, kExactTypeGuidUInt32));
+        NOVA_CHECK(context, IsNarrowingExactTypeChange(kExactTypeGuidInt64, kExactTypeGuidInt32));
+        NOVA_CHECK(context, IsNarrowingExactTypeChange(kExactTypeGuidFloat64, kExactTypeGuidFloat32));
+        NOVA_CHECK(context, IsNarrowingExactTypeChange(kExactTypeGuidUInt64, kExactTypeGuidInt64));
+        NOVA_CHECK(context, IsNarrowingExactTypeChange(kExactTypeGuidInt32, kExactTypeGuidUInt32));
+        NOVA_CHECK(context, IsNarrowingExactTypeChange(kExactTypeGuidFloat64, kExactTypeGuidInt64));
+        NOVA_CHECK(context, !IsNarrowingExactTypeChange(kExactTypeGuidUInt32, kExactTypeGuidUInt64));
+        NOVA_CHECK(context, !IsNarrowingExactTypeChange(kExactTypeGuidFloat32, kExactTypeGuidFloat64));
+        NOVA_CHECK(context, !IsNarrowingExactTypeChange(kExactTypeGuidInt32, kExactTypeGuidInt64));
+        NOVA_CHECK(context, IsNarrowingPropertyTypeChange(VariantType::Int64, kInvalidTypeGuid, VariantType::Int64,
+                                                          kExactTypeGuidUInt32));
+        NOVA_CHECK(context, IsNarrowingPropertyTypeChange(VariantType::Float64, kInvalidTypeGuid, VariantType::Float64,
+                                                          kExactTypeGuidFloat32));
+
+        // 2. CompareSchemas detects u64->u32 and f64->f32 as PropertyTypeNarrowed (Breaking / IncompatibleContent).
+        {
+            ClassDB v1(allocator.Context());
+            ClassDB v2Narrow(allocator.Context());
+            auto buildNumeric = [](ClassDB& db, uint32_t ver, TypeGUID comboExact, TypeGUID dtExact) -> bool {
+                TypeInfo t{};
+                t.typeGuid = 9301;
+                t.name = Name(db, "NumericContract");
+                t.schemaVersion = ver;
+                t.semanticVersion = SchemaSemVer{1, ver, 0};
+                t.properties = Array<PropertyInfo>(db.Allocator());
+                t.methods = Array<MethodInfo>(db.Allocator());
+                t.signals = Array<SignalInfo>(db.Allocator());
+                PropertyInfo combo = MakeEvolProperty(db, 10, "combo_id", VariantType::Int64,
+                                                      PropertyFlags::Readable | PropertyFlags::Save,
+                                                      Variant::FromInt64(1));
+                combo.exactTypeGuid = comboExact;
+                PropertyInfo dt = MakeEvolProperty(db, 20, "fixed_dt", VariantType::Float64,
+                                                   PropertyFlags::Readable | PropertyFlags::Save,
+                                                   Variant::FromFloat64(0.016666666666666666));
+                dt.exactTypeGuid = dtExact;
+                (void)PushProp(t, combo);
+                (void)PushProp(t, dt);
+                return db.RegisterType(t).IsOk();
+            };
+            NOVA_CHECK(context, buildNumeric(v1, 1, kExactTypeGuidUInt64, kExactTypeGuidFloat64));
+            NOVA_CHECK(context, buildNumeric(v2Narrow, 2, kExactTypeGuidUInt32, kExactTypeGuidFloat32));
+
+            const Result<SchemaDiffReport> diff =
+                    CompareSchemas(v1, v2Narrow, CompatibilityPolicy::StrictBackward, allocator.Context());
+            NOVA_CHECK(context, diff.IsOk() && !diff.Value().isCompatible && diff.Value().breakingCount == 2);
+            bool sawU64ToU32 = false;
+            bool sawF64ToF32 = false;
+            for (size_t i = 0; diff.IsOk() && i < diff.Value().entries.Size(); ++i) {
+                const SchemaDiffEntry& e = *diff.Value().entries.TryGet(i);
+                if (e.kind == SchemaChangeKind::PropertyTypeNarrowed && e.stableFieldId == 10 &&
+                    e.errorCode == ErrorCode::IncompatibleContent) {
+                    sawU64ToU32 = true;
+                }
+                if (e.kind == SchemaChangeKind::PropertyTypeNarrowed && e.stableFieldId == 20 &&
+                    e.errorCode == ErrorCode::IncompatibleContent) {
+                    sawF64ToF32 = true;
+                }
+            }
+            NOVA_CHECK(context, sawU64ToU32 && sawF64ToF32);
+            const Result<MigrationDescriptor> desc = BuildMigrationDescriptor(
+                    v1, v2Narrow, 9301, CompatibilityPolicy::StrictBackward, allocator.Context());
+            NOVA_CHECK(context, desc.IsErr() && desc.Code() == ErrorCode::IncompatibleContent);
+        }
+
+        // 3. Schema version downgrade (schemaVersion 2->1 and semanticVersion 1.1.0->1.0.0) rejected fail-closed.
+        {
+            ClassDB v1(allocator.Context());
+            ClassDB v2(allocator.Context());
+            NOVA_CHECK(context, BuildPlayerV1(v1) && v1.Freeze().IsOk());
+            NOVA_CHECK(context, BuildPlayerV2Additive(v2, false, true) && v2.Freeze().IsOk());
+
+            const Result<SchemaDiffReport> downDiff =
+                    CompareSchemas(v2, v1, CompatibilityPolicy::AllowMajorBreaking, allocator.Context());
+            NOVA_CHECK(context, downDiff.IsOk() && !downDiff.Value().isCompatible);
+            bool sawSchemaDown = false;
+            bool sawSemVerDown = false;
+            for (size_t i = 0; downDiff.IsOk() && i < downDiff.Value().entries.Size(); ++i) {
+                const SchemaDiffEntry& e = *downDiff.Value().entries.TryGet(i);
+                if (e.kind == SchemaChangeKind::SchemaVersionDowngraded && e.errorCode == ErrorCode::VersionMismatch) {
+                    sawSchemaDown = true;
+                }
+                if (e.kind == SchemaChangeKind::SemanticVersionDowngraded && e.errorCode == ErrorCode::VersionMismatch) {
+                    sawSemVerDown = true;
+                }
+            }
+            NOVA_CHECK(context, sawSchemaDown && sawSemVerDown);
+
+            const Result<MigrationDescriptor> downDesc = BuildMigrationDescriptor(
+                    v2, v1, 8001, CompatibilityPolicy::AllowMajorBreaking, allocator.Context());
+            NOVA_CHECK(context, downDesc.IsErr() && downDesc.Code() == ErrorCode::VersionMismatch);
+
+            // MigrateRecord rejects downgrading descriptor & version-0 record with full rollback.
+            PropertyBag bag(allocator.Context());
+            bag.typeGuid = 8001;
+            bag.schemaVersion = 2;
+            bag.semanticVersion = SchemaSemVer{1, 1, 0};
+            NOVA_CHECK(context, bag.SetById(10, StringView("health_points"), Variant::FromInt64(99)).IsOk());
+            const Result<PropertyBag> snap = bag.TryClone(allocator.Context());
+            NOVA_CHECK(context, snap.IsOk());
+
+            MigrationDescriptor badDesc{};
+            badDesc.typeGuid = 8001;
+            badDesc.fromSchemaVersion = 2;
+            badDesc.toSchemaVersion = 1;
+            badDesc.fromSemanticVersion = SchemaSemVer{1, 1, 0};
+            badDesc.toSemanticVersion = SchemaSemVer{1, 0, 0};
+            badDesc.steps = Array<MigrationStep>(allocator.Context());
+            badDesc.isValid = true;
+            MigrationReport rep{};
+            const Result<void> migDown = MigrateRecord(v1, badDesc, bag, rep);
+            NOVA_CHECK(context, migDown.IsErr() && migDown.Code() == ErrorCode::VersionMismatch && rep.rolledBack);
+            NOVA_CHECK(context, snap.IsOk() && bag.Equals(snap.Value()));
+
+            bag.schemaVersion = 0;
+            Result<MigrationDescriptor> validDesc =
+                    BuildMigrationDescriptor(v1, v2, 8001, CompatibilityPolicy::StrictAliasRequired, allocator.Context());
+            NOVA_CHECK(context, validDesc.IsOk());
+            if (validDesc.IsOk()) {
+                const Result<void> migZero = MigrateRecord(v2, validDesc.Value(), bag, rep);
+                NOVA_CHECK(context, migZero.IsErr() && migZero.Code() == ErrorCode::VersionMismatch && rep.rolledBack);
+            }
+        }
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
+}
+
+void C19Evol09TruncatedAndCorruptJsonSchemaImport(TestContext& context) {
+    TestAllocator allocator;
+    {
+        // Export a canonical baseline JSON to slice for deterministic truncation fuzzing.
+        ClassDB source(allocator.Context());
+        NOVA_CHECK(context, BuildPlayerV2Additive(source, false, true) && source.Freeze().IsOk());
+        const Result<String> exported = source.ExportApiSchemaJson();
+        NOVA_CHECK(context, exported.IsOk());
+        if (exported.IsErr()) {
+            return;
+        }
+        const StringView fullJson = exported.Value().View();
+
+        // 1. Clean import succeeds via ImportSchemaForEvolution.
+        {
+            ClassDB clean(allocator.Context());
+            NOVA_CHECK(context, ImportSchemaForEvolution(clean, fullJson).IsOk() && clean.TypeCount() == 1);
+            // Frozen target rejected with InvalidState.
+            NOVA_CHECK(context, clean.Freeze().IsOk());
+            NOVA_CHECK(context, ImportSchemaForEvolution(clean, fullJson).Code() == ErrorCode::InvalidState);
+        }
+
+        // 2. Truncated prefixes across the entire JSON must fail closed with deterministic error & 0 leaks.
+        size_t trimmedEnd = fullJson.Size();
+        while (trimmedEnd > 0 &&
+               (fullJson[trimmedEnd - 1] == '\n' || fullJson[trimmedEnd - 1] == '\r' ||
+                fullJson[trimmedEnd - 1] == ' ' || fullJson[trimmedEnd - 1] == '\t')) {
+            --trimmedEnd;
+        }
+        for (size_t cut = 0; cut < trimmedEnd; cut += (cut < 64 ? 7 : 37)) {
+            ClassDB scratch(allocator.Context());
+            const Result<void> res = ImportSchemaForEvolution(scratch, StringView(fullJson.Data(), cut));
+            const ErrorCode expected = (cut == 0) ? ErrorCode::InvalidArgument : ErrorCode::InvalidEncoding;
+            NOVA_CHECK(context, res.IsErr() && res.Code() == expected && scratch.TypeCount() == 0 &&
+                                        scratch.EnumCount() == 0);
+        }
+        // Final-byte truncation (missing closing '}').
+        {
+            ClassDB scratch(allocator.Context());
+            const Result<void> res =
+                    ImportSchemaForEvolution(scratch, StringView(fullJson.Data(), trimmedEnd - 1));
+            NOVA_CHECK(context, res.IsErr() && res.Code() == ErrorCode::InvalidEncoding && scratch.TypeCount() == 0);
+        }
+
+        // 3. Corrupt JSON payloads: trailing garbage, embedded NUL, bad escape, non-finite float, overflow uint64,
+        //    unknown VariantType, self-alias in JSON, oversized field name (>128 chars).
+        {
+            ClassDB scratch(allocator.Context());
+            String withTrailing(allocator.Context());
+            NOVA_CHECK(context, withTrailing.TryAssign(fullJson) && withTrailing.TryAppend(StringView(" trailing")));
+            NOVA_CHECK(context, ImportSchemaForEvolution(scratch, withTrailing.View()).Code() ==
+                                        ErrorCode::InvalidEncoding);
+
+            const char embeddedNul[] = "{\"schemaVersion\":1,\0\"abi\":{\"major\":1,\"minor\":0}}";
+            NOVA_CHECK(context, ImportSchemaForEvolution(scratch, StringView(embeddedNul, sizeof(embeddedNul) - 1))
+                                        .Code() == ErrorCode::InvalidEncoding);
+
+            NOVA_CHECK(context, ImportSchemaForEvolution(
+                                        scratch, StringView("{\"schemaVersion\":1,\"abi\":{\"major\":1,\"minor\":0},"
+                                                            "\"enums\":[],\"types\":[{\"guid\":\"1\",\"name\":\"Bad\\u12\"}]}"))
+                                        .Code() == ErrorCode::InvalidEncoding);
+
+            NOVA_CHECK(context, ImportSchemaForEvolution(
+                                        scratch, StringView("{\"schemaVersion\":1,\"abi\":{\"major\":1,\"minor\":0},"
+                                                            "\"enums\":[],\"types\":[{\"guid\":\"99999999999999999999999999\",\"name\":\"T\"}]}"))
+                                        .Code() == ErrorCode::InvalidEncoding);
+
+            NOVA_CHECK(context,
+                       ImportSchemaForEvolution(
+                               scratch,
+                               StringView("{\"schemaVersion\":1,\"abi\":{\"major\":1,\"minor\":0},\"enums\":[],"
+                                          "\"types\":[{\"guid\":\"9401\",\"name\":\"BadType\",\"schemaVersion\":1,"
+                                          "\"size\":8,\"alignment\":8,\"triviallyRelocatable\":true,"
+                                          "\"properties\":[{\"stableFieldId\":\"1\",\"name\":\"x\",\"type\":\"BogusType\","
+                                          "\"exactTypeGuid\":\"0\",\"flags\":[\"Save\"],"
+                                          "\"defaultValue\":{\"type\":\"Int64\",\"value\":\"0\"}}],"
+                                          "\"methods\":[],\"signals\":[],\"tombstoneFieldIds\":[]}]}"))
+                               .Code() == ErrorCode::InvalidArgument);
+
+            // Self-alias inside JSON fails closed with InvalidArgument.
+            NOVA_CHECK(context,
+                       ImportSchemaForEvolution(
+                               scratch,
+                               StringView("{\"schemaVersion\":1,\"abi\":{\"major\":1,\"minor\":0},\"enums\":[],"
+                                          "\"types\":[{\"guid\":\"9402\",\"name\":\"SelfAliasJson\",\"schemaVersion\":1,"
+                                          "\"size\":8,\"alignment\":8,\"triviallyRelocatable\":true,"
+                                          "\"properties\":[{\"stableFieldId\":\"1\",\"name\":\"hp\",\"type\":\"Int64\","
+                                          "\"exactTypeGuid\":\"0\",\"flags\":[\"Save\"],"
+                                          "\"defaultValue\":{\"type\":\"Int64\",\"value\":\"0\"},\"aliases\":[\"hp\"]}],"
+                                          "\"methods\":[],\"signals\":[],\"tombstoneFieldIds\":[]}]}"))
+                               .Code() == ErrorCode::InvalidArgument);
+
+            // Duplicate alias inside JSON fails closed with OutOfCapacity (from TryAddAlias in ClassDB import).
+            NOVA_CHECK(context,
+                       ImportSchemaForEvolution(
+                               scratch,
+                               StringView("{\"schemaVersion\":1,\"abi\":{\"major\":1,\"minor\":0},\"enums\":[],"
+                                          "\"types\":[{\"guid\":\"9403\",\"name\":\"DupAliasJson\",\"schemaVersion\":1,"
+                                          "\"size\":8,\"alignment\":8,\"triviallyRelocatable\":true,"
+                                          "\"properties\":[{\"stableFieldId\":\"1\",\"name\":\"hp\",\"type\":\"Int64\","
+                                          "\"exactTypeGuid\":\"0\",\"flags\":[\"Save\"],"
+                                          "\"defaultValue\":{\"type\":\"Int64\",\"value\":\"0\"},\"aliases\":[\"old\",\"old\"]}],"
+                                          "\"methods\":[],\"signals\":[],\"tombstoneFieldIds\":[]}]}"))
+                               .Code() == ErrorCode::OutOfCapacity);
+
+            // Oversized field name (129 chars) inside JSON fails closed with OutOfCapacity and leaves scratch untouched.
+            String oversizedJson(allocator.Context());
+            char bigName[kMaxSchemaFieldNameLength + 2];
+            memset(bigName, 'z', kMaxSchemaFieldNameLength + 1);
+            bigName[kMaxSchemaFieldNameLength + 1] = '\0';
+            NOVA_CHECK(context,
+                       oversizedJson.TryAssign(StringView(
+                               "{\"schemaVersion\":1,\"abi\":{\"major\":1,\"minor\":0},\"enums\":[],"
+                               "\"types\":[{\"guid\":\"9404\",\"name\":\"OverNameJson\",\"schemaVersion\":1,"
+                               "\"size\":8,\"alignment\":8,\"triviallyRelocatable\":true,"
+                               "\"properties\":[{\"stableFieldId\":\"1\",\"name\":\"")) &&
+                               oversizedJson.TryAppend(StringView(bigName, kMaxSchemaFieldNameLength + 1)) &&
+                               oversizedJson.TryAppend(StringView(
+                                       "\",\"type\":\"Int64\",\"exactTypeGuid\":\"0\",\"flags\":[\"Save\"],"
+                                       "\"defaultValue\":{\"type\":\"Int64\",\"value\":\"0\"}}],"
+                                       "\"methods\":[],\"signals\":[],\"tombstoneFieldIds\":[]}]}")));
+            NOVA_CHECK(context, ImportSchemaForEvolution(scratch, oversizedJson.View()).Code() ==
+                                        ErrorCode::OutOfCapacity);
+            NOVA_CHECK(context, scratch.TypeCount() == 0 && scratch.EnumCount() == 0);
+        }
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
+}
+
 } // namespace
 
 void RunSchemaEvolutionTests(TestContext& context) {
@@ -869,6 +1343,13 @@ void RunSchemaEvolutionTests(TestContext& context) {
     RunCase(context, "C19-EVOL-04 transactional rollback on invalid migration value",
             C19Evol04TransactionalRollbackOnInvalidValues);
     RunCase(context, "C19-EVOL-05 JSON schema export and import round-trip", C19Evol05JsonSchemaExportRoundTrip);
+    RunCase(context, "C19-EVOL-06 duplicate alias cycles and self-alias guards",
+            C19Evol06DuplicateAliasCyclesAndSelfAlias);
+    RunCase(context, "C19-EVOL-07 empty and oversized field name guards", C19Evol07EmptyAndOversizedFieldNames);
+    RunCase(context, "C19-EVOL-08 schema version downgrade and scalar narrowing",
+            C19Evol08VersionDowngradeAndScalarNarrowing);
+    RunCase(context, "C19-EVOL-09 truncated and corrupt JSON schema import",
+            C19Evol09TruncatedAndCorruptJsonSchemaImport);
 }
 
 } // namespace nova::test

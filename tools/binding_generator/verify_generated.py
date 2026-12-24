@@ -31,6 +31,22 @@ INCLUDE_PATTERN = re.compile(r'^\s*#\s*include\s*([<"])([^>"]+)[>"]', re.MULTILI
 PRIVATE_HEADER_PATTERN = re.compile(r'(?:engine/|tools/|third_party/|foundation/|kernel/|platform/|scene/)')
 
 
+def verify_string_view_layout_assertions(filename, text):
+    """Ensure generated headers carry explicit StringView/NovaStringView cross-ABI layout assertions."""
+    errors = []
+    if filename.endswith(".h"):
+        if "NovaStringView" in text:
+            if not re.search(r"sizeof\s*\(\s*NovaStringView\s*\)\s*==\s*\(\s*sizeof\s*\(\s*const\s+char\s*\*\s*\)\s*==\s*4u\s*\?\s*12u\s*:\s*16u\s*\)", text):
+                errors.append(f"{filename}: missing NovaStringView 12B/16B layout assertion")
+    elif filename.endswith(".hpp"):
+        if "struct StringView" in text:
+            if not re.search(r"static_assert\s*\(\s*sizeof\s*\(\s*StringView\s*\)", text):
+                errors.append(f"{filename}: missing static_assert(sizeof(StringView) ...)")
+            if not re.search(r"static_assert\s*\(\s*alignof\s*\(\s*StringView\s*\)", text):
+                errors.append(f"{filename}: missing static_assert(alignof(StringView) ...)")
+    return errors
+
+
 def scan_generated_source(filename, text):
     """Return list of violation strings (STL tokens or forbidden includes)."""
     violations = list(cpp_violations(filename, text))
@@ -91,17 +107,43 @@ def verify_outputs(out_dir, c_compilers, cpp_compilers, work_dir):
     violations = []
     for name, text in generated_sources.items():
         violations.extend(scan_generated_source(name, text))
+        violations.extend(verify_string_view_layout_assertions(name, text))
     if violations:
-        raise RuntimeError("generated output has STL/include violations:\n" + "\n".join(violations))
+        raise RuntimeError("generated output has STL/include/layout violations:\n" + "\n".join(violations))
 
     work_dir = Path(work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
     c_probe = work_dir / "generated_c_probe.c"
-    c_probe.write_text('#include "engine_c_api.h"\nint nova_probe_touch(void) { return 0; }\n', encoding="utf-8")
+    c_probe.write_text(
+        '#include "engine_c_api.h"\n'
+        "typedef char probe_sv_size[(sizeof(NovaStringView) == (sizeof(void*) == 4u ? 12u : 16u)) ? 1 : -1];\n"
+        "typedef char probe_sv_off[(offsetof(NovaStringView, length) == sizeof(void*)) ? 1 : -1];\n"
+        "int nova_probe_touch(void) { return (int)sizeof(NovaStringView); }\n",
+        encoding="utf-8",
+    )
     cpp_probe = work_dir / "generated_cpp_probe.cpp"
-    cpp_probe.write_text('#include "das_bindings.hpp"\n', encoding="utf-8")
+    cpp_probe.write_text(
+        '#include "das_bindings.hpp"\n'
+        "static_assert(sizeof(nova::generated::das_bindings::StringView) == (sizeof(void*) == 4u ? 12u : 16u),\n"
+        '              "probe StringView sizeof 12B wasm32 / 16B x64");\n'
+        "static_assert(alignof(nova::generated::das_bindings::StringView) == (sizeof(void*) == 4u ? 4u : 8u),\n"
+        '              "probe StringView alignof 4B wasm32 / 8B x64");\n',
+        encoding="utf-8",
+    )
     combined_probe = work_dir / "generated_combined_probe.cpp"
-    combined_probe.write_text('#include "engine_c_api.h"\n#include "das_bindings.hpp"\n', encoding="utf-8")
+    combined_probe.write_text(
+        '#include "engine_c_api.h"\n'
+        '#include "das_bindings.hpp"\n'
+        "static_assert(sizeof(NovaStringView) == sizeof(nova::generated::das_bindings::StringView),\n"
+        '              "C/C++ StringView size parity");\n'
+        "static_assert(alignof(NovaStringView) == alignof(nova::generated::das_bindings::StringView),\n"
+        '              "C/C++ StringView alignment parity");\n'
+        "static_assert(offsetof(NovaStringView, length) == offsetof(nova::generated::das_bindings::StringView, length),\n"
+        '              "C/C++ StringView length offset parity");\n'
+        "static_assert(offsetof(NovaStringView, reserved) == offsetof(nova::generated::das_bindings::StringView, reserved),\n"
+        '              "C/C++ StringView reserved offset parity");\n',
+        encoding="utf-8",
+    )
 
     for compiler in c_compilers:
         output = work_dir / f"generated_c_probe_{Path(compiler).stem}.o"
@@ -176,7 +218,13 @@ def verify_outputs(out_dir, c_compilers, cpp_compilers, work_dir):
     private_findings = scan_generated_source("injected_private.h", injected_private)
     if not private_findings or not any("kernel.hpp" in finding for finding in private_findings):
         raise RuntimeError("negative control failed: injected private header was not detected")
-    print("PASS negative control: forbidden STL container and private header detected")
+    stripped_sv = "\n".join(
+        line for line in generated_sources["das_bindings.hpp"].splitlines() if "StringView" not in line or "struct StringView" in line
+    )
+    sv_findings = verify_string_view_layout_assertions("missing_sv_assert.hpp", stripped_sv)
+    if len(sv_findings) < 2:
+        raise RuntimeError("negative control failed: missing StringView layout assertions were not detected")
+    print("PASS negative control: forbidden STL container, private header, and missing StringView layout assertions detected")
     print("PASS generated verification complete")
 
 
