@@ -7,16 +7,23 @@ using LocaleTestConsumer = UiLocaleConsumer<i18n::ICheckedLocaleConsumer, i18n::
 class LocaleHud final : public LocaleTestConsumer {
 public:
     using LocaleTestConsumer::LocaleTestConsumer;
-    enum class Fault { None, Length, LastWrite, Layout, Missing, Full, Upload, Closed, Surface };
+    enum class Fault { None, Length, LastWrite, Layout, Missing, Full, Upload, Closed, Surface, AliasLive };
     Fault fault = Fault::None;
     uint32_t writes = 0;
 #if defined(NOVA_UI_VERIFY_LOCALE)
     i18n::LocalizationServer* translations = nullptr;
 #endif
     UiLocaleView staged{};
+    UiContextHandle aliasTarget{};
+    const char* ctxOddName = "hud_a";
+    const char* ctxEvenName = "hud_b";
 
     Result<void> BuildLocale(UiSystem& ui, const i18n::LocaleSnapshot& snapshot, UiLocaleView& out) noexcept override {
         writes = 0;
+        if (fault == Fault::AliasLive) {
+            out.context = aliasTarget;
+            return Result<void>::Success();
+        }
         const StringView model("hud");
         StringView label(snapshot.generation == 1u ? "Ready" : (fault == Fault::Upload ? "上传" : "重试"));
 #if defined(NOVA_UI_VERIFY_LOCALE)
@@ -27,7 +34,8 @@ public:
         memset(tooLong, 'x', sizeof(tooLong));
         const StringView last = fault == Fault::Length ? StringView(tooLong, sizeof(tooLong)) : label;
         if (last.Size() >= 128u) return Error{ErrorCode::BufferTooSmall, model, StringView("seven"), 7u};
-        const auto created = ui.CreateContext(StringView(snapshot.generation == 1u ? "hud_a" : "hud_b"), 640, 480);
+        const auto created = ui.CreateContext(
+            StringView((snapshot.generation & 1u) != 0u ? ctxOddName : ctxEvenName), 640, 480);
         if (!created) return created.GetError();
         out.context = created.Value();
         auto result = ui.CreateDataModel(out.context, model);
@@ -188,7 +196,16 @@ void TestC15Locale() noexcept {
     CHECK(unit, newRect && ui.ProcessPointerClick(live.context, newRect.Value().CenterX(), newRect.Value().CenterY(), 99u));
     CHECK(unit, ui.PendingActionEvents(live.context).Size() == 1u);
     CHECK(unit, hud.ReleaseView(live.document));
+    // Double-release or invalid handle release must be rejected cleanly.
+    CHECK(unit, !hud.ReleaseView(live.document));
+    CHECK(unit, !hud.ReleaseView(UiDocumentHandle{}));
     CHECK(unit, !hud.CollectRetired(*fx.device) && ui.IsContextAlive(old.context));
+
+    // Backpressure: while the retired layout is still held, another PrepareLocale must fail with InvalidState.
+    i18n::LocaleSnapshot gen3(fx.allocator);
+    gen3.generation = 3u;
+    CHECK(unit, checked.PrepareLocale(gen3, next).Code() == ErrorCode::InvalidState);
+
     // NullDevice gives us a controllable submission timeline for the old reader.
     rhi::CommandEncoder encoder;
     CHECK(unit, encoder.Initialize(*fx.device, fx.allocator).IsOk());
@@ -198,11 +215,101 @@ void TestC15Locale() noexcept {
     const auto token = fx.device->Submit(commands.Value());
     CHECK(unit, token && hud.ReleaseView(old.document, token.Value()));
     CHECK(unit, !hud.CollectRetired(*fx.device) && ui.IsContextAlive(old.context));
+    // Still blocked while GPU submission token for retired view is in-flight.
+    CHECK(unit, checked.PrepareLocale(gen3, next).Code() == ErrorCode::InvalidState);
     fx.device->CompleteAllSubmissions();
     CHECK(unit, hud.CollectRetired(*fx.device) && !ui.IsContextAlive(old.context));
     CHECK(unit, ui.GetElementRect(old.anchor).IsErr());
+
+    // Out-of-sequence generation, missing pending validation, and live-context aliasing guards.
+    CHECK(unit, checked.PrepareLocale(gen3, current).Code() == ErrorCode::InvalidState);
+    CHECK(unit, checked.PrepareLocale(next, next).Code() == ErrorCode::InvalidState);
+    CHECK(unit, checked.PrepareLocale(current, next).Code() == ErrorCode::InvalidState);
+    CHECK(unit, checked.ValidateBeforeCommit(gen3).Code() == ErrorCode::StaleLease);
+
+    hud.fault = Fault::AliasLive;
+    hud.aliasTarget = live.context;
+    CHECK(unit, checked.PrepareLocale(gen3, next).Code() == ErrorCode::InvalidHandle);
+    CHECK(unit, ui.IsContextAlive(live.context) && checked.AppliedGeneration() == 2u);
+    CHECK(unit, ui.GetElementText(live.anchor, text) && text.Equals(StringView("重试")));
+    hud.fault = Fault::None;
+    hud.aliasTarget = {};
+
+#if defined(NOVA_UI_VERIFY_LOCALE)
+    // Multi-hop locale fallback (zh-Hant -> zh-Hans -> en-US) and missing-key recovery on live LocaleHud.
+    {
+        HeapAllocator locHeap;
+        const AllocatorContext locAlloc = locHeap.Context();
+        auto srv = MakeUnique<i18n::LocalizationServer>(locAlloc, locAlloc);
+        CHECK(unit, srv.Get() != nullptr);
+        if (srv) {
+            CHECK(unit, srv->AddLocaleNode("en-US").IsOk());
+            CHECK(unit, srv->AddLocaleNode("zh-Hans").IsOk());
+            CHECK(unit, srv->AddLocaleNode("zh-Hant").IsOk());
+            CHECK(unit, srv->BuildProjectFallbackGraph().IsOk());
+            CHECK(unit, srv->LoadStringTable("en-US",
+                                             "key,text,args,note\n"
+                                             "hud.retry,Ready,,\n"
+                                             "hud.only_en,FallbackOnly,,\n"
+                                             "hud.fmt,Score {n},n:int64,\n",
+                                             i18n::StringTableFormat::Csv)
+                            .IsOk());
+            CHECK(unit, srv->LoadStringTable("zh-Hans", "key,text,args,note\nhud.retry,重试,,\n",
+                                             i18n::StringTableFormat::Csv)
+                            .IsOk());
+            CHECK(unit, srv->LoadStringTable("zh-Hant", "key,text,args,note\nhud.hant_only,繁體,,\n",
+                                             i18n::StringTableFormat::Csv)
+                            .IsOk());
+
+            LocaleHud fbHud(ui);
+            fbHud.translations = srv.Get();
+            fbHud.ctxOddName = "fb_hud_a";
+            fbHud.ctxEvenName = "fb_hud_b";
+            CHECK(unit, srv->AttachCheckedConsumer(11u, &fbHud).IsOk());
+            CHECK(unit, srv->SetActiveLocale("zh-Hant").IsOk());
+            CHECK(unit, fbHud.AppliedGeneration() == 1u);
+            // Direct hit on zh-Hant, 1-hop fallback to zh-Hans, 2-hop fallback to en-US.
+            CHECK(unit, srv->Get("hud.hant_only") == StringView("繁體"));
+            CHECK(unit, srv->Get("hud.retry") == StringView("重试"));
+            CHECK(unit, srv->Get("hud.only_en") == StringView("FallbackOnly"));
+            const auto fbLive = fbHud.AcquireView();
+            UiFixedText<256> fbText{};
+            CHECK(unit, ui.GetElementText(fbLive.anchor, fbText) && fbText.Equals(StringView("重试")));
+            CHECK(unit, fbHud.ReleaseView(fbLive.document));
+
+            // Missing key in dev mode -> [MISSING:key], non-dev mode -> [MISSING], ResolveRequired -> NotFound.
+            const auto reqMiss = srv->ResolveRequired("hud.missing_key");
+            CHECK(unit, reqMiss.Code() == ErrorCode::NotFound);
+            CHECK(unit, StringView(srv->LastFailure().key) == StringView("hud.missing_key"));
+            CHECK(unit, srv->Get("hud.missing_key").IsEmpty());
+            const auto devMiss = srv->Format("hud.missing_key", {});
+            CHECK(unit, devMiss.IsOk() && devMiss.Value().View() == StringView("[MISSING:hud.missing_key]"));
+            CHECK(unit, srv->MissingKeyCount() == 1u && srv->DistinctMissingKeyCount() == 1u);
+            srv->SetDevelopmentMode(false);
+            const auto prodMiss = srv->Format("hud.missing_key", {});
+            CHECK(unit, prodMiss.IsOk() && prodMiss.Value().View() == StringView("[MISSING]"));
+            CHECK(unit, srv->MissingKeyCount() == 2u && srv->DistinctMissingKeyCount() == 1u);
+
+            // Recovery after missing keys: 2-hop formatted fallback + switching locale to en-US succeeds cleanly.
+            const i18n::LocArg scoreArg = i18n::LocArg::FromInt("n", 42);
+            const auto fmtOk = srv->FormatRequired("hud.fmt", Span<const i18n::LocArg>(&scoreArg, 1u));
+            CHECK(unit, fmtOk.IsOk() && fmtOk.Value().View() == StringView("Score 42"));
+            CHECK(unit, srv->SetActiveLocale("en-US").IsOk());
+            CHECK(unit, fbHud.AppliedGeneration() == 2u);
+            const auto enLive = fbHud.AcquireView();
+            CHECK(unit, ui.GetElementText(enLive.anchor, fbText) && fbText.Equals(StringView("Ready")));
+            CHECK(unit, fbHud.ReleaseView(enLive.document));
+            fx.device->CompleteAllSubmissions();
+            CHECK(unit, fbHud.CollectRetired(*fx.device) && !ui.IsContextAlive(fbLive.context));
+            srv->DetachConsumer(11u);
+        }
+        srv.Reset();
+        CHECK(unit, locHeap.ActiveCount() == 0u && locHeap.ActiveBytes() == 0u);
+    }
+#endif
+
     if (g_failures == failures) {
         printf("PASS C15-LOCALE preflight=0 lastWrite=6 candidateDOM=6 layout=1 missing=1 full=1 upload=1 closed=1 surface=1 "
-               "oldDOM=7 focus=1 hit=1 firstClicks=8 retry=1 retired=1\n");
+               "oldDOM=7 focus=1 hit=1 firstClicks=8 retry=1 retired=1 guards=1 fallback=1\n");
     }
 }

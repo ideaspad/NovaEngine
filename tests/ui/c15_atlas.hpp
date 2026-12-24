@@ -260,11 +260,242 @@ void CheckC15WebStagingReuse() noexcept {
 }
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+#define C15_ATLAS_NOINLINE __attribute__((noinline))
+#else
+#define C15_ATLAS_NOINLINE
+#endif
+
+// Boundary glyph/atlas budget & invalid-config guards (R9-UI-DATA03).
+C15_ATLAS_NOINLINE void CheckC15AtlasBudgetGuards() noexcept {
+    HeapAllocator heap;
+    const AllocatorContext alloc = heap.Context();
+    auto atlas = MakeUnique<DynamicGlyphAtlas>(alloc);
+    CHECK("C15-BUDGET", atlas.Get() != nullptr);
+    if (!atlas) {
+        return;
+    }
+
+    // Invalid allocator & out-of-range page dimensions/counts/padding must be rejected cleanly.
+    CHECK("C15-BUDGET", atlas->Initialize(AllocatorContext{}, {64u, 64u, 1u, 1u}).Code() == ErrorCode::InvalidArgument);
+    CHECK("C15-BUDGET", atlas->Initialize(alloc, {63u, 64u, 1u, 1u}).Code() == ErrorCode::InvalidArgument);
+    CHECK("C15-BUDGET", atlas->Initialize(alloc, {64u, 63u, 1u, 1u}).Code() == ErrorCode::InvalidArgument);
+    CHECK("C15-BUDGET", atlas->Initialize(alloc, {4097u, 64u, 1u, 1u}).Code() == ErrorCode::InvalidArgument);
+    CHECK("C15-BUDGET", atlas->Initialize(alloc, {64u, 4097u, 1u, 1u}).Code() == ErrorCode::InvalidArgument);
+    CHECK("C15-BUDGET", atlas->Initialize(alloc, {64u, 64u, 0u, 1u}).Code() == ErrorCode::InvalidArgument);
+    CHECK("C15-BUDGET",
+          atlas->Initialize(alloc, {64u, 64u, kMaxAtlasPagesHardLimit + 1u, 1u}).Code() == ErrorCode::InvalidArgument);
+    CHECK("C15-BUDGET", atlas->Initialize(alloc, {64u, 64u, 1u, 17u}).Code() == ErrorCode::InvalidArgument);
+
+    GlyphAtlasConfig badColor{};
+    badColor.pageWidth = 64u;
+    badColor.pageHeight = 64u;
+    badColor.maxPages = 1u;
+    badColor.paddingPx = 1u;
+    badColor.colorMaxPages = kMaxColorAtlasPagesHardLimit + 1u;
+    CHECK("C15-BUDGET", atlas->Initialize(alloc, badColor).Code() == ErrorCode::InvalidArgument);
+    badColor.colorMaxPages = 1u;
+    badColor.colorPageWidth = 32u;
+    badColor.colorPageHeight = 64u;
+    CHECK("C15-BUDGET", atlas->Initialize(alloc, badColor).Code() == ErrorCode::InvalidArgument);
+    badColor.colorPageWidth = 4097u;
+    CHECK("C15-BUDGET", atlas->Initialize(alloc, badColor).Code() == ErrorCode::InvalidArgument);
+    CHECK("C15-BUDGET", !atlas->IsInitialized());
+
+    // Minimum valid boundary config: paddingPx=0 normalizes to kGlyphAtlasPaddingPx (1), colorMaxPages=0 disables color pool.
+    GlyphAtlasConfig minCfg{};
+    minCfg.pageWidth = 64u;
+    minCfg.pageHeight = 64u;
+    minCfg.maxPages = 1u;
+    minCfg.paddingPx = 0u;
+    minCfg.colorMaxPages = 0u;
+    CHECK("C15-BUDGET", atlas->Initialize(alloc, minCfg).IsOk());
+    CHECK("C15-BUDGET", atlas->Stats().pageWidth == 64u && atlas->Stats().pageHeight == 64u &&
+                            atlas->Stats().maxPages == 1u && atlas->Stats().paddingPx == kGlyphAtlasPaddingPx);
+
+    // Out-of-bounds page indices and stale/invalid tokens fail safely.
+    CHECK("C15-BUDGET", !atlas->PinPage(1u, 1u));
+    CHECK("C15-BUDGET", !atlas->PinPage(UINT32_MAX, 1u));
+    atlas->UnpinPage(1u, 1u);
+    CHECK("C15-BUDGET", atlas->PageGeneration(1u) == 0u);
+    CHECK("C15-BUDGET", atlas->PagePixelsR8(1u).IsEmpty());
+    CHECK("C15-BUDGET", !atlas->GetPageInfo(1u).active);
+    const uint64_t rejectedBefore = atlas->Stats().rejectedPageSubmissions;
+    CHECK("C15-BUDGET", !atlas->NotifyPageSubmitted(0u, atlas->PageGeneration(0u), rhi::SubmissionToken{}));
+    CHECK("C15-BUDGET", !atlas->NotifyPageSubmitted(1u, 1u, rhi::SubmissionToken{1u, 1u}));
+    CHECK("C15-BUDGET", atlas->Stats().rejectedPageSubmissions == rejectedBefore + 2u);
+
+    // Out-of-Unicode codepoints and oversized glyphs fall back cleanly to placeholder without corrupting live cache.
+    DesktopGlyphRasterizer raster;
+    const GlyphKey warmKey{1u, 'Z', 20u, 400u, 1000u, 0u, 1u};
+    const AtlasGlyphEntry warm = atlas->ResolveGlyph(warmKey, StringView("NovaCJK"), raster);
+    CHECK("C15-BUDGET", !warm.isPlaceholder && atlas->Stats().liveGlyphCount == 1u);
+
+    const uint64_t missingBefore = atlas->Stats().missingCodepointCount;
+    const uint64_t placeholderBefore = atlas->Stats().placeholderFallbackCount;
+    const AtlasGlyphEntry nonUnicode1 =
+        atlas->ResolveGlyph(GlyphKey{1u, 0x110000u, 20u, 400u, 1000u, 0u, 1u}, StringView("NovaCJK"), raster);
+    const AtlasGlyphEntry nonUnicode2 =
+        atlas->ResolveGlyph(GlyphKey{1u, UINT32_MAX, 20u, 400u, 1000u, 0u, 1u}, StringView("NovaCJK"), raster);
+    CHECK("C15-BUDGET", nonUnicode1.isPlaceholder && nonUnicode2.isPlaceholder);
+    CHECK("C15-BUDGET", atlas->Stats().missingCodepointCount == missingBefore + 2u);
+    CHECK("C15-BUDGET", atlas->Stats().placeholderFallbackCount == placeholderBefore + 2u);
+    CHECK("C15-BUDGET", atlas->Stats().liveGlyphCount == 1u);
+
+    // Oversized glyph (> usable 62x62 on a 64x64 page) must fail into placeholder without evicting warmKey.
+    const uint64_t fullBefore = atlas->Stats().atlasFullCount;
+    const uint64_t evictedBefore = atlas->Stats().pagesEvicted;
+    const AtlasGlyphEntry oversized =
+        atlas->ResolveGlyph(GlyphKey{1u, 0x4E00u, 96u, 400u, 1000u, 0u, 1u}, StringView("NovaCJK"), raster);
+    CHECK("C15-BUDGET", oversized.isPlaceholder);
+    CHECK("C15-BUDGET", atlas->Stats().atlasFullCount == fullBefore + 1u);
+    CHECK("C15-BUDGET", atlas->Stats().pagesEvicted == evictedBefore);
+    const AtlasGlyphEntry warmHit = atlas->ResolveGlyph(warmKey, StringView("NovaCJK"), raster);
+    CHECK("C15-BUDGET", !warmHit.isPlaceholder && warmHit.atlasX == warm.atlasX && warmHit.atlasY == warm.atlasY);
+
+    atlas->Shutdown();
+    atlas.Reset();
+    CHECK("C15-BUDGET", heap.ActiveCount() == 0u && heap.ActiveBytes() == 0u);
+}
+
+// Color-atlas memory budget cap, reader-pin eviction guard, monochrome fallback & out-of-order token monotonicity.
+C15_ATLAS_NOINLINE void CheckC15ColorAtlasBudgetAndTokens() noexcept {
+    struct ColorBudgetRasterizer final : IGlyphRasterizer {
+        DesktopGlyphRasterizer mono{};
+        bool monochromeFallback = false;
+
+        [[nodiscard]] bool SupportsColorGlyphs() const noexcept override { return true; }
+        [[nodiscard]] GlyphRasterizerBackend BackendKind() const noexcept override {
+            return GlyphRasterizerBackend::DesktopDeterministic;
+        }
+        [[nodiscard]] FontFaceMetrics QueryFaceMetrics(StringView family, uint16_t pixelSize, uint16_t weight,
+                                                       float scale) const noexcept override {
+            return mono.QueryFaceMetrics(family, pixelSize, weight, scale);
+        }
+        [[nodiscard]] bool RasterizeGlyph(const GlyphRasterizeRequest& request, Span<uint8_t> outR8Pixels,
+                                          RasterizedGlyphInfo& outInfo) noexcept override {
+            return mono.RasterizeGlyph(request, outR8Pixels, outInfo);
+        }
+        [[nodiscard]] bool RasterizeColorGlyph(const GlyphRasterizeRequest& request, Span<uint8_t> outRgba8Pixels,
+                                               RasterizedGlyphInfo& outInfo) noexcept override {
+            outInfo = RasterizedGlyphInfo{};
+            if (monochromeFallback) {
+                return false; // non-color glyph -> atlas must fall back to R8 monochrome
+            }
+            constexpr int32_t kSide = 30;
+            const size_t need = static_cast<size_t>(kSide) * static_cast<size_t>(kSide) * 4u;
+            if (outRgba8Pixels.Size() < need) {
+                outInfo.hostFailed = true;
+                outInfo.bitmapWidth = kSide;
+                outInfo.bitmapHeight = kSide;
+                return false;
+            }
+            outInfo.found = true;
+            outInfo.isColorGlyph = true;
+            outInfo.pixelFormat = GlyphPixelFormat::RGBA8Unorm;
+            outInfo.advancePx = kSide + 2;
+            outInfo.bitmapWidth = kSide;
+            outInfo.bitmapHeight = kSide;
+            outInfo.bearingX = 1;
+            outInfo.bearingY = kSide - 2;
+            outInfo.actualFontId = 77u;
+            outInfo.actualScale = 1.0f;
+            const uint8_t tag = static_cast<uint8_t>(request.codepoint & 0xFFu);
+            for (size_t i = 0u; i < need; i += 4u) {
+                outRgba8Pixels[i + 0u] = tag;
+                outRgba8Pixels[i + 1u] = 180u;
+                outRgba8Pixels[i + 2u] = 90u;
+                outRgba8Pixels[i + 3u] = 255u;
+            }
+            return true;
+        }
+    };
+
+    TestRhiFixture fx;
+    CHECK("C15-COLOR-BUDGET", fx.Init());
+    auto atlas = MakeUnique<DynamicGlyphAtlas>(fx.allocator);
+    CHECK("C15-COLOR-BUDGET", atlas.Get() != nullptr);
+    if (!atlas) {
+        return;
+    }
+
+    // Allow colorMaxPages=2 but cap colorMemoryBudgetBytes to exactly 1 page (64*64*4 = 16384 B).
+    GlyphAtlasConfig cfg{};
+    cfg.pageWidth = 64u;
+    cfg.pageHeight = 64u;
+    cfg.maxPages = 1u;
+    cfg.paddingPx = 1u;
+    cfg.colorPageWidth = 64u;
+    cfg.colorPageHeight = 64u;
+    cfg.colorMaxPages = 2u;
+    cfg.colorMemoryBudgetBytes = 64u * 64u * 4u;
+    CHECK("C15-COLOR-BUDGET", atlas->Initialize(fx.allocator, cfg, fx.device.Get()).IsOk());
+
+    // Out-of-order token submission must not regress lastSubmittedToken on page 0.
+    const uint32_t monoGen = atlas->PageGeneration(0u);
+    const uint32_t epoch = fx.device->GetEpoch();
+    CHECK("C15-COLOR-BUDGET", atlas->NotifyPageSubmitted(0u, monoGen, rhi::SubmissionToken{10u, epoch}));
+    CHECK("C15-COLOR-BUDGET", atlas->GetPageInfo(0u).lastSubmittedToken.value == 10u);
+    CHECK("C15-COLOR-BUDGET", atlas->NotifyPageSubmitted(0u, monoGen, rhi::SubmissionToken{4u, epoch}));
+    CHECK("C15-COLOR-BUDGET", atlas->GetPageInfo(0u).lastSubmittedToken.value == 10u);
+    CHECK("C15-COLOR-BUDGET", !atlas->NotifyPageSubmitted(0u, monoGen, rhi::SubmissionToken{20u, epoch + 1u}));
+    fx.device->CompleteAllSubmissions();
+
+    ColorBudgetRasterizer raster;
+    // Pack 4x 30x30 color glyphs into the 64x64 (usable 62x62 -> 2x2) color page 0.
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        const GlyphKey key{1u, 0x1F600u + i, 28u, 400u, 1000u, 0u, 1u};
+        const AtlasGlyphEntry entry = atlas->ResolveColorGlyph(key, StringView("NovaEmoji"), raster);
+        CHECK("C15-COLOR-BUDGET", !entry.isPlaceholder && entry.isColorGlyph &&
+                                      entry.pixelFormat == GlyphPixelFormat::RGBA8Unorm && entry.pageIndex == 0u);
+    }
+    CHECK("C15-COLOR-BUDGET", atlas->Stats().activeColorPageCount == 1u);
+    CHECK("C15-COLOR-BUDGET", atlas->Stats().colorMemoryBytesAllocated == cfg.colorMemoryBudgetBytes);
+    const uint32_t colorGen0 = atlas->ColorPageGeneration(0u);
+    CHECK("C15-COLOR-BUDGET", atlas->PinColorPage(0u, colorGen0));
+
+    // Advance frame; 5th color glyph cannot allocate page 1 (budget cap) AND cannot evict pinned page 0.
+    atlas->BeginFrame(2u);
+    const GlyphKey fifthKey{1u, 0x1F604u, 28u, 400u, 1000u, 0u, 1u};
+    bool evicted = false;
+    const AtlasGlyphEntry blocked = atlas->ResolveColorGlyph(fifthKey, StringView("NovaEmoji"), raster, &evicted);
+    CHECK("C15-COLOR-BUDGET", blocked.isPlaceholder && !evicted);
+    CHECK("C15-COLOR-BUDGET", atlas->Stats().activeColorPageCount == 1u);
+    CHECK("C15-COLOR-BUDGET", atlas->Stats().colorMemoryBytesAllocated == cfg.colorMemoryBudgetBytes);
+    CHECK("C15-COLOR-BUDGET", atlas->Stats().colorReaderEvictionBlockedCount >= 1u);
+    CHECK("C15-COLOR-BUDGET", atlas->Stats().colorAtlasFullCount >= 1u);
+    CHECK("C15-COLOR-BUDGET", atlas->ColorPageGeneration(0u) == colorGen0);
+
+    // Unpin color page 0 and advance frame -> eviction succeeds within the 1-page budget!
+    atlas->UnpinColorPage(0u, colorGen0);
+    atlas->BeginFrame(3u);
+    const AtlasGlyphEntry recovered = atlas->ResolveColorGlyph(fifthKey, StringView("NovaEmoji"), raster, &evicted);
+    CHECK("C15-COLOR-BUDGET", !recovered.isPlaceholder && recovered.isColorGlyph && evicted);
+    CHECK("C15-COLOR-BUDGET", atlas->Stats().colorPagesEvicted == 1u);
+    CHECK("C15-COLOR-BUDGET", atlas->Stats().activeColorPageCount == 1u);
+    CHECK("C15-COLOR-BUDGET", atlas->Stats().colorMemoryBytesAllocated == cfg.colorMemoryBudgetBytes);
+    CHECK("C15-COLOR-BUDGET", atlas->ColorPageGeneration(0u) != colorGen0);
+    CHECK("C15-COLOR-BUDGET", !atlas->PinColorPage(0u, colorGen0));
+    CHECK("C15-COLOR-BUDGET", !atlas->NotifyColorPageSubmitted(0u, colorGen0, rhi::SubmissionToken{11u, epoch}));
+
+    // Non-color glyph falls back seamlessly to R8 monochrome page.
+    raster.monochromeFallback = true;
+    const AtlasGlyphEntry monoEntry =
+        atlas->ResolveColorGlyph(GlyphKey{1u, 'K', 20u, 400u, 1000u, 0u, 1u}, StringView("NovaCJK"), raster);
+    CHECK("C15-COLOR-BUDGET", !monoEntry.isPlaceholder && !monoEntry.isColorGlyph &&
+                                  monoEntry.pixelFormat == GlyphPixelFormat::R8Unorm);
+
+    atlas->Shutdown();
+    atlas.Reset();
+}
+
 void TestC15Atlas() noexcept {
     const int before = g_failures;
 #if defined(__EMSCRIPTEN__)
     CheckC15WebStagingReuse();
 #endif
+    CheckC15AtlasBudgetGuards();
+    CheckC15ColorAtlasBudgetAndTokens();
     CheckC15WhitespaceCache();
     TestRhiFixture fx;
     CHECK("C15-ATLAS", fx.Init());
@@ -414,7 +645,7 @@ void TestC15Atlas() noexcept {
     if (g_failures == before) {
         printf("PASS C15-ATLAS clip_rejected=1 cached=1 submitted_chunks=2 failed_chunk=3 "
                "upload=%llu last_sample=%llu delayed_eviction=1 stale_generation_rejected=1 regenerated=1 "
-               "uv_coverage_matches=3\n",
+               "uv_coverage_matches=3 budget_guards=1 color_budget=1\n",
                static_cast<unsigned long long>(upload.value), static_cast<unsigned long long>(b.value));
     }
 }
