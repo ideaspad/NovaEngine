@@ -86,6 +86,7 @@ private:
     bool m_manualPaused = false;
     bool m_hostBlocked = false;
     bool m_wasPaused = false;
+    bool m_wasHostBlocked = false;
     bool m_inRealtimeBatch = false;
     bool m_batchSuppressed = false;
     WorldTimeObservation m_currentObservation{};

@@ -20,6 +20,7 @@ Result<void> WorldClockController::Initialize(const WorldClockConfig& config) no
     m_manualPaused = false;
     m_hostBlocked = false;
     m_wasPaused = false;
+    m_wasHostBlocked = false;
     m_inRealtimeBatch = false;
     m_batchSuppressed = false;
     m_currentObservation = {};
@@ -44,6 +45,7 @@ void WorldClockController::ResetForNewWorld(uint64_t newSession, uint64_t newWor
     m_manualPaused = false;
     m_hostBlocked = false;
     m_wasPaused = false;
+    m_wasHostBlocked = false;
     m_inRealtimeBatch = false;
     m_batchSuppressed = false;
     m_currentObservation = {};
@@ -63,6 +65,9 @@ void WorldClockController::SetManualPaused(bool paused) noexcept {
 void WorldClockController::SetHostBlocked(bool blocked) noexcept {
     if (m_hostBlocked != blocked) {
         m_hostBlocked = blocked;
+        if (blocked) {
+            m_wasHostBlocked = true;
+        }
         ++m_lifecycleRevision;
     }
 }
@@ -116,7 +121,7 @@ Result<WorldTimeObservation> WorldClockController::BeginRealtimeFrame(double raw
         rawUnits = converted.Value();
     }
     Result<WorldTimeObservation> obs = BeginRealtimeFrameUnits(rawUnits);
-    if (obs.IsOk() && overflowDrop > 0u) {
+    if (obs.IsOk() && overflowDrop > 0u && !m_batchSuppressed) {
         uint64_t nextDrop = 0u;
         if (CheckedAddU64(m_droppedOverflowUnits, overflowDrop, nextDrop)) {
             m_droppedOverflowUnits = nextDrop;
@@ -142,23 +147,39 @@ Result<WorldTimeObservation> WorldClockController::BeginRealtimeFrameUnits(int64
     const bool paused = m_manualPaused || m_hostBlocked;
     bool suppressed = false;
     bool baselineReset = false;
+    bool suppressUiForHostResume = false;
 
     if (paused) {
         suppressed = true;
         m_fixedAccumulatorUnits = 0;
         m_wasPaused = true;
+        if (m_hostBlocked) {
+            m_wasHostBlocked = true;
+        } else if (m_wasHostBlocked) {
+            // First foreground frame returning from host block while still manually paused:
+            // suppress background dt from UI/wall here and consume m_wasHostBlocked so later
+            // manual pause frames and manual unpause keep foreground UI flowing cleanly.
+            suppressUiForHostResume = true;
+            baselineReset = true;
+            m_wasHostBlocked = false;
+        }
         m_appliedLifecycleRevision = m_lifecycleRevision;
-    } else if (m_wasPaused || m_appliedLifecycleRevision != m_lifecycleRevision) {
+    } else if (m_wasPaused || m_wasHostBlocked || m_appliedLifecycleRevision != m_lifecycleRevision) {
         // First realtime frame after resume / lifecycle revision change resets baseline (time-events.md §2 & §6).
         suppressed = true;
         baselineReset = true;
+        suppressUiForHostResume = m_wasHostBlocked;
         m_fixedAccumulatorUnits = 0;
         m_wasPaused = false;
+        m_wasHostBlocked = false;
         m_appliedLifecycleRevision = m_lifecycleRevision;
     }
 
-    // UI unscaled time continues during manual pause & baseline-reset frame, but is zero when host-blocked.
-    const int64_t uiDelta = m_hostBlocked ? 0 : clampedDelta;
+    // UI unscaled time continues during manual pause & manual-resume baseline-reset frame,
+    // but is zero while host-blocked and on the first baseline-reset frame returning from host block
+    // so background intervals never feed foreground UI or wall clocks (time-events.md §2).
+    const bool suppressForegroundWall = m_hostBlocked || suppressUiForHostResume;
+    const int64_t uiDelta = suppressForegroundWall ? 0 : clampedDelta;
     const int64_t visualDelta = suppressed ? 0 : clampedDelta;
 
     uint32_t scheduledSteps = 0u;
@@ -197,7 +218,7 @@ Result<WorldTimeObservation> WorldClockController::BeginRealtimeFrameUnits(int64
     obs.fixedStepUnits = m_config.fixedStepUnits;
     obs.visualDeltaUnits = visualDelta;
     obs.uiUnscaledDeltaUnits = uiDelta;
-    obs.wallDeltaUnits = m_hostBlocked ? 0 : clampedDelta;
+    obs.wallDeltaUnits = suppressForegroundWall ? 0 : clampedDelta;
     obs.interpolationAlpha = ComputeInterpolationAlpha();
     obs.worldPaused = m_manualPaused;
     obs.hostBlocked = m_hostBlocked;
@@ -255,6 +276,9 @@ WorldTimeObservation WorldClockController::BeginRedrawOnly() const noexcept {
     obs.visualDeltaUnits = 0;
     obs.uiUnscaledDeltaUnits = 0;
     obs.wallDeltaUnits = 0;
+    obs.worldPaused = m_manualPaused;
+    obs.hostBlocked = m_hostBlocked;
+    obs.baselineResetFrame = false;
     obs.scheduledFixedSteps = 0u;
     obs.isRedrawOnly = true;
     return obs;
@@ -337,6 +361,9 @@ Result<void> ValidatePlaybackRoot(const PlaybackRootState& root) noexcept {
     if (root.maxBacklogUnits < 0) {
         return MakeTimeError(ErrorCode::InvalidArgument, "negative maxBacklogUnits");
     }
+    if (root.scaleFractionRemainder >= kRateScale) {
+        return MakeTimeError(ErrorCode::InvalidState, "invalid scaleFractionRemainder");
+    }
     return Result<void>::Success();
 }
 
@@ -365,9 +392,16 @@ Result<SubstepPlan> ComputeSubstepPlan(const PlaybackRootState& root, const Worl
     SubstepPlan plan{};
     plan.updateSeq = obs.presentationUpdateSeq;
     plan.newRemainderUnits = root.substepRemainderUnits;
+    plan.newScaleFractionRemainder = root.scaleFractionRemainder;
     plan.analyticInterpolationRemainderUnits =
         root.substepRemainderUnits < root.substepUnits ? root.substepRemainderUnits : (root.substepUnits - 1);
     plan.hasBacklog = root.substepRemainderUnits >= root.substepUnits;
+
+    // Pure redraw is strictly read-only: never mutates root state or marks presentationUpdateSeq consumed.
+    if (obs.isRedrawOnly) {
+        plan.alreadyConsumed = true;
+        return Result<SubstepPlan>::Success(plan);
+    }
 
     // Already consumed this presentationUpdateSeq -> reuse published output without advancing again.
     if (root.hasConsumedAnySeq && root.lastConsumedSeq == obs.presentationUpdateSeq) {
@@ -375,19 +409,22 @@ Result<SubstepPlan> ComputeSubstepPlan(const PlaybackRootState& root, const Worl
         return Result<SubstepPlan>::Success(plan);
     }
 
-    // Pure redraw, inactive, newly created/restarted/seeked boundary, local pause, zero rate, or zero delta:
+    // Inactive, newly created/restarted/seeked boundary, local pause, zero rate, or zero delta:
     // NEVER digest pending backlog!
     const int64_t domainDelta = SelectDomainDeltaUnits(obs, root.sourceDomain);
-    if (obs.isRedrawOnly || !root.active || root.pendingBoundaryInit || root.localPaused ||
-        root.rateFixed == kRateZero || domainDelta <= 0) {
+    if (!root.active || root.pendingBoundaryInit || root.localPaused || root.rateFixed == kRateZero ||
+        domainDelta <= 0) {
         return Result<SubstepPlan>::Success(plan);
     }
 
-    const Result<int64_t> scaled = ScaleDeltaUnitsChecked(domainDelta, root.rateFixed);
+    uint32_t nextScaleRem = root.scaleFractionRemainder;
+    const Result<int64_t> scaled =
+        ScaleDeltaUnitsWithRemainderChecked(domainDelta, root.rateFixed, root.scaleFractionRemainder, nextScaleRem);
     if (scaled.IsErr()) {
         return scaled.GetError();
     }
     plan.scaledDeltaUnits = scaled.Value();
+    plan.newScaleFractionRemainder = nextScaleRem;
 
     int64_t totalUnits = 0;
     if (!CheckedAdd(root.substepRemainderUnits, plan.scaledDeltaUnits, totalUnits)) {
@@ -444,11 +481,14 @@ Result<void> ApplySubstepPlan(PlaybackRootState& root, const SubstepPlan& plan) 
     }
     root.unwrappedTimeUnits = nextUnwrapped;
     root.substepRemainderUnits = plan.newRemainderUnits;
+    root.scaleFractionRemainder = plan.newScaleFractionRemainder;
     root.completedSubsteps += static_cast<uint64_t>(plan.executedSteps);
     root.lastConsumedSeq = plan.updateSeq;
     root.hasConsumedAnySeq = true;
-    root.pendingBoundaryInit = false;
-    root.silentSeekPending = false;
+    if (root.active) {
+        root.pendingBoundaryInit = false;
+        root.silentSeekPending = false;
+    }
     return Result<void>::Success();
 }
 
@@ -476,6 +516,7 @@ Result<void> SetPlaybackDirection(PlaybackRootState& root, PlaybackDirection dir
                                  "cannot change direction with uncleared substep backlog");
         }
         root.substepRemainderUnits = 0;
+        root.scaleFractionRemainder = 0u;
     }
     root.direction = direction;
     return Result<void>::Success();
@@ -494,6 +535,7 @@ Result<void> SeekPlayback(PlaybackRootState& root, int64_t targetTimeUnits, bool
     }
     root.unwrappedTimeUnits = targetTimeUnits;
     root.substepRemainderUnits = 0;
+    root.scaleFractionRemainder = 0u;
     root.pendingBoundaryInit = true;
     root.silentSeekPending = silent;
     return Result<void>::Success();
@@ -510,6 +552,7 @@ Result<void> RestartPlayback(PlaybackRootState& root) noexcept {
     ++root.id.playGeneration;
     root.unwrappedTimeUnits = 0;
     root.substepRemainderUnits = 0;
+    root.scaleFractionRemainder = 0u;
     root.completedSubsteps = 0u;
     root.pendingBoundaryInit = true;
     root.silentSeekPending = false;

@@ -223,19 +223,32 @@ struct Uint128 {
     return Result<uint32_t>::Success(static_cast<uint32_t>(scaled + 0.5));
 }
 
-// Compute floor((deltaUnits * rateFixed) / kRateScale) with full 128-bit intermediate and int64_t overflow check.
-[[nodiscard]] inline Result<int64_t> ScaleDeltaUnitsChecked(int64_t deltaUnits, uint32_t rateFixed) noexcept {
-    if (deltaUnits < 0) {
-        return MakeTimeError(ErrorCode::InvalidArgument, "negative delta units");
+// Compute floor((deltaUnits * rateFixed + prevRemainder) / kRateScale) with exact 128-bit intermediate,
+// int64_t overflow check, and Q16.16 fractional remainder carry so multi-FPS subdivisions accumulate zero drift.
+[[nodiscard]] inline Result<int64_t> ScaleDeltaUnitsWithRemainderChecked(int64_t deltaUnits, uint32_t rateFixed,
+                                                                         uint32_t prevRemainder,
+                                                                         uint32_t& outNewRemainder) noexcept {
+    if (deltaUnits < 0 || prevRemainder >= kRateScale) {
+        return MakeTimeError(ErrorCode::InvalidArgument, "negative delta units or invalid scale remainder");
     }
     if (deltaUnits == 0 || rateFixed == 0u) {
+        outNewRemainder = prevRemainder;
         return Result<int64_t>::Success(0);
     }
-    if (rateFixed == kRateOne) {
+    if (rateFixed == kRateOne && prevRemainder == 0u) {
+        outNewRemainder = 0u;
         return Result<int64_t>::Success(deltaUnits);
     }
-    const Uint128 prod = MulU64To128(static_cast<uint64_t>(deltaUnits), static_cast<uint64_t>(rateFixed));
-    // Divide 128-bit product by 65536 (>> 16).
+    Uint128 prod = MulU64To128(static_cast<uint64_t>(deltaUnits), static_cast<uint64_t>(rateFixed));
+    const uint64_t prevU64 = static_cast<uint64_t>(prevRemainder);
+    if (prod.lo > UINT64_MAX - prevU64) {
+        if (prod.hi == UINT64_MAX) {
+            return MakeTimeError(ErrorCode::Overflow, "scaled delta overflow");
+        }
+        ++prod.hi;
+    }
+    prod.lo += prevU64;
+    // Divide 128-bit product by 65536 (>> 16) and retain the 16-bit fractional remainder.
     const uint64_t shiftedHi = prod.hi >> 16u;
     if (shiftedHi != 0u) {
         return MakeTimeError(ErrorCode::Overflow, "scaled delta overflow");
@@ -244,7 +257,14 @@ struct Uint128 {
     if (resultU64 > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
         return MakeTimeError(ErrorCode::Overflow, "scaled delta exceeds int64");
     }
+    outNewRemainder = static_cast<uint32_t>(prod.lo & UINT64_C(0xFFFF));
     return Result<int64_t>::Success(static_cast<int64_t>(resultU64));
+}
+
+// Compute floor((deltaUnits * rateFixed) / kRateScale) with full 128-bit intermediate and int64_t overflow check.
+[[nodiscard]] inline Result<int64_t> ScaleDeltaUnitsChecked(int64_t deltaUnits, uint32_t rateFixed) noexcept {
+    uint32_t unusedRemainder = 0u;
+    return ScaleDeltaUnitsWithRemainderChecked(deltaUnits, rateFixed, 0u, unusedRemainder);
 }
 
 [[nodiscard]] constexpr double TimeUnitsToSeconds(int64_t units) noexcept {
@@ -391,6 +411,7 @@ struct PlaybackRootState {
     bool prewarming = false;
     bool pendingBoundaryInit = false; // New/restart/seek publishes with zero delta on its boundary turn
     bool silentSeekPending = false;   // Suppresses marker at exact seek coordinate
+    uint32_t scaleFractionRemainder = 0u; // Carried Q16.16 remainder in [0, kRateScale - 1]
 };
 
 struct SubstepPlan {
@@ -404,6 +425,7 @@ struct SubstepPlan {
     int64_t analyticInterpolationRemainderUnits = 0; // Strictly < h
     bool alreadyConsumed = false;
     bool hasBacklog = false;
+    uint32_t newScaleFractionRemainder = 0u; // Next Q16.16 remainder in [0, kRateScale - 1]
 };
 
 // Diagnostic trace record per time-events.md §6.3 for P10/P12/P13/P16/P20/P21/P25 cross-layer handoff.
