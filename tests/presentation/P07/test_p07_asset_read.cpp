@@ -1598,6 +1598,10 @@ ErrorCode FailOnRecordHook(void* ctx, uint32_t recordIndex, const CatalogRecord&
     return ErrorCode::Ok;
 }
 
+void MoveAssignCatalogAlias(PresentationCatalog& dst, PresentationCatalog& src) noexcept {
+    dst = std::move(src);
+}
+
 void TestLeaseReleaseAndCandidateSwap(HeapAllocator& heap) {
     const AllocatorContext a = heap.Context();
     auto red = MakeNrg1Solid(a, 2u, 2u, 255u, 0u, 0u, 255u);
@@ -1624,6 +1628,76 @@ void TestLeaseReleaseAndCandidateSwap(HeapAllocator& heap) {
     };
     const BuiltCatalog catB = BuildNpac(a, {recsB, 3u}, {&root0, 1u});
 
+    // Round 8: PresentationCatalog move-construct, move-assign over non-empty, self-move & moved-from fail-closed
+    {
+        const size_t beforeMoveBytes = heap.ActiveBytes();
+        const size_t beforeMoveCount = heap.ActiveCount();
+        {
+            const PresentationCatalog::RootRequest rootReq{0x1000u, 0u};
+            auto parsedA = NOVA_GET(
+                PresentationCatalog::Parse(a, catA.catalogBytes.AsSpan(), true, catA.payloadBlob.Size()));
+            const Sha256Digest digestA = parsedA.CatalogDigest();
+            const uint64_t totalA = parsedA.TotalPayloadBytes();
+            NOVA_CHECK(parsedA.MajorVersion() == 1u && totalA == catA.payloadBlob.Size() && !digestA.IsZero());
+
+            // 1) Move-construct: destination keeps everything, moved-from scalars zeroed & queries fail closed
+            PresentationCatalog movedCtor(std::move(parsedA));
+            NOVA_CHECK(movedCtor.MajorVersion() == 1u && movedCtor.MinorVersion() == 0u);
+            NOVA_CHECK(movedCtor.TotalPayloadBytes() == totalA && movedCtor.CatalogDigest() == digestA);
+            NOVA_CHECK(movedCtor.Records().Size() == 3u && movedCtor.Roots().Size() == 1u);
+            NOVA_CHECK(movedCtor.FindRecord(0x2001u, 0u) != nullptr);
+
+            NOVA_CHECK(parsedA.MajorVersion() == 0u && parsedA.MinorVersion() == 0u);
+            NOVA_CHECK(parsedA.FeatureFlags() == 0u && parsedA.TotalPayloadBytes() == 0u);
+            NOVA_CHECK(parsedA.CatalogDigest().IsZero());
+            NOVA_CHECK(parsedA.Records().Size() == 0u && parsedA.Roots().Size() == 0u);
+            NOVA_CHECK(parsedA.TopologicalOrder().Size() == 0u);
+            NOVA_CHECK(parsedA.FindRecordIndex(0x1000u, 0u) == UINT32_MAX);
+            NOVA_CHECK(parsedA.FindRecord(0x1000u, 0u) == nullptr);
+            NOVA_CHECK(!parsedA.IsRootIndex(0u) && parsedA.FindRootRecordIndex(0x1000u, 0u) == UINT32_MAX);
+            NOVA_CHECK(parsedA.Edges(0u).Size() == 0u && parsedA.ClosureDigest(0u).IsZero());
+            NOVA_CHECK(!parsedA.SlicePayload(0u, catA.payloadBlob.AsSpan()));
+            NOVA_CHECK(!parsedA.CollectRootClosure(a, {&rootReq, 1u}, 16u));
+
+            // 2) Move-assign over non-empty catalog B: releases B cleanly, transfers A, zeroes moved-from
+            auto targetB = NOVA_GET(
+                PresentationCatalog::Parse(a, catB.catalogBytes.AsSpan(), true, catB.payloadBlob.Size()));
+            NOVA_CHECK(targetB.FindRecord(0x2003u, 0u) != nullptr);
+            targetB = std::move(movedCtor);
+            NOVA_CHECK(targetB.MajorVersion() == 1u && targetB.TotalPayloadBytes() == totalA);
+            NOVA_CHECK(targetB.CatalogDigest() == digestA);
+            NOVA_CHECK(targetB.FindRecord(0x2001u, 0u) != nullptr && targetB.FindRecord(0x2003u, 0u) == nullptr);
+
+            NOVA_CHECK(movedCtor.MajorVersion() == 0u && movedCtor.TotalPayloadBytes() == 0u);
+            NOVA_CHECK(movedCtor.CatalogDigest().IsZero() && movedCtor.Records().Size() == 0u);
+            NOVA_CHECK(movedCtor.Edges(0u).Size() == 0u && movedCtor.ClosureDigest(0u).IsZero());
+            NOVA_CHECK(!movedCtor.SlicePayload(0u, catA.payloadBlob.AsSpan()));
+            NOVA_CHECK(!movedCtor.CollectRootClosure(a, {&rootReq, 1u}, 16u));
+
+            // 3) Self-move assignment preserves all state cleanly
+            MoveAssignCatalogAlias(targetB, targetB);
+            NOVA_CHECK(targetB.MajorVersion() == 1u && targetB.TotalPayloadBytes() == totalA);
+            NOVA_CHECK(targetB.CatalogDigest() == digestA && targetB.Records().Size() == 3u);
+            NOVA_CHECK(targetB.FindRecord(0x2001u, 0u) != nullptr);
+            NOVA_CHECK(targetB.Edges(0u).Size() == 2u && !targetB.ClosureDigest(0u).IsZero());
+            NOVA_CHECK(targetB.SlicePayload(0u, catA.payloadBlob.AsSpan()).IsOk());
+        }
+        NOVA_CHECK(heap.ActiveBytes() == beforeMoveBytes && heap.ActiveCount() == beforeMoveCount);
+    }
+
+    // Invalid mount session/world fail-closed check
+    {
+        PresentationCatalogMount badSessionMount(a, 0u, 88u, 1u);
+        const PresentationCatalog::RootRequest req0{0x1000u, 0u};
+        CatalogDiagnostic badDiag{};
+        NOVA_CHECK(badSessionMount.PrepareCandidate(catA.catalogBytes.AsSpan(), catA.payloadBlob.AsSpan(), {&req0, 1u},
+                                                    {}, 64u, {}, {}, &badDiag)
+                       .Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(badDiag.layer == CatalogErrorLayer::RuntimeMount);
+        NOVA_CHECK(!badSessionMount.HasCandidate() && !badSessionMount.HasActive());
+        NOVA_CHECK(badSessionMount.CommitCandidate().Code() == ErrorCode::InvalidState);
+    }
+
     PresentationCatalogMount mount(a, 77u, 88u, 1u);
     const PresentationCatalog::RootRequest req{0x1000u, 0u};
 
@@ -1634,11 +1708,31 @@ void TestLeaseReleaseAndCandidateSwap(HeapAllocator& heap) {
     const size_t baselineActiveBytes = heap.ActiveBytes();
     const size_t baselineActiveCount = heap.ActiveCount();
 
+    // Explicit RollbackCandidate() after successful prepare releases all candidate leases & keeps Active A intact
+    {
+        NOVA_CHECK(mount.PrepareCandidate(catB.catalogBytes.AsSpan(), catB.payloadBlob.AsSpan(), {&req, 1u}));
+        NOVA_CHECK(mount.HasCandidate() && mount.CandidateEpoch() == 2u && mount.CandidateLeaseCount() == 3u);
+        mount.RollbackCandidate();
+        NOVA_CHECK(!mount.HasCandidate() && mount.CandidateEpoch() == 0u && mount.CandidateLeaseCount() == 0u);
+        NOVA_CHECK(mount.CommitCandidate().Code() == ErrorCode::InvalidState);
+        NOVA_CHECK(mount.ActiveEpoch() == 1u && mount.ActiveLeaseCount() == 3u);
+        NOVA_CHECK(NOVA_GET(mount.AcquireActiveLease(0x2001u, 0u)).Bytes()[8] == 255u);
+        NOVA_CHECK(heap.ActiveBytes() == baselineActiveBytes && heap.ActiveCount() == baselineActiveCount);
+
+        // Staging a second candidate over an uncommitted candidate atomically rolls back the first
+        NOVA_CHECK(mount.PrepareCandidate(catB.catalogBytes.AsSpan(), catB.payloadBlob.AsSpan(), {&req, 1u}));
+        NOVA_CHECK(mount.CandidateEpoch() == 3u);
+        NOVA_CHECK(mount.PrepareCandidate(catA.catalogBytes.AsSpan(), catA.payloadBlob.AsSpan(), {&req, 1u}));
+        NOVA_CHECK(mount.HasCandidate() && mount.CandidateEpoch() == 4u && mount.CandidateLeaseCount() == 3u);
+        mount.RollbackCandidate();
+        NOVA_CHECK(heap.ActiveBytes() == baselineActiveBytes && heap.ActiveCount() == baselineActiveCount);
+    }
+
     // Hold an external reader lease on Catalog A's red texture before attempting swap
     ReadLease pinnedRed = NOVA_GET(mount.AcquireActiveLease(0x2001u, 0u));
     NOVA_CHECK(pinnedRed.Bytes()[8] == 255u && pinnedRed.Bytes()[9] == 0u);
 
-    // Step 2: Attempt Catalog B (epoch 2), injecting failure on the LAST item in topo order (record 0,
+    // Step 2: Attempt Catalog B (epoch 5), injecting failure on the LAST item in topo order (record 0,
     // AFTER records 1 & 2 have already been loaded, published, and leased in candidate AssetManager!)
     FailOnRecordContext faultCtx{0u, 0u};
     CatalogValidationHooks faultHooks{};
@@ -1647,7 +1741,7 @@ void TestLeaseReleaseAndCandidateSwap(HeapAllocator& heap) {
     NOVA_CHECK(!mount.PrepareCandidate(catB.catalogBytes.AsSpan(), catB.payloadBlob.AsSpan(), {&req, 1u}, faultHooks,
                                        64u, {}, {}, &diag));
     NOVA_CHECK(faultCtx.hits == 1u);
-    NOVA_CHECK(diag.code == ErrorCode::IOError && diag.activeEpoch == 1u && diag.candidateEpoch == 2u);
+    NOVA_CHECK(diag.code == ErrorCode::IOError && diag.activeEpoch == 1u && diag.candidateEpoch == 5u);
     NOVA_CHECK(diag.activeLeaseCount == 3u && diag.inFlightBytes == 0u);
     NOVA_CHECK(!mount.HasCandidate() && mount.CandidateLeaseCount() == 0u);
     // Active Catalog A is completely untouched!
@@ -1657,11 +1751,11 @@ void TestLeaseReleaseAndCandidateSwap(HeapAllocator& heap) {
     pinnedRed = {};
     NOVA_CHECK(heap.ActiveBytes() == baselineActiveBytes && heap.ActiveCount() == baselineActiveCount);
 
-    // Step 3: Valid retry of Catalog B (epoch 3) succeeds and activates once!
+    // Step 3: Valid retry of Catalog B (epoch 6) succeeds and activates once!
     NOVA_CHECK(mount.PrepareCandidate(catB.catalogBytes.AsSpan(), catB.payloadBlob.AsSpan(), {&req, 1u}));
-    NOVA_CHECK(mount.HasCandidate() && mount.CandidateEpoch() == 3u && mount.CandidateLeaseCount() == 3u);
+    NOVA_CHECK(mount.HasCandidate() && mount.CandidateEpoch() == 6u && mount.CandidateLeaseCount() == 3u);
     NOVA_CHECK(mount.CommitCandidate());
-    NOVA_CHECK(!mount.HasCandidate() && mount.ActiveEpoch() == 3u && mount.ActiveLeaseCount() == 3u);
+    NOVA_CHECK(!mount.HasCandidate() && mount.ActiveEpoch() == 6u && mount.ActiveLeaseCount() == 3u);
     NOVA_CHECK(NOVA_GET(mount.AcquireActiveLease(0x2003u, 0u)).Bytes()[10] == 255u);
     NOVA_CHECK(!mount.AcquireActiveLease(0x2001u, 0u)); // old Catalog A red no longer in active Catalog B
 

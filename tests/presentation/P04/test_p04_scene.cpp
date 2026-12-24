@@ -10,13 +10,46 @@ namespace {
 using namespace nova;
 using namespace nova::scene;
 
+uint64_t g_checks = 0u;
+
 #define CHECK(...)                                                                                                     \
     do {                                                                                                               \
+        ++g_checks;                                                                                                    \
         if (!(__VA_ARGS__)) {                                                                                          \
             fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #__VA_ARGS__);                                             \
             return false;                                                                                              \
         }                                                                                                              \
     } while (false)
+
+class CountdownFailAllocator final : public IAllocator {
+public:
+    CountdownFailAllocator(HeapAllocator& backing, uint32_t allowCount) noexcept
+        : m_backing(backing), m_instanceId(NextAllocatorInstanceId()), m_allowRemaining(allowCount) {}
+
+    [[nodiscard]] uint64_t InstanceId() const noexcept override { return m_instanceId; }
+    [[nodiscard]] AllocatorContext Context() noexcept { return MakeAllocatorContext(*this); }
+
+    [[nodiscard]] void* Allocate(size_t sizeBytes, size_t alignment) noexcept override {
+        if (m_allowRemaining == 0u) {
+            ++m_injectedFailures;
+            return nullptr;
+        }
+        --m_allowRemaining;
+        return m_backing.Allocate(sizeBytes, alignment);
+    }
+
+    bool Deallocate(void* ptr, size_t sizeBytes, size_t alignment) noexcept override {
+        return m_backing.Deallocate(ptr, sizeBytes, alignment);
+    }
+
+    [[nodiscard]] uint32_t InjectedFailures() const noexcept { return m_injectedFailures; }
+
+private:
+    HeapAllocator& m_backing;
+    uint64_t m_instanceId = 0u;
+    uint32_t m_allowRemaining = 0u;
+    uint32_t m_injectedFailures = 0u;
+};
 
 // Minimal standalone SHA-256 (zero STL) to verify the exact NPTR v1 NBL1-wrapped digest from components.md.
 void ComputeSha256(Span<const uint8_t> data, uint8_t out[32]) noexcept {
@@ -1189,6 +1222,237 @@ bool TestPoolReuseAsyncTicketsAndHotReload(HeapAllocator& heap) {
     return true;
 }
 
+// --- Test 7: Round 8 component_slots ABA, Zombie Reclamation, OOM Rollback, Cross-Alloc Clone & Shutdown ---
+bool TestComponentSlotsR8AbaZombieOomShutdown(HeapAllocator& heap) {
+    const AllocatorContext alloc = heap.Context();
+    constexpr TypeGUID kTypeR8Cap1 = UINT64_C(0x0000000000000081);
+    constexpr TypeGUID kTypeR8Strings = UINT64_C(0x0000000000000082);
+    {
+        ComponentRegistry reg(alloc);
+        CHECK(RegisterTestComponents(reg, alloc).IsOk());
+
+        // Self-dependency & invalid FieldSchema rejection (R8 ComponentKindDesc guards)
+        {
+            ComponentKindDesc selfDep(alloc);
+            selfDep.typeGuid = UINT64_C(0x0000000000000080);
+            CHECK(selfDep.AddRequiredType(selfDep.typeGuid).Code() == ErrorCode::CyclicDependency);
+            CHECK(selfDep.AddField({1u, FieldValueKind::None, FieldAccessDomain::Authoritative, false, true}).Code() ==
+                  ErrorCode::InvalidArgument);
+            CHECK(selfDep.AddField({1u, FieldValueKind::Int64, static_cast<FieldAccessDomain>(99u), false, true})
+                      .Code() == ErrorCode::InvalidArgument);
+        }
+
+        // Register cap-1 test type and string-field test type
+        {
+            ComponentKindDesc cap1Desc(alloc);
+            cap1Desc.typeGuid = kTypeR8Cap1;
+            cap1Desc.schemaVersion = 1u;
+            cap1Desc.cardinality = ComponentCardinality::Singleton;
+            cap1Desc.domain = ComponentDomain::Presentation;
+            CHECK(cap1Desc.AddField({1u, FieldValueKind::Int64, FieldAccessDomain::Authoritative, false, true}).IsOk());
+            CHECK(reg.Register(std::move(cap1Desc)).IsOk());
+
+            ComponentKindDesc strDesc(alloc);
+            strDesc.typeGuid = kTypeR8Strings;
+            strDesc.schemaVersion = 1u;
+            strDesc.cardinality = ComponentCardinality::MultiInstance;
+            strDesc.domain = ComponentDomain::Presentation;
+            CHECK(strDesc.AddField({30u, FieldValueKind::Utf8String, FieldAccessDomain::Presentation, false, true}).IsOk());
+            CHECK(strDesc.AddField({31u, FieldValueKind::Utf8String, FieldAccessDomain::Authoritative, false, true}).IsOk());
+            CHECK(strDesc.AddField({32u, FieldValueKind::RefIndex, FieldAccessDomain::Authoritative, false, true}).IsOk());
+            CHECK(reg.Register(std::move(strDesc)).IsOk());
+        }
+
+        // 1. Entity-index ABA isolation after destroy + recycle WITHOUT RemoveAllForEntity
+        const WorldKey wKey = PackWorld(9u, 1u);
+        EntityRegistry entities(4u, wKey);
+        ComponentSlotStore store(entities, reg, alloc, 2u);
+        CHECK(store.ReserveType(kTypeSprite, 4u).IsOk());
+        CHECK(store.ReserveType(kTypeEffect, 4u).IsOk());
+        CHECK(store.ReserveType(kTypeR8Cap1, 1u).IsOk());
+        CHECK(store.ReserveType(kTypeR8Strings, 4u).IsOk());
+
+        auto e1Res = entities.Create();
+        CHECK(e1Res.IsOk());
+        const EntityHandle e1 = e1Res.Value();
+        const EntityRef e1Ref{wKey, e1};
+
+        ComponentFieldEntry initSp(2u, FieldValue::FromInt64(111));
+        auto spOld = store.Add(e1Ref, kTypeSprite, 1u, true, Span<const ComponentFieldEntry>(&initSp, 1u));
+        auto efOldA = store.Add(e1Ref, kTypeEffect, 10u);
+        auto efOldB = store.Add(e1Ref, kTypeEffect, 20u);
+        auto cap1Old = store.Add(e1Ref, kTypeR8Cap1, 1u);
+        CHECK(spOld.IsOk() && efOldA.IsOk() && efOldB.IsOk() && cap1Old.IsOk());
+        CHECK(store.AvailableSlots(kTypeR8Cap1) == 0u);
+
+        // Destroy e1 directly WITHOUT calling store.RemoveAllForEntity(e1), then recycle its entity index!
+        CHECK(entities.MarkPendingDestroy(e1).IsOk());
+        CHECK(entities.CommitDestroyImmediate(e1).IsOk());
+        auto e2Res = entities.Create();
+        CHECK(e2Res.IsOk());
+        const EntityHandle e2 = e2Res.Value();
+        const EntityRef e2Ref{wKey, e2};
+        CHECK(e2.Index() == e1.Index() && e2.Generation() != e1.Generation());
+
+        // Old refs stay dead, and e2 MUST NOT see any of e1's zombie components!
+        CHECK(!store.IsAlive(spOld.Value()));
+        CHECK(store.Resolve(spOld.Value()).Code() == ErrorCode::InvalidHandle);
+        CHECK(store.Find(e2Ref, kTypeSprite).Code() == ErrorCode::NotFound);
+        CHECK(store.Find(e2Ref, kTypeEffect).Code() == ErrorCode::NotFound);
+        CHECK(store.EntityComponentCount(e2, kTypeEffect) == 0u);
+        CHECK(store.OwnerStructureVersion(e2, kTypeEffect) == 0u);
+        ComponentRef listBuf[4]{};
+        uint32_t reqList = 99u;
+        auto listRes = store.List(e2Ref, kTypeEffect, Span<ComponentRef>(listBuf, 4u), reqList);
+        CHECK(listRes.IsOk() && listRes.Value() == 0u && reqList == 0u);
+
+        // 2. Zombie reclamation at exact capacity=1 with generation bump, then retirement at maxSlotGeneration=2
+        auto cap1New = store.Add(e2Ref, kTypeR8Cap1, 1u);
+        CHECK(cap1New.IsOk());
+        CHECK(cap1New.Value().slot == 0u && cap1New.Value().slotGeneration == 2u);
+        CHECK(store.ActiveCount(kTypeR8Cap1) == 1u && store.RetiredSlots(kTypeR8Cap1) == 0u);
+        CHECK(!store.IsAlive(cap1Old.Value()) && store.IsAlive(cap1New.Value()));
+
+        // Stale RemoveAllForEntity(e1) MUST NOT disturb e2's live component!
+        store.RemoveAllForEntity(e1);
+        CHECK(store.IsAlive(cap1New.Value()));
+        CHECK(store.ActiveCount(kTypeR8Cap1) == 1u);
+
+        // Destroy e2 WITHOUT RemoveAllForEntity -> recycle to e3; gen==2 == maxSlotGeneration cannot be reclaimed!
+        CHECK(entities.MarkPendingDestroy(e2).IsOk());
+        CHECK(entities.CommitDestroyImmediate(e2).IsOk());
+        auto e3Res = entities.Create();
+        CHECK(e3Res.IsOk());
+        const EntityHandle e3 = e3Res.Value();
+        const EntityRef e3Ref{wKey, e3};
+        CHECK(e3.Index() == e2.Index() && e3.Generation() != e2.Generation());
+        CHECK(store.Add(e3Ref, kTypeR8Cap1, 1u).Code() == ErrorCode::OutOfCapacity);
+        CHECK(store.AvailableSlots(kTypeR8Cap1) == 0u);
+        // Explicit RemoveAllForEntity(e2) retires slot 0 permanently without wrapping generation!
+        store.RemoveAllForEntity(e2);
+        CHECK(store.RetiredSlots(kTypeR8Cap1) == 1u);
+        CHECK(store.ActiveCount(kTypeR8Cap1) == 0u);
+        CHECK(store.AvailableSlots(kTypeR8Cap1) == 0u);
+        CHECK(store.Add(e3Ref, kTypeR8Cap1, 1u).Code() == ErrorCode::OutOfCapacity);
+
+        // 3. Invalid callerDomain, uninitialized RefIndex, ColorLinearRGBA NaN/negative eps, AsyncInstantiateTicket guards
+        auto strCompRes = store.Add(e3Ref, kTypeR8Strings, 1u);
+        CHECK(strCompRes.IsOk());
+        const ComponentRef strComp = strCompRes.Value();
+
+        auto badDomainStr = FieldValue::FromString(alloc, "x");
+        CHECK(badDomainStr.IsOk());
+        CHECK(store.SetField(strComp, 30u, std::move(badDomainStr.Value()), static_cast<FieldAccessDomain>(99u))
+                  .Code() == ErrorCode::InvalidArgument);
+
+        FieldValue uninitRef = FieldValue::FromRefIndex(UINT32_MAX);
+        CHECK(!uninitRef.IsValidValue());
+        CHECK(store.SetField(strComp, 32u, std::move(uninitRef), FieldAccessDomain::Authoritative).Code() ==
+              ErrorCode::IncompatibleContent);
+        CHECK(FieldValue::FromRefIndex(0u).IsValidValue());
+
+        const float quietNan = NAN;
+        const ColorLinearRGBA white = ColorLinearRGBA::White();
+        const ColorLinearRGBA nanColor{quietNan, 1.0f, 1.0f, 1.0f};
+        CHECK(!white.ApproxEquals(white, -1e-5f));
+        CHECK(!white.ApproxEquals(white, quietNan));
+        CHECK(!nanColor.ApproxEquals(white, 1.0f));
+        CHECK(!white.ApproxEquals(nanColor, 1.0f));
+
+        AsyncInstantiateTicket badTicket{};
+        badTicket.session = 1u;
+        badTicket.world = wKey;
+        badTicket.requestId = 1u;
+        badTicket.catalogEpoch = 0u; // Zero catalogEpoch MUST be invalid!
+        badTicket.bucketIndex = 0u;
+        badTicket.assetGuid = kAssetCharacterVariant;
+        badTicket.parentIsRoot = true;
+        CHECK(!badTicket.IsValid());
+        badTicket.catalogEpoch = 1u;
+        CHECK(badTicket.IsValid());
+        badTicket.parentIsRoot = false;
+        badTicket.parent = EntityRef{PackWorld(99u, 1u), e3}; // Cross-world parent MUST be invalid!
+        CHECK(!badTicket.IsValid());
+        badTicket.parent = e3Ref;
+        CHECK(badTicket.IsValid());
+
+        // 4. Cross-allocator Utf8String clone in SetField (non-empty and empty)
+        {
+            HeapAllocator foreignHeap;
+            {
+                auto foreignVal = FieldValue::FromString(foreignHeap.Context(), "cross-allocator-utf8-payload-123456");
+                CHECK(foreignVal.IsOk());
+                CHECK(foreignHeap.ActiveBytes() > 0u);
+                CHECK(store.SetField(strComp, 30u, std::move(foreignVal.Value()), FieldAccessDomain::Presentation)
+                          .IsOk());
+            }
+            // Foreign value destroyed; foreignHeap must have ZERO leaked bytes while store still holds cloned string!
+            CHECK(foreignHeap.ActiveBytes() == 0u);
+            auto readBack = store.ReadField(strComp, 30u);
+            CHECK(readBack.IsOk() && readBack.Value().stringValue == StringView("cross-allocator-utf8-payload-123456"));
+
+            // Empty cross-allocator Utf8String
+            {
+                auto emptyForeign = FieldValue::FromString(foreignHeap.Context(), "");
+                CHECK(emptyForeign.IsOk());
+                CHECK(store.SetField(strComp, 31u, std::move(emptyForeign.Value()), FieldAccessDomain::Authoritative)
+                          .IsOk());
+            }
+            CHECK(foreignHeap.ActiveBytes() == 0u);
+            auto secondVal = FieldValue::FromString(alloc, "second-authoritative-field-value-987654");
+            CHECK(secondVal.IsOk());
+            CHECK(store.SetField(strComp, 31u, std::move(secondVal.Value()), FieldAccessDomain::Authoritative).IsOk());
+        }
+
+        // 5. CloneFields OOM rollback preserves caller outFields untouched at every allocation point (0, 1, 2)
+        {
+            Array<ComponentFieldEntry> callerOut(alloc);
+            CHECK(callerOut.Reserve(1u));
+            CHECK(callerOut.TryPushBack(ComponentFieldEntry(777u, FieldValue::FromInt64(12345))));
+
+            for (uint32_t allow = 0u; allow < 3u; ++allow) {
+                HeapAllocator oomBacking;
+                CountdownFailAllocator failAlloc(oomBacking, allow);
+                Result<void> r = store.CloneFields(strComp, failAlloc.Context(), callerOut);
+                CHECK(r.Code() == ErrorCode::OutOfMemory);
+                CHECK(failAlloc.InjectedFailures() >= 1u);
+                CHECK(oomBacking.ActiveBytes() == 0u);
+                // Caller's outFields MUST remain intact!
+                CHECK(callerOut.Size() == 1u);
+                CHECK(callerOut.Data()[0].id == 777u && callerOut.Data()[0].value.intValue == 12345);
+            }
+
+            // Healthy CloneFields replaces callerOut cleanly with both cloned string fields!
+            CHECK(store.CloneFields(strComp, alloc, callerOut).IsOk());
+            CHECK(callerOut.Size() == 2u);
+            CHECK(callerOut.Data()[0].id == 30u &&
+                  callerOut.Data()[0].value.stringValue.View() == StringView("cross-allocator-utf8-payload-123456"));
+            CHECK(callerOut.Data()[1].id == 31u &&
+                  callerOut.Data()[1].value.stringValue.View() ==
+                      StringView("second-authoritative-field-value-987654"));
+        }
+
+        // 6. ComponentSlotStore::Shutdown() and ComponentRegistry::Shutdown() 0-leak teardown & clean re-init
+        const uint64_t verBeforeShutdown = store.StructureVersion();
+        store.Shutdown();
+        CHECK(store.StructureVersion() == verBeforeShutdown + 1u);
+        CHECK(!store.IsTypeInitialized(kTypeR8Strings));
+        CHECK(store.ActiveCount(kTypeR8Strings) == 0u);
+        CHECK(!store.IsAlive(strComp));
+
+        reg.Shutdown();
+        CHECK(reg.Kinds().IsEmpty() && reg.TopologicalOrder().IsEmpty());
+        CHECK(reg.Find(kTypeR8Strings) == nullptr);
+        CHECK(reg.TopologicalIndex(kTypeR8Strings) == UINT32_MAX);
+        // Re-registering after Shutdown works cleanly
+        CHECK(RegisterTestComponents(reg, alloc).IsOk());
+        CHECK(reg.IsRegistered(kTypeSprite));
+        reg.Shutdown();
+    }
+    CHECK(heap.ActiveBytes() == 0u);
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -1204,6 +1468,7 @@ int main() {
         {"TransformReparentAndAtomicRollback", TestTransformReparentAndAtomicRollback},
         {"PrefabTreeVectorsAndRemapping", TestPrefabTreeVectorsAndRemapping},
         {"PoolReuseAsyncTicketsAndHotReload", TestPoolReuseAsyncTicketsAndHotReload},
+        {"ComponentSlotsR8AbaZombieOomShutdown", TestComponentSlotsR8AbaZombieOomShutdown},
     };
     unsigned passed = 0u;
     const unsigned total = static_cast<unsigned>(sizeof(cases) / sizeof(cases[0]));
@@ -1215,7 +1480,7 @@ int main() {
         ++passed;
         fprintf(stdout, "PASS [%u/%u] %s\n", passed, total, cases[i].name);
     }
-    fprintf(stderr, "P04 scene tests: %u/%u passed (active_bytes=%llu)\n", passed, total,
-            static_cast<unsigned long long>(heap.ActiveBytes()));
+    fprintf(stderr, "P04 scene tests: %u/%u passed (checks=%llu, active_bytes=%llu)\n", passed, total,
+            static_cast<unsigned long long>(g_checks), static_cast<unsigned long long>(heap.ActiveBytes()));
     return heap.ActiveBytes() == 0u ? 0 : 1;
 }

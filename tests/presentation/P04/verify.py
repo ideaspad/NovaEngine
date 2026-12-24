@@ -109,9 +109,9 @@ def main():
     p04_out, p04_err = run_cmd(out, [node, str(build_dir / "nova_p04_scene_tests.js")], env=env)
     base_out, base_err = run_cmd(out, [node, str(build_dir / "scene" / "nova_scene_tests.js")], env=env)
 
-    if "6/6 passed" not in p04_err or "active_bytes=0" not in p04_err:
+    if "7/7 passed" not in p04_err or "active_bytes=0" not in p04_err:
         raise RuntimeError(f"Unexpected P04 test output:\n{p04_out}\n{p04_err}")
-    if "40/40 passed" not in base_err:
+    if "43/43 passed" not in base_err:
         raise RuntimeError(f"Unexpected baseline nova_scene_tests output:\n{base_err}")
 
     report = {

@@ -1086,6 +1086,409 @@ void TestP01ContractInterop(nova::test::TestContext& ctx) {
     NOVA_CHECK(ctx, latch.First().assetGuid == fk.sourceKey);
 }
 
+// ============================================================================
+// Case 9: Round 7 Hardening — MarkerCrossing, ConfirmationQueue, Scheduler & Interop
+// ============================================================================
+
+struct ReentrantInitResetHarness {
+    bool reentrantInitRejected = false;
+    bool sawInDispatchAfterReset = false;
+    uint32_t deliveredCount = 0u;
+};
+
+bool AlwaysLiveValidator(const NotificationRecord&, void*) noexcept {
+    return true;
+}
+
+Result<void> ReentrantInitResetCallback(const NotificationRecord&, Span<const uint8_t>,
+                                        PresentationTurnCoordinator& coord, void* userData) noexcept {
+    auto* st = static_cast<ReentrantInitResetHarness*>(userData);
+    ++st->deliveredCount;
+    if (coord.Initialize().Code() == ErrorCode::InvalidState) {
+        st->reentrantInitRejected = true;
+    }
+    // Reset() during active dispatch MUST be a safe no-op!
+    coord.Reset();
+    if (coord.InDispatch()) {
+        st->sawInDispatchAfterReset = true;
+    }
+    return Result<void>::Success();
+}
+
+void TestR7EdgeCases_MarkerCrossing_ConfirmationQueue_Scheduler_Contract(nova::test::TestContext& ctx) {
+    const uint64_t session = 314u;
+    const uint64_t worldKey = contract::WorldKey::Pack(7u, 5u).raw;
+
+    // ------------------------------------------------------------------------
+    // 9A. marker_crossing: signed overflow safety, INT64_MAX cap, exact O(M) preflight (Loop & PingPong)
+    // ------------------------------------------------------------------------
+    {
+        FixedArray<MarkerCrossingEvent, 32> events{};
+        size_t count = 0u;
+        size_t required = 0u;
+
+        // 1) Extreme span oldT=-100 -> newT=INT64_MAX (previously signed int64 overflow UB in ComputeCrossingFraction)
+        const MarkerSpec midMarker[1] = {{7u, 50}};
+        MarkerEvalRequest extremeFwd{};
+        extremeFwd.durationUnits = 100;
+        extremeFwd.loopMode = LoopMode::Loop;
+        extremeFwd.maxLaps = 1u;
+        extremeFwd.markers = Span<const MarkerSpec>(midMarker, 1u);
+        extremeFwd.oldTimeUnits = -100;
+        extremeFwd.newTimeUnits = std::numeric_limits<int64_t>::max();
+        NOVA_CHECK(ctx, EvaluateMarkerCrossings(extremeFwd, events.AsSpan(), count, required).IsOk());
+        NOVA_CHECK(ctx, count == 2u && required == 2u);
+        NOVA_CHECK(ctx, events[0].markerId == 7u && events[0].unwrappedTimeUnits == 50);
+        NOVA_CHECK(ctx, events[0].fractionDen > 0u && events[0].fractionNum <= events[0].fractionDen);
+        NOVA_CHECK(ctx, events[1].kind == MarkerEventKind::OneShotComplete && events[1].unwrappedTimeUnits == 100);
+
+        // 2) Valid 1-event crossing over wide lapSpan > 2 into a 1-slot buffer (must NOT falsely fail preflight!)
+        FixedArray<MarkerCrossingEvent, 1> oneBuf{};
+        MarkerEvalRequest wideOne{};
+        wideOne.durationUnits = 100;
+        wideOne.loopMode = LoopMode::Loop;
+        wideOne.maxLaps = 1u;
+        wideOne.oldTimeUnits = -500;
+        wideOne.newTimeUnits = 500;
+        NOVA_CHECK(ctx, EvaluateMarkerCrossings(wideOne, oneBuf.AsSpan(), count, required).IsOk());
+        NOVA_CHECK(ctx, count == 1u && required == 1u);
+        NOVA_CHECK(ctx, oneBuf[0].kind == MarkerEventKind::OneShotComplete && oneBuf[0].unwrappedTimeUnits == 100);
+
+        // 3) Reverse near INT64_MAX where final lapEnd = lapBase + D > INT64_MAX (skips uncrossable > INT64_MAX)
+        const int64_t kDur = 1000;
+        const int64_t maxLap = std::numeric_limits<int64_t>::max() / kDur;
+        const int64_t maxLapBase = maxLap * kDur;
+        const MarkerSpec hiMarker[1] = {{42u, 200}};
+        MarkerEvalRequest nearMaxRev{};
+        nearMaxRev.durationUnits = kDur;
+        nearMaxRev.loopMode = LoopMode::Loop;
+        nearMaxRev.maxLaps = 0u;
+        nearMaxRev.markers = Span<const MarkerSpec>(hiMarker, 1u);
+        nearMaxRev.oldTimeUnits = std::numeric_limits<int64_t>::max();
+        nearMaxRev.newTimeUnits = maxLapBase - 500;
+        NOVA_CHECK(ctx, EvaluateMarkerCrossings(nearMaxRev, events.AsSpan(), count, required).IsOk());
+        NOVA_CHECK(ctx, count == 2u && required == 2u);
+        NOVA_CHECK(ctx, events[0].markerId == 42u && events[0].unwrappedTimeUnits == maxLapBase + 200);
+        NOVA_CHECK(ctx, events[1].kind == MarkerEventKind::LapBoundary && events[1].unwrappedTimeUnits == maxLapBase);
+
+        // 4) Exact closed-form outRequiredCount for Loop & PingPong on OutOfCapacity (zero partial writes!)
+        const MarkerSpec threeMarkers[3] = {{1u, 0}, {2u, 50}, {3u, 100}};
+        FixedArray<MarkerCrossingEvent, 4> sentinelBuf{};
+        for (size_t i = 0u; i < sentinelBuf.Size(); ++i) {
+            sentinelBuf[i].markerId = 0xDEADBEEFu;
+        }
+
+        // Loop: 0 -> 1000 (10 laps, D=100, markers at 0, 50, 100):
+        // Each lap k=0..9 crosses internal(50), end(100), LapBoundary(100), nextStart(0) for k<9 (start of lap 10 at 1000).
+        // Wait: (0, 1000] crosses at 50, [100: end, bnd, start], 150, ..., [1000: end, bnd, start] = 10 * 4 = 40 events!
+        MarkerEvalRequest loopExact{};
+        loopExact.durationUnits = 100;
+        loopExact.loopMode = LoopMode::Loop;
+        loopExact.maxLaps = 0u;
+        loopExact.markers = Span<const MarkerSpec>(threeMarkers, 3u);
+        loopExact.oldTimeUnits = 0;
+        loopExact.newTimeUnits = 1000;
+        NOVA_CHECK(ctx, EvaluateMarkerCrossings(loopExact, sentinelBuf.AsSpan(), count, required).Code() ==
+                            ErrorCode::OutOfCapacity);
+        NOVA_CHECK(ctx, count == 0u && required == 40u);
+        NOVA_CHECK(ctx, sentinelBuf[0].markerId == 0xDEADBEEFu && sentinelBuf[3].markerId == 0xDEADBEEFu);
+
+        // Confirm exact match by enumerating into a 48-slot buffer!
+        FixedArray<MarkerCrossingEvent, 48> fullLoopBuf{};
+        size_t fullLoopCount = 0u;
+        size_t fullLoopReq = 0u;
+        NOVA_CHECK(ctx, EvaluateMarkerCrossings(loopExact, fullLoopBuf.AsSpan(), fullLoopCount, fullLoopReq).IsOk());
+        NOVA_CHECK(ctx, fullLoopCount == required && fullLoopReq == required);
+
+        // PingPong: 0 -> 1000 (10 laps: 5 even + 5 odd, markers 0, 50, 100 -> 3 events per lap = 30 exact events!)
+        MarkerEvalRequest ppExact = loopExact;
+        ppExact.loopMode = LoopMode::PingPong;
+        NOVA_CHECK(ctx, EvaluateMarkerCrossings(ppExact, sentinelBuf.AsSpan(), count, required).Code() ==
+                            ErrorCode::OutOfCapacity);
+        NOVA_CHECK(ctx, count == 0u && required == 30u);
+        NOVA_CHECK(ctx, sentinelBuf[0].markerId == 0xDEADBEEFu);
+
+        size_t fullPpCount = 0u;
+        size_t fullPpReq = 0u;
+        NOVA_CHECK(ctx, EvaluateMarkerCrossings(ppExact, fullLoopBuf.AsSpan(), fullPpCount, fullPpReq).IsOk());
+        NOVA_CHECK(ctx, fullPpCount == required && fullPpReq == required);
+    }
+
+    // ------------------------------------------------------------------------
+    // 9B. confirmation_queue: payload ring window bounds, ResetForNewWorld invalidation, -0.0f & high-tick requestId
+    // ------------------------------------------------------------------------
+    {
+        ConfirmationQueueConfig qCfg{};
+        qCfg.session = session;
+        qCfg.worldKey = worldKey;
+        qCfg.recordCapacity = 4u;
+        qCfg.stepMarkerCapacity = 4u;
+        qCfg.payloadCapacityBytes = 16u;
+
+        static FactConfirmationQueue q;
+        NOVA_CHECK(ctx, q.Initialize(qCfg).IsOk());
+
+        const uint8_t p1[8] = {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u};
+        const uint8_t p2[8] = {11u, 12u, 13u, 14u, 15u, 16u, 17u, 18u};
+        const uint8_t p3[8] = {21u, 22u, 23u, 24u, 25u, 26u, 27u, 28u};
+
+        // Step 1 (offset 0, 8B) and Step 2 (offset 8, 8B)
+        NOVA_CHECK(ctx, q.PrepareStep(1u).IsOk());
+        FactRecord f1{};
+        f1.key = MakeFactKey(session, worldKey, 1u, 0u);
+        NOVA_CHECK(ctx, q.StageFact(f1, Span<const uint8_t>(p1, 8u)).IsOk());
+        q.CommitStep();
+
+        NOVA_CHECK(ctx, q.PrepareStep(2u).IsOk());
+        FactRecord f2{};
+        f2.key = MakeFactKey(session, worldKey, 2u, 0u);
+        NOVA_CHECK(ctx, q.StageFact(f2, Span<const uint8_t>(p2, 8u)).IsOk());
+        q.CommitStep();
+
+        FactRecord peek1{};
+        FactRecord peek2{};
+        NOVA_CHECK(ctx, q.TryPeekConfirmedRecord(0u, peek1));
+        NOVA_CHECK(ctx, q.TryPeekConfirmedRecord(1u, peek2));
+
+        uint8_t readBuf[16]{};
+        NOVA_CHECK(ctx, q.TryReadConfirmedPayload(peek1, Span<uint8_t>(readBuf, 8u)));
+        NOVA_CHECK(ctx, readBuf[0] == 1u && readBuf[7] == 8u);
+
+        // Consume Step 1 -> peek1's payload window [0..8) is now stale/consumed and MUST be rejected!
+        NOVA_CHECK(ctx, q.ConsumeOldestStep().IsOk());
+        NOVA_CHECK(ctx, !q.TryReadConfirmedPayload(peek1, Span<uint8_t>(readBuf, 8u)));
+        // Over-sized read (> m_confirmedPayloadBytes) MUST also be rejected!
+        FactRecord oversized = peek2;
+        oversized.payloadSize = 12u;
+        NOVA_CHECK(ctx, !q.TryReadConfirmedPayload(oversized, Span<uint8_t>(readBuf, 12u)));
+        // Step 2 remains readable!
+        NOVA_CHECK(ctx, q.TryReadConfirmedPayload(peek2, Span<uint8_t>(readBuf, 8u)));
+        NOVA_CHECK(ctx, readBuf[0] == 11u && readBuf[7] == 18u);
+
+        // Commit Step 3 wrapping around ring buffer -> both Step 2 & Step 3 readable!
+        NOVA_CHECK(ctx, q.PrepareStep(3u).IsOk());
+        FactRecord f3{};
+        f3.key = MakeFactKey(session, worldKey, 3u, 0u);
+        NOVA_CHECK(ctx, q.StageFact(f3, Span<const uint8_t>(p3, 8u)).IsOk());
+        q.CommitStep();
+        FactRecord peek3{};
+        NOVA_CHECK(ctx, q.TryPeekConfirmedRecord(1u, peek3));
+        NOVA_CHECK(ctx, q.TryReadConfirmedPayload(peek3, Span<uint8_t>(readBuf, 8u)));
+        NOVA_CHECK(ctx, readBuf[0] == 21u && readBuf[7] == 28u);
+
+        // -0.0f vs +0.0f canonicalization & high-tick requestId non-collision in StageFromScriptBuffer
+        q.ResetForNewWorld(session, worldKey);
+        static ScriptStepStaging stPos;
+        static ScriptStepStaging stNeg;
+        NOVA_CHECK(ctx, stPos.Configure(4u).IsOk() && stNeg.Configure(4u).IsOk());
+        const uint64_t hiTick = (UINT64_MAX >> 16u) + 7u;
+        ScriptStagedVfxInput vPos{};
+        vPos.key = MakeFactKey(session, worldKey, 7u, 0u);
+        vPos.assetGuid = UINT64_C(0xAB00000000000009);
+        vPos.x = 0.0f;
+        vPos.y = 0.0f;
+        ScriptStagedVfxInput vNeg = vPos;
+        vNeg.x = -0.0f;
+        vNeg.y = -0.0f;
+
+        NOVA_CHECK(ctx, stPos.Stage(vPos).IsOk());
+        NOVA_CHECK(ctx, stNeg.Stage(vNeg).IsOk());
+
+        NOVA_CHECK(ctx, q.PrepareStep(7u).IsOk());
+        NOVA_CHECK(ctx, q.StageFromScriptBuffer(stPos, 7u).IsOk());
+        q.CommitStep();
+        FactRecord lowTickRec{};
+        NOVA_CHECK(ctx, q.TryPeekConfirmedRecord(0u, lowTickRec));
+
+        q.ResetForNewWorld(session, worldKey);
+        NOVA_CHECK(ctx, q.PrepareStep(7u).IsOk());
+        NOVA_CHECK(ctx, q.StageFromScriptBuffer(stNeg, 7u).IsOk());
+        q.CommitStep();
+        FactRecord negZeroRec{};
+        NOVA_CHECK(ctx, q.TryPeekConfirmedRecord(0u, negZeroRec));
+        NOVA_CHECK(ctx, lowTickRec.payloadDigest == negZeroRec.payloadDigest);
+
+        // High tick (> UINT64_MAX >> 16) requestId must be non-zero and distinct from low tick 7!
+        stPos.Clear();
+        vPos.key = MakeFactKey(session, worldKey, hiTick, 0u);
+        NOVA_CHECK(ctx, stPos.Stage(vPos).IsOk());
+        q.ResetForNewWorld(session, worldKey);
+        NOVA_CHECK(ctx, q.PrepareStep(hiTick).IsOk());
+        NOVA_CHECK(ctx, q.StageFromScriptBuffer(stPos, hiTick).IsOk());
+        q.CommitStep();
+        FactRecord hiTickRec{};
+        NOVA_CHECK(ctx, q.TryPeekConfirmedRecord(0u, hiTickRec));
+        NOVA_CHECK(ctx, hiTickRec.requestId != 0u && hiTickRec.requestId != lowTickRec.requestId);
+
+        // ResetForNewWorld(0, ...) or (..., 0) invalidates initialization on both queue & reconciler!
+        q.ResetForNewWorld(0u, worldKey);
+        NOVA_CHECK(ctx, q.PrepareStep(1u).Code() == ErrorCode::InvalidState);
+        NOVA_CHECK(ctx, q.Initialize(qCfg).IsOk());
+        q.ResetForNewWorld(session, 0u);
+        NOVA_CHECK(ctx, q.PrepareStep(1u).Code() == ErrorCode::InvalidState);
+
+        static FactReconciler rec;
+        NOVA_CHECK(ctx, rec.Initialize(session, worldKey, 4u, 2u).IsOk());
+        FactRecord rf{};
+        rf.key = MakeFactKey(session, worldKey, 1u, 0u);
+        rf.payloadDigest = 10u;
+        NOVA_CHECK(ctx, rec.AcceptNormalFact(rf).IsOk());
+        NOVA_CHECK(ctx, rec.AdvanceStepEnd(1u).IsOk());
+        // Correction batch exceeding maxRecords=2 fails atomically without mutating retained entries
+        FactRecord overCorr[3]{};
+        for (uint32_t i = 0u; i < 3u; ++i) {
+            overCorr[i].key = MakeFactKey(session, worldKey, 1u, i + 1u);
+            overCorr[i].payloadDigest = 100u + i;
+        }
+        FixedArray<CorrectionDiff, 8> cDiffs{};
+        size_t cCount = 0u;
+        NOVA_CHECK(ctx, rec.ApplyCorrectionBatch(1u, 1u, Span<const FactRecord>(overCorr, 3u), cDiffs.AsSpan(), cCount)
+                            .Code() == ErrorCode::OutOfCapacity);
+        NOVA_CHECK(ctx, rec.RetainedCount() == 1u);
+
+        rec.ResetForNewWorld(0u, worldKey);
+        NOVA_CHECK(ctx, rec.AcceptNormalFact(rf).Code() == ErrorCode::InvalidState);
+        NOVA_CHECK(ctx, rec.AdvanceStepEnd(1u).Code() == ErrorCode::InvalidState);
+    }
+
+    // ------------------------------------------------------------------------
+    // 9C. presentation_scheduler: re-entrant Init/Reset, invalid ControlCommandKind, Ledger & Drain edges
+    // ------------------------------------------------------------------------
+    {
+        static PresentationTurnCoordinator coord;
+        PresentationTurnConfig tCfg{};
+        tCfg.notificationCapacity = 4u;
+        tCfg.notificationPayloadBytes = 64u;
+        tCfg.controlConfig.commandCapacityPerPage = 1u;
+        tCfg.controlConfig.payloadCapacityBytesPerPage = 4u;
+        NOVA_CHECK(ctx, coord.Initialize(tCfg).IsOk());
+
+        WorldTimeObservation obs{};
+        obs.session = session;
+        obs.worldKey = worldKey;
+        obs.presentationUpdateSeq = 1u;
+        NOVA_CHECK(ctx, coord.BeginUpdateTurn(obs).IsOk());
+        // Re-entrant Initialize() during active Update turn MUST fail!
+        NOVA_CHECK(ctx, coord.Initialize(tCfg).Code() == ErrorCode::InvalidState);
+
+        NotificationRecord n1{};
+        n1.target = PlaybackRootId{session, worldKey, 0u, 1u, 1u};
+        n1.markerId = 1u;
+        NotificationRecord n2 = n1;
+        n2.markerId = 2u;
+        NOVA_CHECK(ctx, coord.StageNotification(n1).IsOk());
+        NOVA_CHECK(ctx, coord.StageNotification(n2).IsOk());
+        NOVA_CHECK(ctx, coord.PublishTurn().IsOk());
+
+        ReentrantInitResetHarness reHarness{};
+        const Result<DispatchSummary> dRes =
+            coord.DispatchPublishedNotifications(AlwaysLiveValidator, ReentrantInitResetCallback, &reHarness);
+        NOVA_CHECK(ctx, dRes.IsOk() && dRes.Value().deliveredCount == 2u);
+        NOVA_CHECK(ctx, reHarness.deliveredCount == 2u);
+        NOVA_CHECK(ctx, reHarness.reentrantInitRejected);
+        NOVA_CHECK(ctx, reHarness.sawInDispatchAfterReset);
+
+        // Invalid ControlCommandKind enum rejected; overflow clears stale firstFailingKey!
+        ControlCommand badCmd{};
+        badCmd.requestId = 1u;
+        badCmd.target = n1.target;
+        badCmd.kind = static_cast<ControlCommandKind>(99u);
+        NOVA_CHECK(ctx, coord.EnqueueControlForNextTurn(badCmd).Code() == ErrorCode::InvalidArgument);
+
+        ControlCommand okCmd = badCmd;
+        okCmd.kind = ControlCommandKind::Restart;
+        QueueOverflowDetail ov{};
+        ov.firstFailingKey = MakeFactKey(session, worldKey, 99u, 99u);
+        const uint8_t fiveBytes[5] = {1u, 2u, 3u, 4u, 5u};
+        NOVA_CHECK(ctx, coord.EnqueueControlForNextTurn(okCmd, Span<const uint8_t>(fiveBytes, 5u), &ov).Code() ==
+                            ErrorCode::OutOfCapacity);
+        NOVA_CHECK(ctx, ov.queueId == QueueId::ControlPayload && ov.firstFailingKey.session == 0u);
+
+        NOVA_CHECK(ctx, coord.EnqueueControlForNextTurn(okCmd).IsOk());
+        ov.firstFailingKey = MakeFactKey(session, worldKey, 88u, 88u);
+        NOVA_CHECK(ctx, coord.EnqueueControlForNextTurn(okCmd, {}, &ov).Code() == ErrorCode::OutOfCapacity);
+        NOVA_CHECK(ctx, ov.queueId == QueueId::NextTurnControlCommands && ov.firstFailingKey.session == 0u);
+
+        // DeviceAdvanceLedger: stale epoch, InvalidatedByLoss, invalid rebuild args, capacity preflight zero-leak
+        static DeviceAdvanceLedger ledger;
+        ledger.Reset();
+        const DeviceGroupKey grp{worldKey, 1u, 1u, 1u, 10u};
+        const DeviceAdvanceKey kE1{1u, grp, 1u, 1u};
+        const DeviceAdvanceKey kE2{2u, grp, 2u, 2u};
+        NOVA_CHECK(ctx, ledger.RecordAccepted(kE1, 0x111u, 1u, 10u).IsOk());
+        NOVA_CHECK(ctx, ledger.RecordUnknownOrDeviceLost(grp, 1u).IsOk());
+        // InvalidatedByLoss rejected in both RecordPreflightRejected and RecordAccepted
+        NOVA_CHECK(ctx, ledger.RecordPreflightRejected(kE1, 0x111u).Code() == ErrorCode::DeviceLost);
+        NOVA_CHECK(ctx, ledger.RecordAccepted(kE1, 0x111u, 2u, 20u).Code() == ErrorCode::DeviceLost);
+        // Invalid TryRebuildGroup args rejected
+        const DeviceGroupKey badGrp{0u, 0u, 0u, 0u, 0u};
+        NOVA_CHECK(ctx, ledger.TryRebuildGroup(badGrp, 2u, true).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(ctx, ledger.TryRebuildGroup(grp, 0u, true).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(ctx, ledger.TryRebuildGroup(grp, 1u, true).Code() == ErrorCode::VersionMismatch);
+        NOVA_CHECK(ctx, ledger.TryRebuildGroup(grp, 2u, true).IsOk());
+        // Stale epoch 1 rejected in RecordPreflightRejected and RecordAccepted after rebuild to epoch 2!
+        const DeviceAdvanceKey kStaleNew{1u, grp, 9u, 9u};
+        NOVA_CHECK(ctx, ledger.RecordPreflightRejected(kStaleNew, 0x222u).Code() == ErrorCode::VersionMismatch);
+        NOVA_CHECK(ctx, ledger.RecordAccepted(kStaleNew, 0x222u, 3u, 30u).Code() == ErrorCode::VersionMismatch);
+        NOVA_CHECK(ctx, ledger.RecordAccepted(kE2, 0x222u, 3u, 30u).IsOk());
+
+        // Fill kMaxEntries, then verify failed call for a brand-new group does NOT leak a group slot!
+        ledger.Reset();
+        for (size_t i = 0u; i < DeviceAdvanceLedger::kMaxEntries; ++i) {
+            DeviceAdvanceKey fillKey{1u, grp, static_cast<uint64_t>(i + 1u), static_cast<uint64_t>(i + 1u)};
+            NOVA_CHECK(ctx, ledger.RecordPreflightRejected(fillKey, 0x1000u + i).IsOk());
+        }
+        const DeviceGroupKey freshGrp{worldKey, 99u, 1u, 1u, 77u};
+        const DeviceAdvanceKey overflowKey{1u, freshGrp, 1u, 1u};
+        NOVA_CHECK(ctx, ledger.RecordPreflightRejected(overflowKey, 0x555u).Code() == ErrorCode::OutOfCapacity);
+        NOVA_CHECK(ctx, ledger.ActiveGroupEpoch(freshGrp) == 0u);
+        NOVA_CHECK(ctx, ledger.RecordAccepted(overflowKey, 0x555u, 1u, 1u).Code() == ErrorCode::OutOfCapacity);
+        NOVA_CHECK(ctx, ledger.ActiveGroupEpoch(freshGrp) == 0u);
+
+        // DrainCompletionTracker: pre-register CancelInstance tombstone, outFirstDrainStep zeroing, freeze post-dispatch
+        DrainCompletionTracker drain;
+        const PlaybackRootId earlyCancelId{session, worldKey, 30u, 1u, 1u};
+        drain.CancelInstance(earlyCancelId); // Before RegisterInstance / LatchDrainStep!
+        NOVA_CHECK(ctx, drain.LatchDrainStep(earlyCancelId, 50u).IsOk());
+        uint64_t outStep = 9999u;
+        NOVA_CHECK(ctx, !drain.TryConsumeCompletion(earlyCancelId, 1u, 1u, outStep));
+        NOVA_CHECK(ctx, outStep == 0u); // Zeroed on failure!
+
+        const PlaybackRootId freezeId{session, worldKey, 31u, 1u, 1u};
+        NOVA_CHECK(ctx, drain.RegisterInstance(freezeId).IsOk());
+        NOVA_CHECK(ctx, drain.LatchDrainStep(freezeId, 92u).IsOk());
+        outStep = 0u;
+        NOVA_CHECK(ctx, drain.TryConsumeCompletion(freezeId, 1u, 1u, outStep));
+        NOVA_CHECK(ctx, outStep == 92u);
+        // Earlier step arriving AFTER dispatch MUST NOT mutate frozen firstDrainStep!
+        NOVA_CHECK(ctx, drain.LatchDrainStep(freezeId, 40u).IsOk());
+        NOVA_CHECK(ctx, drain.FirstDrainStep(freezeId) == 92u);
+    }
+
+    // ------------------------------------------------------------------------
+    // 9D. contract_interop: fail-closed narrowing overflow guards
+    // ------------------------------------------------------------------------
+    {
+        FactKey widePhase = MakeFactKey(session, worldKey, 1u, 0u);
+        widePhase.phase = UINT32_C(0x10000); // > UINT16_MAX
+        NOVA_CHECK(ctx, !ToContractFactKey(widePhase).IsValid());
+
+        contract::FactKey wideSub = ToContractFactKey(MakeFactKey(session, worldKey, 1u, 0u));
+        wideSub.subIndex = UINT32_C(0x10000); // > UINT16_MAX
+        NOVA_CHECK(ctx, FromContractFactKey(wideSub).session == 0u);
+
+        const PlaybackRootId widePlayGen{session, worldKey, 1u, 1u, UINT64_C(0x100000000)}; // > UINT32_MAX
+        NOVA_CHECK(ctx, !ToContractPresentationHandle(widePlayGen, contract::ObjectKind::EffectInstance).IsValid());
+
+        DeviceAdvanceKey wideAdv{};
+        wideAdv.deviceEpoch = 1u;
+        wideAdv.group = DeviceGroupKey{worldKey, 1u, 1u, UINT64_C(0x100000000), 1u};
+        wideAdv.firstStep = 1u;
+        wideAdv.lastStep = 1u;
+        NOVA_CHECK(ctx, !ToContractDeviceAdvanceKey(wideAdv).IsValid());
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1102,6 +1505,8 @@ int main() {
     nova::test::RunCase(ctx, "RecoveryDedup_Reconciler_DeviceLedger_AndDrainLatch",
                         TestRecoveryDedup_Reconciler_DeviceLedger_AndDrainLatch);
     nova::test::RunCase(ctx, "P01ContractInterop", TestP01ContractInterop);
+    nova::test::RunCase(ctx, "R7EdgeCases_MarkerCrossing_ConfirmationQueue_Scheduler_Contract",
+                        TestR7EdgeCases_MarkerCrossing_ConfirmationQueue_Scheduler_Contract);
 
     printf("P05 summary: %llu/%llu cases passed (%llu checks, %llu failures)\n",
            static_cast<unsigned long long>(ctx.cases - ctx.failedCases), static_cast<unsigned long long>(ctx.cases),
