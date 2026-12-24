@@ -217,6 +217,13 @@ public:
 
     [[nodiscard]] bool IsAvailable() const noexcept { return m_setState != nullptr; }
     [[nodiscard]] bool OwnsLoadedLibrary() const noexcept { return m_module != nullptr; }
+    [[nodiscard]] bool IsTestBackend() const noexcept { return m_isTestBackend; }
+    [[nodiscard]] const char* BackendKind() const noexcept {
+        if (m_setState == nullptr) {
+            return "unavailable";
+        }
+        return m_isTestBackend ? "software_test_backend" : "xinput_dll";
+    }
     [[nodiscard]] uint64_t ApplyCount() const noexcept { return m_applyCount; }
     [[nodiscard]] uint64_t ZeroWriteCount() const noexcept { return m_zeroWriteCount; }
     [[nodiscard]] uint64_t DisconnectErrorCount() const noexcept { return m_disconnectErrorCount; }
@@ -257,6 +264,7 @@ public:
 private:
     void* m_module = nullptr;
     Win32XInputSetStateFn m_setState = nullptr;
+    bool m_isTestBackend = false;
     FixedArray<Win32XInputVibration, pal::kMaxGamepadSlots> m_lastApplied{};
     FixedArray<uint64_t, pal::kMaxGamepadSlots> m_lastGeneration{};
     FixedArray<uint32_t, pal::kMaxGamepadSlots> m_lastError{};
@@ -698,15 +706,21 @@ public:
     }
 
     // Internal callback invoked by Win32RuntimeHapticsSinkAdapter whenever the bound Runtime2DApp
-    // writes motor state. Fail-closed: never emits non-zero motors while muted or shut down.
+    // writes motor state. Fail-closed: never emits non-zero motors while muted or shut down, and
+    // avoids spurious writes when already muted and inactive.
     void HandleBoundRuntimeMotorState(uint32_t slotIndex, uint64_t deviceGeneration, float lowFreqMotor,
                                       float highFreqMotor) noexcept {
         if (slotIndex >= pal::kMaxGamepadSlots) {
             return;
         }
+        const bool wasActive = m_runtimeSlotActive[slotIndex];
         pal::HapticsMotorState effective{lowFreqMotor, highFreqMotor};
         if (m_shutDown || IsHapticsMuted()) {
             effective = {};
+            if (!wasActive) {
+                m_runtimeSlotGeneration[slotIndex] = deviceGeneration;
+                return;
+            }
         }
         m_runtimeSlotActive[slotIndex] = effective.IsActive();
         m_runtimeSlotGeneration[slotIndex] = deviceGeneration;

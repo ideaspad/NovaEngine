@@ -24,6 +24,7 @@ bool Win32XInputHapticsSink::Initialize() noexcept {
         if (proc != nullptr) {
             m_module = static_cast<void*>(mod);
             m_setState = reinterpret_cast<Win32XInputSetStateFn>(proc);
+            m_isTestBackend = false;
             return true;
         }
         FreeLibrary(mod);
@@ -34,6 +35,7 @@ bool Win32XInputHapticsSink::Initialize() noexcept {
 void Win32XInputHapticsSink::SetBackendForTest(Win32XInputSetStateFn fn) noexcept {
     Shutdown();
     m_setState = fn;
+    m_isTestBackend = (fn != nullptr);
 }
 
 void Win32XInputHapticsSink::MuteAllSlotsNow(bool forceAllSlots) noexcept {
@@ -68,6 +70,7 @@ void Win32XInputHapticsSink::Shutdown() noexcept {
         m_disconnectedGeneration[slot] = 0u;
     }
     m_setState = nullptr;
+    m_isTestBackend = false;
     if (m_module != nullptr) {
         FreeLibrary(static_cast<HMODULE>(m_module));
         m_module = nullptr;

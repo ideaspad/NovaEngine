@@ -13,7 +13,11 @@
 //   8. Stale-generation controller reconnect rejection across bridge & bound Runtime2DApp + XInput disconnect
 //      generation reconciliation without spurious drop of reconnected controller
 //   9. Rapid focus-flicker, WM_ACTIVATEAPP, WM_SIZE(SIZE_MINIMIZED), and destructor guaranteed XInput zero-mute
-//  10. Zero heap/GPU resource leaks.
+//  10. CORE-09 end-to-end script -> Runtime2DApp -> WindowsDisplayHapticsBridge -> Win32XInputHapticsSink
+//      (software test backend): script failure rollback -> 0 pulses, PostUpdate failure rollback -> 0 pulses,
+//      commit -> 1 pulse {0.5, 0.25}, focus-loss auto-mute, unscaled dt expiry, direct UpdateSurface ->
+//      QueryDisplayMetrics atomic sync (B5), and Runtime2DApp FeedGamepad* input ingestion (CORE-46 GAP-46-01)
+//  11. Zero heap/GPU resource leaks.
 
 #include "../windows_display_haptics.hpp"
 #include "../windows_manifest_wiring.hpp"
@@ -947,6 +951,204 @@ bool TestRapidFocusFlickerActivateAppMinimizeAndDestroyAutoMute() noexcept {
     return true;
 }
 
+struct Core09ScriptHapticsHost final : IScriptHost2D {
+    bool emitPulse = true;
+    bool failScriptStep = false;
+    uint32_t padIndex = 0u;
+    float lowFreq = 0.5f;
+    float highFreq = 0.25f;
+    uint32_t durationMs = 80u;
+
+    Result<void> LoadSource(StringView, StringView) noexcept override { return {}; }
+    Result<void> TryReload(StringView, StringView) noexcept override { return {}; }
+    Result<void> Step(const ScriptTickInput&, ScriptTickOutput&) noexcept override { return {}; }
+    Result<void> ExportState(Span<ScriptFieldKV>, uint32_t& count) const noexcept override {
+        count = 0u;
+        return {};
+    }
+    Result<void> ImportState(Span<const ScriptFieldKV>) noexcept override { return {}; }
+    Result<void> Reset() noexcept override { return {}; }
+    uint32_t CurrentVersion() const noexcept override { return 1u; }
+    uint32_t BindingFailureCount() const noexcept override { return 0u; }
+    uint64_t BoundTypeGuid() const noexcept override { return UINT64_C(0x434F524530395343); }
+    bool SupportsWorldContext() const noexcept override { return true; }
+    Result<void> ResetWorld(IScriptWorldContext&) noexcept override { return {}; }
+    Result<void> StepWorld(IScriptWorldContext& world) noexcept override {
+        if (emitPulse) {
+            const Result<void> pulseRes = world.TriggerHapticsPulse(padIndex, lowFreq, highFreq, durationMs);
+            if (pulseRes.IsErr()) {
+                return pulseRes;
+            }
+        }
+        if (failScriptStep) {
+            return Error{ErrorCode::InvalidState, "Test.Core09Script", "injected script step failure"};
+        }
+        return {};
+    }
+};
+
+struct Core09PostUpdateFault {
+    bool failNext = false;
+};
+
+Result<void> Core09PostUpdateFaultHook(void* rawCtx, uint64_t) noexcept {
+    auto* fault = static_cast<Core09PostUpdateFault*>(rawCtx);
+    if (fault != nullptr && fault->failNext) {
+        fault->failNext = false;
+        return Error{ErrorCode::InvalidState, "Test.Core09PostUpdate", "injected PostUpdate rollback fault"};
+    }
+    return {};
+}
+
+bool TestCore09ScriptCommitRollbackFocusMuteDisplaySyncAndGamepadInput(AllocatorContext allocator) noexcept {
+    rhi::DeviceDesc desc{};
+    desc.backend = rhi::BackendType::Null;
+    auto gpuRes = rhi::NullDevice::Create(allocator, desc);
+    CHECK(gpuRes);
+    Unique<rhi::NullDevice> gpu = static_cast<Unique<rhi::NullDevice>&&>(gpuRes.Value());
+
+    Core09ScriptHapticsHost script{};
+    Core09PostUpdateFault postUpdateFault{};
+    auto config = MakeUnique<ProjectConfig>(allocator);
+    CHECK(config);
+    config->allocator = allocator;
+    config->device = gpu.Get();
+    config->scriptHost = &script;
+    config->gameId = "win32_core09_e2e";
+    config->initialSceneName = "arena";
+    config->initialLocale = "en-US";
+    config->width = 1280u;
+    config->height = 720u;
+    config->dpr = 1.0f;
+    config->enableUi = false;
+    config->headless = false;
+    config->workerThreadCount = 0u;
+    config->simulationMode = SimulationMode::ScriptDriven;
+    config->simulationModeExplicit = true;
+    config->driverPolicy = DriverSelectionPolicy::ExplicitRequired;
+    config->inputMappingPolicy = RuntimeInputMappingPolicy::ExplicitNoBindings;
+    config->postUpdatePluginContext = &postUpdateFault;
+    config->postUpdatePluginHook = &Core09PostUpdateFaultHook;
+
+    Runtime2DApp app;
+    CHECK(app.Initialize(*config));
+
+    g_fakeXInput = {};
+    Win32XInputHapticsSink xinputSink{};
+    CHECK(strcmp(xinputSink.BackendKind(), "unavailable") == 0);
+    xinputSink.SetBackendForTest(&FakeXInputSetState);
+    CHECK(xinputSink.IsTestBackend());
+    CHECK(strcmp(xinputSink.BackendKind(), "software_test_backend") == 0);
+
+    WindowsDisplayHapticsBridge bridge(&xinputSink);
+    CHECK(bridge.BindRuntime2DApp(app, false));
+
+    const auto gen1 = bridge.ConnectGamepad(0u, UINT64_C(0xC09001), true);
+    CHECK(gen1 && gen1.Value() == 1u);
+
+    // A1: Script triggers pulse (0, 0.5, 0.25, 80) then fails -> rollback -> 0 sink writes, 0 active rumbles!
+    script.emitPulse = true;
+    script.failScriptStep = true;
+    CHECK(app.StepFixedTicks(1u).IsErr());
+    CHECK(app.CommittedStepCount() == 0u);
+    CHECK(app.ActiveGamepadRumbleCount() == 0u);
+    CHECK(g_fakeXInput.calls == 0u);
+
+    // A2: Script triggers pulse, succeeds, then Stage::PostUpdate fails -> rollback -> 0 sink writes!
+    script.failScriptStep = false;
+    postUpdateFault.failNext = true;
+    CHECK(app.StepFixedTicks(1u).IsErr());
+    CHECK(app.CommittedStepCount() == 0u);
+    CHECK(app.ActiveGamepadRumbleCount() == 0u);
+    CHECK(g_fakeXInput.calls == 0u);
+
+    // A3: Script triggers pulse and commits -> EXACTLY 1 pulse {0.5, 0.25} reaches Win32XInputHapticsSink!
+    CHECK(app.StepFixedTicks(1u).IsOk());
+    CHECK(app.CommittedStepCount() == 1u);
+    CHECK(app.ActiveGamepadRumbleCount() == 1u);
+    CHECK(g_fakeXInput.calls == 1u);
+    CHECK(g_fakeXInput.slotVibrations[0u].leftMotorSpeed == ConvertMotorIntensityToXInputWord(0.5f));
+    CHECK(g_fakeXInput.slotVibrations[0u].rightMotorSpeed == ConvertMotorIntensityToXInputWord(0.25f));
+
+    // Focus-loss auto-mute immediately writes {0, 0} and suppresses script pulses while muted.
+    const uint32_t zerosBeforeFocusLoss = g_fakeXInput.zeroCalls;
+    CHECK(app.OnFocusLost().IsOk());
+    CHECK(app.IsGamepadHapticsMuted());
+    CHECK(app.ActiveGamepadRumbleCount() == 0u);
+    CHECK(g_fakeXInput.zeroCalls == zerosBeforeFocusLoss + 1u);
+    CHECK(g_fakeXInput.slotVibrations[0u] == Win32XInputVibration{});
+
+    // Regain focus -> no resurrection of canceled pulse; next committed script pulse delivers once and expires via unscaled dt!
+    const uint32_t callsBeforeFocusGain = g_fakeXInput.calls;
+    CHECK(app.OnFocusGained().IsOk());
+    CHECK(!app.IsGamepadHapticsMuted());
+    CHECK(app.ActiveGamepadRumbleCount() == 0u);
+    CHECK(g_fakeXInput.calls == callsBeforeFocusGain);
+
+    script.emitPulse = true;
+    CHECK(app.StepFixedTicks(1u).IsOk());
+    CHECK(app.CommittedStepCount() == 2u);
+    CHECK(app.ActiveGamepadRumbleCount() == 1u);
+    CHECK(g_fakeXInput.calls == callsBeforeFocusGain + 1u);
+
+    // Disable further script pulses and advance 100ms (> 80ms duration) -> expires and writes {0, 0}.
+    script.emitPulse = false;
+    const uint32_t zerosBeforeExpire = g_fakeXInput.zeroCalls;
+    CHECK(gpu->WaitIdle());
+    CHECK(app.AdvanceFrame(0.05).IsOk());
+    CHECK(gpu->WaitIdle());
+    CHECK(app.ActiveGamepadRumbleCount() == 1u);
+    CHECK(app.AdvanceFrame(0.05).IsOk());
+    CHECK(gpu->WaitIdle());
+    CHECK(app.ActiveGamepadRumbleCount() == 0u);
+    CHECK(g_fakeXInput.zeroCalls == zerosBeforeExpire + 1u);
+    CHECK(g_fakeXInput.slotVibrations[0u] == Win32XInputVibration{});
+
+    // Bridge-side focus loss also suppresses any runtime pulse with 0 spurious hardware writes when inactive.
+    bridge.OnWin32KillFocus();
+    CHECK(bridge.IsHapticsMuted());
+    const uint32_t callsWhileBridgeMuted = g_fakeXInput.calls;
+    script.emitPulse = true;
+    CHECK(app.StepFixedTicks(1u).IsOk());
+    CHECK(g_fakeXInput.calls == callsWhileBridgeMuted);
+    CHECK(g_fakeXInput.slotVibrations[0u] == Win32XInputVibration{});
+    bridge.OnWin32SetFocus();
+    CHECK(!bridge.IsHapticsMuted());
+    app.CancelAllGamepadHaptics();
+
+    // B5: Direct UpdateSurface(1920, 1080, 1.5f) keeps QueryDisplayMetrics() atomically in sync (ZERO split-brain!).
+    const RuntimeDisplayMetricsSnapshot dmBefore = app.QueryDisplayMetrics();
+    const uint64_t svBefore = app.SurfaceVersion();
+    CHECK(app.UpdateSurface(1920u, 1080u, 1.5f, camera::SafeAreaInsets{24.0f, 16.0f, 12.0f, 12.0f}).IsOk());
+    CHECK(app.SurfaceVersion() > svBefore);
+    const RuntimeDisplayMetricsSnapshot dmAfter = app.QueryDisplayMetrics();
+    CHECK(dmAfter.metricsGeneration > dmBefore.metricsGeneration);
+    CHECK(dmAfter.logicalWidth == 1920u && dmAfter.logicalHeight == 1080u);
+    CHECK(dmAfter.physicalWidth == 2880u && dmAfter.physicalHeight == 1620u);
+    CHECK(ApproxEq(dmAfter.dpiScale, 1.5f));
+    CHECK(ApproxEq(dmAfter.safeArea.top, 24.0f) && ApproxEq(dmAfter.safeArea.right, 12.0f));
+    const camera::ScreenLayout layout = app.CurrentScreenLayout();
+    CHECK(ApproxEq(layout.surfaceLogicalSize.x, 1920.0f) && ApproxEq(layout.surfaceLogicalSize.y, 1080.0f));
+
+    // CORE-46 GAP-46-01: Verify additive Runtime2DApp FeedGamepadButton / FeedGamepadAxis / FeedGamepadStick.
+    const auto padDev = app.ConnectGamepadInput(1000u);
+    CHECK(padDev.IsOk());
+    CHECK(app.FeedGamepadButton(padDev.Value(), 1u, true, 1100u).IsOk());
+    CHECK(app.FeedGamepadButton(padDev.Value(), 1u, false, 1200u).IsOk());
+    CHECK(app.FeedGamepadAxis(padDev.Value(), 2u, 0.5f, -0.25f, 1300u).IsOk());
+    CHECK(app.FeedGamepadStick(padDev.Value(), 3u, 0.75f, 0.0f, 1400u).IsOk());
+    // Fail-closed rejection on non-finite axis/stick inputs.
+    CHECK(app.FeedGamepadAxis(padDev.Value(), 2u, NAN, 0.0f, 1500u).Code() == ErrorCode::InvalidArgument);
+    CHECK(app.FeedGamepadStick(padDev.Value(), 3u, INFINITY, 0.0f, 1600u).Code() == ErrorCode::InvalidArgument);
+    CHECK(app.DisconnectGamepadInput(padDev.Value(), 1700u).IsOk());
+
+    bridge.Shutdown();
+    app.Shutdown();
+    xinputSink.Shutdown();
+    CHECK(gpu->WaitIdle() && !gpu->Stats().liveResources);
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -959,7 +1161,8 @@ int main() {
         !TestLogicalPhysicalDpiParityAndExtremeRejections() ||
         !TestBindRuntime2DAppAndDpiRollbackRecovery(allocator.Context()) ||
         !TestStaleGenerationReconnectAndBoundRuntimeHaptics(allocator.Context()) ||
-        !TestRapidFocusFlickerActivateAppMinimizeAndDestroyAutoMute()) {
+        !TestRapidFocusFlickerActivateAppMinimizeAndDestroyAutoMute() ||
+        !TestCore09ScriptCommitRollbackFocusMuteDisplaySyncAndGamepadInput(allocator.Context())) {
         return 1;
     }
     if (allocator.ActiveBytes() != 0u || allocator.ActiveCount() != 0u) {
@@ -968,6 +1171,6 @@ int main() {
                 static_cast<unsigned long long>(allocator.ActiveCount()));
         return 2;
     }
-    printf("Windows DX12 DisplayMetricsTransaction & Auto-Mute Haptics tests passed (9 suites, 0 leaks)\n");
+    printf("Windows DX12 DisplayMetricsTransaction & Auto-Mute Haptics tests passed (10 suites, 0 leaks)\n");
     return 0;
 }

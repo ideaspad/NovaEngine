@@ -12,6 +12,7 @@
 
 #include "runtime_app.hpp"
 #include "scene_extract/scene_extract.hpp"
+#include "presentation/vfx/live_vfx_multi_node.hpp"
 #include "presentation/vfx/live_vfx_playback.hpp"
 #include "presentation/vfx/live_vfx_trail.hpp"
 #include "script_world_api.hpp"
@@ -889,6 +890,10 @@ struct LivePresentationBundle {
     Array<uint64_t> decodedNef1Guids;
     uint64_t nef1CatalogVersion = 0u;
     Array<LiveVfxSlot> liveVfxSlots;
+    SpineEventVfxTriggerTable spineEventVfxTriggers{};
+    uint64_t spineEventVfxBurstsTriggered = 0u;
+    uint64_t spineEventVfxDuplicatesSkipped = 0u;
+    uint64_t spineEventVfxWorldKey = 0u;
     vfx::VfxCpuExtractionOutput cpuVfxExtractScratch;
     LiveTrailMesh trailMesh;
     uint32_t lastExtractedTrails = 0u;

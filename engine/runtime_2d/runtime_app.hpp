@@ -510,6 +510,19 @@ public:
                                             uint64_t hostUs = 0u) noexcept;
     [[nodiscard]] Result<bool> ProcessBackAction(uint64_t sequence = 0u) noexcept;
 
+    // Gamepad raw input ingestion & modality synchronization (CORE-46 GAP-46-01).
+    [[nodiscard]] Result<input::DeviceId> ConnectGamepadInput(uint64_t hostUs = 0u) noexcept;
+    [[nodiscard]] Result<void> DisconnectGamepadInput(input::DeviceId device, uint64_t hostUs = 0u) noexcept;
+    [[nodiscard]] Result<void> FeedGamepadButton(input::DeviceId device, uint32_t code, bool down,
+                                                 uint64_t hostUs = 0u) noexcept;
+    [[nodiscard]] Result<void> FeedGamepadAxis(input::DeviceId device, uint32_t code, float x, float y,
+                                               uint64_t hostUs = 0u) noexcept;
+    [[nodiscard]] Result<void> FeedGamepadStick(input::DeviceId device, uint32_t code, float rawX, float rawY,
+                                                uint64_t hostUs = 0u) noexcept;
+    [[nodiscard]] Result<void> FeedGamepadStick(input::DeviceId device, uint32_t code, float rawX, float rawY,
+                                                const input::AnalogStickConfig& config,
+                                                uint64_t hostUs = 0u) noexcept;
+
     // Level / scene / reset controls.
     [[nodiscard]] Result<void> LoadLevel(uint32_t levelId, StringView sceneName) noexcept;
     [[nodiscard]] Result<void> Restart() noexcept;
@@ -597,6 +610,18 @@ public:
     [[nodiscard]] Result<PresentationEffectPlan> SelectPresentationEffectPlan(
         PresentationEffectMode mode, bool hasDependencyGroup, bool hasAnalyticPlan) const noexcept;
     [[nodiscard]] PresentationAutoMountReport QueryPresentationAutoMountReport() const noexcept;
+
+    // CORE-08: Runtime-owned Spine animation event -> VFX burst trigger rules driven automatically
+    // during normal Runtime2DApp frames via RuntimeSpine::SetStepEventObserver -> SpineEventVfxTriggerTable.
+    [[nodiscard]] Result<void> RegisterSpineEventVfxTrigger(
+        StringView eventName, uint64_t vfxInstanceId, uint32_t burstCount,
+        uint32_t tintOverride = 0u, uint32_t emitterIndex = UINT32_MAX,
+        uint32_t expectedPlayGeneration = 0u) noexcept;
+    [[nodiscard]] bool RemoveSpineEventVfxTrigger(
+        StringView eventName, uint64_t vfxInstanceId, uint32_t emitterIndex = UINT32_MAX) noexcept;
+    void ClearSpineEventVfxTriggers() noexcept;
+    [[nodiscard]] uint32_t SpineEventVfxTriggerCount() const noexcept;
+    [[nodiscard]] uint64_t SpineEventVfxBurstsTriggered() const noexcept;
 
     // Data-driven VFX emitter & multi-emitter effect JSON loading (C18-01 transactional; bad JSON preserves active).
     [[nodiscard]] Result<void> SetPresentationVfxBackend(const LiveVfxBackend& backend) noexcept;

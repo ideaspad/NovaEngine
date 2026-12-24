@@ -327,6 +327,7 @@ struct Wave12AuxState {
     Wave12HapticsSinkBridge hapticsBridge{};
     pal::PalHapticsController haptics;
     pal::DisplayMetricsTransaction displayMetrics{};
+    uint64_t lastCommittedSurfaceVersion = 0u;
 
     bool frameTimingActive = false;
     bool simStepActive = false;
@@ -547,6 +548,218 @@ void SeedWave12InitialDisplayMetrics(Runtime2DAppImpl& impl) noexcept {
     if (aux->displayMetrics.StageDisplayMetrics(initDm).IsOk()) {
         (void)aux->displayMetrics.CommitDisplayMetrics();
     }
+    aux->lastCommittedSurfaceVersion = impl.screenAdapter.MetricsRevision();
+}
+
+// Cross-branch CORE-01 compatibility helper (zero-STL C++20 requires): compiles standalone on 09c7af2
+// and forwards all 6 extended ProjectConfig -> InputSystemConfig fields once merged with r19-core01-e2e.
+template <typename DstConfig, typename SrcConfig>
+void ForwardExtendedInputConfig(DstConfig& dst, const SrcConfig& src) noexcept {
+    (void)dst;
+    (void)src;
+    if constexpr (requires {
+                      dst.hasGlobalAnalogCalibration = src.hasAnalogCalibration;
+                      dst.analogStickConfig = src.analogCalibration;
+                  }) {
+        dst.hasGlobalAnalogCalibration = src.hasAnalogCalibration;
+        if (src.hasAnalogCalibration) {
+            dst.analogStickConfig = src.analogCalibration;
+        }
+    }
+    if constexpr (requires { dst.actionAnalogCalibrations = src.actionAnalogCalibrations; }) {
+        dst.actionAnalogCalibrations = src.actionAnalogCalibrations;
+    }
+    if constexpr (requires { dst.inputProfiles = src.inputProfiles; }) {
+        dst.inputProfiles = src.inputProfiles;
+    }
+    if constexpr (requires { dst.comboPatterns = src.comboPatterns; }) {
+        dst.comboPatterns = src.comboPatterns;
+    }
+    if constexpr (requires { dst.initialInputProfile = src.initialInputProfile; }) {
+        dst.initialInputProfile = src.initialInputProfile;
+    }
+}
+
+void SyncWave12DisplayMetricsFromSurface(const Runtime2DAppImpl& impl, Wave12AuxState& aux) noexcept {
+    const uint64_t currentSurfaceVersion = impl.screenAdapter.MetricsRevision();
+    if (currentSurfaceVersion == aux.lastCommittedSurfaceVersion) {
+        return;
+    }
+    if (aux.displayMetrics.HasStagedDisplayMetrics()) {
+        return;
+    }
+    pal::DisplayMetricsSnapshot prev{};
+    const bool hadCommitted = aux.displayMetrics.HasCommittedDisplayMetrics();
+    if (hadCommitted) {
+        prev = aux.displayMetrics.CommittedDisplayMetrics();
+    }
+    pal::DisplayMetricsSnapshot surfaceDm{};
+    surfaceDm.logicalWidth = impl.width;
+    surfaceDm.logicalHeight = impl.height;
+    surfaceDm.physicalWidth = 0u;
+    surfaceDm.physicalHeight = 0u;
+    surfaceDm.dpiScale = impl.dpr > 0.0f ? impl.dpr : 1.0f;
+    surfaceDm.safeArea = {impl.safeAreaInsets.top, impl.safeAreaInsets.bottom, impl.safeAreaInsets.left,
+                          impl.safeAreaInsets.right};
+    const bool isLandscape = impl.width >= impl.height;
+    if (hadCommitted && isLandscape && prev.orientation == pal::DisplayOrientation::LandscapeRight) {
+        surfaceDm.orientation = pal::DisplayOrientation::LandscapeRight;
+    } else if (hadCommitted && !isLandscape && prev.orientation == pal::DisplayOrientation::PortraitUpsideDown) {
+        surfaceDm.orientation = pal::DisplayOrientation::PortraitUpsideDown;
+    } else {
+        surfaceDm.orientation =
+            isLandscape ? pal::DisplayOrientation::LandscapeLeft : pal::DisplayOrientation::Portrait;
+    }
+    surfaceDm.displayId = hadCommitted ? prev.displayId : 0u;
+    if (aux.displayMetrics.StageDisplayMetrics(surfaceDm).IsOk() &&
+        aux.displayMetrics.CommitDisplayMetrics().IsOk()) {
+        aux.lastCommittedSurfaceVersion = currentSurfaceVersion;
+    }
+}
+
+#if defined(NOVA_ENABLE_SPINE) && NOVA_ENABLE_SPINE
+void OnRuntimeSpineStepEvents(void* context, const scene::PresentationScene&, EntityRef entity, uint64_t sequence,
+                              Span<const spine_2d::SpineAnimationEvent> events) noexcept {
+    if (context == nullptr || events.IsEmpty()) {
+        return;
+    }
+    auto* impl = static_cast<Runtime2DAppImpl*>(context);
+    if (!impl->livePresentation.bundle) {
+        return;
+    }
+    LivePresentationBundle& b = *impl->livePresentation.bundle;
+    if (b.spineEventVfxTriggers.RuleCount() == 0u || b.liveVfxSlots.IsEmpty()) {
+        return;
+    }
+
+    static constexpr uint32_t kMaxTouchedSlots = 64u;
+    FixedArray<LiveVfxSlot*, kMaxTouchedSlots> touchedSlots{};
+    uint32_t touchedCount = 0u;
+    auto trackSlot = [&](LiveVfxSlot* slot) noexcept -> bool {
+        for (uint32_t i = 0u; i < touchedCount; ++i) {
+            if (touchedSlots[i] == slot) {
+                return true;
+            }
+        }
+        if (touchedCount >= kMaxTouchedSlots) {
+            return false;
+        }
+        touchedSlots[touchedCount++] = slot;
+        return true;
+    };
+    auto rollbackTouched = [&]() noexcept {
+        for (uint32_t i = 0u; i < touchedCount; ++i) {
+            if (touchedSlots[i] != nullptr) {
+                touchedSlots[i]->instance.RollbackOverrides();
+            }
+        }
+        touchedCount = 0u;
+    };
+
+    const uint64_t spineInstanceId = entity.local.raw != 0u ? entity.local.raw : UINT64_C(1);
+    const Span<const SpineEventVfxTriggerRule> rules = b.spineEventVfxTriggers.Rules();
+    uint64_t stagedBursts = 0u;
+
+    for (size_t ei = 0u; ei < events.Size(); ++ei) {
+        const spine_2d::SpineAnimationEvent& ev = events[ei];
+        const StringView evName = ev.name.View();
+        if (evName.IsEmpty()) {
+            continue;
+        }
+        const uint64_t effectiveSeq = ev.advanceSeq != 0u ? ev.advanceSeq : sequence;
+        if (effectiveSeq != 0u) {
+            bool duplicate = b.spineEventVfxTriggers.WasEventDispatched(
+                spineInstanceId, effectiveSeq, ev.playbackId, ev.trackIndex, ev.loopIndex, ev.sourceOrder);
+            if (!duplicate) {
+                for (size_t prev = 0u; prev < ei; ++prev) {
+                    const spine_2d::SpineAnimationEvent& pev = events[prev];
+                    const uint64_t prevSeq = pev.advanceSeq != 0u ? pev.advanceSeq : sequence;
+                    if (prevSeq == effectiveSeq && pev.playbackId == ev.playbackId &&
+                        pev.trackIndex == ev.trackIndex && pev.loopIndex == ev.loopIndex &&
+                        pev.sourceOrder == ev.sourceOrder) {
+                        duplicate = true;
+                        break;
+                    }
+                }
+            }
+            if (duplicate) {
+                ++b.spineEventVfxDuplicatesSkipped;
+                continue;
+            }
+        }
+
+        for (size_t ri = 0u; ri < rules.Size(); ++ri) {
+            const SpineEventVfxTriggerRule& rule = rules[ri];
+            if (!rule.eventName.Equals(evName)) {
+                continue;
+            }
+            LiveVfxSlot* target = nullptr;
+            for (auto& slot : b.liveVfxSlots.AsSpan()) {
+                if (!slot.active || !slot.instance.IsInitialized() || slot.instanceId != rule.vfxInstanceId) {
+                    continue;
+                }
+                if (rule.expectedPlayGeneration != 0u && slot.playGeneration != rule.expectedPlayGeneration) {
+                    continue;
+                }
+                target = &slot;
+                break;
+            }
+            if (target == nullptr) {
+                continue;
+            }
+            if (!trackSlot(target)) {
+                rollbackTouched();
+                return;
+            }
+            if (target->instance.StageExplicitBurst(rule.burstCount, rule.emitterIndex).IsErr()) {
+                rollbackTouched();
+                return;
+            }
+            if (rule.tintOverride != 0u && target->instance.StageTint(rule.tintOverride).IsErr()) {
+                rollbackTouched();
+                return;
+            }
+            ++stagedBursts;
+        }
+    }
+
+    for (uint32_t i = 0u; i < touchedCount; ++i) {
+        if (touchedSlots[i]->instance.CommitOverrides().IsErr()) {
+            for (uint32_t j = i + 1u; j < touchedCount; ++j) {
+                touchedSlots[j]->instance.RollbackOverrides();
+            }
+            return;
+        }
+    }
+    b.spineEventVfxBurstsTriggered += stagedBursts;
+    for (size_t ei = 0u; ei < events.Size(); ++ei) {
+        const spine_2d::SpineAnimationEvent& ev = events[ei];
+        if (ev.name.View().IsEmpty()) {
+            continue;
+        }
+        const uint64_t effectiveSeq = ev.advanceSeq != 0u ? ev.advanceSeq : sequence;
+        if (effectiveSeq != 0u) {
+            b.spineEventVfxTriggers.RecordEventDispatched(spineInstanceId, effectiveSeq, ev.playbackId, ev.trackIndex,
+                                                          ev.loopIndex, ev.sourceOrder);
+        }
+    }
+}
+#endif
+
+void SyncRuntimeSpineEventObserver(Runtime2DAppImpl& impl) noexcept {
+    if (!impl.livePresentation.bundle) {
+        return;
+    }
+    LivePresentationBundle& b = *impl.livePresentation.bundle;
+    if (b.spineEventVfxWorldKey != impl.activeWorldKey) {
+        b.spineEventVfxTriggers.ResetDispatchHistory();
+        b.spineEventVfxWorldKey = impl.activeWorldKey;
+    }
+#if defined(NOVA_ENABLE_SPINE) && NOVA_ENABLE_SPINE
+    if (b.spineActors) {
+        b.spineActors->SetStepEventObserver(&impl, &OnRuntimeSpineStepEvents);
+    }
+#endif
 }
 
 void Wave12OnSimStepBegin(Runtime2DAppImpl& impl) noexcept {
@@ -692,6 +905,7 @@ public:
                 Stage::Update, StringView("Runtime2D.Update"),
                 {[](void* p, float dt) {
                     auto* app = static_cast<Runtime2DAppImpl*>(p);
+                    SyncRuntimeSpineEventObserver(*app);
                     app->StageUpdate(dt);
                     Wave12OnStageUpdateTail(*app, dt);
                 },
@@ -2044,6 +2258,7 @@ Result<void> Runtime2DApp::InitializeInternal(const ProjectConfig& config, Packa
         icfg.mappingPolicy = ToInputMappingPolicy(config.inputMappingPolicy);
         icfg.customActions = config.customActions;
         icfg.customBindings = config.customBindings;
+        ForwardExtendedInputConfig(icfg, config);
         icfg.routeHooks.context = m_impl;
         icfg.routeHooks.hitTest = &Runtime2DAppImpl::RouteHitTestCallback;
         icfg.routeHooks.pointer = &Runtime2DAppImpl::RoutePointerCallback;
@@ -4803,6 +5018,9 @@ void Runtime2DApp::CancelAllGamepadHaptics() noexcept {
 
 void Runtime2DApp::AttachHapticsSink(IRuntimeHapticsSink* sink) noexcept {
     if (Wave12AuxState* aux = LookupWave12AuxState(m_impl)) {
+        if (aux->hapticsBridge.userSink != nullptr && aux->hapticsBridge.userSink != sink) {
+            aux->haptics.CancelAll();
+        }
         aux->hapticsBridge.userSink = sink;
         aux->haptics.SetSink(sink != nullptr ? &aux->hapticsBridge : nullptr);
     }
@@ -4828,8 +5046,12 @@ RuntimeHapticsMotorState Runtime2DApp::QueryGamepadHapticsMotors(uint32_t slotIn
 }
 
 RuntimeDisplayMetricsSnapshot Runtime2DApp::QueryDisplayMetrics() const noexcept {
-    const Wave12AuxState* aux = LookupWave12AuxState(m_impl);
-    if (aux == nullptr || !aux->displayMetrics.HasCommittedDisplayMetrics()) {
+    Wave12AuxState* aux = LookupWave12AuxState(m_impl);
+    if (aux == nullptr) {
+        return RuntimeDisplayMetricsSnapshot{};
+    }
+    SyncWave12DisplayMetricsFromSurface(*m_impl, *aux);
+    if (!aux->displayMetrics.HasCommittedDisplayMetrics()) {
         return RuntimeDisplayMetricsSnapshot{};
     }
     return FromPalDisplayMetrics(aux->displayMetrics.CommittedDisplayMetrics());
@@ -4849,6 +5071,7 @@ Result<uint64_t> Runtime2DApp::StageDisplayMetrics(const RuntimeDisplayMetricsSn
         return Result<uint64_t>::Failure(
             MakeRuntimeError(ErrorCode::InvalidState, "display metrics transaction uninitialized", 124u));
     }
+    SyncWave12DisplayMetricsFromSurface(*m_impl, *aux);
     return aux->displayMetrics.StageDisplayMetrics(ToPalDisplayMetrics(candidate));
 }
 
@@ -4887,6 +5110,9 @@ Result<RuntimeDisplayMetricsSnapshot> Runtime2DApp::CommitDisplayMetrics(bool ap
     if (committed.IsErr()) {
         return committed.GetError();
     }
+    if (applyToSurface) {
+        aux->lastCommittedSurfaceVersion = m_impl->screenAdapter.MetricsRevision();
+    }
     return Result<RuntimeDisplayMetricsSnapshot>::Success(FromPalDisplayMetrics(committed.Value()));
 }
 
@@ -4907,6 +5133,190 @@ Result<RuntimeDisplayMetricsSnapshot> Runtime2DApp::StageAndCommitDisplayMetrics
         return staged.GetError();
     }
     return CommitDisplayMetrics(applyToSurface);
+}
+
+// ============================================================================
+// CORE-08: Runtime-owned Spine Animation Event -> VFX Burst Trigger Rules
+// ============================================================================
+
+Result<void> Runtime2DApp::RegisterSpineEventVfxTrigger(StringView eventName, uint64_t vfxInstanceId,
+                                                        uint32_t burstCount, uint32_t tintOverride,
+                                                        uint32_t emitterIndex,
+                                                        uint32_t expectedPlayGeneration) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeRuntimeError(
+            ErrorCode::InvalidState, "Runtime2DApp not initialized for RegisterSpineEventVfxTrigger", 126u));
+    }
+    Result<LivePresentationBundle*> ready = m_impl->EnsureLivePresentationReady();
+    if (ready.IsErr()) {
+        return ready.GetError();
+    }
+    LivePresentationBundle& b = *ready.Value();
+    Result<void> r = b.spineEventVfxTriggers.SetRule(eventName, vfxInstanceId, burstCount, tintOverride, emitterIndex,
+                                                     expectedPlayGeneration);
+    if (r.IsOk()) {
+        SyncRuntimeSpineEventObserver(*m_impl);
+    }
+    return r;
+}
+
+bool Runtime2DApp::RemoveSpineEventVfxTrigger(StringView eventName, uint64_t vfxInstanceId,
+                                              uint32_t emitterIndex) noexcept {
+    if (!IsInitialized() || !m_impl->livePresentation.bundle) {
+        return false;
+    }
+    return m_impl->livePresentation.bundle->spineEventVfxTriggers.RemoveRule(eventName, vfxInstanceId, emitterIndex);
+}
+
+void Runtime2DApp::ClearSpineEventVfxTriggers() noexcept {
+    if (IsInitialized() && m_impl->livePresentation.bundle) {
+        m_impl->livePresentation.bundle->spineEventVfxTriggers.Clear();
+    }
+}
+
+uint32_t Runtime2DApp::SpineEventVfxTriggerCount() const noexcept {
+    if (!IsInitialized() || !m_impl->livePresentation.bundle) {
+        return 0u;
+    }
+    return m_impl->livePresentation.bundle->spineEventVfxTriggers.RuleCount();
+}
+
+uint64_t Runtime2DApp::SpineEventVfxBurstsTriggered() const noexcept {
+    if (!IsInitialized() || !m_impl->livePresentation.bundle) {
+        return 0u;
+    }
+    return m_impl->livePresentation.bundle->spineEventVfxBurstsTriggered;
+}
+
+// ============================================================================
+// CORE-46 GAP-46-01: Gamepad Raw Input Ingestion & Modality Synchronization
+// ============================================================================
+
+Result<input::DeviceId> Runtime2DApp::ConnectGamepadInput(uint64_t hostUs) noexcept {
+    if (!IsInitialized()) {
+        return Result<input::DeviceId>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized for ConnectGamepadInput", 127u));
+    }
+    return m_impl->input.ConnectGamepad(hostUs);
+}
+
+Result<void> Runtime2DApp::DisconnectGamepadInput(input::DeviceId device, uint64_t hostUs) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeRuntimeError(
+            ErrorCode::InvalidState, "Runtime2DApp not initialized for DisconnectGamepadInput", 127u));
+    }
+    return m_impl->input.DisconnectGamepad(device, hostUs);
+}
+
+Result<void> Runtime2DApp::FeedGamepadButton(input::DeviceId device, uint32_t code, bool down,
+                                             uint64_t hostUs) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized for FeedGamepadButton", 128u));
+    }
+    if (IsDeviceLost()) {
+        return Result<void>::Failure(MakeRuntimeError(
+            ErrorCode::DeviceLost, "device lost; gamepad button input rejected until RebindDevice", 128u));
+    }
+    if (IsHostBlocked()) {
+        if (!down) {
+            m_impl->DiscardRolledBackInputCandidate();
+            Result<void> r = m_impl->input.FeedGamepadButton(device, code, false, hostUs);
+            return r ? m_impl->input.PumpOnly() : r;
+        }
+        return Result<void>::Success();
+    }
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    if (m_impl->uiEnabled && m_impl->uiCtx.IsValid()) {
+        (void)m_impl->uiSystem.SetInputModality(m_impl->uiCtx, ui::UiInputModality::Gamepad);
+    }
+#endif
+    Result<void> r = m_impl->input.FeedGamepadButton(device, code, down, hostUs);
+    return r && IsPaused() && m_impl->input.StepPhase() == input::StepPhase::Idle ? m_impl->input.PumpOnly() : r;
+}
+
+Result<void> Runtime2DApp::FeedGamepadAxis(input::DeviceId device, uint32_t code, float x, float y,
+                                           uint64_t hostUs) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized for FeedGamepadAxis", 129u));
+    }
+    if (IsDeviceLost()) {
+        return Result<void>::Failure(MakeRuntimeError(
+            ErrorCode::DeviceLost, "device lost; gamepad axis input rejected until RebindDevice", 129u));
+    }
+    if (!isfinite(x) || !isfinite(y)) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidArgument, "non-finite gamepad axis input", 129u));
+    }
+    if (IsHostBlocked()) {
+        return Result<void>::Success();
+    }
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    if ((fabsf(x) > 0.0f || fabsf(y) > 0.0f) && m_impl->uiEnabled && m_impl->uiCtx.IsValid()) {
+        (void)m_impl->uiSystem.SetInputModality(m_impl->uiCtx, ui::UiInputModality::Gamepad);
+    }
+#endif
+    if (IsPaused()) {
+        return Result<void>::Success();
+    }
+    return m_impl->input.FeedGamepadAxis(device, code, x, y, hostUs);
+}
+
+Result<void> Runtime2DApp::FeedGamepadStick(input::DeviceId device, uint32_t code, float rawX, float rawY,
+                                            uint64_t hostUs) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized for FeedGamepadStick", 130u));
+    }
+    if (IsDeviceLost()) {
+        return Result<void>::Failure(MakeRuntimeError(
+            ErrorCode::DeviceLost, "device lost; gamepad stick input rejected until RebindDevice", 130u));
+    }
+    if (!isfinite(rawX) || !isfinite(rawY)) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidArgument, "non-finite gamepad stick input", 130u));
+    }
+    if (IsHostBlocked()) {
+        return Result<void>::Success();
+    }
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    if ((fabsf(rawX) > 0.0f || fabsf(rawY) > 0.0f) && m_impl->uiEnabled && m_impl->uiCtx.IsValid()) {
+        (void)m_impl->uiSystem.SetInputModality(m_impl->uiCtx, ui::UiInputModality::Gamepad);
+    }
+#endif
+    if (IsPaused()) {
+        return Result<void>::Success();
+    }
+    return m_impl->input.FeedGamepadStick(device, code, rawX, rawY, hostUs);
+}
+
+Result<void> Runtime2DApp::FeedGamepadStick(input::DeviceId device, uint32_t code, float rawX, float rawY,
+                                            const input::AnalogStickConfig& config, uint64_t hostUs) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized for FeedGamepadStick", 130u));
+    }
+    if (IsDeviceLost()) {
+        return Result<void>::Failure(MakeRuntimeError(
+            ErrorCode::DeviceLost, "device lost; gamepad stick input rejected until RebindDevice", 130u));
+    }
+    if (!isfinite(rawX) || !isfinite(rawY)) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidArgument, "non-finite gamepad stick input", 130u));
+    }
+    if (IsHostBlocked()) {
+        return Result<void>::Success();
+    }
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    if ((fabsf(rawX) > 0.0f || fabsf(rawY) > 0.0f) && m_impl->uiEnabled && m_impl->uiCtx.IsValid()) {
+        (void)m_impl->uiSystem.SetInputModality(m_impl->uiCtx, ui::UiInputModality::Gamepad);
+    }
+#endif
+    if (IsPaused()) {
+        return Result<void>::Success();
+    }
+    return m_impl->input.FeedGamepadStick(device, code, rawX, rawY, config, hostUs);
 }
 
 } // namespace nova::runtime2d
