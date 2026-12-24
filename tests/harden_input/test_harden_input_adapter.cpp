@@ -1,14 +1,81 @@
 #include "input_system_2d.hpp"
 
+#include <float.h>
+#include <math.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+
+// Round 10 compile-time zero-STL & zero-platform-header leak guards (ADR-0012).
+#if defined(_VECTOR_) || defined(_GLIBCXX_VECTOR) || defined(_LIBCPP_VECTOR) || defined(_STRING_) || \
+    defined(_GLIBCXX_STRING) || defined(_LIBCPP_STRING) || defined(_MAP_) || defined(_GLIBCXX_MAP) || \
+    defined(_LIBCPP_MAP) || defined(_UNORDERED_MAP_) || defined(_GLIBCXX_UNORDERED_MAP) || \
+    defined(_LIBCPP_UNORDERED_MAP) || defined(_ALGORITHM_) || defined(_GLIBCXX_ALGORITHM) || \
+    defined(_LIBCPP_ALGORITHM) || defined(_FUNCTIONAL_) || defined(_GLIBCXX_FUNCTIONAL) || \
+    defined(_LIBCPP_FUNCTIONAL) || defined(_IOSTREAM_) || defined(_GLIBCXX_IOSTREAM) || defined(_LIBCPP_IOSTREAM)
+#error "ADR-0012 violation: competing STL header leaked through input_system_2d.hpp"
+#endif
+
+#if defined(_WINDOWS_) || defined(WIN32_LEAN_AND_MEAN) || defined(VK_VERSION_1_0) || defined(__egl_h_) || \
+    defined(__gl3_h_) || defined(RMLUI_CORE_CORE_H)
+#error "Platform or vendor header leaked through input_system_2d.hpp"
+#endif
 
 namespace {
 
 using namespace nova;
 using namespace nova::input;
 using namespace nova::runtime2d;
+
+// Round 10 header ABI version, layout, ownership, and constexpr validator guards.
+template <typename T>
+concept CopyConstructible = requires(const T& v) { T(v); };
+
+template <typename T>
+concept CopyAssignable = requires(T& a, const T& b) { a = b; };
+
+constexpr bool VerifyCombineSplitHostUs(uint64_t value) noexcept {
+    uint32_t hi = 0u;
+    uint32_t lo = 0u;
+    SplitHostUs(value, hi, lo);
+    return InputSystem2D::CombineHostUs(hi, lo) == value && ComposeHostUs(hi, lo) == value;
+}
+
+static_assert(kInputHeaderAbiVersion == 1u && kKeyCodesHeaderAbiVersion == 1u && kRawEventsHeaderAbiVersion == 1u,
+              "Input header ABI versions must remain aligned");
+static_assert(!CopyConstructible<InputSystem2D> && !CopyAssignable<InputSystem2D>,
+              "InputSystem2D must remain non-copyable");
+static_assert(VerifyCombineSplitHostUs(0u) && VerifyCombineSplitHostUs(1u) &&
+                  VerifyCombineSplitHostUs(UINT64_C(0x00000000FFFFFFFF)) &&
+                  VerifyCombineSplitHostUs(UINT64_C(0x0000000100000000)) &&
+                  VerifyCombineSplitHostUs(UINT64_C(0x123456789ABCDEF0)) && VerifyCombineSplitHostUs(UINT64_MAX),
+              "InputSystem2D::CombineHostUs must match ComposeHostUs/SplitHostUs across full 64-bit range");
+static_assert(sizeof(DeviceId) == 8u && sizeof(InputScope) == 24u && sizeof(RouteStamp) == 56u &&
+                  sizeof(HostEvent) == 40u && sizeof(RawEvent) == 120u && sizeof(QueueStats) == 48u,
+              "Raw input wire record sizes must remain ABI-stable");
+static_assert(IsValidModifierMask(kModNone) && IsValidModifierMask(kModAll) && !IsValidModifierMask(0x40u) &&
+                  !IsValidModifierMask(0x80u) && !IsValidModifierMask(0xFFu) &&
+                  SanitizeModifierMask(static_cast<uint8_t>(kModCtrl | 0xC0u)) == kModCtrl,
+              "Modifier mask validators must enforce kModAll");
+static_assert(IsKnownPhysicalKey(PhysicalKey::Backspace) && IsKnownPhysicalKey(PhysicalKey::TouchPrimary) &&
+                  !IsKnownPhysicalKey(PhysicalKey::None) && !IsKnownPhysicalKey(108u) && !IsKnownPhysicalKey(263u) &&
+                  IsKeyboardPhysicalKey(ControlCode(PhysicalKey::F24)) &&
+                  !IsKeyboardPhysicalKey(ControlCode(PhysicalKey::MouseLeft)) &&
+                  IsMouseControlCode(ControlCode(PhysicalKey::MouseWheel)) &&
+                  !IsMouseControlCode(ControlCode(PhysicalKey::TouchPrimary)),
+              "PhysicalKey constexpr range validators must remain accurate");
+static_assert(IsValidDeviceKind(DeviceKind::Keyboard) && IsValidDeviceKind(DeviceKind::Virtual) &&
+                  !IsValidDeviceKind(static_cast<DeviceKind>(5u)) && IsValidEventKind(EventKind::Wheel) &&
+                  !IsValidEventKind(static_cast<EventKind>(11u)) && !IsHostPushableEventKind(EventKind::Connect) &&
+                  !IsHostPushableEventKind(EventKind::Resync) && IsHostPushableEventKind(EventKind::Wheel) &&
+                  IsPointerMoveEventKind(EventKind::MouseMove) && IsPointerMoveEventKind(EventKind::TouchMove) &&
+                  !IsPointerMoveEventKind(EventKind::Down) && IsValidDeviceId(DeviceId{0u, 1u}) &&
+                  !IsValidDeviceId(DeviceId{kDeviceLimit, 1u}) && !IsValidDeviceId(DeviceId{0u, 0u}) &&
+                  IsValidPadSlot(0u) && IsValidPadSlot(kPadLimit - 1u) && !IsValidPadSlot(kPadLimit) &&
+                  !IsValidRawQueueCapacity(0u) && IsValidRawQueueCapacity(kMaxRawQueueCapacity) &&
+                  !IsValidRawQueueCapacity(kMaxRawQueueCapacity + 1u) && IsFiniteHostSample(Vec2{-FLT_MAX, FLT_MAX}),
+              "RawQueue constexpr boundary validators must remain accurate");
 
 uint64_t g_checks = 0;
 
@@ -311,6 +378,575 @@ void TestScriptInputSnapshot(AllocatorContext alloc) {
     R2D_IN_CHECK(sys.PumpAndStep(4) && sys.IsKeyCurrentlyHeld(KeyD));
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+uint64_t TestRound6KeyCodesAndAdapterBinding(AllocatorContext alloc) {
+    uint64_t hash = UINT64_C(0xAD000003);
+
+    // 1. Exhaustive canonical W3C table scan: exact 129 codes, binary-search & reverse lookup bijection.
+    uint32_t knownCount = 0u;
+    uint32_t keyboardCount = 0u;
+    uint32_t mouseCount = 0u;
+    uint32_t touchCount = 0u;
+    uint32_t modifierCount = 0u;
+    for (uint32_t code = 0u; code <= 300u; ++code) {
+        const PhysicalKey key = static_cast<PhysicalKey>(code);
+        const StringView name = W3cCodeFromPhysicalKey(key);
+        const bool known = IsKnownPhysicalKey(code);
+        if (known) {
+            ++knownCount;
+            R2D_IN_CHECK(!name.IsEmpty());
+            R2D_IN_CHECK(PhysicalKeyFromW3cCode(name) == key);
+            R2D_IN_CHECK(ControlCodeFromW3cCode(name) == code);
+            const bool isKb = IsKeyboardPhysicalKey(code);
+            const bool isMouse = IsMouseControlCode(code);
+            const bool isTouch = (key == PhysicalKey::TouchPrimary);
+            R2D_IN_CHECK(static_cast<uint32_t>(isKb) + static_cast<uint32_t>(isMouse) +
+                             static_cast<uint32_t>(isTouch) ==
+                         1u);
+            if (isKb) ++keyboardCount;
+            if (isMouse) ++mouseCount;
+            if (isTouch) ++touchCount;
+            if (IsModifierCode(code)) {
+                ++modifierCount;
+                R2D_IN_CHECK(IsValidModifierMask(ModifierBitForCode(code)));
+            }
+            hash = Mix64(hash ^ (static_cast<uint64_t>(code) << 16u) ^ static_cast<uint64_t>(name.Size()));
+        } else {
+            R2D_IN_CHECK(name.IsEmpty());
+            R2D_IN_CHECK(!IsKeyboardPhysicalKey(code));
+            R2D_IN_CHECK(!IsMouseControlCode(code));
+            R2D_IN_CHECK(!IsModifierCode(code) && ModifierBitForCode(code) == kModNone);
+        }
+    }
+    R2D_IN_CHECK(knownCount == kCanonicalPhysicalKeyCount);
+    R2D_IN_CHECK(mouseCount == 7u && touchCount == 1u && keyboardCount == kCanonicalPhysicalKeyCount - 8u);
+    R2D_IN_CHECK(modifierCount == 10u);
+
+    // Out-of-range numeric codes must fail closed cleanly in binary search.
+    R2D_IN_CHECK(W3cCodeFromPhysicalKey(PhysicalKey::None).IsEmpty());
+    R2D_IN_CHECK(W3cCodeFromPhysicalKey(static_cast<PhysicalKey>(108u)).IsEmpty());
+    R2D_IN_CHECK(W3cCodeFromPhysicalKey(static_cast<PhysicalKey>(0xFFFFu)).IsEmpty());
+    R2D_IN_CHECK(W3cCodeFromPhysicalKey(static_cast<PhysicalKey>(UINT32_MAX)).IsEmpty());
+
+    // 2. Round 6 PhysicalKeyFromW3cCode length-bound, null-data, case-sensitivity, and embedded-NUL rejections.
+    R2D_IN_CHECK(PhysicalKeyFromW3cCode(StringView{}) == PhysicalKey::None);
+    R2D_IN_CHECK(PhysicalKeyFromW3cCode(StringView("", 0u)) == PhysicalKey::None);
+    R2D_IN_CHECK(PhysicalKeyFromW3cCode(StringView("A")) == PhysicalKey::None);
+    R2D_IN_CHECK(PhysicalKeyFromW3cCode(StringView("F")) == PhysicalKey::None);
+    R2D_IN_CHECK(PhysicalKeyFromW3cCode(StringView("ZZ")) == PhysicalKey::None);
+    R2D_IN_CHECK(PhysicalKeyFromW3cCode(StringView("F1")) == PhysicalKey::F1);
+    R2D_IN_CHECK(PhysicalKeyFromW3cCode(StringView("NumpadSubtract")) == PhysicalKey::NumpadSubtract);
+    R2D_IN_CHECK(PhysicalKeyFromW3cCode(StringView("NumpadMultiply")) == PhysicalKey::NumpadMultiply);
+    R2D_IN_CHECK(PhysicalKeyFromW3cCode(StringView("NumpadSubtractX")) == PhysicalKey::None);
+    R2D_IN_CHECK(PhysicalKeyFromW3cCode(StringView("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")) ==
+                 PhysicalKey::None);
+    R2D_IN_CHECK(PhysicalKeyFromW3cCode(StringView("keya")) == PhysicalKey::None);
+    R2D_IN_CHECK(PhysicalKeyFromW3cCode(StringView("KEYA")) == PhysicalKey::None);
+    R2D_IN_CHECK(PhysicalKeyFromW3cCode(StringView("space")) == PhysicalKey::None);
+    R2D_IN_CHECK(PhysicalKeyFromW3cCode(StringView("mouseleft")) == PhysicalKey::None);
+    R2D_IN_CHECK(PhysicalKeyFromW3cCode(StringView(" KeyA")) == PhysicalKey::None);
+    R2D_IN_CHECK(PhysicalKeyFromW3cCode(StringView("KeyA ")) == PhysicalKey::None);
+    const char embeddedNul[6] = {'K', 'e', 'y', 'A', '\0', 'X'};
+    R2D_IN_CHECK(PhysicalKeyFromW3cCode(StringView(embeddedNul, 6u)) == PhysicalKey::None);
+    R2D_IN_CHECK(ControlCodeFromW3cCode(StringView("UnknownCode")) == 0u);
+
+    // 3. Canonical W3C codes & modifier validation through InputSystem2D.
+    {
+        const uint32_t kCodeF = ControlCodeFromW3cCode(StringView("KeyF"));
+        const uint32_t kCodeNumEnter = ControlCodeFromW3cCode(StringView("NumpadEnter"));
+        const uint32_t kCodeIntlYen = ControlCodeFromW3cCode(StringView("IntlYen"));
+        R2D_IN_CHECK(kCodeF == ControlCode(PhysicalKey::KeyF));
+        R2D_IN_CHECK(kCodeNumEnter == ControlCode(PhysicalKey::NumpadEnter));
+        R2D_IN_CHECK(kCodeIntlYen == ControlCode(PhysicalKey::IntlYen));
+
+        const ActionDef acts[3] = {
+            {0x601u, ActionValueType::Button, AggregateMode::MaxMagnitude, 0u},
+            {0x602u, ActionValueType::Button, AggregateMode::MaxMagnitude, 0u},
+            {0x603u, ActionValueType::Button, AggregateMode::MaxMagnitude, 0u},
+        };
+        InputBinding b0{801u, 0x601u, DeviceKind::Keyboard, kCodeF};
+        b0.requiredModifiers = kModShift;
+        const InputBinding binds[3] = {
+            b0,
+            {802u, 0x602u, DeviceKind::Keyboard, kCodeNumEnter},
+            {803u, 0x603u, DeviceKind::Keyboard, kCodeIntlYen},
+        };
+
+        InputSystem2D sys;
+        InputSystemConfig cfg{};
+        cfg.allocator = alloc;
+        cfg.mappingPolicy = InputMappingPolicy::ExplicitRequired;
+        cfg.customActions = {acts, 3u};
+        cfg.customBindings = {binds, 3u};
+        R2D_IN_CHECK(sys.Initialize(cfg).IsOk());
+
+        // Reject reserved modifier bits above kModAll (0x40, 0x80, 0xFF, 0x100).
+        R2D_IN_CHECK(sys.FeedKeyWithModifiers(kCodeF, true, false, 0x40u, 100u).Code() == ErrorCode::InvalidArgument);
+        R2D_IN_CHECK(sys.FeedKeyWithModifiers(kCodeF, true, false, 0x80u, 101u).Code() == ErrorCode::InvalidArgument);
+        R2D_IN_CHECK(sys.FeedKeyWithModifiers(kCodeF, true, false, 0xFFu, 102u).Code() == ErrorCode::InvalidArgument);
+        R2D_IN_CHECK(sys.FeedKeyWithModifiers(0u, true, false, kModNone, 103u).Code() == ErrorCode::InvalidArgument);
+
+        // Feed with exact valid modifiers including HiLo path & kModAll.
+        R2D_IN_CHECK(sys.FeedKeyWithModifiersHiLo(kCodeF, true, false, kModShift, 0u, 0xFFFFFFF8u).IsOk());
+        R2D_IN_CHECK(sys.FeedKeyWithModifiersHiLo(kCodeNumEnter, true, false, kModAll, 1u, 0x00000010u).IsOk());
+        R2D_IN_CHECK(sys.FeedKeyWithModifiersHiLo(kCodeIntlYen, true, false, kModNone, 1u, 0x00000020u).IsOk());
+        auto f1 = sys.PumpAndStep(1u);
+        R2D_IN_CHECK(f1.IsOk() && f1.Value()->Find(0x601u)->justPressed && f1.Value()->Find(0x602u)->justPressed &&
+                     f1.Value()->Find(0x603u)->justPressed);
+        R2D_IN_CHECK(sys.IsKeyCurrentlyHeld(kCodeF) && sys.IsKeyCurrentlyHeld(kCodeNumEnter) &&
+                     sys.IsKeyCurrentlyHeld(kCodeIntlYen));
+        R2D_IN_CHECK(sys.Stats().clockResets == 0u);
+
+        // Host release carrying repeat=true MUST be normalized to repeat=false and accepted cleanly.
+        R2D_IN_CHECK(sys.FeedKeyWithModifiers(kCodeF, false, true, kModShift, InputSystem2D::CombineHostUs(1u, 0x30u)).IsOk());
+        R2D_IN_CHECK(sys.FeedKey(kCodeNumEnter, false, true, InputSystem2D::CombineHostUs(1u, 0x40u)).IsOk());
+        R2D_IN_CHECK(sys.FeedKey(kCodeIntlYen, false, false, InputSystem2D::CombineHostUs(1u, 0x50u)).IsOk());
+        auto f2 = sys.PumpAndStep(2u);
+        R2D_IN_CHECK(f2.IsOk() && !sys.IsKeyCurrentlyHeld(kCodeF) && !sys.IsKeyCurrentlyHeld(kCodeNumEnter) &&
+                     !sys.IsKeyCurrentlyHeld(kCodeIntlYen) && !sys.AnyActionHeld());
+        hash = Mix64(hash ^ f2.Value()->Tick());
+        sys.Shutdown();
+    }
+    return hash;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+uint64_t TestRound6RawEventsValidationAndOverflow(HeapAllocator& heap) {
+    const AllocatorContext alloc = heap.Context();
+    uint64_t hash = UINT64_C(0xAD000004);
+    const float kNan = nanf("");
+    const float kPosInf = INFINITY;
+    const float kNegInf = -INFINITY;
+
+    // 1. RawQueue::Initialize capacity boundaries & double-init rejection.
+    {
+        RawQueue q;
+        R2D_IN_CHECK(q.Initialize(AllocatorContext{}, 8u).Code() == ErrorCode::InvalidArgument);
+        R2D_IN_CHECK(q.Initialize(alloc, 0u).Code() == ErrorCode::InvalidArgument);
+        R2D_IN_CHECK(q.Initialize(alloc, kMaxRawQueueCapacity + 1u).Code() == ErrorCode::InvalidArgument);
+        R2D_IN_CHECK(q.Capacity() == 0u);
+
+        // Uninitialized Connect / ValidateHostEvent / Push / Replay / Pop fail closed.
+        R2D_IN_CHECK(q.Connect(DeviceKind::Keyboard, 1u, RouteStamp{}).Code() == ErrorCode::InvalidState);
+        R2D_IN_CHECK(q.ValidateHostEvent(HostEvent{}).Code() == ErrorCode::InvalidState);
+        R2D_IN_CHECK(q.Push(HostEvent{}, 1u, RouteStamp{}).Code() == ErrorCode::InvalidState);
+        R2D_IN_CHECK(q.Replay(RawEvent{}).Code() == ErrorCode::InvalidState);
+        RawEvent popped{};
+        R2D_IN_CHECK(!q.Pop(popped));
+
+        R2D_IN_CHECK(q.Initialize(alloc, 8u).IsOk() && q.Capacity() == 8u);
+        R2D_IN_CHECK(q.Initialize(alloc, 8u).Code() == ErrorCode::InvalidArgument);
+    }
+
+    // 2. Connect limits (invalid DeviceKind, 4 gamepads, slot reuse, 16 devices, full-ring rollback).
+    {
+        RawQueue q;
+        R2D_IN_CHECK(q.Initialize(alloc, 32u).IsOk());
+        R2D_IN_CHECK(q.Connect(static_cast<DeviceKind>(5u), 10u, RouteStamp{}).Code() == ErrorCode::InvalidArgument);
+
+        DeviceId pads[kPadLimit]{};
+        for (uint32_t i = 0u; i < kPadLimit; ++i) {
+            auto r = q.Connect(DeviceKind::Gamepad, 20u + i, RouteStamp{});
+            R2D_IN_CHECK(r.IsOk() && q.Connected(r.Value()));
+            auto slot = q.PadSlot(r.Value());
+            R2D_IN_CHECK(slot.IsOk() && slot.Value() == i);
+            pads[i] = r.Value();
+        }
+        // 5th gamepad hits OutOfCapacity.
+        R2D_IN_CHECK(q.Connect(DeviceKind::Gamepad, 30u, RouteStamp{}).Code() == ErrorCode::OutOfCapacity);
+
+        // Disconnect pad 1 -> stale checks + pad slot 1 is reused on next connect with incremented generation!
+        R2D_IN_CHECK(q.Push(HostEvent{pads[1], EventKind::Disconnect}, 31u, RouteStamp{}).IsOk());
+        R2D_IN_CHECK(!q.Connected(pads[1]));
+        R2D_IN_CHECK(q.PadSlot(pads[1]).Code() == ErrorCode::InvalidHandle);
+        const uint64_t staleBefore = q.Stats().stale;
+        R2D_IN_CHECK(q.Push(HostEvent{pads[1], EventKind::Down, 1u}, 32u, RouteStamp{}).Code() ==
+                     ErrorCode::InvalidHandle);
+        R2D_IN_CHECK(q.Stats().stale == staleBefore + 1u);
+
+        auto padReused = q.Connect(DeviceKind::Gamepad, 33u, RouteStamp{});
+        R2D_IN_CHECK(padReused.IsOk() && padReused.Value().index == pads[1].index &&
+                     padReused.Value().generation == pads[1].generation + 1u);
+        R2D_IN_CHECK(q.PadSlot(padReused.Value()).Value() == 1u);
+
+        // Fill remaining device slots up to kDeviceLimit (16), 17th fails OutOfCapacity.
+        for (uint32_t i = kPadLimit; i < kDeviceLimit; ++i) {
+            auto d = q.Connect(DeviceKind::Virtual, 40u + i, RouteStamp{});
+            R2D_IN_CHECK(d.IsOk() && q.PadSlot(d.Value()).Code() == ErrorCode::InvalidHandle);
+        }
+        R2D_IN_CHECK(q.Connect(DeviceKind::Keyboard, 99u, RouteStamp{}).Code() == ErrorCode::OutOfCapacity);
+        hash = Mix64(hash ^ q.Sequence());
+    }
+
+    // 3. Round 6 full-ring Connect rollback & overflow Resync metadata clearing.
+    {
+        RawQueue q;
+        R2D_IN_CHECK(q.Initialize(alloc, 1u).IsOk());
+        auto kbd = q.Connect(DeviceKind::Keyboard, 10u, RouteStamp{});
+        R2D_IN_CHECK(kbd.IsOk() && q.Count() == 1u);
+
+        // Ring is full (cap=1): connecting a Gamepad MUST fail OutOfCapacity AND roll back active & padSlot!
+        R2D_IN_CHECK(q.Connect(DeviceKind::Gamepad, 11u, RouteStamp{}).Code() == ErrorCode::OutOfCapacity);
+        R2D_IN_CHECK(q.Stats().overflows == 1u && q.Stats().dropped == 2u && q.Stats().resyncs == 1u);
+        // The rolled-back gamepad slot must NOT appear connected.
+        R2D_IN_CHECK(!q.Connected(DeviceId{1u, 1u}));
+
+        RawEvent resyncEv{};
+        R2D_IN_CHECK(q.Pop(resyncEv));
+        R2D_IN_CHECK(resyncEv.event.kind == EventKind::Resync && resyncEv.event.device == DeviceId{} &&
+                     resyncEv.source == DeviceKind::Keyboard && resyncEv.padSlot == kNoSlot);
+
+        // Now ring is empty: connecting a Gamepad succeeds and claims padSlot 0 (not leaked!).
+        auto pad0 = q.Connect(DeviceKind::Gamepad, 12u, RouteStamp{});
+        R2D_IN_CHECK(pad0.IsOk() && q.PadSlot(pad0.Value()).Value() == 0u);
+        hash = Mix64(hash ^ resyncEv.sequence ^ q.Stats().dropped);
+    }
+
+    // 4. Exhaustive ValidateHostEvent / Push validation + timestamp saturation + FocusLost + pointer coalescing.
+    {
+        RawQueue q;
+        R2D_IN_CHECK(q.Initialize(alloc, 64u).IsOk());
+        auto kbd = q.Connect(DeviceKind::Keyboard, 100u, RouteStamp{}).Value();
+        auto mouse = q.Connect(DeviceKind::Mouse, 101u, RouteStamp{}).Value();
+        auto touch = q.Connect(DeviceKind::Touch, 102u, RouteStamp{}).Value();
+        auto pad = q.Connect(DeviceKind::Gamepad, 103u, RouteStamp{}).Value();
+        auto virt = q.Connect(DeviceKind::Virtual, 104u, RouteStamp{}).Value();
+
+        // Reserved / out-of-range EventKinds.
+        R2D_IN_CHECK(q.ValidateHostEvent(HostEvent{kbd, EventKind::Connect}).Code() == ErrorCode::InvalidArgument);
+        R2D_IN_CHECK(q.ValidateHostEvent(HostEvent{kbd, EventKind::Resync}).Code() == ErrorCode::InvalidArgument);
+        R2D_IN_CHECK(q.ValidateHostEvent(HostEvent{kbd, static_cast<EventKind>(11u)}).Code() ==
+                     ErrorCode::InvalidArgument);
+        R2D_IN_CHECK(q.Push(HostEvent{kbd, EventKind::Connect}, 105u, RouteStamp{}).Code() ==
+                     ErrorCode::InvalidArgument);
+        R2D_IN_CHECK(q.Push(HostEvent{kbd, EventKind::Resync}, 105u, RouteStamp{}).Code() ==
+                     ErrorCode::InvalidArgument);
+
+        // Invalid modifiers & non-finite samples.
+        R2D_IN_CHECK(q.ValidateHostEvent(HostEvent{kbd, EventKind::Down, KeyA, {}, 0u, false, 0x40u}).Code() ==
+                     ErrorCode::InvalidArgument);
+        R2D_IN_CHECK(q.ValidateHostEvent(HostEvent{mouse, EventKind::MouseMove, 0u, {kNan, 0.0f}}).Code() ==
+                     ErrorCode::InvalidArgument);
+        R2D_IN_CHECK(q.ValidateHostEvent(HostEvent{mouse, EventKind::MouseMove, 0u, {0.0f, kPosInf}}).Code() ==
+                     ErrorCode::InvalidArgument);
+        R2D_IN_CHECK(q.ValidateHostEvent(HostEvent{mouse, EventKind::Wheel, 0u, {kNegInf, 1.0f}}).Code() ==
+                     ErrorCode::InvalidArgument);
+
+        // Repeat rules: only Keyboard Down may repeat.
+        R2D_IN_CHECK(q.ValidateHostEvent(HostEvent{kbd, EventKind::Down, KeyA, {}, 0u, true, kModNone}).IsOk());
+        R2D_IN_CHECK(q.ValidateHostEvent(HostEvent{kbd, EventKind::Up, KeyA, {}, 0u, true, kModNone}).Code() ==
+                     ErrorCode::InvalidArgument);
+        R2D_IN_CHECK(q.ValidateHostEvent(HostEvent{mouse, EventKind::Down, MouseLeft, {}, 1u, true, kModNone}).Code() ==
+                     ErrorCode::InvalidArgument);
+        R2D_IN_CHECK(q.ValidateHostEvent(HostEvent{pad, EventKind::Down, 1u, {}, 0u, true, kModNone}).Code() ==
+                     ErrorCode::InvalidArgument);
+
+        // Axis bounds, Down/Up code!=0, and device-specific event kinds.
+        R2D_IN_CHECK(q.ValidateHostEvent(HostEvent{pad, EventKind::Axis, 0u, {0.5f, 0.0f}}).Code() ==
+                     ErrorCode::InvalidArgument);
+        R2D_IN_CHECK(q.ValidateHostEvent(HostEvent{pad, EventKind::Axis, 1u, {1.001f, 0.0f}}).Code() ==
+                     ErrorCode::InvalidArgument);
+        R2D_IN_CHECK(q.ValidateHostEvent(HostEvent{pad, EventKind::Axis, 1u, {0.0f, -1.001f}}).Code() ==
+                     ErrorCode::InvalidArgument);
+        R2D_IN_CHECK(q.ValidateHostEvent(HostEvent{pad, EventKind::Axis, 1u, {-1.0f, 1.0f}}).IsOk());
+        R2D_IN_CHECK(q.ValidateHostEvent(HostEvent{kbd, EventKind::Down, 0u}).Code() == ErrorCode::InvalidArgument);
+        R2D_IN_CHECK(q.ValidateHostEvent(HostEvent{kbd, EventKind::Up, 0u}).Code() == ErrorCode::InvalidArgument);
+        R2D_IN_CHECK(q.ValidateHostEvent(HostEvent{touch, EventKind::MouseMove, 0u, {1.0f, 2.0f}}).Code() ==
+                     ErrorCode::InvalidArgument);
+        R2D_IN_CHECK(q.ValidateHostEvent(HostEvent{mouse, EventKind::TouchMove, 0u, {1.0f, 2.0f}}).Code() ==
+                     ErrorCode::InvalidArgument);
+        R2D_IN_CHECK(q.ValidateHostEvent(HostEvent{kbd, EventKind::Wheel, 0u, {0.0f, 1.0f}}).Code() ==
+                     ErrorCode::InvalidArgument);
+        R2D_IN_CHECK(q.ValidateHostEvent(HostEvent{touch, EventKind::Wheel, 0u, {0.0f, 1.0f}}).Code() ==
+                     ErrorCode::InvalidArgument);
+        R2D_IN_CHECK(q.ValidateHostEvent(HostEvent{virt, EventKind::Wheel, 0u, {0.0f, -2.0f}}).IsOk());
+
+        // Pointer move coalescing vs held-pointer inhibition & mouse Cancel(code) vs Cancel(0).
+        RawEvent drain{};
+        while (q.Pop(drain)) {
+        }
+        R2D_IN_CHECK(q.Push(HostEvent{mouse, EventKind::MouseMove, 0u, {10.0f, 20.0f}, 1u}, 200u, RouteStamp{}).IsOk());
+        R2D_IN_CHECK(q.Push(HostEvent{mouse, EventKind::MouseMove, 0u, {30.0f, 40.0f}, 1u}, 201u, RouteStamp{}).IsOk());
+        R2D_IN_CHECK(q.Count() == 1u && q.Stats().coalesced == 1u);
+
+        // Press two mouse buttons on pointer 1 -> move coalescing MUST be inhibited.
+        R2D_IN_CHECK(q.Push(HostEvent{mouse, EventKind::Down, MouseLeft, {30.0f, 40.0f}, 1u}, 202u, RouteStamp{}).IsOk());
+        R2D_IN_CHECK(q.Push(HostEvent{mouse, EventKind::Down, MouseRight, {30.0f, 40.0f}, 1u}, 203u, RouteStamp{}).IsOk());
+        R2D_IN_CHECK(q.Push(HostEvent{mouse, EventKind::MouseMove, 0u, {35.0f, 45.0f}, 1u}, 204u, RouteStamp{}).IsOk());
+        R2D_IN_CHECK(q.Push(HostEvent{mouse, EventKind::MouseMove, 0u, {40.0f, 50.0f}, 1u}, 205u, RouteStamp{}).IsOk());
+        R2D_IN_CHECK(q.Stats().coalesced == 1u);
+
+        // Coded mouse Cancel decrements depth from 2->1 (still held -> still inhibited).
+        R2D_IN_CHECK(q.Push(HostEvent{mouse, EventKind::Cancel, MouseRight, {40.0f, 50.0f}, 1u}, 206u, RouteStamp{}).IsOk());
+        R2D_IN_CHECK(q.Push(HostEvent{mouse, EventKind::MouseMove, 0u, {41.0f, 51.0f}, 1u}, 207u, RouteStamp{}).IsOk());
+        R2D_IN_CHECK(q.Push(HostEvent{mouse, EventKind::MouseMove, 0u, {42.0f, 52.0f}, 1u}, 208u, RouteStamp{}).IsOk());
+        R2D_IN_CHECK(q.Stats().coalesced == 1u);
+
+        // Code-less mouse Cancel clears remaining pointer depth -> coalescing resumes!
+        R2D_IN_CHECK(q.Push(HostEvent{mouse, EventKind::Cancel, 0u, {42.0f, 52.0f}, 1u}, 209u, RouteStamp{}).IsOk());
+        R2D_IN_CHECK(q.Push(HostEvent{mouse, EventKind::MouseMove, 0u, {50.0f, 60.0f}, 1u}, 210u, RouteStamp{}).IsOk());
+        R2D_IN_CHECK(q.Push(HostEvent{mouse, EventKind::MouseMove, 0u, {55.0f, 65.0f}, 1u}, 211u, RouteStamp{}).IsOk());
+        R2D_IN_CHECK(q.Stats().coalesced == 2u);
+
+        // Overflow kPressedPointerLimit (32) with distinct touch pointers -> inhibits coalescing until FocusLost.
+        while (q.Pop(drain)) {
+        }
+        for (uint64_t p = 1u; p <= kPressedPointerLimit + 1u; ++p) {
+            R2D_IN_CHECK(q.Push(HostEvent{touch, EventKind::Down, 1u, {10.0f, 10.0f}, p}, 300u + p, RouteStamp{}).IsOk());
+        }
+        while (q.Pop(drain)) {
+        }
+        R2D_IN_CHECK(q.Push(HostEvent{mouse, EventKind::MouseMove, 0u, {1.0f, 1.0f}, 99u}, 400u, RouteStamp{}).IsOk());
+        R2D_IN_CHECK(q.Push(HostEvent{mouse, EventKind::MouseMove, 0u, {2.0f, 2.0f}, 99u}, 401u, RouteStamp{}).IsOk());
+        R2D_IN_CHECK(q.Stats().coalesced == 2u); // Still inhibited due to pressed overflow!
+
+        // FocusLost clears pressed pointers + overflow latch AND resets clockStarted (next lower hostUs != reset).
+        R2D_IN_CHECK(q.Push(HostEvent{{}, EventKind::FocusLost}, 402u, RouteStamp{}).IsOk());
+        R2D_IN_CHECK(q.Push(HostEvent{mouse, EventKind::MouseMove, 0u, {3.0f, 3.0f}, 99u}, 10u, RouteStamp{}).IsOk());
+        R2D_IN_CHECK(q.Push(HostEvent{mouse, EventKind::MouseMove, 0u, {4.0f, 4.0f}, 99u}, 11u, RouteStamp{}).IsOk());
+        R2D_IN_CHECK(q.Stats().coalesced == 3u && q.Stats().clockResets == 0u);
+
+        // Timestamp saturation near UINT64_MAX without unsigned wrap, followed by real rollback.
+        while (q.Pop(drain)) {
+        }
+        R2D_IN_CHECK(q.Push(HostEvent{kbd, EventKind::Down, KeyD}, UINT64_MAX - 5u, RouteStamp{}).IsOk());
+        R2D_IN_CHECK(q.Push(HostEvent{kbd, EventKind::Up, KeyD}, UINT64_MAX, RouteStamp{}).IsOk());
+        RawEvent sat1{};
+        RawEvent sat2{};
+        R2D_IN_CHECK(q.Pop(sat1) && q.Pop(sat2) && sat2.timestampUs >= sat1.timestampUs);
+        R2D_IN_CHECK(q.Push(HostEvent{kbd, EventKind::Down, KeyA}, 50u, RouteStamp{}).IsOk());
+        R2D_IN_CHECK(q.Stats().clockResets == 1u);
+        hash = Mix64(hash ^ q.Stats().coalesced ^ q.Stats().clockResets ^ sat2.timestampUs);
+    }
+
+    // 5. Round 6 RawQueue::Replay validation & rollback boundaries.
+    {
+        RawQueue q;
+        R2D_IN_CHECK(q.Initialize(alloc, 2u).IsOk());
+
+        // Reject invalid global event metadata (non-empty device or non-kNoSlot padSlot on FocusLost/Resync).
+        RawEvent badGlobal{};
+        badGlobal.sequence = 1u;
+        badGlobal.timestampUs = 10u;
+        badGlobal.source = DeviceKind::Keyboard;
+        badGlobal.padSlot = kNoSlot;
+        badGlobal.event.kind = EventKind::FocusLost;
+        badGlobal.event.device = DeviceId{0u, 1u};
+        R2D_IN_CHECK(q.Replay(badGlobal).Code() == ErrorCode::InvalidArgument);
+
+        badGlobal.event.device = DeviceId{};
+        badGlobal.padSlot = 0u;
+        badGlobal.event.kind = EventKind::Resync;
+        R2D_IN_CHECK(q.Replay(badGlobal).Code() == ErrorCode::InvalidArgument);
+
+        // Reject invalid Connect records (bad index, bad padSlot on gamepad, non-kNoSlot on keyboard).
+        RawEvent badConn{};
+        badConn.sequence = 1u;
+        badConn.timestampUs = 10u;
+        badConn.source = DeviceKind::Gamepad;
+        badConn.padSlot = kPadLimit;
+        badConn.event = HostEvent{DeviceId{0u, 1u}, EventKind::Connect};
+        R2D_IN_CHECK(q.Replay(badConn).Code() == ErrorCode::InvalidArgument);
+
+        badConn.source = DeviceKind::Keyboard;
+        badConn.padSlot = 0u;
+        R2D_IN_CHECK(q.Replay(badConn).Code() == ErrorCode::InvalidArgument);
+
+        badConn.padSlot = kNoSlot;
+        badConn.event.device = DeviceId{kDeviceLimit, 1u};
+        R2D_IN_CHECK(q.Replay(badConn).Code() == ErrorCode::InvalidHandle);
+
+        // Valid gamepad connect at slot 0, then duplicate padSlot 0 rejected with DuplicateKey.
+        RawEvent connPad0{};
+        connPad0.sequence = 1u;
+        connPad0.timestampUs = 10u;
+        connPad0.source = DeviceKind::Gamepad;
+        connPad0.padSlot = 0u;
+        connPad0.event = HostEvent{DeviceId{0u, 1u}, EventKind::Connect};
+        R2D_IN_CHECK(q.Replay(connPad0).IsOk() && q.Connected(DeviceId{0u, 1u}));
+
+        RawEvent dupPad0 = connPad0;
+        dupPad0.sequence = 2u;
+        dupPad0.event.device = DeviceId{1u, 1u};
+        R2D_IN_CHECK(q.Replay(dupPad0).Code() == ErrorCode::DuplicateKey);
+
+        // Non-monotonic sequence & decreasing timestamp rejected.
+        RawEvent badSeq = connPad0;
+        badSeq.sequence = 1u;
+        badSeq.event.kind = EventKind::Down;
+        badSeq.event.code = 1u;
+        R2D_IN_CHECK(q.Replay(badSeq).Code() == ErrorCode::InvalidArgument);
+        badSeq.sequence = 2u;
+        badSeq.timestampUs = 9u;
+        R2D_IN_CHECK(q.Replay(badSeq).Code() == ErrorCode::InvalidArgument);
+
+        // Fill slot 2 with valid FocusLost, then Replay Connect on full ring MUST roll back device activation!
+        RawEvent okFocus{};
+        okFocus.sequence = 2u;
+        okFocus.timestampUs = 20u;
+        okFocus.source = DeviceKind::Keyboard;
+        okFocus.padSlot = kNoSlot;
+        okFocus.event = HostEvent{DeviceId{}, EventKind::FocusLost};
+        R2D_IN_CHECK(q.Replay(okFocus).IsOk());
+
+        RawEvent fullConn{};
+        fullConn.sequence = 3u;
+        fullConn.timestampUs = 30u;
+        fullConn.source = DeviceKind::Gamepad;
+        fullConn.padSlot = 1u;
+        fullConn.event = HostEvent{DeviceId{2u, 1u}, EventKind::Connect};
+        R2D_IN_CHECK(q.Replay(fullConn).Code() == ErrorCode::OutOfCapacity);
+        R2D_IN_CHECK(!q.Connected(DeviceId{2u, 1u}));
+
+        // Replay Disconnect on pad0 clears active & slot so subsequent event fails with InvalidHandle.
+        RawEvent tmp{};
+        while (q.Pop(tmp)) {
+        }
+        RawEvent discPad0{};
+        discPad0.sequence = 4u;
+        discPad0.timestampUs = 40u;
+        discPad0.source = DeviceKind::Gamepad;
+        discPad0.padSlot = 0u;
+        discPad0.event = HostEvent{DeviceId{0u, 1u}, EventKind::Disconnect};
+        R2D_IN_CHECK(q.Replay(discPad0).IsOk() && !q.Connected(DeviceId{0u, 1u}));
+
+        RawEvent afterDisc = discPad0;
+        afterDisc.sequence = 5u;
+        afterDisc.event.kind = EventKind::Down;
+        afterDisc.event.code = 1u;
+        R2D_IN_CHECK(q.Replay(afterDisc).Code() == ErrorCode::InvalidHandle);
+        hash = Mix64(hash ^ q.Sequence() ^ q.Stats().overflows);
+    }
+
+    return hash;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+uint64_t TestAdapterHardeningAndWave10Controls(HeapAllocator& heap) {
+    const AllocatorContext alloc = heap.Context();
+    uint64_t hash = UINT64_C(0xAD000005);
+    const float kNan = nanf("");
+    const float kPosInf = INFINITY;
+
+    InputSystem2D sys;
+    InputSystemConfig cfg{};
+    cfg.allocator = alloc;
+    cfg.scope = {1u, 10u, 0u};
+    cfg.mappingPolicy = InputMappingPolicy::LegacyDefaultFallback;
+    cfg.inputBufferConfig.defaultWindowTicks = 4u;
+    cfg.inputBufferConfig.defaultWindowNs = UINT64_C(100000000);
+    R2D_IN_CHECK(sys.Initialize(cfg).IsOk());
+    R2D_IN_CHECK(sys.SetSurface(MakeScreen(1u)).IsOk());
+
+    // 1. Fail-closed validation on adapter Feed* and AnalogStickConfig boundaries.
+    R2D_IN_CHECK(sys.FeedWheel(kNan, 0.0f, 100.0f, 100.0f, 10u).Code() == ErrorCode::InvalidArgument);
+    R2D_IN_CHECK(sys.FeedWheel(0.0f, kPosInf, 100.0f, 100.0f, 11u).Code() == ErrorCode::InvalidArgument);
+    R2D_IN_CHECK(sys.FeedTouch(EventKind::MouseMove, 10.0f, 10.0f, 1u, 12u).Code() == ErrorCode::InvalidArgument);
+    R2D_IN_CHECK(sys.FeedPointerMove(kNan, 10.0f, 1u, 13u).Code() == ErrorCode::InvalidArgument);
+    R2D_IN_CHECK(sys.FeedPointerButton(0u, true, 10.0f, 10.0f, 1u, 14u).Code() == ErrorCode::InvalidArgument);
+
+    auto pad = sys.ConnectGamepad(20u);
+    R2D_IN_CHECK(pad.IsOk());
+    R2D_IN_CHECK(sys.FeedGamepadAxis(pad.Value(), 1u, kNan, 0.0f, 21u).Code() == ErrorCode::InvalidArgument);
+    R2D_IN_CHECK(sys.FeedGamepadAxis(pad.Value(), 1u, 1.5f, 0.0f, 22u).Code() == ErrorCode::InvalidArgument);
+    AnalogStickConfig badStick{};
+    badStick.innerDeadzone = 0.9f;
+    badStick.outerThreshold = 0.5f;
+    R2D_IN_CHECK(sys.SetAnalogStickConfig(badStick).Code() == ErrorCode::InvalidArgument);
+    R2D_IN_CHECK(sys.FeedGamepadStick(pad.Value(), 1u, 0.5f, 0.0f, badStick, 23u).Code() ==
+                 ErrorCode::InvalidArgument);
+
+    // Valid analog stick shaping & steady-state 0 allocations for rebind/buffer/combo/modal/world switch.
+    AnalogStickConfig goodStick{};
+    goodStick.innerDeadzone = 0.15f;
+    goodStick.outerThreshold = 0.95f;
+    goodStick.responseGamma = 2.0f;
+    R2D_IN_CHECK(sys.SetAnalogStickConfig(goodStick).IsOk());
+    const AnalogStickResult deadSample = sys.ShapeAnalogStick(Vec2{0.05f, 0.05f});
+    const AnalogStickResult liveSample = sys.ShapeAnalogStick(Vec2{0.8f, 0.0f});
+    R2D_IN_CHECK(deadSample.valid && deadSample.value.ApproxEquals({0.0f, 0.0f}));
+    R2D_IN_CHECK(liveSample.valid && liveSample.value.x > 0.0f && liveSample.value.x <= 1.0f);
+    R2D_IN_CHECK(sys.FeedGamepadStick(pad.Value(), 1u, 0.8f, 0.0f, 24u).IsOk());
+
+    // Register combo pattern (2-step Jump -> Primary sequence) before measuring hot-path allocations.
+    ComboPattern combo{};
+    combo.comboId = 42u;
+    combo.kind = ComboKind::Sequence;
+    combo.stepCount = 2u;
+    combo.steps[0] = kActionJump;
+    combo.steps[1] = kActionPrimary;
+    combo.maxTotalWindowNs = UINT64_C(500000000);
+    R2D_IN_CHECK(sys.RegisterComboPattern(combo).IsOk() && sys.HasComboPattern(42u) && sys.ComboPatternCount() == 1u);
+
+    // Transactional rebind rollback & commit (rebind Jump 103u from KeySpace to PhysicalKey::KeyQ, then back to KeySpace).
+    const uint32_t kKeyQ = ControlCode(PhysicalKey::KeyQ);
+    R2D_IN_CHECK(sys.BeginRebind().IsOk() && sys.IsRebindTransactionActive());
+    RebindChange toQ{};
+    toQ.stableBindingId = 103u;
+    toQ.device = DeviceKind::Keyboard;
+    toQ.primaryCode = kKeyQ;
+    R2D_IN_CHECK(sys.StageRebind(toQ, RebindConflictPolicy::Reject).IsOk());
+    sys.RollbackRebind();
+    R2D_IN_CHECK(!sys.IsRebindTransactionActive() && sys.BindingCode(103u) == KeySpace);
+
+    R2D_IN_CHECK(sys.BeginRebind().IsOk());
+    R2D_IN_CHECK(sys.StageRebind(toQ, RebindConflictPolicy::Reject).IsOk());
+    R2D_IN_CHECK(sys.CommitRebind().IsOk() && sys.BindingCode(103u) == kKeyQ);
+
+    // Steady-state hot path: 0 heap allocations across HiLo feeds, combo, buffer/coyote, modal barrier, EnterWorld.
+    const uint64_t allocsBefore = heap.TotalAllocationCount();
+    const uint64_t deallocsBefore = heap.TotalDeallocationCount();
+
+    // Tick 1: Jump press (now rebound to KeyQ!) -> recorded in ActionInputBuffer on CommitStep.
+    R2D_IN_CHECK(sys.FeedKeyHiLo(kKeyQ, true, false, 0u, 0xFFFFFFF0u).IsOk());
+    R2D_IN_CHECK(sys.PumpAndStep(1u).IsOk());
+    R2D_IN_CHECK(sys.HasBufferedAction(kActionJump));
+
+    // Tick 2: Primary press -> triggers combo 42! Also test coyote window consumption of Jump.
+    R2D_IN_CHECK(sys.FeedKeyHiLo(kKeyQ, false, false, 1u, 0x00000010u).IsOk());
+    R2D_IN_CHECK(sys.FeedKeyHiLo(KeyJ, true, false, 1u, 0x00000020u).IsOk());
+    R2D_IN_CHECK(sys.PumpAndStep(2u).IsOk());
+    R2D_IN_CHECK(sys.HasComboMatch(42u));
+    BufferedActionEntry entry{};
+    const uint64_t nowNs = sys.LastCommittedStepTimestampNs();
+    R2D_IN_CHECK(sys.ConsumeWithCoyoteWindow(kActionJump, nowNs, UINT64_C(100000000), nowNs, UINT64_C(80000000),
+                                             &entry) &&
+                 entry.actionId == kActionJump);
+    R2D_IN_CHECK(!sys.ConsumeBufferedAction(kActionJump));
+
+    // DiscardCandidate restores buffered state cleanly.
+    R2D_IN_CHECK(sys.FeedKey(kKeyQ, true, false, InputSystem2D::CombineHostUs(1u, 0x30u)).IsOk());
+    R2D_IN_CHECK(sys.BeginStep(3u).IsOk());
+    R2D_IN_CHECK(sys.DiscardCandidate().IsOk() && sys.StepPhase() == StepPhase::Idle);
+
+    // Modal key barrier clears held keys and blocks IsKeyCurrentlyHeld while active.
+    R2D_IN_CHECK(sys.FeedKey(KeyD, true, false, InputSystem2D::CombineHostUs(1u, 0x40u)).IsOk());
+    R2D_IN_CHECK(sys.PumpAndStep(3u).IsOk() && sys.IsKeyCurrentlyHeld(KeyD));
+    sys.SetModalKeyBarrier(true);
+    R2D_IN_CHECK(!sys.IsKeyCurrentlyHeld(KeyD));
+    R2D_IN_CHECK(sys.FeedKey(KeyA, true, false, InputSystem2D::CombineHostUs(1u, 0x50u)).IsOk());
+    R2D_IN_CHECK(sys.PumpAndStep(4u).IsOk() && !sys.IsKeyCurrentlyHeld(KeyA));
+    sys.SetModalKeyBarrier(false);
+
+    // OnFocusLostHiLo + EnterWorld clears physical state, buffer, and combo matches cleanly.
+    R2D_IN_CHECK(sys.OnFocusLostHiLo(1u, 0x60u).IsOk());
+    R2D_IN_CHECK(sys.PumpAndStep(5u).IsOk() && sys.FocusLostCount() >= 1u);
+    sys.EnterWorld(20u);
+    R2D_IN_CHECK(!sys.AnyActionHeld() && !sys.HasBufferedAction(kActionPrimary));
+    R2D_IN_CHECK(sys.DisconnectGamepad(pad.Value(), InputSystem2D::CombineHostUs(1u, 0x70u)).IsOk());
+
+    R2D_IN_CHECK(heap.TotalAllocationCount() == allocsBefore && heap.TotalDeallocationCount() == deallocsBefore);
+    hash = Mix64(hash ^ sys.BindingCode(103u) ^ sys.FocusLostCount() ^ entry.actionId);
+    sys.Shutdown();
+    return hash;
+}
+
 } // namespace
 
 int main() {
@@ -320,6 +956,9 @@ int main() {
         overall = Mix64(overall ^ TestMappingPolicies(heap.Context()));
         overall = Mix64(overall ^ TestHiLoRollbackErrorsAndDevices(heap));
         TestScriptInputSnapshot(heap.Context());
+        overall = Mix64(overall ^ TestRound6KeyCodesAndAdapterBinding(heap.Context()));
+        overall = Mix64(overall ^ TestRound6RawEventsValidationAndOverflow(heap));
+        overall = Mix64(overall ^ TestAdapterHardeningAndWave10Controls(heap));
     }
     R2D_IN_CHECK(heap.ActiveBytes() == 0u);
     R2D_IN_CHECK(heap.ActiveCount() == 0u);

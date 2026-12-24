@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 #include "camera2d_system.hpp"
@@ -12,6 +13,17 @@
 #include "vfx.hpp"
 
 namespace nova::vfx::adapter2d {
+
+inline constexpr size_t kMaxTrailVerticesU16 = 65535u;
+inline constexpr size_t kMaxTrailPointsU16 = kMaxTrailVerticesU16 / 2u;
+inline constexpr size_t kMaxTrailIndicesU16 = (kMaxTrailPointsU16 - 1u) * 6u;
+
+static_assert(kMaxTrailPointsU16 * 2u <= kMaxTrailVerticesU16,
+              "kMaxTrailPointsU16 vertex count must fit in uint16_t index space");
+static_assert((kMaxTrailPointsU16 + 1u) * 2u > kMaxTrailVerticesU16,
+              "kMaxTrailPointsU16 must be the exact maximum uint16_t-addressable ribbon point count");
+static_assert(sizeof(render::Instance2D) == 48u && sizeof(render::Vertex2D) == 20u,
+              "Renderer2D channel layouts must remain ABI-stable");
 
 struct OutputBindingOverride2D {
     uint32_t instanceGeneration = 0u;
@@ -58,6 +70,8 @@ struct Canvas2DExtractionContext {
     uint32_t outputsCulled = 0u;
     uint32_t outputsConservativeDrawn = 0u;
     uint32_t outputsSkippedDeviceLost = 0u;
+    uint32_t degenerateQuadsSkipped = 0u;
+    uint32_t degenerateTrailPointsSkipped = 0u;
     uint64_t particlesTraversed = 0u;
     uint64_t trailPointsTraversed = 0u;
     uint64_t quadUploadBytes = 0u;
@@ -84,6 +98,8 @@ struct Canvas2DExtractionContext {
         outputsCulled = 0u;
         outputsConservativeDrawn = 0u;
         outputsSkippedDeviceLost = 0u;
+        degenerateQuadsSkipped = 0u;
+        degenerateTrailPointsSkipped = 0u;
         particlesTraversed = 0u;
         trailPointsTraversed = 0u;
         quadUploadBytes = 0u;
@@ -103,7 +119,11 @@ public:
     CanvasQuadOutput2D& operator=(const CanvasQuadOutput2D&) = delete;
 
     [[nodiscard]] Result<void> Initialize(AllocatorContext allocator, size_t initialCapacity = 256u) noexcept;
-    void Reset() noexcept { m_scratchInstances.Reset(); }
+    void Reset() noexcept {
+        m_scratchInstances.Reset();
+        m_initialized = false;
+    }
+    [[nodiscard]] bool IsInitialized() const noexcept { return m_initialized; }
 
     [[nodiscard]] OutputType Type() const noexcept override { return OutputType::CanvasQuad; }
     [[nodiscard]] Result<void> ExtractCPU(const ParticleBufferSoA& particles, const EffectInstanceState& inst,
@@ -126,9 +146,12 @@ public:
 
     [[nodiscard]] Result<void> Initialize(AllocatorContext allocator, size_t initialPointCapacity = 64u) noexcept;
     void Reset() noexcept {
+        m_scratchPoints.Reset();
         m_scratchVertices.Reset();
         m_scratchIndices.Reset();
+        m_initialized = false;
     }
+    [[nodiscard]] bool IsInitialized() const noexcept { return m_initialized; }
 
     [[nodiscard]] OutputType Type() const noexcept override { return OutputType::CanvasTrail; }
     [[nodiscard]] Result<void> ExtractCPU(const ParticleBufferSoA& particles, const EffectInstanceState& inst,
@@ -137,6 +160,13 @@ public:
                                          RenderContext& ctx) noexcept override;
 
 private:
+    struct SanitizedTrailPoint {
+        Vec2 position{};
+        float width = 0.0f;
+        uint32_t colorRGBA = 0xFFFFFFFFu;
+    };
+
+    Array<SanitizedTrailPoint> m_scratchPoints;
     Array<render::Vertex2D> m_scratchVertices;
     Array<uint16_t> m_scratchIndices;
     bool m_initialized = false;

@@ -1,5 +1,6 @@
 #include "canvas_output_2d.hpp"
 
+#include <float.h>
 #include <math.h>
 
 namespace nova::vfx::adapter2d {
@@ -12,6 +13,15 @@ namespace {
 
 [[nodiscard]] bool IsFiniteF32(float v) noexcept { return isfinite(v) != 0; }
 
+[[nodiscard]] bool IsFiniteF64(double v) noexcept { return isfinite(v) != 0; }
+
+[[nodiscard]] bool IsFiniteVec2(Vec2 v) noexcept { return IsFiniteF32(v.x) && IsFiniteF32(v.y); }
+
+[[nodiscard]] bool IsFiniteEmitterBounds(const EmitterBounds2D& b) noexcept {
+    return IsFiniteVec2(b.minPoint) && IsFiniteVec2(b.maxPoint) && b.minPoint.x <= b.maxPoint.x &&
+           b.minPoint.y <= b.maxPoint.y;
+}
+
 [[nodiscard]] float ClampUnitDepth(float z) noexcept {
     if (!(z > 0.0f)) {
         return 0.0f;
@@ -20,6 +30,28 @@ namespace {
         return 1.0f;
     }
     return z;
+}
+
+void AddU32Saturated(uint32_t& acc, uint32_t delta) noexcept {
+    if (delta > UINT32_MAX - acc) {
+        acc = UINT32_MAX;
+    } else {
+        acc += delta;
+    }
+}
+
+void AddU64Saturated(uint64_t& acc, uint64_t delta) noexcept {
+    if (delta > UINT64_MAX - acc) {
+        acc = UINT64_MAX;
+    } else {
+        acc += delta;
+    }
+}
+
+void AddFiniteCoverage(double& acc, double delta) noexcept {
+    if (IsFiniteF64(delta) && delta > 0.0 && IsFiniteF64(acc + delta)) {
+        acc += delta;
+    }
 }
 
 [[nodiscard]] render::DrawGroupMode ResolveDrawGroupMode(const OutputConfig& cfg) noexcept {
@@ -65,6 +97,11 @@ namespace {
     return domainCtx.composer->ActivateCanvas(*domainCtx.graphics, canvasId);
 }
 
+[[nodiscard]] bool HasFiniteLocalTransform(const EffectInstanceState& inst) noexcept {
+    return IsFiniteF32(inst.worldPosition.x) && IsFiniteF32(inst.worldPosition.y) && IsFiniteVec2(inst.worldScale) &&
+           IsFiniteF32(inst.worldRotation);
+}
+
 [[nodiscard]] Vec2 TransformLocal2D(Vec2 local, const EffectInstanceState& inst) noexcept {
     const float sx = local.x * inst.worldScale.x;
     const float sy = local.y * inst.worldScale.y;
@@ -105,10 +142,20 @@ void ComputeMatrixAxisScales(const Mat3& m, float& outScaleX, float& outScaleY) 
     const Vec2 o = m.ApplyPoint(Vec2(0.0f, 0.0f));
     const Vec2 ex = m.ApplyPoint(Vec2(1.0f, 0.0f)) - o;
     const Vec2 ey = m.ApplyPoint(Vec2(0.0f, 1.0f)) - o;
-    const float sx = sqrtf(ex.x * ex.x + ex.y * ex.y);
-    const float sy = sqrtf(ey.x * ey.x + ey.y * ey.y);
-    outScaleX = (IsFiniteF32(sx) && sx > 0.0f) ? sx : 1.0f;
-    outScaleY = (IsFiniteF32(sy) && sy > 0.0f) ? sy : 1.0f;
+    const double sx = IsFiniteVec2(ex)
+                          ? sqrt(static_cast<double>(ex.x) * static_cast<double>(ex.x) +
+                                 static_cast<double>(ex.y) * static_cast<double>(ex.y))
+                          : 0.0;
+    const double sy = IsFiniteVec2(ey)
+                          ? sqrt(static_cast<double>(ey.x) * static_cast<double>(ey.x) +
+                                 static_cast<double>(ey.y) * static_cast<double>(ey.y))
+                          : 0.0;
+    outScaleX = (IsFiniteVec2(o) && IsFiniteF64(sx) && sx > 0.0 && sx <= static_cast<double>(FLT_MAX))
+                    ? static_cast<float>(sx)
+                    : 1.0f;
+    outScaleY = (IsFiniteVec2(o) && IsFiniteF64(sy) && sy > 0.0 && sy <= static_cast<double>(FLT_MAX))
+                    ? static_cast<float>(sy)
+                    : 1.0f;
 }
 
 [[nodiscard]] ViewportProjectionInfo EvaluateViewportCulling(Canvas2DExtractionContext& domainCtx,
@@ -140,19 +187,25 @@ void ComputeMatrixAxisScales(const Mat3& m, float& outScaleX, float& outScaleY) 
 
     if (domainCtx.hasExplicitViewportRect) {
         const Rect2& r = domainCtx.explicitViewportRect;
-        if (!IsFiniteF32(r.position.x) || !IsFiniteF32(r.position.y) || !IsFiniteF32(r.size.x) ||
-            !IsFiniteF32(r.size.y) || r.size.x < 0.0f || r.size.y < 0.0f) {
+        if (!IsFiniteVec2(r.position) || !IsFiniteVec2(r.size) || r.size.x < 0.0f || r.size.y < 0.0f) {
+            info.conservative = true;
+            ++domainCtx.outputsConservativeDrawn;
+            return info;
+        }
+        const float maxX = r.position.x + r.size.x;
+        const float maxY = r.position.y + r.size.y;
+        if (!IsFiniteF32(maxX) || !IsFiniteF32(maxY)) {
             info.conservative = true;
             ++domainCtx.outputsConservativeDrawn;
             return info;
         }
         info.minX = r.position.x;
         info.minY = r.position.y;
-        info.maxX = r.position.x + r.size.x;
-        info.maxY = r.position.y + r.size.y;
+        info.maxX = maxX;
+        info.maxY = maxY;
     } else if (canvasEntry != nullptr && canvasEntry->cameraBound) {
         const Vec2 sz = canvasEntry->screenLogicalSize;
-        if (!IsFiniteF32(sz.x) || !IsFiniteF32(sz.y) || sz.x < 0.0f || sz.y < 0.0f) {
+        if (!IsFiniteVec2(sz) || sz.x < 0.0f || sz.y < 0.0f) {
             info.conservative = true;
             ++domainCtx.outputsConservativeDrawn;
             return info;
@@ -164,9 +217,11 @@ void ComputeMatrixAxisScales(const Mat3& m, float& outScaleX, float& outScaleY) 
     } else if (target == CanvasTarget::WorldCanvas && domainCtx.worldCameraView != nullptr &&
                domainCtx.worldCameraView->projection.valid) {
         const Rect2& wb = domainCtx.worldCameraView->worldBounds;
-        if (!IsFiniteF32(wb.position.x) || !IsFiniteF32(wb.position.y) || !IsFiniteF32(wb.size.x) ||
-            !IsFiniteF32(wb.size.y) || wb.size.x < 0.0f || wb.size.y < 0.0f || !inst.worldBounds.hasGeometry ||
-            inst.worldBounds.conservative) {
+        const float wMaxX = wb.position.x + wb.size.x;
+        const float wMaxY = wb.position.y + wb.size.y;
+        if (!IsFiniteVec2(wb.position) || !IsFiniteVec2(wb.size) || wb.size.x < 0.0f || wb.size.y < 0.0f ||
+            !IsFiniteF32(wMaxX) || !IsFiniteF32(wMaxY) || !inst.worldBounds.hasGeometry ||
+            inst.worldBounds.conservative || !IsFiniteEmitterBounds(inst.worldBounds)) {
             info.conservative = true;
             ++domainCtx.outputsConservativeDrawn;
             return info;
@@ -183,7 +238,7 @@ void ComputeMatrixAxisScales(const Mat3& m, float& outScaleX, float& outScaleY) 
         float bMinY = corners[0].y;
         float bMaxY = corners[0].y;
         for (uint32_t i = 0u; i < 4u; ++i) {
-            if (!IsFiniteF32(corners[i].x) || !IsFiniteF32(corners[i].y)) {
+            if (!IsFiniteVec2(corners[i])) {
                 info.conservative = true;
                 ++domainCtx.outputsConservativeDrawn;
                 return info;
@@ -193,8 +248,6 @@ void ComputeMatrixAxisScales(const Mat3& m, float& outScaleX, float& outScaleY) 
             if (corners[i].y < bMinY) bMinY = corners[i].y;
             if (corners[i].y > bMaxY) bMaxY = corners[i].y;
         }
-        const float wMaxX = wb.position.x + wb.size.x;
-        const float wMaxY = wb.position.y + wb.size.y;
         if (bMaxX < wb.position.x || bMinX > wMaxX || bMaxY < wb.position.y || bMinY > wMaxY) {
             info.completelyCulled = true;
             ++domainCtx.outputsCulled;
@@ -215,13 +268,18 @@ void ComputeMatrixAxisScales(const Mat3& m, float& outScaleX, float& outScaleY) 
                 static_cast<float>(static_cast<int64_t>(clip.rect.x) + static_cast<int64_t>(clip.rect.width)) * invDpr;
             const float cMaxY =
                 static_cast<float>(static_cast<int64_t>(clip.rect.y) + static_cast<int64_t>(clip.rect.height)) * invDpr;
+            if (!IsFiniteF32(cMinX) || !IsFiniteF32(cMinY) || !IsFiniteF32(cMaxX) || !IsFiniteF32(cMaxY)) {
+                info.conservative = true;
+                ++domainCtx.outputsConservativeDrawn;
+                return info;
+            }
             float sMinX = 0.0f;
             float sMaxX = 0.0f;
             float sMinY = 0.0f;
             float sMaxY = 0.0f;
             for (uint32_t i = 0u; i < 4u; ++i) {
                 const Vec2 sp = info.canvasToScreen.ApplyPoint(corners[i]);
-                if (!IsFiniteF32(sp.x) || !IsFiniteF32(sp.y)) {
+                if (!IsFiniteVec2(sp)) {
                     info.conservative = true;
                     ++domainCtx.outputsConservativeDrawn;
                     return info;
@@ -262,6 +320,11 @@ void ComputeMatrixAxisScales(const Mat3& m, float& outScaleX, float& outScaleY) 
             static_cast<float>(static_cast<int64_t>(clip.rect.x) + static_cast<int64_t>(clip.rect.width)) * invDpr;
         const float cMaxY =
             static_cast<float>(static_cast<int64_t>(clip.rect.y) + static_cast<int64_t>(clip.rect.height)) * invDpr;
+        if (!IsFiniteF32(cMinX) || !IsFiniteF32(cMinY) || !IsFiniteF32(cMaxX) || !IsFiniteF32(cMaxY)) {
+            info.conservative = true;
+            ++domainCtx.outputsConservativeDrawn;
+            return info;
+        }
         if (cMinX > info.minX) info.minX = cMinX;
         if (cMinY > info.minY) info.minY = cMinY;
         if (cMaxX < info.maxX) info.maxX = cMaxX;
@@ -273,7 +336,7 @@ void ComputeMatrixAxisScales(const Mat3& m, float& outScaleX, float& outScaleY) 
         }
     }
 
-    if (!inst.worldBounds.hasGeometry || inst.worldBounds.conservative) {
+    if (!inst.worldBounds.hasGeometry || inst.worldBounds.conservative || !IsFiniteEmitterBounds(inst.worldBounds)) {
         info.conservative = true;
         ++domainCtx.outputsConservativeDrawn;
         return info;
@@ -292,7 +355,7 @@ void ComputeMatrixAxisScales(const Mat3& m, float& outScaleX, float& outScaleY) 
     float sMaxY = 0.0f;
     for (uint32_t i = 0u; i < 4u; ++i) {
         const Vec2 p = info.canvasToScreen.ApplyPoint(gfxXform.ApplyPoint(rawCorners[i]));
-        if (!IsFiniteF32(p.x) || !IsFiniteF32(p.y)) {
+        if (!IsFiniteVec2(p)) {
             info.conservative = true;
             ++domainCtx.outputsConservativeDrawn;
             return info;
@@ -315,14 +378,78 @@ void ComputeMatrixAxisScales(const Mat3& m, float& outScaleX, float& outScaleY) 
     return info;
 }
 
+template <typename TrailPointT>
+[[nodiscard]] Vec2 ResolveRibbonTangent(Span<const TrailPointT> pts, size_t index, bool& hasPrevDir,
+                                        Vec2& prevDir) noexcept {
+    const size_t n = pts.Size();
+    const Vec2 pCurr = pts[index].position;
+    Vec2 dir(1.0f, 0.0f);
+
+    // 1. Primary tangent: central difference for interior vertices, one-sided at endpoints.
+    if (index == 0u && n > 1u) {
+        if ((pts[1u].position - pCurr).TryNormalize(dir)) {
+            prevDir = dir;
+            hasPrevDir = true;
+            return dir;
+        }
+    } else if (index + 1u == n && index > 0u) {
+        if ((pCurr - pts[index - 1u].position).TryNormalize(dir)) {
+            prevDir = dir;
+            hasPrevDir = true;
+            return dir;
+        }
+    } else if (index > 0u && index + 1u < n) {
+        if ((pts[index + 1u].position - pts[index - 1u].position).TryNormalize(dir)) {
+            prevDir = dir;
+            hasPrevDir = true;
+            return dir;
+        }
+    }
+
+    // 2. Hairpin / collinear reversal / coincident neighbor fallback:
+    //    preserve incoming segment tangent first, then outgoing segment, then last valid tangent.
+    if (index > 0u && (pCurr - pts[index - 1u].position).TryNormalize(dir)) {
+        prevDir = dir;
+        hasPrevDir = true;
+        return dir;
+    }
+    if (index + 1u < n && (pts[index + 1u].position - pCurr).TryNormalize(dir)) {
+        prevDir = dir;
+        hasPrevDir = true;
+        return dir;
+    }
+    if (hasPrevDir) {
+        return prevDir;
+    }
+
+    // 3. Leading coincident points: scan forward for the first non-degenerate chord.
+    for (size_t j = index + 1u; j < n; ++j) {
+        if ((pts[j].position - pCurr).TryNormalize(dir)) {
+            prevDir = dir;
+            hasPrevDir = true;
+            return dir;
+        }
+    }
+
+    // 4. Fully coincident / zero-area ribbon fallback: canonical +X tangent -> (0, 1) normal.
+    return Vec2(1.0f, 0.0f);
+}
+
 } // namespace
 
 Result<void> CanvasQuadOutput2D::Initialize(AllocatorContext allocator, size_t initialCapacity) noexcept {
+    Reset();
     if (!allocator.IsValid()) {
         return Result<void>::Failure(MakeAdapterError(ErrorCode::InvalidArgument, "invalid allocator", 1u));
     }
+    if (initialCapacity > static_cast<size_t>(UINT32_MAX) ||
+        initialCapacity > SIZE_MAX / sizeof(render::Instance2D)) {
+        return Result<void>::Failure(
+            MakeAdapterError(ErrorCode::OutOfCapacity, "quad initial capacity overflow", 2u));
+    }
     m_scratchInstances = Array<render::Instance2D>(allocator);
     if (initialCapacity > 0u && !m_scratchInstances.Reserve(initialCapacity)) {
+        m_scratchInstances.Reset();
         return Result<void>::Failure(MakeAdapterError(ErrorCode::OutOfMemory, "quad scratch reserve failed", 2u));
     }
     m_initialized = true;
@@ -359,10 +486,32 @@ Result<void> CanvasQuadOutput2D::ExtractCPU(const ParticleBufferSoA& particles, 
     if (!IsValidBlendMode(liveCfg.blendMode)) {
         return Result<void>::Failure(MakeAdapterError(ErrorCode::InvalidArgument, "invalid blendMode in OutputConfig", 7u));
     }
+    if (!IsFiniteF32(liveCfg.zDepth)) {
+        return Result<void>::Failure(MakeAdapterError(ErrorCode::InvalidArgument, "non-finite zDepth in OutputConfig", 9u));
+    }
     ++domainCtx.outputsEvaluated;
     const ViewportProjectionInfo vpInfo = EvaluateViewportCulling(domainCtx, inst, liveCfg.canvasTarget);
     if (vpInfo.completelyCulled) {
         return Result<void>::Success();
+    }
+
+    const size_t count = static_cast<size_t>(particles.aliveCount);
+    if (count > SIZE_MAX / sizeof(render::Instance2D)) {
+        return Result<void>::Failure(
+            MakeAdapterError(ErrorCode::OutOfCapacity, "quad instance upload size overflow", 4u));
+    }
+
+    const bool hasSize = particles.HasAttr(Attr_Size);
+    const bool hasColor = particles.HasAttr(Attr_Color);
+    const bool hasRot = particles.HasAttr(Attr_Rotation);
+    const bool hasSubUv = particles.HasAttr(Attr_SubUV) && inst.subUvColumns > 0u && inst.subUvRows > 0u;
+    if (particles.positions.Size() < count || particles.positions.Data() == nullptr ||
+        (hasSize && (particles.sizes.Size() < count || particles.sizes.Data() == nullptr)) ||
+        (hasColor && (particles.colorsRGBA.Size() < count || particles.colorsRGBA.Data() == nullptr)) ||
+        (hasRot && (particles.rotations.Size() < count || particles.rotations.Data() == nullptr)) ||
+        (hasSubUv && (particles.subUvFrames.Size() < count || particles.subUvFrames.Data() == nullptr))) {
+        return Result<void>::Failure(
+            MakeAdapterError(ErrorCode::InvalidState, "corrupted particle SoA column length", 14u));
     }
 
     const Result<void> act = ActivateTargetCanvas(domainCtx, liveCfg.canvasTarget);
@@ -370,7 +519,6 @@ Result<void> CanvasQuadOutput2D::ExtractCPU(const ParticleBufferSoA& particles, 
         return act;
     }
 
-    const size_t count = static_cast<size_t>(particles.aliveCount);
     m_scratchInstances.Clear();
     if (count > m_scratchInstances.Capacity()) {
         if (!m_scratchInstances.Reserve(count)) {
@@ -379,10 +527,12 @@ Result<void> CanvasQuadOutput2D::ExtractCPU(const ParticleBufferSoA& particles, 
         }
     }
 
-    const bool hasSize = particles.HasAttr(Attr_Size);
-    const bool hasColor = particles.HasAttr(Attr_Color);
-    const bool hasRot = particles.HasAttr(Attr_Rotation);
-    const bool hasSubUv = particles.HasAttr(Attr_SubUV) && inst.subUvColumns > 0u && inst.subUvRows > 0u;
+    if (inst.localSpace && !HasFiniteLocalTransform(inst)) {
+        AddU64Saturated(domainCtx.particlesTraversed, static_cast<uint64_t>(count));
+        AddU32Saturated(domainCtx.degenerateQuadsSkipped, static_cast<uint32_t>(count));
+        return Result<void>::Success();
+    }
+
     const float invCols = hasSubUv ? (1.0f / static_cast<float>(inst.subUvColumns)) : 1.0f;
     const float invRows = hasSubUv ? (1.0f / static_cast<float>(inst.subUvRows)) : 1.0f;
 
@@ -400,20 +550,53 @@ Result<void> CanvasQuadOutput2D::ExtractCPU(const ParticleBufferSoA& particles, 
     double batchCoveragePx2 = 0.0;
     const double areaScale =
         static_cast<double>(vpInfo.screenScaleX) * static_cast<double>(vpInfo.screenScaleY);
+    uint32_t skippedDegenerate = 0u;
 
     for (size_t i = 0u; i < count; ++i) {
-        render::Instance2D quad{};
+        if (!IsFiniteF32(positions[i].x) || !IsFiniteF32(positions[i].y) || !IsFiniteF32(positions[i].z)) {
+            ++skippedDegenerate;
+            continue;
+        }
+
         Vec2 pos2(positions[i].x, positions[i].y);
         if (inst.localSpace) {
             pos2 = TransformLocal2D(pos2, inst);
         }
+        if (!IsFiniteVec2(pos2)) {
+            ++skippedDegenerate;
+            continue;
+        }
+
+        const Vec2 sz = hasSize ? sizes[i] : Vec2(1.0f, 1.0f);
+        if (!IsFiniteVec2(sz)) {
+            ++skippedDegenerate;
+            continue;
+        }
+        const float sx = inst.localSpace ? (sz.x * inst.worldScale.x) : sz.x;
+        const float sy = inst.localSpace ? (sz.y * inst.worldScale.y) : sz.y;
+        if (!IsFiniteF32(sx) || !IsFiniteF32(sy) || !(fabsf(sx) > 0.0f) || !(fabsf(sy) > 0.0f)) {
+            ++skippedDegenerate;
+            continue;
+        }
+
+        const float rawRot = (hasRot ? rotations[i] : 0.0f) + (inst.localSpace ? inst.worldRotation : 0.0f);
+        if (!IsFiniteF32(rawRot)) {
+            ++skippedDegenerate;
+            continue;
+        }
+
+        const float rawZ = liveCfg.zDepth + positions[i].z;
+        if (!IsFiniteF32(rawZ)) {
+            ++skippedDegenerate;
+            continue;
+        }
+
+        render::Instance2D quad{};
         quad.x = pos2.x;
         quad.y = pos2.y;
-        const Vec2 sz = hasSize ? sizes[i] : Vec2(1.0f, 1.0f);
-        quad.sx = inst.localSpace ? (sz.x * inst.worldScale.x) : sz.x;
-        quad.sy = inst.localSpace ? (sz.y * inst.worldScale.y) : sz.y;
-        quad.rotation = (hasRot ? rotations[i] : 0.0f) + (inst.localSpace ? inst.worldRotation : 0.0f);
-        const float rawZ = liveCfg.zDepth + positions[i].z;
+        quad.sx = sx;
+        quad.sy = sy;
+        quad.rotation = rawRot;
         quad.zDepth = clampDepth ? ClampUnitDepth(rawZ) : rawZ;
         quad.colorRGBA = EncodeColorForBlendMode(hasColor ? colors[i] : 0xFFFFFFFFu, liveCfg.blendMode);
         quad.packedFlags = packedFlags;
@@ -422,20 +605,29 @@ Result<void> CanvasQuadOutput2D::ExtractCPU(const ParticleBufferSoA& particles, 
             const uint32_t frame = static_cast<uint32_t>(frames[i]);
             const uint32_t col = frame % inst.subUvColumns;
             const uint32_t row = (frame / inst.subUvColumns) % inst.subUvRows;
-            quad.u0 = static_cast<float>(col) * invCols;
-            quad.v0 = static_cast<float>(row) * invRows;
-            quad.u1 = static_cast<float>(col + 1u) * invCols;
-            quad.v1 = static_cast<float>(row + 1u) * invRows;
+            quad.u0 = ClampUnitDepth(static_cast<float>(col) * invCols);
+            quad.v0 = ClampUnitDepth(static_cast<float>(row) * invRows);
+            quad.u1 = ClampUnitDepth(static_cast<float>(col + 1u) * invCols);
+            quad.v1 = ClampUnitDepth(static_cast<float>(row + 1u) * invRows);
         } else {
             quad.u0 = 0.0f;
             quad.v0 = 0.0f;
             quad.u1 = 1.0f;
             quad.v1 = 1.0f;
         }
-        batchCoveragePx2 += static_cast<double>(fabsf(quad.sx)) * static_cast<double>(fabsf(quad.sy)) * areaScale;
-        (void)m_scratchInstances.TryPushBack(quad);
+
+        if (!m_scratchInstances.TryPushBack(quad)) {
+            return Result<void>::Failure(MakeAdapterError(ErrorCode::OutOfCapacity, "quad scratch push failed", 4u));
+        }
+        const double quadArea = static_cast<double>(fabsf(quad.sx)) * static_cast<double>(fabsf(quad.sy)) * areaScale;
+        AddFiniteCoverage(batchCoveragePx2, quadArea);
     }
-    domainCtx.particlesTraversed += static_cast<uint64_t>(count);
+    AddU64Saturated(domainCtx.particlesTraversed, static_cast<uint64_t>(count));
+    AddU32Saturated(domainCtx.degenerateQuadsSkipped, skippedDegenerate);
+
+    if (m_scratchInstances.IsEmpty()) {
+        return Result<void>::Success();
+    }
 
     render::DrawSubmitOptions opts{};
     opts.pipeline = liveCfg.pipeline.IsValid() ? liveCfg.pipeline
@@ -457,10 +649,12 @@ Result<void> CanvasQuadOutput2D::ExtractCPU(const ParticleBufferSoA& particles, 
         return drawRes;
     }
 
-    ++domainCtx.quadBatchesSubmitted;
-    domainCtx.quadInstancesSubmitted += static_cast<uint32_t>(count);
-    domainCtx.quadUploadBytes += static_cast<uint64_t>(count) * static_cast<uint64_t>(sizeof(render::Instance2D));
-    domainCtx.estimatedQuadCoveragePx2 += batchCoveragePx2;
+    const uint32_t emittedCount = static_cast<uint32_t>(m_scratchInstances.Size());
+    AddU32Saturated(domainCtx.quadBatchesSubmitted, 1u);
+    AddU32Saturated(domainCtx.quadInstancesSubmitted, emittedCount);
+    AddU64Saturated(domainCtx.quadUploadBytes,
+                    static_cast<uint64_t>(emittedCount) * static_cast<uint64_t>(sizeof(render::Instance2D)));
+    AddFiniteCoverage(domainCtx.estimatedQuadCoveragePx2, batchCoveragePx2);
     return Result<void>::Success();
 }
 
@@ -474,15 +668,23 @@ Result<void> CanvasQuadOutput2D::RecordGPU(rhi::BufferHandle gpuParticleBuf, rhi
 }
 
 Result<void> CanvasTrailOutput2D::Initialize(AllocatorContext allocator, size_t initialPointCapacity) noexcept {
+    Reset();
     if (!allocator.IsValid()) {
         return Result<void>::Failure(MakeAdapterError(ErrorCode::InvalidArgument, "invalid allocator", 1u));
     }
+    if (initialPointCapacity > kMaxTrailPointsU16) {
+        return Result<void>::Failure(
+            MakeAdapterError(ErrorCode::OutOfCapacity, "trail initial point capacity exceeds uint16 index range", 2u));
+    }
+    m_scratchPoints = Array<SanitizedTrailPoint>(allocator);
     m_scratchVertices = Array<render::Vertex2D>(allocator);
     m_scratchIndices = Array<uint16_t>(allocator);
     if (initialPointCapacity >= 2u) {
         const size_t vertCap = initialPointCapacity * 2u;
         const size_t idxCap = (initialPointCapacity - 1u) * 6u;
-        if (!m_scratchVertices.Reserve(vertCap) || !m_scratchIndices.Reserve(idxCap)) {
+        if (!m_scratchPoints.Reserve(initialPointCapacity) || !m_scratchVertices.Reserve(vertCap) ||
+            !m_scratchIndices.Reserve(idxCap)) {
+            Reset();
             return Result<void>::Failure(
                 MakeAdapterError(ErrorCode::OutOfMemory, "trail scratch reserve failed", 2u));
         }
@@ -523,10 +725,21 @@ Result<void> CanvasTrailOutput2D::ExtractCPU(const ParticleBufferSoA& particles,
     if (!IsValidBlendMode(liveCfg.blendMode)) {
         return Result<void>::Failure(MakeAdapterError(ErrorCode::InvalidArgument, "invalid blendMode in OutputConfig", 8u));
     }
+    if (!IsFiniteF32(liveCfg.zDepth)) {
+        return Result<void>::Failure(MakeAdapterError(ErrorCode::InvalidArgument, "non-finite zDepth in OutputConfig", 9u));
+    }
     ++domainCtx.outputsEvaluated;
     const ViewportProjectionInfo vpInfo = EvaluateViewportCulling(domainCtx, inst, liveCfg.canvasTarget);
     if (vpInfo.completelyCulled) {
         return Result<void>::Success();
+    }
+
+    const Span<const RibbonTrailPoint> pts = inst.ribbonTrail->points.AsSpan();
+    const size_t rawCount = pts.Size();
+    // Guard uint16_t index range BEFORE multiplying to prevent size_t arithmetic overflow.
+    if (rawCount > kMaxTrailPointsU16) {
+        return Result<void>::Failure(
+            MakeAdapterError(ErrorCode::OutOfCapacity, "ribbon vertex count exceeds uint16 index range", 4u));
     }
 
     const Result<void> act = ActivateTargetCanvas(domainCtx, liveCfg.canvasTarget);
@@ -534,17 +747,54 @@ Result<void> CanvasTrailOutput2D::ExtractCPU(const ParticleBufferSoA& particles,
         return act;
     }
 
-    const Span<const RibbonTrailPoint> pts = inst.ribbonTrail->points.AsSpan();
-    const size_t n = pts.Size();
-    const size_t vertCount = n * 2u;
-    const size_t idxCount = (n - 1u) * 6u;
-    if (vertCount > 65535u) {
-        return Result<void>::Failure(
-            MakeAdapterError(ErrorCode::OutOfCapacity, "ribbon vertex count exceeds uint16 index range", 4u));
-    }
-
+    m_scratchPoints.Clear();
     m_scratchVertices.Clear();
     m_scratchIndices.Clear();
+    if (rawCount > m_scratchPoints.Capacity() && !m_scratchPoints.Reserve(rawCount)) {
+        return Result<void>::Failure(MakeAdapterError(ErrorCode::OutOfMemory, "trail point scratch growth failed", 5u));
+    }
+
+    if (inst.localSpace && !HasFiniteLocalTransform(inst)) {
+        AddU64Saturated(domainCtx.trailPointsTraversed, static_cast<uint64_t>(rawCount));
+        AddU32Saturated(domainCtx.degenerateTrailPointsSkipped, static_cast<uint32_t>(rawCount));
+        return Result<void>::Success();
+    }
+
+    uint32_t skippedPts = 0u;
+    for (size_t i = 0u; i < rawCount; ++i) {
+        if (!IsFiniteF32(pts[i].position.x) || !IsFiniteF32(pts[i].position.y) || !IsFiniteF32(pts[i].width)) {
+            ++skippedPts;
+            continue;
+        }
+        Vec2 pCurr(pts[i].position.x, pts[i].position.y);
+        if (inst.localSpace) {
+            pCurr = TransformLocal2D(pCurr, inst);
+        }
+        if (!IsFiniteVec2(pCurr)) {
+            ++skippedPts;
+            continue;
+        }
+        const float safeWidth = pts[i].width > 0.0f ? pts[i].width : 0.0f;
+        const SanitizedTrailPoint sp{pCurr, safeWidth, pts[i].colorRGBA};
+        if (!m_scratchPoints.TryPushBack(sp)) {
+            return Result<void>::Failure(MakeAdapterError(ErrorCode::OutOfCapacity, "trail point push failed", 5u));
+        }
+    }
+    AddU64Saturated(domainCtx.trailPointsTraversed, static_cast<uint64_t>(rawCount));
+    AddU32Saturated(domainCtx.degenerateTrailPointsSkipped, skippedPts);
+
+    const size_t n = m_scratchPoints.Size();
+    if (n < 2u) {
+        return Result<void>::Success();
+    }
+
+    const size_t vertCount = n * 2u;
+    const size_t idxCount = (n - 1u) * 6u;
+    if (vertCount > kMaxTrailVerticesU16 || vertCount > SIZE_MAX / sizeof(render::Vertex2D) ||
+        idxCount > SIZE_MAX / sizeof(uint16_t)) {
+        return Result<void>::Failure(
+            MakeAdapterError(ErrorCode::OutOfCapacity, "ribbon vertex/index count overflow", 4u));
+    }
     if (vertCount > m_scratchVertices.Capacity() && !m_scratchVertices.Reserve(vertCount)) {
         return Result<void>::Failure(MakeAdapterError(ErrorCode::OutOfMemory, "trail vertex growth failed", 5u));
     }
@@ -552,73 +802,70 @@ Result<void> CanvasTrailOutput2D::ExtractCPU(const ParticleBufferSoA& particles,
         return Result<void>::Failure(MakeAdapterError(ErrorCode::OutOfMemory, "trail index growth failed", 6u));
     }
 
+    const Span<const SanitizedTrailPoint> validPts = m_scratchPoints.AsSpan();
     const float invSegs = 1.0f / static_cast<float>(n - 1u);
     const double areaScale =
         static_cast<double>(vpInfo.screenScaleX) * static_cast<double>(vpInfo.screenScaleY);
     double trailCoveragePx2 = 0.0;
-    Vec2 prevWorld{};
-    float prevWidth = 0.0f;
+    bool hasPrevDir = false;
+    Vec2 prevDir(1.0f, 0.0f);
 
     for (size_t i = 0u; i < n; ++i) {
-        Vec2 pCurr(pts[i].position.x, pts[i].position.y);
-        Vec2 pPrev = i > 0u ? Vec2(pts[i - 1u].position.x, pts[i - 1u].position.y) : pCurr;
-        Vec2 pNext = (i + 1u) < n ? Vec2(pts[i + 1u].position.x, pts[i + 1u].position.y) : pCurr;
-        if (inst.localSpace) {
-            pCurr = TransformLocal2D(pCurr, inst);
-            pPrev = TransformLocal2D(pPrev, inst);
-            pNext = TransformLocal2D(pNext, inst);
-        }
+        const Vec2 pCurr = validPts[i].position;
+        const float currWidth = validPts[i].width;
 
         if (i > 0u) {
-            const float dx = pCurr.x - prevWorld.x;
-            const float dy = pCurr.y - prevWorld.y;
-            const double segLen = sqrt(static_cast<double>(dx) * static_cast<double>(dx) +
-                                       static_cast<double>(dy) * static_cast<double>(dy));
-            const double avgW = 0.5 * (static_cast<double>(fabsf(prevWidth)) + static_cast<double>(fabsf(pts[i].width)));
-            trailCoveragePx2 += segLen * avgW * areaScale;
+            const double dx = static_cast<double>(pCurr.x) - static_cast<double>(validPts[i - 1u].position.x);
+            const double dy = static_cast<double>(pCurr.y) - static_cast<double>(validPts[i - 1u].position.y);
+            const double segLen = sqrt(dx * dx + dy * dy);
+            const double avgW = 0.5 * (static_cast<double>(validPts[i - 1u].width) + static_cast<double>(currWidth));
+            AddFiniteCoverage(trailCoveragePx2, segLen * avgW * areaScale);
         }
-        prevWorld = pCurr;
-        prevWidth = pts[i].width;
 
-        Vec2 tangent = pNext - pPrev;
-        Vec2 dir(1.0f, 0.0f);
-        (void)tangent.TryNormalize(dir);
+        const Vec2 dir = ResolveRibbonTangent(validPts, i, hasPrevDir, prevDir);
         const Vec2 normal = dir.Perpendicular();
-        const float halfW = pts[i].width * 0.5f;
-        const float u = static_cast<float>(i) * invSegs;
+        const float halfW = currWidth * 0.5f;
+        const float u = ClampUnitDepth(static_cast<float>(i) * invSegs);
+        const uint32_t encodedColor = EncodeColorForBlendMode(validPts[i].colorRGBA, liveCfg.blendMode);
 
-        const uint32_t encodedColor = EncodeColorForBlendMode(pts[i].colorRGBA, liveCfg.blendMode);
+        Vec2 leftPos(pCurr.x + normal.x * halfW, pCurr.y + normal.y * halfW);
+        Vec2 rightPos(pCurr.x - normal.x * halfW, pCurr.y - normal.y * halfW);
+        if (!IsFiniteVec2(leftPos)) {
+            leftPos = pCurr;
+        }
+        if (!IsFiniteVec2(rightPos)) {
+            rightPos = pCurr;
+        }
 
         render::Vertex2D left{};
-        left.x = pCurr.x + normal.x * halfW;
-        left.y = pCurr.y + normal.y * halfW;
+        left.x = leftPos.x;
+        left.y = leftPos.y;
         left.colorRGBA = encodedColor;
         left.u = u;
         left.v = 0.0f;
 
         render::Vertex2D right{};
-        right.x = pCurr.x - normal.x * halfW;
-        right.y = pCurr.y - normal.y * halfW;
+        right.x = rightPos.x;
+        right.y = rightPos.y;
         right.colorRGBA = encodedColor;
         right.u = u;
         right.v = 1.0f;
 
-        (void)m_scratchVertices.TryPushBack(left);
-        (void)m_scratchVertices.TryPushBack(right);
+        if (!m_scratchVertices.TryPushBack(left) || !m_scratchVertices.TryPushBack(right)) {
+            return Result<void>::Failure(MakeAdapterError(ErrorCode::OutOfCapacity, "trail vertex push failed", 5u));
+        }
     }
-    domainCtx.trailPointsTraversed += static_cast<uint64_t>(n);
 
     for (size_t s = 0u; s + 1u < n; ++s) {
         const uint16_t v0 = static_cast<uint16_t>(s * 2u);
         const uint16_t v1 = static_cast<uint16_t>(s * 2u + 1u);
         const uint16_t v2 = static_cast<uint16_t>((s + 1u) * 2u);
         const uint16_t v3 = static_cast<uint16_t>((s + 1u) * 2u + 1u);
-        (void)m_scratchIndices.TryPushBack(v0);
-        (void)m_scratchIndices.TryPushBack(v1);
-        (void)m_scratchIndices.TryPushBack(v2);
-        (void)m_scratchIndices.TryPushBack(v2);
-        (void)m_scratchIndices.TryPushBack(v1);
-        (void)m_scratchIndices.TryPushBack(v3);
+        if (!m_scratchIndices.TryPushBack(v0) || !m_scratchIndices.TryPushBack(v1) ||
+            !m_scratchIndices.TryPushBack(v2) || !m_scratchIndices.TryPushBack(v2) ||
+            !m_scratchIndices.TryPushBack(v1) || !m_scratchIndices.TryPushBack(v3)) {
+            return Result<void>::Failure(MakeAdapterError(ErrorCode::OutOfCapacity, "trail index push failed", 6u));
+        }
     }
 
     const render::DrawGroupMode groupMode = ResolveDrawGroupMode(liveCfg);
@@ -629,8 +876,8 @@ Result<void> CanvasTrailOutput2D::ExtractCPU(const ParticleBufferSoA& particles,
     mesh.vertices = m_scratchVertices.AsSpan();
     mesh.indices16 = m_scratchIndices.AsSpan();
     mesh.indexFormat = rhi::IndexFormat::Uint16;
-    mesh.vertexCount = static_cast<uint32_t>(vertCount);
-    mesh.indexCount = static_cast<uint32_t>(idxCount);
+    mesh.vertexCount = static_cast<uint32_t>(m_scratchVertices.Size());
+    mesh.indexCount = static_cast<uint32_t>(m_scratchIndices.Size());
     mesh.texture = liveCfg.texture.IsValid() ? liveCfg.texture : domainCtx.fallbackTexture;
     mesh.sampler = liveCfg.sampler.IsValid() ? liveCfg.sampler : domainCtx.fallbackSampler;
     mesh.pipeline =
@@ -648,13 +895,14 @@ Result<void> CanvasTrailOutput2D::ExtractCPU(const ParticleBufferSoA& particles,
         return drawRes;
     }
 
-    ++domainCtx.trailMeshesSubmitted;
-    domainCtx.trailVerticesSubmitted += static_cast<uint32_t>(vertCount);
-    domainCtx.trailIndicesSubmitted += static_cast<uint32_t>(idxCount);
-    domainCtx.trailVertexUploadBytes +=
-        static_cast<uint64_t>(vertCount) * static_cast<uint64_t>(sizeof(render::Vertex2D));
-    domainCtx.trailIndexUploadBytes += static_cast<uint64_t>(idxCount) * static_cast<uint64_t>(sizeof(uint16_t));
-    domainCtx.estimatedTrailCoveragePx2 += trailCoveragePx2;
+    AddU32Saturated(domainCtx.trailMeshesSubmitted, 1u);
+    AddU32Saturated(domainCtx.trailVerticesSubmitted, mesh.vertexCount);
+    AddU32Saturated(domainCtx.trailIndicesSubmitted, mesh.indexCount);
+    AddU64Saturated(domainCtx.trailVertexUploadBytes,
+                    static_cast<uint64_t>(mesh.vertexCount) * static_cast<uint64_t>(sizeof(render::Vertex2D)));
+    AddU64Saturated(domainCtx.trailIndexUploadBytes,
+                    static_cast<uint64_t>(mesh.indexCount) * static_cast<uint64_t>(sizeof(uint16_t)));
+    AddFiniteCoverage(domainCtx.estimatedTrailCoveragePx2, trailCoveragePx2);
     return Result<void>::Success();
 }
 
