@@ -3361,6 +3361,31 @@ FramePathTelemetry QueryRuntimeFramePathTelemetry(const Runtime2DApp& app) noexc
     return r != nullptr ? r->LastFramePathTelemetry() : FramePathTelemetry{};
 }
 
+Result<void> SetRuntimeWorldYSortRange(Runtime2DApp& app, float minY, float maxY, bool invertY) noexcept {
+    OffscreenCoordinator* coord = FindCoordinatorByRenderer(app.Renderer());
+    if (coord == nullptr || coord->impl == nullptr || !app.IsInitialized()) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 134u));
+    }
+    return coord->impl->renderer.SetWorldYSortRange(minY, maxY, invertY);
+}
+
+void ClearRuntimeWorldYSortRange(Runtime2DApp& app) noexcept {
+    OffscreenCoordinator* coord = FindCoordinatorByRenderer(app.Renderer());
+    if (coord != nullptr && coord->impl != nullptr) {
+        coord->impl->renderer.ClearWorldYSortRange();
+    }
+}
+
+bool IsRuntimeWorldYSortEnabled(const Runtime2DApp& app) noexcept {
+    const Renderer2D* r = app.Renderer();
+    return r != nullptr && r->IsWorldYSortEnabled();
+}
+
+render::BatchBreakStats QueryRuntimeLastBatchBreakStats(const Runtime2DApp& app) noexcept {
+    const Renderer2D* r = app.Renderer();
+    return r != nullptr ? r->QueryLastBatchBreakStats() : render::BatchBreakStats{};
+}
+
 Result<void> SetRuntimeOffscreenTargetCamera(Runtime2DApp& app, uint32_t targetSlot,
                                              const OffscreenCameraConfig& camera) noexcept {
     OffscreenCoordinator* coord = FindCoordinatorByRenderer(app.Renderer());

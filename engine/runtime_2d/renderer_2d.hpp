@@ -222,6 +222,15 @@ public:
     [[nodiscard]] Result<void> ReadbackFullFrameCaptureRGBA8(Span<uint8_t> outRgba) noexcept;
     [[nodiscard]] FramePathTelemetry LastFramePathTelemetry() const noexcept;
 
+    // Wave 11 (C10): Optional deterministic world QuantizedYSort & live BatchBreakStats.
+    // When unset (default), RenderFrame uses Batcher2D::Compile with exact default painter order.
+    // Rejects non-finite bounds or minY >= maxY fail-closed without mutating active state.
+    [[nodiscard]] Result<void> SetWorldYSortRange(float minY, float maxY, bool invertY = false) noexcept;
+    void ClearWorldYSortRange() noexcept;
+    [[nodiscard]] bool IsWorldYSortEnabled() const noexcept;
+    [[nodiscard]] render::YSortRange2D WorldYSortRange() const noexcept;
+    [[nodiscard]] render::BatchBreakStats QueryLastBatchBreakStats() const noexcept;
+
     // TD-030: Dynamic offscreen render target execution (0 WaitIdle, clamped viewport, real RHI pass).
     // Record and freeze data for whole-frame validation. Only the beforeUpload callback
     // may submit a prepared target. Discard releases all unsubmitted candidates.
@@ -457,6 +466,13 @@ void SetRuntimePassMergingEnabled(Runtime2DApp& app, bool enabled) noexcept;
 [[nodiscard]] Result<void> ReadbackRuntimeWorldCaptureRGBA8(Runtime2DApp& app, Span<uint8_t> outRgba) noexcept;
 [[nodiscard]] Result<void> ReadbackRuntimeFullFrameCaptureRGBA8(Runtime2DApp& app, Span<uint8_t> outRgba) noexcept;
 [[nodiscard]] FramePathTelemetry QueryRuntimeFramePathTelemetry(const Runtime2DApp& app) noexcept;
+
+// Wave 11 (C10): Formal Runtime2D world QuantizedYSort & live BatchBreakStats facades.
+[[nodiscard]] Result<void> SetRuntimeWorldYSortRange(Runtime2DApp& app, float minY, float maxY,
+                                                     bool invertY = false) noexcept;
+void ClearRuntimeWorldYSortRange(Runtime2DApp& app) noexcept;
+[[nodiscard]] bool IsRuntimeWorldYSortEnabled(const Runtime2DApp& app) noexcept;
+[[nodiscard]] render::BatchBreakStats QueryRuntimeLastBatchBreakStats(const Runtime2DApp& app) noexcept;
 
 // TD-030 formal Runtime2D dynamic camera-driven offscreen RT & hit-test/recovery facade.
 [[nodiscard]] Result<void> SetRuntimeOffscreenTargetCamera(Runtime2DApp& app, uint32_t targetSlot,

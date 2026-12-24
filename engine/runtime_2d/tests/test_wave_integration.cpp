@@ -1826,6 +1826,191 @@ bool VerifyWave10LiveAssetResidencyReloadAndHostTrim(Runtime2DApp& app, Allocato
     return true;
 }
 
+bool VerifyWave11Renderer2DYSortAndBatchBreakStats(AllocatorContext alloc) noexcept {
+    rhi::DeviceDesc ddesc{};
+    ddesc.backend = rhi::BackendType::Null;
+    ddesc.uploadRingBytes = 2u * 1024u * 1024u;
+    auto devRes = rhi::NullDevice::Create(alloc, ddesc);
+    OK(devRes);
+    auto& dev = *devRes.Value();
+
+    Renderer2D renderer;
+    // Uninitialized renderer fails closed and reports empty stats.
+    CHECK(!renderer.IsWorldYSortEnabled());
+    CHECK(renderer.SetWorldYSortRange(0.0f, 100.0f, false).Code() == ErrorCode::InvalidState);
+    CHECK(renderer.QueryLastBatchBreakStats().totalBatches == 0u);
+
+    Renderer2DConfig rcfg{};
+    rcfg.allocator = alloc;
+    rcfg.device = &dev;
+    rcfg.width = 640u;
+    rcfg.height = 384u;
+    rcfg.maxTextureSlots = 4u;
+    rcfg.createOffscreenTarget = true;
+    OK(renderer.Initialize(rcfg));
+
+    // Fail-closed validation on invalid Y-sort bounds (NaN / Inf / minY >= maxY).
+    CHECK(renderer.SetWorldYSortRange(NAN, 100.0f, false).Code() == ErrorCode::InvalidArgument);
+    CHECK(renderer.SetWorldYSortRange(100.0f, 100.0f, false).Code() == ErrorCode::InvalidArgument);
+    CHECK(renderer.SetWorldYSortRange(200.0f, 100.0f, false).Code() == ErrorCode::InvalidArgument);
+    CHECK(!renderer.IsWorldYSortEnabled());
+
+    render::Graphics2D gfx;
+    render::Batcher2D batcher;
+    OK(gfx.Initialize(alloc, 64u, 256u, 512u));
+    OK(batcher.Initialize(alloc, 64u, 256u, 512u));
+
+    auto buildYSortScene = [&]() noexcept -> bool {
+        gfx.BeginFrame();
+        renderer.ConfigureGraphics(gfx);
+        // WorldCanvas (canvasId=1, canvasOrder=0): 4 sprites at bottom-Y {300, 100, 200, 100}
+        gfx.SetActiveCanvas(1u, render::kWorldCanvasDefaultOrder, 0u, 1u);
+        render::DrawSubmitOptions wOpts{};
+        wOpts.pipeline = renderer.QuadAlphaPipeline();
+        wOpts.sampler = renderer.NearestSampler();
+        wOpts.blendMode = static_cast<uint8_t>(render::BlendMode2D::Alpha);
+        wOpts.sortingLayer = 0;
+        wOpts.zIndex = 0;
+        const Rect2 uv(Vec2(0.0f, 0.0f), Vec2(1.0f, 1.0f));
+        const float bottomYs[4] = {300.0f, 100.0f, 200.0f, 100.0f};
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            wOpts.explicitStableOrder = 10u + i;
+            wOpts.entityStableId = 1000u + i;
+            // Height = 20 => dst.y = bottomY - 20 so bottom edge sortY == bottomYs[i]
+            const Rect2 dst(Vec2(40.0f + static_cast<float>(i) * 32.0f, bottomYs[i] - 20.0f), Vec2(20.0f, 20.0f));
+            if (gfx.DrawImage(renderer.SpriteAtlasTexture(), uv, dst, 0.0f, 0.0f, 0xFFFFFFFFu, wOpts).IsErr()) {
+                return false;
+            }
+        }
+        // ScreenCanvas UI (canvasId=2, canvasOrder=100): 2 items with reversed Y to prove UI keeps paint order
+        gfx.SetActiveCanvas(2u, render::kScreenCanvasDefaultOrder, 1u, 1u);
+        render::DrawSubmitOptions uiOpts = wOpts;
+        uiOpts.explicitStableOrder = 50u;
+        if (gfx.DrawImage(renderer.WhiteTexture(), uv, Rect2(Vec2(10.0f, 320.0f), Vec2(40.0f, 20.0f)), 0.0f, 0.0f,
+                          0xFFFFFFFFu, uiOpts)
+                .IsErr()) {
+            return false;
+        }
+        uiOpts.explicitStableOrder = 51u;
+        if (gfx.DrawImage(renderer.WhiteTexture(), uv, Rect2(Vec2(10.0f, 20.0f), Vec2(40.0f, 20.0f)), 0.0f, 0.0f,
+                          0xFFFFFFFFu, uiOpts)
+                .IsErr()) {
+            return false;
+        }
+        return true;
+    };
+
+    // 1. Default (unset) preserves exact painter submission order [0, 1, 2, 3, 4, 5].
+    CHECK(buildYSortScene());
+    RenderFrameStats defaultStats{};
+    OK(renderer.RenderFrame(gfx, batcher, Renderer2D::kMainClearColor, &defaultStats));
+    dev.CompleteAllSubmissions();
+    CHECK(batcher.SortedIndices().Size() == 6u);
+    CHECK(batcher.SortedIndices()[0] == 0u && batcher.SortedIndices()[1] == 1u && batcher.SortedIndices()[2] == 2u &&
+          batcher.SortedIndices()[3] == 3u && batcher.SortedIndices()[4] == 4u && batcher.SortedIndices()[5] == 5u);
+
+    // 2. Enable deterministic QuantizedYSort [0, 1000] ascending -> [1, 3, 2, 0, 4, 5].
+    OK(renderer.SetWorldYSortRange(0.0f, 1000.0f, false));
+    CHECK(renderer.IsWorldYSortEnabled());
+    CHECK(renderer.WorldYSortRange().minY == 0.0f && renderer.WorldYSortRange().maxY == 1000.0f &&
+          !renderer.WorldYSortRange().invertY);
+    // Subsequent invalid call fails closed without disturbing active Y-sort range.
+    CHECK(renderer.SetWorldYSortRange(500.0f, 100.0f, true).Code() == ErrorCode::InvalidArgument);
+    CHECK(renderer.IsWorldYSortEnabled() && renderer.WorldYSortRange().minY == 0.0f &&
+          renderer.WorldYSortRange().maxY == 1000.0f && !renderer.WorldYSortRange().invertY);
+
+    OK(renderer.RenderFrame(gfx, batcher, Renderer2D::kMainClearColor));
+    dev.CompleteAllSubmissions();
+    CHECK(batcher.SortedIndices().Size() == 6u);
+    CHECK(batcher.SortedIndices()[0] == 1u && batcher.SortedIndices()[1] == 3u && batcher.SortedIndices()[2] == 2u &&
+          batcher.SortedIndices()[3] == 0u && batcher.SortedIndices()[4] == 4u && batcher.SortedIndices()[5] == 5u);
+
+    // 3. Inverted QuantizedYSort [0, 1000] invertY=true -> [0, 2, 1, 3, 4, 5] (equal-Y tie-break stays 1 before 3).
+    OK(renderer.SetWorldYSortRange(0.0f, 1000.0f, true));
+    CHECK(renderer.IsWorldYSortEnabled() && renderer.WorldYSortRange().invertY);
+    OK(renderer.RenderFrame(gfx, batcher, Renderer2D::kMainClearColor));
+    dev.CompleteAllSubmissions();
+    CHECK(batcher.SortedIndices().Size() == 6u);
+    CHECK(batcher.SortedIndices()[0] == 0u && batcher.SortedIndices()[1] == 2u && batcher.SortedIndices()[2] == 1u &&
+          batcher.SortedIndices()[3] == 3u && batcher.SortedIndices()[4] == 4u && batcher.SortedIndices()[5] == 5u);
+
+    // 4. ClearWorldYSortRange restores exact default order & orderHash.
+    renderer.ClearWorldYSortRange();
+    CHECK(!renderer.IsWorldYSortEnabled());
+    RenderFrameStats restoredStats{};
+    OK(renderer.RenderFrame(gfx, batcher, Renderer2D::kMainClearColor, &restoredStats));
+    dev.CompleteAllSubmissions();
+    CHECK(batcher.SortedIndices().Size() == 6u);
+    CHECK(batcher.SortedIndices()[0] == 0u && batcher.SortedIndices()[1] == 1u && batcher.SortedIndices()[2] == 2u &&
+          batcher.SortedIndices()[3] == 3u && batcher.SortedIndices()[4] == 4u && batcher.SortedIndices()[5] == 5u);
+    CHECK(restoredStats.orderHash == defaultStats.orderHash);
+
+    // 5. Live QueryLastBatchBreakStats across texture-slot overflow, pipeline, blend, scissor clip & merged draws.
+    const uint8_t extraPx[4u * 4u * 4u] = {255u};
+    OK(renderer.RegisterProjectTextureRGBA8(9911u, 4u, 4u, Span<const uint8_t>(extraPx, sizeof(extraPx))));
+    const rhi::TextureHandle extraTex = renderer.ResolveProjectTexture(9911u);
+    CHECK(extraTex.IsValid());
+
+    gfx.BeginFrame();
+    renderer.ConfigureGraphics(gfx);
+    gfx.SetActiveCanvas(1u, render::kWorldCanvasDefaultOrder, 0u, 1u);
+    const Rect2 uv(Vec2(0.0f, 0.0f), Vec2(1.0f, 1.0f));
+    const Rect2 qRect(Vec2(10.0f, 10.0f), Vec2(24.0f, 24.0f));
+
+    render::DrawSubmitOptions opts{};
+    opts.pipeline = renderer.QuadAlphaPipeline();
+    opts.sampler = renderer.NearestSampler();
+    opts.blendMode = static_cast<uint8_t>(render::BlendMode2D::Alpha);
+    opts.sortingLayer = 0;
+    opts.zIndex = 0;
+
+    // 5 draws with same pipeline/blend/clip filling 4 texture slots (2 with whiteTex + 3 distinct) -> 1 batch, 4 merged.
+    const rhi::TextureHandle batch0Texs[5] = {
+        renderer.WhiteTexture(), renderer.WhiteTexture(), renderer.SpriteAtlasTexture(),
+        renderer.ParticleTexture(), renderer.TrailTexture(),
+    };
+    for (uint32_t i = 0u; i < 5u; ++i) {
+        opts.explicitStableOrder = 1u + i;
+        OK(gfx.DrawImage(batch0Texs[i], uv, qRect, 0.0f, 0.0f, 0xFFFFFFFFu, opts));
+    }
+    // Draw 6: 5th unique texture exceeds maxTextureSlots=4 -> breaksByTexture == 1.
+    opts.explicitStableOrder = 6u;
+    OK(gfx.DrawImage(extraTex, uv, qRect, 0.0f, 0.0f, 0xFFFFFFFFu, opts));
+
+    // Draw 7: pipeline change (same blendMode=Alpha) -> breaksByPipeline == 1.
+    opts.pipeline = renderer.QuadAdditivePipeline();
+    opts.explicitStableOrder = 7u;
+    OK(gfx.DrawImage(extraTex, uv, qRect, 0.0f, 0.0f, 0xFFFFFFFFu, opts));
+
+    // Draw 8: blend mode change (same pipeline=QuadAdditivePipeline) -> breaksByBlend == 1.
+    opts.blendMode = static_cast<uint8_t>(render::BlendMode2D::Additive);
+    opts.explicitStableOrder = 8u;
+    OK(gfx.DrawImage(extraTex, uv, qRect, 0.0f, 0.0f, 0xFFFFFFFFu, opts));
+
+    // Draw 9: scissor clip change -> breaksByScissorClip == 1.
+    OK(gfx.PushClipRect(rhi::Rect2D{8, 8, 128u, 128u}));
+    opts.explicitStableOrder = 9u;
+    OK(gfx.DrawImage(extraTex, uv, qRect, 0.0f, 0.0f, 0xFFFFFFFFu, opts));
+    OK(gfx.PopClipRect());
+
+    OK(renderer.RenderFrame(gfx, batcher, Renderer2D::kMainClearColor));
+    dev.CompleteAllSubmissions();
+
+    const render::BatchBreakStats bs = renderer.QueryLastBatchBreakStats();
+    CHECK(bs.totalBatches == 5u);
+    CHECK(bs.breaksByTexture == 1u);
+    CHECK(bs.breaksByPipeline == 1u);
+    CHECK(bs.breaksByBlend == 1u);
+    CHECK(bs.breaksByScissorClip == 1u);
+    CHECK(bs.mergedDrawCalls == 4u);
+    CHECK(bs.totalBatches + bs.mergedDrawCalls == 9u);
+
+    renderer.Shutdown();
+    CHECK(dev.WaitIdle().IsOk() && dev.Stats().liveResources == 0u);
+    devRes.Value().Reset();
+    return true;
+}
+
 bool RunWave8FullStackIntegration(HeapAllocator& heap) noexcept {
     AllocatorContext alloc = heap.Context();
 
@@ -2195,7 +2380,7 @@ bool RunWave8FullStackIntegration(HeapAllocator& heap) noexcept {
     OK(app.ExecuteStepBoundaryReload(reloadOps));
 
     const diag::SubsystemTelemetrySnapshot snap = collector.CaptureSnapshot();
-    CHECK(snap.HasJobs() && snap.HasUi() && snap.HasVfx() && snap.HasScripting());
+    CHECK(snap.HasJobs() && snap.HasUi() && snap.HasVfx() && snap.HasScripting() && snap.HasMemoryResidency());
     CHECK(snap.jobs.activeWorkers == app.WorkerThreadCount());
     CHECK(snap.jobs.waves > 0u && snap.jobs.claimed > 0u);
     CHECK(StringView(snap.ui.activeThemeId) == StringView("high_contrast"));
@@ -2204,6 +2389,20 @@ bool RunWave8FullStackIntegration(HeapAllocator& heap) noexcept {
     CHECK(snap.vfx.activeInstances >= 1u && snap.vfx.activeCpuGroups >= 2u);
     CHECK(snap.scripting.reloadGeneration == 1u && snap.scripting.structuredErrorCount == 1u &&
           snap.scripting.activeAliasCount == 2u);
+    CHECK(snap.memoryResidency.totalActiveBytes > 0u);
+    CHECK(snap.memoryResidency.globalPeakBytes >= snap.memoryResidency.totalActiveBytes);
+    CHECK(snap.memoryResidency.liveAllocCount > 0u);
+    {
+        uint64_t histSum = 0u;
+        uint32_t nonZeroBuckets = 0u;
+        for (size_t b = 0u; b < diag::MemoryResidencyTelemetry::kSizeHistogramBuckets; ++b) {
+            histSum += snap.memoryResidency.sizeHistogram[b];
+            if (snap.memoryResidency.sizeHistogram[b] > 0u) {
+                ++nonZeroBuckets;
+            }
+        }
+        CHECK(histSum == snap.memoryResidency.totalActiveBytes && nonZeroBuckets >= 2u);
+    }
 
     auto probeJsonRes =
         externalProbe.InspectSceneJson(probe::Request{extSession.sessionId, extSession.worldEpoch, ++probeReqId});
@@ -2213,6 +2412,8 @@ bool RunWave8FullStackIntegration(HeapAllocator& heap) noexcept {
     CHECK(Contains(probeJs, "\"uiTheme\":{"));
     CHECK(Contains(probeJs, "\"vfx\":{"));
     CHECK(Contains(probeJs, "\"scripting\":{"));
+    CHECK(Contains(probeJs, "\"memoryResidency\":{"));
+    CHECK(Contains(probeJs, "\"sizeHistogram\":["));
 
     char expectedWorkers[64]{};
     snprintf(expectedWorkers, sizeof(expectedWorkers), "\"activeWorkers\":%u",
@@ -2227,21 +2428,24 @@ bool RunWave8FullStackIntegration(HeapAllocator& heap) noexcept {
     CHECK(Contains(probeJs, "\"structuredErrorCount\":1"));
     CHECK(Contains(probeJs, "\"activeAliasCount\":2"));
 
-    // Built-in dev probe reflects the exact same live sections
+    // Built-in dev probe reflects the exact same live sections (including Wave 11 memoryResidency)
     auto devJsonRes = app.InspectDevSceneJson();
     OK(devJsonRes);
     CHECK(Contains(devJsonRes.Value().View(), "\"jobs\":{"));
     CHECK(Contains(devJsonRes.Value().View(), "\"uiTheme\":{"));
     CHECK(Contains(devJsonRes.Value().View(), "\"vfx\":{"));
     CHECK(Contains(devJsonRes.Value().View(), "\"scripting\":{"));
+    CHECK(Contains(devJsonRes.Value().View(), "\"memoryResidency\":{"));
+    CHECK(Contains(devJsonRes.Value().View(), "\"sizeHistogram\":["));
 
     // ------------------------------------------------------------------------
-    // 7b. Wave 9 + Wave 10 Full-Stack Capabilities in the Live Session:
+    // 7b. Wave 9 + Wave 10 + Wave 11 Full-Stack Capabilities in the Live Session:
     //     Scene spatial queries + SpawnPrefabBatch rollback, Camera2D trauma/
     //     bounds/pixel-snap, Tween composed sequence + cubic-bezier + yoyo,
     //     Input transactional rebind + input buffer + combo, Painter2D radial
-    //     cooldown + 9-slice + AA rounded rect, and live Asset residency tiers
-    //     + transactional hot-reload + HostMemoryTrimCoordinator + histogram!
+    //     cooldown + 9-slice + AA rounded rect, live Asset residency tiers +
+    //     transactional hot-reload + HostMemoryTrimCoordinator + histogram, and
+    //     Wave 11 QuantizedYSort + BatchBreakStats + live LocalProbe memoryResidency!
     // ------------------------------------------------------------------------
     CHECK(VerifyWave9SceneSpatialAndPrefabBatchRollback(alloc));
     CHECK(VerifyWave9Camera2DTraumaBoundsAndPixelSnap());
@@ -2249,6 +2453,59 @@ bool RunWave8FullStackIntegration(HeapAllocator& heap) noexcept {
     CHECK(VerifyWave9InputRebindBufferAndCombo(alloc));
     CHECK(VerifyWave9Painter2DProceduralShapesAndNineSlice(alloc));
     CHECK(VerifyWave10LiveAssetResidencyReloadAndHostTrim(app, alloc));
+    CHECK(VerifyWave11Renderer2DYSortAndBatchBreakStats(alloc));
+
+    // Wave 11 live Runtime2DApp Y-sort, BatchBreakStats & post-trim LocalProbe "memoryResidency" verification.
+    CHECK(!IsRuntimeWorldYSortEnabled(app));
+    OK(SetRuntimeWorldYSortRange(app, -512.0f, 2048.0f, false));
+    CHECK(IsRuntimeWorldYSortEnabled(app));
+    OK(app.RenderFrame());
+    dev.CompleteAllSubmissions();
+    const render::BatchBreakStats liveRtBreaks = QueryRuntimeLastBatchBreakStats(app);
+    CHECK(app.Renderer() != nullptr);
+    const render::BatchBreakStats directRtBreaks = app.Renderer()->QueryLastBatchBreakStats();
+    CHECK(liveRtBreaks.totalBatches == directRtBreaks.totalBatches && liveRtBreaks.totalBatches >= 1u);
+    CHECK(liveRtBreaks.mergedDrawCalls == directRtBreaks.mergedDrawCalls && liveRtBreaks.mergedDrawCalls >= 1u);
+    ClearRuntimeWorldYSortRange(app);
+    CHECK(!IsRuntimeWorldYSortEnabled(app));
+    OK(app.RenderFrame());
+    dev.CompleteAllSubmissions();
+
+    const diag::SubsystemTelemetrySnapshot snapAfterTrim = collector.CaptureSnapshot();
+    CHECK(snapAfterTrim.HasMemoryResidency());
+    CHECK(snapAfterTrim.memoryResidency.totalActiveBytes > 0u);
+    CHECK(snapAfterTrim.memoryResidency.globalPeakBytes >= snapAfterTrim.memoryResidency.totalActiveBytes);
+    CHECK(snapAfterTrim.memoryResidency.liveAllocCount > 0u);
+    CHECK(snapAfterTrim.memoryResidency.lastTrimReclaimedBytes > 0u);
+    CHECK(snapAfterTrim.memoryResidency.lastTrimSkippedPinnedPools >= 1u);
+    {
+        uint64_t histSumAfter = 0u;
+        for (size_t b = 0u; b < diag::MemoryResidencyTelemetry::kSizeHistogramBuckets; ++b) {
+            histSumAfter += snapAfterTrim.memoryResidency.sizeHistogram[b];
+        }
+        CHECK(histSumAfter == snapAfterTrim.memoryResidency.totalActiveBytes);
+    }
+
+    auto probeJsonAfterTrim =
+        externalProbe.InspectSceneJson(probe::Request{extSession.sessionId, extSession.worldEpoch, ++probeReqId});
+    OK(probeJsonAfterTrim);
+    const StringView probeJsTrim = probeJsonAfterTrim.Value().View();
+    CHECK(Contains(probeJsTrim, "\"memoryResidency\":{"));
+    CHECK(Contains(probeJsTrim, "\"sizeHistogram\":["));
+    char expectedReclaimed[64]{};
+    snprintf(expectedReclaimed, sizeof(expectedReclaimed), "\"lastTrimReclaimedBytes\":\"%" PRIu64 "\"",
+             snapAfterTrim.memoryResidency.lastTrimReclaimedBytes);
+    CHECK(Contains(probeJsTrim, expectedReclaimed));
+    char expectedSkipped[64]{};
+    snprintf(expectedSkipped, sizeof(expectedSkipped), "\"lastTrimSkippedPinnedPools\":%u",
+             static_cast<unsigned>(snapAfterTrim.memoryResidency.lastTrimSkippedPinnedPools));
+    CHECK(Contains(probeJsTrim, expectedSkipped));
+
+    auto devJsonAfterTrim = app.InspectDevSceneJson();
+    OK(devJsonAfterTrim);
+    CHECK(Contains(devJsonAfterTrim.Value().View(), "\"memoryResidency\":{"));
+    CHECK(Contains(devJsonAfterTrim.Value().View(), expectedReclaimed));
+    CHECK(Contains(devJsonAfterTrim.Value().View(), expectedSkipped));
 
     // ------------------------------------------------------------------------
     // 8. Clean Restart() + Shutdown() -> 0 GPU liveResources & 0 HeapAllocator Leaks

@@ -1195,7 +1195,9 @@ struct Renderer2DImpl {
           plannedUploadsScratch(alloc),
           bufferRangesScratch(alloc),
           retiredExternalViews(alloc),
-          retiredSprites(alloc) {
+          retiredSprites(alloc),
+          worldSortGroupsScratch(alloc),
+          worldSortLeavesScratch(alloc) {
     }
 
     static uint64_t SampleClockStatic(void* raw) noexcept {
@@ -1338,6 +1340,14 @@ struct Renderer2DImpl {
 
     RenderGraphFaultMode faultMode = RenderGraphFaultMode::None;
     RenderGraphTelemetry lastTelemetry{};
+
+    // Wave 11 (C10): Optional deterministic world QuantizedYSort & live BatchBreakStats.
+    bool worldYSortEnabled = false;
+    render::YSortRange2D worldYSortRange{};
+    render::SortingDomain2D worldSortingDomain;
+    Array<render::SortingGroupNode2D> worldSortGroupsScratch;
+    Array<render::SortingLeafItem2D> worldSortLeavesScratch;
+    render::BatchBreakStats lastBatchBreakStats{};
 };
 
 R2D_NOINLINE Result<void> Renderer2D::UploadTextureRGBA8(rhi::TextureHandle texture, uint32_t width, uint32_t height,
@@ -4979,6 +4989,152 @@ Result<void> Renderer2D::MarkColorTargetImpl(rhi::TextureHandle texture, uint32_
         rhi::ResourceLayout::ColorAttachment, true);
 }
 
+[[nodiscard]] R2D_NOINLINE Result<void> CompileBatcherForFrameInternal(
+    Renderer2DImpl& impl, const render::Graphics2D& graphics, render::Batcher2D& batcher,
+    const render::BatcherConfig& bcfg) noexcept {
+    const Span<const render::DrawItem2D> items = graphics.Items();
+    if (!impl.worldYSortEnabled || items.IsEmpty()) {
+        return batcher.Compile(graphics, bcfg);
+    }
+
+    if (!impl.worldSortingDomain.IsInitialized()) {
+        const size_t initialItems = items.Size() > 256u ? items.Size() : 256u;
+        Result<void> initRes = impl.worldSortingDomain.Initialize(impl.allocator, 32u, initialItems);
+        if (initRes.IsErr()) {
+            return initRes;
+        }
+    }
+
+    // Group items by canonical (viewportId, canvasOrder, canvasCreateOrder, canvasId) so
+    // world canvases use deterministic QuantizedYSort while ScreenCanvas UI preserves
+    // exact ScreenCanvasPaintOrder.
+    struct CanvasBucket {
+        uint16_t viewportId = 0u;
+        int32_t canvasOrder = 0;
+        uint32_t canvasCreateOrder = 0u;
+        uint16_t canvasId = 0u;
+        uint32_t groupId = 0u;
+        bool isScreenCanvas = false;
+    };
+
+    constexpr size_t kMaxInlineBuckets = 32u;
+    CanvasBucket buckets[kMaxInlineBuckets]{};
+    size_t bucketCount = 0u;
+
+    auto findBucket = [&](const render::DrawItem2D& it) noexcept -> int32_t {
+        for (size_t b = 0u; b < bucketCount; ++b) {
+            if (buckets[b].viewportId == it.batchKey.viewportId && buckets[b].canvasOrder == it.canvasOrder &&
+                buckets[b].canvasCreateOrder == it.canvasCreateOrder && buckets[b].canvasId == it.batchKey.canvasId) {
+                return static_cast<int32_t>(b);
+            }
+        }
+        return -1;
+    };
+
+    for (size_t i = 0u; i < items.Size(); ++i) {
+        const render::DrawItem2D& it = items[i];
+        if (findBucket(it) >= 0) {
+            continue;
+        }
+        if (bucketCount >= kMaxInlineBuckets) {
+            return MakeRendererError(ErrorCode::OutOfCapacity, "too many canvas buckets for QuantizedYSort", 75u);
+        }
+        CanvasBucket& nb = buckets[bucketCount++];
+        nb.viewportId = it.batchKey.viewportId;
+        nb.canvasOrder = it.canvasOrder;
+        nb.canvasCreateOrder = it.canvasCreateOrder;
+        nb.canvasId = it.batchKey.canvasId;
+        nb.isScreenCanvas = (impl.screenCanvasId != 0u && nb.canvasId == impl.screenCanvasId) ||
+                            (nb.canvasOrder >= render::kScreenCanvasDefaultOrder);
+    }
+
+    for (size_t i = 1u; i < bucketCount; ++i) {
+        const CanvasBucket key = buckets[i];
+        size_t j = i;
+        while (j > 0u) {
+            const CanvasBucket& prev = buckets[j - 1u];
+            bool less = false;
+            if (key.viewportId != prev.viewportId) {
+                less = key.viewportId < prev.viewportId;
+            } else if (key.canvasOrder != prev.canvasOrder) {
+                less = key.canvasOrder < prev.canvasOrder;
+            } else if (key.canvasCreateOrder != prev.canvasCreateOrder) {
+                less = key.canvasCreateOrder < prev.canvasCreateOrder;
+            } else {
+                less = key.canvasId < prev.canvasId;
+            }
+            if (!less) {
+                break;
+            }
+            buckets[j] = buckets[j - 1u];
+            --j;
+        }
+        buckets[j] = key;
+    }
+
+    impl.worldSortGroupsScratch.Clear();
+    if (impl.worldSortGroupsScratch.Capacity() < bucketCount && !impl.worldSortGroupsScratch.Reserve(bucketCount)) {
+        return MakeRendererError(ErrorCode::OutOfMemory, "QuantizedYSort group scratch reserve failed", 76u);
+    }
+    for (size_t b = 0u; b < bucketCount; ++b) {
+        buckets[b].groupId = static_cast<uint32_t>(b + 1u);
+        render::SortingGroupNode2D grp{};
+        grp.groupId = buckets[b].groupId;
+        grp.parentGroupId = 0u;
+        grp.sortingLayer = 0;
+        grp.orderInLayer = 0;
+        grp.childSortMode = buckets[b].isScreenCanvas ? render::SortingMode2D::ScreenCanvasPaintOrder
+                                                      : render::SortingMode2D::QuantizedYSort;
+        grp.childYSortRange = impl.worldYSortRange;
+        grp.sourceOrder = render::SourceOrderKey2D{static_cast<uint64_t>(b + 1u), 0u, 0u};
+        grp.enabled = true;
+        (void)impl.worldSortGroupsScratch.TryPushBack(grp);
+    }
+
+    impl.worldSortLeavesScratch.Clear();
+    if (impl.worldSortLeavesScratch.Capacity() < items.Size() && !impl.worldSortLeavesScratch.Reserve(items.Size())) {
+        return MakeRendererError(ErrorCode::OutOfMemory, "QuantizedYSort leaf scratch reserve failed", 77u);
+    }
+    for (size_t i = 0u; i < items.Size(); ++i) {
+        const render::DrawItem2D& it = items[i];
+        const int32_t bIdx = findBucket(it);
+        render::SortingLeafItem2D leaf{};
+        leaf.itemIndex = static_cast<uint32_t>(i);
+        leaf.parentGroupId = (bIdx >= 0) ? buckets[static_cast<size_t>(bIdx)].groupId : 0u;
+        leaf.sortingLayer = it.sortingLayer;
+        leaf.orderInLayer = it.zIndex;
+        leaf.anchorPos = Vec2(0.0f, it.sortY);
+        leaf.zDepth = it.zDepth;
+        leaf.sourceOrder = render::SourceOrderKey2D{
+            it.stableOrder,
+            (it.componentLocalOrder << 16u) | (it.partOrder & 0xFFFFu),
+            static_cast<uint32_t>(i),
+        };
+        leaf.explicitClipChainId = it.batchKey.clipStateId;
+        leaf.maskInteraction = it.maskInteraction;
+        leaf.isOpaque = it.isOpaque;
+        leaf.visible = true;
+        (void)impl.worldSortLeavesScratch.TryPushBack(leaf);
+    }
+
+    render::SortingDomainDesc2D domainDesc{};
+    domainDesc.canvasId = buckets[0].canvasId;
+    domainDesc.viewportId = buckets[0].viewportId;
+    domainDesc.canvasOrder = buckets[0].canvasOrder;
+    domainDesc.canvasCreateOrder = buckets[0].canvasCreateOrder;
+    domainDesc.rootSortMode = render::SortingMode2D::NormalPainterOrder;
+    domainDesc.rootYSortRange = impl.worldYSortRange;
+    domainDesc.hasDepthAttachment = bcfg.hasDepthAttachment;
+    domainDesc.screenCanvasUI = false;
+
+    Result<void> planRes = impl.worldSortingDomain.BuildPlan(
+        domainDesc, impl.worldSortGroupsScratch.AsSpan(), impl.worldSortLeavesScratch.AsSpan());
+    if (planRes.IsErr()) {
+        return planRes;
+    }
+    return batcher.CompileOrdered(graphics, impl.worldSortingDomain.View(), bcfg);
+}
+
 rhi::SubmissionToken Renderer2D::LastSubmissionToken() const noexcept {
     return m_impl != nullptr ? m_impl->currentMainToken : rhi::SubmissionToken{};
 }
@@ -5022,11 +5178,11 @@ Result<void> Renderer2D::RenderFrame(const render::Graphics2D& graphics, render:
 
     const uint64_t encodeStartNs = m_impl->SampleClockNs();
 
-    // Step 1: Compile painter-ordered Batcher2D batches.
+    // Step 1: Compile painter-ordered (or deterministic QuantizedYSort) Batcher2D batches.
     render::BatcherConfig bcfg{};
     bcfg.maxTextureSlots = m_maxTextureSlots;
     bcfg.uploadChunkBytes = 2u * 1024u * 1024u;
-    Result<void> step = batcher.Compile(graphics, bcfg);
+    Result<void> step = CompileBatcherForFrameInternal(*m_impl, graphics, batcher, bcfg);
     if (step.IsErr()) {
         return step;
     }
@@ -5532,6 +5688,9 @@ Result<void> Renderer2D::RenderFrame(const render::Graphics2D& graphics, render:
     m_lastFrameDirectTarget = (!m_createOffscreenTarget) || (overrideColorView.IsValid() && overrideColorView != m_colorView);
 
     // Step 7: Record C09 + C10 + TD-020 Path A/B/C telemetry and encode/present cost breakdown.
+    if (step.IsOk()) {
+        m_impl->lastBatchBreakStats = batcher.BreakStats();
+    }
     RecordFrameTelemetryInternal(*m_impl, segResult, step, retireToken, slotIdx, m_deviceGeneration, encodeStartNs,
                                  presentStartNs, presentEndNs);
     {
@@ -5830,6 +5989,39 @@ FramePathTelemetry Renderer2D::LastFramePathTelemetry() const noexcept {
     return m_impl != nullptr ? m_impl->lastPathTelemetry : FramePathTelemetry{};
 }
 
+Result<void> Renderer2D::SetWorldYSortRange(float minY, float maxY, bool invertY) noexcept {
+    if (!m_initialized || m_impl == nullptr) {
+        return Result<void>::Failure(MakeRendererError(ErrorCode::InvalidState, "Renderer2D not initialized", 74u));
+    }
+    const render::YSortRange2D candidate{minY, maxY, render::kDefaultYSortQuantizationBits, invertY};
+    Result<void> valid = render::ValidateYSortRange2D(candidate);
+    if (valid.IsErr()) {
+        return valid;
+    }
+    m_impl->worldYSortRange = candidate;
+    m_impl->worldYSortEnabled = true;
+    return Result<void>::Success();
+}
+
+void Renderer2D::ClearWorldYSortRange() noexcept {
+    if (m_impl != nullptr) {
+        m_impl->worldYSortEnabled = false;
+        m_impl->worldYSortRange = render::YSortRange2D{};
+    }
+}
+
+bool Renderer2D::IsWorldYSortEnabled() const noexcept {
+    return m_impl != nullptr && m_impl->worldYSortEnabled;
+}
+
+render::YSortRange2D Renderer2D::WorldYSortRange() const noexcept {
+    return m_impl != nullptr ? m_impl->worldYSortRange : render::YSortRange2D{};
+}
+
+render::BatchBreakStats Renderer2D::QueryLastBatchBreakStats() const noexcept {
+    return m_impl != nullptr ? m_impl->lastBatchBreakStats : render::BatchBreakStats{};
+}
+
 Result<void> Renderer2D::PrepareOffscreenTarget(
     rhi::TextureHandle targetTex, uint32_t targetWidth, uint32_t targetHeight, const Mat3& worldToTargetPixel,
     rhi::Rect2D clampedViewport, rhi::ColorF clearColor, const render::Graphics2D& graphics, render::Batcher2D& batcher,
@@ -5964,7 +6156,7 @@ Result<void> Renderer2D::PrepareOffscreenTarget(
         render::BatcherConfig bcfg{};
         bcfg.maxTextureSlots = m_maxTextureSlots;
         bcfg.uploadChunkBytes = 2u * 1024u * 1024u;
-        step = batcher.Compile(graphics, bcfg);
+        step = CompileBatcherForFrameInternal(*m_impl, graphics, batcher, bcfg);
         if (step.IsOk()) {
             batches = batcher.Batches();
         }

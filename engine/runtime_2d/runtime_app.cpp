@@ -3,8 +3,19 @@
 #include "asset_manager.hpp"
 #include "presentation/sprites/sprite_types.hpp"
 #include "png_decoder_2d.hpp"
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+#include "accounting/host_memory_trim.hpp"
+#include "accounting/memory_residency.hpp"
+#endif
 
 namespace nova::runtime2d {
+
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+[[nodiscard]] bool QueryRuntime2DMemoryResidencyReport(const Runtime2DApp& app,
+                                                       MemoryDomainResidencyReport& outReport) noexcept;
+[[nodiscard]] asset::AssetManager::ResidencyBreakdown QueryRuntime2DAssetResidencyBreakdown(
+    const Runtime2DApp& app) noexcept;
+#endif
 
 using namespace internal;
 
@@ -166,6 +177,122 @@ std::atomic<uint64_t> gNextRuntimeSessionId{1u};
 }
 
 #if NOVA_DIAG_ENABLE_HEAVY_TRACE
+struct TelemetryTrimSlot {
+    const Runtime2DAppImpl* owner = nullptr;
+    uint64_t observedEvictedBytes = 0u;
+    uint64_t observedEvictionCount = 0u;
+    uint64_t observedRendererTrimPasses = 0u;
+    uint64_t lastTrimReclaimedBytes = 0u;
+    uint32_t lastTrimSkippedPinnedPools = 0u;
+    bool hasTrimStats = false;
+};
+
+constexpr size_t kMaxTelemetryTrimSlots = 32u;
+std::atomic<bool> gTelemetryResidencyLock{false};
+MemoryDomainResidencyReport gTelemetryResidencyScratch{};
+TelemetryTrimSlot gTelemetryTrimSlots[kMaxTelemetryTrimSlots]{};
+
+struct TelemetrySpinGuard {
+    explicit TelemetrySpinGuard(std::atomic<bool>& lock) noexcept : m_lock(lock) {
+        while (m_lock.exchange(true, std::memory_order_acquire)) {
+        }
+    }
+    ~TelemetrySpinGuard() noexcept { m_lock.store(false, std::memory_order_release); }
+    TelemetrySpinGuard(const TelemetrySpinGuard&) = delete;
+    TelemetrySpinGuard& operator=(const TelemetrySpinGuard&) = delete;
+
+    std::atomic<bool>& m_lock;
+};
+
+TelemetryTrimSlot* FindOrCreateTelemetryTrimSlotLocked(const Runtime2DAppImpl* owner) noexcept {
+    if (owner == nullptr) {
+        return nullptr;
+    }
+    TelemetryTrimSlot* emptySlot = nullptr;
+    for (size_t i = 0u; i < kMaxTelemetryTrimSlots; ++i) {
+        if (gTelemetryTrimSlots[i].owner == owner) {
+            return &gTelemetryTrimSlots[i];
+        }
+        if (emptySlot == nullptr && gTelemetryTrimSlots[i].owner == nullptr) {
+            emptySlot = &gTelemetryTrimSlots[i];
+        }
+    }
+    if (emptySlot != nullptr) {
+        *emptySlot = TelemetryTrimSlot{};
+        emptySlot->owner = owner;
+    }
+    return emptySlot;
+}
+
+void ReleaseTelemetryTrimSlot(const Runtime2DAppImpl* owner) noexcept {
+    if (owner == nullptr) {
+        return;
+    }
+    TelemetrySpinGuard guard(gTelemetryResidencyLock);
+    for (size_t i = 0u; i < kMaxTelemetryTrimSlots; ++i) {
+        if (gTelemetryTrimSlots[i].owner == owner) {
+            gTelemetryTrimSlots[i] = TelemetryTrimSlot{};
+            break;
+        }
+    }
+}
+
+void ObserveRuntimeTrimStats(const Runtime2DApp& app, const Runtime2DAppImpl* impl, bool invokedFromTrimDrain,
+                             MemoryTrimResult& outLastTrim, bool& outHasTrim) noexcept {
+    outLastTrim = MemoryTrimResult{};
+    outHasTrim = false;
+    if (impl == nullptr) {
+        return;
+    }
+    const asset::AssetManager::ResidencyBreakdown assetBd = QueryRuntime2DAssetResidencyBreakdown(app);
+    const AssetTrimReport& rtTrim = impl->assetTrim;
+    const uint64_t rendererTrimBytes =
+        rtTrim.releasedRenderBytes > 0u
+            ? rtTrim.releasedRenderBytes
+            : (rtTrim.evictedPayloadBytes + rtTrim.droppedUploadScratchBytes);
+
+    TelemetrySpinGuard guard(gTelemetryResidencyLock);
+    TelemetryTrimSlot* slot = FindOrCreateTelemetryTrimSlotLocked(impl);
+    if (slot == nullptr) {
+        return;
+    }
+
+    uint64_t deltaReclaimed = 0u;
+    bool newTrimObserved = false;
+    if (assetBd.totalEvictedBytes > slot->observedEvictedBytes) {
+        deltaReclaimed += (assetBd.totalEvictedBytes - slot->observedEvictedBytes);
+        slot->observedEvictedBytes = assetBd.totalEvictedBytes;
+        newTrimObserved = true;
+    }
+    if (assetBd.totalEvictionCount > slot->observedEvictionCount) {
+        slot->observedEvictionCount = assetBd.totalEvictionCount;
+        newTrimObserved = true;
+    }
+    if (rtTrim.passes > slot->observedRendererTrimPasses) {
+        deltaReclaimed = (rendererTrimBytes <= UINT64_MAX - deltaReclaimed) ? (deltaReclaimed + rendererTrimBytes)
+                                                                             : UINT64_MAX;
+        slot->observedRendererTrimPasses = rtTrim.passes;
+        newTrimObserved = true;
+    }
+
+    if (newTrimObserved) {
+        slot->lastTrimReclaimedBytes = deltaReclaimed;
+        slot->lastTrimSkippedPinnedPools = assetBd.totalTierPinnedBytes > 0u ? 1u : 0u;
+        slot->hasTrimStats = true;
+    } else if (invokedFromTrimDrain && assetBd.totalTierPinnedBytes > 0u) {
+        if (slot->lastTrimSkippedPinnedPools == 0u) {
+            slot->lastTrimSkippedPinnedPools = 1u;
+        }
+        slot->hasTrimStats = true;
+    }
+
+    if (slot->hasTrimStats) {
+        outLastTrim.reclaimedBytes = slot->lastTrimReclaimedBytes;
+        outLastTrim.skippedPinnedPools = slot->lastTrimSkippedPinnedPools;
+        outHasTrim = true;
+    }
+}
+
 static uint64_t ReadProfileClock(Runtime2DAppImpl& app) noexcept {
     return app.monotonicClockNs ? app.monotonicClockNs(app.monotonicClockContext) : 0u;
 }
@@ -2101,6 +2228,9 @@ void Runtime2DApp::Shutdown() noexcept {
                 }
             }
             m_impl->DisableDevObservationImpl();
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+            ReleaseTelemetryTrimSlot(m_impl);
+#endif
             m_impl->renderer.CancelPendingReadback();
             if (m_impl->hostServices) {
                 m_impl->hostServices->onReleaseKeys = nullptr;
@@ -2945,6 +3075,16 @@ bool Runtime2DApp::DrainRetainedMemory() noexcept {
             Shutdown();
             return m_impl == nullptr && m_retainedImplStorage == nullptr;
         }
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+        if (IsInitialized()) {
+            MemoryTrimResult trimSnap{};
+            bool hasTrim = false;
+            ObserveRuntimeTrimStats(*this, m_impl, true, trimSnap, hasTrim);
+            if (m_telemetryCollector != nullptr) {
+                PublishSubsystemTelemetry();
+            }
+        }
+#endif
         return drained;
     }
     if (m_retainedImplStorage != nullptr) {
@@ -3746,6 +3886,24 @@ void Runtime2DApp::PublishSubsystemTelemetry() noexcept {
     scriptSnap.structuredErrorCount = m_scriptStructuredErrorCount + bindingErrors;
     scriptSnap.activeAliasCount = m_impl->meta.scriptFieldCount;
     NOVA_TELEMETRY_UPDATE_SCRIPTING(*m_telemetryCollector, scriptSnap);
+
+    // 5. MemoryResidencyTelemetry (live 8-bucket allocation size histogram + host trim stats).
+    MemoryTrimResult lastTrim{};
+    bool hasTrim = false;
+    ObserveRuntimeTrimStats(*this, m_impl, false, lastTrim, hasTrim);
+    diag::MemoryResidencyTelemetry memSnap{};
+    bool hasResidency = false;
+    {
+        TelemetrySpinGuard guard(gTelemetryResidencyLock);
+        if (QueryRuntime2DMemoryResidencyReport(*this, gTelemetryResidencyScratch)) {
+            lastTrim.refusedHostReturnRetries = gTelemetryResidencyScratch.GlobalRefusedFreeRetryCount();
+            memSnap = diag::BuildMemoryResidencyTelemetry(&gTelemetryResidencyScratch, hasTrim ? &lastTrim : nullptr);
+            hasResidency = true;
+        }
+    }
+    if (hasResidency) {
+        NOVA_TELEMETRY_UPDATE_MEMORY_RESIDENCY(*m_telemetryCollector, memSnap);
+    }
 }
 
 bool Runtime2DApp::QueryPresentedRawInputSequence(uint64_t& out) const noexcept {
