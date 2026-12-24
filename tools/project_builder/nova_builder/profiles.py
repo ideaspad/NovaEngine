@@ -656,14 +656,18 @@ def resolve_feature_profile(
     if type(raw_strip_policy) is not dict:
         raise ResolveError("invalid_project_config", "'stripPolicy' must be a JSON object", {"field": "stripPolicy"})
     strip_policy: dict[str, str] = {}
+    invalid_strip_entries: list[tuple[str, str]] = []
     for comp_key, action_val in raw_strip_policy.items():
-        if type(comp_key) is not str or type(action_val) is not str or action_val not in ("remove", "replace_placeholder"):
+        if type(comp_key) is not str or type(action_val) is not str:
             raise ResolveError(
                 "invalid_project_config",
                 f"Invalid stripPolicy entry {comp_key!r}: {action_val!r}",
                 {"field": "stripPolicy"},
             )
-        strip_policy[comp_key] = action_val
+        if action_val in ("remove", "replace_placeholder"):
+            strip_policy[comp_key] = action_val
+        else:
+            invalid_strip_entries.append((comp_key, action_val))
 
     raw_scenes = project_config.get("scenes", [])
     if type(raw_scenes) is not list:
@@ -705,6 +709,14 @@ def resolve_feature_profile(
             "stripped_module_referenced",
             f"Project references components from stripped modules without StripPolicy: {paths}",
             {"violations": violations, "profile": profile_name, "target": target},
+        )
+
+    if invalid_strip_entries:
+        comp_key, action_val = invalid_strip_entries[0]
+        raise ResolveError(
+            "invalid_project_config",
+            f"Invalid stripPolicy entry {comp_key!r}: {action_val!r}",
+            {"field": "stripPolicy"},
         )
 
     # Build LTO/dead-strip retention allowlist (docs/packaging.md §2.1).

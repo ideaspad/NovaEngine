@@ -393,6 +393,135 @@ uint64_t TestG1CounterOverflowAndSaturation() {
                   ErrorCode::OutOfCapacity,
           "G1 MemCtrl 33rd callback returns OutOfCapacity");
 
+    // 1.4b Round 7 MemoryPressureHysteresis, ClassifyPressureWithHysteresis & enum guards.
+    Check(IsValidPressureLevel(PressureLevel::Normal) && IsValidPressureLevel(PressureLevel::Soft) &&
+                  IsValidPressureLevel(PressureLevel::Hard) &&
+                  !IsValidPressureLevel(static_cast<PressureLevel>(99u)),
+          "G1 R7 IsValidPressureLevel accepts Normal/Soft/Hard and rejects out-of-range");
+    Check(strcmp(PressureLevelName(PressureLevel::Normal), "Normal") == 0 &&
+                  strcmp(PressureLevelName(PressureLevel::Soft), "Soft") == 0 &&
+                  strcmp(PressureLevelName(PressureLevel::Hard), "Hard") == 0 &&
+                  strcmp(PressureLevelName(static_cast<PressureLevel>(99u)), "Unknown") == 0,
+          "G1 R7 PressureLevelName returns exact strings and Unknown for invalid enum");
+
+    const MemoryPressureHysteresisConfig validHyst{4000u, 3000u, 8000u, 6000u};
+    Check(IsValidPressureHysteresisConfig(validHyst), "G1 R7 strict dual-threshold hysteresis config valid");
+    Check(IsValidPressureHysteresisConfig(MemoryPressureHysteresisConfig{4000u, 4000u, 8000u, 8000u}) &&
+                  IsValidPressureHysteresisConfig(MemoryPressureHysteresisConfig{4000u, 4000u, 4000u, 4000u}) &&
+                  IsValidPressureHysteresisConfig(MemoryPressureHysteresisConfig{4000u, 3000u, 8000u, 3000u}),
+          "G1 R7 equal-boundary hysteresis configs accepted");
+
+    const MemoryPressureHysteresisConfig badHystConfigs[8] = {
+            {0u, 3000u, 8000u, 6000u},    // softEnter == 0
+            {4000u, 0u, 8000u, 6000u},    // softExit == 0
+            {4000u, 3000u, 0u, 6000u},    // hardEnter == 0
+            {4000u, 3000u, 8000u, 0u},    // hardExit == 0
+            {3000u, 3001u, 8000u, 6000u}, // softExit > softEnter
+            {4000u, 3000u, 8000u, 8001u}, // hardExit > hardEnter
+            {9000u, 3000u, 8000u, 6000u}, // softEnter > hardEnter
+            {5000u, 4500u, 8000u, 4000u}, // softExit > hardExit
+    };
+    for (const MemoryPressureHysteresisConfig& badCfg : badHystConfigs) {
+        Check(!IsValidPressureHysteresisConfig(badCfg), "G1 R7 invalid hysteresis config rejected");
+        Check(ClassifyPressureWithHysteresis(PressureLevel::Hard, UINT64_MAX, badCfg) == PressureLevel::Normal,
+              "G1 R7 ClassifyPressureWithHysteresis fails closed to Normal on invalid config");
+    }
+
+    // Pure transition matrix across exact boundary thresholds + invalid currentLevel fallback.
+    Check(ClassifyPressureWithHysteresis(PressureLevel::Normal, 3999u, validHyst) == PressureLevel::Normal &&
+                  ClassifyPressureWithHysteresis(PressureLevel::Normal, 4000u, validHyst) == PressureLevel::Soft &&
+                  ClassifyPressureWithHysteresis(PressureLevel::Normal, 7999u, validHyst) == PressureLevel::Soft &&
+                  ClassifyPressureWithHysteresis(PressureLevel::Normal, 8000u, validHyst) == PressureLevel::Hard &&
+                  ClassifyPressureWithHysteresis(PressureLevel::Normal, UINT64_MAX, validHyst) == PressureLevel::Hard,
+          "G1 R7 hysteresis transitions from Normal exact (including Normal->Hard jump)");
+    Check(ClassifyPressureWithHysteresis(PressureLevel::Soft, 2999u, validHyst) == PressureLevel::Normal &&
+                  ClassifyPressureWithHysteresis(PressureLevel::Soft, 3000u, validHyst) == PressureLevel::Soft &&
+                  ClassifyPressureWithHysteresis(PressureLevel::Soft, 3999u, validHyst) == PressureLevel::Soft &&
+                  ClassifyPressureWithHysteresis(PressureLevel::Soft, 7999u, validHyst) == PressureLevel::Soft &&
+                  ClassifyPressureWithHysteresis(PressureLevel::Soft, 8000u, validHyst) == PressureLevel::Hard,
+          "G1 R7 hysteresis transitions from Soft hold deadband [3000..7999] without chatter");
+    Check(ClassifyPressureWithHysteresis(PressureLevel::Hard, 6000u, validHyst) == PressureLevel::Hard &&
+                  ClassifyPressureWithHysteresis(PressureLevel::Hard, 7999u, validHyst) == PressureLevel::Hard &&
+                  ClassifyPressureWithHysteresis(PressureLevel::Hard, 5999u, validHyst) == PressureLevel::Soft &&
+                  ClassifyPressureWithHysteresis(PressureLevel::Hard, 3000u, validHyst) == PressureLevel::Soft &&
+                  ClassifyPressureWithHysteresis(PressureLevel::Hard, 2999u, validHyst) == PressureLevel::Normal,
+          "G1 R7 hysteresis transitions from Hard hold [6000..], drop to Soft at 5999, jump to Normal at 2999");
+    Check(ClassifyPressureWithHysteresis(static_cast<PressureLevel>(99u), 3999u, validHyst) == PressureLevel::Normal &&
+                  ClassifyPressureWithHysteresis(static_cast<PressureLevel>(99u), 4000u, validHyst) ==
+                          PressureLevel::Soft &&
+                  ClassifyPressureWithHysteresis(static_cast<PressureLevel>(99u), 8000u, validHyst) ==
+                          PressureLevel::Hard,
+          "G1 R7 invalid currentLevel falls back to enter-threshold classification without UB");
+
+    // Stateful MemoryPressureHysteresis tracker: anti-chatter oscillation, GPU isolation & Reset().
+    {
+        MemoryPressureHysteresis tracker;
+        Check(!tracker.IsConfigured() && tracker.CurrentLevel() == PressureLevel::Normal &&
+                      tracker.TransitionCount() == 0u,
+              "G1 R7 unconfigured MemoryPressureHysteresis defaults to Normal/0");
+        Check(tracker.Update(UINT64_MAX) == PressureLevel::Normal && tracker.TransitionCount() == 0u,
+              "G1 R7 unconfigured Update fails closed to Normal with 0 transitions");
+        Check(tracker.Configure(badHystConfigs[4]) == ErrorCode::InvalidArgument && !tracker.IsConfigured(),
+              "G1 R7 invalid Configure returns InvalidArgument and stays unconfigured");
+        Check(tracker.Configure(validHyst) == ErrorCode::Ok && tracker.IsConfigured() &&
+                      tracker.Config().softEnterBytes == 4000u && tracker.Config().hardExitBytes == 6000u,
+              "G1 R7 valid Configure succeeds");
+        Check(tracker.Configure(badHystConfigs[0]) == ErrorCode::InvalidArgument && tracker.IsConfigured() &&
+                      tracker.Config().softEnterBytes == 4000u,
+              "G1 R7 failed reconfigure preserves previous valid config");
+
+        // Enter Soft and oscillate 100 times across [3000..4000]: 0 extra chatter transitions!
+        Check(tracker.Update(4000u) == PressureLevel::Soft && tracker.TransitionCount() == 1u,
+              "G1 R7 tracker enters Soft at softEnterBytes");
+        for (uint64_t i = 0u; i < 100u; ++i) {
+            const uint64_t occ = (i & 1u) ? 3000u : 4000u;
+            Check(tracker.Update(occ) == PressureLevel::Soft, "G1 R7 Soft deadband suppresses chatter");
+        }
+        Check(tracker.TransitionCount() == 1u, "G1 R7 Soft oscillation produces 0 extra transitions");
+
+        // Escalate to Hard and oscillate 100 times across [6000..8000]: 0 extra chatter transitions!
+        Check(tracker.Update(8000u) == PressureLevel::Hard && tracker.TransitionCount() == 2u,
+              "G1 R7 tracker enters Hard at hardEnterBytes");
+        for (uint64_t i = 0u; i < 100u; ++i) {
+            const uint64_t occ = (i & 1u) ? 6000u : 8000u;
+            Check(tracker.Update(occ) == PressureLevel::Hard, "G1 R7 Hard deadband suppresses chatter");
+        }
+        Check(tracker.TransitionCount() == 2u, "G1 R7 Hard oscillation produces 0 extra transitions");
+
+        // Step down Hard->Soft->Normal, then jump Normal->Hard->Normal.
+        Check(tracker.Update(5999u) == PressureLevel::Soft && tracker.TransitionCount() == 3u,
+              "G1 R7 Hard exits to Soft at hardExitBytes - 1");
+        Check(tracker.Update(2999u) == PressureLevel::Normal && tracker.TransitionCount() == 4u,
+              "G1 R7 Soft exits to Normal at softExitBytes - 1");
+        Check(tracker.Update(8000u) == PressureLevel::Hard && tracker.TransitionCount() == 5u,
+              "G1 R7 direct spike Normal->Hard increments transition count by 1");
+        Check(tracker.Update(0u) == PressureLevel::Normal && tracker.TransitionCount() == 6u,
+              "G1 R7 direct drop Hard->Normal increments transition count by 1");
+
+        // Registry overload MUST track CPU live bytes ONLY and ignore RHI_GPU_Est!
+        MemoryTagRegistry hystReg;
+        Check(hystReg.RecordAlloc(MemoryTag::RHI_GPU_Est, 100000u) == ErrorCode::Ok,
+              "G1 R7 alloc 100KB RHI_GPU_Est above hardEnterBytes");
+        Check(tracker.Update(hystReg) == PressureLevel::Normal && tracker.TransitionCount() == 6u,
+              "G1 R7 RHI_GPU_Est bytes never trigger CPU MemoryPressureHysteresis");
+        Check(hystReg.RecordAlloc(MemoryTag::Asset, 4000u) == ErrorCode::Ok &&
+                      tracker.Update(hystReg) == PressureLevel::Soft && tracker.TransitionCount() == 7u,
+              "G1 R7 CPU Asset alloc triggers Soft in registry overload");
+        Check(hystReg.RecordFree(MemoryTag::Asset, 1000u) == ErrorCode::Ok &&
+                      tracker.Update(hystReg) == PressureLevel::Soft && tracker.TransitionCount() == 7u,
+              "G1 R7 CPU drop to softExitBytes holds Soft");
+        Check(hystReg.RecordFree(MemoryTag::Asset, 1u) == ErrorCode::Ok &&
+                      tracker.Update(hystReg) == PressureLevel::Normal && tracker.TransitionCount() == 8u,
+              "G1 R7 CPU drop below softExitBytes returns to Normal");
+
+        tracker.Reset();
+        Check(tracker.IsConfigured() && tracker.CurrentLevel() == PressureLevel::Normal &&
+                      tracker.TransitionCount() == 0u,
+              "G1 R7 Reset clears level & transitions while preserving configuration");
+        h.MixU8(static_cast<uint8_t>(tracker.Update(5000u)));
+        h.MixU64(tracker.TransitionCount());
+    }
+
     // 1.5 DiagnosticsServer safe int64_t extremes, type guards, malformed values & capacity exhaustion.
     static DiagnosticsServer srv;
     srv.Reset();
@@ -968,6 +1097,7 @@ HotPathAudit TestG3ZeroAllocHotPath(FaultInjectingAllocator& allocator, MemoryTa
         static FailureCaptureBuffer hotCap;
         MemoryTagRegistry hotMem;
         MemoryPressureController hotCtrl;
+        MemoryPressureHysteresis hotHyst;
 
         hotCpu.Reset();
         hotSrv.Reset();
@@ -978,6 +1108,7 @@ HotPathAudit TestG3ZeroAllocHotPath(FaultInjectingAllocator& allocator, MemoryTa
         (void)hotSrv.RegisterMetric(MetricDesc{2u, MetricKind::Gauge, MetricUnit::Milliseconds, "hot_gauge", 4u});
         (void)hotSrv.RegisterMetric(MetricDesc{3u, MetricKind::Histogram, MetricUnit::Milliseconds, "hot_hist", 4u});
         (void)hotCtrl.Configure(MemoryBudgetConfig{1024u, 4096u});
+        (void)hotHyst.Configure(MemoryPressureHysteresisConfig{1024u, 768u, 4096u, 3072u});
 
         const uint64_t allocsBefore = allocator.TotalAllocationCount();
         const uint64_t freesBefore = allocator.TotalDeallocationCount();
@@ -1020,7 +1151,9 @@ HotPathAudit TestG3ZeroAllocHotPath(FaultInjectingAllocator& allocator, MemoryTa
             (void)hotGpu.CompleteReadback(rb, gpuOut);
 
             (void)hotMem.RecordAlloc(MemoryTag::TempFrame, 256u);
+            h.MixU8(static_cast<uint8_t>(hotHyst.Update(hotMem)));
             (void)hotMem.RecordFree(MemoryTag::TempFrame, 256u);
+            h.MixU8(static_cast<uint8_t>(hotHyst.Update(hotMem)));
             ReclaimPassSummary recSum{};
             (void)hotCtrl.EvaluateAndReclaim(hotMem, recSum);
 
@@ -1061,6 +1194,7 @@ HotPathAudit TestG3ZeroAllocHotPath(FaultInjectingAllocator& allocator, MemoryTa
     static StructuredLogger hotLog;
     MemoryTagRegistry hotMem;
     MemoryPressureController hotCtrl;
+    MemoryPressureHysteresis hotHyst;
 
     hotCpu.Reset();
     hotSrv.Reset();
@@ -1070,6 +1204,7 @@ HotPathAudit TestG3ZeroAllocHotPath(FaultInjectingAllocator& allocator, MemoryTa
     (void)hotSrv.RegisterMetric(MetricDesc{2u, MetricKind::Gauge, MetricUnit::Milliseconds, "hot_gauge", 4u});
     (void)hotSrv.RegisterMetric(MetricDesc{3u, MetricKind::Histogram, MetricUnit::Milliseconds, "hot_hist", 4u});
     (void)hotCtrl.Configure(MemoryBudgetConfig{1024u, 4096u});
+    (void)hotHyst.Configure(MemoryPressureHysteresisConfig{1024u, 768u, 4096u, 3072u});
 
     const uint64_t allocsBefore = allocator.TotalAllocationCount();
     const uint64_t freesBefore = allocator.TotalDeallocationCount();
@@ -1099,7 +1234,9 @@ HotPathAudit TestG3ZeroAllocHotPath(FaultInjectingAllocator& allocator, MemoryTa
         (void)hotGpu.CompleteReadback(rb, gpuOut);
 
         (void)hotMem.RecordAlloc(MemoryTag::TempFrame, 256u);
+        h.MixU8(static_cast<uint8_t>(hotHyst.Update(hotMem)));
         (void)hotMem.RecordFree(MemoryTag::TempFrame, 256u);
+        h.MixU8(static_cast<uint8_t>(hotHyst.Update(hotMem)));
         ReclaimPassSummary recSum{};
         (void)hotCtrl.EvaluateAndReclaim(hotMem, recSum);
 
@@ -1522,14 +1659,155 @@ uint64_t TestG5RedactionAndCrashGuards() {
                           CrashMarkerOutcome::UnknownInterrupt,
           "G5 tampered cleanShutdown rejected and falls back to UnknownInterrupt");
 
-    // 5.5 NOVA_VERIFY with ErrorCode::Ok coercion guard.
-    ResetAssertStats();
-    SetAssertHandler(nullptr, nullptr);
-    const ErrorCode coerced = NOVA_VERIFY(false, ErrorCode::Ok, "coerce ok error code");
-    Check(coerced == ErrorCode::InternalError, "G5 NOVA_VERIFY(false, ErrorCode::Ok) coerces to InternalError");
-    Check(GetAssertStats().verifyFailures == 1u, "G5 NOVA_VERIFY failure recorded");
-    h.MixU32(static_cast<uint32_t>(coerced));
-    h.MixU64(GetAssertStats().verifyFailures);
+    // 5.5 Round 7 diag_profile assert redaction, macro short-circuiting, handler sanitization & identity guards.
+    {
+        struct CaptureAssertState {
+            uint32_t calls = 0u;
+            AssertEvent lastEvent{};
+            AssertAction returnAction = AssertAction::Continue;
+            bool userDataMatched = false;
+        };
+        const auto captureHandler = [](void* ud, const AssertEvent& ev) noexcept -> AssertAction {
+            auto* st = static_cast<CaptureAssertState*>(ud);
+            ++st->calls;
+            st->lastEvent = ev;
+            st->userDataMatched = (ud != nullptr);
+            return st->returnAction;
+        };
+
+        // 5.5a SetAssertHandler(nullptr, nonNull) clears handler & stale userData cleanly.
+        int staleTag = 42;
+        SetAssertHandler(nullptr, &staleTag);
+        ResetAssertStats();
+        const ErrorCode coerced = NOVA_VERIFY(false, ErrorCode::Ok, "coerce ok error code");
+        Check(coerced == ErrorCode::InternalError, "G5 NOVA_VERIFY(false, ErrorCode::Ok) coerces to InternalError");
+        Check(GetAssertStats().verifyFailures == 1u, "G5 NOVA_VERIFY failure recorded");
+
+        // 5.5b Macro short-circuiting on TRUE condition (no message / errCode side effects!).
+        CaptureAssertState st{};
+        SetAssertHandler(captureHandler, &st);
+        ResetAssertStats();
+
+        int assertExprEval = 0;
+        int assertMsgEval = 0;
+        NOVA_ASSERT((++assertExprEval, true), (++assertMsgEval, "must_not_eval"));
+        Check(assertExprEval == 1 && assertMsgEval == 0 && st.calls == 0u && GetAssertStats().assertFailures == 0u,
+              "G5 R7 NOVA_ASSERT(true, msg) evaluates expr once and short-circuits msg");
+
+        int verifyExprEval = 0;
+        int verifyErrEval = 0;
+        int verifyMsgEval = 0;
+        const ErrorCode vTrue = NOVA_VERIFY((++verifyExprEval, true), (++verifyErrEval, ErrorCode::InvalidArgument),
+                                            (++verifyMsgEval, "must_not_eval"));
+        Check(vTrue == ErrorCode::Ok && verifyExprEval == 1 && verifyErrEval == 0 && verifyMsgEval == 0 &&
+                      st.calls == 0u && GetAssertStats().verifyFailures == 0u,
+              "G5 R7 NOVA_VERIFY(true, err, msg) returns Ok and short-circuits errCode and msg");
+
+        // 5.5c Macro behavior on FALSE condition across Development vs Shipping.
+        assertExprEval = 0;
+        assertMsgEval = 0;
+        NOVA_ASSERT((++assertExprEval, false), (++assertMsgEval, "assert_failed_msg"));
+        Check(assertExprEval == 1 && st.calls == 1u && st.userDataMatched && GetAssertStats().assertFailures == 1u &&
+                      st.lastEvent.tier == AssertTier::Assert,
+              "G5 R7 NOVA_ASSERT(false, msg) evaluates expr once and invokes handler");
+#if NOVA_DIAG_IS_SHIPPING
+        Check(assertMsgEval == 0 && st.lastEvent.redacted && st.lastEvent.expression == nullptr &&
+                      st.lastEvent.file == nullptr && st.lastEvent.line == 0u && st.lastEvent.message == nullptr,
+              "G5 R7 Shipping NOVA_ASSERT short-circuits msg and redacts all event metadata");
+#else
+        Check(assertMsgEval == 1 && !st.lastEvent.redacted && st.lastEvent.expression != nullptr &&
+                      st.lastEvent.file != nullptr && st.lastEvent.line > 0u && st.lastEvent.message != nullptr &&
+                      strcmp(st.lastEvent.message, "assert_failed_msg") == 0,
+              "G5 R7 Dev NOVA_ASSERT evaluates msg once and preserves unredacted event metadata");
+#endif
+
+        verifyExprEval = 0;
+        verifyErrEval = 0;
+        verifyMsgEval = 0;
+        const ErrorCode vFalse = NOVA_VERIFY((++verifyExprEval, false), (++verifyErrEval, ErrorCode::InvalidState),
+                                             (++verifyMsgEval, "verify_failed_msg"));
+        Check(vFalse == ErrorCode::InvalidState && verifyExprEval == 1 && verifyErrEval == 1 && st.calls == 2u &&
+                      GetAssertStats().verifyFailures == 1u && st.lastEvent.tier == AssertTier::Verify &&
+                      st.lastEvent.errorCode == ErrorCode::InvalidState,
+              "G5 R7 NOVA_VERIFY(false, err, msg) evaluates expr & errCode once and returns errCode");
+#if NOVA_DIAG_IS_SHIPPING
+        Check(verifyMsgEval == 0 && st.lastEvent.redacted && st.lastEvent.expression == nullptr &&
+                      st.lastEvent.file == nullptr && st.lastEvent.line == 0u && st.lastEvent.message == nullptr,
+              "G5 R7 Shipping NOVA_VERIFY short-circuits msg and redacts all event metadata");
+#else
+        Check(verifyMsgEval == 1 && !st.lastEvent.redacted && st.lastEvent.expression != nullptr &&
+                      st.lastEvent.file != nullptr && st.lastEvent.line > 0u && st.lastEvent.message != nullptr &&
+                      strcmp(st.lastEvent.message, "verify_failed_msg") == 0,
+              "G5 R7 Dev NOVA_VERIFY evaluates msg once and preserves unredacted event metadata");
+#endif
+
+        // 5.5d NOVA_DEBUG_ASSERT is compiled out in Development & Shipping (0 expr/msg eval).
+        int dbgExprEval = 0;
+        int dbgMsgEval = 0;
+        NOVA_DEBUG_ASSERT((++dbgExprEval, false), (++dbgMsgEval, "dbg_must_not_eval"));
+#if NOVA_DIAG_IS_DEBUG
+        Check(dbgExprEval == 1 && dbgMsgEval == 1 && GetAssertStats().debugAssertFailures == 1u,
+              "G5 R7 Debug NOVA_DEBUG_ASSERT active");
+#else
+        Check(dbgExprEval == 0 && dbgMsgEval == 0 && GetAssertStats().debugAssertFailures == 0u,
+              "G5 R7 Dev/Shipping NOVA_DEBUG_ASSERT stripped with 0 expr/msg evaluation");
+#endif
+
+        // 5.5e Direct ReportAssertFailure redaction, invalid AssertTier fallback & invalid AssertAction fallback.
+        st.returnAction = static_cast<AssertAction>(99u);
+        AssertEvent directEv{};
+        directEv.tier = static_cast<AssertTier>(99u);
+        directEv.errorCode = ErrorCode::IOError;
+        directEv.expression = "raw_expr";
+        directEv.file = "raw_file.cpp";
+        directEv.line = 777u;
+        directEv.message = "raw_secret_msg";
+        directEv.redacted = false;
+        const AssertStats beforeDirect = GetAssertStats();
+        const AssertAction returnedAction = ReportAssertFailure(directEv);
+        const AssertStats afterDirect = GetAssertStats();
+        Check(afterDirect.assertFailures == beforeDirect.assertFailures + 1u,
+              "G5 R7 unknown AssertTier falls back safely to assertFailures");
+#if NOVA_DIAG_IS_SHIPPING
+        Check(returnedAction == AssertAction::Degrade && afterDirect.degradeEvents == beforeDirect.degradeEvents + 1u &&
+                      st.lastEvent.redacted && st.lastEvent.expression == nullptr && st.lastEvent.file == nullptr &&
+                      st.lastEvent.line == 0u && st.lastEvent.message == nullptr,
+              "G5 R7 Shipping ReportAssertFailure forces redaction & coerces invalid AssertAction to Degrade");
+#else
+        Check(returnedAction == AssertAction::Continue &&
+                      afterDirect.breakRequests == beforeDirect.breakRequests &&
+                      afterDirect.degradeEvents == beforeDirect.degradeEvents && !st.lastEvent.redacted &&
+                      st.lastEvent.line == 777u,
+              "G5 R7 Dev ReportAssertFailure preserves metadata & coerces invalid AssertAction to Continue");
+#endif
+        SetAssertHandler(nullptr, nullptr);
+        h.MixU32(static_cast<uint32_t>(coerced));
+        h.MixU32(static_cast<uint32_t>(returnedAction));
+        h.MixU64(afterDirect.assertFailures);
+        h.MixU64(afterDirect.verifyFailures);
+        h.MixU64(afterDirect.degradeEvents);
+
+        // 5.5f SessionIdentity & 64-bit lossless sessionId split/combine validation.
+        const uint64_t sid = UINT64_C(0xFEDCBA9876543211);
+        const SessionIdParts parts = SplitSessionId64(sid);
+        Check(IsValidSessionId(sid) && !IsValidSessionId(0u) && CombineSessionId64(parts.low, parts.high) == sid,
+              "G5 R7 64-bit sessionId split/combine lossless and rejects 0");
+        char maxId[kMaxIdentifierLength + 2u]{};
+        memset(maxId, 'a', kMaxIdentifierLength + 1u);
+        const char nulId[4] = {'g', '\0', 'i', 'd'};
+        Check(IsValidBuildId(StringView(maxId, kMaxIdentifierLength)) &&
+                      !IsValidBuildId(StringView(maxId, kMaxIdentifierLength + 1u)) &&
+                      !IsValidBuildId(StringView("", 0u)) && !IsValidGameId(StringView(nulId, 4u)) &&
+                      !IsValidGameId(StringView("bad\nid")) && !IsValidGameId(StringView("bad\rid")),
+              "G5 R7 IsValidBuildId/GameId enforce 1..63 byte and control-char bounds");
+        Check(ValidateSessionIdentity(SessionIdentity{"com.nova.game", "build-1.0", sid}) == ErrorCode::Ok &&
+                      ValidateSessionIdentity(SessionIdentity{"com.nova.game", "build-1.0", 0u}) ==
+                              ErrorCode::InvalidArgument &&
+                      ValidateSessionIdentity(SessionIdentity{"", "build-1.0", sid}) == ErrorCode::InvalidArgument &&
+                      ValidateSessionIdentity(SessionIdentity{"com.nova.game", "", sid}) == ErrorCode::InvalidArgument,
+              "G5 R7 ValidateSessionIdentity enforces valid gameId, buildId, and non-zero sessionId");
+        h.MixU64(CombineSessionId64(parts.low, parts.high));
+    }
 
     return h.Finish();
 }
