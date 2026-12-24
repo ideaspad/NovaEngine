@@ -30,15 +30,25 @@ int main() {
     RunTextTests(context);
     RunMathTests(context);
     RunMigrationTests(context);
+    if (Counted::live != 0 || FragileElement::live != 0) {
+        printf("FAIL <suite>: live test object leak detected (Counted::live=%d FragileElement::live=%d)\n",
+               Counted::live, FragileElement::live);
+        context.ReportInvariantFailure("live test object leak detected");
+    }
+    const bool passed = context.Finalize();
     printf("NOVA_FOUNDATION_TESTS summary cases=%llu checks=%llu failures=%llu failed_cases=%llu\n",
            static_cast<unsigned long long>(context.cases),
            static_cast<unsigned long long>(context.checks),
            static_cast<unsigned long long>(context.failures),
            static_cast<unsigned long long>(context.failedCases));
-    if (context.failures == 0) {
+    if (passed) {
         printf("NOVA_FOUNDATION_TESTS PASS\n");
+        fflush(stdout);
+        fflush(stderr);
         return 0;
     }
     printf("NOVA_FOUNDATION_TESTS FAIL\n");
+    fflush(stdout);
+    fflush(stderr);
     return 1;
 }

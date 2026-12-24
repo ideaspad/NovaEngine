@@ -17,8 +17,11 @@ int EmitSampleSchemaToStdout();
 int main(int argc, char** argv) {
     using namespace nova;
     using namespace nova::test;
-    if (argc >= 2 && strcmp(argv[1], "--emit-schema") == 0) {
-        return EmitSampleSchemaToStdout();
+    if (argc >= 2 && argv != nullptr && argv[1] != nullptr && strcmp(argv[1], "--emit-schema") == 0) {
+        const int emitExit = EmitSampleSchemaToStdout();
+        fflush(stdout);
+        fflush(stderr);
+        return emitExit;
     }
     TestContext context;
     printf("NOVA_REFLECTION_TESTS start\n");
@@ -34,15 +37,20 @@ int main(int argc, char** argv) {
     RunCallTests(context);
     RunSchemaTests(context);
     RunSchemaEvolutionTests(context);
+    const bool passed = context.Finalize();
     printf("NOVA_REFLECTION_TESTS summary cases=%llu checks=%llu failures=%llu failed_cases=%llu\n",
            static_cast<unsigned long long>(context.cases),
            static_cast<unsigned long long>(context.checks),
            static_cast<unsigned long long>(context.failures),
            static_cast<unsigned long long>(context.failedCases));
-    if (context.failures == 0) {
+    if (passed) {
         printf("NOVA_REFLECTION_TESTS PASS\n");
+        fflush(stdout);
+        fflush(stderr);
         return 0;
     }
     printf("NOVA_REFLECTION_TESTS FAIL\n");
+    fflush(stdout);
+    fflush(stderr);
     return 1;
 }
