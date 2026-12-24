@@ -62,6 +62,7 @@ struct LiveVfxSocketTransform {
 struct LiveVfxNodeBridgeConfig {
     uint32_t nodeRow = 0u;
     VfxStretchedBillboardParams stretch{};
+    VfxFlipbookParams flipbook{};
     float extraSpawnRatePerSec = 0.0f;
     uint32_t extraPoolCapacity = 0u;
     float extraLifetimeSec = 0.5f;
@@ -71,12 +72,68 @@ struct LiveVfxNodeBridgeConfig {
     int32_t extraLocalOrder = 0;
 
     [[nodiscard]] bool IsValid() const noexcept {
-        return stretch.IsValid() && isfinite(extraSpawnRatePerSec) && extraSpawnRatePerSec >= 0.0f &&
-               isfinite(extraLifetimeSec) && extraLifetimeSec > 0.0f && isfinite(extraVelocity.x) &&
-               isfinite(extraVelocity.y) && isfinite(extraSize.x) && isfinite(extraSize.y) && extraSize.x > 0.0f &&
-               extraSize.y > 0.0f && extraLocalOrder >= INT16_MIN && extraLocalOrder <= INT16_MAX;
+        return stretch.IsValid() && flipbook.IsValid() && isfinite(extraSpawnRatePerSec) &&
+               extraSpawnRatePerSec >= 0.0f && isfinite(extraLifetimeSec) && extraLifetimeSec > 0.0f &&
+               isfinite(extraVelocity.x) && isfinite(extraVelocity.y) && isfinite(extraSize.x) &&
+               isfinite(extraSize.y) && extraSize.x > 0.0f && extraSize.y > 0.0f && extraLocalOrder >= INT16_MIN &&
+               extraLocalOrder <= INT16_MAX;
     }
 };
+
+// Unified transactional per-instance override bundle propagated identically to CPU quads,
+// Analytic GPU 128 B frame uniforms, and Wave 4 Compute 128 B sim / 96 B draw uniform snapshots.
+struct LiveVfxUnifiedOverrideConfig {
+    uint32_t tintColorRGBA = 0xFFFFFFFFu;
+    float emissionRateScale = 1.0f;
+    float uniformScale = 1.0f;
+    VfxSimSpaceOverride simSpace = VfxSimSpaceOverride::Authored;
+    VfxStretchedBillboardParams stretch{};
+    VfxFlipbookParams flipbook{};
+
+    [[nodiscard]] bool IsValid() const noexcept {
+        return isfinite(emissionRateScale) && emissionRateScale >= 0.0f && isfinite(uniformScale) &&
+               uniformScale > 0.0f &&
+               (simSpace == VfxSimSpaceOverride::Authored || simSpace == VfxSimSpaceOverride::ForceLocal ||
+                simSpace == VfxSimSpaceOverride::ForceWorld) &&
+               stretch.IsValid() && flipbook.IsValid();
+    }
+};
+
+// Read-only prepared CPU quad entry including evaluated flipbook cell UVs and velocity stretch state.
+struct LiveVfxPreparedQuad {
+    uint16_t nodeRow = 0u;
+    Vec2 pos{0.0f, 0.0f};
+    Vec2 size{8.0f, 8.0f};
+    float rotationRad = 0.0f;
+    uint32_t colorRGBA = 0xFFFFFFFFu;
+    int32_t localOrder = 0;
+    Vec2 uvMin{0.0f, 0.0f};
+    Vec2 uvMax{1.0f, 1.0f};
+    uint32_t flipbookFrame = 0u;
+    bool hasFlipbook = false;
+    bool isStretched = false;
+    Vec2 boundsMin{0.0f, 0.0f};
+    Vec2 boundsMax{0.0f, 0.0f};
+};
+
+// Synchronized per-node Analytic (128 B) + Compute (128 B sim / 96 B draw) uniform snapshot.
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4324)
+#endif
+struct LiveVfxNodeUniformSnapshot {
+    uint32_t nodeRow = 0u;
+    uint32_t emitterId = 0u;
+    VfxExecutionPath path = VfxExecutionPath::Cpu;
+    uint64_t committedStep = 0u;
+    uint64_t overrideRevision = 0u;
+    vfx::analytic::AnalyticFrameUniforms analyticUniforms{};
+    vfx::compute::ComputeSimUniformsGpu computeSimUniforms{};
+    vfx::compute::ComputeDrawUniformsGpu computeDrawUniforms{};
+};
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
 // Read-only per-camera view descriptor for reusing a prepared multi-node VFX frame.
 struct LiveVfxCameraView {
@@ -314,7 +371,7 @@ public:
         m_cpuScratch.views = Array<vfx::VfxOutputExtractionView>(allocator);
         m_cpuScratch.quads = Array<vfx::VfxQuadInstanceCpu>(allocator);
         m_cpuScratch.trailPoints = Array<vfx::VfxTrailPointCpu>(allocator);
-        m_prepared.quads = Array<PreparedQuad>(allocator);
+        m_prepared.quads = Array<LiveVfxPreparedQuad>(allocator);
         m_prepared.trailVertices = Array<render::Vertex2D>(allocator);
         m_prepared.trailIndices = Array<uint16_t>(allocator);
         m_prepared.trailMeshes = Array<PreparedTrailMesh>(allocator);
@@ -363,10 +420,12 @@ public:
         }
         m_dynamicAcceptedSpawns = 0u;
         m_dynamicDroppedSpawns = 0u;
+        m_nextDynamicBirthSeq = 0u;
         m_deviceLost = false;
         m_emitting = true;
         m_initialized = true;
         m_prepared.valid = false;
+        RefreshNodeUniformSnapshots();
         return Result<void>::Success();
     }
 
@@ -420,6 +479,10 @@ public:
         m_prepared.Clear();
         m_prepared.valid = false;
         m_hasStagedOverrides = false;
+        for (uint32_t nr = 0u; nr < vfx::kNef1MaxNodes; ++nr) {
+            m_nodeUniformSnapshots[nr] = LiveVfxNodeUniformSnapshot{};
+        }
+        m_nextDynamicBirthSeq = 0u;
         m_emitting = false;
         m_initialized = false;
     }
@@ -442,6 +505,7 @@ public:
         if (AnyNodeEffectivelyLocal()) {
             m_prepared.valid = false;
         }
+        RefreshNodeUniformSnapshots();
         return Result<void>::Success();
     }
 
@@ -518,10 +582,27 @@ public:
         return Result<void>::Success();
     }
 
+    [[nodiscard]] Result<void> StageStretchedBillboard(const VfxStretchedBillboardParams& params) noexcept {
+        if (!m_initialized) {
+            return Error{ErrorCode::InvalidState, StringView("LiveVfx.MultiNode"), StringView("uninitialized"), 0u};
+        }
+        if (!params.IsValid()) {
+            return Error{ErrorCode::InvalidArgument, StringView("LiveVfx.MultiNode"),
+                         StringView("invalid stretched billboard params"), 0u};
+        }
+        EnsureStagedInitialized();
+        m_stagedOverrides.instanceStretch = params;
+        m_stagedOverrides.hasInstanceStretch = true;
+        return Result<void>::Success();
+    }
+
     [[nodiscard]] Result<void> StageStretchedBillboard(uint32_t nodeRow,
                                                        const VfxStretchedBillboardParams& params) noexcept {
         if (!m_initialized) {
             return Error{ErrorCode::InvalidState, StringView("LiveVfx.MultiNode"), StringView("uninitialized"), 0u};
+        }
+        if (nodeRow == UINT32_MAX) {
+            return StageStretchedBillboard(params);
         }
         if (nodeRow >= m_nodeCount || !params.IsValid()) {
             return Error{ErrorCode::InvalidArgument, StringView("LiveVfx.MultiNode"),
@@ -533,12 +614,104 @@ public:
         return Result<void>::Success();
     }
 
+    [[nodiscard]] Result<void> StageFlipbook(const VfxFlipbookParams& params) noexcept {
+        if (!m_initialized) {
+            return Error{ErrorCode::InvalidState, StringView("LiveVfx.MultiNode"), StringView("uninitialized"), 0u};
+        }
+        if (!params.IsValid()) {
+            return Error{ErrorCode::InvalidArgument, StringView("LiveVfx.MultiNode"),
+                         StringView("invalid flipbook params"), 0u};
+        }
+        EnsureStagedInitialized();
+        m_stagedOverrides.instanceFlipbook = params;
+        m_stagedOverrides.hasInstanceFlipbook = true;
+        return Result<void>::Success();
+    }
+
+    [[nodiscard]] Result<void> StageFlipbook(uint32_t nodeRow, const VfxFlipbookParams& params) noexcept {
+        if (!m_initialized) {
+            return Error{ErrorCode::InvalidState, StringView("LiveVfx.MultiNode"), StringView("uninitialized"), 0u};
+        }
+        if (nodeRow == UINT32_MAX) {
+            return StageFlipbook(params);
+        }
+        if (nodeRow >= m_nodeCount || !params.IsValid()) {
+            return Error{ErrorCode::InvalidArgument, StringView("LiveVfx.MultiNode"),
+                         StringView("invalid flipbook params"), nodeRow};
+        }
+        EnsureStagedInitialized();
+        m_stagedOverrides.flipbookOverrides[nodeRow] = params;
+        m_stagedOverrides.hasFlipbookOverride[nodeRow] = true;
+        return Result<void>::Success();
+    }
+
+    // Atomically validates and stages a unified override bundle (tint, rate, scale, simSpace, stretch, flipbook).
+    // On any invalid parameter (NaN/Inf/bad grid/bad stretch), neither staged nor committed state is mutated.
+    [[nodiscard]] Result<void> StageUnifiedOverrides(const LiveVfxUnifiedOverrideConfig& config) noexcept {
+        if (!m_initialized) {
+            return Error{ErrorCode::InvalidState, StringView("LiveVfx.MultiNode"), StringView("uninitialized"), 0u};
+        }
+        if (!config.IsValid()) {
+            return Error{ErrorCode::InvalidArgument, StringView("LiveVfx.MultiNode"),
+                         StringView("invalid unified VFX override config"), 0u};
+        }
+        EnsureStagedInitialized();
+        m_stagedOverrides.tintColorRGBA = config.tintColorRGBA;
+        m_stagedOverrides.emissionRateScale = config.emissionRateScale;
+        m_stagedOverrides.uniformScale = config.uniformScale;
+        m_stagedOverrides.simSpace = config.simSpace;
+        m_stagedOverrides.instanceStretch = config.stretch;
+        m_stagedOverrides.hasInstanceStretch = true;
+        m_stagedOverrides.instanceFlipbook = config.flipbook;
+        m_stagedOverrides.hasInstanceFlipbook = true;
+        for (uint32_t nr = 0u; nr < m_nodeCount; ++nr) {
+            m_stagedOverrides.hasStretchOverride[nr] = false;
+            m_stagedOverrides.hasFlipbookOverride[nr] = false;
+        }
+        return Result<void>::Success();
+    }
+
+    // Atomically validates, stages, and commits a unified override bundle; rolls back staged mutations on failure.
+    [[nodiscard]] Result<void> ApplyUnifiedOverrides(const LiveVfxUnifiedOverrideConfig& config) noexcept {
+        const auto staged = StageUnifiedOverrides(config);
+        if (staged.IsErr()) {
+            RollbackOverrides();
+            return staged;
+        }
+        const auto committed = CommitOverrides();
+        if (committed.IsErr()) {
+            RollbackOverrides();
+            return committed;
+        }
+        return Result<void>::Success();
+    }
+
     [[nodiscard]] Result<void> CommitOverrides() noexcept {
         if (!m_initialized) {
             return Error{ErrorCode::InvalidState, StringView("LiveVfx.MultiNode"), StringView("uninitialized"), 0u};
         }
         if (!m_hasStagedOverrides) {
             return Result<void>::Success();
+        }
+        // Preflight all staged fields before mutating committed state (all-or-nothing commit).
+        if (!isfinite(m_stagedOverrides.emissionRateScale) || m_stagedOverrides.emissionRateScale < 0.0f ||
+            !isfinite(m_stagedOverrides.uniformScale) || m_stagedOverrides.uniformScale <= 0.0f ||
+            (m_stagedOverrides.simSpace != VfxSimSpaceOverride::Authored &&
+             m_stagedOverrides.simSpace != VfxSimSpaceOverride::ForceLocal &&
+             m_stagedOverrides.simSpace != VfxSimSpaceOverride::ForceWorld) ||
+            (m_stagedOverrides.hasInstanceStretch && !m_stagedOverrides.instanceStretch.IsValid()) ||
+            (m_stagedOverrides.hasInstanceFlipbook && !m_stagedOverrides.instanceFlipbook.IsValid())) {
+            RollbackOverrides();
+            return Error{ErrorCode::InvalidArgument, StringView("LiveVfx.MultiNode"),
+                         StringView("invalid staged override at commit; rolled back"), 0u};
+        }
+        for (uint32_t nr = 0u; nr < m_nodeCount; ++nr) {
+            if ((m_stagedOverrides.hasStretchOverride[nr] && !m_stagedOverrides.stretchOverrides[nr].IsValid()) ||
+                (m_stagedOverrides.hasFlipbookOverride[nr] && !m_stagedOverrides.flipbookOverrides[nr].IsValid())) {
+                RollbackOverrides();
+                return Error{ErrorCode::InvalidArgument, StringView("LiveVfx.MultiNode"),
+                             StringView("invalid per-node staged override at commit; rolled back"), nr};
+            }
         }
         // Convert existing dynamic particles cleanly if simulation space toggled between Local and World.
         const VfxSimSpaceOverride prevSpace = m_committedOverrides.simSpace;
@@ -562,6 +735,7 @@ public:
         m_hasStagedOverrides = false;
         ++m_overrideRevision;
         m_prepared.valid = false;
+        RefreshNodeUniformSnapshots();
         return Result<void>::Success();
     }
 
@@ -577,6 +751,43 @@ public:
     [[nodiscard]] float CommittedUniformScale() const noexcept { return m_committedOverrides.uniformScale; }
     [[nodiscard]] VfxSimSpaceOverride CommittedSimSpace() const noexcept { return m_committedOverrides.simSpace; }
     [[nodiscard]] uint32_t PendingExplicitBurstCount() const noexcept { return m_committedOverrides.pendingBurstCount; }
+    [[nodiscard]] VfxStretchedBillboardParams CommittedStretch(uint32_t nodeRow = UINT32_MAX) const noexcept {
+        if (nodeRow == UINT32_MAX) {
+            return m_committedOverrides.hasInstanceStretch ? m_committedOverrides.instanceStretch
+                                                           : VfxStretchedBillboardParams{};
+        }
+        return EffectiveStretchForNode(nodeRow);
+    }
+    [[nodiscard]] VfxFlipbookParams CommittedFlipbook(uint32_t nodeRow = UINT32_MAX) const noexcept {
+        if (nodeRow == UINT32_MAX) {
+            return m_committedOverrides.hasInstanceFlipbook ? m_committedOverrides.instanceFlipbook
+                                                            : VfxFlipbookParams{};
+        }
+        return EffectiveFlipbookForNode(nodeRow);
+    }
+
+    [[nodiscard]] const LiveVfxNodeUniformSnapshot* TryGetNodeUniformSnapshot(uint32_t nodeRow) const noexcept {
+        if (!m_initialized || nodeRow >= m_nodeCount) {
+            return nullptr;
+        }
+        return &m_nodeUniformSnapshots[nodeRow];
+    }
+
+    [[nodiscard]] Result<void> BuildNodeUniformSnapshot(uint32_t nodeRow,
+                                                        const vfx::compute::ComputeViewportRect2D& viewport,
+                                                        LiveVfxNodeUniformSnapshot& outSnapshot) const noexcept {
+        if (!m_initialized || !m_plan.IsValid() || nodeRow >= m_nodeCount) {
+            return Error{ErrorCode::InvalidArgument, StringView("LiveVfx.MultiNode"),
+                         StringView("invalid nodeRow for uniform snapshot"), nodeRow};
+        }
+        if (!isfinite(viewport.minX) || !isfinite(viewport.minY) || !isfinite(viewport.maxX) ||
+            !isfinite(viewport.maxY) || !(viewport.maxX > viewport.minX) || !(viewport.maxY > viewport.minY)) {
+            return Error{ErrorCode::InvalidArgument, StringView("LiveVfx.MultiNode"),
+                         StringView("invalid viewport for uniform snapshot"), nodeRow};
+        }
+        outSnapshot = BuildNodeUniformSnapshotUnchecked(nodeRow, viewport);
+        return Result<void>::Success();
+    }
 
     void StopEmission() noexcept {
         m_emitting = false;
@@ -679,6 +890,7 @@ public:
         m_committedStep += steps;
         m_gpuDispatchesThisStep = 0u;
         m_prepared.valid = false;
+        RefreshNodeUniformSnapshots();
         return Result<void>::Success();
     }
 
@@ -775,6 +987,10 @@ public:
                     plan.Nodes()[nr].space == static_cast<uint8_t>(vfx::Nef1SpaceKind::Local);
                 const bool effectiveLocal = ResolveNodeLocalSpace(nr, m_committedOverrides.simSpace);
                 const VfxStretchedBillboardParams stretch = EffectiveStretchForNode(nr);
+                const VfxFlipbookParams flipbook = EffectiveFlipbookForNode(nr);
+                const float stepSec = 1.0f / static_cast<float>(m_clock.stepHz > 0u ? m_clock.stepHz : 60u);
+                const uint64_t planSeed = plan.Header().defaultSeed;
+                const uint64_t emitterKey = static_cast<uint64_t>(plan.Nodes()[nr].emitterId);
 
                 if (view.kind == vfx::VfxOutputViewKind::CpuQuad) {
                     const Span<const vfx::VfxCpuParticle> liveParticles = m_cpuInstance.NodeParticles(nr);
@@ -820,13 +1036,36 @@ public:
                             }
                         }
 
-                        PreparedQuad pq{};
+                        float ageSec = 0.0f;
+                        float normAge = 0.0f;
+                        uint64_t birthSeq = static_cast<uint64_t>(q);
+                        if (q < liveParticles.Size()) {
+                            const vfx::VfxCpuParticle& lp = liveParticles[q];
+                            const uint64_t ageSteps =
+                                m_committedStep >= lp.birthStep ? (m_committedStep - lp.birthStep) : 0u;
+                            ageSec = static_cast<float>(ageSteps) * stepSec;
+                            const float lifeSec = static_cast<float>(lp.lifetimeSteps) * stepSec;
+                            if (lifeSec > 0.0f) {
+                                normAge = ageSec / lifeSec;
+                                if (normAge < 0.0f) normAge = 0.0f;
+                                if (normAge > 1.0f) normAge = 1.0f;
+                            }
+                            birthSeq = lp.birthSeq;
+                        }
+                        const VfxFlipbookEvalResult fbEval =
+                            EvaluateVfxFlipbook(flipbook, ageSec, normAge, planSeed, emitterKey, birthSeq);
+
+                        LiveVfxPreparedQuad pq{};
                         pq.nodeRow = static_cast<uint16_t>(nr);
                         pq.pos = pos;
                         pq.size = sz;
                         pq.rotationRad = rot;
                         pq.colorRGBA = MultiplyVfxTintRGBA8(src.straightRgba, tintRgba);
                         pq.localOrder = src.localOrder;
+                        pq.uvMin = fbEval.uvMin;
+                        pq.uvMax = fbEval.uvMax;
+                        pq.flipbookFrame = fbEval.frameIndex;
+                        pq.hasFlipbook = fbEval.active;
                         pq.isStretched = stretched;
                         const float halfExtent = 0.5f * hypotf(sz.x, sz.y);
                         pq.boundsMin = Vec2(pos.x - halfExtent, pos.y - halfExtent);
@@ -854,10 +1093,12 @@ public:
         }
 
         // 3. Emit dynamic runtime-override particles (rate-scaled + explicit burst) into prepared quads.
+        const uint64_t dynPlanSeed = m_plan.IsValid() ? m_plan.Get()->Header().defaultSeed : m_instanceId;
         for (size_t i = 0u; i < m_dynamicParticles.Size(); ++i) {
             const DynamicParticle& dp = m_dynamicParticles.Data()[i];
             const bool effectiveLocal = ResolveNodeLocalSpace(dp.nodeRow, m_committedOverrides.simSpace);
             const VfxStretchedBillboardParams stretch = EffectiveStretchForNode(dp.nodeRow);
+            const VfxFlipbookParams flipbook = EffectiveFlipbookForNode(dp.nodeRow);
             Vec2 pos = dp.pos;
             Vec2 sz(dp.size.x * uScale, dp.size.y * uScale);
             float rot = 0.0f;
@@ -884,13 +1125,30 @@ public:
                     stretched = true;
                 }
             }
-            PreparedQuad pq{};
+            float normAge = 0.0f;
+            if (dp.lifetimeSec > 0.0f) {
+                normAge = dp.ageSec / dp.lifetimeSec;
+                if (normAge < 0.0f) normAge = 0.0f;
+                if (normAge > 1.0f) normAge = 1.0f;
+            }
+            const uint64_t emitterKey =
+                (m_plan.IsValid() && dp.nodeRow < m_plan.Get()->Nodes().Size())
+                    ? static_cast<uint64_t>(m_plan.Get()->Nodes()[dp.nodeRow].emitterId)
+                    : static_cast<uint64_t>(dp.nodeRow);
+            const VfxFlipbookEvalResult fbEval =
+                EvaluateVfxFlipbook(flipbook, dp.ageSec, normAge, dynPlanSeed, emitterKey, dp.birthSeq);
+
+            LiveVfxPreparedQuad pq{};
             pq.nodeRow = static_cast<uint16_t>(dp.nodeRow);
             pq.pos = pos;
             pq.size = sz;
             pq.rotationRad = rot;
             pq.colorRGBA = MultiplyVfxTintRGBA8(dp.colorRGBA, tintRgba);
             pq.localOrder = dp.localOrder;
+            pq.uvMin = fbEval.uvMin;
+            pq.uvMax = fbEval.uvMax;
+            pq.flipbookFrame = fbEval.frameIndex;
+            pq.hasFlipbook = fbEval.active;
             pq.isStretched = stretched;
             const float halfExtent = 0.5f * hypotf(sz.x, sz.y);
             pq.boundsMin = Vec2(pos.x - halfExtent, pos.y - halfExtent);
@@ -900,6 +1158,8 @@ public:
                              StringView("OOM appending dynamic prepared quad"), dp.nodeRow};
             }
         }
+
+        RefreshNodeUniformSnapshots();
 
         m_prepared.worldKey = m_worldKey;
         m_prepared.instanceId = m_instanceId;
@@ -994,12 +1254,13 @@ public:
 
         // 2. Reuse prepared CPU quads & velocity-aligned stretched billboards.
         for (size_t i = 0u; i < m_prepared.quads.Size(); ++i) {
-            const PreparedQuad& pq = m_prepared.quads.Data()[i];
+            const LiveVfxPreparedQuad& pq = m_prepared.quads.Data()[i];
             if (!intersectsCamera(pq.boundsMin, pq.boundsMax)) {
                 ++stats.culledOutputs;
                 continue;
             }
             const Rect2 dst(Vec2(pq.pos.x - pq.size.x * 0.5f, pq.pos.y - pq.size.y * 0.5f), pq.size);
+            const Rect2 srcUv(pq.uvMin, Vec2(pq.uvMax.x - pq.uvMin.x, pq.uvMax.y - pq.uvMin.y));
             render::DrawSubmitOptions opts{};
             opts.pipeline = renderer.QuadAlphaPipeline();
             opts.sampler = renderer.NearestSampler();
@@ -1008,8 +1269,8 @@ public:
             opts.zIndex = static_cast<int16_t>(pq.localOrder);
             opts.explicitStableOrder = inOutStableOrder++;
             opts.entityStableId = m_instanceId;
-            const auto dr = graphics.DrawImage(renderer.ParticleTexture(), Rect2(Vec2(0.0f, 0.0f), Vec2(1.0f, 1.0f)),
-                                               dst, pq.rotationRad, 0.35f, pq.colorRGBA, opts);
+            const auto dr =
+                graphics.DrawImage(renderer.ParticleTexture(), srcUv, dst, pq.rotationRad, 0.35f, pq.colorRGBA, opts);
             if (dr.IsErr()) {
                 return dr;
             }
@@ -1106,6 +1367,7 @@ public:
         m_vfxCaps = newCaps;
         m_gpuDispatchesThisStep = 0u;
         m_deviceLost = false;
+        RefreshNodeUniformSnapshots();
 
         // If a new live backend and renderer are provided, immediately verify rebuild readiness on the new generation.
         if (newBackend != nullptr && newRenderer != nullptr) {
@@ -1210,6 +1472,7 @@ public:
         return m_prepared.valid ? m_prepared.contentFingerprint : 0u;
     }
     [[nodiscard]] uint32_t PreparedQuadCount() const noexcept { return static_cast<uint32_t>(m_prepared.quads.Size()); }
+    [[nodiscard]] Span<const LiveVfxPreparedQuad> PreparedQuads() const noexcept { return m_prepared.quads.AsSpan(); }
     [[nodiscard]] uint32_t PreparedTrailCount() const noexcept {
         return static_cast<uint32_t>(m_prepared.trailMeshes.Size());
     }
@@ -1237,12 +1500,19 @@ private:
         uint32_t pendingBurstCount = 0u;
         uint32_t burstNodeRow = UINT32_MAX;
         VfxSimSpaceOverride simSpace = VfxSimSpaceOverride::Authored;
+        VfxStretchedBillboardParams instanceStretch{};
+        bool hasInstanceStretch = false;
+        VfxFlipbookParams instanceFlipbook{};
+        bool hasInstanceFlipbook = false;
         FixedArray<VfxStretchedBillboardParams, vfx::kNef1MaxNodes> stretchOverrides{};
         FixedArray<bool, vfx::kNef1MaxNodes> hasStretchOverride{};
+        FixedArray<VfxFlipbookParams, vfx::kNef1MaxNodes> flipbookOverrides{};
+        FixedArray<bool, vfx::kNef1MaxNodes> hasFlipbookOverride{};
     };
 
     struct DynamicParticle {
         uint32_t nodeRow = 0u;
+        uint64_t birthSeq = 0u;
         Vec2 pos{0.0f, 0.0f};
         Vec2 vel{0.0f, 0.0f};
         Vec2 size{8.0f, 8.0f};
@@ -1250,18 +1520,6 @@ private:
         int32_t localOrder = 0;
         float ageSec = 0.0f;
         float lifetimeSec = 0.5f;
-    };
-
-    struct PreparedQuad {
-        uint16_t nodeRow = 0u;
-        Vec2 pos{0.0f, 0.0f};
-        Vec2 size{8.0f, 8.0f};
-        float rotationRad = 0.0f;
-        uint32_t colorRGBA = 0xFFFFFFFFu;
-        int32_t localOrder = 0;
-        bool isStretched = false;
-        Vec2 boundsMin{0.0f, 0.0f};
-        Vec2 boundsMax{0.0f, 0.0f};
     };
 
     struct PreparedTrailMesh {
@@ -1285,7 +1543,7 @@ private:
         uint64_t overrideRevision = 0u;
         uint64_t socketHash = 0u;
         uint64_t contentFingerprint = 0u;
-        Array<PreparedQuad> quads;
+        Array<LiveVfxPreparedQuad> quads;
         Array<render::Vertex2D> trailVertices;
         Array<uint16_t> trailIndices;
         Array<PreparedTrailMesh> trailMeshes;
@@ -1333,10 +1591,216 @@ private:
         if (nodeRow < vfx::kNef1MaxNodes && m_committedOverrides.hasStretchOverride[nodeRow]) {
             return m_committedOverrides.stretchOverrides[nodeRow];
         }
+        if (m_committedOverrides.hasInstanceStretch) {
+            return m_committedOverrides.instanceStretch;
+        }
         if (nodeRow < vfx::kNef1MaxNodes) {
             return m_nodeConfigs[nodeRow].stretch;
         }
         return VfxStretchedBillboardParams{};
+    }
+
+    [[nodiscard]] VfxFlipbookParams EffectiveFlipbookForNode(uint32_t nodeRow) const noexcept {
+        if (nodeRow < vfx::kNef1MaxNodes && m_committedOverrides.hasFlipbookOverride[nodeRow]) {
+            return m_committedOverrides.flipbookOverrides[nodeRow];
+        }
+        if (m_committedOverrides.hasInstanceFlipbook) {
+            return m_committedOverrides.instanceFlipbook;
+        }
+        if (nodeRow < vfx::kNef1MaxNodes) {
+            return m_nodeConfigs[nodeRow].flipbook;
+        }
+        return VfxFlipbookParams{};
+    }
+
+    [[nodiscard]] LiveVfxNodeUniformSnapshot BuildNodeUniformSnapshotUnchecked(
+        uint32_t nodeRow, const vfx::compute::ComputeViewportRect2D& viewport) const noexcept {
+        LiveVfxNodeUniformSnapshot snap{};
+        snap.nodeRow = nodeRow;
+        snap.path = m_nodePaths[nodeRow];
+        snap.committedStep = m_committedStep;
+        snap.overrideRevision = m_overrideRevision;
+        if (!m_plan.IsValid() || nodeRow >= m_plan.Get()->Nodes().Size()) {
+            return snap;
+        }
+
+        const vfx::Nef1Plan& plan = *m_plan.Get();
+        const vfx::Nef1NodeRow& node = plan.Nodes()[nodeRow];
+        snap.emitterId = node.emitterId;
+
+        const uint64_t seed = plan.Header().defaultSeed;
+        const float stepSec = 1.0f / static_cast<float>(m_clock.stepHz > 0u ? m_clock.stepHz : 60u);
+        const bool effectiveLocal = ResolveNodeLocalSpace(nodeRow, m_committedOverrides.simSpace);
+        const uint32_t tintRgba = m_committedOverrides.tintColorRGBA;
+        const float uScale = m_committedOverrides.uniformScale;
+        const float rateScale = m_committedOverrides.emissionRateScale;
+        const VfxStretchedBillboardParams stretch = EffectiveStretchForNode(nodeRow);
+        const VfxFlipbookParams flipbook = EffectiveFlipbookForNode(nodeRow);
+
+        const float baseSizeX = fabsf(node.sizeX * uScale * (effectiveLocal ? m_socket.scale.x : 1.0f));
+        const float refBaseLen = baseSizeX > 0.0f ? baseSizeX : 1.0f;
+
+        // 1. Pack 128 B Wave 1 AnalyticFrameUniforms.
+        vfx::analytic::AnalyticFrameUniforms an{};
+        an.completedStepLo = static_cast<uint32_t>(m_committedStep & 0xFFFFFFFFu);
+        an.instanceSeedLo = static_cast<uint32_t>(seed & 0xFFFFFFFFu);
+        an.instanceSeedHi = static_cast<uint32_t>((seed >> 32u) & 0xFFFFFFFFu);
+        an.emitterIdLo = node.emitterId;
+        an.emitterIdHi = 0u;
+        an.stepSec = stepSec;
+        an.tintRGBA[0] = static_cast<float>(tintRgba & 0xFFu) / 255.0f;
+        an.tintRGBA[1] = static_cast<float>((tintRgba >> 8u) & 0xFFu) / 255.0f;
+        an.tintRGBA[2] = static_cast<float>((tintRgba >> 16u) & 0xFFu) / 255.0f;
+        an.tintRGBA[3] = static_cast<float>((tintRgba >> 24u) & 0xFFu) / 255.0f;
+        if (effectiveLocal) {
+            float s = 0.0f;
+            float c = 1.0f;
+            vfx::DeterministicSinCos(m_socket.rotationRad, s, c);
+            const float sx = m_socket.scale.x * uScale;
+            const float sy = m_socket.scale.y * uScale;
+            an.affineRow0[0] = c * sx;
+            an.affineRow0[1] = -s * sy;
+            an.affineRow0[2] = m_socket.position.x;
+            an.affineRow1[0] = s * sx;
+            an.affineRow1[1] = c * sy;
+            an.affineRow1[2] = m_socket.position.y;
+        } else {
+            an.affineRow0[0] = uScale;
+            an.affineRow0[1] = 0.0f;
+            an.affineRow0[2] = 0.0f;
+            an.affineRow1[0] = 0.0f;
+            an.affineRow1[1] = uScale;
+            an.affineRow1[2] = 0.0f;
+        }
+        vfx::analytic::SetAnalyticStretchUniforms(an, stretch.ToAnalyticConfig(refBaseLen));
+        vfx::analytic::SetAnalyticFlipbookUniforms(an, flipbook.ToAnalyticConfig());
+        snap.analyticUniforms = an;
+
+        // 2. Pack 128 B Wave 4 ComputeSimUniformsGpu (bit-consistent with PackComputeSimUniforms).
+        uint32_t simSpaceFlags = effectiveLocal ? static_cast<uint32_t>(vfx::compute::ComputeSimSpace_Local)
+                                                : static_cast<uint32_t>(vfx::compute::ComputeSimSpace_World);
+        if (tintRgba != 0xFFFFFFFFu) {
+            simSpaceFlags |= vfx::compute::ComputeSimFlag_TintOverride;
+        }
+        if (uScale != 1.0f) {
+            simSpaceFlags |= vfx::compute::ComputeSimFlag_UniformScaleOverride;
+        }
+        if (rateScale != 1.0f) {
+            simSpaceFlags |= vfx::compute::ComputeSimFlag_EmissionRateScaleOverride;
+        }
+        if (node.deathEdges.count != 0u) {
+            simSpaceFlags |= vfx::compute::ComputeSimFlag_CascadeEnabled;
+        }
+
+        vfx::compute::ComputeSimUniformsGpu sim{};
+        sim.capacity = node.maxParticles;
+        sim.substepLow = static_cast<uint32_t>(m_committedStep & 0xFFFFFFFFu);
+        sim.substepHigh = static_cast<uint32_t>((m_committedStep >> 32u) & 0xFFFFFFFFu);
+        sim.workgroupSize = vfx::compute::kDefaultWorkgroupSize;
+        sim.stepDt = stepSec;
+        sim.drag = 0.0f;
+        sim.speedLimit = node.speedLimit;
+        sim.flags = 0u;
+        sim.gravityX = 0.0f;
+        sim.gravityY = 0.0f;
+        sim.viewportMinX = viewport.minX;
+        sim.viewportMinY = viewport.minY;
+        sim.viewportMaxX = viewport.maxX;
+        sim.viewportMaxY = viewport.maxY;
+        sim.emitterId = node.emitterId;
+        sim.playGeneration = m_playGeneration;
+        sim.spawnRequestCount = 0u;
+        sim.blockCount = 1u;
+        sim.tintColorRGBA = tintRgba;
+        sim.uniformScale = uScale;
+        sim.emissionRateScale = rateScale;
+        sim.simSpaceFlags = simSpaceFlags;
+        sim.cascadeDepth = 0u;
+        sim.cascadeMaxDepth = vfx::compute::kComputeMaxCascadeLevels;
+        sim.cascadeSpawnCount = 0u;
+        sim.cascadeMaxFanOut = vfx::compute::kComputeDefaultMaxCascadeFanOutPerStep;
+        sim.cascadeChildEmitterId = 0u;
+        sim.cascadeInheritVel = 0.0f;
+        sim.localSpaceOriginX = m_socket.position.x;
+        sim.localSpaceOriginY = m_socket.position.y;
+        snap.computeSimUniforms = sim;
+
+        // 3. Pack 96 B Wave 4 ComputeDrawUniformsGpu (bit-consistent with PackComputeDrawUniforms).
+        const vfx::compute::ComputeStretchBillboardConfig cStretch = stretch.ToComputeConfig(refBaseLen);
+        const vfx::compute::ComputeFlipbookConfig cFlipbook = flipbook.ToComputeConfig();
+
+        vfx::compute::ComputeDrawUniformsGpu draw{};
+        draw.viewportOriginX = viewport.minX;
+        draw.viewportOriginY = viewport.minY;
+        draw.viewportSizeX = viewport.maxX - viewport.minX;
+        draw.viewportSizeY = viewport.maxY - viewport.minY;
+        draw.useVisibleIndices = 0u;
+        draw.visibleCountOverride = 0u;
+        draw.substepLow = static_cast<uint32_t>(m_committedStep & 0xFFFFFFFFu);
+
+        uint32_t drawFlags = vfx::compute::ComputeDrawFeature_None;
+        if (tintRgba != 0xFFFFFFFFu) {
+            drawFlags |= vfx::compute::ComputeDrawFeature_TintOverride;
+        }
+        if (uScale != 1.0f) {
+            drawFlags |= vfx::compute::ComputeDrawFeature_UniformScale;
+        }
+        if (effectiveLocal) {
+            drawFlags |= vfx::compute::ComputeDrawFeature_LocalSpace;
+        }
+        draw.tintColorRGBA = tintRgba;
+        draw.uniformScale = uScale;
+        draw.emissionRateScale = rateScale;
+        draw.simSpaceFlags = simSpaceFlags;
+        draw.localSpaceOriginX = m_socket.position.x;
+        draw.localSpaceOriginY = m_socket.position.y;
+
+        if (cStretch.enabled) {
+            drawFlags |= vfx::compute::ComputeDrawFeature_VelocityStretch;
+            draw.stretchLengthScale = cStretch.lengthScale;
+            draw.stretchSpeedScale = cStretch.speedScale;
+            draw.stretchMaxStretch = cStretch.maxStretch;
+        } else {
+            draw.stretchLengthScale = 1.0f;
+            draw.stretchSpeedScale = 0.0f;
+            draw.stretchMaxStretch = 0.0f;
+        }
+
+        const bool fbActive = (cFlipbook.cols > 1u || cFlipbook.rows > 1u);
+        draw.flipbookColsRows =
+            static_cast<uint32_t>(cFlipbook.cols) | (static_cast<uint32_t>(cFlipbook.rows) << 16u);
+        draw.flipbookFramesStart =
+            static_cast<uint32_t>(cFlipbook.frameCount) | (static_cast<uint32_t>(cFlipbook.startFrame) << 16u);
+        draw.flipbookFps = cFlipbook.fps;
+        draw.stepDt = stepSec;
+        if (fbActive) {
+            drawFlags |= vfx::compute::ComputeDrawFeature_Flipbook;
+            if (cFlipbook.loop) {
+                drawFlags |= vfx::compute::ComputeDrawFeature_FlipbookLoop;
+            }
+            if (cFlipbook.fps > 0.0f) {
+                drawFlags |= vfx::compute::ComputeDrawFeature_FlipbookUseFps;
+            }
+            if (cFlipbook.randomStartFrame) {
+                drawFlags |= vfx::compute::ComputeDrawFeature_FlipbookRandomStart;
+            }
+        }
+        draw.drawFeatureFlags = drawFlags;
+        draw.emitterId = node.emitterId;
+        draw.instanceSeedLow = static_cast<uint32_t>(seed & 0xFFFFFFFFu);
+        draw.instanceSeedHigh = static_cast<uint32_t>((seed >> 32u) & 0xFFFFFFFFu);
+        snap.computeDrawUniforms = draw;
+        return snap;
+    }
+
+    void RefreshNodeUniformSnapshots() noexcept {
+        if (!m_plan.IsValid()) {
+            return;
+        }
+        const vfx::compute::ComputeViewportRect2D defaultVp{0.0f, 0.0f, 640.0f, 384.0f};
+        for (uint32_t nr = 0u; nr < m_nodeCount && nr < vfx::kNef1MaxNodes; ++nr) {
+            m_nodeUniformSnapshots[nr] = BuildNodeUniformSnapshotUnchecked(nr, defaultVp);
+        }
     }
 
     [[nodiscard]] uint32_t CountDynamicParticlesForNode(uint32_t nodeRow) const noexcept {
@@ -1356,6 +1820,7 @@ private:
         const bool isLocal = ResolveNodeLocalSpace(nodeRow, m_committedOverrides.simSpace);
         DynamicParticle dp{};
         dp.nodeRow = nodeRow < m_nodeCount ? nodeRow : 0u;
+        dp.birthSeq = m_nextDynamicBirthSeq++;
         dp.pos = isLocal ? Vec2(0.0f, 0.0f) : m_socket.position;
         dp.vel = cfg.extraVelocity;
         if (dp.vel.x == 0.0f && dp.vel.y == 0.0f && m_plan.IsValid() && dp.nodeRow < m_plan.Get()->Nodes().Size()) {
@@ -1421,7 +1886,7 @@ private:
         }
     }
 
-    [[nodiscard]] bool TryAppendPreparedQuad(const PreparedQuad& pq) noexcept {
+    [[nodiscard]] bool TryAppendPreparedQuad(const LiveVfxPreparedQuad& pq) noexcept {
         if (m_prepared.quads.Size() >= m_prepared.quads.Capacity()) {
             const size_t nextCap = m_prepared.quads.Capacity() == 0u ? 32u : m_prepared.quads.Capacity() * 2u;
             if (!m_prepared.quads.Reserve(nextCap)) {
@@ -1573,7 +2038,7 @@ private:
         const uint32_t qCount = static_cast<uint32_t>(m_prepared.quads.Size());
         HashBytes(h, &qCount, sizeof(qCount));
         for (size_t i = 0u; i < m_prepared.quads.Size(); ++i) {
-            const PreparedQuad& pq = m_prepared.quads.Data()[i];
+            const LiveVfxPreparedQuad& pq = m_prepared.quads.Data()[i];
             HashBytes(h, &pq.nodeRow, sizeof(pq.nodeRow));
             HashF32(h, pq.pos.x);
             HashF32(h, pq.pos.y);
@@ -1581,6 +2046,12 @@ private:
             HashF32(h, pq.size.y);
             HashF32(h, pq.rotationRad);
             HashBytes(h, &pq.colorRGBA, sizeof(pq.colorRGBA));
+            HashF32(h, pq.uvMin.x);
+            HashF32(h, pq.uvMin.y);
+            HashF32(h, pq.uvMax.x);
+            HashF32(h, pq.uvMax.y);
+            const uint8_t fb = pq.hasFlipbook ? 1u : 0u;
+            HashBytes(h, &fb, sizeof(fb));
             const uint8_t st = pq.isStretched ? 1u : 0u;
             HashBytes(h, &st, sizeof(st));
         }
@@ -1635,7 +2106,9 @@ private:
     uint32_t m_dynamicCapacity = 0u;
     uint64_t m_dynamicAcceptedSpawns = 0u;
     uint64_t m_dynamicDroppedSpawns = 0u;
+    uint64_t m_nextDynamicBirthSeq = 0u;
 
+    FixedArray<LiveVfxNodeUniformSnapshot, vfx::kNef1MaxNodes> m_nodeUniformSnapshots{};
     PreparedFrame m_prepared{};
     uint64_t m_committedStep = 0u;
     uint32_t m_gpuDispatchesThisStep = 0u;

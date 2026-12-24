@@ -49,7 +49,51 @@ struct VfxStretchedBillboardParams {
     float minSpeedThreshold = 1e-3f;
 
     [[nodiscard]] bool IsValid() const noexcept;
+    [[nodiscard]] bool IsEnabled() const noexcept {
+        return mode == VfxQuadAlignmentMode::VelocityStretched && IsValid();
+    }
+    [[nodiscard]] vfx::analytic::AnalyticStretchConfig ToAnalyticConfig(float referenceBaseLength = 1.0f) const noexcept;
+    [[nodiscard]] vfx::compute::ComputeStretchBillboardConfig ToComputeConfig(
+        float referenceBaseLength = 1.0f) const noexcept;
 };
+
+// Unified flipbook / sprite-sheet atlas frame-stepping parameters (strictly zero-STL POD).
+// Matches Wave 1 Analytic (AnalyticFlipbookConfig) and Wave 3 Compute (ComputeFlipbookConfig) bit-consistently.
+struct VfxFlipbookParams {
+    uint16_t cols = 1u;
+    uint16_t rows = 1u;
+    uint16_t frameCount = 1u;
+    float fps = 0.0f;
+    uint16_t startFrame = 0u;
+    bool loop = true;
+    bool useFps = false;
+    bool randomStart = false;
+
+    [[nodiscard]] bool IsValid() const noexcept;
+    [[nodiscard]] bool IsActive() const noexcept { return IsValid() && (cols > 1u || rows > 1u); }
+    [[nodiscard]] vfx::analytic::AnalyticFlipbookConfig ToAnalyticConfig() const noexcept;
+    [[nodiscard]] vfx::compute::ComputeFlipbookConfig ToComputeConfig() const noexcept;
+};
+
+// Evaluated flipbook cell & clamped UV bounds matching Wave 1 Analytic and Wave 3 Compute evaluators.
+struct VfxFlipbookEvalResult {
+    bool active = false;
+    uint32_t frameIndex = 0u;
+    uint32_t cellIndex = 0u;
+    uint32_t col = 0u;
+    uint32_t row = 0u;
+    Vec2 uvMin{0.0f, 0.0f};
+    Vec2 uvMax{1.0f, 1.0f};
+};
+
+// Bit-consistent flipbook UV evaluation matching Analytic GPU & Compute GPU shaders.
+// Fails closed (returns inactive [0,1]x[0,1] rect) on zero/invalid grid; clamps cell UVs strictly to [0,1].
+[[nodiscard]] VfxFlipbookEvalResult EvaluateVfxFlipbook(const VfxFlipbookParams& params, float ageSec,
+                                                        float normalizedAge, uint64_t instanceSeed = 0u,
+                                                        uint64_t emitterId = 0u, uint64_t birthSeq = 0u) noexcept;
+
+// Transforms a local [0,1] corner UV into the evaluated flipbook cell rect with strict [0,1] clamping.
+[[nodiscard]] Vec2 ApplyVfxFlipbookUv(const VfxFlipbookEvalResult& eval, Vec2 cornerUv) noexcept;
 
 // Transactional per-instance (and optional per-emitter) runtime parameter override.
 struct VfxRuntimeParamOverride {
@@ -62,6 +106,7 @@ struct VfxRuntimeParamOverride {
     uint32_t pendingBurstCount = 0u;
     VfxSimSpaceOverride simSpace = VfxSimSpaceOverride::Authored;
     VfxStretchedBillboardParams stretch{};
+    VfxFlipbookParams flipbook{};
 
     [[nodiscard]] bool IsValid() const noexcept;
 };
@@ -135,6 +180,10 @@ public:
                                                   uint32_t burstCount) noexcept;
     [[nodiscard]] Result<void> StageSimSpace(uint64_t instanceId, uint32_t playGeneration, uint32_t emitterIndex,
                                              VfxSimSpaceOverride simSpace) noexcept;
+    [[nodiscard]] Result<void> StageFlipbook(uint64_t instanceId, uint32_t playGeneration, uint32_t emitterIndex,
+                                             const VfxFlipbookParams& flipbook) noexcept;
+    [[nodiscard]] Result<void> StageStretch(uint64_t instanceId, uint32_t playGeneration, uint32_t emitterIndex,
+                                            const VfxStretchedBillboardParams& stretch) noexcept;
     [[nodiscard]] Result<uint32_t> CommitStaged() noexcept;
     void RollbackStaged() noexcept;
 
@@ -418,9 +467,11 @@ struct VfxCanvasExtractionContext {
     // An offscreen world camera must not duplicate screen-space output.
     bool worldOutputsOnly = false;
 
-    // Optional committed dynamic runtime parameter overrides (tint, scale, stretch billboard, space toggle).
+    // Optional committed dynamic runtime parameter overrides (tint, scale, stretch billboard, flipbook, space toggle).
     const VfxRuntimeOverrideTable* runtimeOverrides = nullptr;
+    uint64_t flipbookInstanceSeed = 0u;
     uint32_t stretchedQuadsSubmitted = 0u;
+    uint32_t flipbookQuadsSubmitted = 0u;
 
     [[nodiscard]] uint64_t TotalUploadBytes() const noexcept {
         return quadUploadBytes + trailVertexUploadBytes + trailIndexUploadBytes + analyticBirthUploadBytes +
@@ -468,6 +519,7 @@ struct VfxCanvasExtractionContext {
         computeStateUploadBytes = 0u;
         lastComputeExclusion = vfx::compute::ComputeExclusionReason::None;
         stretchedQuadsSubmitted = 0u;
+        flipbookQuadsSubmitted = 0u;
     }
 };
 
@@ -479,7 +531,15 @@ public:
     CanvasQuadOutput2D& operator=(const CanvasQuadOutput2D&) = delete;
 
     [[nodiscard]] Result<void> Initialize(AllocatorContext allocator, size_t initialCapacity = 256u) noexcept;
-    void Reset() noexcept { m_scratchInstances.Reset(); }
+    void Reset() noexcept {
+        m_scratchInstances.Reset();
+        m_flipbook = VfxFlipbookParams{};
+    }
+
+    // Configures default flipbook parameters applied when no per-instance runtime override supplies one.
+    // Fails closed without mutating stored params on invalid grid/FPS.
+    [[nodiscard]] Result<void> SetFlipbookParams(const VfxFlipbookParams& params) noexcept;
+    [[nodiscard]] const VfxFlipbookParams& FlipbookParams() const noexcept { return m_flipbook; }
 
     [[nodiscard]] vfx::OutputType Type() const noexcept override { return vfx::OutputType::CanvasQuad; }
     [[nodiscard]] Result<void> ExtractCPU(const vfx::ParticleBufferSoA& particles, const vfx::EffectInstanceState& inst,
@@ -489,6 +549,7 @@ public:
 
 private:
     Array<render::Instance2D> m_scratchInstances;
+    VfxFlipbookParams m_flipbook{};
     bool m_initialized = false;
 };
 

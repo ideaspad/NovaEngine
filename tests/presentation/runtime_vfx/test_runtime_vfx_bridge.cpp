@@ -1482,6 +1482,580 @@ bool TestRuntimeNef1PlanBudgetAndForceGpuFailClosed(AllocatorContext allocator) 
     return true;
 }
 
+// ============================================================================
+// Test 9: Unified Flipbook UV Parity (CPU vs Analytic 128B vs Compute 96B)
+//         & CanvasQuadOutput2D Flipbook + Stretch Extraction
+// ============================================================================
+bool TestFlipbookUvParityAcrossCpuAnalyticAndCompute(AllocatorContext allocator) noexcept {
+    // 9a. Fail-closed validation of zero/invalid grids, out-of-range frames, bad FPS, NaN/Inf.
+    {
+        VfxFlipbookParams p{};
+        REQUIRE(p.IsValid() && !p.IsActive()); // Default 1x1 valid & inactive
+
+        VfxFlipbookParams badCols = p;
+        badCols.cols = 0u;
+        REQUIRE(!badCols.IsValid());
+        REQUIRE(!EvaluateVfxFlipbook(badCols, 0.25f, 0.5f).active);
+
+        VfxFlipbookParams badRows = p;
+        badRows.rows = 0u;
+        REQUIRE(!badRows.IsValid());
+
+        VfxFlipbookParams hugeGrid = p;
+        hugeGrid.cols = 256u;
+        REQUIRE(!hugeGrid.IsValid());
+
+        VfxFlipbookParams badFrames0{4u, 2u, 0u, 0.0f, 0u, true, false, false};
+        REQUIRE(!badFrames0.IsValid());
+
+        VfxFlipbookParams badFramesHi{4u, 2u, 9u, 0.0f, 0u, true, false, false};
+        REQUIRE(!badFramesHi.IsValid());
+
+        VfxFlipbookParams badStart{4u, 2u, 4u, 0.0f, 8u, true, false, false};
+        REQUIRE(!badStart.IsValid());
+
+        VfxFlipbookParams badFpsNan{4u, 2u, 8u, NAN, 0u, true, true, false};
+        REQUIRE(!badFpsNan.IsValid());
+
+        VfxFlipbookParams badFpsInf{4u, 2u, 8u, INFINITY, 0u, true, true, false};
+        REQUIRE(!badFpsInf.IsValid());
+
+        VfxFlipbookParams badFpsNeg{4u, 2u, 8u, -4.0f, 0u, true, true, false};
+        REQUIRE(!badFpsNeg.IsValid());
+
+        VfxFlipbookParams badFpsZeroWhenUseFps{4u, 2u, 8u, 0.0f, 0u, true, true, false};
+        REQUIRE(!badFpsZeroWhenUseFps.IsValid());
+
+        VfxFlipbookParams badFpsHi{4u, 2u, 8u, 300.0f, 0u, true, true, false};
+        REQUIRE(!badFpsHi.IsValid());
+    }
+
+    // Helper: bit-exact Wave 1 Analytic shader decoder from 128 B AnalyticFrameUniforms.
+    auto evalFromAnalyticUniforms = [](const vfx::analytic::AnalyticFrameUniforms& u, float ageSec, float normAge,
+                                       uint64_t birthSeq) noexcept -> VfxFlipbookEvalResult {
+        VfxFlipbookEvalResult out{};
+        const uint32_t cols = (u.alphaRecordCount >> 8u) & 0xFFu;
+        const uint32_t rows = (u.alphaRecordCount >> 16u) & 0xFFu;
+        if (cols == 0u || rows == 0u || (cols == 1u && rows == 1u)) {
+            return out;
+        }
+        const uint32_t startFrame = (u.alphaRecordCount >> 24u) & 0xFFu;
+        const uint32_t reqFrames = (u.curveTableHeight >> 16u) & 0xFFFFu;
+        const uint32_t fpsFixed8 = (u.sizeMaxCurveRow >> 16u) & 0xFFFFu;
+        const uint16_t flags = vfx::analytic::GetAnalyticFeatureFlags(u);
+        const uint32_t totalCells = cols * rows;
+        const uint32_t effStart = startFrame < totalCells ? startFrame : (totalCells - 1u);
+        const uint32_t maxAvail = totalCells - effStart;
+        uint32_t effFrames = (reqFrames == 0u || reqFrames > maxAvail) ? maxAvail : reqFrames;
+        if (effFrames == 0u) effFrames = 1u;
+
+        uint32_t rndOffset = 0u;
+        if ((flags & vfx::analytic::AnalyticFeature_FlipbookRandomStart) != 0u) {
+            const uint64_t seed =
+                static_cast<uint64_t>(u.instanceSeedLo) | (static_cast<uint64_t>(u.instanceSeedHi) << 32u);
+            const uint64_t emId = static_cast<uint64_t>(u.emitterIdLo) | (static_cast<uint64_t>(u.emitterIdHi) << 32u);
+            const uint32_t h = vfx::VfxChannelRngWord(seed, emId, birthSeq, vfx::analytic::kRngChannelFlipbookStart);
+            rndOffset = h % effFrames;
+        }
+        uint32_t rawFrame = 0u;
+        if ((flags & vfx::analytic::AnalyticFeature_FlipbookUseFps) != 0u && fpsFixed8 > 0u) {
+            const float fps = vfx::analytic::DecodeAnalyticFixed8(fpsFixed8);
+            const float safeAge = ageSec > 0.0f ? ageSec : 0.0f;
+            const float rawF = floorf(safeAge * fps);
+            rawFrame = rawF > 0.0f ? static_cast<uint32_t>(rawF) : 0u;
+        } else {
+            float cu = normAge < 0.0f ? 0.0f : (normAge > 1.0f ? 1.0f : normAge);
+            const uint32_t idx = static_cast<uint32_t>(floorf(cu * static_cast<float>(effFrames)));
+            rawFrame = idx < effFrames ? idx : (effFrames - 1u);
+        }
+        const uint32_t combined = rndOffset + rawFrame;
+        const uint32_t localFrame = ((flags & vfx::analytic::AnalyticFeature_FlipbookLoop) != 0u)
+                                        ? (combined % effFrames)
+                                        : (combined < effFrames ? combined : (effFrames - 1u));
+        const uint32_t cell = effStart + localFrame;
+        const uint32_t col = cell % cols;
+        const uint32_t row = cell / cols;
+        out.active = true;
+        out.frameIndex = localFrame;
+        out.cellIndex = cell;
+        out.col = col;
+        out.row = row;
+        out.uvMin = Vec2(static_cast<float>(col) / static_cast<float>(cols),
+                         static_cast<float>(row) / static_cast<float>(rows));
+        out.uvMax = Vec2(static_cast<float>(col + 1u) / static_cast<float>(cols),
+                         static_cast<float>(row + 1u) / static_cast<float>(rows));
+        return out;
+    };
+
+    // Helper: bit-exact Wave 3/4 Compute shader decoder from 96 B ComputeDrawUniformsGpu.
+    auto evalFromComputeUniforms = [](const vfx::compute::ComputeDrawUniformsGpu& u, float ageSec, float normAge,
+                                      uint64_t birthSeq) noexcept -> VfxFlipbookEvalResult {
+        VfxFlipbookEvalResult out{};
+        if ((u.drawFeatureFlags & vfx::compute::ComputeDrawFeature_Flipbook) == 0u) {
+            return out;
+        }
+        const uint32_t cols = u.flipbookColsRows & 0xFFFFu;
+        const uint32_t rows = (u.flipbookColsRows >> 16u) & 0xFFFFu;
+        const uint32_t reqFrames = u.flipbookFramesStart & 0xFFFFu;
+        const uint32_t startFrame = (u.flipbookFramesStart >> 16u) & 0xFFFFu;
+        if (cols == 0u || rows == 0u || (cols == 1u && rows == 1u)) {
+            return out;
+        }
+        const uint32_t totalCells = cols * rows;
+        const uint32_t effStart = startFrame < totalCells ? startFrame : (totalCells - 1u);
+        const uint32_t maxAvail = totalCells - effStart;
+        uint32_t effFrames = (reqFrames == 0u || reqFrames > maxAvail) ? maxAvail : reqFrames;
+        if (effFrames == 0u) effFrames = 1u;
+
+        uint32_t rndOffset = 0u;
+        if ((u.drawFeatureFlags & vfx::compute::ComputeDrawFeature_FlipbookRandomStart) != 0u) {
+            const uint64_t seed =
+                static_cast<uint64_t>(u.instanceSeedLow) | (static_cast<uint64_t>(u.instanceSeedHigh) << 32u);
+            const uint32_t h = vfx::VfxChannelRngWord(seed, static_cast<uint64_t>(u.emitterId), birthSeq,
+                                                      vfx::compute::kComputeRngChannelFlipbookStart);
+            rndOffset = h % effFrames;
+        }
+        uint32_t rawFrame = 0u;
+        if ((u.drawFeatureFlags & vfx::compute::ComputeDrawFeature_FlipbookUseFps) != 0u && u.flipbookFps > 0.0f) {
+            const float safeAge = ageSec > 0.0f ? ageSec : 0.0f;
+            const float rawF = floorf(safeAge * u.flipbookFps);
+            rawFrame = rawF > 0.0f ? static_cast<uint32_t>(rawF) : 0u;
+        } else {
+            float cu = normAge < 0.0f ? 0.0f : (normAge > 1.0f ? 1.0f : normAge);
+            const uint32_t idx = static_cast<uint32_t>(floorf(cu * static_cast<float>(effFrames)));
+            rawFrame = idx < effFrames ? idx : (effFrames - 1u);
+        }
+        const uint32_t combined = rndOffset + rawFrame;
+        const uint32_t localFrame = ((u.drawFeatureFlags & vfx::compute::ComputeDrawFeature_FlipbookLoop) != 0u)
+                                        ? (combined % effFrames)
+                                        : (combined < effFrames ? combined : (effFrames - 1u));
+        const uint32_t cell = effStart + localFrame;
+        const uint32_t col = cell % cols;
+        const uint32_t row = cell / cols;
+        out.active = true;
+        out.frameIndex = localFrame;
+        out.cellIndex = cell;
+        out.col = col;
+        out.row = row;
+        out.uvMin = Vec2(static_cast<float>(col) / static_cast<float>(cols),
+                         static_cast<float>(row) / static_cast<float>(rows));
+        out.uvMax = Vec2(static_cast<float>(col + 1u) / static_cast<float>(cols),
+                         static_cast<float>(row + 1u) / static_cast<float>(rows));
+        return out;
+    };
+
+    // 9b. Verify bit-identical UV parity across age-normalized, FPS+loop, FPS+clamp, and randomStart modes.
+    const VfxFlipbookParams cases[4] = {
+        {4u, 2u, 6u, 0.0f, 1u, true, false, false},  // Age-normalized, offset startFrame=1
+        {4u, 2u, 6u, 12.0f, 1u, true, true, false},  // FPS=12 looping
+        {4u, 2u, 6u, 12.0f, 1u, false, true, false}, // FPS=12 clamped
+        {4u, 4u, 12u, 8.0f, 2u, true, true, true},   // RandomStart + FPS=8 looping
+    };
+    const uint64_t kSeed = UINT64_C(0xCAFEBABE12345678);
+    const uint32_t kEmitterId = 20u;
+
+    for (uint32_t ci = 0u; ci < 4u; ++ci) {
+        const VfxFlipbookParams& fb = cases[ci];
+        REQUIRE(fb.IsValid() && fb.IsActive());
+        REQUIRE(vfx::analytic::ValidateAnalyticFlipbookConfig(fb.ToAnalyticConfig()));
+
+        vfx::analytic::AnalyticFrameUniforms anU{};
+        anU.instanceSeedLo = static_cast<uint32_t>(kSeed & 0xFFFFFFFFu);
+        anU.instanceSeedHi = static_cast<uint32_t>(kSeed >> 32u);
+        anU.emitterIdLo = kEmitterId;
+        vfx::analytic::SetAnalyticFlipbookUniforms(anU, fb.ToAnalyticConfig());
+
+        const auto cCfg = fb.ToComputeConfig();
+        vfx::compute::ComputeDrawUniformsGpu cmU{};
+        cmU.drawFeatureFlags = vfx::compute::ComputeDrawFeature_Flipbook |
+                               (cCfg.loop ? vfx::compute::ComputeDrawFeature_FlipbookLoop : 0u) |
+                               (cCfg.fps > 0.0f ? vfx::compute::ComputeDrawFeature_FlipbookUseFps : 0u) |
+                               (cCfg.randomStartFrame ? vfx::compute::ComputeDrawFeature_FlipbookRandomStart : 0u);
+        cmU.flipbookColsRows = static_cast<uint32_t>(cCfg.cols) | (static_cast<uint32_t>(cCfg.rows) << 16u);
+        cmU.flipbookFramesStart =
+            static_cast<uint32_t>(cCfg.frameCount) | (static_cast<uint32_t>(cCfg.startFrame) << 16u);
+        cmU.flipbookFps = cCfg.fps;
+        cmU.emitterId = kEmitterId;
+        cmU.instanceSeedLow = static_cast<uint32_t>(kSeed & 0xFFFFFFFFu);
+        cmU.instanceSeedHigh = static_cast<uint32_t>(kSeed >> 32u);
+
+        const float testAges[4] = {0.0f, 0.25f, 0.75f, 2.5f};
+        const float testNorms[4] = {0.0f, 0.33f, 0.75f, 1.25f}; // includes >1.0 clamping test
+        for (uint32_t si = 0u; si < 4u; ++si) {
+            const uint64_t bseq = static_cast<uint64_t>(si) * 7u + 3u;
+            const VfxFlipbookEvalResult cpuR =
+                EvaluateVfxFlipbook(fb, testAges[si], testNorms[si], kSeed, kEmitterId, bseq);
+            const VfxFlipbookEvalResult anR = evalFromAnalyticUniforms(anU, testAges[si], testNorms[si], bseq);
+            const VfxFlipbookEvalResult cmR = evalFromComputeUniforms(cmU, testAges[si], testNorms[si], bseq);
+
+            REQUIRE(cpuR.active && anR.active && cmR.active);
+            REQUIRE(cpuR.frameIndex == anR.frameIndex && cpuR.frameIndex == cmR.frameIndex);
+            REQUIRE(cpuR.cellIndex == anR.cellIndex && cpuR.cellIndex == cmR.cellIndex);
+            REQUIRE(cpuR.col == anR.col && cpuR.col == cmR.col);
+            REQUIRE(cpuR.row == anR.row && cpuR.row == cmR.row);
+            REQUIRE(cpuR.uvMin.x == anR.uvMin.x && cpuR.uvMin.x == cmR.uvMin.x);
+            REQUIRE(cpuR.uvMin.y == anR.uvMin.y && cpuR.uvMin.y == cmR.uvMin.y);
+            REQUIRE(cpuR.uvMax.x == anR.uvMax.x && cpuR.uvMax.x == cmR.uvMax.x);
+            REQUIRE(cpuR.uvMax.y == anR.uvMax.y && cpuR.uvMax.y == cmR.uvMax.y);
+            // Strict cell UV bounds in [0, 1].
+            REQUIRE(cpuR.uvMin.x >= 0.0f && cpuR.uvMin.y >= 0.0f && cpuR.uvMax.x <= 1.0f && cpuR.uvMax.y <= 1.0f);
+            REQUIRE(cpuR.uvMin.x < cpuR.uvMax.x && cpuR.uvMin.y < cpuR.uvMax.y);
+
+            // Out-of-range corner UV clamps strictly into the evaluated cell rect.
+            const Vec2 cLo = ApplyVfxFlipbookUv(cpuR, Vec2(-0.5f, -1.0f));
+            const Vec2 cHi = ApplyVfxFlipbookUv(cpuR, Vec2(1.5f, 2.0f));
+            REQUIRE(cLo.x == cpuR.uvMin.x && cLo.y == cpuR.uvMin.y);
+            REQUIRE(cHi.x == cpuR.uvMax.x && cHi.y == cpuR.uvMax.y);
+        }
+    }
+
+    // 9c. Verify CanvasQuadOutput2D::SetFlipbookParams & ExtractCPU apply flipbook UVs on both
+    //     standard quads AND velocity-stretched billboards identically.
+    DeviceDesc dd{};
+    dd.backend = BackendType::Null;
+    dd.uploadRingBytes = 4u * 1024u * 1024u;
+    BridgeTestDevice device(allocator, dd);
+    REQUIRE(device.IsInitialized());
+    Renderer2D renderer;
+    REQUIRE(InitTestRenderer(allocator, device, renderer));
+
+    CanvasQuadOutput2D quadOut;
+    OK(quadOut.Initialize(allocator, 16u));
+
+    // Invalid flipbook config rejected without mutating existing stored config.
+    VfxFlipbookParams validFb{4u, 2u, 6u, 10.0f, 1u, false, true, false};
+    OK(quadOut.SetFlipbookParams(validFb));
+    VfxFlipbookParams invalidFb{0u, 2u, 4u, 0.0f, 0u, true, false, false};
+    REQUIRE(quadOut.SetFlipbookParams(invalidFb).Code() == ErrorCode::InvalidArgument);
+    REQUIRE(quadOut.FlipbookParams().cols == 4u && quadOut.FlipbookParams().rows == 2u);
+
+    vfx::ParticleBufferSoA buf;
+    OK(buf.Allocate(allocator, 4u, vfx::Attr_Default2D | vfx::Attr_Rotation));
+    uint32_t s0 = 0u;
+    uint32_t s1 = 0u;
+    REQUIRE(buf.TryAllocateSlot(s0) && buf.TryAllocateSlot(s1));
+    buf.positions.Data()[s0] = vfx::Vec3(100.0f, 100.0f, 0.0f);
+    buf.positions.Data()[s1] = vfx::Vec3(140.0f, 100.0f, 0.0f);
+    buf.velocities.Data()[s0] = vfx::Vec3(80.0f, 0.0f, 0.0f);
+    buf.velocities.Data()[s1] = vfx::Vec3(0.0f, 120.0f, 0.0f);
+    buf.sizes.Data()[s0] = Vec2(10.0f, 10.0f);
+    buf.sizes.Data()[s1] = Vec2(10.0f, 10.0f);
+    buf.colorsRGBA.Data()[s0] = 0xFFFFFFFFu;
+    buf.colorsRGBA.Data()[s1] = 0xFFFFFFFFu;
+    buf.rotations.Data()[s0] = 0.0f;
+    buf.rotations.Data()[s1] = 0.0f;
+    buf.ages.Data()[s0] = 0.25f;      // at 10 fps -> rawFrame=2 -> cell=1+2=3 -> col=3, row=0 -> u=[0.75,1], v=[0,0.5]
+    buf.ages.Data()[s1] = 0.90f;      // at 10 fps, loop=false -> clamped to frame 5 -> cell=1+5=6 -> col=2, row=1 -> u=[0.5,0.75], v=[0.5,1]
+    buf.lifetimes.Data()[s0] = 1.0f;
+    buf.lifetimes.Data()[s1] = 1.0f;
+
+    VfxRuntimeOverrideTable ovTable;
+    OK(ovTable.Initialize(allocator, 8u));
+    VfxStretchedBillboardParams stretch{};
+    stretch.mode = VfxQuadAlignmentMode::VelocityStretched;
+    stretch.velocityStretchScale = 0.5f;
+    stretch.lengthScale = 1.0f;
+    stretch.minStretchRatio = 1.0f;
+    stretch.maxStretchRatio = 12.0f;
+    OK(ovTable.StageStretch(55u, 2u, 0u, stretch));
+    OK(ovTable.StageFlipbook(55u, 2u, 0u, validFb));
+    OK(ovTable.CommitStaged());
+
+    render::Graphics2D gfx;
+    OK(gfx.Initialize(allocator, 16u, 64u, 128u));
+    gfx.BeginFrame();
+    renderer.ConfigureGraphics(gfx);
+
+    vfx::OutputConfig outCfg{};
+    outCfg.type = vfx::OutputType::CanvasQuad;
+    outCfg.blendMode = static_cast<uint8_t>(vfx::BlendMode::Alpha);
+
+    vfx::EffectInstanceState inst{};
+    inst.instanceId = 55u;
+    inst.worldKey = 1u;
+    inst.emitterIndex = 0u;
+    inst.instanceHandle = vfx::EffectInstanceHandle{0u, 2u};
+    inst.outputConfig = &outCfg;
+
+    VfxCanvasExtractionContext dctx{};
+    dctx.graphics = &gfx;
+    dctx.fallbackTexture = renderer.ParticleTexture();
+    dctx.fallbackSampler = renderer.NearestSampler();
+    dctx.fallbackInstancedPipeline = renderer.QuadAlphaPipeline();
+    dctx.enableViewportCulling = false;
+    dctx.runtimeOverrides = &ovTable;
+
+    vfx::RenderExtractionContext rctx{};
+    rctx.worldKey = 1u;
+    rctx.userData = &dctx;
+    OK(quadOut.ExtractCPU(buf, inst, rctx));
+    REQUIRE(dctx.quadInstancesSubmitted == 2u);
+    REQUIRE(dctx.stretchedQuadsSubmitted == 2u);
+    REQUIRE(dctx.flipbookQuadsSubmitted == 2u);
+    REQUIRE(gfx.Instances().Size() == 2u);
+
+    const render::Instance2D& i0 = gfx.Instances()[0];
+    const render::Instance2D& i1 = gfx.Instances()[1];
+    REQUIRE(fabsf(i0.u0 - 0.75f) < 1e-6f && fabsf(i0.v0 - 0.0f) < 1e-6f);
+    REQUIRE(fabsf(i0.u1 - 1.0f) < 1e-6f && fabsf(i0.v1 - 0.5f) < 1e-6f);
+    REQUIRE(fabsf(i0.sx - 50.0f) < 1e-3f && fabsf(i0.rotation - 0.0f) < 1e-3f); // 10*1 + 80*0.5 = 50, +X
+
+    REQUIRE(fabsf(i1.u0 - 0.5f) < 1e-6f && fabsf(i1.v0 - 0.5f) < 1e-6f);
+    REQUIRE(fabsf(i1.u1 - 0.75f) < 1e-6f && fabsf(i1.v1 - 1.0f) < 1e-6f);
+    REQUIRE(fabsf(i1.sx - 70.0f) < 1e-3f && fabsf(i1.rotation - 1.5707963f) < 1e-3f); // 10*1 + 120*0.5 = 70, +Y
+
+    ovTable.Reset();
+    buf.Reset();
+    quadOut.Reset();
+    renderer.Shutdown();
+    puts("PASS TestFlipbookUvParityAcrossCpuAnalyticAndCompute");
+    return true;
+}
+
+// ============================================================================
+// Test 10: LiveVfxMultiNodeInstance Unified Transactional Flipbook, Stretch &
+//          Override Parity Across CPU Quads, Analytic 128B & Compute 128B/96B
+//          + Atomic Rollback on Invalid Config + Zero-Leak Cleanup
+// ============================================================================
+bool TestLiveVfxMultiNodeUnifiedParityAndRollback(AllocatorContext allocator) noexcept {
+    static_assert(sizeof(vfx::analytic::AnalyticFrameUniforms) == 128u);
+    static_assert(sizeof(vfx::compute::ComputeSimUniformsGpu) == 128u);
+    static_assert(sizeof(vfx::compute::ComputeDrawUniformsGpu) == 96u);
+
+    DeviceDesc dd{};
+    dd.backend = BackendType::Null;
+    dd.uploadRingBytes = 4u * 1024u * 1024u;
+    BridgeTestDevice device(allocator, dd);
+    REQUIRE(device.IsInitialized());
+
+    Renderer2D renderer;
+    REQUIRE(InitTestRenderer(allocator, device, renderer));
+
+    Shared<vfx::Nef1Plan> multiPlan;
+    Shared<vfx::Nef1Plan> gpuBurstPlan;
+    REQUIRE(CookPlan(allocator, StringView(kMultiNodeEffectJson), false, false, multiPlan));
+    REQUIRE(CookPlan(allocator, StringView(kSingleBurstEffectJson), true, false, gpuBurstPlan));
+
+    MockLiveGpuBackend mockGpu{};
+    mockGpu.allocator = allocator;
+    mockGpu.device = &device;
+    const LiveVfxBackend gpuBackend = mockGpu.Bind();
+
+    LiveVfxMultiNodeStartDesc start{};
+    start.plan = multiPlan;
+    start.worldKey = 19u;
+    start.instanceId = 512u;
+    start.playGeneration = 7u;
+    start.vfxCaps.deviceCaps = device.GetCaps();
+    start.initialSocket = LiveVfxSocketTransform{77u, Vec2(200.0f, 160.0f), 0.0f, Vec2(1.0f, 1.0f), false};
+
+    LiveVfxMultiNodeInstance fx;
+    OK(fx.Start(allocator, start, gpuBackend, renderer));
+    OK(fx.AttachGpuLiveNode(gpuBurstPlan, gpuBackend, renderer, false));
+    OK(fx.AdvanceSteps(6u)); // 6 steps at 60 Hz => ageSec = 0.10 s, node 1 lifetime = 0.5 s => normAge = 0.2
+    OK(fx.PrepareFrame(gpuBackend, renderer));
+
+    // 10a. Apply unified transactional override bundle across ALL 3 paths.
+    LiveVfxUnifiedOverrideConfig unified{};
+    unified.tintColorRGBA = 0xCC4488EEu;
+    unified.emissionRateScale = 1.5f;
+    unified.uniformScale = 2.0f;
+    unified.simSpace = VfxSimSpaceOverride::ForceWorld;
+    unified.stretch.mode = VfxQuadAlignmentMode::VelocityStretched;
+    unified.stretch.velocityStretchScale = 0.5f;
+    unified.stretch.lengthScale = 1.0f;
+    unified.stretch.minStretchRatio = 1.0f;
+    unified.stretch.maxStretchRatio = 12.0f;
+    unified.flipbook.cols = 4u;
+    unified.flipbook.rows = 2u;
+    unified.flipbook.frameCount = 6u;
+    unified.flipbook.startFrame = 1u;
+    unified.flipbook.fps = 20.0f; // 0.10 s * 20 fps = frame 2 -> cell 3 -> col=3, row=0 -> u=[0.75,1], v=[0,0.5]
+    unified.flipbook.loop = true;
+    unified.flipbook.useFps = true;
+    unified.flipbook.randomStart = false;
+
+    const uint64_t revBefore = fx.OverrideRevision();
+    OK(fx.ApplyUnifiedOverrides(unified));
+    REQUIRE(fx.OverrideRevision() == revBefore + 1u);
+    REQUIRE(!fx.HasStagedOverrides());
+    OK(fx.PrepareFrame(gpuBackend, renderer));
+
+    // Inspect Node 1 (world quad, base size [10, 6], vel [80, 0]):
+    // With uniformScale=2.0 -> baseLen = 20, stretch = 20*1.0 + 80*0.5 = 60, rotation = 0.0
+    // With flipbook 4x2 startFrame=1 frameCount=6 fps=20 at age=0.10s -> frame 2 -> cell 3 -> u=[0.75,1], v=[0,0.5]
+    const Span<const LiveVfxPreparedQuad> quads = fx.PreparedQuads();
+    bool verifiedNode1Cpu = false;
+    LiveVfxPreparedQuad node1Quad{};
+    for (size_t i = 0u; i < quads.Size(); ++i) {
+        if (quads[i].nodeRow == 1u) {
+            node1Quad = quads[i];
+            verifiedNode1Cpu = true;
+            break;
+        }
+    }
+    REQUIRE(verifiedNode1Cpu);
+    REQUIRE(node1Quad.isStretched && node1Quad.hasFlipbook);
+    REQUIRE(node1Quad.flipbookFrame == 2u);
+    REQUIRE(fabsf(node1Quad.size.x - 60.0f) < 1e-3f);
+    REQUIRE(fabsf(node1Quad.size.y - 12.0f) < 1e-3f);
+    REQUIRE(fabsf(node1Quad.rotationRad - 0.0f) < 1e-3f);
+    REQUIRE(fabsf(node1Quad.uvMin.x - 0.75f) < 1e-6f && fabsf(node1Quad.uvMin.y - 0.0f) < 1e-6f);
+    REQUIRE(fabsf(node1Quad.uvMax.x - 1.0f) < 1e-6f && fabsf(node1Quad.uvMax.y - 0.5f) < 1e-6f);
+    REQUIRE(node1Quad.colorRGBA == unified.tintColorRGBA);
+
+    // Verify DrawPreparedForCamera emits those exact flipbook UVs into Graphics2D::Instances().
+    render::Graphics2D gfx;
+    OK(gfx.Initialize(allocator, 64u, 256u, 512u));
+    gfx.BeginFrame();
+    renderer.ConfigureGraphics(gfx);
+    uint64_t ord = 1000u;
+    LiveVfxCameraView cam{};
+    cam.viewportId = 1u;
+    OK(fx.DrawPreparedForCamera(gfx, renderer, cam, ord));
+    bool foundDrawnFlipbookQuad = false;
+    for (size_t i = 0u; i < gfx.Instances().Size(); ++i) {
+        const render::Instance2D& inst2d = gfx.Instances()[i];
+        if (fabsf(inst2d.sx - 60.0f) < 1e-2f && fabsf(inst2d.u0 - 0.75f) < 1e-5f && fabsf(inst2d.u1 - 1.0f) < 1e-5f &&
+            fabsf(inst2d.v0 - 0.0f) < 1e-5f && fabsf(inst2d.v1 - 0.5f) < 1e-5f) {
+            foundDrawnFlipbookQuad = true;
+            break;
+        }
+    }
+    REQUIRE(foundDrawnFlipbookQuad);
+
+    // Verify Node 1 Analytic 128B & Compute 128B/96B uniform snapshots match CPU identically!
+    const LiveVfxNodeUniformSnapshot* snap1 = fx.TryGetNodeUniformSnapshot(1u);
+    REQUIRE(snap1 != nullptr);
+    REQUIRE(snap1->nodeRow == 1u && snap1->emitterId == 20u);
+    REQUIRE(snap1->committedStep == 6u && snap1->overrideRevision == fx.OverrideRevision());
+
+    // Analytic 128B parity check:
+    const auto& anU = snap1->analyticUniforms;
+    const uint16_t anFlags = vfx::analytic::GetAnalyticFeatureFlags(anU);
+    REQUIRE((anFlags & vfx::analytic::AnalyticFeature_VelocityStretch) != 0u);
+    REQUIRE((anFlags & vfx::analytic::AnalyticFeature_FlipbookLoop) != 0u);
+    REQUIRE((anFlags & vfx::analytic::AnalyticFeature_FlipbookUseFps) != 0u);
+    REQUIRE((anFlags & vfx::analytic::AnalyticFeature_FlipbookRandomStart) == 0u);
+    REQUIRE(((anU.alphaRecordCount >> 8u) & 0xFFu) == 4u);
+    REQUIRE(((anU.alphaRecordCount >> 16u) & 0xFFu) == 2u);
+    REQUIRE(((anU.alphaRecordCount >> 24u) & 0xFFu) == 1u);
+    REQUIRE(((anU.curveTableHeight >> 16u) & 0xFFFFu) == 6u);
+    REQUIRE(fabsf(vfx::analytic::DecodeAnalyticFixed8((anU.sizeMaxCurveRow >> 16u) & 0xFFFFu) - 20.0f) < 1e-4f);
+    // Analytic stretch math: effectiveSize.x = (10 * 2) * (affineRow1[3] + speed * affineRow0[3]) == 60.0!
+    const float anStretchFactor = anU.affineRow1[3] + 80.0f * anU.affineRow0[3];
+    const float anStretchedSizeX = (10.0f * unified.uniformScale) * anStretchFactor;
+    REQUIRE(fabsf(anStretchedSizeX - node1Quad.size.x) < 1e-3f);
+    REQUIRE(fabsf(anU.tintRGBA[0] - (static_cast<float>(unified.tintColorRGBA & 0xFFu) / 255.0f)) < 1e-5f);
+
+    // Compute 128B Sim & 96B Draw parity check:
+    const auto& cSim = snap1->computeSimUniforms;
+    const auto& cDraw = snap1->computeDrawUniforms;
+    REQUIRE(cSim.emitterId == 20u && cSim.playGeneration == 7u && cSim.substepLow == 6u);
+    REQUIRE(cSim.tintColorRGBA == unified.tintColorRGBA);
+    REQUIRE(fabsf(cSim.uniformScale - 2.0f) < 1e-6f);
+    REQUIRE(fabsf(cSim.emissionRateScale - 1.5f) < 1e-6f);
+    REQUIRE((cSim.simSpaceFlags & vfx::compute::ComputeSimSpace_Local) == 0u);
+    REQUIRE((cSim.simSpaceFlags & vfx::compute::ComputeSimFlag_TintOverride) != 0u);
+    REQUIRE((cSim.simSpaceFlags & vfx::compute::ComputeSimFlag_UniformScaleOverride) != 0u);
+    REQUIRE((cSim.simSpaceFlags & vfx::compute::ComputeSimFlag_EmissionRateScaleOverride) != 0u);
+
+    REQUIRE(cDraw.emitterId == 20u && cDraw.substepLow == 6u);
+    REQUIRE(cDraw.tintColorRGBA == unified.tintColorRGBA);
+    REQUIRE(fabsf(cDraw.uniformScale - 2.0f) < 1e-6f);
+    REQUIRE((cDraw.drawFeatureFlags & vfx::compute::ComputeDrawFeature_VelocityStretch) != 0u);
+    REQUIRE((cDraw.drawFeatureFlags & vfx::compute::ComputeDrawFeature_Flipbook) != 0u);
+    REQUIRE((cDraw.drawFeatureFlags & vfx::compute::ComputeDrawFeature_FlipbookLoop) != 0u);
+    REQUIRE((cDraw.drawFeatureFlags & vfx::compute::ComputeDrawFeature_FlipbookUseFps) != 0u);
+    REQUIRE((cDraw.drawFeatureFlags & vfx::compute::ComputeDrawFeature_FlipbookRandomStart) == 0u);
+    REQUIRE((cDraw.flipbookColsRows & 0xFFFFu) == 4u && ((cDraw.flipbookColsRows >> 16u) & 0xFFFFu) == 2u);
+    REQUIRE((cDraw.flipbookFramesStart & 0xFFFFu) == 6u && ((cDraw.flipbookFramesStart >> 16u) & 0xFFFFu) == 1u);
+    REQUIRE(fabsf(cDraw.flipbookFps - 20.0f) < 1e-6f);
+    // Compute stretch math: effectiveSize.x = (10 * 2) * (stretchLengthScale + speed * stretchSpeedScale) == 60.0!
+    const float cmStretchFactor = cDraw.stretchLengthScale + 80.0f * cDraw.stretchSpeedScale;
+    const float cmStretchedSizeX = (10.0f * cDraw.uniformScale) * cmStretchFactor;
+    REQUIRE(fabsf(cmStretchedSizeX - node1Quad.size.x) < 1e-3f);
+
+    // Custom viewport snapshot check (including bad viewport fail-closed rejection).
+    LiveVfxNodeUniformSnapshot vpSnap{};
+    REQUIRE(fx.BuildNodeUniformSnapshot(1u, vfx::compute::ComputeViewportRect2D{10.0f, 10.0f, 10.0f, 50.0f}, vpSnap)
+                .Code() == ErrorCode::InvalidArgument);
+    OK(fx.BuildNodeUniformSnapshot(1u, vfx::compute::ComputeViewportRect2D{16.0f, 24.0f, 336.0f, 264.0f}, vpSnap));
+    REQUIRE(fabsf(vpSnap.computeDrawUniforms.viewportOriginX - 16.0f) < 1e-6f);
+    REQUIRE(fabsf(vpSnap.computeDrawUniforms.viewportSizeX - 320.0f) < 1e-6f);
+    REQUIRE(fabsf(vpSnap.computeDrawUniforms.viewportSizeY - 240.0f) < 1e-6f);
+
+    // 10b. Atomic rollback on invalid configs (NaN, Inf, bad flipbook grid, bad stretch).
+    const uint64_t revGood = fx.OverrideRevision();
+    const uint64_t fpGood = fx.PreparedContentFingerprint();
+    const uint32_t genGood = fx.PlayGeneration();
+    const LiveVfxNodeUniformSnapshot snapBeforeBad = *fx.TryGetNodeUniformSnapshot(1u);
+
+    // Pre-stage a valid tint change, then attempt ApplyUnifiedOverrides with bad configs -> MUST roll back cleanly!
+    OK(fx.StageTint(0x11223344u));
+    REQUIRE(fx.HasStagedOverrides());
+
+    LiveVfxUnifiedOverrideConfig badNan = unified;
+    badNan.uniformScale = NAN;
+    REQUIRE(fx.ApplyUnifiedOverrides(badNan).Code() == ErrorCode::InvalidArgument);
+    REQUIRE(!fx.HasStagedOverrides());
+
+    LiveVfxUnifiedOverrideConfig badInf = unified;
+    badInf.emissionRateScale = INFINITY;
+    REQUIRE(fx.ApplyUnifiedOverrides(badInf).Code() == ErrorCode::InvalidArgument);
+
+    LiveVfxUnifiedOverrideConfig badGrid = unified;
+    badGrid.flipbook.cols = 0u;
+    REQUIRE(fx.ApplyUnifiedOverrides(badGrid).Code() == ErrorCode::InvalidArgument);
+
+    LiveVfxUnifiedOverrideConfig badFps = unified;
+    badFps.flipbook.useFps = true;
+    badFps.flipbook.fps = 0.0f;
+    REQUIRE(fx.ApplyUnifiedOverrides(badFps).Code() == ErrorCode::InvalidArgument);
+
+    LiveVfxUnifiedOverrideConfig badStretchRatio = unified;
+    badStretchRatio.stretch.minStretchRatio = 4.0f;
+    badStretchRatio.stretch.maxStretchRatio = 2.0f;
+    REQUIRE(fx.ApplyUnifiedOverrides(badStretchRatio).Code() == ErrorCode::InvalidArgument);
+
+    LiveVfxUnifiedOverrideConfig badStretchMax = unified;
+    badStretchMax.stretch.maxStretchRatio = 300.0f;
+    REQUIRE(fx.ApplyUnifiedOverrides(badStretchMax).Code() == ErrorCode::InvalidArgument);
+
+    LiveVfxUnifiedOverrideConfig badStretchNan = unified;
+    badStretchNan.stretch.velocityStretchScale = NAN;
+    REQUIRE(fx.ApplyUnifiedOverrides(badStretchNan).Code() == ErrorCode::InvalidArgument);
+
+    // StageFlipbook / StageStretchedBillboard direct bad inputs also leave state untouched.
+    REQUIRE(fx.StageFlipbook(99u, unified.flipbook).Code() == ErrorCode::InvalidArgument);
+    REQUIRE(fx.StageFlipbook(badGrid.flipbook).Code() == ErrorCode::InvalidArgument);
+    REQUIRE(fx.StageStretchedBillboard(badStretchNan.stretch).Code() == ErrorCode::InvalidArgument);
+
+    // Verify 100% immutability across ALL snapshots, revision, generation, and prepared fingerprint.
+    REQUIRE(!fx.HasStagedOverrides());
+    REQUIRE(fx.OverrideRevision() == revGood);
+    REQUIRE(fx.PlayGeneration() == genGood);
+    REQUIRE(fx.CommittedTintRGBA() == unified.tintColorRGBA);
+    REQUIRE(fx.PreparedContentFingerprint() == fpGood);
+    const LiveVfxNodeUniformSnapshot* snapAfterBad = fx.TryGetNodeUniformSnapshot(1u);
+    REQUIRE(snapAfterBad != nullptr);
+    REQUIRE(memcmp(&snapBeforeBad.analyticUniforms, &snapAfterBad->analyticUniforms,
+                   sizeof(vfx::analytic::AnalyticFrameUniforms)) == 0);
+    REQUIRE(memcmp(&snapBeforeBad.computeSimUniforms, &snapAfterBad->computeSimUniforms,
+                   sizeof(vfx::compute::ComputeSimUniformsGpu)) == 0);
+    REQUIRE(memcmp(&snapBeforeBad.computeDrawUniforms, &snapAfterBad->computeDrawUniforms,
+                   sizeof(vfx::compute::ComputeDrawUniformsGpu)) == 0);
+
+    // 10c. Zero-leak shutdown cleanup.
+    fx.Shutdown();
+    REQUIRE(!fx.IsInitialized());
+    REQUIRE(fx.TryGetNodeUniformSnapshot(0u) == nullptr);
+    REQUIRE(mockGpu.prepares == mockGpu.retires && mockGpu.liveTextures == 0u && mockGpu.invalidCalls == 0u);
+    renderer.Shutdown();
+    puts("PASS TestLiveVfxMultiNodeUnifiedParityAndRollback");
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -1495,6 +2069,8 @@ int main() {
     if (!TestVfxSystemMultiEmitterOverridesRollbackAndTelemetry(allocator)) return 1;
     if (!TestVfxCpuRuntimeMultiNodeOverridesAndTelemetry(allocator)) return 1;
     if (!TestRuntimeNef1PlanBudgetAndForceGpuFailClosed(allocator)) return 1;
+    if (!TestFlipbookUvParityAcrossCpuAnalyticAndCompute(allocator)) return 1;
+    if (!TestLiveVfxMultiNodeUnifiedParityAndRollback(allocator)) return 1;
     puts("ALL Runtime2D VFX Bridge Regression Tests PASSED");
     return 0;
 }

@@ -28,6 +28,16 @@ namespace {
 
 [[nodiscard]] bool IsFiniteF32(float v) noexcept { return isfinite(v) != 0; }
 
+[[nodiscard]] float Clamp01F32(float v) noexcept {
+    if (!(v > 0.0f)) {
+        return 0.0f;
+    }
+    if (v > 1.0f) {
+        return 1.0f;
+    }
+    return v;
+}
+
 [[nodiscard]] render::DrawGroupMode ResolveDrawGroupMode(const vfx::OutputConfig& cfg) noexcept {
     using Mode = render::DrawGroupMode;
     switch (vfx::CanvasDrawOrder(cfg)) {
@@ -376,8 +386,166 @@ bool VfxStretchedBillboardParams::IsValid() const noexcept {
     }
     return IsFiniteF32(velocityStretchScale) && velocityStretchScale >= 0.0f && IsFiniteF32(lengthScale) &&
            lengthScale > 0.0f && IsFiniteF32(minStretchRatio) && minStretchRatio > 0.0f &&
-           IsFiniteF32(maxStretchRatio) && maxStretchRatio >= minStretchRatio && IsFiniteF32(minSpeedThreshold) &&
-           minSpeedThreshold >= 0.0f;
+           IsFiniteF32(maxStretchRatio) && maxStretchRatio >= minStretchRatio && maxStretchRatio <= 255.99f &&
+           IsFiniteF32(minSpeedThreshold) && minSpeedThreshold >= 0.0f;
+}
+
+vfx::analytic::AnalyticStretchConfig VfxStretchedBillboardParams::ToAnalyticConfig(
+    float referenceBaseLength) const noexcept {
+    vfx::analytic::AnalyticStretchConfig cfg{};
+    if (!IsEnabled()) {
+        return cfg;
+    }
+    const float safeBase = (IsFiniteF32(referenceBaseLength) && referenceBaseLength > 0.0f) ? referenceBaseLength : 1.0f;
+    cfg.enabled = true;
+    cfg.lengthScale = lengthScale;
+    cfg.velocityScale = velocityStretchScale / safeBase;
+    cfg.maxStretch = maxStretchRatio;
+    return cfg;
+}
+
+vfx::compute::ComputeStretchBillboardConfig VfxStretchedBillboardParams::ToComputeConfig(
+    float referenceBaseLength) const noexcept {
+    vfx::compute::ComputeStretchBillboardConfig cfg{};
+    if (!IsEnabled()) {
+        return cfg;
+    }
+    const float safeBase = (IsFiniteF32(referenceBaseLength) && referenceBaseLength > 0.0f) ? referenceBaseLength : 1.0f;
+    cfg.enabled = true;
+    cfg.lengthScale = lengthScale;
+    cfg.speedScale = velocityStretchScale / safeBase;
+    cfg.maxStretch = maxStretchRatio;
+    return cfg;
+}
+
+bool VfxFlipbookParams::IsValid() const noexcept {
+    if (cols == 0u || rows == 0u || cols > 255u || rows > 255u) {
+        return false;
+    }
+    const uint32_t totalCells = static_cast<uint32_t>(cols) * static_cast<uint32_t>(rows);
+    if (frameCount == 0u || static_cast<uint32_t>(frameCount) > totalCells) {
+        return false;
+    }
+    if (startFrame > 255u || static_cast<uint32_t>(startFrame) >= totalCells) {
+        return false;
+    }
+    if (!IsFiniteF32(fps) || fps < 0.0f || fps > 255.99f) {
+        return false;
+    }
+    if (useFps && (!(fps > 0.0f) || vfx::analytic::EncodeAnalyticFixed8(fps) == 0u)) {
+        return false;
+    }
+    return true;
+}
+
+vfx::analytic::AnalyticFlipbookConfig VfxFlipbookParams::ToAnalyticConfig() const noexcept {
+    vfx::analytic::AnalyticFlipbookConfig cfg{};
+    if (!IsValid()) {
+        return cfg;
+    }
+    cfg.columns = cols;
+    cfg.rows = rows;
+    cfg.frameCount = frameCount;
+    cfg.startFrame = startFrame;
+    cfg.fps = useFps ? fps : 0.0f;
+    cfg.loop = loop;
+    cfg.randomStartFrame = randomStart;
+    return cfg;
+}
+
+vfx::compute::ComputeFlipbookConfig VfxFlipbookParams::ToComputeConfig() const noexcept {
+    vfx::compute::ComputeFlipbookConfig cfg{};
+    if (!IsValid()) {
+        return cfg;
+    }
+    cfg.cols = cols;
+    cfg.rows = rows;
+    cfg.frameCount = frameCount;
+    cfg.startFrame = startFrame;
+    cfg.fps = useFps ? fps : 0.0f;
+    cfg.loop = loop;
+    cfg.randomStartFrame = randomStart;
+    return cfg;
+}
+
+VfxFlipbookEvalResult EvaluateVfxFlipbook(const VfxFlipbookParams& params, float ageSec, float normalizedAge,
+                                          uint64_t instanceSeed, uint64_t emitterId, uint64_t birthSeq) noexcept {
+    VfxFlipbookEvalResult out{};
+    if (!params.IsValid() || (params.cols == 1u && params.rows == 1u)) {
+        return out;
+    }
+
+    const uint32_t cols = params.cols;
+    const uint32_t rows = params.rows;
+    const uint32_t totalCells = cols * rows;
+    const uint32_t effStart =
+        static_cast<uint32_t>(params.startFrame) < totalCells ? static_cast<uint32_t>(params.startFrame)
+                                                              : (totalCells - 1u);
+    const uint32_t maxAvail = totalCells - effStart;
+    uint32_t effFrames =
+        (params.frameCount == 0u || static_cast<uint32_t>(params.frameCount) > maxAvail)
+            ? maxAvail
+            : static_cast<uint32_t>(params.frameCount);
+    if (effFrames == 0u) {
+        effFrames = 1u;
+    }
+
+    uint32_t rndOffset = 0u;
+    if (params.randomStart) {
+        const uint32_t h = vfx::VfxChannelRngWord(instanceSeed, emitterId, birthSeq,
+                                                  vfx::analytic::kRngChannelFlipbookStart);
+        rndOffset = h % effFrames;
+    }
+
+    uint32_t rawFrame = 0u;
+    if (params.useFps && params.fps > 0.0f && IsFiniteF32(params.fps)) {
+        const float safeAge = (IsFiniteF32(ageSec) && ageSec > 0.0f) ? ageSec : 0.0f;
+        const float rawF = floorf(safeAge * params.fps);
+        if (rawF > 0.0f) {
+            if (rawF >= 4294967040.0f) {
+                rawFrame = params.loop ? static_cast<uint32_t>(fmodf(rawF, static_cast<float>(effFrames)))
+                                       : (effFrames - 1u);
+            } else {
+                rawFrame = static_cast<uint32_t>(rawF);
+            }
+        }
+    } else {
+        const float clampedU = Clamp01F32(normalizedAge);
+        const uint32_t idx = static_cast<uint32_t>(floorf(clampedU * static_cast<float>(effFrames)));
+        rawFrame = idx < effFrames ? idx : (effFrames - 1u);
+    }
+
+    const uint64_t combined = static_cast<uint64_t>(rndOffset) + static_cast<uint64_t>(rawFrame);
+    const uint32_t localFrame =
+        params.loop ? static_cast<uint32_t>(combined % static_cast<uint64_t>(effFrames))
+                    : (combined < static_cast<uint64_t>(effFrames) ? static_cast<uint32_t>(combined)
+                                                                   : (effFrames - 1u));
+    const uint32_t cell = effStart + localFrame;
+    const uint32_t col = cell % cols;
+    const uint32_t row = cell / cols;
+
+    const float invCols = 1.0f / static_cast<float>(cols);
+    const float invRows = 1.0f / static_cast<float>(rows);
+
+    out.active = true;
+    out.frameIndex = localFrame;
+    out.cellIndex = cell;
+    out.col = col;
+    out.row = row;
+    out.uvMin = Vec2(Clamp01F32(static_cast<float>(col) * invCols), Clamp01F32(static_cast<float>(row) * invRows));
+    out.uvMax =
+        Vec2(Clamp01F32(static_cast<float>(col + 1u) * invCols), Clamp01F32(static_cast<float>(row + 1u) * invRows));
+    return out;
+}
+
+Vec2 ApplyVfxFlipbookUv(const VfxFlipbookEvalResult& eval, Vec2 cornerUv) noexcept {
+    if (!eval.active) {
+        return cornerUv;
+    }
+    const float u = Clamp01F32(cornerUv.x);
+    const float v = Clamp01F32(cornerUv.y);
+    return Vec2(Clamp01F32(eval.uvMin.x + (eval.uvMax.x - eval.uvMin.x) * u),
+                Clamp01F32(eval.uvMin.y + (eval.uvMax.y - eval.uvMin.y) * v));
 }
 
 bool VfxRuntimeParamOverride::IsValid() const noexcept {
@@ -394,7 +562,7 @@ bool VfxRuntimeParamOverride::IsValid() const noexcept {
         simSpace != VfxSimSpaceOverride::ForceWorld) {
         return false;
     }
-    return stretch.IsValid();
+    return stretch.IsValid() && flipbook.IsValid();
 }
 
 uint32_t MultiplyVfxTintRGBA8(uint32_t colorRGBA, uint32_t tintRGBA) noexcept {
@@ -539,6 +707,54 @@ Result<void> VfxRuntimeOverrideTable::StageSimSpace(uint64_t instanceId, uint32_
         entry.emitterIndex = emitterIndex;
     }
     entry.simSpace = simSpace;
+    return StageOverride(entry);
+}
+
+Result<void> VfxRuntimeOverrideTable::StageFlipbook(uint64_t instanceId, uint32_t playGeneration, uint32_t emitterIndex,
+                                                    const VfxFlipbookParams& flipbook) noexcept {
+    if (!m_initialized) {
+        return Result<void>::Failure(MakeVfxOutputError(ErrorCode::InvalidState, "override table uninitialized", 96u));
+    }
+    if (!flipbook.IsValid()) {
+        return Result<void>::Failure(MakeVfxOutputError(ErrorCode::InvalidArgument, "invalid flipbook params", 96u));
+    }
+    VfxRuntimeParamOverride entry{};
+    const size_t stagedIdx = FindIndex(m_staged, instanceId, playGeneration, emitterIndex);
+    if (stagedIdx < m_staged.Size()) {
+        entry = m_staged.Data()[stagedIdx];
+    } else if (const VfxRuntimeParamOverride* committed = FindCommitted(instanceId, playGeneration, emitterIndex)) {
+        entry = *committed;
+        entry.emitterIndex = emitterIndex;
+    } else {
+        entry.instanceId = instanceId;
+        entry.playGeneration = playGeneration;
+        entry.emitterIndex = emitterIndex;
+    }
+    entry.flipbook = flipbook;
+    return StageOverride(entry);
+}
+
+Result<void> VfxRuntimeOverrideTable::StageStretch(uint64_t instanceId, uint32_t playGeneration, uint32_t emitterIndex,
+                                                   const VfxStretchedBillboardParams& stretch) noexcept {
+    if (!m_initialized) {
+        return Result<void>::Failure(MakeVfxOutputError(ErrorCode::InvalidState, "override table uninitialized", 96u));
+    }
+    if (!stretch.IsValid()) {
+        return Result<void>::Failure(MakeVfxOutputError(ErrorCode::InvalidArgument, "invalid stretch params", 96u));
+    }
+    VfxRuntimeParamOverride entry{};
+    const size_t stagedIdx = FindIndex(m_staged, instanceId, playGeneration, emitterIndex);
+    if (stagedIdx < m_staged.Size()) {
+        entry = m_staged.Data()[stagedIdx];
+    } else if (const VfxRuntimeParamOverride* committed = FindCommitted(instanceId, playGeneration, emitterIndex)) {
+        entry = *committed;
+        entry.emitterIndex = emitterIndex;
+    } else {
+        entry.instanceId = instanceId;
+        entry.playGeneration = playGeneration;
+        entry.emitterIndex = emitterIndex;
+    }
+    entry.stretch = stretch;
     return StageOverride(entry);
 }
 
@@ -903,6 +1119,15 @@ Result<void> CanvasQuadOutput2D::Initialize(AllocatorContext allocator, size_t i
     return Result<void>::Success();
 }
 
+Result<void> CanvasQuadOutput2D::SetFlipbookParams(const VfxFlipbookParams& params) noexcept {
+    if (!params.IsValid()) {
+        return Result<void>::Failure(
+            MakeVfxOutputError(ErrorCode::InvalidArgument, "invalid CanvasQuadOutput2D flipbook params", 17u));
+    }
+    m_flipbook = params;
+    return Result<void>::Success();
+}
+
 Result<void> CanvasQuadOutput2D::ExtractCPU(const vfx::ParticleBufferSoA& particles,
                                             const vfx::EffectInstanceState& inst,
                                             vfx::RenderExtractionContext& ctx) noexcept {
@@ -972,7 +1197,16 @@ Result<void> CanvasQuadOutput2D::ExtractCPU(const vfx::ParticleBufferSoA& partic
     const bool hasSize = particles.HasAttr(vfx::Attr_Size);
     const bool hasColor = particles.HasAttr(vfx::Attr_Color);
     const bool hasRot = particles.HasAttr(vfx::Attr_Rotation);
-    const bool hasSubUv = particles.HasAttr(vfx::Attr_SubUV) && inst.subUvColumns > 0u && inst.subUvRows > 0u;
+    const bool hasAge = particles.HasAttr(vfx::Attr_Age);
+    const bool hasLifetime = particles.HasAttr(vfx::Attr_Lifetime);
+    const VfxFlipbookParams* activeFlipbook = nullptr;
+    if (dynOv != nullptr && dynOv->flipbook.IsActive()) {
+        activeFlipbook = &dynOv->flipbook;
+    } else if (m_flipbook.IsActive()) {
+        activeFlipbook = &m_flipbook;
+    }
+    const bool hasSubUv =
+        (activeFlipbook == nullptr) && particles.HasAttr(vfx::Attr_SubUV) && inst.subUvColumns > 0u && inst.subUvRows > 0u;
     const float invCols = hasSubUv ? (1.0f / static_cast<float>(inst.subUvColumns)) : 1.0f;
     const float invRows = hasSubUv ? (1.0f / static_cast<float>(inst.subUvRows)) : 1.0f;
 
@@ -981,13 +1215,18 @@ Result<void> CanvasQuadOutput2D::ExtractCPU(const vfx::ParticleBufferSoA& partic
     const Vec2* sizes = hasSize ? particles.sizes.Data() : nullptr;
     const uint32_t* colors = hasColor ? particles.colorsRGBA.Data() : nullptr;
     const float* rotations = hasRot ? particles.rotations.Data() : nullptr;
+    const float* ages = (activeFlipbook != nullptr && hasAge) ? particles.ages.Data() : nullptr;
+    const float* lifetimes = (activeFlipbook != nullptr && hasLifetime) ? particles.lifetimes.Data() : nullptr;
     const uint16_t* frames = hasSubUv ? particles.subUvFrames.Data() : nullptr;
     const uint32_t packedFlags = render::PackInstanceFlags(0u, render::ShapeType2D::Sprite, outCfg.blendMode, 0u);
+    const uint64_t flipbookSeed =
+        domainCtx.flipbookInstanceSeed != 0u ? domainCtx.flipbookInstanceSeed : inst.instanceId;
 
     double batchCoveragePx2 = 0.0;
     const double areaScale =
         static_cast<double>(vpInfo.screenScaleX) * static_cast<double>(vpInfo.screenScaleY);
     uint32_t stretchedCount = 0u;
+    uint32_t flipbookCount = 0u;
 
     for (size_t i = 0u; i < count; ++i) {
         render::Instance2D quad{};
@@ -1027,14 +1266,28 @@ Result<void> CanvasQuadOutput2D::ExtractCPU(const vfx::ParticleBufferSoA& partic
         const uint32_t tintedColor = MultiplyVfxTintRGBA8(hasColor ? colors[i] : 0xFFFFFFFFu, tintRgba);
         quad.colorRGBA = vfx::EncodeColorForBlendMode(tintedColor, outCfg.blendMode);
         quad.packedFlags = packedFlags;
-        if (hasSubUv) {
+        if (activeFlipbook != nullptr) {
+            const float ageSec = ages != nullptr ? ages[i] : 0.0f;
+            const float lifeSec = lifetimes != nullptr ? lifetimes[i] : 0.0f;
+            const float normAge = (IsFiniteF32(lifeSec) && lifeSec > 0.0f) ? Clamp01F32(ageSec / lifeSec) : 0.0f;
+            const VfxFlipbookEvalResult fb = EvaluateVfxFlipbook(
+                *activeFlipbook, ageSec, normAge, flipbookSeed, static_cast<uint64_t>(inst.emitterIndex),
+                static_cast<uint64_t>(i));
+            quad.u0 = fb.uvMin.x;
+            quad.v0 = fb.uvMin.y;
+            quad.u1 = fb.uvMax.x;
+            quad.v1 = fb.uvMax.y;
+            if (fb.active) {
+                ++flipbookCount;
+            }
+        } else if (hasSubUv) {
             const uint32_t frame = static_cast<uint32_t>(frames[i]);
             const uint32_t col = frame % inst.subUvColumns;
             const uint32_t row = (frame / inst.subUvColumns) % inst.subUvRows;
-            quad.u0 = static_cast<float>(col) * invCols;
-            quad.v0 = static_cast<float>(row) * invRows;
-            quad.u1 = static_cast<float>(col + 1u) * invCols;
-            quad.v1 = static_cast<float>(row + 1u) * invRows;
+            quad.u0 = Clamp01F32(static_cast<float>(col) * invCols);
+            quad.v0 = Clamp01F32(static_cast<float>(row) * invRows);
+            quad.u1 = Clamp01F32(static_cast<float>(col + 1u) * invCols);
+            quad.v1 = Clamp01F32(static_cast<float>(row + 1u) * invRows);
         } else {
             quad.u0 = 0.0f;
             quad.v0 = 0.0f;
@@ -1066,6 +1319,7 @@ Result<void> CanvasQuadOutput2D::ExtractCPU(const vfx::ParticleBufferSoA& partic
     ++domainCtx.quadBatchesSubmitted;
     domainCtx.quadInstancesSubmitted += static_cast<uint32_t>(count);
     domainCtx.stretchedQuadsSubmitted += stretchedCount;
+    domainCtx.flipbookQuadsSubmitted += flipbookCount;
     domainCtx.quadUploadBytes += static_cast<uint64_t>(count) * static_cast<uint64_t>(sizeof(render::Instance2D));
     domainCtx.estimatedQuadCoveragePx2 += batchCoveragePx2;
     return Result<void>::Success();
