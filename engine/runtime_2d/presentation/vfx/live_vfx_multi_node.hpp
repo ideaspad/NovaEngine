@@ -13,6 +13,21 @@
 #include "sequence/span.hpp"
 #include "vfx_canvas_output.hpp"
 
+namespace nova {
+struct EntityRef;
+namespace scene {
+class PresentationScene;
+}
+namespace spine_2d {
+struct SpineBoneSocketTransform;
+struct SpineAnimationEvent;
+class SpineAnimationEventQueue;
+}
+namespace runtime2d::internal {
+class RuntimeSpine;
+}
+} // namespace nova
+
 namespace nova::runtime2d {
 
 // Live socket / anchor transform driving local-space vs world-space VFX playback.
@@ -559,11 +574,14 @@ public:
                          StringView("invalid explicit burst request"), 0u};
         }
         EnsureStagedInitialized();
-        if (burstCount > UINT32_MAX - m_stagedOverrides.pendingBurstCount) {
+        const uint32_t resolvedNode = targetNodeRow < m_nodeCount ? targetNodeRow : 0u;
+        if (burstCount > UINT32_MAX - m_stagedOverrides.pendingBurstCount ||
+            burstCount > UINT32_MAX - m_stagedOverrides.perNodePendingBurstCount[resolvedNode]) {
             return Error{ErrorCode::Overflow, StringView("LiveVfx.MultiNode"),
                          StringView("explicit burst count overflow"), 0u};
         }
         m_stagedOverrides.pendingBurstCount += burstCount;
+        m_stagedOverrides.perNodePendingBurstCount[resolvedNode] += burstCount;
         m_stagedOverrides.burstNodeRow = targetNodeRow;
         return Result<void>::Success();
     }
@@ -1461,8 +1479,10 @@ public:
     }
 
     [[nodiscard]] bool IsInitialized() const noexcept { return m_initialized; }
+    [[nodiscard]] bool IsEmitting() const noexcept { return m_emitting; }
     [[nodiscard]] bool IsDeviceLost() const noexcept { return m_deviceLost; }
     [[nodiscard]] bool HasPreparedFrame() const noexcept { return m_prepared.valid; }
+    [[nodiscard]] uint32_t NodeCount() const noexcept { return m_nodeCount; }
     [[nodiscard]] uint64_t WorldKey() const noexcept { return m_worldKey; }
     [[nodiscard]] uint64_t InstanceId() const noexcept { return m_instanceId; }
     [[nodiscard]] uint32_t PlayGeneration() const noexcept { return m_playGeneration; }
@@ -1499,6 +1519,7 @@ private:
         float uniformScale = 1.0f;
         uint32_t pendingBurstCount = 0u;
         uint32_t burstNodeRow = UINT32_MAX;
+        FixedArray<uint32_t, vfx::kNef1MaxNodes> perNodePendingBurstCount{};
         VfxSimSpaceOverride simSpace = VfxSimSpaceOverride::Authored;
         VfxStretchedBillboardParams instanceStretch{};
         bool hasInstanceStretch = false;
@@ -1876,13 +1897,27 @@ private:
 
         // 3. Explicit committed burst trigger (consumed once per step).
         if (m_committedOverrides.pendingBurstCount > 0u) {
-            const uint32_t count = m_committedOverrides.pendingBurstCount;
-            const uint32_t targetNode =
-                m_committedOverrides.burstNodeRow < m_nodeCount ? m_committedOverrides.burstNodeRow : 0u;
-            m_committedOverrides.pendingBurstCount = 0u;
-            for (uint32_t k = 0u; k < count; ++k) {
-                SpawnDynamicParticle(targetNode);
+            uint32_t spawnedFromPerNode = 0u;
+            for (uint32_t nr = 0u; nr < m_nodeCount && nr < vfx::kNef1MaxNodes; ++nr) {
+                const uint32_t count = m_committedOverrides.perNodePendingBurstCount[nr];
+                if (count == 0u) {
+                    continue;
+                }
+                m_committedOverrides.perNodePendingBurstCount[nr] = 0u;
+                spawnedFromPerNode += count;
+                for (uint32_t k = 0u; k < count; ++k) {
+                    SpawnDynamicParticle(nr);
+                }
             }
+            if (spawnedFromPerNode < m_committedOverrides.pendingBurstCount) {
+                const uint32_t rem = m_committedOverrides.pendingBurstCount - spawnedFromPerNode;
+                const uint32_t targetNode =
+                    m_committedOverrides.burstNodeRow < m_nodeCount ? m_committedOverrides.burstNodeRow : 0u;
+                for (uint32_t k = 0u; k < rem; ++k) {
+                    SpawnDynamicParticle(targetNode);
+                }
+            }
+            m_committedOverrides.pendingBurstCount = 0u;
         }
     }
 
@@ -2118,5 +2153,342 @@ private:
     bool m_emitting = false;
     bool m_initialized = false;
 };
+
+// ============================================================================
+// Wave 12 Spine Bone-Socket -> Multi-Node VFX Attachment & Event Burst Routing
+// (Strictly zero-STL, zero hot-path allocation, zero Spine header leakage)
+// ============================================================================
+
+inline constexpr uint32_t kMaxSpineVfxNameBytes = 64u;
+inline constexpr uint32_t kMaxSpineEventVfxTriggers = 64u;
+inline constexpr uint32_t kMaxSpineVfxDedupEntries = 64u;
+
+// Bounded UTF-8 name buffer matching spine_2d::kMaxEventTextBytes (64 B, always null-terminated).
+struct SpineVfxBoundedName {
+    FixedArray<char, kMaxSpineVfxNameBytes> bytes{};
+    uint16_t length = 0u;
+
+    void Clear() noexcept {
+        bytes[0u] = '\0';
+        length = 0u;
+    }
+
+    [[nodiscard]] bool TryAssign(StringView text) noexcept {
+        if (text.IsEmpty() || text.Data() == nullptr || text.Size() >= kMaxSpineVfxNameBytes) {
+            return false;
+        }
+        memcpy(bytes.Data(), text.Data(), text.Size());
+        bytes[text.Size()] = '\0';
+        length = static_cast<uint16_t>(text.Size());
+        return true;
+    }
+
+    [[nodiscard]] StringView View() const noexcept { return StringView(bytes.Data(), length); }
+    [[nodiscard]] bool IsEmpty() const noexcept { return length == 0u; }
+    [[nodiscard]] bool Equals(StringView other) const noexcept { return View() == other; }
+};
+
+enum class SpineVfxSocketSyncStatus : uint8_t {
+    Updated = 0u,
+    HeldInactive = 1u,
+    DetachedInactive = 2u,
+    SkippedUnattached = 3u,
+};
+
+struct SpineVfxSocketSyncResult {
+    SpineVfxSocketSyncStatus status = SpineVfxSocketSyncStatus::SkippedUnattached;
+    LiveVfxSocketTransform resolvedSocket{};
+    uint32_t preservedPlayGeneration = 0u;
+    bool emissionStopped = false;
+};
+
+// Binds a live Spine bone socket to a LiveVfxMultiNodeInstance world/socket transform.
+// Updating or detaching never mutates playback generation or leaks VFX handles.
+struct SpineVfxSocketAttachment {
+    uint64_t spineInstanceId = 0u;
+    SpineVfxBoundedName boneName{};
+    uint64_t vfxInstanceId = 0u;
+    float offsetX = 0.0f;
+    float offsetY = 0.0f;
+    bool followRotation = true;
+    bool followScale = true;
+    bool detachOnInactive = true;
+
+    bool attached = true;
+    uint32_t expectedPlayGeneration = 0u; // 0 => match any active play generation of vfxInstanceId.
+    bool hasAppliedSocket = false;
+    LiveVfxSocketTransform lastAppliedSocket{};
+
+    [[nodiscard]] bool SetBoneName(StringView name) noexcept { return boneName.TryAssign(name); }
+
+    [[nodiscard]] bool IsValid() const noexcept {
+        return spineInstanceId != 0u && !boneName.IsEmpty() && vfxInstanceId != 0u && isfinite(offsetX) &&
+               isfinite(offsetY);
+    }
+
+    [[nodiscard]] uint64_t ComputeSocketId() const noexcept {
+        uint64_t h = kFnvOffsetBasis64;
+        h = Hash64(&spineInstanceId, sizeof(spineInstanceId), h);
+        const StringView bn = boneName.View();
+        if (!bn.IsEmpty() && bn.Data() != nullptr) {
+            h = Hash64(bn.Data(), bn.Size(), h);
+        }
+        return h == 0u ? 1u : h;
+    }
+
+    void Detach() noexcept { attached = false; }
+
+    void Reattach(uint32_t playGeneration = 0u) noexcept {
+        attached = true;
+        expectedPlayGeneration = playGeneration;
+        hasAppliedSocket = false;
+    }
+
+    void Reset() noexcept { *this = SpineVfxSocketAttachment{}; }
+};
+
+// Maps a deterministic Spine animation event name (e.g. "vfx_trigger", "hit_frame", "footstep")
+// to a transactional burst trigger + optional RGBA8 tint override on a target VFX instance/emitter.
+struct SpineEventVfxTriggerRule {
+    SpineVfxBoundedName eventName{};
+    uint64_t vfxInstanceId = 0u;
+    uint32_t burstCount = 0u;
+    uint32_t tintOverride = 0u; // 0 => preserve existing tint; non-zero => RGBA8 tint override.
+    uint32_t emitterIndex = UINT32_MAX; // UINT32_MAX => default/all emitters.
+
+    [[nodiscard]] bool SetEventName(StringView name) noexcept { return eventName.TryAssign(name); }
+
+    [[nodiscard]] bool IsValid() const noexcept {
+        return !eventName.IsEmpty() && vfxInstanceId != 0u && burstCount > 0u;
+    }
+};
+
+struct SpineEventVfxSample {
+    StringView eventName{};
+    uint64_t spineInstanceId = 0u;
+    uint64_t advanceSeq = 0u;
+    uint64_t playbackId = 0u;
+    uint32_t trackIndex = 0u;
+    uint32_t loopIndex = 0u;
+    uint32_t sourceOrder = 0u;
+};
+
+struct SpineEventVfxDispatchSummary {
+    uint32_t eventsDrained = 0u;
+    uint32_t matchedRules = 0u;
+    uint32_t burstsTriggered = 0u;
+    uint32_t totalParticlesRequested = 0u;
+    uint32_t duplicateEventsSkipped = 0u;
+    uint32_t unmatchedEvents = 0u;
+    uint32_t inactiveTargetsSkipped = 0u;
+    bool skippedZeroStepRedraw = false;
+};
+
+// Bounded zero-allocation trigger table routing Spine animation events into transactional VFX bursts
+// with strict zero-step redraw invariance (0 duplicate bursts on redraw).
+class SpineEventVfxTriggerTable {
+public:
+    SpineEventVfxTriggerTable() noexcept = default;
+
+    [[nodiscard]] Result<void> SetRule(StringView eventName, uint64_t vfxInstanceId, uint32_t burstCount,
+                                       uint32_t tintOverride = 0u, uint32_t emitterIndex = UINT32_MAX) noexcept {
+        SpineVfxBoundedName bounded{};
+        if (!bounded.TryAssign(eventName) || vfxInstanceId == 0u || burstCount == 0u) {
+            return Error{ErrorCode::InvalidArgument, StringView("LiveVfx.SpineEvent"),
+                         StringView("invalid SpineEventVfxTriggerRule arguments"), 0u};
+        }
+        for (uint32_t i = 0u; i < m_ruleCount; ++i) {
+            if (m_rules[i].eventName.Equals(eventName) && m_rules[i].vfxInstanceId == vfxInstanceId &&
+                m_rules[i].emitterIndex == emitterIndex) {
+                m_rules[i].burstCount = burstCount;
+                m_rules[i].tintOverride = tintOverride;
+                return Result<void>::Success();
+            }
+        }
+        if (m_ruleCount >= kMaxSpineEventVfxTriggers) {
+            return Error{ErrorCode::OutOfCapacity, StringView("LiveVfx.SpineEvent"),
+                         StringView("SpineEventVfxTriggerTable capacity exceeded"), m_ruleCount};
+        }
+        SpineEventVfxTriggerRule& dst = m_rules[m_ruleCount++];
+        dst.eventName = bounded;
+        dst.vfxInstanceId = vfxInstanceId;
+        dst.burstCount = burstCount;
+        dst.tintOverride = tintOverride;
+        dst.emitterIndex = emitterIndex;
+        return Result<void>::Success();
+    }
+
+    [[nodiscard]] Result<void> AddRule(const SpineEventVfxTriggerRule& rule) noexcept {
+        return SetRule(rule.eventName.View(), rule.vfxInstanceId, rule.burstCount, rule.tintOverride,
+                       rule.emitterIndex);
+    }
+
+    [[nodiscard]] bool RemoveRule(StringView eventName, uint64_t vfxInstanceId,
+                                  uint32_t emitterIndex = UINT32_MAX) noexcept {
+        if (eventName.IsEmpty() || vfxInstanceId == 0u) {
+            return false;
+        }
+        for (uint32_t i = 0u; i < m_ruleCount; ++i) {
+            if (m_rules[i].eventName.Equals(eventName) && m_rules[i].vfxInstanceId == vfxInstanceId &&
+                (emitterIndex == UINT32_MAX || m_rules[i].emitterIndex == emitterIndex)) {
+                for (uint32_t j = i + 1u; j < m_ruleCount; ++j) {
+                    m_rules[j - 1u] = m_rules[j];
+                }
+                --m_ruleCount;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    uint32_t RemoveRulesForVfx(uint64_t vfxInstanceId) noexcept {
+        if (vfxInstanceId == 0u) {
+            return 0u;
+        }
+        uint32_t kept = 0u;
+        uint32_t removed = 0u;
+        for (uint32_t i = 0u; i < m_ruleCount; ++i) {
+            if (m_rules[i].vfxInstanceId == vfxInstanceId) {
+                ++removed;
+                continue;
+            }
+            if (kept != i) {
+                m_rules[kept] = m_rules[i];
+            }
+            ++kept;
+        }
+        m_ruleCount = kept;
+        return removed;
+    }
+
+    [[nodiscard]] const SpineEventVfxTriggerRule* FindFirstRule(StringView eventName) const noexcept {
+        if (eventName.IsEmpty() || eventName.Size() >= kMaxSpineVfxNameBytes) {
+            return nullptr;
+        }
+        for (uint32_t i = 0u; i < m_ruleCount; ++i) {
+            if (m_rules[i].eventName.Equals(eventName)) {
+                return &m_rules[i];
+            }
+        }
+        return nullptr;
+    }
+
+    [[nodiscard]] uint32_t CountMatchingRules(StringView eventName) const noexcept {
+        if (eventName.IsEmpty() || eventName.Size() >= kMaxSpineVfxNameBytes) {
+            return 0u;
+        }
+        uint32_t count = 0u;
+        for (uint32_t i = 0u; i < m_ruleCount; ++i) {
+            if (m_rules[i].eventName.Equals(eventName)) {
+                ++count;
+            }
+        }
+        return count;
+    }
+
+    [[nodiscard]] uint32_t RuleCount() const noexcept { return m_ruleCount; }
+    [[nodiscard]] static constexpr uint32_t MaxRules() noexcept { return kMaxSpineEventVfxTriggers; }
+
+    [[nodiscard]] Span<const SpineEventVfxTriggerRule> Rules() const noexcept {
+        return Span<const SpineEventVfxTriggerRule>(m_rules.Data(), m_ruleCount);
+    }
+
+    [[nodiscard]] bool WasEventDispatched(uint64_t spineInstanceId, uint64_t advanceSeq, uint64_t playbackId,
+                                          uint32_t trackIndex, uint32_t loopIndex,
+                                          uint32_t sourceOrder) const noexcept {
+        if (advanceSeq == 0u) {
+            return false;
+        }
+        for (uint32_t i = 0u; i < m_recentCount; ++i) {
+            const DispatchedEventKey& k = m_recentKeys[i];
+            if (k.spineInstanceId == spineInstanceId && k.advanceSeq == advanceSeq && k.playbackId == playbackId &&
+                k.trackIndex == trackIndex && k.loopIndex == loopIndex && k.sourceOrder == sourceOrder) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void RecordEventDispatched(uint64_t spineInstanceId, uint64_t advanceSeq, uint64_t playbackId, uint32_t trackIndex,
+                               uint32_t loopIndex, uint32_t sourceOrder) noexcept {
+        if (advanceSeq == 0u) {
+            return;
+        }
+        if (WasEventDispatched(spineInstanceId, advanceSeq, playbackId, trackIndex, loopIndex, sourceOrder)) {
+            return;
+        }
+        const uint32_t slot = m_recentWriteCursor;
+        m_recentKeys[slot] =
+            DispatchedEventKey{spineInstanceId, advanceSeq, playbackId, trackIndex, loopIndex, sourceOrder};
+        m_recentWriteCursor = (slot + 1u) % kMaxSpineVfxDedupEntries;
+        if (m_recentCount < kMaxSpineVfxDedupEntries) {
+            ++m_recentCount;
+        }
+    }
+
+    void ResetDispatchHistory() noexcept {
+        m_recentCount = 0u;
+        m_recentWriteCursor = 0u;
+    }
+
+    void Clear() noexcept {
+        m_ruleCount = 0u;
+        ResetDispatchHistory();
+    }
+
+private:
+    struct DispatchedEventKey {
+        uint64_t spineInstanceId = 0u;
+        uint64_t advanceSeq = 0u;
+        uint64_t playbackId = 0u;
+        uint32_t trackIndex = 0u;
+        uint32_t loopIndex = 0u;
+        uint32_t sourceOrder = 0u;
+    };
+
+    FixedArray<SpineEventVfxTriggerRule, kMaxSpineEventVfxTriggers> m_rules{};
+    uint32_t m_ruleCount = 0u;
+    FixedArray<DispatchedEventKey, kMaxSpineVfxDedupEntries> m_recentKeys{};
+    uint32_t m_recentCount = 0u;
+    uint32_t m_recentWriteCursor = 0u;
+};
+
+// Spine-agnostic transactional socket sync & event burst routing (available even with NOVA_ENABLE_SPINE=0).
+[[nodiscard]] Result<SpineVfxSocketSyncResult> SyncSpineVfxSocketTransform(
+    SpineVfxSocketAttachment& attachment, bool boneActive, float worldX, float worldY, float rotationRad, float scaleX,
+    float scaleY, LiveVfxMultiNodeInstance& vfx) noexcept;
+
+[[nodiscard]] Result<SpineEventVfxDispatchSummary> DispatchSpineEventSamplesToVfx(
+    SpineEventVfxTriggerTable& table, Span<const SpineEventVfxSample> events, uint32_t simSteps,
+    Span<LiveVfxMultiNodeInstance*> vfxTargets) noexcept;
+
+#if defined(NOVA_ENABLE_SPINE) && NOVA_ENABLE_SPINE
+// Resolves a Wave 11 SpineBoneSocketTransform (or nullptr when Spine bone/instance is inactive/missing)
+// and updates LiveVfxMultiNodeInstance socket/world transform cleanly without mutating PlayGeneration.
+[[nodiscard]] Result<SpineVfxSocketSyncResult> SyncSpineVfxSocketAttachment(
+    SpineVfxSocketAttachment& attachment, const spine_2d::SpineBoneSocketTransform* boneSocket,
+    LiveVfxMultiNodeInstance& vfx) noexcept;
+
+// Queries RuntimeSpine::QueryBoneSocketTransform for a live entity and syncs the attached VFX socket.
+[[nodiscard]] Result<SpineVfxSocketSyncResult> SyncRuntimeSpineVfxSocketAttachment(
+    SpineVfxSocketAttachment& attachment, const internal::RuntimeSpine& spine, const scene::PresentationScene& scene,
+    const EntityRef& entity, LiveVfxMultiNodeInstance& vfx) noexcept;
+
+// Routes an already-drained span of SpineAnimationEvent into transactional VFX bursts with zero-step redraw invariance.
+[[nodiscard]] Result<SpineEventVfxDispatchSummary> DispatchSpineAnimationEventsToVfx(
+    SpineEventVfxTriggerTable& table, uint64_t spineInstanceId, Span<const spine_2d::SpineAnimationEvent> events,
+    uint32_t simSteps, Span<LiveVfxMultiNodeInstance*> vfxTargets) noexcept;
+
+// Drains a SpineAnimationEventQueue transactionally and routes matching events into LiveVfxMultiNodeInstance bursts.
+[[nodiscard]] Result<SpineEventVfxDispatchSummary> DrainAndDispatchSpineEventsToVfx(
+    SpineEventVfxTriggerTable& table, uint64_t spineInstanceId, spine_2d::SpineAnimationEventQueue& eventQueue,
+    uint32_t simSteps, Span<LiveVfxMultiNodeInstance*> vfxTargets) noexcept;
+
+// Drains RuntimeSpine::DrainAnimationEvents for a live entity and routes matching events into VFX bursts.
+[[nodiscard]] Result<SpineEventVfxDispatchSummary> DrainRuntimeSpineEventsToVfx(
+    SpineEventVfxTriggerTable& table, uint64_t spineInstanceId, internal::RuntimeSpine& spine,
+    const scene::PresentationScene& scene, const EntityRef& entity, uint32_t simSteps,
+    Span<LiveVfxMultiNodeInstance*> vfxTargets) noexcept;
+#endif
 
 } // namespace nova::runtime2d

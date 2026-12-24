@@ -1,4 +1,5 @@
 #include "runtime_app_internal.hpp"
+#include "presentation/vfx/live_vfx_multi_node.hpp"
 
 namespace nova::runtime2d {
 
@@ -675,5 +676,353 @@ void RollbackRuntimeVfxCpuOverrideTransaction(VfxRuntimeOverrideTable& table,
     table.RollbackStaged();
     cpuInstance.RollbackOverrides();
 }
+
+// ============================================================================
+// Wave 12 Spine Bone-Socket -> Multi-Node VFX Attachment & Event Burst Routing
+// ============================================================================
+
+Result<SpineVfxSocketSyncResult> SyncSpineVfxSocketTransform(
+    SpineVfxSocketAttachment& attachment, bool boneActive, float worldX, float worldY, float rotationRad, float scaleX,
+    float scaleY, LiveVfxMultiNodeInstance& vfx) noexcept {
+    if (!attachment.IsValid()) {
+        return Result<SpineVfxSocketSyncResult>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidArgument, "invalid SpineVfxSocketAttachment", 90u));
+    }
+    if (!vfx.IsInitialized()) {
+        return Result<SpineVfxSocketSyncResult>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidState, "target LiveVfxMultiNodeInstance is uninitialized", 91u));
+    }
+    if (vfx.InstanceId() != attachment.vfxInstanceId ||
+        (attachment.expectedPlayGeneration != 0u && vfx.PlayGeneration() != attachment.expectedPlayGeneration)) {
+        return Result<SpineVfxSocketSyncResult>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidHandle, "VFX instance or playGeneration does not match attachment",
+                             92u));
+    }
+
+    SpineVfxSocketSyncResult result{};
+    result.preservedPlayGeneration = vfx.PlayGeneration();
+
+    if (!attachment.attached) {
+        result.status = SpineVfxSocketSyncStatus::SkippedUnattached;
+        result.resolvedSocket = vfx.SocketTransform();
+        return Result<SpineVfxSocketSyncResult>::Success(result);
+    }
+
+    auto handleInactive = [&]() noexcept -> Result<SpineVfxSocketSyncResult> {
+        result.resolvedSocket = vfx.SocketTransform();
+        if (attachment.detachOnInactive) {
+            attachment.attached = false;
+            vfx.StopEmission();
+            result.status = SpineVfxSocketSyncStatus::DetachedInactive;
+            result.emissionStopped = true;
+        } else {
+            result.status = SpineVfxSocketSyncStatus::HeldInactive;
+            result.emissionStopped = false;
+        }
+        result.preservedPlayGeneration = vfx.PlayGeneration();
+        return Result<SpineVfxSocketSyncResult>::Success(result);
+    };
+
+    if (!boneActive) {
+        return handleInactive();
+    }
+
+    if (!isfinite(worldX) || !isfinite(worldY) || !isfinite(rotationRad) || !isfinite(scaleX) || !isfinite(scaleY)) {
+        return Result<SpineVfxSocketSyncResult>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidArgument, "non-finite Spine bone socket transform", 93u));
+    }
+
+    const float absScaleX = fabsf(scaleX);
+    const float absScaleY = fabsf(scaleY);
+    if (attachment.followScale && (absScaleX <= 1e-6f || absScaleY <= 1e-6f)) {
+        // Degenerate zero-scale bone cannot drive a positive-scale VFX socket: treat fail-safely as inactive.
+        return handleInactive();
+    }
+
+    const float effRot = attachment.followRotation ? rotationRad : 0.0f;
+    const float signedOffsetScaleX = attachment.followScale ? scaleX : 1.0f;
+    const float signedOffsetScaleY = attachment.followScale ? scaleY : 1.0f;
+
+    float sinRot = 0.0f;
+    float cosRot = 1.0f;
+    vfx::DeterministicSinCos(effRot, sinRot, cosRot);
+    const float scaledOx = attachment.offsetX * signedOffsetScaleX;
+    const float scaledOy = attachment.offsetY * signedOffsetScaleY;
+    const float finalX = worldX + scaledOx * cosRot - scaledOy * sinRot;
+    const float finalY = worldY + scaledOx * sinRot + scaledOy * cosRot;
+
+    LiveVfxSocketTransform nextSocket{};
+    nextSocket.socketId = attachment.ComputeSocketId();
+    nextSocket.position = Vec2(finalX == 0.0f ? 0.0f : finalX, finalY == 0.0f ? 0.0f : finalY);
+    nextSocket.rotationRad = (effRot == 0.0f) ? 0.0f : effRot;
+    nextSocket.scale = Vec2(attachment.followScale ? absScaleX : 1.0f, attachment.followScale ? absScaleY : 1.0f);
+    nextSocket.teleportReset = !attachment.hasAppliedSocket;
+
+    if (!nextSocket.IsFinite()) {
+        return Result<SpineVfxSocketSyncResult>::Failure(
+            MakeRuntimeError(ErrorCode::Overflow, "resolved Spine-to-VFX socket transform overflowed", 94u));
+    }
+
+    const Result<void> applied = vfx.SetSocketTransform(nextSocket);
+    if (applied.IsErr()) {
+        return Result<SpineVfxSocketSyncResult>::Failure(applied.GetError());
+    }
+
+    attachment.lastAppliedSocket = nextSocket;
+    attachment.hasAppliedSocket = true;
+    result.status = SpineVfxSocketSyncStatus::Updated;
+    result.resolvedSocket = nextSocket;
+    result.preservedPlayGeneration = vfx.PlayGeneration();
+    result.emissionStopped = false;
+    return Result<SpineVfxSocketSyncResult>::Success(result);
+}
+
+Result<SpineEventVfxDispatchSummary> DispatchSpineEventSamplesToVfx(
+    SpineEventVfxTriggerTable& table, Span<const SpineEventVfxSample> events, uint32_t simSteps,
+    Span<LiveVfxMultiNodeInstance*> vfxTargets) noexcept {
+    SpineEventVfxDispatchSummary summary{};
+    // Strict zero-step redraw invariance: zero simulation steps MUST NOT trigger bursts or mutate VFX state.
+    if (simSteps == 0u) {
+        summary.skippedZeroStepRedraw = true;
+        return Result<SpineEventVfxDispatchSummary>::Success(summary);
+    }
+    if (events.IsEmpty()) {
+        return Result<SpineEventVfxDispatchSummary>::Success(summary);
+    }
+
+    static constexpr uint32_t kMaxTrackedBatchTargets = 64u;
+    FixedArray<LiveVfxMultiNodeInstance*, kMaxTrackedBatchTargets> stagedTargets{};
+    uint32_t stagedTargetCount = 0u;
+
+    auto recordStagedTarget = [&](LiveVfxMultiNodeInstance* ptr) noexcept -> bool {
+        for (uint32_t i = 0u; i < stagedTargetCount; ++i) {
+            if (stagedTargets[i] == ptr) {
+                return true;
+            }
+        }
+        if (stagedTargetCount >= kMaxTrackedBatchTargets) {
+            return false;
+        }
+        stagedTargets[stagedTargetCount++] = ptr;
+        return true;
+    };
+
+    auto rollbackAllStaged = [&]() noexcept {
+        for (uint32_t i = 0u; i < stagedTargetCount; ++i) {
+            if (stagedTargets[i] != nullptr) {
+                stagedTargets[i]->RollbackOverrides();
+            }
+        }
+        stagedTargetCount = 0u;
+    };
+
+    auto findTarget = [&](uint64_t vfxInstanceId) noexcept -> LiveVfxMultiNodeInstance* {
+        for (size_t i = 0u; i < vfxTargets.Size(); ++i) {
+            LiveVfxMultiNodeInstance* cand = vfxTargets[i];
+            if (cand != nullptr && cand->IsInitialized() && cand->InstanceId() == vfxInstanceId) {
+                return cand;
+            }
+        }
+        return nullptr;
+    };
+
+    const Span<const SpineEventVfxTriggerRule> rules = table.Rules();
+    FixedArray<bool, kMaxSpineVfxDedupEntries> eventProcessed{};
+    const size_t trackableEvents =
+        events.Size() < kMaxSpineVfxDedupEntries ? events.Size() : static_cast<size_t>(kMaxSpineVfxDedupEntries);
+
+    // Phase 1: Validate & stage all burst + tint overrides transactionally (all-or-nothing).
+    for (size_t ei = 0u; ei < events.Size(); ++ei) {
+        const SpineEventVfxSample& ev = events[ei];
+        if (ev.eventName.IsEmpty()) {
+            continue;
+        }
+        if (ev.advanceSeq != 0u &&
+            table.WasEventDispatched(ev.spineInstanceId, ev.advanceSeq, ev.playbackId, ev.trackIndex, ev.loopIndex,
+                                     ev.sourceOrder)) {
+            ++summary.duplicateEventsSkipped;
+            continue;
+        }
+
+        uint32_t matchedForEvent = 0u;
+        for (size_t ri = 0u; ri < rules.Size(); ++ri) {
+            const SpineEventVfxTriggerRule& rule = rules[ri];
+            if (!rule.eventName.Equals(ev.eventName)) {
+                continue;
+            }
+            ++matchedForEvent;
+            ++summary.matchedRules;
+
+            LiveVfxMultiNodeInstance* target = findTarget(rule.vfxInstanceId);
+            if (target == nullptr) {
+                ++summary.inactiveTargetsSkipped;
+                continue;
+            }
+            if (rule.emitterIndex != UINT32_MAX && rule.emitterIndex >= target->NodeCount()) {
+                rollbackAllStaged();
+                return Result<SpineEventVfxDispatchSummary>::Failure(
+                    MakeRuntimeError(ErrorCode::InvalidArgument,
+                                     "SpineEventVfxTriggerRule emitterIndex exceeds target VFX node count",
+                                     rule.emitterIndex));
+            }
+            if (!recordStagedTarget(target)) {
+                rollbackAllStaged();
+                return Result<SpineEventVfxDispatchSummary>::Failure(
+                    MakeRuntimeError(ErrorCode::OutOfCapacity, "Spine event batch exceeded target VFX staging limit",
+                                     stagedTargetCount));
+            }
+            const Result<void> stagedBurst = target->StageExplicitBurst(rule.burstCount, rule.emitterIndex);
+            if (stagedBurst.IsErr()) {
+                rollbackAllStaged();
+                return Result<SpineEventVfxDispatchSummary>::Failure(stagedBurst.GetError());
+            }
+            if (rule.tintOverride != 0u) {
+                const Result<void> stagedTint = target->StageTint(rule.tintOverride);
+                if (stagedTint.IsErr()) {
+                    rollbackAllStaged();
+                    return Result<SpineEventVfxDispatchSummary>::Failure(stagedTint.GetError());
+                }
+            }
+            ++summary.burstsTriggered;
+            if (rule.burstCount <= UINT32_MAX - summary.totalParticlesRequested) {
+                summary.totalParticlesRequested += rule.burstCount;
+            } else {
+                summary.totalParticlesRequested = UINT32_MAX;
+            }
+        }
+
+        if (matchedForEvent == 0u) {
+            ++summary.unmatchedEvents;
+        }
+        if (ei < trackableEvents) {
+            eventProcessed[ei] = true;
+        }
+    }
+
+    // Phase 2: Commit staged overrides on all touched VFX targets.
+    for (uint32_t i = 0u; i < stagedTargetCount; ++i) {
+        const Result<void> committed = stagedTargets[i]->CommitOverrides();
+        if (committed.IsErr()) {
+            for (uint32_t j = i + 1u; j < stagedTargetCount; ++j) {
+                stagedTargets[j]->RollbackOverrides();
+            }
+            return Result<SpineEventVfxDispatchSummary>::Failure(committed.GetError());
+        }
+    }
+
+    // Phase 3: Record dispatched event keys so redraw/replay of identical step events emits 0 duplicate bursts.
+    for (size_t ei = 0u; ei < trackableEvents; ++ei) {
+        if (!eventProcessed[ei]) {
+            continue;
+        }
+        const SpineEventVfxSample& ev = events[ei];
+        table.RecordEventDispatched(ev.spineInstanceId, ev.advanceSeq, ev.playbackId, ev.trackIndex, ev.loopIndex,
+                                    ev.sourceOrder);
+    }
+
+    return Result<SpineEventVfxDispatchSummary>::Success(summary);
+}
+
+#if defined(NOVA_ENABLE_SPINE) && NOVA_ENABLE_SPINE
+
+Result<SpineVfxSocketSyncResult> SyncSpineVfxSocketAttachment(
+    SpineVfxSocketAttachment& attachment, const spine_2d::SpineBoneSocketTransform* boneSocket,
+    LiveVfxMultiNodeInstance& vfx) noexcept {
+    if (boneSocket == nullptr) {
+        return SyncSpineVfxSocketTransform(attachment, false, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, vfx);
+    }
+    return SyncSpineVfxSocketTransform(attachment, boneSocket->active, boneSocket->x, boneSocket->y,
+                                       boneSocket->rotationRad, boneSocket->scaleX, boneSocket->scaleY, vfx);
+}
+
+Result<SpineVfxSocketSyncResult> SyncRuntimeSpineVfxSocketAttachment(
+    SpineVfxSocketAttachment& attachment, const internal::RuntimeSpine& spine, const scene::PresentationScene& scene,
+    const EntityRef& entity, LiveVfxMultiNodeInstance& vfx) noexcept {
+    if (!attachment.IsValid()) {
+        return Result<SpineVfxSocketSyncResult>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidArgument, "invalid SpineVfxSocketAttachment", 90u));
+    }
+    spine_2d::SpineBoneSocketTransform boneSocket{};
+    const Result<void> queried = spine.QueryBoneSocketTransform(scene, entity, attachment.boneName.View(), boneSocket);
+    if (queried.IsErr()) {
+        if (queried.Code() == ErrorCode::StaleLease || queried.Code() == ErrorCode::NotFound ||
+            queried.Code() == ErrorCode::InvalidHandle || queried.Code() == ErrorCode::InvalidState) {
+            return SyncSpineVfxSocketAttachment(attachment, nullptr, vfx);
+        }
+        return Result<SpineVfxSocketSyncResult>::Failure(queried.GetError());
+    }
+    return SyncSpineVfxSocketAttachment(attachment, &boneSocket, vfx);
+}
+
+Result<SpineEventVfxDispatchSummary> DispatchSpineAnimationEventsToVfx(
+    SpineEventVfxTriggerTable& table, uint64_t spineInstanceId, Span<const spine_2d::SpineAnimationEvent> events,
+    uint32_t simSteps, Span<LiveVfxMultiNodeInstance*> vfxTargets) noexcept {
+    if (simSteps == 0u) {
+        SpineEventVfxDispatchSummary summary{};
+        summary.skippedZeroStepRedraw = true;
+        return Result<SpineEventVfxDispatchSummary>::Success(summary);
+    }
+    if (events.IsEmpty()) {
+        return Result<SpineEventVfxDispatchSummary>::Success(SpineEventVfxDispatchSummary{});
+    }
+    FixedArray<SpineEventVfxSample, spine_2d::kMaxAnimationEventsPerStep> samples{};
+    const uint32_t count =
+        events.Size() < spine_2d::kMaxAnimationEventsPerStep
+            ? static_cast<uint32_t>(events.Size())
+            : spine_2d::kMaxAnimationEventsPerStep;
+    for (uint32_t i = 0u; i < count; ++i) {
+        const spine_2d::SpineAnimationEvent& ev = events[i];
+        samples[i] = SpineEventVfxSample{ev.name.View(), spineInstanceId, ev.advanceSeq, ev.playbackId,
+                                         ev.trackIndex,  ev.loopIndex,    ev.sourceOrder};
+    }
+    return DispatchSpineEventSamplesToVfx(table, Span<const SpineEventVfxSample>(samples.Data(), count), simSteps,
+                                          vfxTargets);
+}
+
+Result<SpineEventVfxDispatchSummary> DrainAndDispatchSpineEventsToVfx(
+    SpineEventVfxTriggerTable& table, uint64_t spineInstanceId, spine_2d::SpineAnimationEventQueue& eventQueue,
+    uint32_t simSteps, Span<LiveVfxMultiNodeInstance*> vfxTargets) noexcept {
+    if (simSteps == 0u) {
+        SpineEventVfxDispatchSummary summary{};
+        summary.skippedZeroStepRedraw = true;
+        return Result<SpineEventVfxDispatchSummary>::Success(summary);
+    }
+    const Span<const spine_2d::SpineAnimationEvent> pending = eventQueue.Events();
+    if (pending.IsEmpty()) {
+        return Result<SpineEventVfxDispatchSummary>::Success(SpineEventVfxDispatchSummary{});
+    }
+    auto dispatched = DispatchSpineAnimationEventsToVfx(table, spineInstanceId, pending, simSteps, vfxTargets);
+    if (dispatched.IsErr()) {
+        return dispatched;
+    }
+    FixedArray<spine_2d::SpineAnimationEvent, spine_2d::kMaxAnimationEventsPerStep> drained{};
+    dispatched.Value().eventsDrained = eventQueue.Drain(drained.AsSpan());
+    return dispatched;
+}
+
+Result<SpineEventVfxDispatchSummary> DrainRuntimeSpineEventsToVfx(
+    SpineEventVfxTriggerTable& table, uint64_t spineInstanceId, internal::RuntimeSpine& spine,
+    const scene::PresentationScene& scene, const EntityRef& entity, uint32_t simSteps,
+    Span<LiveVfxMultiNodeInstance*> vfxTargets) noexcept {
+    if (simSteps == 0u) {
+        SpineEventVfxDispatchSummary summary{};
+        summary.skippedZeroStepRedraw = true;
+        return Result<SpineEventVfxDispatchSummary>::Success(summary);
+    }
+    const spine_2d::SpineAnimationEventQueue* queue = spine.AnimationEvents(scene, entity);
+    if (queue == nullptr || queue->IsEmpty()) {
+        return Result<SpineEventVfxDispatchSummary>::Success(SpineEventVfxDispatchSummary{});
+    }
+    auto dispatched =
+        DispatchSpineAnimationEventsToVfx(table, spineInstanceId, queue->Events(), simSteps, vfxTargets);
+    if (dispatched.IsErr()) {
+        return dispatched;
+    }
+    FixedArray<spine_2d::SpineAnimationEvent, spine_2d::kMaxAnimationEventsPerStep> drained{};
+    dispatched.Value().eventsDrained = spine.DrainAnimationEvents(scene, entity, drained.AsSpan());
+    return dispatched;
+}
+
+#endif
 
 } // namespace nova::runtime2d

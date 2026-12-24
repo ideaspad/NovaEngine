@@ -1,6 +1,9 @@
 // P23: formal catalog -> script receipts -> world and RmlUi mesh consumers.
 // The NullDevice validates the host and RHI command path, not final hardware pixels.
+#include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <limits>
 
 #include "backends/null/null_device.hpp"
 #include "presentation/assembly/runtime_presentation_bridge.hpp"
@@ -9,6 +12,14 @@
 #include "runtime_spine_fixture.hpp"
 #include "script_world_api.hpp"
 #include "world/entity.hpp"
+
+#if defined(NOVA_SPINE_VENDOR_RUNTIME) && NOVA_SPINE_VENDOR_RUNTIME && !defined(NOVA_SPINE_D3D12) && !defined(NOVA_SPINE_SCRIPT)
+#include "data/nef1_format.hpp"
+#include "graphics2d.hpp"
+#include "presentation/presentation_scene.hpp"
+#include "presentation/spine/runtime_spine.hpp"
+#include "presentation/vfx/live_vfx_multi_node.hpp"
+#endif
 
 #if defined(NOVA_SPINE_SCRIPT)
 #include "script_host_2d.hpp"
@@ -609,6 +620,749 @@ bool CheckInitialSpinePose(AllocatorContext allocator, bool enableUi) noexcept {
     std::puts("PASS Spine on_reset initial pose, two pure redraws and first timed update");
     return true;
 }
+
+// ============================================================================
+// Wave 12: Official Spine 4.2 Bone-Socket World Transforms & Animation Events
+//          -> LiveVfxMultiNodeInstance Attachment, Event Bursts & Fail-Safe
+// ============================================================================
+
+struct W12SpinePages {
+    FixedArray<uint64_t, 8u> ids{};
+    uint32_t count = 0u;
+    uint32_t generation = 1u;
+
+    static Result<void> Upload(void* context, uint64_t id, uint32_t, uint32_t, asset::Bytes) noexcept {
+        auto& p = *static_cast<W12SpinePages*>(context);
+        if (p.count >= p.ids.Size()) {
+            return Error{ErrorCode::OutOfCapacity, {}, {}, 0u};
+        }
+        p.ids[p.count++] = id;
+        return {};
+    }
+
+    static rhi::TextureHandle Resolve(const void* context, uint64_t id) noexcept {
+        const auto& p = *static_cast<const W12SpinePages*>(context);
+        if (id != 0u) {
+            for (uint32_t i = 0u; i < p.count; ++i) {
+                if (p.ids[i] == id) {
+                    return rhi::MakeHandle<rhi::TextureTag>(1u, i + 1u, p.generation);
+                }
+            }
+        }
+        return {};
+    }
+
+    static void Release(void* context, uint64_t id) noexcept {
+        auto& p = *static_cast<W12SpinePages*>(context);
+        for (uint32_t i = 0u; i < p.count; ++i) {
+            if (p.ids[i] == id) {
+                p.ids[i] = p.ids[--p.count];
+                return;
+            }
+        }
+    }
+};
+
+bool BuildW12TwoNodeNef1Plan(AllocatorContext allocator, Shared<vfx::Nef1Plan>& outPlan) noexcept {
+    Array<uint8_t> body(allocator);
+    const auto pushU8 = [&](uint8_t v) noexcept -> bool { return body.TryPushBack(v); };
+    const auto pushU16 = [&](uint16_t v) noexcept -> bool {
+        return pushU8(static_cast<uint8_t>(v & 0xFFu)) && pushU8(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+    };
+    const auto pushU32 = [&](uint32_t v) noexcept -> bool {
+        return pushU16(static_cast<uint16_t>(v & 0xFFFFu)) && pushU16(static_cast<uint16_t>((v >> 16u) & 0xFFFFu));
+    };
+    const auto pushI32 = [&](int32_t v) noexcept -> bool { return pushU32(static_cast<uint32_t>(v)); };
+    const auto pushU64 = [&](uint64_t v) noexcept -> bool {
+        return pushU32(static_cast<uint32_t>(v & 0xFFFFFFFFu)) &&
+               pushU32(static_cast<uint32_t>((v >> 32u) & 0xFFFFFFFFu));
+    };
+    const auto pushF32 = [&](float f) noexcept -> bool {
+        uint32_t bits = 0u;
+        std::memcpy(&bits, &f, sizeof(bits));
+        return pushU32(bits);
+    };
+
+    // 2 groups (24 B each), 2 nodes (80 B each), 2 bursts (16 B each), 0 death edges, 0 alpha keys,
+    // 2 outputs (32 B each), 0 histories, 2 deps (16 B each), 2 variants (40 B each).
+    constexpr uint32_t offG = vfx::kNef1HeaderBytes;
+    constexpr uint32_t offN = offG + 2u * vfx::kNef1RowBytesG;
+    constexpr uint32_t offB = offN + 2u * vfx::kNef1RowBytesN;
+    constexpr uint32_t offE = offB + 2u * vfx::kNef1RowBytesB;
+    constexpr uint32_t offK = offE;
+    constexpr uint32_t offO = offK;
+    constexpr uint32_t offH = offO + 2u * vfx::kNef1RowBytesO;
+    constexpr uint32_t offD = offH;
+    constexpr uint32_t offV = offD + 2u * vfx::kNef1RowBytesD;
+    constexpr uint32_t totalBytes = offV + 2u * vfx::kNef1RowBytesV;
+
+    REQUIRE(body.Reserve(totalBytes));
+    // Header (144 bytes)
+    REQUIRE(pushU8('N') && pushU8('E') && pushU8('F') && pushU8('1'));
+    REQUIRE(pushU16(vfx::kNef1BodyVersion));
+    REQUIRE(pushU16(vfx::kNef1HeaderBytes));
+    REQUIRE(pushU32(totalBytes));
+    REQUIRE(pushU16(vfx::kNef1SourceSchema));
+    REQUIRE(pushU8(0u)); // qualityTier
+    REQUIRE(pushU8(static_cast<uint8_t>(vfx::Nef1ClockKind::Visual)));
+    REQUIRE(pushU64(UINT64_C(0x5731325646580001))); // assetGuid
+    REQUIRE(pushU64(UINT64_C(0x123456789ABCDEF0))); // defaultSeed
+    REQUIRE(pushU32(0u));                           // variant
+    REQUIRE(pushU16(60u));                          // stepHz
+    REQUIRE(pushU8(static_cast<uint8_t>(vfx::Nef1SimMode::CpuOnly)));
+    REQUIRE(pushU8(static_cast<uint8_t>(vfx::Nef1RecoveryPolicy::Continuous)));
+    REQUIRE(pushU32(0u));  // featureBits
+    REQUIRE(pushU32(64u)); // maxLiveSlots (32 + 32)
+    REQUIRE(pushU32(0u));  // maxHistoryPoints
+    REQUIRE(pushU32(0u));  // maxParentEventsPerStep
+    REQUIRE(pushU32(0u));  // maxCascadeBirthRequestsPerStep
+    REQUIRE(pushU32(0u));  // reserved0
+    // 9 section ranges (offset, count)
+    REQUIRE(pushU32(offG) && pushU32(2u));
+    REQUIRE(pushU32(offN) && pushU32(2u));
+    REQUIRE(pushU32(offB) && pushU32(2u));
+    REQUIRE(pushU32(offE) && pushU32(0u));
+    REQUIRE(pushU32(offK) && pushU32(0u));
+    REQUIRE(pushU32(offO) && pushU32(2u));
+    REQUIRE(pushU32(offH) && pushU32(0u));
+    REQUIRE(pushU32(offD) && pushU32(2u));
+    REQUIRE(pushU32(offV) && pushU32(2u));
+    REQUIRE(pushU64(0u)); // reserved1
+    REQUIRE(body.Size() == offG);
+
+    // Section G: 2 independent groups
+    for (uint32_t g = 0u; g < 2u; ++g) {
+        REQUIRE(pushU32(10u + g * 10u)); // minEmitterId (10, 20)
+        REQUIRE(pushU16(static_cast<uint16_t>(1u << g)));
+        REQUIRE(pushU8(vfx::Nef1Path_AllKnown));
+        REQUIRE(pushU8(vfx::Nef1Path_Cpu));
+        REQUIRE(pushU32(32u));
+        REQUIRE(pushU32(0u));
+        REQUIRE(pushU32(0u));
+        REQUIRE(pushU32(0u));
+    }
+    REQUIRE(body.Size() == offN);
+
+    // Section N: 2 nodes (node 0 = Local emitterId 10, node 1 = World emitterId 20)
+    for (uint32_t n = 0u; n < 2u; ++n) {
+        REQUIRE(pushU32(10u + n * 10u));
+        REQUIRE(pushU16(static_cast<uint16_t>(n)));
+        REQUIRE(pushU8(static_cast<uint8_t>(n == 0u ? vfx::Nef1SpaceKind::Local : vfx::Nef1SpaceKind::World)));
+        REQUIRE(pushU8(0u));  // featureBits
+        REQUIRE(pushU32(32u)); // maxParticles
+        REQUIRE(pushU32(vfx::Nef1Need_BirthIdTime | vfx::Nef1Need_MotionInit));
+        REQUIRE(pushU64(UINT64_C(1000000000))); // 1.0s lifetime
+        REQUIRE(pushF32(8.0f) && pushF32(8.0f));
+        REQUIRE(pushF32(0.0f) && pushF32(0.0f));
+        REQUIRE(pushF32(0.0f) && pushF32(0.0f));
+        REQUIRE(pushU32(n) && pushU32(1u));  // bursts
+        REQUIRE(pushU32(0u) && pushU32(0u)); // deathEdges
+        REQUIRE(pushU32(0u) && pushU32(0u)); // alphaKeys
+        REQUIRE(pushU32(n) && pushU32(1u));  // outputs
+    }
+    REQUIRE(body.Size() == offB);
+
+    // Section B: 1 initial burst of 1 particle per node at t = 0
+    for (uint32_t b = 0u; b < 2u; ++b) {
+        REQUIRE(pushU64(0u));
+        REQUIRE(pushU32(1u));
+        REQUIRE(pushU32(0u));
+    }
+    REQUIRE(body.Size() == offO);
+
+    // Section O: 1 Quad output per node
+    for (uint32_t o = 0u; o < 2u; ++o) {
+        REQUIRE(pushU16(static_cast<uint16_t>(o)));
+        REQUIRE(pushU8(static_cast<uint8_t>(vfx::Nef1OutputKind::Quad)));
+        REQUIRE(pushU8(0u)); // canvas
+        REQUIRE(pushI32(static_cast<int32_t>(o)));
+        REQUIRE(pushU16(0u)); // materialDepRow -> D[0]
+        REQUIRE(pushU16(1u)); // textureDepRow  -> D[1]
+        REQUIRE(pushI32(-1)); // historyRow
+        REQUIRE(pushU32(o) && pushU32(1u)); // variants
+        REQUIRE(pushU16(0u)); // sortRule
+        REQUIRE(pushU16(0u)); // paramSource
+        REQUIRE(pushU32(vfx::Nef1Path_Cpu));
+    }
+    REQUIRE(body.Size() == offD);
+
+    // Section D: strictly sorted ascending by (guid, variant)
+    REQUIRE(pushU64(UINT64_C(0x1001)) && pushU32(0u) &&
+            pushU16(static_cast<uint16_t>(vfx::Nef1CatalogKind::Material)) && pushU16(0u));
+    REQUIRE(pushU64(UINT64_C(0x2001)) && pushU32(0u) &&
+            pushU16(static_cast<uint16_t>(vfx::Nef1CatalogKind::Texture)) && pushU16(0u));
+    REQUIRE(body.Size() == offV);
+
+    // Section V: 1 Cpu variant per output
+    for (uint32_t v = 0u; v < 2u; ++v) {
+        REQUIRE(pushU16(static_cast<uint16_t>(v)));
+        REQUIRE(pushU8(vfx::Nef1Path_Cpu));
+        REQUIRE(pushU8(0u));
+        REQUIRE(pushU32(1u));
+        for (uint32_t k = 0u; k < 32u; ++k) {
+            REQUIRE(pushU8(static_cast<uint8_t>(0xA0u + v * 0x10u + k)));
+        }
+    }
+    REQUIRE(body.Size() == totalBytes);
+
+    vfx::Nef1Diagnostic diag{};
+    auto parsed = vfx::ValidateAndReadNef1Body(body.AsSpan(), allocator, &diag);
+    if (parsed.IsErr()) {
+        std::fprintf(stderr, "W12 NEF1 build failed: %s\n", diag.message);
+        return false;
+    }
+    outPlan = MakeShared<vfx::Nef1Plan>(allocator, std::move(parsed.Value()));
+    return outPlan.IsValid();
+}
+
+bool BuildW12OfficialSpineCatalog(AllocatorContext allocator, Array<uint8_t>& npac, Array<uint8_t>& payload) noexcept {
+    static constexpr char kAtlas[] =
+        "\npage0.png\n"
+        "size: 256, 256\n"
+        "format: RGBA8888\n"
+        "filter: Linear, Linear\n"
+        "repeat: none\n"
+        "pma: true\n"
+        "body_tex\n"
+        "  bounds: 0, 0, 64, 64\n"
+        "blade_tex\n"
+        "  bounds: 64, 0, 64, 64\n"
+        "\npage1.png\n"
+        "size: 256, 256\n"
+        "format: RGBA8888\n"
+        "filter: Linear, Linear\n"
+        "repeat: none\n"
+        "pma: true\n"
+        "armor_tex\n"
+        "  bounds: 0, 0, 64, 64\n";
+
+    static constexpr char kJson[] = R"json({
+        "skeleton":{"spine":"4.2.43"},
+        "bones":[
+            {"name":"root"},
+            {"name":"hand","parent":"root","x":20,"y":10,"rotation":90},
+            {"name":"weapon_socket","parent":"hand","x":10,"y":0,"scaleX":2,"scaleY":0.5}
+        ],
+        "slots":[
+            {"name":"body","bone":"root","attachment":"body_att"},
+            {"name":"weapon","bone":"weapon_socket","attachment":"weapon_att"}
+        ],
+        "skins":[
+            {"name":"default","attachments":{
+                "body":{"body_att":{"path":"body_tex","width":20,"height":20}},
+                "weapon":{"weapon_att":{"path":"blade_tex","width":32,"height":8}}}}
+        ],
+        "events":{
+            "footstep":{"int":1,"float":0.4,"string":"stone_left"},
+            "hit_frame":{"int":42,"float":1.25,"string":"slash_heavy"},
+            "vfx_trigger":{"int":7,"float":0.75,"string":"spark_burst"}
+        },
+        "animations":{
+            "idle":{
+                "bones":{"root":{"translate":[{"time":0,"x":0,"y":0},{"time":1.0,"x":0,"y":0}]}}
+            },
+            "run":{
+                "bones":{"root":{"translate":[{"time":0,"x":30,"y":0},{"time":0.5,"x":30,"y":0}]}},
+                "events":[
+                    {"time":0.10,"name":"footstep","int":1,"float":0.4,"string":"stone_left"},
+                    {"time":0.20,"name":"hit_frame","int":42,"float":1.25,"string":"slash_heavy"},
+                    {"time":0.30,"name":"vfx_trigger","int":7,"float":0.75,"string":"spark_burst"}
+                ]
+            },
+            "attack":{
+                "bones":{
+                    "root":{"translate":[{"time":0,"x":0,"y":0},{"time":0.8,"x":0,"y":0}]},
+                    "hand":{"rotate":[{"time":0,"value":0},{"time":0.4,"value":-45}]}
+                },
+                "events":[
+                    {"time":0.15,"name":"hit_frame","int":99,"float":2.5,"string":"crit_strike"}
+                ]
+            }
+        }
+    })json";
+
+    spine::Spn1PageEntry pages[2]{};
+    for (uint32_t i = 0u; i < 2u; ++i) {
+        pages[i].textureGuid = 0x21u + i;
+        pages[i].width = pages[i].height = 256u;
+        pages[i].srcEncoding = spine::Spn1ColorEncoding::Straight;
+        pages[i].uploadEncoding = spine::Spn1ColorEncoding::Premultiplied;
+        pages[i].filter = spine::Spn1FilterMode::Linear;
+        pages[i].wrapU = pages[i].wrapV = spine::Spn1WrapMode::Clamp;
+    }
+    spine::Spn1BuildSpec spec{};
+    spec.format = spine::Spn1Format::Json;
+    spec.exportMajor = 4u;
+    spec.exportMinor = 2u;
+    spec.exportPatch = 43u;
+    spec.scale = 1.0f;
+    spec.requiredCapabilities = 0u;
+    spec.skeletonBytes = {reinterpret_cast<const uint8_t*>(kJson), sizeof(kJson) - 1u};
+    spec.atlasBytes = {reinterpret_cast<const uint8_t*>(kAtlas), sizeof(kAtlas) - 1u};
+    spec.pages = {pages, 2u};
+    spec.capacity = {3u, 2u, 64u, 192u, 8u, 512u, 1024u, 16u};
+    spec.prependNbl1Envelope = true;
+
+    Array<uint8_t> spn1(allocator);
+    REQUIRE(spn1.Reserve(4096u));
+    for (uint32_t k = 0u; k < 4096u; ++k) REQUIRE(spn1.TryPushBack(0u));
+    const auto built = spine::EncodeSpn1Payload(spec, spn1.AsSpan());
+    REQUIRE(built.IsOk());
+
+    npac.Clear();
+    payload.Clear();
+    REQUIRE(npac.Reserve(284u) && payload.Reserve(2u * (8u + 256u * 256u * 4u) + built.Value() + 64u));
+    runtime_spine_fixture::Write(npac, 0x4341504eu);
+    runtime_spine_fixture::Write(npac, 1u);
+    runtime_spine_fixture::Write(npac, 0u);
+    runtime_spine_fixture::Write(npac, 3u);
+    runtime_spine_fixture::Write(npac, 2u);
+    runtime_spine_fixture::Write(npac, 1u);
+    runtime_spine_fixture::Write(npac, 0u, 8u);
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        const size_t start = payload.Size();
+        if (i == 2u) {
+            for (size_t k = 0u; k < built.Value(); ++k) REQUIRE(payload.TryPushBack(spn1[k]));
+        } else {
+            runtime_spine_fixture::Write(payload, 0x3147524eu);
+            runtime_spine_fixture::Write(payload, 256u, 2u);
+            runtime_spine_fixture::Write(payload, 256u, 2u);
+            for (uint32_t j = 0u; j < 256u * 256u; ++j) runtime_spine_fixture::Write(payload, 0x802080ffu);
+        }
+        const size_t size = payload.Size() - start;
+        runtime_spine_fixture::Write(npac, 0x21u + i, 8u);
+        runtime_spine_fixture::Write(npac, 0u);
+        runtime_spine_fixture::Write(npac, i == 2u ? 8u : 1u, 2u);
+        runtime_spine_fixture::Write(npac, 1u, 2u);
+        runtime_spine_fixture::Write(npac, 1u, 8u);
+        runtime_spine_fixture::Write(npac, start, 8u);
+        runtime_spine_fixture::Write(npac, size);
+        runtime_spine_fixture::Write(npac, 0u);
+        runtime_spine_fixture::Write(npac, i == 2u ? 2u : 0u);
+        runtime_spine_fixture::Write(npac, 0u);
+        const auto sha = asset::ComputeSha256({payload.Data() + start, size});
+        for (const uint8_t c : sha.bytes) REQUIRE(npac.TryPushBack(c));
+    }
+    runtime_spine_fixture::Write(npac, 0u);
+    runtime_spine_fixture::Write(npac, 1u);
+    runtime_spine_fixture::Write(npac, 2u);
+    return true;
+}
+
+bool CheckWave12SpineVfxSocketAndEvents(AllocatorContext allocator) noexcept {
+    // 1. Mount official Spine 4.2 catalog on RuntimeSpine + PresentationScene.
+    Array<uint8_t> npac(allocator), payload(allocator);
+    REQUIRE(BuildW12OfficialSpineCatalog(allocator, npac, payload));
+    auto catalog = asset::PresentationCatalog::Parse(allocator, npac.AsSpan(), true, payload.Size());
+    REQUIRE(catalog.IsOk());
+
+    W12SpinePages pages{};
+    const internal::SpinePageStore store{&pages, &W12SpinePages::Upload, &W12SpinePages::Resolve,
+                                         &W12SpinePages::Release};
+    internal::RuntimeSpine liveSpine(allocator);
+    REQUIRE(Checked(liveSpine.Mount(catalog.Value(), payload.AsSpan(), store, 1u, 1u)));
+
+    scene::ComponentRegistry registry(allocator);
+    scene::PresentationScene presScene(PackWorld(1u, 1u), 8u, registry, allocator);
+    REQUIRE(Checked(presScene.Initialize()));
+    const EntityUUID heroUuid{12u, 101u};
+    const auto heroRes = presScene.SpawnEntity(heroUuid, Transform2D::Translation(Vec2(100.0f, 50.0f)));
+    REQUIRE(heroRes.IsOk());
+    const EntityRef hero = heroRes.Value();
+
+    internal::SpineActionRequest playReq{};
+    playReq.action = internal::SpineAction::Play;
+    playReq.entity = hero;
+    playReq.uuid = heroUuid;
+    playReq.assetGuid = 0x23u;
+    playReq.key = 2u; // idle
+    playReq.loop = true;
+    REQUIRE(liveSpine.Execute(presScene, playReq).IsOk());
+    REQUIRE(Checked(liveSpine.Advance(presScene, 1u, 0.05f)));
+
+    // 2. Initialize NullDevice + Renderer2D + Graphics2D + 2-node LiveVfxMultiNodeInstance.
+    rhi::DeviceDesc devDesc{};
+    devDesc.backend = rhi::BackendType::Null;
+    devDesc.uploadRingBytes = 4u * 1024u * 1024u;
+    auto devRes = rhi::NullDevice::Create(allocator, devDesc);
+    REQUIRE(devRes.IsOk());
+    rhi::IDevice* device = devRes.Value().Get();
+
+    Renderer2DConfig rcfg{};
+    rcfg.allocator = allocator;
+    rcfg.device = device;
+    rcfg.width = 640u;
+    rcfg.height = 384u;
+    Renderer2D renderer;
+    REQUIRE(Checked(renderer.Initialize(rcfg)));
+    render::Graphics2D graphics;
+    REQUIRE(Checked(graphics.Initialize(allocator)));
+
+    Shared<vfx::Nef1Plan> plan;
+    REQUIRE(BuildW12TwoNodeNef1Plan(allocator, plan));
+
+    LiveVfxNodeBridgeConfig nodeCfgs[2]{};
+    nodeCfgs[0].nodeRow = 0u;
+    nodeCfgs[0].extraLifetimeSec = 0.6f;
+    nodeCfgs[0].extraVelocity = Vec2(0.0f, 0.0f);
+    nodeCfgs[0].extraSize = Vec2(10.0f, 10.0f);
+    nodeCfgs[0].extraColorRGBA = 0xFFFFFFFFu;
+    nodeCfgs[1].nodeRow = 1u;
+    nodeCfgs[1].extraLifetimeSec = 0.6f;
+    nodeCfgs[1].extraVelocity = Vec2(12.0f, 0.0f);
+    nodeCfgs[1].extraSize = Vec2(6.0f, 6.0f);
+    nodeCfgs[1].extraColorRGBA = 0xFFFFFFFFu;
+
+    LiveVfxMultiNodeStartDesc fxDesc{};
+    fxDesc.plan = plan;
+    fxDesc.worldKey = 1u;
+    fxDesc.instanceId = 7001u;
+    fxDesc.playGeneration = 3u;
+    fxDesc.requestedMode = vfx::Nef1SimMode::CpuOnly;
+    fxDesc.initialSocket.socketId = 1u;
+    fxDesc.initialSocket.position = Vec2(0.0f, 0.0f);
+    fxDesc.computeEnabled = false;
+    fxDesc.nodeConfigs = Span<const LiveVfxNodeBridgeConfig>(nodeCfgs, 2u);
+    fxDesc.dynamicParticleCapacity = 64u;
+
+    LiveVfxBackend unboundBackend{};
+    LiveVfxMultiNodeInstance fx;
+    REQUIRE(Checked(fx.Start(allocator, fxDesc, unboundBackend, renderer)));
+    const uint32_t originalPlayGen = fx.PlayGeneration();
+    REQUIRE(originalPlayGen == 3u && fx.NodeCount() == 2u && fx.IsEmitting());
+
+    // 3. Official Spine 4.2 live bone-socket -> LiveVfxMultiNodeInstance world-space attachment.
+    //    Switch hero to "attack" at t = 0.40s:
+    //    host = Translation(100, 50), hand rotates to +45deg Spine Y-up (-45deg Nova Y-down),
+    //    weapon_socket world pos = (127.07107, 32.92893), rot = -pi/4, scale = (2.0, 0.5).
+    REQUIRE(liveSpine.PlayAnimationByName(presScene, hero, 0u, StringView("attack"), false, 0.0f).IsOk());
+    REQUIRE(Checked(liveSpine.Advance(presScene, 2u, 0.40f)));
+    // Drain attack's 0.15s hit_frame so the event queue starts clean for section 4 below.
+    FixedArray<spine_2d::SpineAnimationEvent, 8u> discardBuf{};
+    REQUIRE(liveSpine.DrainAnimationEvents(presScene, hero, discardBuf.AsSpan()) == 1u);
+
+    SpineVfxSocketAttachment attach{};
+    attach.spineInstanceId = hero.local.raw;
+    REQUIRE(attach.SetBoneName(StringView("weapon_socket")));
+    attach.vfxInstanceId = fx.InstanceId();
+    attach.expectedPlayGeneration = originalPlayGen;
+    attach.offsetX = 4.0f;
+    attach.offsetY = 2.0f;
+    attach.followRotation = true;
+    attach.followScale = true;
+    attach.detachOnInactive = false;
+
+    const auto syncRes = SyncRuntimeSpineVfxSocketAttachment(attach, liveSpine, presScene, hero, fx);
+    REQUIRE(Checked(syncRes));
+    REQUIRE(syncRes.Value().status == SpineVfxSocketSyncStatus::Updated);
+    REQUIRE(syncRes.Value().preservedPlayGeneration == originalPlayGen && fx.PlayGeneration() == originalPlayGen);
+    REQUIRE(syncRes.Value().resolvedSocket.teleportReset);
+
+    // Expected world offset: ox = 4 * 2 = 8, oy = 2 * 0.5 = 1, rotated by -pi/4 (cos=+0.7071, sin=-0.7071):
+    // dx = 8*cos - 1*sin = 9*0.70710678 = 6.363961, dy = 8*sin + 1*cos = -7*0.70710678 = -4.949747.
+    constexpr float kInvSqrt2 = 0.70710678f;
+    const float expectedX = 100.0f + 20.0f + 10.0f * kInvSqrt2 + 9.0f * kInvSqrt2;
+    const float expectedY = 50.0f - (10.0f + 10.0f * kInvSqrt2) - 7.0f * kInvSqrt2;
+    const LiveVfxSocketTransform& sock = fx.SocketTransform();
+    REQUIRE(fabsf(sock.position.x - expectedX) < 0.08f && fabsf(sock.position.y - expectedY) < 0.08f);
+    REQUIRE(fabsf(sock.rotationRad + 0.78539816f) < 0.01f);
+    REQUIRE(fabsf(sock.scale.x - 2.0f) < 0.01f && fabsf(sock.scale.y - 0.5f) < 0.01f);
+
+    // Verify prepared local-space VFX quad tracks the live Spine socket world position.
+    REQUIRE(Checked(fx.AdvanceSteps(1u)));
+    REQUIRE(Checked(fx.PrepareFrame(unboundBackend, renderer)));
+    REQUIRE(fx.PreparedQuadCount() >= 1u);
+    bool foundNode0AtSocket = false;
+    for (const auto& q : fx.PreparedQuads()) {
+        if (q.nodeRow == 0u) {
+            REQUIRE(fabsf(q.pos.x - sock.position.x) < 0.1f && fabsf(q.pos.y - sock.position.y) < 0.1f);
+            REQUIRE(fabsf(q.rotationRad - sock.rotationRad) < 0.01f);
+            foundNode0AtSocket = true;
+        }
+    }
+    REQUIRE(foundNode0AtSocket);
+
+    // Verify followRotation=false / followScale=false disables rotation & scale inheritance cleanly.
+    attach.followRotation = false;
+    attach.followScale = false;
+    const auto syncNoRotScale = SyncRuntimeSpineVfxSocketAttachment(attach, liveSpine, presScene, hero, fx);
+    REQUIRE(Checked(syncNoRotScale));
+    REQUIRE(syncNoRotScale.Value().status == SpineVfxSocketSyncStatus::Updated);
+    REQUIRE(!syncNoRotScale.Value().resolvedSocket.teleportReset);
+    REQUIRE(fabsf(fx.SocketTransform().rotationRad) < 1e-5f);
+    REQUIRE(fabsf(fx.SocketTransform().scale.x - 1.0f) < 1e-5f && fabsf(fx.SocketTransform().scale.y - 1.0f) < 1e-5f);
+    REQUIRE(fabsf(fx.SocketTransform().position.x - (100.0f + 20.0f + 10.0f * kInvSqrt2 + 4.0f)) < 0.08f);
+    REQUIRE(fabsf(fx.SocketTransform().position.y - (50.0f - (10.0f + 10.0f * kInvSqrt2) + 2.0f)) < 0.08f);
+    REQUIRE(fx.PlayGeneration() == originalPlayGen);
+
+    // Verify fail-closed on NaN/Inf and reflected negative scaleY keeping positive LiveVfxSocketTransform::scale.
+    attach.followRotation = true;
+    attach.followScale = true;
+    spine_2d::SpineBoneSocketTransform badSock{};
+    badSock.active = true;
+    badSock.x = std::numeric_limits<float>::quiet_NaN();
+    const LiveVfxSocketTransform beforeBad = fx.SocketTransform();
+    REQUIRE(SyncSpineVfxSocketAttachment(attach, &badSock, fx).Code() == ErrorCode::InvalidArgument);
+    REQUIRE(fx.SocketTransform().position.x == beforeBad.position.x && fx.PlayGeneration() == originalPlayGen);
+
+    spine_2d::SpineBoneSocketTransform reflectedSock{};
+    reflectedSock.active = true;
+    reflectedSock.x = 50.0f;
+    reflectedSock.y = 30.0f;
+    reflectedSock.rotationRad = 0.0f;
+    reflectedSock.scaleX = 1.5f;
+    reflectedSock.scaleY = -2.0f;
+    const auto syncReflected = SyncSpineVfxSocketAttachment(attach, &reflectedSock, fx);
+    REQUIRE(Checked(syncReflected));
+    REQUIRE(fx.SocketTransform().IsFinite() && fabsf(fx.SocketTransform().scale.x - 1.5f) < 1e-5f &&
+            fabsf(fx.SocketTransform().scale.y - 2.0f) < 1e-5f);
+    REQUIRE(fabsf(fx.SocketTransform().position.x - 56.0f) < 1e-4f &&
+            fabsf(fx.SocketTransform().position.y - 26.0f) < 1e-4f);
+
+    // Mismatched vfxInstanceId fails closed without mutating fx.
+    SpineVfxSocketAttachment wrongVfx = attach;
+    wrongVfx.vfxInstanceId = 99999u;
+    REQUIRE(SyncSpineVfxSocketAttachment(wrongVfx, &reflectedSock, fx).Code() == ErrorCode::InvalidHandle);
+
+    // 4. Animation-Event-Triggered VFX Bursts (SpineEventVfxTriggerTable) + Zero-Step Redraw Invariance.
+    SpineEventVfxTriggerTable triggerTable{};
+    REQUIRE(triggerTable.SetRule(StringView(""), fx.InstanceId(), 2u).Code() == ErrorCode::InvalidArgument);
+    REQUIRE(triggerTable.SetRule(StringView("footstep"), 0u, 2u).Code() == ErrorCode::InvalidArgument);
+    REQUIRE(triggerTable.SetRule(StringView("footstep"), fx.InstanceId(), 0u).Code() == ErrorCode::InvalidArgument);
+    constexpr uint32_t kFootstepTint = 0xFFCCCCCCu;
+    constexpr uint32_t kHitTint = 0xFF2244FFu;
+    constexpr uint32_t kVfxTriggerTint = 0xFF00EEFFu;
+    REQUIRE(Checked(triggerTable.SetRule(StringView("footstep"), fx.InstanceId(), 2u, kFootstepTint, 0u)));
+    REQUIRE(Checked(triggerTable.SetRule(StringView("hit_frame"), fx.InstanceId(), 5u, kHitTint, 0u)));
+    REQUIRE(Checked(triggerTable.SetRule(StringView("vfx_trigger"), fx.InstanceId(), 4u, kVfxTriggerTint, 1u)));
+    REQUIRE(triggerTable.RuleCount() == 3u);
+
+    // Play "run" and advance 0.35s so all 3 deterministic events fire in order: footstep(0.10), hit_frame(0.20), vfx_trigger(0.30).
+    REQUIRE(liveSpine.PlayAnimationByName(presScene, hero, 0u, StringView("run"), true, 0.0f).IsOk());
+    REQUIRE(Checked(liveSpine.Advance(presScene, 3u, 0.35f)));
+    const auto* pendingRunEvents = liveSpine.AnimationEvents(presScene, hero);
+    REQUIRE(pendingRunEvents != nullptr && pendingRunEvents->Count() == 3u);
+
+    // Snapshot events before drain so we can also prove dedup invariance on re-submission.
+    FixedArray<spine_2d::SpineAnimationEvent, 8u> runEventsCopy{};
+    for (uint32_t i = 0u; i < pendingRunEvents->Count(); ++i) {
+        runEventsCopy[i] = (*pendingRunEvents)[i];
+    }
+
+    LiveVfxMultiNodeInstance* targets[1] = {&fx};
+    const Span<LiveVfxMultiNodeInstance*> targetSpan(targets, 1u);
+
+    // 4a. Zero-step redraw BEFORE drain MUST NOT trigger bursts or drain events!
+    const auto zeroStepBeforeDrain =
+        DrainRuntimeSpineEventsToVfx(triggerTable, hero.local.raw, liveSpine, presScene, hero, 0u, targetSpan);
+    REQUIRE(Checked(zeroStepBeforeDrain));
+    REQUIRE(zeroStepBeforeDrain.Value().skippedZeroStepRedraw);
+    REQUIRE(zeroStepBeforeDrain.Value().eventsDrained == 0u && zeroStepBeforeDrain.Value().burstsTriggered == 0u);
+    REQUIRE(fx.PendingExplicitBurstCount() == 0u && liveSpine.AnimationEvents(presScene, hero)->Count() == 3u);
+
+    // 4b. Atomic rollback on invalid emitterIndex: must leave VFX overrides & Spine event queue completely untouched!
+    SpineEventVfxTriggerTable badTable{};
+    REQUIRE(Checked(badTable.SetRule(StringView("footstep"), fx.InstanceId(), 2u, kFootstepTint, 0u)));
+    REQUIRE(Checked(badTable.SetRule(StringView("vfx_trigger"), fx.InstanceId(), 4u, kVfxTriggerTint, 99u)));
+    REQUIRE(DrainRuntimeSpineEventsToVfx(badTable, hero.local.raw, liveSpine, presScene, hero, 1u, targetSpan).Code() ==
+            ErrorCode::InvalidArgument);
+    REQUIRE(fx.PendingExplicitBurstCount() == 0u && !fx.HasStagedOverrides());
+    REQUIRE(liveSpine.AnimationEvents(presScene, hero)->Count() == 3u);
+
+    // 4c. Transactional drain & dispatch on simSteps = 1u -> stages + commits all 3 bursts (2 + 5 + 4 = 11 particles).
+    const auto dispatched =
+        DrainRuntimeSpineEventsToVfx(triggerTable, hero.local.raw, liveSpine, presScene, hero, 1u, targetSpan);
+    REQUIRE(Checked(dispatched));
+    REQUIRE(!dispatched.Value().skippedZeroStepRedraw);
+    REQUIRE(dispatched.Value().eventsDrained == 3u && dispatched.Value().matchedRules == 3u);
+    REQUIRE(dispatched.Value().burstsTriggered == 3u && dispatched.Value().totalParticlesRequested == 11u);
+    REQUIRE(liveSpine.AnimationEvents(presScene, hero)->IsEmpty());
+    REQUIRE(fx.PendingExplicitBurstCount() == 11u && fx.CommittedTintRGBA() == kVfxTriggerTint);
+    REQUIRE(fx.PlayGeneration() == originalPlayGen);
+
+    // Advance VFX by 1 step to consume the committed bursts and spawn exact per-node dynamic particles (7 on node 0, 4 on node 1).
+    REQUIRE(Checked(fx.AdvanceSteps(1u)));
+    REQUIRE(fx.PendingExplicitBurstCount() == 0u && fx.DynamicAliveCount() == 11u);
+    REQUIRE(Checked(fx.PrepareFrame(unboundBackend, renderer)));
+
+    uint32_t node0Dyn = 0u, node1Dyn = 0u;
+    for (const auto& q : fx.PreparedQuads()) {
+        REQUIRE(q.colorRGBA == kVfxTriggerTint);
+        if (q.nodeRow == 0u) ++node0Dyn;
+        if (q.nodeRow == 1u) ++node1Dyn;
+    }
+    // Each node also has 1 authored initial particle still alive -> node0 has 1+7=8, node1 has 1+4=5.
+    REQUIRE(node0Dyn == 8u && node1Dyn == 5u);
+
+    // 4d. Strict zero-step redraw invariance:
+    //     - Zero-dt Spine advance + redraw drain + VFX AdvanceSteps(0) + repeated PrepareFrame/DrawPreparedForCamera
+    //     - Re-submitting the exact same drained SpineAnimationEvent batch must skip all 3 as duplicates (0 duplicate bursts!).
+    const uint64_t fpBeforeRedraw = fx.PreparedContentFingerprint();
+    const uint64_t evalsBeforeRedraw = liveSpine.PoseEvaluations();
+    const uint32_t aliveBeforeRedraw = fx.DynamicAliveCount();
+    const uint64_t acceptedBeforeRedraw = fx.QueryTelemetry().acceptedSpawns;
+
+    REQUIRE(Checked(liveSpine.Advance(presScene, 4u, 0.0f)));
+    REQUIRE(liveSpine.PoseEvaluations() == evalsBeforeRedraw);
+    const auto redrawDrain =
+        DrainRuntimeSpineEventsToVfx(triggerTable, hero.local.raw, liveSpine, presScene, hero, 0u, targetSpan);
+    REQUIRE(Checked(redrawDrain) && redrawDrain.Value().skippedZeroStepRedraw &&
+            redrawDrain.Value().burstsTriggered == 0u);
+
+    const auto replayDup = DispatchSpineAnimationEventsToVfx(
+        triggerTable, hero.local.raw, Span<const spine_2d::SpineAnimationEvent>(runEventsCopy.Data(), 3u), 1u,
+        targetSpan);
+    REQUIRE(Checked(replayDup));
+    REQUIRE(replayDup.Value().duplicateEventsSkipped == 3u && replayDup.Value().burstsTriggered == 0u);
+    REQUIRE(fx.PendingExplicitBurstCount() == 0u);
+
+    REQUIRE(Checked(fx.AdvanceSteps(0u)));
+    REQUIRE(Checked(fx.PrepareFrame(unboundBackend, renderer)));
+    LiveVfxCameraView cam{};
+    cam.viewportId = 1u;
+    uint64_t drawOrder = 1u;
+    LiveVfxCameraDrawStats drawStats1{}, drawStats2{};
+    graphics.BeginFrame();
+    REQUIRE(Checked(fx.DrawPreparedForCamera(graphics, renderer, cam, drawOrder, &drawStats1)));
+    REQUIRE(Checked(fx.DrawPreparedForCamera(graphics, renderer, cam, drawOrder, &drawStats2)));
+    REQUIRE(drawStats1.reusedPreparedFrame && drawStats2.reusedPreparedFrame);
+    REQUIRE(drawStats1.quadsDrawn == 13u && drawStats2.quadsDrawn == 13u);
+    REQUIRE(fx.PreparedContentFingerprint() == fpBeforeRedraw);
+    REQUIRE(fx.DynamicAliveCount() == aliveBeforeRedraw);
+    REQUIRE(fx.QueryTelemetry().acceptedSpawns == acceptedBeforeRedraw);
+
+    // 4e. Direct SpineAnimationEventQueue drain helper (DrainAndDispatchSpineEventsToVfx):
+    //     zero-step redraw skips drain/bursts, simSteps=1 drains cleanly and triggers burst once.
+    {
+        spine_2d::SpineAnimationEventQueue directQueue{};
+        spine_2d::SpineAnimationEvent directEv{};
+        directEv.name.Assign(StringView("hit_frame"));
+        directEv.advanceSeq = 99u;
+        directEv.playbackId = 77u;
+        directEv.trackIndex = 0u;
+        directEv.loopIndex = 0u;
+        directEv.sourceOrder = 1u;
+        REQUIRE(Checked(directQueue.Push(directEv)));
+
+        const auto directZero =
+            DrainAndDispatchSpineEventsToVfx(triggerTable, hero.local.raw, directQueue, 0u, targetSpan);
+        REQUIRE(Checked(directZero) && directZero.Value().skippedZeroStepRedraw);
+        REQUIRE(directZero.Value().eventsDrained == 0u && directZero.Value().burstsTriggered == 0u);
+        REQUIRE(directQueue.Count() == 1u && fx.PendingExplicitBurstCount() == 0u);
+
+        const auto directOne =
+            DrainAndDispatchSpineEventsToVfx(triggerTable, hero.local.raw, directQueue, 1u, targetSpan);
+        REQUIRE(Checked(directOne) && !directOne.Value().skippedZeroStepRedraw);
+        REQUIRE(directOne.Value().eventsDrained == 1u && directOne.Value().burstsTriggered == 1u);
+        REQUIRE(directOne.Value().totalParticlesRequested == 5u && directQueue.IsEmpty());
+        REQUIRE(fx.PendingExplicitBurstCount() == 5u && fx.CommittedTintRGBA() == kHitTint);
+
+        // Second drain on empty queue triggers 0 bursts.
+        const auto directEmpty =
+            DrainAndDispatchSpineEventsToVfx(triggerTable, hero.local.raw, directQueue, 1u, targetSpan);
+        REQUIRE(Checked(directEmpty) && directEmpty.Value().eventsDrained == 0u &&
+                directEmpty.Value().burstsTriggered == 0u);
+        REQUIRE(Checked(fx.AdvanceSteps(1u)));
+        REQUIRE(fx.PendingExplicitBurstCount() == 0u && fx.PlayGeneration() == originalPlayGen);
+    }
+
+    // 5. Inactive-bone & destroyed-actor fail-safe (detachOnInactive = false vs true).
+    spine_2d::SpineBoneSocketTransform inactiveBone{};
+    inactiveBone.active = false;
+    attach.detachOnInactive = false;
+    const LiveVfxSocketTransform socketBeforeInactive = fx.SocketTransform();
+    const auto heldRes = SyncSpineVfxSocketAttachment(attach, &inactiveBone, fx);
+    REQUIRE(Checked(heldRes));
+    REQUIRE(heldRes.Value().status == SpineVfxSocketSyncStatus::HeldInactive);
+    REQUIRE(!heldRes.Value().emissionStopped && attach.attached && fx.IsEmitting());
+    REQUIRE(fx.PlayGeneration() == originalPlayGen);
+    REQUIRE(fx.SocketTransform().position.x == socketBeforeInactive.position.x &&
+            fx.SocketTransform().position.y == socketBeforeInactive.position.y);
+
+    // Now enable detachOnInactive = true and destroy the Spine entity in PresentationScene.
+    attach.detachOnInactive = true;
+    const auto destroyCmd = scene::SceneCommand::MakeDestroy(allocator, hero);
+    REQUIRE(Checked(presScene.CommitBatch({&destroyCmd, 1u}, nullptr)));
+    REQUIRE(!liveSpine.HasLiveActor(presScene, hero));
+
+    const auto detachedRes = SyncRuntimeSpineVfxSocketAttachment(attach, liveSpine, presScene, hero, fx);
+    REQUIRE(Checked(detachedRes));
+    REQUIRE(detachedRes.Value().status == SpineVfxSocketSyncStatus::DetachedInactive);
+    REQUIRE(detachedRes.Value().emissionStopped && !attach.attached && !fx.IsEmitting());
+    REQUIRE(detachedRes.Value().preservedPlayGeneration == originalPlayGen && fx.PlayGeneration() == originalPlayGen);
+
+    // Subsequent sync on already-detached attachment is a clean no-op.
+    const auto skippedRes = SyncRuntimeSpineVfxSocketAttachment(attach, liveSpine, presScene, hero, fx);
+    REQUIRE(Checked(skippedRes) && skippedRes.Value().status == SpineVfxSocketSyncStatus::SkippedUnattached);
+    REQUIRE(fx.PlayGeneration() == originalPlayGen);
+
+    // Existing VFX particles still step & prepare cleanly after detach without leaking handles.
+    REQUIRE(Checked(fx.AdvanceSteps(1u)));
+    REQUIRE(Checked(fx.PrepareFrame(unboundBackend, renderer)));
+
+    // Retiring VFX instance cleans up trigger table & skips inactive target cleanly.
+    fx.Shutdown();
+    REQUIRE(!fx.IsInitialized());
+    triggerTable.ResetDispatchHistory();
+    const auto retiredDispatch = DispatchSpineAnimationEventsToVfx(
+        triggerTable, hero.local.raw, Span<const spine_2d::SpineAnimationEvent>(runEventsCopy.Data(), 3u), 1u,
+        targetSpan);
+    REQUIRE(Checked(retiredDispatch));
+    REQUIRE(retiredDispatch.Value().inactiveTargetsSkipped == 3u && retiredDispatch.Value().burstsTriggered == 0u);
+    REQUIRE(triggerTable.RemoveRulesForVfx(fxDesc.instanceId) == 3u && triggerTable.RuleCount() == 0u);
+
+    // 6. Restart & Shutdown zero-leak cleanup on live Runtime2DApp with mounted official Spine catalog.
+    SpineHost host{};
+    host.playAtReset = true;
+    Runtime2DApp app{};
+    ProjectConfig cfg{};
+    cfg.allocator = allocator;
+    cfg.device = device;
+    cfg.scriptHost = &host;
+    cfg.gameId = StringView("w12_spine_vfx");
+    cfg.initialSceneName = StringView("stage_01");
+    cfg.initialLocale = StringView("en-US");
+    cfg.width = 640u;
+    cfg.height = 384u;
+    cfg.enableUi = false;
+    cfg.headless = false;
+    cfg.workerThreadCount = 0u;
+    cfg.simulationMode = SimulationMode::ScriptDriven;
+    cfg.simulationModeExplicit = true;
+    cfg.driverPolicy = DriverSelectionPolicy::ExplicitRequired;
+    cfg.inputMappingPolicy = RuntimeInputMappingPolicy::ExplicitNoBindings;
+
+    Array<uint8_t> appNpac(allocator), appPayload(allocator);
+    REQUIRE(runtime_spine_fixture::Build(allocator, appNpac, appPayload));
+    PresentationAutoMountRequest mountReq{};
+    mountReq.catalogBytes = appNpac.AsSpan();
+    mountReq.payloadBytes = appPayload.AsSpan();
+    mountReq.enableSpine = true;
+    mountReq.requireOfficialSpineVendor = true;
+    mountReq.autoDiscoverProjectMaterials = false;
+    const auto mountFn = [](void* context, Runtime2DApp& target) noexcept {
+        return target.AutoMountPresentationPackage(*static_cast<const PresentationAutoMountRequest*>(context));
+    };
+    REQUIRE(Checked(app.InitializeWithPackage(cfg, mountFn, &mountReq)));
+    REQUIRE(Checked(device->WaitIdle()));
+    REQUIRE(Checked(app.AdvanceFrame(1.0 / 60.0)));
+    REQUIRE(QueryRuntimePresentationTelemetry(app).spineWorldDraws == 6u);
+    REQUIRE(Checked(device->WaitIdle()));
+    REQUIRE(Checked(app.Restart()));
+    REQUIRE(Checked(device->WaitIdle()));
+    REQUIRE(Checked(app.RenderFrame()));
+    REQUIRE(QueryRuntimePresentationTelemetry(app).spineWorldDraws == 6u);
+
+    app.Shutdown();
+    REQUIRE(!app.HasRetainedMemory());
+    attach.Reset();
+    triggerTable.Clear();
+    liveSpine.ClearActors();
+    graphics.ResetState();
+    renderer.Shutdown();
+    std::puts("PASS Wave 12 official Spine 4.2 bone-socket -> LiveVfxMultiNodeInstance, event bursts, zero-step redraw invariance, inactive fail-safe, Restart/Shutdown cleanup");
+    return true;
+}
 #endif
 #endif
 
@@ -968,6 +1722,7 @@ int main() {
     if (!CheckSpineInsertion(heap.Context(), nullptr, nullptr)) return 1;
     if (argc == 3 && !CheckSpineInsertion(heap.Context(), argv[1], argv[2])) return 1;
     if (!CheckInitialSpinePose(heap.Context(), false) || !CheckInitialSpinePose(heap.Context(), true)) return 1;
+    if (!CheckWave12SpineVfxSocketAndEvents(heap.Context())) return 1;
 #endif
     if (!Run(heap.Context()) || heap.ActiveCount() || heap.ActiveBytes() || heap.InvalidDeallocationCount())
         return 1;
