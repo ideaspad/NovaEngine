@@ -61,6 +61,26 @@ struct ParsedAlphaKeyMeta {
     bool hasQuantizationDrift = false;
 };
 
+struct ParsedFlipbook {
+    bool present = false;
+    uint32_t cols = 1u;
+    uint32_t rows = 1u;
+    uint32_t frameCount = 1u;
+    uint32_t startFrame = 0u;
+    float fps = 0.0f;
+    bool loop = true;
+    uint32_t byteOffset = 0u;
+};
+
+struct ParsedStretch {
+    bool present = false;
+    bool enabled = true;
+    float lengthScale = 1.0f;
+    float speedScale = 0.0f;
+    float maxStretch = 1.0f;
+    uint32_t byteOffset = 0u;
+};
+
 struct ParsedEmitter {
     uint32_t sourceIndex = 0u;
     uint32_t objByteOffset = 0u;
@@ -77,6 +97,8 @@ struct ParsedEmitter {
     float speedLimit = 0.0f;
     bool hasSpeedLimit = false;
     uint32_t speedLimitByteOffset = 0u;
+    ParsedFlipbook flipbook{};
+    ParsedStretch stretch{};
     FixedArray<ParsedBurst, kNef1MaxBurstsPerNode> bursts{};
     uint32_t burstCount = 0u;
     ParsedDeathTrigger onDeath{};
@@ -138,6 +160,12 @@ public:
     [[nodiscard]] bool HasError() const noexcept { return !m_error.IsOk(); }
     [[nodiscard]] const Error& GetError() const noexcept { return m_error; }
 
+    void SetDiagnosticContext(uint64_t assetGuid, uint32_t emitterId, uint32_t emitterSourceIndex) noexcept {
+        m_ctxAssetGuid = assetGuid;
+        m_ctxEmitterId = emitterId;
+        m_ctxEmitterSourceIndex = emitterSourceIndex;
+    }
+
     bool Fail(ErrorCode code, const char* msg, StringView fieldPath = {}, uint32_t offsetOverride = UINT32_MAX,
               uint32_t emitterId = 0u, uint32_t badValue = 0u, uint64_t assetGuid = 0u,
               Nef1DiagReason reason = Nef1DiagReason::SyntaxError,
@@ -146,15 +174,19 @@ public:
             return false;
         }
         const uint32_t off = (offsetOverride == UINT32_MAX) ? m_pos : offsetOverride;
+        const uint64_t resolvedGuid = (assetGuid != 0u) ? assetGuid : m_ctxAssetGuid;
+        const uint32_t resolvedEmitterId = (emitterId != 0u) ? emitterId : m_ctxEmitterId;
+        const uint32_t resolvedEmitterIdx =
+            (emitterSourceIndex != UINT32_MAX) ? emitterSourceIndex : m_ctxEmitterSourceIndex;
         m_error = Error{code, StringView("VFX.NEF1.Compiler"), StringView(msg), off};
         if (m_diag != nullptr) {
             m_diag->Reset();
             m_diag->code = code;
             m_diag->stage = m_stage;
             m_diag->reason = reason;
-            m_diag->assetGuid = assetGuid;
-            m_diag->emitterId = emitterId;
-            m_diag->emitterSourceIndex = emitterSourceIndex;
+            m_diag->assetGuid = resolvedGuid;
+            m_diag->emitterId = resolvedEmitterId;
+            m_diag->emitterSourceIndex = resolvedEmitterIdx;
             m_diag->badValue = badValue;
             m_diag->byteOffset = off;
             if (!fieldPath.IsEmpty()) {
@@ -320,7 +352,8 @@ public:
             ++m_pos;
         }
         if (m_pos >= m_src.Size() || m_src[m_pos] < '0' || m_src[m_pos] > '9') {
-            return Fail(ErrorCode::InvalidArgument, "invalid or non-finite numeric token", path, outOffset);
+            return Fail(ErrorCode::InvalidArgument, "invalid or non-finite numeric token", path, outOffset, 0u, 0u, 0u,
+                        Nef1DiagReason::InvalidNumericValue);
         }
         if (m_src[m_pos] == '0') {
             ++m_pos;
@@ -367,11 +400,13 @@ public:
         for (size_t i = 0u; i < tok.Size(); ++i) {
             const char c = tok[i];
             if (c < '0' || c > '9') {
-                return Fail(ErrorCode::InvalidArgument, "expected exact unsigned integer", path, outOffset);
+                return Fail(ErrorCode::InvalidArgument, "expected exact unsigned integer", path, outOffset, 0u, 0u, 0u,
+                            Nef1DiagReason::InvalidNumericValue);
             }
             const uint64_t digit = static_cast<uint64_t>(c - '0');
             if (v > (UINT64_MAX - digit) / 10u) {
-                return Fail(ErrorCode::OutOfCapacity, "unsigned integer overflow", path, outOffset);
+                return Fail(ErrorCode::OutOfCapacity, "unsigned integer overflow", path, outOffset, 0u, 0u, 0u,
+                            Nef1DiagReason::InvalidNumericValue);
             }
             v = v * 10u + digit;
         }
@@ -541,6 +576,9 @@ private:
     Nef1DiagStage m_stage = Nef1DiagStage::Scan;
     uint32_t m_pos = 0u;
     uint32_t m_depth = 0u;
+    uint64_t m_ctxAssetGuid = 0u;
+    uint32_t m_ctxEmitterId = 0u;
+    uint32_t m_ctxEmitterSourceIndex = UINT32_MAX;
     Error m_error{};
 };
 
@@ -624,6 +662,7 @@ bool ParseSourceDocument(StringView utf8Json, uint64_t expectedGuid, Nef1DiagSta
                     return false;
                 }
                 outDoc.assetGuid = guid;
+                s.SetDiagnosticContext(guid, 0u, UINT32_MAX);
                 hasGuid = true;
             } else if (key == StringView("clock")) {
                 StringView sv;
@@ -720,6 +759,7 @@ bool ParseSourceDocument(StringView utf8Json, uint64_t expectedGuid, Nef1DiagSta
                         em = ParsedEmitter{};
                         em.sourceIndex = emIdx;
                         em.objByteOffset = s.Pos();
+                        s.SetDiagnosticContext(outDoc.assetGuid, 0u, emIdx);
 
                         if (!s.BeginObject(StringView(emPath, strlen(emPath)))) {
                             outErr = s.GetError();
@@ -763,6 +803,7 @@ bool ParseSourceDocument(StringView utf8Json, uint64_t expectedGuid, Nef1DiagSta
                                         return false;
                                     }
                                     em.emitterId = static_cast<uint32_t>(id64);
+                                    s.SetDiagnosticContext(outDoc.assetGuid, em.emitterId, emIdx);
                                     hasId = true;
                                 } else if (ek == StringView("space")) {
                                     MakePath1(fieldPath, "/emitters/", emIdx, "/space");
@@ -863,6 +904,315 @@ bool ParseSourceDocument(StringView utf8Json, uint64_t expectedGuid, Nef1DiagSta
                                     }
                                     em.hasSpeedLimit = true;
                                     em.speedLimitByteOffset = off;
+                                } else if (ek == StringView("flipbook")) {
+                                    MakePath1(fieldPath, "/emitters/", emIdx, "/flipbook");
+                                    em.flipbook.present = true;
+                                    em.flipbook.byteOffset = s.Pos();
+                                    if (!s.BeginObject(StringView(fieldPath, strlen(fieldPath)))) {
+                                        outErr = s.GetError();
+                                        return false;
+                                    }
+                                    KeySet fbKeys;
+                                    bool hasCols = false, hasRows = false, hasFrameCount = false, hasStartFrame = false;
+                                    uint32_t frameCountOff = em.flipbook.byteOffset;
+                                    uint32_t startFrameOff = em.flipbook.byteOffset;
+                                    if (s.Peek() != '}') {
+                                        for (;;) {
+                                            StringView fk;
+                                            uint32_t fkOff = 0u;
+                                            if (!s.ReadRawString(fk, fkOff, StringView(fieldPath, strlen(fieldPath)))) {
+                                                outErr = s.GetError();
+                                                return false;
+                                            }
+                                            if (!fbKeys.TryInsert(fk)) {
+                                                s.Fail(ErrorCode::InvalidEncoding, "duplicate key in flipbook",
+                                                       StringView(fieldPath, strlen(fieldPath)), fkOff, em.emitterId,
+                                                       0u, outDoc.assetGuid, Nef1DiagReason::DuplicateKey, emIdx);
+                                                outErr = s.GetError();
+                                                return false;
+                                            }
+                                            if (!s.ExpectColon(StringView(fieldPath, strlen(fieldPath)))) {
+                                                outErr = s.GetError();
+                                                return false;
+                                            }
+                                            char ffPath[128]{};
+                                            if (fk == StringView("cols") || fk == StringView("columns")) {
+                                                MakePath1(ffPath, "/emitters/", emIdx,
+                                                          fk == StringView("cols") ? "/flipbook/cols"
+                                                                                   : "/flipbook/columns");
+                                                if (hasCols) {
+                                                    s.Fail(ErrorCode::InvalidEncoding,
+                                                           "duplicate flipbook cols/columns field",
+                                                           StringView(fieldPath, strlen(fieldPath)), fkOff,
+                                                           em.emitterId, 0u, outDoc.assetGuid,
+                                                           Nef1DiagReason::DuplicateKey, emIdx);
+                                                    outErr = s.GetError();
+                                                    return false;
+                                                }
+                                                uint64_t v = 0u;
+                                                uint32_t off = 0u;
+                                                if (!s.ReadU64(v, off, StringView(ffPath, strlen(ffPath)))) {
+                                                    outErr = s.GetError();
+                                                    return false;
+                                                }
+                                                if (v < 1u || v > UINT32_MAX) {
+                                                    s.Fail(ErrorCode::InvalidArgument,
+                                                           "flipbook.cols must be >= 1",
+                                                           StringView(ffPath, strlen(ffPath)), off, em.emitterId,
+                                                           static_cast<uint32_t>(v), outDoc.assetGuid,
+                                                           Nef1DiagReason::InvalidNumericValue, emIdx);
+                                                    outErr = s.GetError();
+                                                    return false;
+                                                }
+                                                em.flipbook.cols = static_cast<uint32_t>(v);
+                                                hasCols = true;
+                                            } else if (fk == StringView("rows")) {
+                                                MakePath1(ffPath, "/emitters/", emIdx, "/flipbook/rows");
+                                                uint64_t v = 0u;
+                                                uint32_t off = 0u;
+                                                if (!s.ReadU64(v, off, StringView(ffPath, strlen(ffPath)))) {
+                                                    outErr = s.GetError();
+                                                    return false;
+                                                }
+                                                if (v < 1u || v > UINT32_MAX) {
+                                                    s.Fail(ErrorCode::InvalidArgument,
+                                                           "flipbook.rows must be >= 1",
+                                                           StringView(ffPath, strlen(ffPath)), off, em.emitterId,
+                                                           static_cast<uint32_t>(v), outDoc.assetGuid,
+                                                           Nef1DiagReason::InvalidNumericValue, emIdx);
+                                                    outErr = s.GetError();
+                                                    return false;
+                                                }
+                                                em.flipbook.rows = static_cast<uint32_t>(v);
+                                                hasRows = true;
+                                            } else if (fk == StringView("frameCount")) {
+                                                MakePath1(ffPath, "/emitters/", emIdx, "/flipbook/frameCount");
+                                                uint64_t v = 0u;
+                                                uint32_t off = 0u;
+                                                if (!s.ReadU64(v, off, StringView(ffPath, strlen(ffPath)))) {
+                                                    outErr = s.GetError();
+                                                    return false;
+                                                }
+                                                if (v < 1u || v > UINT32_MAX) {
+                                                    s.Fail(ErrorCode::InvalidArgument,
+                                                           "flipbook.frameCount must be in 1..cols*rows",
+                                                           StringView(ffPath, strlen(ffPath)), off, em.emitterId,
+                                                           static_cast<uint32_t>(v), outDoc.assetGuid,
+                                                           Nef1DiagReason::InvalidNumericValue, emIdx);
+                                                    outErr = s.GetError();
+                                                    return false;
+                                                }
+                                                em.flipbook.frameCount = static_cast<uint32_t>(v);
+                                                frameCountOff = off;
+                                                hasFrameCount = true;
+                                            } else if (fk == StringView("fps")) {
+                                                MakePath1(ffPath, "/emitters/", emIdx, "/flipbook/fps");
+                                                uint32_t off = 0u;
+                                                if (!s.ReadFiniteF32(em.flipbook.fps, off,
+                                                                     StringView(ffPath, strlen(ffPath)))) {
+                                                    outErr = s.GetError();
+                                                    return false;
+                                                }
+                                                if (em.flipbook.fps < 0.0f) {
+                                                    s.Fail(ErrorCode::InvalidArgument,
+                                                           "flipbook.fps must be finite and >= 0",
+                                                           StringView(ffPath, strlen(ffPath)), off, em.emitterId, 0u,
+                                                           outDoc.assetGuid, Nef1DiagReason::InvalidNumericValue,
+                                                           emIdx);
+                                                    outErr = s.GetError();
+                                                    return false;
+                                                }
+                                            } else if (fk == StringView("loop")) {
+                                                MakePath1(ffPath, "/emitters/", emIdx, "/flipbook/loop");
+                                                if (!s.ReadBool(em.flipbook.loop,
+                                                                StringView(ffPath, strlen(ffPath)))) {
+                                                    outErr = s.GetError();
+                                                    return false;
+                                                }
+                                            } else if (fk == StringView("startFrame")) {
+                                                MakePath1(ffPath, "/emitters/", emIdx, "/flipbook/startFrame");
+                                                uint64_t v = 0u;
+                                                uint32_t off = 0u;
+                                                if (!s.ReadU64(v, off, StringView(ffPath, strlen(ffPath)))) {
+                                                    outErr = s.GetError();
+                                                    return false;
+                                                }
+                                                if (v > UINT32_MAX) {
+                                                    s.Fail(ErrorCode::InvalidArgument,
+                                                           "flipbook.startFrame exceeds uint32 range",
+                                                           StringView(ffPath, strlen(ffPath)), off, em.emitterId, 0u,
+                                                           outDoc.assetGuid, Nef1DiagReason::InvalidNumericValue,
+                                                           emIdx);
+                                                    outErr = s.GetError();
+                                                    return false;
+                                                }
+                                                em.flipbook.startFrame = static_cast<uint32_t>(v);
+                                                startFrameOff = off;
+                                                hasStartFrame = true;
+                                            } else {
+                                                s.Fail(ErrorCode::InvalidArgument, "unknown field in flipbook",
+                                                       StringView(fieldPath, strlen(fieldPath)), fkOff, em.emitterId,
+                                                       0u, outDoc.assetGuid, Nef1DiagReason::UnknownField, emIdx);
+                                                outErr = s.GetError();
+                                                return false;
+                                            }
+                                            if (!s.ConsumeChar(',')) {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if (!s.EndObject(StringView(fieldPath, strlen(fieldPath)))) {
+                                        outErr = s.GetError();
+                                        return false;
+                                    }
+                                    (void)hasRows;
+                                    const uint64_t gridCells =
+                                        static_cast<uint64_t>(em.flipbook.cols) * static_cast<uint64_t>(em.flipbook.rows);
+                                    if (!hasFrameCount) {
+                                        if (gridCells > UINT32_MAX) {
+                                            s.Fail(ErrorCode::OutOfCapacity, "flipbook cols * rows overflows uint32",
+                                                   StringView(fieldPath, strlen(fieldPath)), em.flipbook.byteOffset,
+                                                   em.emitterId, 0u, outDoc.assetGuid,
+                                                   Nef1DiagReason::InvalidNumericValue, emIdx);
+                                            outErr = s.GetError();
+                                            return false;
+                                        }
+                                        em.flipbook.frameCount = static_cast<uint32_t>(gridCells);
+                                    } else if (static_cast<uint64_t>(em.flipbook.frameCount) > gridCells) {
+                                        char ffPath[128]{};
+                                        MakePath1(ffPath, "/emitters/", emIdx, "/flipbook/frameCount");
+                                        s.Fail(ErrorCode::InvalidArgument,
+                                               "flipbook.frameCount must be <= cols * rows",
+                                               StringView(ffPath, strlen(ffPath)), frameCountOff, em.emitterId,
+                                               em.flipbook.frameCount, outDoc.assetGuid,
+                                               Nef1DiagReason::InvalidNumericValue, emIdx);
+                                        outErr = s.GetError();
+                                        return false;
+                                    }
+                                    if (hasStartFrame && static_cast<uint64_t>(em.flipbook.startFrame) >= gridCells) {
+                                        char ffPath[128]{};
+                                        MakePath1(ffPath, "/emitters/", emIdx, "/flipbook/startFrame");
+                                        s.Fail(ErrorCode::InvalidArgument,
+                                               "flipbook.startFrame must be < cols * rows",
+                                               StringView(ffPath, strlen(ffPath)), startFrameOff, em.emitterId,
+                                               em.flipbook.startFrame, outDoc.assetGuid,
+                                               Nef1DiagReason::InvalidNumericValue, emIdx);
+                                        outErr = s.GetError();
+                                        return false;
+                                    }
+                                } else if (ek == StringView("stretch") || ek == StringView("stretchedBillboard")) {
+                                    const char* stKey =
+                                        (ek == StringView("stretch")) ? "/stretch" : "/stretchedBillboard";
+                                    MakePath1(fieldPath, "/emitters/", emIdx, stKey);
+                                    if (em.stretch.present) {
+                                        s.Fail(ErrorCode::InvalidEncoding,
+                                               "duplicate stretch/stretchedBillboard field in emitter",
+                                               StringView(emPath, strlen(emPath)), ekOff, em.emitterId, 0u,
+                                               outDoc.assetGuid, Nef1DiagReason::DuplicateKey, emIdx);
+                                        outErr = s.GetError();
+                                        return false;
+                                    }
+                                    em.stretch.present = true;
+                                    em.stretch.byteOffset = s.Pos();
+                                    if (!s.BeginObject(StringView(fieldPath, strlen(fieldPath)))) {
+                                        outErr = s.GetError();
+                                        return false;
+                                    }
+                                    KeySet stKeys;
+                                    if (s.Peek() != '}') {
+                                        for (;;) {
+                                            StringView sk;
+                                            uint32_t skOff = 0u;
+                                            if (!s.ReadRawString(sk, skOff, StringView(fieldPath, strlen(fieldPath)))) {
+                                                outErr = s.GetError();
+                                                return false;
+                                            }
+                                            if (!stKeys.TryInsert(sk)) {
+                                                s.Fail(ErrorCode::InvalidEncoding, "duplicate key in stretch",
+                                                       StringView(fieldPath, strlen(fieldPath)), skOff, em.emitterId,
+                                                       0u, outDoc.assetGuid, Nef1DiagReason::DuplicateKey, emIdx);
+                                                outErr = s.GetError();
+                                                return false;
+                                            }
+                                            if (!s.ExpectColon(StringView(fieldPath, strlen(fieldPath)))) {
+                                                outErr = s.GetError();
+                                                return false;
+                                            }
+                                            char sfPath[128]{};
+                                            if (sk == StringView("enabled")) {
+                                                snprintf(sfPath, sizeof(sfPath), "%s/enabled", fieldPath);
+                                                if (!s.ReadBool(em.stretch.enabled,
+                                                                StringView(sfPath, strlen(sfPath)))) {
+                                                    outErr = s.GetError();
+                                                    return false;
+                                                }
+                                            } else if (sk == StringView("lengthScale")) {
+                                                snprintf(sfPath, sizeof(sfPath), "%s/lengthScale", fieldPath);
+                                                uint32_t off = 0u;
+                                                if (!s.ReadFiniteF32(em.stretch.lengthScale, off,
+                                                                     StringView(sfPath, strlen(sfPath)))) {
+                                                    outErr = s.GetError();
+                                                    return false;
+                                                }
+                                                if (em.stretch.lengthScale < 0.0f) {
+                                                    s.Fail(ErrorCode::InvalidArgument,
+                                                           "stretch.lengthScale must be finite and >= 0",
+                                                           StringView(sfPath, strlen(sfPath)), off, em.emitterId, 0u,
+                                                           outDoc.assetGuid, Nef1DiagReason::InvalidNumericValue,
+                                                           emIdx);
+                                                    outErr = s.GetError();
+                                                    return false;
+                                                }
+                                            } else if (sk == StringView("speedScale")) {
+                                                snprintf(sfPath, sizeof(sfPath), "%s/speedScale", fieldPath);
+                                                uint32_t off = 0u;
+                                                if (!s.ReadFiniteF32(em.stretch.speedScale, off,
+                                                                     StringView(sfPath, strlen(sfPath)))) {
+                                                    outErr = s.GetError();
+                                                    return false;
+                                                }
+                                                if (em.stretch.speedScale < 0.0f) {
+                                                    s.Fail(ErrorCode::InvalidArgument,
+                                                           "stretch.speedScale must be finite and >= 0",
+                                                           StringView(sfPath, strlen(sfPath)), off, em.emitterId, 0u,
+                                                           outDoc.assetGuid, Nef1DiagReason::InvalidNumericValue,
+                                                           emIdx);
+                                                    outErr = s.GetError();
+                                                    return false;
+                                                }
+                                            } else if (sk == StringView("maxStretch")) {
+                                                snprintf(sfPath, sizeof(sfPath), "%s/maxStretch", fieldPath);
+                                                uint32_t off = 0u;
+                                                if (!s.ReadFiniteF32(em.stretch.maxStretch, off,
+                                                                     StringView(sfPath, strlen(sfPath)))) {
+                                                    outErr = s.GetError();
+                                                    return false;
+                                                }
+                                                if (em.stretch.maxStretch < 1.0f) {
+                                                    s.Fail(ErrorCode::InvalidArgument,
+                                                           "stretch.maxStretch must be finite and >= 1.0",
+                                                           StringView(sfPath, strlen(sfPath)), off, em.emitterId, 0u,
+                                                           outDoc.assetGuid, Nef1DiagReason::InvalidNumericValue,
+                                                           emIdx);
+                                                    outErr = s.GetError();
+                                                    return false;
+                                                }
+                                            } else {
+                                                s.Fail(ErrorCode::InvalidArgument, "unknown field in stretch",
+                                                       StringView(fieldPath, strlen(fieldPath)), skOff, em.emitterId,
+                                                       0u, outDoc.assetGuid, Nef1DiagReason::UnknownField, emIdx);
+                                                outErr = s.GetError();
+                                                return false;
+                                            }
+                                            if (!s.ConsumeChar(',')) {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if (!s.EndObject(StringView(fieldPath, strlen(fieldPath)))) {
+                                        outErr = s.GetError();
+                                        return false;
+                                    }
                                 } else if (ek == StringView("bursts")) {
                                     MakePath1(fieldPath, "/emitters/", emIdx, "/bursts");
                                     if (!s.BeginArray(StringView(fieldPath, strlen(fieldPath)))) {
@@ -1577,6 +1927,7 @@ bool ParseSourceDocument(StringView utf8Json, uint64_t expectedGuid, Nef1DiagSta
                             return false;
                         }
                         ++outDoc.emitterCount;
+                        s.SetDiagnosticContext(outDoc.assetGuid, 0u, UINT32_MAX);
                         if (!s.ConsumeChar(',')) {
                             break;
                         }
@@ -3219,6 +3570,607 @@ Result<void> FormatPreflightReportJson(const Nef1PreflightReport& report, Array<
     if (!ok) {
         return Result<void>::Failure(Error{ErrorCode::OutOfMemory, StringView("VFX.NEF1.Preflight"),
                                            StringView("OOM serializing preflight JSON"), 0u});
+    }
+    return Result<void>::Success();
+}
+
+// ============================================================================
+// Production Schema-2 Authoring Presets & NEF1 Binary Inspector Formatters
+// ============================================================================
+
+namespace {
+
+inline constexpr const char kPresetBurstSparksJson[] = R"JSON({
+  "schema": 2,
+  "assetGuid": "c300000000000001",
+  "clock": "visual",
+  "stepHz": 60,
+  "seed": 1001,
+  "mode": "auto",
+  "recovery": "continuous",
+  "emitters": [
+    {
+      "emitterId": 10,
+      "space": "world",
+      "maxParticles": 32,
+      "bursts": [
+        { "time": 0, "count": 24 }
+      ],
+      "lifetime": 0.4,
+      "size": [10, 4],
+      "velocity": [0, -140],
+      "speedLimit": 240,
+      "alpha": [[0, 1], [0.7, 0.85], [1, 0]],
+      "stretch": {
+        "lengthScale": 1.25,
+        "speedScale": 0.02,
+        "maxStretch": 4.0
+      },
+      "outputs": [
+        {
+          "kind": "quad",
+          "order": 0,
+          "material": "c300000000000101",
+          "texture": "c300000000000201"
+        }
+      ]
+    },
+    {
+      "emitterId": 20,
+      "space": "world",
+      "maxParticles": 64,
+      "onDeath": {
+        "source": 10,
+        "count": 2,
+        "inheritVelocity": 0.35
+      },
+      "lifetime": 0.3,
+      "size": [4, 4],
+      "velocity": [18, 40],
+      "alpha": [[0, 0.9], [1, 0]],
+      "outputs": [
+        {
+          "kind": "quad",
+          "order": 1,
+          "material": "c300000000000101",
+          "texture": "c300000000000202"
+        }
+      ]
+    }
+  ]
+}
+)JSON";
+
+inline constexpr const char kPresetSmokePlumeJson[] = R"JSON({
+  "schema": 2,
+  "assetGuid": "c300000000000002",
+  "clock": "visual",
+  "stepHz": 60,
+  "seed": 2002,
+  "mode": "auto",
+  "recovery": "continuous",
+  "emitters": [
+    {
+      "emitterId": 10,
+      "space": "world",
+      "maxParticles": 48,
+      "bursts": [
+        { "time": 0, "count": 12 },
+        { "time": 0.125, "count": 12 },
+        { "time": 0.25, "count": 12 }
+      ],
+      "lifetime": 1.5,
+      "size": [40, 40],
+      "velocity": [0, -28],
+      "angularVelocity": 0.6,
+      "alpha": [[0, 0], [0.2, 0.75], [0.8, 0.45], [1, 0]],
+      "flipbook": {
+        "cols": 4,
+        "rows": 4,
+        "frameCount": 16,
+        "fps": 12,
+        "loop": false
+      },
+      "outputs": [
+        {
+          "kind": "quad",
+          "order": 0,
+          "material": "c300000000000102",
+          "texture": "c300000000000203"
+        }
+      ]
+    },
+    {
+      "emitterId": 20,
+      "space": "world",
+      "maxParticles": 16,
+      "bursts": [
+        { "time": 0.05, "count": 8 }
+      ],
+      "lifetime": 1.0,
+      "size": [24, 24],
+      "velocity": [6, -42],
+      "alpha": [[0, 0], [0.3, 0.5], [1, 0]],
+      "outputs": [
+        {
+          "kind": "quad",
+          "order": -1,
+          "material": "c300000000000102",
+          "texture": "c300000000000204"
+        }
+      ]
+    }
+  ]
+}
+)JSON";
+
+inline constexpr const char kPresetHitFlashJson[] = R"JSON({
+  "schema": 2,
+  "assetGuid": "c300000000000003",
+  "clock": "visual",
+  "stepHz": 120,
+  "seed": 3003,
+  "mode": "auto",
+  "recovery": "continuous",
+  "emitters": [
+    {
+      "emitterId": 10,
+      "space": "local",
+      "maxParticles": 4,
+      "bursts": [
+        { "time": 0, "count": 1 }
+      ],
+      "lifetime": 0.15,
+      "size": [72, 72],
+      "angularVelocity": 3.0,
+      "alpha": [[0, 1], [0.35, 0.9], [1, 0]],
+      "flipbook": {
+        "cols": 2,
+        "rows": 2,
+        "frameCount": 4,
+        "fps": 24,
+        "loop": false
+      },
+      "outputs": [
+        {
+          "kind": "quad",
+          "order": 2,
+          "material": "c300000000000101",
+          "texture": "c300000000000205"
+        }
+      ]
+    },
+    {
+      "emitterId": 20,
+      "space": "world",
+      "maxParticles": 16,
+      "bursts": [
+        { "time": 0, "count": 12 }
+      ],
+      "lifetime": 0.25,
+      "size": [14, 6],
+      "velocity": [90, -60],
+      "speedLimit": 180,
+      "alpha": [[0, 1], [1, 0]],
+      "stretch": {
+        "lengthScale": 1.5,
+        "speedScale": 0.015,
+        "maxStretch": 5.0
+      },
+      "outputs": [
+        {
+          "kind": "quad",
+          "order": 1,
+          "material": "c300000000000101",
+          "texture": "c300000000000201"
+        }
+      ]
+    },
+    {
+      "emitterId": 30,
+      "space": "world",
+      "maxParticles": 32,
+      "onDeath": {
+        "source": 20,
+        "count": 2,
+        "inheritVelocity": 0.25
+      },
+      "lifetime": 0.2,
+      "size": [5, 5],
+      "velocity": [0, 30],
+      "alpha": [[0, 0.8], [1, 0]],
+      "outputs": [
+        {
+          "kind": "quad",
+          "order": 0,
+          "material": "c300000000000101",
+          "texture": "c300000000000202"
+        }
+      ]
+    }
+  ]
+}
+)JSON";
+
+inline constexpr const char kPresetWeaponTrailJson[] = R"JSON({
+  "schema": 2,
+  "assetGuid": "c300000000000004",
+  "clock": "visual",
+  "stepHz": 120,
+  "seed": 4004,
+  "mode": "auto",
+  "recovery": "continuous",
+  "emitters": [
+    {
+      "emitterId": 10,
+      "space": "world",
+      "maxParticles": 8,
+      "bursts": [
+        { "time": 0, "count": 1 }
+      ],
+      "lifetime": 0.35,
+      "size": [12, 12],
+      "velocity": [220, -40],
+      "alpha": [[0, 1], [0.8, 0.7], [1, 0]],
+      "outputs": [
+        {
+          "kind": "trail",
+          "order": 0,
+          "material": "c300000000000103",
+          "texture": "c300000000000206",
+          "history": {
+            "capacity": 24,
+            "spacing": 2,
+            "lifetime": 0.175,
+            "width": 14,
+            "keepTail": true
+          }
+        },
+        {
+          "kind": "quad",
+          "order": 1,
+          "material": "c300000000000101",
+          "texture": "c300000000000201"
+        }
+      ]
+    },
+    {
+      "emitterId": 20,
+      "space": "world",
+      "maxParticles": 24,
+      "onDeath": {
+        "source": 10,
+        "count": 3,
+        "inheritVelocity": 0.4
+      },
+      "lifetime": 0.25,
+      "size": [6, 3],
+      "velocity": [30, 20],
+      "alpha": [[0, 1], [1, 0]],
+      "stretch": {
+        "lengthScale": 1.1,
+        "speedScale": 0.01,
+        "maxStretch": 3.0
+      },
+      "outputs": [
+        {
+          "kind": "quad",
+          "order": 2,
+          "material": "c300000000000101",
+          "texture": "c300000000000202"
+        }
+      ]
+    }
+  ]
+}
+)JSON";
+
+[[nodiscard]] uint32_t CountPlanCurves(const Nef1Plan& plan) noexcept {
+    uint32_t count = 0u;
+    const Span<const Nef1NodeRow> nodes = plan.Nodes();
+    for (size_t i = 0u; i < nodes.Size(); ++i) {
+        if (nodes.Data()[i].alphaKeys.count > 0u) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+[[nodiscard]] const char* Nef1RecoveryName(uint8_t recovery) noexcept {
+    switch (recovery) {
+        case static_cast<uint8_t>(Nef1RecoveryPolicy::Restart): return "restart";
+        case static_cast<uint8_t>(Nef1RecoveryPolicy::Continuous): return "continuous";
+        default: return "unknown";
+    }
+}
+
+bool AppendFeatureFlagJsonArray(Array<char>& out, uint32_t featureBits) noexcept {
+    if (!AppendLiteral(out, "[")) return false;
+    bool first = true;
+    struct FlagSpec {
+        uint32_t bit;
+        const char* name;
+    };
+    static constexpr FlagSpec kFlags[4] = {
+        {Nef1Feature_AlphaCurve, "alpha_curve"},
+        {Nef1Feature_SpeedLimit, "speed_limit"},
+        {Nef1Feature_DeathInherit, "death_inherit"},
+        {Nef1Feature_TrailHistory, "trail_history"},
+    };
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        if ((featureBits & kFlags[i].bit) != 0u) {
+            if (!first && !AppendLiteral(out, ",")) return false;
+            first = false;
+            if (!AppendJsonEscapedString(out, StringView(kFlags[i].name, strlen(kFlags[i].name)))) return false;
+        }
+    }
+    return AppendLiteral(out, "]");
+}
+
+bool AppendFormattedLine(Array<char>& out, const char* line) noexcept {
+    return AppendStr(out, line, strlen(line));
+}
+
+} // namespace
+
+[[nodiscard]] bool GetNef1AuthoringPresetJson(StringView presetName, StringView& outJson) noexcept {
+    if (presetName == StringView("burst_sparks")) {
+        outJson = StringView(kPresetBurstSparksJson, sizeof(kPresetBurstSparksJson) - 1u);
+        return true;
+    }
+    if (presetName == StringView("smoke_plume")) {
+        outJson = StringView(kPresetSmokePlumeJson, sizeof(kPresetSmokePlumeJson) - 1u);
+        return true;
+    }
+    if (presetName == StringView("hit_flash")) {
+        outJson = StringView(kPresetHitFlashJson, sizeof(kPresetHitFlashJson) - 1u);
+        return true;
+    }
+    if (presetName == StringView("weapon_trail")) {
+        outJson = StringView(kPresetWeaponTrailJson, sizeof(kPresetWeaponTrailJson) - 1u);
+        return true;
+    }
+    return false;
+}
+
+[[nodiscard]] Result<void> FormatNef1InspectJson(const Nef1Plan& plan, size_t blobBytes, bool hasEnvelope,
+                                                 Array<char>& outJson) noexcept {
+    if (!plan.IsValid()) {
+        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("VFX.NEF1.Inspect"),
+                                           StringView("invalid NEF1 plan"), 0u});
+    }
+    outJson.Clear();
+
+    const Nef1Header& hdr = plan.Header();
+    const Nef1BudgetReport b = EstimateNef1PlanBudget(plan);
+    const uint32_t curveCount = CountPlanCurves(plan);
+    char guidHex[17]{};
+    char bodySha[65]{};
+    char envSha[65]{};
+    FormatNef1GuidHex16(hdr.assetGuid, guidHex);
+    FormatSha256Hex(plan.BodySha256(), bodySha);
+    FormatSha256Hex(plan.EnvelopeSha256(), envSha);
+
+    const char* modeName = Nef1SimModeName(hdr.mode);
+    const char* tierName = Nef1QualityTierName(hdr.qualityTier);
+    const char* recName = Nef1RecoveryName(hdr.recovery);
+
+    bool ok = true;
+    ok = ok && AppendLiteral(outJson, "{\"ok\":true,\"headerVersion\":") && AppendU64(outJson, hdr.bodyVersion);
+    ok = ok && AppendLiteral(outJson, ",\"headerBytes\":") && AppendU64(outJson, hdr.headerSize);
+    ok = ok && AppendLiteral(outJson, ",\"sourceSchema\":") && AppendU64(outJson, hdr.sourceSchema);
+    ok = ok && AppendLiteral(outJson, ",\"hasEnvelope\":") && AppendLiteral(outJson, hasEnvelope ? "true" : "false");
+    ok = ok && AppendLiteral(outJson, ",\"blobBytes\":") && AppendU64(outJson, blobBytes);
+    ok = ok && AppendLiteral(outJson, ",\"bodyBytes\":") && AppendU64(outJson, hdr.totalBodyBytes);
+    ok = ok && AppendLiteral(outJson, ",\"assetGuid\":") && AppendJsonEscapedString(outJson, StringView(guidHex, 16u));
+    ok = ok && AppendLiteral(outJson, ",\"defaultSeed\":") && AppendU64(outJson, hdr.defaultSeed);
+    ok = ok && AppendLiteral(outJson, ",\"variant\":") && AppendU64(outJson, hdr.variant);
+    ok = ok && AppendLiteral(outJson, ",\"stepHz\":") && AppendU64(outJson, hdr.stepHz);
+    ok = ok && AppendLiteral(outJson, ",\"mode\":") &&
+         AppendJsonEscapedString(outJson, StringView(modeName, strlen(modeName)));
+    ok = ok && AppendLiteral(outJson, ",\"recovery\":") &&
+         AppendJsonEscapedString(outJson, StringView(recName, strlen(recName)));
+    ok = ok && AppendLiteral(outJson, ",\"qualityTier\":") &&
+         AppendJsonEscapedString(outJson, StringView(tierName, strlen(tierName)));
+    ok = ok && AppendLiteral(outJson, ",\"bodySha256\":") && AppendJsonEscapedString(outJson, StringView(bodySha, 64u));
+    if (hasEnvelope) {
+        ok = ok && AppendLiteral(outJson, ",\"envelopeSha256\":") &&
+             AppendJsonEscapedString(outJson, StringView(envSha, 64u));
+    }
+
+    ok = ok && AppendLiteral(outJson, ",\"counts\":{\"emitters\":") && AppendU64(outJson, plan.Nodes().Size());
+    ok = ok && AppendLiteral(outJson, ",\"groups\":") && AppendU64(outJson, plan.Groups().Size());
+    ok = ok && AppendLiteral(outJson, ",\"outputs\":") && AppendU64(outJson, plan.Outputs().Size());
+    ok = ok && AppendLiteral(outJson, ",\"curves\":") && AppendU64(outJson, curveCount);
+    ok = ok && AppendLiteral(outJson, ",\"alphaKeys\":") && AppendU64(outJson, plan.AlphaKeys().Size());
+    ok = ok && AppendLiteral(outJson, ",\"bursts\":") && AppendU64(outJson, plan.Bursts().Size());
+    ok = ok && AppendLiteral(outJson, ",\"cascades\":") && AppendU64(outJson, plan.DeathEdges().Size());
+    ok = ok && AppendLiteral(outJson, ",\"histories\":") && AppendU64(outJson, plan.Histories().Size());
+    ok = ok && AppendLiteral(outJson, ",\"deps\":") && AppendU64(outJson, plan.Deps().Size());
+    ok = ok && AppendLiteral(outJson, ",\"variants\":") && AppendU64(outJson, plan.Variants().Size());
+    ok = ok && AppendLiteral(outJson, "}");
+
+    ok = ok && AppendLiteral(outJson, ",\"featureFlags\":{\"mask\":") && AppendU64(outJson, hdr.featureBits);
+    ok = ok && AppendLiteral(outJson, ",\"names\":") && AppendFeatureFlagJsonArray(outJson, hdr.featureBits);
+    ok = ok && AppendLiteral(outJson, "}");
+
+    ok = ok && AppendLiteral(outJson, ",\"totals\":{\"maxLiveSlots\":") && AppendU64(outJson, b.totalMaxLiveSlots);
+    ok = ok && AppendLiteral(outJson, ",\"maxHistoryPoints\":") && AppendU64(outJson, b.totalMaxHistoryPoints);
+    ok = ok && AppendLiteral(outJson, ",\"maxParentEventsPerStep\":") &&
+         AppendU64(outJson, b.totalMaxParentEventsPerStep);
+    ok = ok && AppendLiteral(outJson, ",\"maxCascadeBirthRequestsPerStep\":") &&
+         AppendU64(outJson, b.totalMaxCascadeBirthRequestsPerStep);
+    ok = ok && AppendLiteral(outJson, "}");
+
+    ok = ok && AppendLiteral(outJson, ",\"estimatedPeakMemoryBytes\":{\"cpu\":") && AppendU64(outJson, b.peakCpuBytes);
+    ok = ok && AppendLiteral(outJson, ",\"analytic\":") && AppendU64(outJson, b.peakAnalyticBytes);
+    ok = ok && AppendLiteral(outJson, ",\"compute\":") && AppendU64(outJson, b.peakComputeBytes);
+    ok = ok && AppendLiteral(outJson, ",\"planBody\":") && AppendU64(outJson, b.planBodyBytes);
+    ok = ok && AppendLiteral(outJson, "}");
+
+    ok = ok && AppendLiteral(outJson, ",\"groups\":[");
+    for (uint32_t g = 0u; g < b.groupCount && ok; ++g) {
+        const Nef1GroupBudgetEstimate& ge = b.groups[g];
+        if (g > 0u) ok = ok && AppendLiteral(outJson, ",");
+        ok = ok && AppendLiteral(outJson, "{\"groupRow\":") && AppendU64(outJson, ge.groupRow);
+        ok = ok && AppendLiteral(outJson, ",\"minEmitterId\":") && AppendU64(outJson, ge.minEmitterId);
+        ok = ok && AppendLiteral(outJson, ",\"nodeCount\":") && AppendU64(outJson, ge.nodeCount);
+        ok = ok && AppendLiteral(outJson, ",\"maxLiveSlots\":") && AppendU64(outJson, ge.maxLiveSlots);
+        ok = ok && AppendLiteral(outJson, ",\"maxHistoryPoints\":") && AppendU64(outJson, ge.maxHistoryPoints);
+        ok = ok && AppendLiteral(outJson, ",\"semanticCandidates\":") &&
+             AppendPathBitArray(outJson, ge.semanticCandidates);
+        ok = ok && AppendLiteral(outJson, ",\"bundledCandidates\":") &&
+             AppendPathBitArray(outJson, ge.bundledCandidates);
+        ok = ok && AppendLiteral(outJson, ",\"peakCpuBytes\":") && AppendU64(outJson, ge.peakCpuBytes);
+        ok = ok && AppendLiteral(outJson, ",\"peakAnalyticBytes\":") && AppendU64(outJson, ge.peakAnalyticBytes);
+        ok = ok && AppendLiteral(outJson, ",\"peakComputeBytes\":") && AppendU64(outJson, ge.peakComputeBytes);
+        ok = ok && AppendLiteral(outJson, "}");
+    }
+    ok = ok && AppendLiteral(outJson, "]");
+
+    ok = ok && AppendLiteral(outJson, ",\"recommendedPathsByTier\":[");
+    for (uint8_t t = 0u; t < 4u && ok; ++t) {
+        const Nef1TierPathRecommendation& tr = b.tierRecommendations[t];
+        const char* tName = Nef1QualityTierName(t);
+        if (t > 0u) ok = ok && AppendLiteral(outJson, ",");
+        ok = ok && AppendLiteral(outJson, "{\"tier\":") &&
+             AppendJsonEscapedString(outJson, StringView(tName, strlen(tName)));
+        ok = ok && AppendLiteral(outJson, ",\"scaledLiveSlots\":") && AppendU64(outJson, tr.scaledLiveSlots);
+        ok = ok && AppendLiteral(outJson, ",\"scaledHistoryPoints\":") && AppendU64(outJson, tr.scaledHistoryPoints);
+        ok = ok && AppendLiteral(outJson, ",\"estimatedCpuBytes\":") && AppendU64(outJson, tr.estimatedCpuBytes);
+        ok = ok && AppendLiteral(outJson, ",\"estimatedAnalyticBytes\":") &&
+             AppendU64(outJson, tr.estimatedAnalyticBytes);
+        ok = ok && AppendLiteral(outJson, ",\"estimatedComputeBytes\":") &&
+             AppendU64(outJson, tr.estimatedComputeBytes);
+        ok = ok && AppendLiteral(outJson, ",\"allGroupsSatisfied\":") &&
+             AppendLiteral(outJson, tr.allGroupsSatisfied ? "true" : "false");
+        ok = ok && AppendLiteral(outJson, ",\"groupPaths\":[");
+        for (uint32_t g = 0u; g < b.groupCount && ok; ++g) {
+            if (g > 0u) ok = ok && AppendLiteral(outJson, ",");
+            const char* pName = Nef1PathBitName(tr.recommendedGroupPaths[g]);
+            ok = ok && AppendJsonEscapedString(outJson, StringView(pName, strlen(pName)));
+        }
+        ok = ok && AppendLiteral(outJson, "]}");
+    }
+    ok = ok && AppendLiteral(outJson, "]}");
+
+    if (!ok) {
+        return Result<void>::Failure(Error{ErrorCode::OutOfMemory, StringView("VFX.NEF1.Inspect"),
+                                           StringView("OOM serializing NEF1 inspect JSON"), 0u});
+    }
+    return Result<void>::Success();
+}
+
+[[nodiscard]] Result<void> FormatNef1InspectText(const Nef1Plan& plan, size_t blobBytes, bool hasEnvelope,
+                                                 Array<char>& outText) noexcept {
+    if (!plan.IsValid()) {
+        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("VFX.NEF1.Inspect"),
+                                           StringView("invalid NEF1 plan"), 0u});
+    }
+    outText.Clear();
+
+    const Nef1Header& hdr = plan.Header();
+    const Nef1BudgetReport b = EstimateNef1PlanBudget(plan);
+    const uint32_t curveCount = CountPlanCurves(plan);
+    char guidHex[17]{};
+    char bodySha[65]{};
+    char envSha[65]{};
+    FormatNef1GuidHex16(hdr.assetGuid, guidHex);
+    FormatSha256Hex(plan.BodySha256(), bodySha);
+    FormatSha256Hex(plan.EnvelopeSha256(), envSha);
+
+    char line[384]{};
+    bool ok = AppendLiteral(outText, "NEF1 Binary Summary\n");
+
+    snprintf(line, sizeof(line),
+             "  Header Version : %u (schema=%u, headerBytes=%u, bodyBytes=%u, blobBytes=%llu, envelope=%s)\n",
+             static_cast<unsigned>(hdr.bodyVersion), static_cast<unsigned>(hdr.sourceSchema),
+             static_cast<unsigned>(hdr.headerSize), hdr.totalBodyBytes, static_cast<unsigned long long>(blobBytes),
+             hasEnvelope ? "NBL1" : "raw");
+    ok = ok && AppendFormattedLine(outText, line);
+
+    snprintf(line, sizeof(line),
+             "  Asset GUID     : %s (seed=%llu, variant=%u, tier=%s, stepHz=%u, mode=%s, recovery=%s)\n", guidHex,
+             static_cast<unsigned long long>(hdr.defaultSeed), hdr.variant, Nef1QualityTierName(hdr.qualityTier),
+             static_cast<unsigned>(hdr.stepHz), Nef1SimModeName(hdr.mode), Nef1RecoveryName(hdr.recovery));
+    ok = ok && AppendFormattedLine(outText, line);
+
+    snprintf(line, sizeof(line), "  Body SHA-256   : %s\n", bodySha);
+    ok = ok && AppendFormattedLine(outText, line);
+    if (hasEnvelope) {
+        snprintf(line, sizeof(line), "  Envelope SHA256: %s\n", envSha);
+        ok = ok && AppendFormattedLine(outText, line);
+    }
+
+    snprintf(line, sizeof(line),
+             "  Counts         : emitters=%u groups=%u outputs=%u curves=%u (alphaKeys=%u) bursts=%u cascades=%u "
+             "histories=%u deps=%u variants=%u\n",
+             static_cast<unsigned>(plan.Nodes().Size()), static_cast<unsigned>(plan.Groups().Size()),
+             static_cast<unsigned>(plan.Outputs().Size()), curveCount, static_cast<unsigned>(plan.AlphaKeys().Size()),
+             static_cast<unsigned>(plan.Bursts().Size()), static_cast<unsigned>(plan.DeathEdges().Size()),
+             static_cast<unsigned>(plan.Histories().Size()), static_cast<unsigned>(plan.Deps().Size()),
+             static_cast<unsigned>(plan.Variants().Size()));
+    ok = ok && AppendFormattedLine(outText, line);
+
+    snprintf(line, sizeof(line), "  Feature Flags  : 0x%08x [", hdr.featureBits);
+    ok = ok && AppendFormattedLine(outText, line);
+    {
+        bool firstFlag = true;
+        struct FlagSpec {
+            uint32_t bit;
+            const char* name;
+        };
+        static constexpr FlagSpec kFlags[4] = {
+            {Nef1Feature_AlphaCurve, "alpha_curve"},
+            {Nef1Feature_SpeedLimit, "speed_limit"},
+            {Nef1Feature_DeathInherit, "death_inherit"},
+            {Nef1Feature_TrailHistory, "trail_history"},
+        };
+        for (uint32_t i = 0u; i < 4u && ok; ++i) {
+            if ((hdr.featureBits & kFlags[i].bit) != 0u) {
+                if (!firstFlag) ok = ok && AppendLiteral(outText, ", ");
+                firstFlag = false;
+                ok = ok && AppendLiteral(outText, kFlags[i].name);
+            }
+        }
+        if (firstFlag) {
+            ok = ok && AppendLiteral(outText, "none");
+        }
+    }
+    ok = ok && AppendLiteral(outText, "]\n");
+
+    snprintf(line, sizeof(line),
+             "  Capacities     : maxLiveSlots=%u maxHistoryPoints=%u maxParentEvents=%u maxCascadeBirths=%u\n",
+             b.totalMaxLiveSlots, b.totalMaxHistoryPoints, b.totalMaxParentEventsPerStep,
+             b.totalMaxCascadeBirthRequestsPerStep);
+    ok = ok && AppendFormattedLine(outText, line);
+
+    snprintf(line, sizeof(line), "  Peak Memory (B): cpu=%llu analytic=%llu compute=%llu planBody=%llu\n",
+             static_cast<unsigned long long>(b.peakCpuBytes), static_cast<unsigned long long>(b.peakAnalyticBytes),
+             static_cast<unsigned long long>(b.peakComputeBytes), static_cast<unsigned long long>(b.planBodyBytes));
+    ok = ok && AppendFormattedLine(outText, line);
+
+    ok = ok && AppendLiteral(outText, "  Recommended Paths by Tier:\n");
+    for (uint8_t t = 0u; t < 4u && ok; ++t) {
+        const Nef1TierPathRecommendation& tr = b.tierRecommendations[t];
+        snprintf(line, sizeof(line), "    %-7s : [", Nef1QualityTierName(t));
+        ok = ok && AppendFormattedLine(outText, line);
+        for (uint32_t g = 0u; g < b.groupCount && ok; ++g) {
+            if (g > 0u) ok = ok && AppendLiteral(outText, ", ");
+            ok = ok && AppendLiteral(outText, Nef1PathBitName(tr.recommendedGroupPaths[g]));
+        }
+        snprintf(line, sizeof(line),
+                 "] (satisfied=%s, liveSlots=%u, historyPts=%u, cpu=%lluB, analytic=%lluB, compute=%lluB)\n",
+                 tr.allGroupsSatisfied ? "yes" : "no", tr.scaledLiveSlots, tr.scaledHistoryPoints,
+                 static_cast<unsigned long long>(tr.estimatedCpuBytes),
+                 static_cast<unsigned long long>(tr.estimatedAnalyticBytes),
+                 static_cast<unsigned long long>(tr.estimatedComputeBytes));
+        ok = ok && AppendFormattedLine(outText, line);
+    }
+
+    if (!ok) {
+        return Result<void>::Failure(Error{ErrorCode::OutOfMemory, StringView("VFX.NEF1.Inspect"),
+                                           StringView("OOM formatting NEF1 inspect summary"), 0u});
     }
     return Result<void>::Success();
 }

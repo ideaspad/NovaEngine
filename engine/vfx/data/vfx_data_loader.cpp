@@ -455,6 +455,14 @@ public:
     bool ReadFloatWithRawDouble(double& outRaw, float& out) noexcept {
         SkipWs();
         const uint32_t start = m_pos;
+        if (m_pos < m_src.Size()) {
+            const char c = m_src[m_pos];
+            if (c == 'N' || c == 'n' || c == 'I' || c == 'i' ||
+                (c == '-' && m_pos + 1u < m_src.Size() && (m_src[m_pos + 1u] == 'I' || m_src[m_pos + 1u] == 'i'))) {
+                return FailWithReason(ErrorCode::InvalidArgument, VfxLoadDiagReason::InvalidRangeOrValue,
+                                      "non-finite or invalid float", start);
+            }
+        }
         if (!ScanNumberToken()) {
             return false;
         }
@@ -948,7 +956,10 @@ bool ValidateCurveKeyMonotonicity(JsonReader& r, const char* curveName, uint32_t
     return true;
 }
 
-bool ParseSubUvObject(JsonReader& r, SubUvConfig& out) noexcept {
+bool ParseSubUvObject(JsonReader& r, const char* objKey, SubUvConfig& out) noexcept {
+    char basePath[64]{};
+    snprintf(basePath, sizeof(basePath), "/%s", objKey);
+    r.SetEmitterFieldPath(basePath);
     if (!r.BeginObject()) return false;
     SubUvConfig s{};
     uint32_t seen = 0u;
@@ -957,6 +968,7 @@ bool ParseSubUvObject(JsonReader& r, SubUvConfig& out) noexcept {
     constexpr uint32_t kFrames = 1u << 2;
     constexpr uint32_t kFps = 1u << 3;
     constexpr uint32_t kLoop = 1u << 4;
+    uint32_t frameCountPos = r.Pos();
 
     if (r.Peek() != '}') {
         for (;;) {
@@ -964,35 +976,149 @@ bool ParseSubUvObject(JsonReader& r, SubUvConfig& out) noexcept {
             size_t keyLen = 0u;
             if (!r.ReadString(keyBuf, sizeof(keyBuf), keyLen) || !r.ExpectColon()) return false;
             const StringView key(keyBuf, keyLen);
-            if (key == StringView("columns")) {
-                if (seen & kCols) return r.Fail(ErrorCode::DuplicateKey, "duplicate subUv.columns");
+            char fieldSuffix[96]{};
+            if (key == StringView("columns") || key == StringView("cols")) {
+                snprintf(fieldSuffix, sizeof(fieldSuffix), "/%s/%s", objKey,
+                         key == StringView("cols") ? "cols" : "columns");
+                r.SetEmitterFieldPath(fieldSuffix);
+                if (seen & kCols) return r.Fail(ErrorCode::DuplicateKey, "duplicate flipbook/subUv cols");
                 seen |= kCols;
+                const uint32_t valPos = r.Pos();
                 if (!r.ReadU32(s.columns)) return false;
+                if (s.columns < 1u) {
+                    return r.FailWithReason(ErrorCode::InvalidArgument, VfxLoadDiagReason::InvalidRangeOrValue,
+                                            "flipbook/subUv cols must be >= 1", valPos);
+                }
             } else if (key == StringView("rows")) {
-                if (seen & kRows) return r.Fail(ErrorCode::DuplicateKey, "duplicate subUv.rows");
+                snprintf(fieldSuffix, sizeof(fieldSuffix), "/%s/rows", objKey);
+                r.SetEmitterFieldPath(fieldSuffix);
+                if (seen & kRows) return r.Fail(ErrorCode::DuplicateKey, "duplicate flipbook/subUv rows");
                 seen |= kRows;
+                const uint32_t valPos = r.Pos();
                 if (!r.ReadU32(s.rows)) return false;
+                if (s.rows < 1u) {
+                    return r.FailWithReason(ErrorCode::InvalidArgument, VfxLoadDiagReason::InvalidRangeOrValue,
+                                            "flipbook/subUv rows must be >= 1", valPos);
+                }
             } else if (key == StringView("frameCount")) {
-                if (seen & kFrames) return r.Fail(ErrorCode::DuplicateKey, "duplicate subUv.frameCount");
+                snprintf(fieldSuffix, sizeof(fieldSuffix), "/%s/frameCount", objKey);
+                r.SetEmitterFieldPath(fieldSuffix);
+                if (seen & kFrames) return r.Fail(ErrorCode::DuplicateKey, "duplicate flipbook/subUv frameCount");
                 seen |= kFrames;
+                frameCountPos = r.Pos();
                 if (!r.ReadU32(s.frameCount)) return false;
+                if (s.frameCount < 1u) {
+                    return r.FailWithReason(ErrorCode::InvalidArgument, VfxLoadDiagReason::InvalidRangeOrValue,
+                                            "flipbook/subUv frameCount must be >= 1", frameCountPos);
+                }
             } else if (key == StringView("fps")) {
-                if (seen & kFps) return r.Fail(ErrorCode::DuplicateKey, "duplicate subUv.fps");
+                snprintf(fieldSuffix, sizeof(fieldSuffix), "/%s/fps", objKey);
+                r.SetEmitterFieldPath(fieldSuffix);
+                if (seen & kFps) return r.Fail(ErrorCode::DuplicateKey, "duplicate flipbook/subUv fps");
                 seen |= kFps;
+                const uint32_t valPos = r.Pos();
                 if (!r.ReadFloat(s.fps)) return false;
+                if (s.fps < 0.0f) {
+                    return r.FailWithReason(ErrorCode::InvalidArgument, VfxLoadDiagReason::InvalidRangeOrValue,
+                                            "flipbook/subUv fps must be finite and >= 0", valPos);
+                }
             } else if (key == StringView("loop")) {
-                if (seen & kLoop) return r.Fail(ErrorCode::DuplicateKey, "duplicate subUv.loop");
+                snprintf(fieldSuffix, sizeof(fieldSuffix), "/%s/loop", objKey);
+                r.SetEmitterFieldPath(fieldSuffix);
+                if (seen & kLoop) return r.Fail(ErrorCode::DuplicateKey, "duplicate flipbook/subUv loop");
                 seen |= kLoop;
                 if (!r.ReadBool(s.loop)) return false;
             } else {
-                return r.Fail(ErrorCode::InvalidArgument, "unknown field in subUv");
+                r.SetEmitterFieldPath(basePath);
+                return r.FailWithReason(ErrorCode::InvalidArgument, VfxLoadDiagReason::UnknownField,
+                                        "unknown field in flipbook/subUv");
             }
             if (!r.ConsumeChar(',')) break;
         }
     }
     if (!r.EndObject()) return false;
+    const uint64_t gridCells = static_cast<uint64_t>(s.columns) * static_cast<uint64_t>(s.rows);
+    if (static_cast<uint64_t>(s.frameCount) > gridCells) {
+        char fcSuffix[96]{};
+        snprintf(fcSuffix, sizeof(fcSuffix), "/%s/frameCount", objKey);
+        r.SetEmitterFieldPath(fcSuffix);
+        return r.FailWithReason(ErrorCode::InvalidArgument, VfxLoadDiagReason::InvalidRangeOrValue,
+                                "flipbook/subUv frameCount must be <= cols * rows", frameCountPos);
+    }
     out = s;
     return true;
+}
+
+bool ParseStretchObject(JsonReader& r, const char* objKey) noexcept {
+    char basePath[64]{};
+    snprintf(basePath, sizeof(basePath), "/%s", objKey);
+    r.SetEmitterFieldPath(basePath);
+    if (!r.BeginObject()) return false;
+    uint32_t seen = 0u;
+    constexpr uint32_t kEnabled = 1u << 0;
+    constexpr uint32_t kLengthScale = 1u << 1;
+    constexpr uint32_t kSpeedScale = 1u << 2;
+    constexpr uint32_t kMaxStretch = 1u << 3;
+
+    if (r.Peek() != '}') {
+        for (;;) {
+            char keyBuf[32]{};
+            size_t keyLen = 0u;
+            if (!r.ReadString(keyBuf, sizeof(keyBuf), keyLen) || !r.ExpectColon()) return false;
+            const StringView key(keyBuf, keyLen);
+            char fieldSuffix[96]{};
+            if (key == StringView("enabled")) {
+                snprintf(fieldSuffix, sizeof(fieldSuffix), "/%s/enabled", objKey);
+                r.SetEmitterFieldPath(fieldSuffix);
+                if (seen & kEnabled) return r.Fail(ErrorCode::DuplicateKey, "duplicate stretch.enabled");
+                seen |= kEnabled;
+                bool enabled = true;
+                if (!r.ReadBool(enabled)) return false;
+            } else if (key == StringView("lengthScale")) {
+                snprintf(fieldSuffix, sizeof(fieldSuffix), "/%s/lengthScale", objKey);
+                r.SetEmitterFieldPath(fieldSuffix);
+                if (seen & kLengthScale) return r.Fail(ErrorCode::DuplicateKey, "duplicate stretch.lengthScale");
+                seen |= kLengthScale;
+                const uint32_t valPos = r.Pos();
+                float lengthScale = 1.0f;
+                if (!r.ReadFloat(lengthScale)) return false;
+                if (lengthScale < 0.0f) {
+                    return r.FailWithReason(ErrorCode::InvalidArgument, VfxLoadDiagReason::InvalidRangeOrValue,
+                                            "stretch.lengthScale must be finite and >= 0", valPos);
+                }
+            } else if (key == StringView("speedScale")) {
+                snprintf(fieldSuffix, sizeof(fieldSuffix), "/%s/speedScale", objKey);
+                r.SetEmitterFieldPath(fieldSuffix);
+                if (seen & kSpeedScale) return r.Fail(ErrorCode::DuplicateKey, "duplicate stretch.speedScale");
+                seen |= kSpeedScale;
+                const uint32_t valPos = r.Pos();
+                float speedScale = 0.0f;
+                if (!r.ReadFloat(speedScale)) return false;
+                if (speedScale < 0.0f) {
+                    return r.FailWithReason(ErrorCode::InvalidArgument, VfxLoadDiagReason::InvalidRangeOrValue,
+                                            "stretch.speedScale must be finite and >= 0", valPos);
+                }
+            } else if (key == StringView("maxStretch")) {
+                snprintf(fieldSuffix, sizeof(fieldSuffix), "/%s/maxStretch", objKey);
+                r.SetEmitterFieldPath(fieldSuffix);
+                if (seen & kMaxStretch) return r.Fail(ErrorCode::DuplicateKey, "duplicate stretch.maxStretch");
+                seen |= kMaxStretch;
+                const uint32_t valPos = r.Pos();
+                float maxStretch = 1.0f;
+                if (!r.ReadFloat(maxStretch)) return false;
+                if (maxStretch < 1.0f) {
+                    return r.FailWithReason(ErrorCode::InvalidArgument, VfxLoadDiagReason::InvalidRangeOrValue,
+                                            "stretch.maxStretch must be finite and >= 1.0", valPos);
+                }
+            } else {
+                r.SetEmitterFieldPath(basePath);
+                return r.FailWithReason(ErrorCode::InvalidArgument, VfxLoadDiagReason::UnknownField,
+                                        "unknown field in stretch");
+            }
+            if (!r.ConsumeChar(',')) break;
+        }
+    }
+    return r.EndObject();
 }
 
 bool ParseRibbonObject(JsonReader& r, RibbonTrailConfig& out) noexcept {
@@ -1536,6 +1662,7 @@ bool ParseEmitterBody(JsonReader& r, bool allowSchema, const VfxLoadOptions& opt
     constexpr uint64_t kSizeCurveMode = UINT64_C(1) << 40;
     constexpr uint64_t kColorCurveMode = UINT64_C(1) << 41;
     constexpr uint64_t kAlphaCurveMode = UINT64_C(1) << 42;
+    constexpr uint64_t kStretch = UINT64_C(1) << 43;
 
     if (r.Peek() != '}') {
         for (;;) {
@@ -1772,12 +1899,19 @@ bool ParseEmitterBody(JsonReader& r, bool allowSchema, const VfxLoadOptions& opt
                     }
                 }
                 if (!r.EndArray()) return false;
-            } else if (key == StringView("subUv")) {
-                r.SetEmitterFieldPath("/subUv");
-                if (seen & kSubUv) return r.Fail(ErrorCode::DuplicateKey, "duplicate subUv");
+            } else if (key == StringView("subUv") || key == StringView("flipbook")) {
+                const char* objKey = (key == StringView("flipbook")) ? "flipbook" : "subUv";
+                r.SetEmitterFieldPath(key == StringView("flipbook") ? "/flipbook" : "/subUv");
+                if (seen & kSubUv) return r.Fail(ErrorCode::DuplicateKey, "duplicate subUv/flipbook");
                 seen |= kSubUv;
                 hasSubUvConfig = true;
-                if (!ParseSubUvObject(r, desc.subUv)) return false;
+                if (!ParseSubUvObject(r, objKey, desc.subUv)) return false;
+            } else if (key == StringView("stretch") || key == StringView("stretchedBillboard")) {
+                const char* objKey = (key == StringView("stretch")) ? "stretch" : "stretchedBillboard";
+                r.SetEmitterFieldPath(key == StringView("stretch") ? "/stretch" : "/stretchedBillboard");
+                if (seen & kStretch) return r.Fail(ErrorCode::DuplicateKey, "duplicate stretch/stretchedBillboard");
+                seen |= kStretch;
+                if (!ParseStretchObject(r, objKey)) return false;
             } else if (key == StringView("ribbon")) {
                 r.SetEmitterFieldPath("/ribbon");
                 if (seen & kRibbon) return r.Fail(ErrorCode::DuplicateKey, "duplicate ribbon");

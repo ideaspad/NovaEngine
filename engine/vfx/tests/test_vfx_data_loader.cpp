@@ -5,6 +5,13 @@
 #include "nef1_compiler.cpp"
 #else
 #include "nef1_compiler.hpp"
+namespace nova::vfx {
+[[nodiscard]] bool GetNef1AuthoringPresetJson(StringView presetName, StringView& outJson) noexcept;
+[[nodiscard]] Result<void> FormatNef1InspectJson(const Nef1Plan& plan, size_t blobBytes, bool hasEnvelope,
+                                                 Array<char>& outJson) noexcept;
+[[nodiscard]] Result<void> FormatNef1InspectText(const Nef1Plan& plan, size_t blobBytes, bool hasEnvelope,
+                                                 Array<char>& outText) noexcept;
+} // namespace nova::vfx
 #endif
 
 #include <inttypes.h>
@@ -1341,6 +1348,324 @@ void TestMalformedAndFuzzedNef1Rejection(TestState& t, AllocatorContext alloc) n
     VFX_DATA_CHECK(t, fuzzRejected > 100u);
 }
 
+void TestAuthoringPresetsAndInspectorRoundTrip(TestState& t, AllocatorContext alloc) noexcept {
+    // Unknown preset must fail closed.
+    StringView missingPreset{};
+    VFX_DATA_CHECK(t, !GetNef1AuthoringPresetJson(StringView("nonexistent_preset"), missingPreset));
+
+    struct PresetExpectation {
+        const char* name;
+        const char* expectedGuidHex;
+        uint32_t expectedEmitters;
+        uint32_t expectedGroups;
+        uint32_t expectedOutputs;
+        uint32_t expectedCurves;
+        uint32_t expectedBursts;
+        uint32_t expectedCascades;
+        uint32_t expectedHistories;
+        bool expectZeroWarnings;
+    };
+
+    static constexpr PresetExpectation kPresets[4] = {
+        {"burst_sparks", "c300000000000001", 2u, 1u, 2u, 2u, 1u, 1u, 0u, false},
+        {"smoke_plume", "c300000000000002", 2u, 2u, 2u, 2u, 4u, 0u, 0u, true},
+        {"hit_flash", "c300000000000003", 3u, 2u, 3u, 3u, 2u, 1u, 0u, false},
+        {"weapon_trail", "c300000000000004", 2u, 1u, 3u, 2u, 1u, 1u, 1u, false},
+    };
+
+    // Production CLI default target variants (CPU quad + CPU trail) matching nef1_cook_cli.cpp.
+    Nef1TargetVariantSpec prodVariants[2]{};
+    prodVariants[0] = {0u, static_cast<uint8_t>(Nef1OutputKind::Quad), Nef1Path_Cpu, 1u,
+                       ComputeSha256(StringView("NEF1/CpuQuad/1")), false};
+    prodVariants[1] = {0u, static_cast<uint8_t>(Nef1OutputKind::Trail), Nef1Path_Cpu, 3u,
+                       ComputeSha256(StringView("NEF1/CpuTrail/1")), false};
+
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        const PresetExpectation& exp = kPresets[i];
+        StringView presetJson{};
+        VFX_DATA_CHECK(t, GetNef1AuthoringPresetJson(StringView(exp.name, strlen(exp.name)), presetJson));
+        VFX_DATA_CHECK(t, !presetJson.IsEmpty());
+
+        uint64_t expectedGuid = 0u;
+        VFX_DATA_CHECK(t, ParseNef1GuidHex16(StringView(exp.expectedGuidHex, 16u), expectedGuid));
+
+        Nef1Diagnostic diag{};
+        // 1. Scan
+        const Result<Nef1ScanResult> scanRes = ScanEffectSourceJson(presetJson, expectedGuid, alloc, &diag);
+        VFX_DATA_CHECK(t, scanRes.IsOk());
+        if (scanRes.IsOk()) {
+            VFX_DATA_CHECK(t, scanRes.Value().AssetGuid() == expectedGuid);
+            VFX_DATA_CHECK(t, scanRes.Value().EmitterCount() == exp.expectedEmitters);
+        }
+
+        // 2. Preflight & Compile under BOTH production variants and test-reflection mode.
+        for (uint32_t mode = 0u; mode < 2u; ++mode) {
+            Nef1CompileRequest req{};
+            req.expectedGuid = expectedGuid;
+            req.verifyRoundTrip = true;
+            if (mode == 0u) {
+                req.useDefaultTestReflection = false;
+                req.targetVariants = Span<const Nef1TargetVariantSpec>(prodVariants, 2u);
+            } else {
+                req.useDefaultTestReflection = true;
+            }
+
+            const Result<Nef1PreflightReport> pfRes = PreflightEffectSourceJson(presetJson, req, alloc, &diag);
+            VFX_DATA_CHECK(t, pfRes.IsOk());
+            if (pfRes.IsOk()) {
+                if (exp.expectZeroWarnings) {
+                    VFX_DATA_CHECK(t, pfRes.Value().Warnings().IsEmpty());
+                }
+                Array<char> pfJson(alloc);
+                VFX_DATA_CHECK(t, FormatPreflightReportJson(pfRes.Value(), pfJson).IsOk());
+                VFX_DATA_CHECK(t, !pfJson.IsEmpty());
+            }
+
+            const Result<Nef1CompileResult> compRes = CompileEffectSourceToNef1(presetJson, req, alloc, &diag);
+            VFX_DATA_CHECK(t, compRes.IsOk());
+            if (compRes.IsErr()) {
+                continue;
+            }
+
+            // 3. Readback validation
+            Nef1ReadbackRequest rbReq{};
+            rbReq.expectedGuid = expectedGuid;
+            rbReq.expectedEnvelopeSha256 = &compRes.Value().EnvelopeSha256();
+            const Result<Nef1Plan> rbRes = ReadbackValidateNef1(compRes.Value().Nbl1Blob(), rbReq, alloc, &diag);
+            VFX_DATA_CHECK(t, rbRes.IsOk());
+            if (rbRes.IsErr()) {
+                continue;
+            }
+
+            const Nef1Plan& plan = rbRes.Value();
+            VFX_DATA_CHECK(t, plan.Header().bodyVersion == kNef1BodyVersion);
+            VFX_DATA_CHECK(t, plan.Nodes().Size() == exp.expectedEmitters);
+            VFX_DATA_CHECK(t, plan.Groups().Size() == exp.expectedGroups);
+            VFX_DATA_CHECK(t, plan.Outputs().Size() == exp.expectedOutputs);
+            VFX_DATA_CHECK(t, plan.Bursts().Size() == exp.expectedBursts);
+            VFX_DATA_CHECK(t, plan.DeathEdges().Size() == exp.expectedCascades);
+            VFX_DATA_CHECK(t, plan.Histories().Size() == exp.expectedHistories);
+
+            // 4. Inspect round-trip (JSON & human text, deterministic byte-for-byte)
+            Array<char> jsonA(alloc);
+            Array<char> jsonB(alloc);
+            Array<char> textA(alloc);
+            Array<char> textB(alloc);
+            const size_t blobBytes = compRes.Value().Nbl1Blob().Size();
+            VFX_DATA_CHECK(t, FormatNef1InspectJson(plan, blobBytes, true, jsonA).IsOk());
+            VFX_DATA_CHECK(t, FormatNef1InspectJson(plan, blobBytes, true, jsonB).IsOk());
+            VFX_DATA_CHECK(t, jsonA.Size() == jsonB.Size() && memcmp(jsonA.Data(), jsonB.Data(), jsonA.Size()) == 0);
+            VFX_DATA_CHECK(t, jsonA.TryPushBack('\0'));
+            VFX_DATA_CHECK(t, strstr(jsonA.Data(), "\"headerVersion\":1") != nullptr);
+            VFX_DATA_CHECK(t, strstr(jsonA.Data(), exp.expectedGuidHex) != nullptr);
+            VFX_DATA_CHECK(t, strstr(jsonA.Data(), "\"featureFlags\":{") != nullptr);
+            VFX_DATA_CHECK(t, strstr(jsonA.Data(), "\"recommendedPathsByTier\":[") != nullptr);
+            VFX_DATA_CHECK(t, strstr(jsonA.Data(), "\"estimatedPeakMemoryBytes\":{") != nullptr);
+            char countsNeedle[128]{};
+            snprintf(countsNeedle, sizeof(countsNeedle), "\"emitters\":%u,\"groups\":%u,\"outputs\":%u,\"curves\":%u",
+                     exp.expectedEmitters, exp.expectedGroups, exp.expectedOutputs, exp.expectedCurves);
+            VFX_DATA_CHECK(t, strstr(jsonA.Data(), countsNeedle) != nullptr);
+
+            VFX_DATA_CHECK(t, FormatNef1InspectText(plan, blobBytes, true, textA).IsOk());
+            VFX_DATA_CHECK(t, FormatNef1InspectText(plan, blobBytes, true, textB).IsOk());
+            VFX_DATA_CHECK(t, textA.Size() == textB.Size() && memcmp(textA.Data(), textB.Data(), textA.Size()) == 0);
+            VFX_DATA_CHECK(t, textA.TryPushBack('\0'));
+            VFX_DATA_CHECK(t, strstr(textA.Data(), "NEF1 Binary Summary") != nullptr);
+            VFX_DATA_CHECK(t, strstr(textA.Data(), "Header Version : 1") != nullptr);
+            VFX_DATA_CHECK(t, strstr(textA.Data(), "Peak Memory (B):") != nullptr);
+            VFX_DATA_CHECK(t, strstr(textA.Data(), "Recommended Paths by Tier:") != nullptr);
+
+            // Also verify raw NEF1 body inspection (without NBL1 envelope)
+            if (mode == 1u) {
+                const Result<Nef1Plan> rawPlan = ValidateAndReadNef1Body(compRes.Value().Nef1Body(), alloc, &diag);
+                VFX_DATA_CHECK(t, rawPlan.IsOk());
+                if (rawPlan.IsOk()) {
+                    Array<char> rawJson(alloc);
+                    VFX_DATA_CHECK(t, FormatNef1InspectJson(rawPlan.Value(), compRes.Value().Nef1Body().Size(), false,
+                                                            rawJson)
+                                          .IsOk());
+                    VFX_DATA_CHECK(t, rawJson.TryPushBack('\0'));
+                    VFX_DATA_CHECK(t, strstr(rawJson.Data(), "\"hasEnvelope\":false") != nullptr);
+                }
+            }
+        }
+    }
+}
+
+void TestFlipbookAndStretchValidation(TestState& t, AllocatorContext alloc) noexcept {
+    // ========================================================================
+    // 1. Schema-2 valid & invalid flipbook / stretch diagnostics
+    // ========================================================================
+    {
+        Nef1Diagnostic diag{};
+        Nef1CompileRequest req{};
+        req.useDefaultTestReflection = true;
+        req.verifyRoundTrip = true;
+
+        // Valid flipbook + stretch (including boundary values and key order frameCount-before-cols/rows)
+        static const char* kValidSchema2FlipStretch = R"JSON({
+          "schema": 2, "assetGuid": "ab00000000000051", "clock": "visual", "stepHz": 60, "seed": 51,
+          "mode": "auto", "recovery": "continuous",
+          "emitters": [
+            {
+              "emitterId": 510, "space": "world", "maxParticles": 8,
+              "bursts": [{"time": 0, "count": 4}], "lifetime": 0.5,
+              "flipbook": {"frameCount": 16, "cols": 4, "rows": 4, "fps": 12.5, "loop": true, "startFrame": 15},
+              "stretch": {"enabled": true, "lengthScale": 1.25, "speedScale": 0.05, "maxStretch": 4.0},
+              "outputs": [{"kind": "quad", "order": 0, "material": "ab00000000000101", "texture": "ab00000000000201"}]
+            },
+            {
+              "emitterId": 511, "space": "local", "maxParticles": 4,
+              "bursts": [{"time": 0, "count": 1}], "lifetime": 0.5,
+              "flipbook": {"columns": 1, "rows": 1, "frameCount": 1, "fps": 0},
+              "stretchedBillboard": {"lengthScale": 0, "speedScale": 0, "maxStretch": 1.0},
+              "outputs": [{"kind": "quad", "order": 1, "material": "ab00000000000101", "texture": "ab00000000000202"}]
+            }
+          ]
+        })JSON";
+        const Result<Nef1CompileResult> okComp =
+            CompileEffectSourceToNef1(StringView(kValidSchema2FlipStretch), req, alloc, &diag);
+        VFX_DATA_CHECK(t, okComp.IsOk());
+
+        struct BadSchema2Case {
+            const char* json;
+            Nef1DiagReason expectedReason;
+            const char* expectedPath;
+            uint32_t expectedEmitterId;
+        };
+
+        static const BadSchema2Case kBadSchema2Cases[] = {
+            // Flipbook bounds & non-finite
+            {R"({"schema":2,"assetGuid":"ab00000000000052","clock":"visual","stepHz":60,"seed":1,"mode":"auto","recovery":"continuous","emitters":[{"emitterId":601,"space":"world","maxParticles":4,"bursts":[{"time":0,"count":1}],"lifetime":0.5,"flipbook":{"cols":0,"rows":2,"frameCount":2,"fps":10},"outputs":[{"kind":"quad","order":0,"material":"ab00000000000101","texture":"ab00000000000201"}]}]})",
+             Nef1DiagReason::InvalidNumericValue, "/emitters/0/flipbook/cols", 601u},
+            {R"({"schema":2,"assetGuid":"ab00000000000052","clock":"visual","stepHz":60,"seed":1,"mode":"auto","recovery":"continuous","emitters":[{"emitterId":602,"space":"world","maxParticles":4,"bursts":[{"time":0,"count":1}],"lifetime":0.5,"flipbook":{"cols":2,"rows":0,"frameCount":2,"fps":10},"outputs":[{"kind":"quad","order":0,"material":"ab00000000000101","texture":"ab00000000000201"}]}]})",
+             Nef1DiagReason::InvalidNumericValue, "/emitters/0/flipbook/rows", 602u},
+            {R"({"schema":2,"assetGuid":"ab00000000000052","clock":"visual","stepHz":60,"seed":1,"mode":"auto","recovery":"continuous","emitters":[{"emitterId":603,"space":"world","maxParticles":4,"bursts":[{"time":0,"count":1}],"lifetime":0.5,"flipbook":{"cols":2,"rows":2,"frameCount":0,"fps":10},"outputs":[{"kind":"quad","order":0,"material":"ab00000000000101","texture":"ab00000000000201"}]}]})",
+             Nef1DiagReason::InvalidNumericValue, "/emitters/0/flipbook/frameCount", 603u},
+            {R"({"schema":2,"assetGuid":"ab00000000000052","clock":"visual","stepHz":60,"seed":1,"mode":"auto","recovery":"continuous","emitters":[{"emitterId":604,"space":"world","maxParticles":4,"bursts":[{"time":0,"count":1}],"lifetime":0.5,"flipbook":{"frameCount":5,"cols":2,"rows":2,"fps":10},"outputs":[{"kind":"quad","order":0,"material":"ab00000000000101","texture":"ab00000000000201"}]}]})",
+             Nef1DiagReason::InvalidNumericValue, "/emitters/0/flipbook/frameCount", 604u},
+            {R"({"schema":2,"assetGuid":"ab00000000000052","clock":"visual","stepHz":60,"seed":1,"mode":"auto","recovery":"continuous","emitters":[{"emitterId":605,"space":"world","maxParticles":4,"bursts":[{"time":0,"count":1}],"lifetime":0.5,"flipbook":{"cols":2,"rows":2,"frameCount":4,"fps":-0.5},"outputs":[{"kind":"quad","order":0,"material":"ab00000000000101","texture":"ab00000000000201"}]}]})",
+             Nef1DiagReason::InvalidNumericValue, "/emitters/0/flipbook/fps", 605u},
+            {R"({"schema":2,"assetGuid":"ab00000000000052","clock":"visual","stepHz":60,"seed":1,"mode":"auto","recovery":"continuous","emitters":[{"emitterId":606,"space":"world","maxParticles":4,"bursts":[{"time":0,"count":1}],"lifetime":0.5,"flipbook":{"cols":2,"rows":2,"frameCount":4,"fps":NaN},"outputs":[{"kind":"quad","order":0,"material":"ab00000000000101","texture":"ab00000000000201"}]}]})",
+             Nef1DiagReason::InvalidNumericValue, "/emitters/0/flipbook/fps", 606u},
+            {R"({"schema":2,"assetGuid":"ab00000000000052","clock":"visual","stepHz":60,"seed":1,"mode":"auto","recovery":"continuous","emitters":[{"emitterId":607,"space":"world","maxParticles":4,"bursts":[{"time":0,"count":1}],"lifetime":0.5,"flipbook":{"cols":2,"rows":2,"frameCount":4,"fps":1e999},"outputs":[{"kind":"quad","order":0,"material":"ab00000000000101","texture":"ab00000000000201"}]}]})",
+             Nef1DiagReason::InvalidNumericValue, "/emitters/0/flipbook/fps", 607u},
+            {R"({"schema":2,"assetGuid":"ab00000000000052","clock":"visual","stepHz":60,"seed":1,"mode":"auto","recovery":"continuous","emitters":[{"emitterId":608,"space":"world","maxParticles":4,"bursts":[{"time":0,"count":1}],"lifetime":0.5,"flipbook":{"cols":2,"columns":2,"rows":2},"outputs":[{"kind":"quad","order":0,"material":"ab00000000000101","texture":"ab00000000000201"}]}]})",
+             Nef1DiagReason::DuplicateKey, "/emitters/0/flipbook", 608u},
+            {R"({"schema":2,"assetGuid":"ab00000000000052","clock":"visual","stepHz":60,"seed":1,"mode":"auto","recovery":"continuous","emitters":[{"emitterId":609,"space":"world","maxParticles":4,"bursts":[{"time":0,"count":1}],"lifetime":0.5,"flipbook":{"cols":2,"rows":2,"bogus":1},"outputs":[{"kind":"quad","order":0,"material":"ab00000000000101","texture":"ab00000000000201"}]}]})",
+             Nef1DiagReason::UnknownField, "/emitters/0/flipbook", 609u},
+            // Stretch bounds & non-finite
+            {R"({"schema":2,"assetGuid":"ab00000000000052","clock":"visual","stepHz":60,"seed":1,"mode":"auto","recovery":"continuous","emitters":[{"emitterId":610,"space":"world","maxParticles":4,"bursts":[{"time":0,"count":1}],"lifetime":0.5,"stretch":{"lengthScale":-0.1,"speedScale":0,"maxStretch":2.0},"outputs":[{"kind":"quad","order":0,"material":"ab00000000000101","texture":"ab00000000000201"}]}]})",
+             Nef1DiagReason::InvalidNumericValue, "/emitters/0/stretch/lengthScale", 610u},
+            {R"({"schema":2,"assetGuid":"ab00000000000052","clock":"visual","stepHz":60,"seed":1,"mode":"auto","recovery":"continuous","emitters":[{"emitterId":611,"space":"world","maxParticles":4,"bursts":[{"time":0,"count":1}],"lifetime":0.5,"stretch":{"lengthScale":1.0,"speedScale":-0.01,"maxStretch":2.0},"outputs":[{"kind":"quad","order":0,"material":"ab00000000000101","texture":"ab00000000000201"}]}]})",
+             Nef1DiagReason::InvalidNumericValue, "/emitters/0/stretch/speedScale", 611u},
+            {R"({"schema":2,"assetGuid":"ab00000000000052","clock":"visual","stepHz":60,"seed":1,"mode":"auto","recovery":"continuous","emitters":[{"emitterId":612,"space":"world","maxParticles":4,"bursts":[{"time":0,"count":1}],"lifetime":0.5,"stretch":{"lengthScale":1.0,"speedScale":0.1,"maxStretch":0.99},"outputs":[{"kind":"quad","order":0,"material":"ab00000000000101","texture":"ab00000000000201"}]}]})",
+             Nef1DiagReason::InvalidNumericValue, "/emitters/0/stretch/maxStretch", 612u},
+            {R"({"schema":2,"assetGuid":"ab00000000000052","clock":"visual","stepHz":60,"seed":1,"mode":"auto","recovery":"continuous","emitters":[{"emitterId":613,"space":"world","maxParticles":4,"bursts":[{"time":0,"count":1}],"lifetime":0.5,"stretch":{"lengthScale":Infinity,"speedScale":0,"maxStretch":2.0},"outputs":[{"kind":"quad","order":0,"material":"ab00000000000101","texture":"ab00000000000201"}]}]})",
+             Nef1DiagReason::InvalidNumericValue, "/emitters/0/stretch/lengthScale", 613u},
+            {R"({"schema":2,"assetGuid":"ab00000000000052","clock":"visual","stepHz":60,"seed":1,"mode":"auto","recovery":"continuous","emitters":[{"emitterId":614,"space":"world","maxParticles":4,"bursts":[{"time":0,"count":1}],"lifetime":0.5,"stretch":{"lengthScale":1.0,"speedScale":NaN,"maxStretch":2.0},"outputs":[{"kind":"quad","order":0,"material":"ab00000000000101","texture":"ab00000000000201"}]}]})",
+             Nef1DiagReason::InvalidNumericValue, "/emitters/0/stretch/speedScale", 614u},
+            {R"({"schema":2,"assetGuid":"ab00000000000052","clock":"visual","stepHz":60,"seed":1,"mode":"auto","recovery":"continuous","emitters":[{"emitterId":615,"space":"world","maxParticles":4,"bursts":[{"time":0,"count":1}],"lifetime":0.5,"stretchedBillboard":{"lengthScale":1.0,"speedScale":0.1,"maxStretch":1e999},"outputs":[{"kind":"quad","order":0,"material":"ab00000000000101","texture":"ab00000000000201"}]}]})",
+             Nef1DiagReason::InvalidNumericValue, "/emitters/0/stretchedBillboard/maxStretch", 615u},
+            {R"({"schema":2,"assetGuid":"ab00000000000052","clock":"visual","stepHz":60,"seed":1,"mode":"auto","recovery":"continuous","emitters":[{"emitterId":616,"space":"world","maxParticles":4,"bursts":[{"time":0,"count":1}],"lifetime":0.5,"stretch":{"lengthScale":1.0,"extra":5},"outputs":[{"kind":"quad","order":0,"material":"ab00000000000101","texture":"ab00000000000201"}]}]})",
+             Nef1DiagReason::UnknownField, "/emitters/0/stretch", 616u},
+        };
+
+        for (size_t i = 0u; i < sizeof(kBadSchema2Cases) / sizeof(kBadSchema2Cases[0]); ++i) {
+            const BadSchema2Case& c = kBadSchema2Cases[i];
+            const Result<Nef1ScanResult> r = ScanEffectSourceJson(StringView(c.json), 0u, alloc, &diag);
+            VFX_DATA_CHECK(t, r.IsErr());
+            VFX_DATA_CHECK(t, diag.reason == c.expectedReason);
+            VFX_DATA_CHECK(t, diag.emitterId == c.expectedEmitterId);
+            VFX_DATA_CHECK(t, diag.FieldPathView() == StringView(c.expectedPath, strlen(c.expectedPath)));
+        }
+    }
+
+    // ========================================================================
+    // 2. Schema-1 valid & invalid flipbook / subUv / stretch diagnostics
+    // ========================================================================
+    {
+        static const char* kValidSchema1FlipStretch = R"JSON({
+          "schema": 1, "name": "flip_stretch_s1", "emitterId": 801,
+          "maxParticles": 16, "lifetimeMin": 0.4, "lifetimeMax": 0.8,
+          "flipbook": {"frameCount": 12, "cols": 4, "rows": 3, "fps": 15.0, "loop": false},
+          "stretch": {"enabled": true, "lengthScale": 1.2, "speedScale": 0.04, "maxStretch": 3.5}
+        })JSON";
+        VfxLoadDiagnostic diag{};
+        VfxLoadOptions opts{};
+        opts.diagnostic = &diag;
+        const Result<LoadedEmitterAsset> okEm = LoadEmitterFromJson(StringView(kValidSchema1FlipStretch), opts);
+        VFX_DATA_CHECK(t, okEm.IsOk());
+        if (okEm.IsOk()) {
+            const SubUvConfig& uv = okEm.Value().compiled.desc.subUv;
+            VFX_DATA_CHECK(t, uv.columns == 4u && uv.rows == 3u && uv.frameCount == 12u && fabsf(uv.fps - 15.0f) < 1e-5f &&
+                                  !uv.loop);
+            VFX_DATA_CHECK(t, (okEm.Value().compiled.desc.attributeMask & Attr_SubUV) != 0u);
+        }
+
+        struct BadSchema1Case {
+            const char* json;
+            VfxLoadDiagReason expectedReason;
+            const char* expectedPath;
+            uint64_t expectedEmitterId;
+        };
+
+        static const BadSchema1Case kBadSchema1Cases[] = {
+            {R"({"name":"e","emitterId":810,"maxParticles":8,"lifetimeMin":0.5,"lifetimeMax":1.0,"subUv":{"columns":0,"rows":2,"frameCount":2,"fps":10}})",
+             VfxLoadDiagReason::InvalidRangeOrValue, "/subUv/columns", 810u},
+            {R"({"name":"e","emitterId":811,"maxParticles":8,"lifetimeMin":0.5,"lifetimeMax":1.0,"flipbook":{"cols":0,"rows":2,"frameCount":2,"fps":10}})",
+             VfxLoadDiagReason::InvalidRangeOrValue, "/flipbook/cols", 811u},
+            {R"({"name":"e","emitterId":812,"maxParticles":8,"lifetimeMin":0.5,"lifetimeMax":1.0,"flipbook":{"cols":2,"rows":0,"frameCount":2,"fps":10}})",
+             VfxLoadDiagReason::InvalidRangeOrValue, "/flipbook/rows", 812u},
+            {R"({"name":"e","emitterId":813,"maxParticles":8,"lifetimeMin":0.5,"lifetimeMax":1.0,"flipbook":{"frameCount":5,"cols":2,"rows":2,"fps":10}})",
+             VfxLoadDiagReason::InvalidRangeOrValue, "/flipbook/frameCount", 813u},
+            {R"({"name":"e","emitterId":814,"maxParticles":8,"lifetimeMin":0.5,"lifetimeMax":1.0,"flipbook":{"cols":2,"rows":2,"frameCount":4,"fps":-1.0}})",
+             VfxLoadDiagReason::InvalidRangeOrValue, "/flipbook/fps", 814u},
+            {R"({"name":"e","emitterId":815,"maxParticles":8,"lifetimeMin":0.5,"lifetimeMax":1.0,"flipbook":{"cols":2,"rows":2,"frameCount":4,"fps":NaN}})",
+             VfxLoadDiagReason::InvalidRangeOrValue, "/flipbook/fps", 815u},
+            {R"({"name":"e","emitterId":816,"maxParticles":8,"lifetimeMin":0.5,"lifetimeMax":1.0,"flipbook":{"cols":2,"rows":2,"frameCount":4,"fps":1e999}})",
+             VfxLoadDiagReason::InvalidRangeOrValue, "/flipbook/fps", 816u},
+            {R"({"name":"e","emitterId":817,"maxParticles":8,"lifetimeMin":0.5,"lifetimeMax":1.0,"stretch":{"lengthScale":-0.5,"speedScale":0.0,"maxStretch":2.0}})",
+             VfxLoadDiagReason::InvalidRangeOrValue, "/stretch/lengthScale", 817u},
+            {R"({"name":"e","emitterId":818,"maxParticles":8,"lifetimeMin":0.5,"lifetimeMax":1.0,"stretch":{"lengthScale":1.0,"speedScale":-0.1,"maxStretch":2.0}})",
+             VfxLoadDiagReason::InvalidRangeOrValue, "/stretch/speedScale", 818u},
+            {R"({"name":"e","emitterId":819,"maxParticles":8,"lifetimeMin":0.5,"lifetimeMax":1.0,"stretch":{"lengthScale":1.0,"speedScale":0.1,"maxStretch":0.5}})",
+             VfxLoadDiagReason::InvalidRangeOrValue, "/stretch/maxStretch", 819u},
+            {R"({"name":"e","emitterId":820,"maxParticles":8,"lifetimeMin":0.5,"lifetimeMax":1.0,"stretchedBillboard":{"lengthScale":Infinity,"speedScale":0,"maxStretch":2.0}})",
+             VfxLoadDiagReason::InvalidRangeOrValue, "/stretchedBillboard/lengthScale", 820u},
+            {R"({"name":"e","emitterId":821,"maxParticles":8,"lifetimeMin":0.5,"lifetimeMax":1.0,"stretch":{"lengthScale":1.0,"unknown":2}})",
+             VfxLoadDiagReason::UnknownField, "/stretch", 821u},
+            {R"({"name":"e","emitterId":822,"maxParticles":8,"lifetimeMin":0.5,"lifetimeMax":1.0,"subUv":{"columns":2,"rows":2},"flipbook":{"cols":2,"rows":2}})",
+             VfxLoadDiagReason::DuplicateKey, "/flipbook", 822u},
+        };
+
+        for (size_t i = 0u; i < sizeof(kBadSchema1Cases) / sizeof(kBadSchema1Cases[0]); ++i) {
+            const BadSchema1Case& c = kBadSchema1Cases[i];
+            const Result<LoadedEmitterAsset> r = LoadEmitterFromJson(StringView(c.json), opts);
+            VFX_DATA_CHECK(t, r.IsErr());
+            VFX_DATA_CHECK(t, diag.reason == c.expectedReason);
+            VFX_DATA_CHECK(t, diag.emitterId == c.expectedEmitterId);
+            VFX_DATA_CHECK(t, diag.FieldPathView() == StringView(c.expectedPath, strlen(c.expectedPath)));
+        }
+
+        // Multi-emitter Schema-1 effect fieldPath includes /emitters/<idx>/...
+        static const char* kBadMultiStretch = R"JSON({
+          "schema": 1, "name": "multi_stretch_bad",
+          "emitters": [
+            {"name": "ok_em", "emitterId": 830, "maxParticles": 8, "lifetimeMin": 0.5, "lifetimeMax": 1.0,
+             "flipbook": {"cols": 2, "rows": 2, "frameCount": 4, "fps": 8}},
+            {"name": "bad_em", "emitterId": 831, "maxParticles": 8, "lifetimeMin": 0.5, "lifetimeMax": 1.0,
+             "stretch": {"lengthScale": 1.0, "speedScale": 0.2, "maxStretch": 0.75}}
+          ]
+        })JSON";
+        const Result<LoadedEffectAsset> multiRes = LoadEffectFromJson(StringView(kBadMultiStretch), alloc, opts);
+        VFX_DATA_CHECK(t, multiRes.IsErr());
+        VFX_DATA_CHECK(t, diag.reason == VfxLoadDiagReason::InvalidRangeOrValue);
+        VFX_DATA_CHECK(t, diag.emitterId == 831u && diag.emitterIndex == 1u);
+        VFX_DATA_CHECK(t, diag.FieldPathView() == StringView("/emitters/1/stretch/maxStretch"));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1358,6 +1683,8 @@ int main() {
         TestSchema2MultiNodeCascadeAndDiagnostics(t, heap.Context());
         TestBudgetPreflightAndPlanSelection(t, heap.Context());
         TestMalformedAndFuzzedNef1Rejection(t, heap.Context());
+        TestAuthoringPresetsAndInspectorRoundTrip(t, heap.Context());
+        TestFlipbookAndStretchValidation(t, heap.Context());
         printf("NEF1_COOK_AUTHORING_TESTS checks=%u failures=%u\n", t.checks - beforeNef1Checks,
                t.failures - beforeNef1Fails);
     }

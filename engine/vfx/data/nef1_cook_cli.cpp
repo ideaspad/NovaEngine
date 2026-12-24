@@ -7,6 +7,14 @@
 
 #include "memory/allocator.hpp"
 
+namespace nova::vfx {
+[[nodiscard]] bool GetNef1AuthoringPresetJson(StringView presetName, StringView& outJson) noexcept;
+[[nodiscard]] Result<void> FormatNef1InspectJson(const Nef1Plan& plan, size_t blobBytes, bool hasEnvelope,
+                                                 Array<char>& outJson) noexcept;
+[[nodiscard]] Result<void> FormatNef1InspectText(const Nef1Plan& plan, size_t blobBytes, bool hasEnvelope,
+                                                 Array<char>& outText) noexcept;
+} // namespace nova::vfx
+
 namespace {
 
 using namespace nova;
@@ -134,19 +142,61 @@ void ConfigureTargetVariants(Nef1CompileRequest& req, Nef1TargetVariantSpec live
 
 // Host-only CLI entry point for P09 Asset Baker & CI Preflight (effect-cook.md §1):
 //   nova_vfx_cook_cli validate-emitter <schema-1.json>
+//   nova_vfx_cook_cli init-preset <burst_sparks|smoke_plume|hit_flash|weapon_trail> [--out <file.effect.json>]
+//   nova_vfx_cook_cli inspect   <file.nef1> [--json]
 //   nova_vfx_cook_cli scan      <source.json> [expectedGuidHex16]
 //   nova_vfx_cook_cli compile   <source.json> <output.nbl1> [--tier 0..3] [--variant N] [--test-reflection|--live-burst|--live-timed] [--preflight-out <report.json>]
 //   nova_vfx_cook_cli preflight <source.json> [--tier 0..3] [--variant N] [--test-reflection|--live-burst|--live-timed]
 //   nova_vfx_cook_cli readback  <input.nbl1>  [expectedSha256Hex]
 int main(int argc, char** argv) {
     if (argc < 3) {
-        fprintf(stderr, "Usage: nova_vfx_cook_cli <scan|compile|preflight|readback|validate-emitter> <input> [args...]\n");
+        fprintf(stderr,
+                "Usage: nova_vfx_cook_cli <scan|compile|preflight|readback|validate-emitter|init-preset|inspect> "
+                "<input|preset> [args...]\n");
         return 2;
     }
 
     HeapAllocator heap;
     const AllocatorContext alloc = heap.Context();
     const StringView op(argv[1], strlen(argv[1]));
+
+    if (op == StringView("init-preset")) {
+        const StringView presetName(argv[2], strlen(argv[2]));
+        const char* outPath = nullptr;
+        for (int i = 3; i < argc; ++i) {
+            const StringView arg(argv[i], strlen(argv[i]));
+            if (arg == StringView("--out") && i + 1 < argc) {
+                outPath = argv[++i];
+            } else {
+                fprintf(stderr, "{\"ok\":false,\"message\":\"invalid init-preset option\"}\n");
+                return 2;
+            }
+        }
+        StringView presetJson{};
+        if (!GetNef1AuthoringPresetJson(presetName, presetJson)) {
+            fprintf(stderr,
+                    "{\"ok\":false,\"message\":\"unknown preset (expected burst_sparks, smoke_plume, hit_flash, or "
+                    "weapon_trail)\"}\n");
+            return 2;
+        }
+        if (outPath != nullptr) {
+            const Span<const uint8_t> rawBytes(reinterpret_cast<const uint8_t*>(presetJson.Data()), presetJson.Size());
+            if (!WriteWholeFile(outPath, rawBytes)) {
+                fprintf(stderr, "{\"ok\":false,\"message\":\"failed to write preset file\"}\n");
+                return 4;
+            }
+            printf("{\"ok\":true,\"preset\":");
+            PrintEscapedJsonString(stdout, argv[2]);
+            printf(",\"bytes\":%u,\"out\":", static_cast<unsigned>(presetJson.Size()));
+            PrintEscapedJsonString(stdout, outPath);
+            printf("}\n");
+            return 0;
+        }
+        if (!presetJson.IsEmpty()) {
+            (void)fwrite(presetJson.Data(), 1u, presetJson.Size(), stdout);
+        }
+        return 0;
+    }
 
     Array<uint8_t> inputBytes;
     if (!ReadWholeFile(argv[2], alloc, inputBytes)) {
@@ -351,6 +401,44 @@ int main(int argc, char** argv) {
         printf("{\"ok\":true,\"groups\":%u,\"nodes\":%u,\"envelopeSha256\":\"%s\"}\n",
                static_cast<unsigned>(r.Value().Groups().Size()), static_cast<unsigned>(r.Value().Nodes().Size()),
                envSha);
+        return 0;
+    }
+
+    if (op == StringView("inspect")) {
+        bool asJson = false;
+        for (int i = 3; i < argc; ++i) {
+            const StringView arg(argv[i], strlen(argv[i]));
+            if (arg == StringView("--json")) {
+                asJson = true;
+            } else {
+                fprintf(stderr, "{\"ok\":false,\"message\":\"invalid inspect option\"}\n");
+                return 2;
+            }
+        }
+        const bool isRawNef1 =
+            inputBytes.Size() >= 4u && memcmp(inputBytes.Data(), "NEF1", 4u) == 0;
+        const bool hasEnvelope = !isRawNef1;
+        Result<Nef1Plan> planRes = isRawNef1
+                                       ? ValidateAndReadNef1Body(inputBytes.AsSpan(), alloc, &diag)
+                                       : ValidateAndReadNef1Envelope(inputBytes.AsSpan(), alloc, nullptr, &diag);
+        if (planRes.IsErr()) {
+            PrintDiagJson(diag);
+            return 1;
+        }
+        Array<char> outBuf(alloc);
+        const Result<void> fmtRes =
+            asJson ? FormatNef1InspectJson(planRes.Value(), inputBytes.Size(), hasEnvelope, outBuf)
+                   : FormatNef1InspectText(planRes.Value(), inputBytes.Size(), hasEnvelope, outBuf);
+        if (fmtRes.IsErr()) {
+            fprintf(stderr, "{\"ok\":false,\"message\":\"failed to format NEF1 inspect output\"}\n");
+            return 4;
+        }
+        if (!outBuf.IsEmpty()) {
+            (void)fwrite(outBuf.Data(), 1u, outBuf.Size(), stdout);
+        }
+        if (asJson) {
+            fputc('\n', stdout);
+        }
         return 0;
     }
 
