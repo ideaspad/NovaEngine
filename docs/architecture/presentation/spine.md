@@ -214,3 +214,9 @@ P03 还需按锁版源码验证实际单块写入上界，包括重复点、未�
 插层只处理显式提交的 `pres_order_insert_at_slot`。宿主必须已经登记分段，私桥必须能将槽键唯一映射到一个槽。若槽名映射与备用序号碰撞，拒绝歧义键，其他键仍可用。按当批实体绑定或同宿主、同挂点实例及播放代次定位外物。世界和预览复用已提交姿态，预览沿用当前裁剪区与父透明度。挂点位置、分段标记和真正的插入请求分别验证。
 
 镜像以首个非空姿态的局部边界原点为基准，后续位移保留在画面里。显式声明的源尺寸决定缩放，空帧不能重定原点。换窗后重新绑定预览，宿主或播放代次失效时不得复用旧关系。仅推进玩法步无法证明镜像已绘制，验收同时记录表现推进、绘制清单与实际像素。数值夹具见 [P16 集成用例](../../../tests/presentation/integration/test_runtime_spine.cpp)和[宿主回归](../../../tests/presentation/integration/test_runtime_spine_app.cpp)。
+
+**Wave 11 人体工学扩展（`f18201c`）**：在 [spine_2d_ergonomics.hpp](../../../engine/bridges/spine_2d/spine_2d_ergonomics.hpp)、[spine_2d_bridge.hpp](../../../engine/bridges/spine_2d/spine_2d_bridge.hpp) / `spine_2d_bridge.cpp` 与 [runtime_spine.hpp](../../../engine/runtime_2d/presentation/spine/runtime_spine.hpp) / `runtime_spine.cpp` 落地四项严格零 STL、零热路径分配的运行时能力，并在 [test_runtime_spine.cpp](../../../tests/presentation/integration/test_runtime_spine.cpp) 通过 P16 与官方 Spine 4.2 回归：
+- **`SpineMixRuleTable`**：有界动画过渡混合规则表（`kMaxMixRules = 64`，支持默认与按动作对覆盖 `SetMixRuleTable`/`SetMixDuration`/`SetDefaultMixDuration`/`QueryMixDuration`/`QueryLastAppliedMixDuration` 及按名播放 `SetAnimationByName`/`AddAnimationByName`/`PlayAnimationByName`，对 NaN/Inf/负时长或越界名称失败关闭）；
+- **`SpineCompositeSkinSpec`**：事务性多层命名组合皮肤（`ApplyCompositeSkin`/`QueryActiveCompositeSkin`，任一皮肤缺失失败关闭保留旧装）；
+- **`SpineAnimationEventQueue`**：有界逐帧确定性命名动画事件队列（`kMaxAnimationEventsPerStep = 64`，`SpineAnimationEvent`、`AnimationEventQueue`/`AnimationEvents`/`DrainAnimationEvents`，保持零步重绘不重复发事件）；
+- **`QueryBoneSocketTransform`**：基于已发布实时姿态的世界空间命名骨骼挂点变换查询（输出 `SpineBoneSocketTransform{x, y, rotationRad, scaleX, scaleY, active}`，由 `DecomposeBoneSocketTransform` 统一处理坐标系翻转与非有限矩阵失败关闭）。

@@ -107,6 +107,10 @@
 
 **世界提交**　内核只能回退自己的步号。Runtime2D 应在 PostUpdate 全部成功后一次确认模拟、脚本字段、随机状态、结构、输入消费和事件。任一前置阶段失败，撤销本步候选，恢复脚本宿主和世界及派生状态，禁止重复投递已确认事件。尤其要验证可见性作业在 PostUpdate 报错时已写入的场景与相机状态。脚本回灌失败须隔离该世界并从有效快照或重载恢复。仅记录恢复错误或仅比较步号均不足以通过。
 
+**顿帧/时间缩放与 120 帧耗时分位数（Wave 11 `8b31a6f`）**　在 [kernel.hpp](../engine/kernel/core/kernel.hpp) / [kernel.cpp](../engine/kernel/core/kernel.cpp) 新增零堆分配的 `KernelTimeScaleController` 与 `FrameTimingRing`（`EngineApp` 同步暴露 `SetTimeScale`/`SetMaxHitstopSeconds`/`TriggerHitstop`/`ClearHitstop`/`TimeScaleController`/`FrameTiming`/`FrameTimingStats`/`ResetFrameTiming`）：
+- `KernelTimeScaleController` 在 `kTicksPerSecond` 整数域执行 `[0.0, 4.0]` 时间缩放与有界顿帧（`HitstopPolicy::ExtendMax`/`AccumulateClamped`/`Replace`，对 NaN/Inf/负值或越界输入失败关闭且不污染状态）；顿帧期间 `scaledDt` 与 `visualDt` 为 0 而 `uiUnscaledDt` 继续按未缩放帧长推进，到期当帧保持 `scaledDt = 0` 防止补帧突进；
+- `FrameTimingRing` 固定缓存最近 **120** 帧 `FrameTimingSample`（`simUs`/`renderUs`/`totalUs`/`fixedStepsExecuted`/`wasHitstop`），通过栈内就地排序以零堆分配精确计算 `FrameTimingSummary`（`p50Us`/`p95Us`/`p99Us`/`maxUs`/`meanUs`，支持 `FrameTimingMetric::Total`/`Sim`/`Render`）；回归见 [harden_kernel.cpp](../tests/harden_kernel/harden_kernel.cpp)（**11,806** 项检查在 MSVC 与 WASM 逐位一致）。
+
 ### 3.4 领域 04 工业化验收
 
 按以下次序实施，保留原 KERN、TICK、E05、REC-03 和 FIX-03 的输入与判据。每步留存修订、配置、输入、阶段日志、首个分歧、恢复后的下一次操作及独立复核。下列反例是验收要求，当前覆盖以[交付总表](engineering/PRODUCTION_READINESS.md)为准。

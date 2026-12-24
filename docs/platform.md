@@ -93,6 +93,7 @@
 
 **反例与验收。** 由各实现方扩展现有用例，独立复核同一版本的日志、计数、输入与画面。
 
+- **生命周期联动震动与显示指标事务队列（Wave 11 `b0cb641`）**：在 [haptics.hpp](../engine/platform/core/haptics.hpp) / [haptics.cpp](../engine/platform/core/haptics.cpp)、[display_metrics.hpp](../engine/platform/core/display_metrics.hpp) / [display_metrics.cpp](../engine/platform/core/display_metrics.cpp) 与 [host.hpp](../engine/platform/core/host.hpp) 新增零分配 `PalHapticsController`（4 槽手柄连接/断连代次、有界 `HapticsPulseRequest`、`HapticsMuteReason` 失焦/暂停/遮挡/后台自动静音停震与 `SyncHapticsWithLifecycle` 联动）及原子化 `DisplayMetricsTransaction`（`ValidateDisplayMetrics`/`StageDisplayMetrics`/`CommitDisplayMetrics`/`CommitNextDisplayMetrics`/`RollbackDisplayMetrics`，支持多屏 DPI 变化与移动安全区/旋转以单调 `metricsGeneration` 原子发布、回滚不推进代次）；在 [pal_harden_runner.cpp](../tests/harden_pal/pal_harden_runner.cpp) 与 [tests/harden_pal/verify.py](../tests/harden_pal/verify.py) 通过 **8,185** 项检查且 MSVC / WASM / ASan / UBSan 逐位一致。
 - [PAL 回归](../tests/harden_pal/pal_harden_runner.cpp) 覆盖 8 槽全满后第 9 次拒绝、取消与完成交错、回调内再读、换世界后同槽迟到、退出时仍在读。验证回调次数、字节归还、无残余借用，重新启动后同路径可读。
 - [Web 宿主测试](../tests/web_host/verify.py) 分别交错、重复投递 blur、隐藏、pagehide 和对应恢复事件，叠加设备丢失、旋转与手动暂停。最后一项解除前不推进，旧抬起不得触发点击，解除手动暂停后新点击只执行一次。桌面与移动浏览器使用同一正式包复核中文命中、可见首帧、脚本结果和退出后重开。
 - [Android 验证](../tests/android/verify.py) 分别重测后台、失焦、表面销毁与重建，保留触控、设备代次、实际交换及退出计数。GLES3 与 [Vulkan](../tests/vulkan_android/verify.py) 按实际真机运行分别判定。
