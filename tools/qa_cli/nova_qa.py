@@ -1,11 +1,12 @@
 """NovaEngine local end-to-end headless QA CLI (TASK-005-11 / QA-01..03).
 
 Subcommands (strictly parameterized subprocess calls, ZERO shell=True):
-  nova_qa.py build          --project <dir> --out <dir> [--targets wasm]
+  nova_qa.py preflight      --project <dir> [--tier 0..3] [--check-runner <bin>] [--effect-compiler <bin>] [--out <dir>]
+  nova_qa.py build          --project <dir> --out <dir> [--targets wasm] [--preflight]
   nova_qa.py compile-check  --project <dir> --runner <bin> [--script <file>]
-  nova_qa.py run            --project <dir> --runner <bin> [--wasm-runner <js>] [--repeats 2]
-  nova_qa.py replay         (--project <dir> --runner <bin> | --report <failure-report.json> --runner <bin>)
-  nova_qa.py session-qa02   --project <dir> --runner <bin> --out <dir> [--capture-provider headless|offscreen|gpu]
+  nova_qa.py run            --project <dir> --runner <bin> [--wasm-runner <js>] [--repeats 2] [--preflight]
+  nova_qa.py replay         (--project <dir> --runner <bin> | --report <failure-report.json> --runner <bin>) [--preflight]
+  nova_qa.py session-qa02   --project <dir> --runner <bin> --out <dir> [--capture-provider headless|offscreen|gpu] [--preflight]
   nova_qa.py export-failure --project <dir> --runner <bin> --scenario <name> --out <report.json>
   nova_qa.py capture-frame      --project <dir> --runner <bin> --capture-provider <headless|offscreen|gpu> [--out <dir>]
   nova_qa.py verify-gpu-capture (--report <gpu-report.json> | --runner <gpu-bin>) [--expected-source gpu_webgl2|gpu_gles3|gpu_vulkan] [--out <dir>]
@@ -24,7 +25,7 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
-from qa_core.pipeline import QaBuildError, run_headless_build
+from qa_core.pipeline import QaBuildError, run_headless_build, run_project_preflight
 from qa_core.session import (
     capture_rejection,
     export_failure_report,
@@ -50,9 +51,34 @@ def _add_capture_provider(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_preflight_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--preflight", action="store_true",
+        help="Run nova_build fast check + vfx-preflight on --project before runtime QA execution",
+    )
+    parser.add_argument(
+        "--vfx-tier", type=int, default=0, choices=(0, 1, 2, 3),
+        help="VFX preflight quality tier 0=high..3=minimal (used with --preflight)",
+    )
+    parser.add_argument(
+        "--effect-compiler", type=Path, default=None,
+        help="Optional local nova_vfx_cook_cli for preflight checks",
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="nova_qa", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p_pf = sub.add_parser(
+        "preflight",
+        help="Run nova_build fast check + vfx-preflight on an external project directory",
+    )
+    p_pf.add_argument("--project", type=Path, required=True)
+    p_pf.add_argument("--tier", type=int, default=0, choices=(0, 1, 2, 3), help="VFX quality tier 0=high..3=minimal")
+    p_pf.add_argument("--check-runner", type=Path, default=None, help="Optional local nova_check_script runner")
+    p_pf.add_argument("--effect-compiler", type=Path, default=None, help="Optional local nova_vfx_cook_cli")
+    p_pf.add_argument("--out", type=Path, default=None, help="Optional out-of-repo directory for preflight_report.json")
 
     p_build = sub.add_parser("build", help="Local QA-01 build (baker + project_builder + headless runner)")
     p_build.add_argument("--project", type=Path, required=True)
@@ -64,6 +90,7 @@ def main(argv: list[str] | None = None) -> int:
     p_build.add_argument("--cook-profile", help="Optional check against the cook profile inferred from target and backend")
     p_build.add_argument("--fail-cook", action="store_true", help="Negative test: inject asset cook pre-commit failure")
     p_build.add_argument("--fail-export-stage", default=None, help="Negative test: inject project_builder stage failure")
+    _add_preflight_options(p_build)
 
     p_cc = sub.add_parser("compile-check", help="Run LocalProbe static compile-check on project scripts/UI")
     p_cc.add_argument("--project", type=Path, required=True)
@@ -82,12 +109,14 @@ def main(argv: list[str] | None = None) -> int:
         p_rep.add_argument("--expected-hash", default=None)
         p_rep.add_argument("--out", type=Path, default=None)
         p_rep.add_argument("--verify-reproduction", action="store_true")
+        _add_preflight_options(p_rep)
 
     p_qa02 = sub.add_parser("session-qa02", help="Run QA-02 locale switch + hot-reload + restart + archival")
     p_qa02.add_argument("--project", type=Path, required=True)
     p_qa02.add_argument("--runner", type=Path, required=True)
     p_qa02.add_argument("--out", type=Path, required=True)
     _add_capture_provider(p_qa02)
+    _add_preflight_options(p_qa02)
 
     p_fail = sub.add_parser("export-failure", help="Run QA-03 structured failure injection & export failure-report.json")
     p_fail.add_argument("--project", type=Path, required=True)
@@ -120,6 +149,17 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        if args.command == "preflight":
+            rc, res = run_project_preflight(
+                project_dir=args.project,
+                tier=args.tier,
+                runner=args.check_runner,
+                effect_compiler=args.effect_compiler,
+                out_dir=args.out,
+            )
+            _emit(res, err=(rc != 0))
+            return rc
+
         if args.command == "build":
             targets = tuple(t.strip() for t in args.targets.split(",") if t.strip())
             if "native" in targets:
@@ -156,6 +196,9 @@ def main(argv: list[str] | None = None) -> int:
                 cook_profile=args.cook_profile,
                 fail_cook=args.fail_cook,
                 fail_export_stage=args.fail_export_stage,
+                run_preflight=args.preflight,
+                vfx_tier=args.vfx_tier,
+                effect_compiler=args.effect_compiler,
             )
             _emit(res)
             return 0
@@ -186,6 +229,30 @@ def main(argv: list[str] | None = None) -> int:
             if args.project is None:
                 _emit({"ok": False, "error": "either --project or --report is required"}, err=True)
                 return 2
+            preflight_report = None
+            if args.preflight:
+                if rejection := capture_rejection(args.capture_provider):
+                    _emit(rejection, err=True)
+                    return 2
+                pf_rc, preflight_report = run_project_preflight(
+                    project_dir=args.project,
+                    tier=args.vfx_tier,
+                    effect_compiler=args.effect_compiler,
+                    out_dir=args.out,
+                )
+                if pf_rc != 0:
+                    _emit(
+                        {
+                            "ok": False,
+                            "mode": args.command,
+                            "step": "00_preflight",
+                            "code": "project_preflight_failed",
+                            "message": "Project preflight (check + vfx-preflight) failed before runtime QA",
+                            "preflight": preflight_report,
+                        },
+                        err=True,
+                    )
+                    return pf_rc
             rc, res = run_deterministic_replay(
                 project_dir=args.project,
                 native_runner=args.runner,
@@ -195,16 +262,44 @@ def main(argv: list[str] | None = None) -> int:
                 expected_hash=args.expected_hash,
                 out_dir=args.out,
             )
+            if preflight_report is not None:
+                res["preflight"] = preflight_report
             _emit(res, err=(rc != 0))
             return rc
 
         if args.command == "session-qa02":
+            preflight_report = None
+            if args.preflight:
+                if rejection := capture_rejection(args.capture_provider):
+                    _emit(rejection, err=True)
+                    return 2
+                pf_rc, preflight_report = run_project_preflight(
+                    project_dir=args.project,
+                    tier=args.vfx_tier,
+                    effect_compiler=args.effect_compiler,
+                    out_dir=args.out,
+                )
+                if pf_rc != 0:
+                    _emit(
+                        {
+                            "ok": False,
+                            "mode": "session-qa02",
+                            "step": "00_preflight",
+                            "code": "project_preflight_failed",
+                            "message": "Project preflight (check + vfx-preflight) failed before QA-02 session",
+                            "preflight": preflight_report,
+                        },
+                        err=True,
+                    )
+                    return pf_rc
             rc, res = run_qa02_session(
                 project_dir=args.project,
                 runner_path=args.runner,
                 out_dir=args.out,
                 capture_provider=args.capture_provider,
             )
+            if preflight_report is not None:
+                res["preflight"] = preflight_report
             _emit(res, err=(rc != 0))
             return rc
 

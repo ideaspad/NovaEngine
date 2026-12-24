@@ -179,14 +179,17 @@ python -B tools/project_builder/nova_build.py validate --manifest ./dist/web-pla
 
 `validate` 检查清单和文件。对同一目标的两次独立构建，可用 `diff-build --base <旧清单> --new <新清单>` 比较。正式游戏验收另见 [GAME-01 与 GAME-02](../specs/006-m5/work.md)。
 
-**C25 开发者工作流与 SDK 打包入口（Wave 1 · `b70c059` / `bbf657b`）**：
-- **工程初始化、环境诊断与快速预检**（[nova_build.py](../tools/project_builder/nova_build.py)）：
+**C25 开发者工作流、统一 CLI、SDK 打包与 QA 预检入口（Wave 1 `b70c059`/`bbf657b` + Wave 2 `e64e338` + Wave 3 QA）**：
+- **统一 DX 工作流与快速预检**（[nova_build.py](../tools/project_builder/nova_build.py)）：
   - `init <out_dir> --name <game_id>`（[scaffold.py](../tools/project_builder/nova_builder/scaffold.py)）：在仓外目录生成自包含外部 2D 工程脚手架（遵守 [ADR-0022](adr/0022-showcase-regression.md) 与安全 `gameId` 规则）；
   - `doctor [--json]`（[doctor.py](../tools/project_builder/nova_builder/doctor.py)）：检测本机 Python、CMake、Ninja、Node、MSVC、Clang、Emscripten、Slang、DXC、Android SDK/NDK 与 Xcode 工具链状态，并分目标输出就绪摘要；
-  - `check`（[pipeline.py](../tools/project_builder/nova_builder/pipeline.py)）：导出前快速预检工程清单、资产路径安全、脚本语法/入口、语言表、VFX 与运行时/UI 配置 Schema；对应回归见 [test_dx_workflow.py](../tools/project_builder/test_dx_workflow.py)。
-- **正式 SDK 打包、SemVer 兼容策略与升级检查**（[sdk_pack.py](../tools/project_builder/nova_builder/sdk_pack.py) 与 [release_checklist.hpp](../engine/packaging/release_checklist.hpp)）：
-  - `sdk_pack.py` 提供 `pack`、`verify`、`upgrade-check` 子命令，分别用于仓外可复现 SDK 打包、`sdk_manifest.json` 完整性与校验和验证，以及将外部工程 `nova.project.json` 与目标 SDK 清单做升级兼容性比对；
-  - [release_checklist.hpp](../engine/packaging/release_checklist.hpp) / `release_checklist.cpp` 补充运行时 `SemVer` / `SemVerRange`、`SdkReleaseChannel`、`CompatibilityClassification`、`SdkCompatibilityPolicy`、`ConsumerSdkRequest` / `SdkCompatibilityResult` 与 `ExternalConsumerManifest` 校验契约；回归覆盖 [test_sdk_pack.py](../tools/project_builder/test_sdk_pack.py)、[test_packaging_runtime.cpp](../tests/export/test_packaging_runtime.cpp) 与 [purity_probe.cpp](../tests/export/purity_probe.cpp)。工具与运行时兼容校验通过不替代正式签名、工具链锁与人工发布审批。
+  - `check --project <dir> [--json]`（[pipeline.py](../tools/project_builder/nova_builder/pipeline.py)）：导出前快速预检工程清单、资产路径安全、脚本语法/入口、语言表、VFX 与运行时/UI 配置 Schema；
+  - `dev --project <dir> [--interval 0.5] [--once] [--json]`（Wave 2 `e64e338`，[dev_watch.py](../tools/project_builder/nova_builder/dev_watch.py)）：面向 `nova.project.json`、`scripts/`、`ui/`、`locales/`、`vfx/` 的增量轮询监视与结构化 NDJSON 事件流；
+  - `vfx-preflight --project <dir> [--effect <path>] [--tier 0..3] [--json]`（Wave 2 `e64e338`，[dev_watch.py](../tools/project_builder/nova_builder/dev_watch.py)）：Schema-1/Schema-2 VFX 验证与各质量档预算预检（本地缺 `nova_vfx_cook_cli` 时自动回退确定性纯 Python 分析器）；对应回归见 [test_dx_workflow.py](../tools/project_builder/test_dx_workflow.py)；
+  - **QA CLI 预检门禁**（[nova_qa.py](../tools/qa_cli/nova_qa.py) / [qa_core/pipeline.py](../tools/qa_cli/qa_core/pipeline.py)）：新增 `preflight` 子命令以及 `build`、`run`、`replay`、`session-qa02` 的可选 `--preflight` 开关，在运行期 QA 执行前统一调用 `nova_build check` 与 `vfx-preflight` 输出结构化预检报告并在失败时阻断发布/运行（[test_qa_cli.py](../tools/qa_cli/test_qa_cli.py)）。
+- **正式 SDK 打包、SemVer 兼容策略与升级检查**（`nova_build.py sdk pack|verify|upgrade-check`，[sdk_pack.py](../tools/project_builder/nova_builder/sdk_pack.py) 与 [release_checklist.hpp](../engine/packaging/release_checklist.hpp)）：
+  - `nova_build.py sdk` 统一收口 `pack`、`verify`、`upgrade-check` 子命令，分别用于仓外可复现 SDK 打包、`sdk_manifest.json` 完整性与校验和验证，以及将外部工程 `nova.project.json` 与目标 SDK 清单做升级兼容性比对；
+  - [release_checklist.hpp](../engine/packaging/release_checklist.hpp) / `release_checklist.cpp` 补充运行时 `SemVer` / `SemVerRange`、`SdkReleaseChannel`、`CompatibilityClassification`、`SdkCompatibilityPolicy`、`ConsumerSdkRequest` / `SdkCompatibilityResult` 与 `ExternalConsumerManifest` 校验契约；回归覆盖 [test_sdk_pack.py](../tools/project_builder/test_sdk_pack.py)、[test_packaging_runtime.cpp](../tests/export/test_packaging_runtime.cpp) 与 [purity_probe.cpp](../tests/export/purity_probe.cpp)。工具与运行时兼容校验通过不替代正式签名、工具链锁与人工发布审批（`product_release_gate` 仍为 `BLOCKED`）。
 
 子进程按参数列表调用，失败保留脱敏日志。增量缓存按本章实施决定逐节点验证。
 

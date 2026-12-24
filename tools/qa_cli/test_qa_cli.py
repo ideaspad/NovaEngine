@@ -20,7 +20,13 @@ if str(CLI_DIR) not in sys.path:
     sys.path.insert(0, str(CLI_DIR))
 
 from qa_core.pipeline import (
-    QaBuildError, _check_export_identity, _install_qa, _qa_output_identity, _resolve_export, run_headless_build,
+    QaBuildError,
+    _check_export_identity,
+    _install_qa,
+    _qa_output_identity,
+    _resolve_export,
+    run_headless_build,
+    run_project_preflight,
 )
 from nova_qa import main as qa_main
 from qa_core.runner import audit_link_map, audit_native_pe_imports, audit_wasm_imports, validate_png_bytes
@@ -1052,6 +1058,129 @@ class TestQaCli(unittest.TestCase):
         self.assertEqual(rc_bad, 2)
         self.assertEqual(bad["code"], "VersionMismatch")
         self.assertEqual(bad["error"], "scene_snapshot_correlation_mismatch")
+
+    def _scaffold_external_project(self, name: str = "qa_preflight_game") -> Path:
+        from nova_builder.scaffold import scaffold_project
+
+        project_dir = self.tmp / name
+        scaffold_project(project_dir, game_id=name, template="starter-2d")
+        return project_dir
+
+    def test_project_preflight_passes_on_valid_external_project_and_writes_report(self) -> None:
+        project_dir = self._scaffold_external_project("qa_preflight_ok")
+        out_dir = self.tmp / "preflight_out"
+
+        rc, report = run_project_preflight(project_dir=project_dir, tier=0, out_dir=out_dir)
+        self.assertEqual(rc, 0, report)
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["mode"], "preflight")
+        self.assertEqual(report["errorCount"], 0)
+        self.assertEqual(report["failedStages"], [])
+        self.assertTrue(report["checks"]["projectCheck"]["ok"])
+        self.assertTrue(report["checks"]["vfxPreflight"]["ok"])
+        self.assertGreaterEqual(report["checks"]["vfxPreflight"]["effectCount"], 1)
+        self.assertEqual(report["checks"]["vfxPreflight"]["failedCount"], 0)
+
+        report_file = out_dir / "preflight_report.json"
+        self.assertTrue(report_file.is_file())
+        loaded = json.loads(report_file.read_text(encoding="utf-8"))
+        self.assertEqual(loaded, report)
+
+        # CLI `nova_qa.py preflight` returns 0 and emits the structured report.
+        with mock.patch("nova_qa._emit") as emit:
+            cli_rc = qa_main(["preflight", "--project", str(project_dir), "--tier", "1"])
+        self.assertEqual(cli_rc, 0)
+        emitted = emit.call_args.args[0]
+        self.assertTrue(emitted["ok"])
+        self.assertEqual(emitted["tier"], 1)
+
+    def test_project_preflight_reports_manifest_locale_and_schema2_vfx_failures(self) -> None:
+        project_dir = self._scaffold_external_project("qa_preflight_fail")
+        # Break Schema-2 VFX asset and locale CSV in the external temp project.
+        vfx_path = project_dir / "vfx" / "spark_burst.effect.json"
+        vfx_path.write_text(
+            json.dumps({"schemaVersion": 2, "assetGuid": "bad_guid", "emitters": []}),
+            encoding="utf-8",
+        )
+        en_locale = project_dir / "locales" / "en-US.csv"
+        en_locale.write_text("key,text\nui.title,\"unterminated\n", encoding="utf-8")
+
+        rc, report = run_project_preflight(project_dir=project_dir, tier=0)
+        self.assertEqual(rc, 1, report)
+        self.assertFalse(report["ok"])
+        self.assertGreater(report["errorCount"], 0)
+        self.assertIn("vfx-preflight", report["failedStages"])
+        self.assertFalse(report["checks"]["vfxPreflight"]["ok"])
+        self.assertGreaterEqual(report["checks"]["vfxPreflight"]["failedCount"], 1)
+        vfx_codes = {d.get("code") for d in report["checks"]["vfxPreflight"]["diagnostics"]}
+        self.assertIn("invalid_schema_version", vfx_codes)
+        self.assertIn("invalid_guid", vfx_codes)
+        self.assertTrue(any(d.get("source") == "vfx-preflight" for d in report["diagnostics"]))
+
+        # CLI `run --preflight` blocks before invoking the runtime QA runner.
+        with mock.patch("nova_qa._emit") as emit, \
+                mock.patch("qa_core.session.invoke_qa_runner") as runner:
+            cli_rc = qa_main([
+                "run",
+                "--project", str(project_dir),
+                "--runner", str(self.tmp / "unused_runner.js"),
+                "--preflight",
+            ])
+        runner.assert_not_called()
+        self.assertEqual(cli_rc, 1)
+        payload = emit.call_args.args[0]
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["code"], "project_preflight_failed")
+        self.assertFalse(payload["preflight"]["ok"])
+
+    def test_project_preflight_rejects_in_repo_output_and_blocks_failed_build(self) -> None:
+        project_dir = self._scaffold_external_project("qa_preflight_build_fail")
+        with self.assertRaises(QaBuildError) as ctx:
+            run_project_preflight(
+                project_dir=project_dir,
+                out_dir=REPO_ROOT / "should_never_be_created_preflight",
+            )
+        self.assertEqual(ctx.exception.code, "in_repo_output")
+
+        # Corrupt the Schema-2 VFX file and verify `build --preflight` fails before cooking/publishing.
+        (project_dir / "vfx" / "spark_burst.effect.json").write_text(
+            json.dumps({"schema": 2, "assetGuid": "0000000000000000", "emitters": []}),
+            encoding="utf-8",
+        )
+        out_dir = self.tmp / "blocked_build_out"
+        with mock.patch("nova_qa._emit") as emit:
+            cli_rc = qa_main([
+                "build",
+                "--project", str(project_dir),
+                "--out", str(out_dir),
+                "--preflight",
+            ])
+        self.assertEqual(cli_rc, 2)
+        payload = emit.call_args.args[0]
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["step"], "00_preflight")
+        self.assertEqual(payload["code"], "project_preflight_failed")
+        self.assertFalse(out_dir.exists(), "failed preflight must not publish out_dir")
+
+    def test_cli_run_with_preflight_attaches_report_on_pass(self) -> None:
+        project_dir = self._scaffold_external_project("qa_preflight_attach")
+        out_dir = self.tmp / "run_with_preflight_out"
+        fake_replay_result = (0, {"ok": True, "mode": "replay", "leaks": 0})
+        with mock.patch("nova_qa._emit") as emit, \
+                mock.patch("nova_qa.run_deterministic_replay", return_value=fake_replay_result) as replay:
+            cli_rc = qa_main([
+                "run",
+                "--project", str(project_dir),
+                "--runner", str(self.tmp / "dummy.js"),
+                "--out", str(out_dir),
+                "--preflight",
+            ])
+        self.assertEqual(cli_rc, 0)
+        replay.assert_called_once()
+        payload = emit.call_args.args[0]
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["preflight"]["ok"])
+        self.assertTrue((out_dir / "preflight_report.json").is_file())
 
 
 if __name__ == "__main__":

@@ -191,6 +191,264 @@ def _install_qa(staging: Path, out: Path, original: os.stat_result | None) -> No
         shutil.rmtree(backup, ignore_errors=True)
 
 
+def _parse_builder_json(stdout: str, stderr: str) -> dict[str, Any] | None:
+    for text in (stdout, stderr):
+        raw = text.strip()
+        if not raw:
+            continue
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+    return None
+
+
+def _collect_check_diagnostics(
+    check_payload: dict[str, Any] | None,
+    rc: int,
+    stdout: str,
+    stderr: str,
+) -> list[dict[str, Any]]:
+    diagnostics: list[dict[str, Any]] = []
+    if isinstance(check_payload, dict):
+        raw_diags = check_payload.get("diagnostics")
+        if isinstance(raw_diags, list):
+            for item in raw_diags:
+                if isinstance(item, dict):
+                    diagnostics.append({"source": "check", **item})
+        elif check_payload.get("ok") is False:
+            diagnostics.append({
+                "source": "check",
+                "severity": "error",
+                "category": check_payload.get("stage", "check"),
+                "code": check_payload.get("code", "check_failed"),
+                "message": check_payload.get("message", "nova_build check failed"),
+            })
+    elif rc != 0:
+        diagnostics.append({
+            "source": "check",
+            "severity": "error",
+            "category": "check",
+            "code": "check_unparseable_output",
+            "message": (stderr.strip() or stdout.strip() or f"nova_build check exited with {rc}")[-1000:],
+        })
+    return diagnostics
+
+
+def _collect_vfx_diagnostics(
+    vfx_payload: dict[str, Any] | None,
+    rc: int,
+    stdout: str,
+    stderr: str,
+) -> list[dict[str, Any]]:
+    diagnostics: list[dict[str, Any]] = []
+    if isinstance(vfx_payload, dict):
+        effects = vfx_payload.get("effects")
+        if isinstance(effects, list):
+            for eff in effects:
+                if not isinstance(eff, dict):
+                    continue
+                eff_path = eff.get("path")
+                for sev, field in (("error", "errors"), ("warning", "warnings")):
+                    entries = eff.get(field)
+                    if not isinstance(entries, list):
+                        continue
+                    for item in entries:
+                        if isinstance(item, dict):
+                            diagnostics.append({
+                                "source": "vfx-preflight",
+                                "severity": sev,
+                                "category": "vfx",
+                                "file": eff_path,
+                                **item,
+                            })
+                        elif isinstance(item, str):
+                            diagnostics.append({
+                                "source": "vfx-preflight",
+                                "severity": sev,
+                                "category": "vfx",
+                                "file": eff_path,
+                                "code": "vfx_preflight_issue",
+                                "message": item,
+                            })
+        if vfx_payload.get("ok") is False and not any(d.get("severity") == "error" for d in diagnostics):
+            diagnostics.append({
+                "source": "vfx-preflight",
+                "severity": "error",
+                "category": vfx_payload.get("stage", "vfx"),
+                "code": vfx_payload.get("code", "vfx_preflight_failed"),
+                "message": vfx_payload.get("message", "nova_build vfx-preflight failed"),
+            })
+    elif rc != 0:
+        diagnostics.append({
+            "source": "vfx-preflight",
+            "severity": "error",
+            "category": "vfx",
+            "code": "vfx_preflight_unparseable_output",
+            "message": (stderr.strip() or stdout.strip() or f"nova_build vfx-preflight exited with {rc}")[-1000:],
+        })
+    return diagnostics
+
+
+def run_project_preflight(
+    *,
+    project_dir: Path,
+    tier: int = 0,
+    runner: Path | None = None,
+    effect_compiler: Path | None = None,
+    out_dir: Path | None = None,
+    timeout: int = 120,
+) -> tuple[int, dict[str, Any]]:
+    """Invoke nova_builder's fast `check` and `vfx-preflight` on an external project directory.
+
+    Surfaces structured pass/fail diagnostics for manifest, asset paths, scripts, locales, and
+    Schema-2 VFX before runtime QA execution. All subprocess invocations are strictly parameterized.
+    """
+    if tier not in (0, 1, 2, 3):
+        raise QaBuildError(
+            "00_preflight",
+            "invalid_vfx_tier",
+            f"VFX preflight tier must be 0..3, got {tier!r}",
+            {"tier": tier},
+        )
+    project = project_dir.resolve()
+    if not project.is_dir():
+        raise QaBuildError(
+            "00_preflight",
+            "missing_project_dir",
+            f"Project directory does not exist: {project}",
+            {"project": str(project)},
+        )
+
+    out_path: Path | None = None
+    if out_dir is not None:
+        requested = Path(os.path.abspath(out_dir))
+        out_path = requested.parent.resolve() / requested.name
+        if _qa_paths_overlap(out_path, REPO_ROOT):
+            raise QaBuildError("00_preflight", "in_repo_output", "output directory must be outside repository")
+
+    check_argv = [
+        sys.executable, "-B", str(BUILDER_CLI), "check",
+        "--project", str(project),
+        "--json",
+    ]
+    if runner is not None:
+        check_argv.extend(["--runner", str(runner)])
+    if effect_compiler is not None:
+        check_argv.extend(["--effect-compiler", str(effect_compiler)])
+
+    vfx_argv = [
+        sys.executable, "-B", str(BUILDER_CLI), "vfx-preflight",
+        "--project", str(project),
+        "--tier", str(tier),
+        "--json",
+    ]
+    if effect_compiler is not None:
+        vfx_argv.extend(["--effect-compiler", str(effect_compiler)])
+
+    with tempfile.TemporaryDirectory(prefix="nova_qa_preflight_") as tmp_str:
+        env = build_toolchain_env(Path(tmp_str).resolve())
+        check_rc, check_out, check_err = run_argv(check_argv, cwd=REPO_ROOT, env=env, timeout=timeout)
+        vfx_rc, vfx_out, vfx_err = run_argv(vfx_argv, cwd=REPO_ROOT, env=env, timeout=timeout)
+
+    check_payload = _parse_builder_json(check_out, check_err)
+    vfx_payload = _parse_builder_json(vfx_out, vfx_err)
+
+    check_ok = check_rc == 0 and isinstance(check_payload, dict) and check_payload.get("ok") is True
+    vfx_ok = vfx_rc == 0 and isinstance(vfx_payload, dict) and vfx_payload.get("ok") is True
+
+    check_diags = _collect_check_diagnostics(check_payload, check_rc, check_out, check_err)
+    vfx_diags = _collect_vfx_diagnostics(vfx_payload, vfx_rc, vfx_out, vfx_err)
+
+    check_errors = (
+        int(check_payload.get("errorCount", 0))
+        if isinstance(check_payload, dict) and isinstance(check_payload.get("errorCount"), int)
+        else sum(1 for d in check_diags if d.get("severity") == "error")
+    )
+    if not check_ok and check_errors == 0:
+        check_errors = 1
+    check_warnings = (
+        int(check_payload.get("warningCount", 0))
+        if isinstance(check_payload, dict) and isinstance(check_payload.get("warningCount"), int)
+        else sum(1 for d in check_diags if d.get("severity") == "warning")
+    )
+
+    vfx_errors = (
+        int(vfx_payload.get("errorCount", 0))
+        if isinstance(vfx_payload, dict) and isinstance(vfx_payload.get("errorCount"), int)
+        else sum(1 for d in vfx_diags if d.get("severity") == "error")
+    )
+    if not vfx_ok and vfx_errors == 0:
+        vfx_errors = 1
+    vfx_warnings = (
+        int(vfx_payload.get("warningCount", 0))
+        if isinstance(vfx_payload, dict) and isinstance(vfx_payload.get("warningCount"), int)
+        else sum(1 for d in vfx_diags if d.get("severity") == "warning")
+    )
+
+    failed_stages: list[str] = []
+    if not check_ok:
+        failed_stages.append("check")
+    if not vfx_ok:
+        failed_stages.append("vfx-preflight")
+
+    overall_ok = check_ok and vfx_ok
+    report: dict[str, Any] = {
+        "ok": overall_ok,
+        "mode": "preflight",
+        "step": "00_preflight",
+        "project": str(project),
+        "tier": tier,
+        "errorCount": check_errors + vfx_errors,
+        "warningCount": check_warnings + vfx_warnings,
+        "failedStages": failed_stages,
+        "checks": {
+            "projectCheck": {
+                "ok": check_ok,
+                "exitCode": check_rc,
+                "errorCount": check_errors,
+                "warningCount": check_warnings,
+                "checks": check_payload.get("checks", {}) if isinstance(check_payload, dict) else {},
+                "diagnostics": check_diags,
+            },
+            "vfxPreflight": {
+                "ok": vfx_ok,
+                "exitCode": vfx_rc,
+                "analyzer": vfx_payload.get("analyzer") if isinstance(vfx_payload, dict) else None,
+                "tier": vfx_payload.get("tier", tier) if isinstance(vfx_payload, dict) else tier,
+                "tierName": vfx_payload.get("tierName") if isinstance(vfx_payload, dict) else None,
+                "effectCount": vfx_payload.get("effectCount", 0) if isinstance(vfx_payload, dict) else 0,
+                "passedCount": vfx_payload.get("passedCount", 0) if isinstance(vfx_payload, dict) else 0,
+                "failedCount": vfx_payload.get("failedCount", 0) if isinstance(vfx_payload, dict) else 0,
+                "errorCount": vfx_errors,
+                "warningCount": vfx_warnings,
+                "totals": vfx_payload.get("totals", {}) if isinstance(vfx_payload, dict) else {},
+                "effects": vfx_payload.get("effects", []) if isinstance(vfx_payload, dict) else [],
+                "diagnostics": vfx_diags,
+            },
+        },
+        "diagnostics": [*check_diags, *vfx_diags],
+    }
+
+    if out_path is not None:
+        out_path.mkdir(parents=True, exist_ok=True)
+        report_file = out_path / "preflight_report.json"
+        report["reportPath"] = str(report_file)
+        report_file.write_text(
+            json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+
+    if overall_ok:
+        return 0, report
+    if check_rc == 2 or vfx_rc == 2 or check_payload is None or vfx_payload is None:
+        return 2, report
+    return 1, report
+
+
 def run_headless_build(
     *,
     project_dir: Path,
@@ -202,6 +460,9 @@ def run_headless_build(
     cook_profile: str | None = None,
     fail_cook: bool = False,
     fail_export_stage: str | None = None,
+    run_preflight: bool = False,
+    vfx_tier: int = 0,
+    effect_compiler: Path | None = None,
 ) -> dict[str, Any]:
     """Run clean local QA-01 build pipeline with a private candidate and rollback on install failure.
 
@@ -266,6 +527,25 @@ def run_headless_build(
         logs_dir.mkdir(parents=True)
         env = build_toolchain_env(staging / "tmp")
         (staging / "tmp").mkdir(exist_ok=True)
+        preflight_report: dict[str, Any] | None = None
+        if run_preflight:
+            pf_rc, preflight_report = run_project_preflight(
+                project_dir=project,
+                tier=vfx_tier,
+                effect_compiler=effect_compiler,
+            )
+            (logs_dir / "00_project_preflight.log").write_text(
+                json.dumps(preflight_report, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            if pf_rc != 0 or not preflight_report.get("ok"):
+                raise QaBuildError(
+                    "00_preflight",
+                    "project_preflight_failed",
+                    "Project preflight (nova_build check + vfx-preflight) failed",
+                    preflight_report,
+                )
         # Step 1: Cook assets via tools/asset_baker/baker.py.
         assets_src = project / "assets_src"
         if not assets_src.is_dir():
@@ -439,6 +719,8 @@ def run_headless_build(
             "runners": runner_results,
             "publishedDir": str(out),
         }
+        if preflight_report is not None:
+            summary["preflightReport"] = preflight_report
         (staging / "qa-build-manifest.json").write_text(
             json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n"
         )
