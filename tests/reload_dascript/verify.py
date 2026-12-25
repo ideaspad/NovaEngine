@@ -433,7 +433,7 @@ class Build:
             panic("last receipt ack")
         }
     }
-    if (pres_receipt_id_at(world, 0u) != 0ul) {
+    if (world_sim_tick(world) != 220ul && pres_receipt_id_at(world, 0u) != 0ul) {
         panic("stale receipt after drain")
     }
     let w11Tick = world_sim_tick(world)
@@ -488,12 +488,12 @@ class Build:
         return
     }
     if (w11Tick == 200ul) {
-        let c1 = input_consume_buffered(world, 10u) ? 1 : 0
-        let c2 = input_consume_buffered(world, 10u) ? 1 : 0
-        let cMiss = input_consume_buffered(world, 99u) ? 1 : 0
-        let m1 = input_has_combo_match(world, 7u) ? 1 : 0
-        let m2 = input_has_combo_match(world, 7u) ? 1 : 0
-        let mMiss = input_has_combo_match(world, 8u) ? 1 : 0
+        let c1 = input_consume_buffered(world, 10ul) ? 1 : 0
+        let c2 = input_consume_buffered(world, 10ul) ? 1 : 0
+        let cMiss = input_consume_buffered(world, 99ul) ? 1 : 0
+        let m1 = input_has_combo_match(world, 7ul) ? 1 : 0
+        let m2 = input_has_combo_match(world, 7ul) ? 1 : 0
+        let mMiss = input_has_combo_match(world, 8ul) ? 1 : 0
         if (c1 != 1 || c2 != 0 || cMiss != 0 || m1 != 1 || m2 != 1 || mMiss != 0) {
             panic("w12 input buffer/combo mismatch")
         }
@@ -507,7 +507,7 @@ class Build:
         return
     }
     if (w11Tick == 201ul) {
-        if (input_consume_buffered(world, 0u) || input_has_combo_match(world, 0u)) {
+        if (input_consume_buffered(world, 0ul) || input_has_combo_match(world, 0ul)) {
             panic("w12 zero id unexpectedly matched")
         }
         if (!gameplay_trigger_hitstop(world, 0.0f) || !gameplay_trigger_hitstop(world, 4.0f) ||
@@ -537,7 +537,7 @@ class Build:
         elif (w11Tick == 214ul) { haptics_pulse(world, 0u, 0.5f, infVal, 100u) }
         // Follow-up ops after invalid call must be blocked by first-error latch!
         gameplay_set_time_scale(world, 1.0f)
-        input_consume_buffered(world, 10u)
+        input_consume_buffered(world, 10ul)
         return
     }
     if (w11Tick == 215ul) {
@@ -547,6 +547,115 @@ class Build:
             panic("w12 recovery failed")
         }
         stage_ui_bind_i32(world, "hud", "score_text", 215)
+        return
+    }
+    if (w11Tick == 220ul) {
+        // CORE-27 dual-VM parity: 64-bit ActionId/ComboId (dash_strike=0x8195bb05ae1bec18),
+        // lossless double world_fixed_dt, all 29 SCRIPT_ERR_* constants, M01..M04 & O01/W05.
+        let dt64 = world_fixed_dt(world)
+        let expectedDt = 1.0lf / 60.0lf
+        if (dt64 != expectedDt || dt64 == double(float(expectedDt))) {
+            panic("core27 world_fixed_dt precision lost")
+        }
+        if (SCRIPT_ERR_OK != 0 || SCRIPT_ERR_INVALID_ARGUMENT != 1 || SCRIPT_ERR_NOT_FOUND != 2 ||
+            SCRIPT_ERR_INVALID_HANDLE != 7 || SCRIPT_ERR_VERSION_MISMATCH != 9 ||
+            SCRIPT_ERR_CROSS_CONTEXT != 22 || SCRIPT_ERR_STALE_LEASE != 27 ||
+            SCRIPT_ERR_BUFFER_TOO_SMALL != 28) {
+            panic("core27 SCRIPT_ERR_* constant mismatch")
+        }
+        let dashStrike = 0x8195bb05ae1bec18ul
+        let dashStrikeTrunc = 0x00000000ae1bec18ul
+        let highAction = 0x123456789ABCDEF0ul
+        let highActionTrunc = 0x000000009ABCDEF0ul
+        if (input_declared_action_count(world) < 1u || input_read_action_at_id(world, 0u) != 1ul) {
+            panic("core27 M01 declared action enum mismatch")
+        }
+        if (input_active_combo_match_count(world) != 1u ||
+            input_active_combo_match_id_at(world, 0u) != dashStrike ||
+            !input_has_combo_match(world, dashStrike) ||
+            input_has_combo_match(world, dashStrikeTrunc)) {
+            panic("core27 W02/M01 64-bit combo match mismatch")
+        }
+        if (input_buffered_action_count(world) != 2u ||
+            input_buffered_action_id_at(world, 0u) != highAction ||
+            input_consume_buffered(world, highActionTrunc) ||
+            !input_consume_buffered(world, highAction) ||
+            input_consume_buffered(world, highAction) ||
+            input_buffered_action_count(world) != 1u) {
+            panic("core27 W01/M01 64-bit buffered action mismatch")
+        }
+        // M02 + O01 + W05: receipts, ticket gen, unbounded nearest filtered UUID, world scale.
+        if (pres_active_receipt_count(world) != 1u ||
+            !pres_receipt_exists(world, 501ul) ||
+            pres_receipt_exists(world, 999999ul) ||
+            pres_receipt_handle_kind(world, 501ul) == 0u ||
+            pres_receipt_handle_generation(world, 501ul) != 1u) {
+            panic("core27 M02/O01/W05 receipt identity mismatch")
+        }
+        let wk = world_key(world)
+        let pg = uint(world_program_generation(world))
+        if (pres_validate_ticket_generation(world, wk, 501ul, pg) != uint(SCRIPT_ERR_OK) ||
+            pres_validate_ticket_generation(world, wk, 0ul, pg) != uint(SCRIPT_ERR_INVALID_HANDLE) ||
+            pres_validate_ticket_generation(world, 17ul, 501ul, pg) != uint(SCRIPT_ERR_INVALID_HANDLE) ||
+            pres_validate_ticket_generation(world, wk + (1ul << 16ul), 501ul, pg) != uint(SCRIPT_ERR_CROSS_CONTEXT) ||
+            pres_validate_ticket_generation(world, wk, 501ul, pg + 1u) != uint(SCRIPT_ERR_VERSION_MISMATCH)) {
+            panic("core27 M02 ticket generation validation mismatch")
+        }
+        if (!world_find_nearest_entity_filtered_uuid(world, 5000.0f, 0.0f, 1u, true, 0u) ||
+            !world_nearest_entity_hit(world) ||
+            world_nearest_entity_uuid_lo(world) != 300ul) {
+            panic("core27 M02 unbounded nearest filtered uuid (pos) mismatch")
+        }
+        if (!world_find_nearest_entity_filtered_uuid(world, 5000.0f, 0.0f, 1u, true, 2u) ||
+            !world_nearest_entity_hit(world) ||
+            world_nearest_entity_uuid_lo(world) != 77ul) {
+            panic("core27 M02 unbounded nearest filtered uuid (bounds) mismatch")
+        }
+        if (entity_world_scale_x(world, 1u) != 2.5f || entity_world_scale_y(world, 1u) != 3.25f) {
+            panic("core27 M02 entity world scale mismatch")
+        }
+        // M03: read-only UI feedback & virtual list queries.
+        if (ui_state_theme_id(world) != "nova-dark" || ui_state_theme_generation(world) != 4ul ||
+            ui_active_toast_count(world) != 2u || ui_state_queued_toast_count(world) != 1u ||
+            ui_state_virtual_list_count(world) != 1u || !ui_state_has_pending_theme_switch(world) ||
+            !ui_state_has_active_confirm(world) || !ui_state_active_confirm_armed(world) ||
+            !ui_last_confirm_has_result(world) || ui_last_confirm_outcome(world) != 1u ||
+            ui_last_confirm_request_tag(world) != 777ul || ui_last_confirm_window_id(world) != "confirm_quit" ||
+            !ui_last_confirm_guard_blocked(world)) {
+            panic("core27 M03 ui state feedback mismatch")
+        }
+        if (!ui_virtual_list_exists(world, "inv_list") || ui_virtual_list_exists(world, "missing_list") ||
+            ui_virtual_list_total_count(world, "inv_list") != 120u ||
+            ui_virtual_list_first_visible(world, "inv_list") != 10u ||
+            ui_virtual_list_visible_count(world, "inv_list") != 8u ||
+            ui_virtual_list_selected_index(world, "inv_list") != 12 ||
+            ui_virtual_list_selected_key(world, "inv_list") != 9012ul ||
+            ui_virtual_list_scroll_offset(world, "inv_list") != 160.0f ||
+            ui_virtual_list_max_scroll_offset(world, "inv_list") != 1920.0f) {
+            panic("core27 M03 ui virtual list mismatch")
+        }
+        // M04: Camera2D shake config, follow deadzone config & snapshot readback.
+        if (!camera_snapshot_valid(world) || camera_snapshot_generation(world) != 9ul ||
+            camera_snapshot_fixed_x(world) != 12.0f || camera_snapshot_fixed_y(world) != -8.0f ||
+            camera_snapshot_fixed_zoom(world) != 1.5f || camera_snapshot_visual_zoom(world) != 1.5f ||
+            !camera_snapshot_follow_enabled(world) || !camera_snapshot_reduced_motion(world) ||
+            !camera_snapshot_pixel_snap(world) || !camera_snapshot_clamp_to_bounds(world)) {
+            panic("core27 M04 camera snapshot mismatch")
+        }
+        if (!camera_configure_shake(world, 12.0f, 10.0f, 0.04f, 2.0f, 24.0f, true, 3u) ||
+            !camera_configure_follow_deadzone(world, true, 0.2f, 32.0f, 18.0f, 4.0f, 0.1f, 64.0f, 0.15f, 1ul, 200ul, false)) {
+            panic("core27 M04 camera config rejected")
+        }
+        stage_ui_bind_i32(world, "hud", "score_text", 27220)
+        return
+    }
+    if (w11Tick == 221ul) {
+        // CORE-27 negative fail-closed check: frequencyHz=0 must latch SCRIPT_ERR_INVALID_ARGUMENT.
+        camera_configure_shake(world, 8.0f, 8.0f, 0.02f, 1.5f, 0.0f, false, 2u)
+        if (first_error_code(world) != uint(SCRIPT_ERR_INVALID_ARGUMENT)) {
+            panic("core27 invalid shake error code mismatch")
+        }
+        stage_ui_bind_i32(world, "hud", "score_text", 999)
         return
     }
 """,

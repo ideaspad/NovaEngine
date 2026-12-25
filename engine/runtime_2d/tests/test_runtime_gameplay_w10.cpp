@@ -1970,6 +1970,194 @@ bool RunCore07TimeControlRegressionTests(HeapAllocator& heap) noexcept {
     return true;
 }
 
+bool RunCore27RuntimeScriptWorldTests(HeapAllocator& heap) noexcept {
+    using namespace nova::input;
+    rhi::DeviceDesc desc{};
+    desc.backend = rhi::BackendType::Null;
+    desc.uploadRingBytes = 4u * 1024u * 1024u;
+    auto devRes = rhi::NullDevice::Create(heap.Context(), desc);
+    CHECK(devRes.IsOk());
+    auto& dev = *devRes.Value();
+
+    constexpr ActionId kHighActA = UINT64_C(0xCAFEBABE00000001);
+    constexpr ActionId kHighActB = UINT64_C(0xCAFEBABE00000002);
+    constexpr ComboId kDashStrike64 = UINT64_C(0x8195bb05ae1bec18);
+    constexpr uint32_t kKeyJ = 74u;
+    constexpr uint32_t kKeyK = 75u;
+
+    struct Core27ScriptHost final : IScriptHost2D {
+        bool checkDtOk = false;
+        bool checkBufferedOk = false;
+        bool checkComboOk = false;
+        bool checkSpineOk = false;
+        bool failAfterSpineStage = false;
+        uint32_t stepCalls = 0u;
+
+        bool SupportsWorldContext() const noexcept override { return true; }
+        Result<void> LoadSource(StringView, StringView) noexcept override { return Result<void>::Success(); }
+        Result<void> TryReload(StringView, StringView) noexcept override { return Result<void>::Success(); }
+        Result<void> ResetWorld(IScriptWorldContext&) noexcept override { return Result<void>::Success(); }
+        Result<void> StepWorld(IScriptWorldContext& world) noexcept override {
+            ++stepCalls;
+            const ScriptStepInfo info = world.StepInfo();
+            checkDtOk = (info.fixedDt == (1.0 / 60.0)) &&
+                        (info.fixedDt != static_cast<double>(static_cast<float>(1.0 / 60.0)));
+
+            if (stepCalls == 1u) {
+                // Verify 64-bit buffered action IDs (> UINT32_MAX) are NOT dropped.
+                const uint32_t bufCount = world.BufferedActionCount();
+                bool foundHighA = false;
+                for (uint32_t i = 0u; i < bufCount; ++i) {
+                    if (world.BufferedActionIdAt(i) == kHighActA) {
+                        foundHighA = true;
+                    }
+                }
+                const bool truncMiss = !world.ConsumeBufferedAction(kHighActA & UINT64_C(0xFFFFFFFF));
+                const bool hit1 = world.ConsumeBufferedAction(kHighActA);
+                const bool hit2 = !world.ConsumeBufferedAction(kHighActA);
+                checkBufferedOk = foundHighA && truncMiss && hit1 && hit2;
+            } else if (stepCalls == 3u) {
+                // Step 2 committed the 2nd key of dash_strike (0x8195bb05ae1bec18); verify Step 3 reads
+                // the lossless 64-bit combo match without <= UINT32_MAX dropping!
+                const uint32_t cCount = world.ActiveComboMatchCount();
+                const uint64_t c0 = cCount > 0u ? world.ActiveComboMatchIdAt(0u) : 0u;
+                checkComboOk = (cCount == 1u) && (c0 == kDashStrike64) && world.HasComboMatch(kDashStrike64) &&
+                               !world.HasComboMatch(kDashStrike64 & UINT64_C(0xFFFFFFFF));
+
+                // Verify real RuntimeScriptWorld SpineProvider staging, negative rejection & event readback.
+                ScriptSpineMixRuleCmd badMix{ScriptEntityUuid{1u, 10u}, 0u, 1u, 0u, 0.2f};
+                ScriptSpineMixRuleCmd goodMix{ScriptEntityUuid{1u, 10u}, 0u, 1u, 2u, 0.2f};
+                ScriptSpineEventVfxRuleCmd goodEvt{ScriptEntityUuid{1u, 10u}, 0u, 9u, 0xE001u, 0u, 2u, 0xFFFFFFFFu, 1.0f};
+                if (failAfterSpineStage) {
+                    const Result<void> okMix = world.StageSpineMixRule(goodMix);
+                    const Result<void> okEvt = world.StageSpineEventVfxRule(goodEvt);
+                    const Result<void> badRes = world.StageSpineMixRule(badMix);
+                    checkSpineOk = okMix.IsOk() && okEvt.IsOk() && badRes.IsErr() &&
+                                   badRes.Code() == ErrorCode::InvalidArgument;
+                    return badRes;
+                }
+                const Result<void> okMix = world.StageSpineMixRule(goodMix);
+                const Result<void> okEvt = world.StageSpineEventVfxRule(goodEvt);
+                ScriptSpineAnimEventSummary evOut{};
+                const bool emptyEv = (world.SpineAnimationEventCount() == 0u) &&
+                                     !world.ReadSpineAnimationEventAt(0u, evOut);
+                checkSpineOk = okMix.IsOk() && okEvt.IsOk() && emptyEv;
+            }
+            return Result<void>::Success();
+        }
+        Result<void> Step(const ScriptTickInput&, ScriptTickOutput&) noexcept override { return Result<void>::Success(); }
+        Result<void> Reset() noexcept override { return Result<void>::Success(); }
+        Result<void> ExportState(Span<ScriptFieldKV>, uint32_t& outCount) const noexcept override {
+            outCount = 0u;
+            return Result<void>::Success();
+        }
+        Result<void> ImportState(Span<const ScriptFieldKV>) noexcept override { return Result<void>::Success(); }
+        uint32_t CurrentVersion() const noexcept override { return 1u; }
+        uint32_t BindingFailureCount() const noexcept override { return 0u; }
+        StringView LastDiagnostic() const noexcept override { return StringView("ok"); }
+    };
+
+    {
+        Core27ScriptHost host{};
+        Runtime2DApp app;
+        ProjectConfig cfg{};
+        cfg.allocator = heap.Context();
+        cfg.device = &dev;
+        cfg.scriptHost = &host;
+        cfg.gameId = StringView("core27_runtime_script_world_test");
+        cfg.buildId = StringView("core27-rsw-1");
+        cfg.sessionId = 27001u;
+        cfg.initialSceneName = StringView("stage_01");
+        cfg.initialLocale = StringView("en-US");
+        cfg.width = 640u;
+        cfg.height = 384u;
+        cfg.fixedDeltaSeconds = 1.0 / 60.0;
+        cfg.enableUi = false;
+        cfg.headless = false;
+        cfg.workerThreadCount = 0u;
+        cfg.simulationMode = SimulationMode::ScriptDriven;
+        cfg.simulationModeExplicit = true;
+        cfg.driverPolicy = DriverSelectionPolicy::ExplicitRequired;
+        cfg.inputMappingPolicy = RuntimeInputMappingPolicy::ExplicitRequired;
+
+        ActionDef actions[2]{};
+        actions[0].actionId = kHighActA;
+        actions[0].type = ActionValueType::Button;
+        actions[0].aggregate = AggregateMode::MaxMagnitude;
+        actions[0].bufferTicks = 4u;
+        actions[1].actionId = kHighActB;
+        actions[1].type = ActionValueType::Button;
+        actions[1].aggregate = AggregateMode::MaxMagnitude;
+        actions[1].bufferTicks = 4u;
+        cfg.customActions = Span<const ActionDef>(actions, 2u);
+
+        InputBinding bindings[2]{};
+        bindings[0].stableBindingId = UINT64_C(0xA001);
+        bindings[0].actionId = kHighActA;
+        bindings[0].device = DeviceKind::Keyboard;
+        bindings[0].primaryCode = kKeyJ;
+        bindings[1].stableBindingId = UINT64_C(0xA002);
+        bindings[1].actionId = kHighActB;
+        bindings[1].device = DeviceKind::Keyboard;
+        bindings[1].primaryCode = kKeyK;
+        cfg.customBindings = Span<const InputBinding>(bindings, 2u);
+
+        ComboPattern combos[1]{};
+        combos[0].comboId = kDashStrike64;
+        combos[0].kind = ComboKind::Sequence;
+        combos[0].stepCount = 2u;
+        combos[0].steps[0] = kHighActA;
+        combos[0].steps[1] = kHighActB;
+        combos[0].maxStepGapNs = UINT64_C(500000000);
+        combos[0].maxTotalWindowNs = UINT64_C(1000000000);
+        combos[0].strictOrder = false;
+        combos[0].consumeOnTrigger = true;
+        combos[0].priority = 10;
+        cfg.comboPatterns = Span<const ComboPattern>(combos, 1u);
+
+        OK(app.Initialize(cfg));
+        auto drain = [&]() noexcept { dev.CompleteAllSubmissions(); };
+
+        // Step 1: Press key J -> buffers 64-bit kHighActA (> UINT32_MAX) and starts dash_strike combo.
+        OK(app.FeedKey(kKeyJ, true));
+        OK(app.StepFixedTicks(1u));
+        drain();
+        CHECK(host.checkDtOk);
+        CHECK(host.checkBufferedOk);
+
+        // Step 2: Press key K -> CommitStep evaluates 64-bit dash_strike (0x8195bb05ae1bec18) into LastComboMatches.
+        OK(app.FeedKey(kKeyJ, false));
+        OK(app.FeedKey(kKeyK, true));
+        OK(app.StepFixedTicks(1u));
+        drain();
+
+        // Step 3a: StepWorld reads 64-bit dash_strike combo + tests SpineProvider rollback on invalid mix rule.
+        OK(app.FeedKey(kKeyK, false));
+        host.failAfterSpineStage = true;
+        const Result<void> rbRes = app.StepFixedTicks(1u);
+        drain();
+        CHECK(rbRes.IsErr() && rbRes.Code() == ErrorCode::InvalidArgument);
+        CHECK(host.checkComboOk && host.checkSpineOk);
+
+        // Step 3b: Retry cleanly -> preserves 64-bit combo match across rollback and commits Spine staging cleanly.
+        host.stepCalls = 2u;
+        host.failAfterSpineStage = false;
+        host.checkComboOk = false;
+        host.checkSpineOk = false;
+        OK(app.StepFixedTicks(1u));
+        drain();
+        CHECK(host.checkDtOk && host.checkComboOk && host.checkSpineOk);
+
+        app.Shutdown();
+        CHECK(!app.IsInitialized());
+    }
+
+    devRes.Value().Reset();
+    CHECK(heap.ActiveCount() == 0u);
+    CHECK(heap.ActiveBytes() == 0u);
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -1986,12 +2174,16 @@ int main() {
         fprintf(stderr, "nova_runtime_gameplay_w10_tests: FAILED (CORE-07)\n");
         return 1;
     }
+    if (!RunCore27RuntimeScriptWorldTests(heap)) {
+        fprintf(stderr, "nova_runtime_gameplay_w10_tests: FAILED (CORE-27)\n");
+        return 1;
+    }
     if (heap.ActiveCount() != 0u || heap.ActiveBytes() != 0u) {
         fprintf(stderr, "nova_runtime_gameplay_w10_tests: MEMORY LEAK (allocs=%llu bytes=%llu)\n",
                 static_cast<unsigned long long>(heap.ActiveCount()),
                 static_cast<unsigned long long>(heap.ActiveBytes()));
         return 1;
     }
-    printf("nova_runtime_gameplay_w10_tests: ALL PASSED (W10 + W12 + CORE-07, 0 leaks)\n");
+    printf("nova_runtime_gameplay_w10_tests: ALL PASSED (W10 + W12 + CORE-07 + CORE-27, 0 leaks)\n");
     return 0;
 }

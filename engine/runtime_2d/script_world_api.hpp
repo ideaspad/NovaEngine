@@ -1546,19 +1546,34 @@ public:
                                                50u});
     }
     // CORE-08: Backwards-compatible default Spine mix / event-VFX / animation event readback hooks.
-    [[nodiscard]] virtual Result<void> StageSpineMixRule(const ScriptSpineMixRuleCmd& /*cmd*/) noexcept {
+    [[nodiscard]] virtual Result<void> StageSpineMixRule(const ScriptSpineMixRuleCmd& cmd) noexcept {
+        if (m_spineScriptProvider.stageMixRule != nullptr) {
+            return m_spineScriptProvider.stageMixRule(m_spineScriptProvider.userData, cmd);
+        }
         return Result<void>::Failure(Error{ErrorCode::UnsupportedPlatform, StringView("Runtime2D.Script"),
                                            StringView("Spine mix rule staging not enabled on this world context"),
                                            59u});
     }
-    [[nodiscard]] virtual Result<void> StageSpineEventVfxRule(const ScriptSpineEventVfxRuleCmd& /*cmd*/) noexcept {
+    [[nodiscard]] virtual Result<void> StageSpineEventVfxRule(const ScriptSpineEventVfxRuleCmd& cmd) noexcept {
+        if (m_spineScriptProvider.stageEventVfxRule != nullptr) {
+            return m_spineScriptProvider.stageEventVfxRule(m_spineScriptProvider.userData, cmd);
+        }
         return Result<void>::Failure(Error{ErrorCode::UnsupportedPlatform, StringView("Runtime2D.Script"),
                                            StringView("Spine event VFX binding not enabled on this world context"),
                                            60u});
     }
-    [[nodiscard]] virtual uint32_t SpineAnimationEventCount() const noexcept { return 0u; }
-    [[nodiscard]] virtual bool ReadSpineAnimationEventAt(uint32_t /*index*/,
-                                                         ScriptSpineAnimEventSummary& /*out*/) const noexcept {
+    [[nodiscard]] virtual uint32_t SpineAnimationEventCount() const noexcept {
+        if (m_spineScriptProvider.animEventCount != nullptr) {
+            return m_spineScriptProvider.animEventCount(m_spineScriptProvider.userData);
+        }
+        return 0u;
+    }
+    [[nodiscard]] virtual bool ReadSpineAnimationEventAt(uint32_t index,
+                                                         ScriptSpineAnimEventSummary& out) const noexcept {
+        if (m_spineScriptProvider.readAnimEventAt != nullptr) {
+            return m_spineScriptProvider.readAnimEventAt(m_spineScriptProvider.userData, index, out);
+        }
+        out = ScriptSpineAnimEventSummary{};
         return false;
     }
     // Snapshot summary of an active unacknowledged presentation receipt (used by NanoAOT host parity).
@@ -1822,14 +1837,14 @@ public:
                                                        clampedDur);
     }
 
-    [[nodiscard]] bool ConsumeBufferedAction(uint32_t actionId) noexcept {
+    [[nodiscard]] bool ConsumeBufferedAction(uint64_t actionId) noexcept {
         if (actionId == 0u || m_feelInputProvider.consumeBufferedAction == nullptr) {
             return false;
         }
         return m_feelInputProvider.consumeBufferedAction(m_feelInputProvider.userData, actionId);
     }
 
-    [[nodiscard]] bool HasComboMatch(uint32_t comboId) const noexcept {
+    [[nodiscard]] bool HasComboMatch(uint64_t comboId) const noexcept {
         if (comboId == 0u || m_feelInputProvider.hasComboMatch == nullptr) {
             return false;
         }
@@ -1843,7 +1858,7 @@ public:
         return m_feelInputProvider.bufferedActionCount(m_feelInputProvider.userData);
     }
 
-    [[nodiscard]] uint32_t BufferedActionIdAt(uint32_t index) const noexcept {
+    [[nodiscard]] uint64_t BufferedActionIdAt(uint32_t index) const noexcept {
         if (m_feelInputProvider.bufferedActionIdAt == nullptr) {
             return 0u;
         }
@@ -1857,7 +1872,7 @@ public:
         return m_feelInputProvider.activeComboMatchCount(m_feelInputProvider.userData);
     }
 
-    [[nodiscard]] uint32_t ActiveComboMatchIdAt(uint32_t index) const noexcept {
+    [[nodiscard]] uint64_t ActiveComboMatchIdAt(uint32_t index) const noexcept {
         if (m_feelInputProvider.activeComboMatchIdAt == nullptr) {
             return 0u;
         }
@@ -1865,6 +1880,9 @@ public:
     }
 
 protected:
+    friend bool ReadScriptUiVirtualListAt(const IScriptWorldContext& ctx, uint32_t index,
+                                          ScriptUiVirtualListRangeFeedback& outRange) noexcept;
+
     struct UiFeedbackProvider {
         void* userData = nullptr;
         uint64_t worldKey = 0u;
@@ -1874,6 +1892,16 @@ protected:
         bool (*queryVirtualListRange)(void* userData, uint64_t worldKey, bool isResetCandidate, StringView listId,
                                       ScriptUiVirtualListRangeFeedback& outRange) noexcept = nullptr;
         void (*onContextDestroy)(void* userData) noexcept = nullptr;
+        bool (*readVirtualListAt)(void* userData, uint64_t worldKey, bool isResetCandidate, uint32_t index,
+                                  ScriptUiVirtualListRangeFeedback& outRange) noexcept = nullptr;
+    };
+
+    struct SpineScriptProvider {
+        void* userData = nullptr;
+        Result<void> (*stageMixRule)(void* userData, const ScriptSpineMixRuleCmd& cmd) noexcept = nullptr;
+        Result<void> (*stageEventVfxRule)(void* userData, const ScriptSpineEventVfxRuleCmd& cmd) noexcept = nullptr;
+        uint32_t (*animEventCount)(void* userData) noexcept = nullptr;
+        bool (*readAnimEventAt)(void* userData, uint32_t index, ScriptSpineAnimEventSummary& out) noexcept = nullptr;
     };
 
     struct GameplayProvider {
@@ -1905,12 +1933,12 @@ protected:
         Result<void> (*setTimeScale)(void* userData, float scale) noexcept = nullptr;
         Result<void> (*triggerHapticsPulse)(void* userData, uint32_t padIndex, float lowFreq, float highFreq,
                                             uint32_t durationMs) noexcept = nullptr;
-        bool (*consumeBufferedAction)(void* userData, uint32_t actionId) noexcept = nullptr;
-        bool (*hasComboMatch)(void* userData, uint32_t comboId) noexcept = nullptr;
+        bool (*consumeBufferedAction)(void* userData, uint64_t actionId) noexcept = nullptr;
+        bool (*hasComboMatch)(void* userData, uint64_t comboId) noexcept = nullptr;
         uint32_t (*bufferedActionCount)(void* userData) noexcept = nullptr;
-        uint32_t (*bufferedActionIdAt)(void* userData, uint32_t index) noexcept = nullptr;
+        uint64_t (*bufferedActionIdAt)(void* userData, uint32_t index) noexcept = nullptr;
         uint32_t (*activeComboMatchCount)(void* userData) noexcept = nullptr;
-        uint32_t (*activeComboMatchIdAt)(void* userData, uint32_t index) noexcept = nullptr;
+        uint64_t (*activeComboMatchIdAt)(void* userData, uint32_t index) noexcept = nullptr;
     };
 
     void SetUiFeedbackProvider(UiFeedbackProvider provider) noexcept {
@@ -1922,6 +1950,15 @@ protected:
         m_uiFeedbackProvider.isResetCandidate = false;
         m_uiFeedbackProvider.queryUiState = nullptr;
         m_uiFeedbackProvider.queryVirtualListRange = nullptr;
+        m_uiFeedbackProvider.readVirtualListAt = nullptr;
+    }
+
+    void SetSpineScriptProvider(SpineScriptProvider provider) noexcept {
+        m_spineScriptProvider = provider;
+    }
+
+    void ClearSpineScriptProvider() noexcept {
+        m_spineScriptProvider = SpineScriptProvider{};
     }
 
     void SetGameplayProvider(GameplayProvider provider) noexcept {
@@ -1954,7 +1991,19 @@ private:
     UiFeedbackProvider m_uiFeedbackProvider{};
     GameplayProvider m_gameplayProvider{};
     FeelInputProvider m_feelInputProvider{};
+    SpineScriptProvider m_spineScriptProvider{};
 };
+
+[[nodiscard]] inline bool ReadScriptUiVirtualListAt(const IScriptWorldContext& ctx, uint32_t index,
+                                                    ScriptUiVirtualListRangeFeedback& outRange) noexcept {
+    outRange = ScriptUiVirtualListRangeFeedback{};
+    if (ctx.m_uiFeedbackProvider.readVirtualListAt == nullptr) {
+        return false;
+    }
+    return ctx.m_uiFeedbackProvider.readVirtualListAt(ctx.m_uiFeedbackProvider.userData,
+                                                      ctx.m_uiFeedbackProvider.worldKey,
+                                                      ctx.m_uiFeedbackProvider.isResetCandidate, index, outRange);
+}
 
 // Host-side read-only UI component & Camera2D state feedback queries (zero-STL, zero-RmlUi public boundary).
 class Runtime2DApp;

@@ -615,10 +615,74 @@ bool TestCore08SpineAndCore28SpatialContracts(AllocatorContext allocator) {
     includeInactive.activeOnly = false;
     includeInactive.layerMask = 1u;
     const bool rInactiveOk = world.QueryEntitiesInRadius(Vec2(0.0f, 0.0f), 1.0f, {}, includeInactive).Value().totalMatched == 1u;
-    destroyWorld();
-    CHECK(rRightOk && rLeftOk && rMask0Ok && rInactiveOk);
 
-    printf("PASS CORE08-CORE28-CONTRACTS spine_preflight=1 mix_event=1 spatial_u2_u4=1\n");
+    // CORE-27: 64-bit ActionId / ComboId lossless round-trip + UI feedback + Camera2D config/snapshot + ticket validation.
+    bool core27Ok = false;
+    {
+        constexpr uint64_t kDashStrike64 = UINT64_C(0x8195bb05ae1bec18);
+        constexpr uint64_t kHighAction64 = UINT64_C(0xCAFEBABE12345678);
+        world.ResetStepTelemetry();
+        world.stepInfo.fixedDt = 1.0 / 60.0;
+        const bool dtOk = (world.StepInfo().fixedDt == (1.0 / 60.0)) &&
+                          (world.StepInfo().fixedDt != static_cast<double>(static_cast<float>(1.0 / 60.0)));
+
+        world.bufferedActionIds[0] = kHighAction64;
+        world.bufferedActionCount = 1u;
+        world.comboMatchIds[0] = kDashStrike64;
+        world.comboMatchCount = 1u;
+        const bool bufOk = (world.BufferedActionCount() == 1u) && (world.BufferedActionIdAt(0u) == kHighAction64) &&
+                           !world.ConsumeBufferedAction(kHighAction64 & UINT64_C(0xFFFFFFFF)) &&
+                           world.ConsumeBufferedAction(kHighAction64) &&
+                           !world.ConsumeBufferedAction(kHighAction64) && (world.BufferedActionCount() == 0u);
+        const bool comboOk = (world.ActiveComboMatchCount() == 1u) && (world.ActiveComboMatchIdAt(0u) == kDashStrike64) &&
+                             world.HasComboMatch(kDashStrike64) &&
+                             !world.HasComboMatch(kDashStrike64 & UINT64_C(0xFFFFFFFF));
+
+        ScriptCameraShakeConfig shakeCfg{};
+        shakeCfg.maxOffsetX = 12.0f;
+        shakeCfg.maxOffsetY = 8.0f;
+        shakeCfg.maxRotationRadians = 0.04f;
+        shakeCfg.traumaDecayPerSecond = 2.0f;
+        shakeCfg.frequencyHz = 22.0f;
+        shakeCfg.reducedMotion = true;
+        shakeCfg.traumaCurve = ScriptCameraTraumaCurve::Cubic;
+        const bool shakeOk = world.ConfigureCameraShake(shakeCfg).IsOk() && world.cameraShakeConfigCount == 1u &&
+                             world.lastCameraShakeConfig.reducedMotion;
+
+        ScriptCameraFollowDeadzoneConfig followCfg{};
+        followCfg.enabled = true;
+        followCfg.dampingTauSeconds = 0.15f;
+        followCfg.deadzoneHalfSize = Vec2(24.0f, 16.0f);
+        followCfg.targetEntityUuid = ScriptEntityUuid{1u, 10u};
+        const bool followOk = world.ConfigureCameraFollowDeadzone(followCfg).IsOk() &&
+                              world.cameraFollowConfigCount == 1u && world.lastCameraFollowConfig.enabled;
+
+        world.cameraSnapshot.valid = true;
+        world.cameraSnapshot.cameraGeneration = 7u;
+        world.cameraSnapshot.fixedPosition = Vec2(33.0f, -44.0f);
+        const bool snapOk = world.QueryCameraSnapshot().valid && world.QueryCameraSnapshot().cameraGeneration == 7u;
+
+        memcpy(world.uiStateFeedback.activeThemeId, "nova-dark", sizeof("nova-dark"));
+        world.uiStateFeedback.themeGeneration = 4u;
+        world.uiStateFeedback.activeToastCount = 2u;
+        world.uiVirtualListCount = 1u;
+        memcpy(world.uiVirtualLists[0].listId, "inv", sizeof("inv"));
+        world.uiVirtualLists[0].totalItemCount = 50u;
+        ScriptUiVirtualListRangeFeedback vlAt{};
+        const bool uiOk = (world.ActiveUiToastCount() == 2u) &&
+                          world.QueryUiVirtualListRange(StringView("inv")).IsOk() &&
+                          ReadScriptUiVirtualListAt(world, 0u, vlAt) && (vlAt.totalItemCount == 50u);
+
+        world.bufferedActionCount = 0u;
+        world.comboMatchCount = 0u;
+        world.uiVirtualListCount = 0u;
+        core27Ok = dtOk && bufOk && comboOk && shakeOk && followOk && snapOk && uiOk;
+    }
+
+    destroyWorld();
+    CHECK(rRightOk && rLeftOk && rMask0Ok && rInactiveOk && core27Ok);
+
+    printf("PASS CORE08-CORE28-CONTRACTS spine_preflight=1 mix_event=1 spatial_u2_u4=1 core27_64bit=1\n");
     return true;
 }
 

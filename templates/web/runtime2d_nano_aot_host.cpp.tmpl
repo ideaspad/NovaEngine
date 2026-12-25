@@ -73,6 +73,34 @@ concept HasP21ExtendedReceiptFields = requires(TWorldCtx& w) {
     w.receiptPlayGens;
 };
 
+template <typename TWorldCtx>
+concept HasP21HandleIdentityReceiptFields = requires(TWorldCtx& w) {
+    w.receiptHandleKinds;
+    w.receiptHandleGens;
+};
+
+template <typename TEntity>
+concept HasEntityWorldScaleFields = requires(TEntity& e) {
+    e.worldScaleX;
+    e.worldScaleY;
+};
+
+template <typename TWorldCtx>
+concept HasCameraConfigAndSnapshotFields = requires(TWorldCtx& w) {
+    w.cameraShakeCmds;
+    w.cameraShakeCmdCount;
+    w.cameraFollowCmds;
+    w.cameraFollowCmdCount;
+    w.cameraSnapshot;
+};
+
+template <typename TWorldCtx>
+concept HasUiFeedbackSnapshotFields = requires(TWorldCtx& w) {
+    w.uiFeedback;
+    w.uiVirtualLists;
+    w.uiVirtualListCount;
+};
+
 template <typename TEntity>
 concept HasEntityAabbHalfFields = requires(TEntity& e) {
     e.aabbHalfX;
@@ -390,11 +418,15 @@ constexpr uint32_t kLocaleKeyCount = sizeof(kLocaleKeys) / sizeof(kLocaleKeys[0]
 constexpr size_t kLocaleBufferBytes = {{FROZEN_LOCALE_BUFFER_BYTES}};
 static_assert(kLocaleKeyCount <= 256u && kLocaleBufferBytes > 0u);
 
-// Persistent string backing buffers for WorldCtx inputs (UI events + active locale tag).
+// Persistent string backing buffers for WorldCtx inputs (UI events, active locale tag & UI feedback).
 struct WorldInputStringScratch {
     static constexpr uint32_t kMaxUiEvents = kScriptMaxUiEventsPerStep;
+    static constexpr uint32_t kMaxVirtualLists = 16u;
     char localeTag[64]{};
     char protocolDigest[65]{};
+    char uiThemeId[64]{};
+    char uiConfirmWindowId[64]{};
+    char uiVirtualListId[kMaxVirtualLists][64]{};
     char uiWindowId[kMaxUiEvents][kScriptMaxUiActionNameBytes]{};
     char uiActionName[kMaxUiEvents][kScriptMaxUiActionNameBytes]{};
     char uiSourceId[kMaxUiEvents][kScriptMaxUiActionNameBytes]{};
@@ -603,14 +635,22 @@ struct NanoAotScriptHostImpl {
                     wctx.receiptErrorCodes[outIdx] = summary.errorCode;
                     uint64_t handleVal = summary.resultHandle;
                     uint32_t playGenVal = summary.playGeneration;
+                    uint32_t handleKindVal = 0u;
+                    uint32_t handleGenVal = 0u;
                     const auto queried = world.QueryPresentationReceipt(summary.requestId);
                     if (queried.IsOk()) {
                         const auto& rcpt = queried.Value();
                         handleVal = rcpt.resultHandle.IsValid() ? static_cast<uint64_t>(rcpt.resultHandle.slot) : 0u;
                         playGenVal = rcpt.resultHandle.IsValid() ? rcpt.resultHandle.playGeneration : 0u;
+                        handleKindVal = rcpt.resultHandle.IsValid() ? static_cast<uint32_t>(rcpt.resultHandle.kind) : 0u;
+                        handleGenVal = rcpt.resultHandle.IsValid() ? rcpt.resultHandle.generation : 0u;
                     }
                     wctx.receiptResultHandles[outIdx] = handleVal;
                     wctx.receiptPlayGens[outIdx] = playGenVal;
+                    if constexpr (HasP21HandleIdentityReceiptFields<TWorldCtx>) {
+                        wctx.receiptHandleKinds[outIdx] = handleKindVal;
+                        wctx.receiptHandleGens[outIdx] = handleGenVal;
+                    }
                 }
                 ++outIdx;
             }
@@ -748,6 +788,10 @@ struct NanoAotScriptHostImpl {
                 wctx.entities[eOut].worldX = e.world.x;
                 wctx.entities[eOut].worldY = e.world.y;
                 wctx.entities[eOut].worldRotation = e.world.rotation;
+                if constexpr (HasEntityWorldScaleFields<decltype(wctx.entities[eOut])>) {
+                    wctx.entities[eOut].worldScaleX = e.world.scaleX;
+                    wctx.entities[eOut].worldScaleY = e.world.scaleY;
+                }
                 wctx.entities[eOut].vx = e.vx;
                 wctx.entities[eOut].vy = e.vy;
                 wctx.entities[eOut].width = e.width;
@@ -881,28 +925,102 @@ struct NanoAotScriptHostImpl {
         }
         wctx.locCount = kLocaleKeyCount;
         if constexpr (HasWave12InputFields<TWorldCtx>) {
+            using BufElem = std::remove_reference_t<decltype(wctx.bufferedActionIds[0])>;
             const uint32_t bufCap = FixedArrayLen(wctx.bufferedActionIds);
             const uint32_t bufCount = world.BufferedActionCount();
             uint32_t bufOut = 0u;
             for (uint32_t i = 0u; i < bufCount && bufOut < bufCap; ++i) {
-                const uint32_t actId = world.BufferedActionIdAt(i);
+                const uint64_t actId = world.BufferedActionIdAt(i);
                 if (actId != 0u) {
-                    wctx.bufferedActionIds[bufOut++] = actId;
+                    if constexpr (sizeof(BufElem) < sizeof(uint64_t)) {
+                        if (actId <= UINT32_MAX) {
+                            wctx.bufferedActionIds[bufOut++] = static_cast<BufElem>(actId);
+                        }
+                    } else {
+                        wctx.bufferedActionIds[bufOut++] = actId;
+                    }
                 }
             }
             wctx.bufferedActionCount = bufOut;
             wctx.consumedBufferedCount = 0u;
 
+            using ComboElem = std::remove_reference_t<decltype(wctx.comboMatchIds[0])>;
             const uint32_t comboCap = FixedArrayLen(wctx.comboMatchIds);
             const uint32_t comboCount = world.ActiveComboMatchCount();
             uint32_t comboOut = 0u;
             for (uint32_t i = 0u; i < comboCount && comboOut < comboCap; ++i) {
-                const uint32_t cid = world.ActiveComboMatchIdAt(i);
+                const uint64_t cid = world.ActiveComboMatchIdAt(i);
                 if (cid != 0u) {
-                    wctx.comboMatchIds[comboOut++] = cid;
+                    if constexpr (sizeof(ComboElem) < sizeof(uint64_t)) {
+                        if (cid <= UINT32_MAX) {
+                            wctx.comboMatchIds[comboOut++] = static_cast<ComboElem>(cid);
+                        }
+                    } else {
+                        wctx.comboMatchIds[comboOut++] = cid;
+                    }
                 }
             }
             wctx.comboMatchCount = comboOut;
+        }
+        if constexpr (HasCameraConfigAndSnapshotFields<TWorldCtx>) {
+            const ScriptCameraSnapshot cam = world.QueryCameraSnapshot();
+            wctx.cameraSnapshot.valid = cam.valid ? 1 : 0;
+            wctx.cameraSnapshot.cameraGeneration = cam.cameraGeneration;
+            wctx.cameraSnapshot.fixedX = cam.fixedPosition.x;
+            wctx.cameraSnapshot.fixedY = cam.fixedPosition.y;
+            wctx.cameraSnapshot.fixedZoom = cam.fixedZoom;
+            wctx.cameraSnapshot.fixedRotation = cam.fixedRotation;
+            wctx.cameraSnapshot.visualX = cam.visualPosition.x;
+            wctx.cameraSnapshot.visualY = cam.visualPosition.y;
+            wctx.cameraSnapshot.visualZoom = cam.visualZoom;
+            wctx.cameraSnapshot.shakeOffsetX = cam.shakeOffset.x;
+            wctx.cameraSnapshot.shakeOffsetY = cam.shakeOffset.y;
+            wctx.cameraSnapshot.shakeTrauma = cam.shakeTrauma;
+            wctx.cameraSnapshot.shakeIntensity = cam.shakeIntensity;
+            wctx.cameraSnapshot.followEnabled = cam.followEnabled ? 1 : 0;
+            wctx.cameraSnapshot.reducedMotion = cam.reducedMotion ? 1 : 0;
+            wctx.cameraSnapshot.pixelSnap = cam.pixelSnap ? 1 : 0;
+            wctx.cameraSnapshot.clampToBounds = cam.clampToBounds ? 1 : 0;
+        }
+        if constexpr (HasUiFeedbackSnapshotFields<TWorldCtx>) {
+            const ScriptUiStateFeedback fb = world.QueryUiStateFeedback();
+            CopyBoundedView(worldStrings.uiThemeId, sizeof(worldStrings.uiThemeId), fb.ActiveThemeId());
+            CopyBoundedView(worldStrings.uiConfirmWindowId, sizeof(worldStrings.uiConfirmWindowId),
+                            fb.lastConfirmResult.WindowId());
+            wctx.uiFeedback.activeThemeId = worldStrings.uiThemeId;
+            wctx.uiFeedback.themeGeneration = fb.themeGeneration;
+            wctx.uiFeedback.activeToastCount = fb.activeToastCount;
+            wctx.uiFeedback.queuedToastCount = fb.queuedToastCount;
+            wctx.uiFeedback.activeVirtualListCount = fb.activeVirtualListCount;
+            wctx.uiFeedback.hasPendingThemeSwitch = fb.hasPendingThemeSwitch ? 1 : 0;
+            wctx.uiFeedback.hasActiveConfirmDialog = fb.hasActiveConfirmDialog ? 1 : 0;
+            wctx.uiFeedback.activeConfirmArmed = fb.activeConfirmArmed ? 1 : 0;
+            wctx.uiFeedback.lastConfirmHasResult = fb.lastConfirmResult.hasResult ? 1 : 0;
+            wctx.uiFeedback.lastConfirmOutcome = static_cast<uint32_t>(fb.lastConfirmResult.outcome);
+            wctx.uiFeedback.lastConfirmRequestTag = fb.lastConfirmResult.requestTag;
+            wctx.uiFeedback.lastConfirmWindowId = worldStrings.uiConfirmWindowId;
+            wctx.uiFeedback.lastConfirmGuardBlocked = fb.lastConfirmResult.guardBlockedPrematureConfirm ? 1 : 0;
+
+            const uint32_t vlCap = FixedArrayLen(wctx.uiVirtualLists);
+            uint32_t vlOut = 0u;
+            for (uint32_t i = 0u; i < vlCap && i < WorldInputStringScratch::kMaxVirtualLists; ++i) {
+                ScriptUiVirtualListRangeFeedback vl{};
+                if (!ReadScriptUiVirtualListAt(world, i, vl)) {
+                    break;
+                }
+                CopyBoundedView(worldStrings.uiVirtualListId[vlOut], sizeof(worldStrings.uiVirtualListId[vlOut]),
+                                vl.ListId());
+                wctx.uiVirtualLists[vlOut].listId = worldStrings.uiVirtualListId[vlOut];
+                wctx.uiVirtualLists[vlOut].totalItemCount = vl.totalItemCount;
+                wctx.uiVirtualLists[vlOut].firstVisible = vl.firstVisible;
+                wctx.uiVirtualLists[vlOut].visibleCount = vl.visibleCount;
+                wctx.uiVirtualLists[vlOut].selectedItemIndex = vl.selectedItemIndex;
+                wctx.uiVirtualLists[vlOut].selectedItemKey = vl.selectedItemKey;
+                wctx.uiVirtualLists[vlOut].scrollOffsetPx = vl.scrollOffsetPx;
+                wctx.uiVirtualLists[vlOut].maxScrollOffsetPx = vl.maxScrollOffsetPx;
+                ++vlOut;
+            }
+            wctx.uiVirtualListCount = vlOut;
         }
         wctx.hasPendingLifecycle = world.HasPendingLifecycleRequest() ? 1 : 0;
         wctx.errorLatched = world.ErrorLatch().hasError ? 1 : 0;
@@ -946,6 +1064,13 @@ struct NanoAotScriptHostImpl {
         if constexpr (HasWave12InputFields<TWorldCtx>) {
             const uint32_t consumedCap = FixedArrayLen(wctx.consumedBufferedIds);
             if (wctx.consumedBufferedCount > consumedCap) {
+                countForged = true;
+            }
+        }
+        if constexpr (HasCameraConfigAndSnapshotFields<TWorldCtx>) {
+            const uint32_t shakeCap = FixedArrayLen(wctx.cameraShakeCmds);
+            const uint32_t followCap = FixedArrayLen(wctx.cameraFollowCmds);
+            if (wctx.cameraShakeCmdCount > shakeCap || wctx.cameraFollowCmdCount > followCap) {
                 countForged = true;
             }
         }
@@ -1230,6 +1355,78 @@ struct NanoAotScriptHostImpl {
                                 break;
                             }
                         }
+                        if (c.feelKind == 8) {
+                            if constexpr (HasCameraConfigAndSnapshotFields<TWorldCtx> && HasWave12FeelPayload<decltype(c)>) {
+                                const uint32_t shakeCap = FixedArrayLen(wctx.cameraShakeCmds);
+                                if (c.feelU32A >= wctx.cameraShakeCmdCount || c.feelU32A >= shakeCap) {
+                                    res = Result<void>::Failure(MakeAotScriptError(
+                                        ErrorCode::InvalidArgument, "invalid camera shake config index", opOrdinal));
+                                    break;
+                                }
+                                const auto& sc = wctx.cameraShakeCmds[c.feelU32A];
+                                if (!ValidateNonNegativeFinite(sc.maxOffsetX) ||
+                                    !ValidateNonNegativeFinite(sc.maxOffsetY) ||
+                                    !ValidateNonNegativeFinite(sc.maxRotationRad) ||
+                                    !ValidateNonNegativeFinite(sc.traumaDecayPerSec) ||
+                                    !ValidatePositiveFinite(sc.frequencyHz) ||
+                                    (sc.traumaCurve != static_cast<uint32_t>(ScriptCameraTraumaCurve::Quadratic) &&
+                                     sc.traumaCurve != static_cast<uint32_t>(ScriptCameraTraumaCurve::Cubic))) {
+                                    res = Result<void>::Failure(MakeAotScriptError(
+                                        ErrorCode::InvalidArgument, "invalid camera shake config", opOrdinal));
+                                    break;
+                                }
+                                ScriptCameraShakeConfig cfg{};
+                                cfg.maxOffsetX = sc.maxOffsetX;
+                                cfg.maxOffsetY = sc.maxOffsetY;
+                                cfg.maxRotationRadians = sc.maxRotationRad;
+                                cfg.traumaDecayPerSecond = sc.traumaDecayPerSec;
+                                cfg.frequencyHz = sc.frequencyHz;
+                                cfg.reducedMotion = (sc.reducedMotion != 0);
+                                cfg.traumaCurve = static_cast<ScriptCameraTraumaCurve>(sc.traumaCurve);
+                                res = world.ConfigureCameraShake(cfg);
+                                break;
+                            } else {
+                                res = Result<void>::Failure(MakeAotScriptError(
+                                    ErrorCode::InvalidArgument, "camera shake config unavailable", opOrdinal));
+                                break;
+                            }
+                        }
+                        if (c.feelKind == 9) {
+                            if constexpr (HasCameraConfigAndSnapshotFields<TWorldCtx> && HasWave12FeelPayload<decltype(c)>) {
+                                const uint32_t followCap = FixedArrayLen(wctx.cameraFollowCmds);
+                                if (c.feelU32A >= wctx.cameraFollowCmdCount || c.feelU32A >= followCap) {
+                                    res = Result<void>::Failure(MakeAotScriptError(
+                                        ErrorCode::InvalidArgument, "invalid camera follow config index", opOrdinal));
+                                    break;
+                                }
+                                const auto& fc = wctx.cameraFollowCmds[c.feelU32A];
+                                if (!isfinite(fc.dampingTauSec) || !ValidateNonNegativeFinite(fc.deadzoneHalfX) ||
+                                    !ValidateNonNegativeFinite(fc.deadzoneHalfY) ||
+                                    !ValidateNonNegativeFinite(fc.deadzoneSoftness) ||
+                                    !ValidateNonNegativeFinite(fc.lookaheadTime) ||
+                                    !ValidateNonNegativeFinite(fc.maxLookaheadDist) || !isfinite(fc.lookaheadTauSec)) {
+                                    res = Result<void>::Failure(MakeAotScriptError(
+                                        ErrorCode::InvalidArgument, "invalid camera follow deadzone config", opOrdinal));
+                                    break;
+                                }
+                                ScriptCameraFollowDeadzoneConfig cfg{};
+                                cfg.enabled = (fc.enabled != 0);
+                                cfg.dampingTauSeconds = fc.dampingTauSec;
+                                cfg.deadzoneHalfSize = Vec2(fc.deadzoneHalfX, fc.deadzoneHalfY);
+                                cfg.deadzoneSoftness = fc.deadzoneSoftness;
+                                cfg.lookaheadTime = fc.lookaheadTime;
+                                cfg.maxLookaheadDistance = fc.maxLookaheadDist;
+                                cfg.lookaheadTauSeconds = fc.lookaheadTauSec;
+                                cfg.targetEntityUuid = ScriptEntityUuid{fc.targetUuidHigh, fc.targetUuidLow};
+                                cfg.teleportImmediate = (fc.teleportImmediate != 0);
+                                res = world.ConfigureCameraFollowDeadzone(cfg);
+                                break;
+                            } else {
+                                res = Result<void>::Failure(MakeAotScriptError(
+                                    ErrorCode::InvalidArgument, "camera follow config unavailable", opOrdinal));
+                                break;
+                            }
+                        }
                         if (c.feelKind != 0) {
                             res = Result<void>::Failure(MakeAotScriptError(
                                 ErrorCode::InvalidArgument, "invalid camera feel op kind", opOrdinal));
@@ -1506,7 +1703,7 @@ struct NanoAotScriptHostImpl {
 
         if constexpr (HasWave12InputFields<TWorldCtx>) {
             for (uint32_t b = 0u; b < wctx.consumedBufferedCount; ++b) {
-                const uint32_t actId = wctx.consumedBufferedIds[b];
+                const uint64_t actId = static_cast<uint64_t>(wctx.consumedBufferedIds[b]);
                 if (actId != 0u) {
                     (void)world.ConsumeBufferedAction(actId);
                 }

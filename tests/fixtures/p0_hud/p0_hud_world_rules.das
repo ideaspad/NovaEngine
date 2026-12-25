@@ -39,7 +39,7 @@ def on_reset(var world : Runtime2DWorldCtx) {
 [export]
 def on_step(var world : Runtime2DWorldCtx) {
     let typeGuid = script_type_guid(world)
-    let dt = world_fixed_dt(world)
+    let dt = float(world_fixed_dt(world))
     let tick = world_sim_tick(world)
 
     // Group 1: Read movement action & candidate RNG.

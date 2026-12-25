@@ -46,6 +46,36 @@ let public SCRIPT_RECEIPT_CANCELED = 5
 let public SCRIPT_RECEIPT_STALE = 6
 let public SCRIPT_RECEIPT_PUBLISHED = 7
 
+let public SCRIPT_ERR_OK = 0
+let public SCRIPT_ERR_INVALID_ARGUMENT = 1
+let public SCRIPT_ERR_NOT_FOUND = 2
+let public SCRIPT_ERR_ALREADY_EXISTS = 3
+let public SCRIPT_ERR_OUT_OF_CAPACITY = 4
+let public SCRIPT_ERR_CYCLIC_DEPENDENCY = 5
+let public SCRIPT_ERR_MISSING_DEPENDENCY = 6
+let public SCRIPT_ERR_INVALID_HANDLE = 7
+let public SCRIPT_ERR_INVALID_STATE = 8
+let public SCRIPT_ERR_VERSION_MISMATCH = 9
+let public SCRIPT_ERR_COMPILE_FAILED = 10
+let public SCRIPT_ERR_IO_ERROR = 11
+let public SCRIPT_ERR_UNSUPPORTED_PLATFORM = 12
+let public SCRIPT_ERR_DEVICE_LOST = 13
+let public SCRIPT_ERR_SURFACE_LOST = 14
+let public SCRIPT_ERR_INTERNAL_ERROR = 15
+let public SCRIPT_ERR_CANCELED = 16
+let public SCRIPT_ERR_QUOTA_EXCEEDED = 17
+let public SCRIPT_ERR_INCOMPATIBLE_CONTENT = 18
+let public SCRIPT_ERR_OUT_OF_MEMORY = 19
+let public SCRIPT_ERR_SIZE_OVERFLOW = 20
+let public SCRIPT_ERR_INVALID_ALIGNMENT = 21
+let public SCRIPT_ERR_CROSS_CONTEXT = 22
+let public SCRIPT_ERR_DUPLICATE_KEY = 23
+let public SCRIPT_ERR_INVALID_ENCODING = 24
+let public SCRIPT_ERR_OVERFLOW = 25
+let public SCRIPT_ERR_SINGULAR_MATRIX = 26
+let public SCRIPT_ERR_STALE_LEASE = 27
+let public SCRIPT_ERR_BUFFER_TOO_SMALL = 28
+
 let kPresentationProtocolDigest = "9eabd05317606873d338d3a975e02adbfaa2e9566dea56cde54f330eb5653ae3"
 
 // ============================================================================
@@ -230,6 +260,8 @@ struct WorldEntitySnapshot {
     worldX : float
     worldY : float
     worldRotation : float
+    worldScaleX : float
+    worldScaleY : float
     vx : float
     vy : float
     width : float
@@ -346,9 +378,80 @@ struct WorldCameraCmd {
     setRotation : int
     snapImmediate : int
     feelKind : int // 0=StageCameraRequest, 1=AddTrauma, 2=SetWorldBounds, 3=SetPixelSnap, 4=ResetShake,
-                   // 5=TriggerHitstop, 6=SetTimeScale, 7=TriggerHapticsPulse
+                   // 5=TriggerHitstop, 6=SetTimeScale, 7=TriggerHapticsPulse, 8=ConfigureShake, 9=ConfigureFollowDeadzone
     feelU32A : uint
     feelU32B : uint
+}
+
+struct WorldCameraShakeCmd {
+    maxOffsetX : float
+    maxOffsetY : float
+    maxRotationRad : float
+    traumaDecayPerSec : float
+    frequencyHz : float
+    reducedMotion : int
+    traumaCurve : uint
+}
+
+struct WorldCameraFollowCmd {
+    enabled : int
+    dampingTauSec : float
+    deadzoneHalfX : float
+    deadzoneHalfY : float
+    deadzoneSoftness : float
+    lookaheadTime : float
+    maxLookaheadDist : float
+    lookaheadTauSec : float
+    targetUuidHigh : uint64
+    targetUuidLow : uint64
+    teleportImmediate : int
+}
+
+struct WorldCameraSnapshot {
+    valid : int
+    cameraGeneration : uint64
+    fixedX : float
+    fixedY : float
+    fixedZoom : float
+    fixedRotation : float
+    visualX : float
+    visualY : float
+    visualZoom : float
+    shakeOffsetX : float
+    shakeOffsetY : float
+    shakeTrauma : float
+    shakeIntensity : float
+    followEnabled : int
+    reducedMotion : int
+    pixelSnap : int
+    clampToBounds : int
+}
+
+struct WorldUiFeedbackSnapshot {
+    activeThemeId : string
+    themeGeneration : uint64
+    activeToastCount : uint
+    queuedToastCount : uint
+    activeVirtualListCount : uint
+    hasPendingThemeSwitch : int
+    hasActiveConfirmDialog : int
+    activeConfirmArmed : int
+    lastConfirmHasResult : int
+    lastConfirmOutcome : uint
+    lastConfirmRequestTag : uint64
+    lastConfirmWindowId : string
+    lastConfirmGuardBlocked : int
+}
+
+struct WorldUiVirtualListSnapshot {
+    listId : string
+    totalItemCount : uint
+    firstVisible : uint
+    visibleCount : uint
+    selectedItemIndex : int
+    selectedItemKey : uint64
+    scrollOffsetPx : float
+    maxScrollOffsetPx : float
 }
 
 struct WorldVfxCmd {
@@ -515,6 +618,8 @@ struct Runtime2DWorldCtx {
     receiptStatuses : int[64]
     receiptErrorCodes : uint[64]
     receiptResultHandles : uint64[64]
+    receiptHandleKinds : uint[64]
+    receiptHandleGens : uint[64]
     receiptPlayGens : uint[64]
     receiptCount : uint
     receiptAcks : uint64[64]
@@ -562,12 +667,12 @@ struct Runtime2DWorldCtx {
     presCmds : WorldPresentationCmd[256]
     presCmdCount : uint
 
-    // Wave 12: Input buffer & combo match snapshot + consumed buffer replay log
-    bufferedActionIds : uint[64]
+    // Wave 12: Input buffer & combo match snapshot + consumed buffer replay log (lossless 64-bit IDs)
+    bufferedActionIds : uint64[64]
     bufferedActionCount : uint
-    consumedBufferedIds : uint[64]
+    consumedBufferedIds : uint64[64]
     consumedBufferedCount : uint
-    comboMatchIds : uint[16]
+    comboMatchIds : uint64[16]
     comboMatchCount : uint
 
     // CORE-05: Full 128-bit nearest-entity query result cache (cleared on entry & before each query)
@@ -581,6 +686,16 @@ struct Runtime2DWorldCtx {
     // CORE-08: Frame Spine animation event snapshot
     spineEvents : WorldSpineAnimEvent[64]
     spineEventCount : uint
+
+    // CORE-27: Camera2D config commands + published snapshot + read-only UI feedback snapshot
+    cameraShakeCmds : WorldCameraShakeCmd[16]
+    cameraShakeCmdCount : uint
+    cameraFollowCmds : WorldCameraFollowCmd[16]
+    cameraFollowCmdCount : uint
+    cameraSnapshot : WorldCameraSnapshot
+    uiFeedback : WorldUiFeedbackSnapshot
+    uiVirtualLists : WorldUiVirtualListSnapshot[16]
+    uiVirtualListCount : uint
 }
 
 def private is_finite_f32(v : float) : bool {
@@ -727,7 +842,7 @@ def private record_world_op(var world : Runtime2DWorldCtx; opKind : uint; payloa
 
 def public world_key(world : Runtime2DWorldCtx) : uint64 { return world.worldKey }
 def public world_sim_tick(world : Runtime2DWorldCtx) : uint64 { return world.simTick }
-def public world_fixed_dt(world : Runtime2DWorldCtx) : float { return float(world.fixedDt) }
+def public world_fixed_dt(world : Runtime2DWorldCtx) : double { return world.fixedDt }
 def public world_level_id(world : Runtime2DWorldCtx) : uint { return world.levelId }
 def public world_script_version(world : Runtime2DWorldCtx) : uint { return world.scriptVersion }
 def public world_is_reset_phase(world : Runtime2DWorldCtx) : bool { return world.isResetPhase != 0 }
@@ -777,6 +892,39 @@ def public read_action_just_released(var world : Runtime2DWorldCtx; actionId : u
 def public read_action_buffered(var world : Runtime2DWorldCtx; actionId : uint64) : bool {
     let idx = require_action_slot(world, actionId)
     return idx >= 0 && world.actions[idx].buffered != 0
+}
+
+def private check_action_index(var world : Runtime2DWorldCtx; index : uint) : bool {
+    if (index < world.actionCount && index < 64u) {
+        return true
+    }
+    latch_world_fault(world, 2u, "action index out of range")
+    return false
+}
+
+def public input_declared_action_count(world : Runtime2DWorldCtx) : uint {
+    return world.actionCount < 64u ? world.actionCount : 64u
+}
+def public input_read_action_at_id(var world : Runtime2DWorldCtx; index : uint) : uint64 {
+    return check_action_index(world, index) ? world.actions[int(index)].actionId : 0ul
+}
+def public input_read_action_at_x(var world : Runtime2DWorldCtx; index : uint) : float {
+    return check_action_index(world, index) ? world.actions[int(index)].x : 0.0f
+}
+def public input_read_action_at_y(var world : Runtime2DWorldCtx; index : uint) : float {
+    return check_action_index(world, index) ? world.actions[int(index)].y : 0.0f
+}
+def public input_read_action_at_held(var world : Runtime2DWorldCtx; index : uint) : bool {
+    return check_action_index(world, index) && world.actions[int(index)].held != 0
+}
+def public input_read_action_at_just_pressed(var world : Runtime2DWorldCtx; index : uint) : bool {
+    return check_action_index(world, index) && world.actions[int(index)].justPressed != 0
+}
+def public input_read_action_at_just_released(var world : Runtime2DWorldCtx; index : uint) : bool {
+    return check_action_index(world, index) && world.actions[int(index)].justReleased != 0
+}
+def public input_read_action_at_buffered(var world : Runtime2DWorldCtx; index : uint) : bool {
+    return check_action_index(world, index) && world.actions[int(index)].buffered != 0
 }
 
 def public is_key_held(var world : Runtime2DWorldCtx; keyCode : uint) : bool {
@@ -956,6 +1104,12 @@ def public entity_world_y(var world : Runtime2DWorldCtx; index : uint) : float {
 }
 def public entity_world_rotation(var world : Runtime2DWorldCtx; index : uint) : float {
     return check_entity_index(world, index) ? world.entities[int(index)].worldRotation : 0.0f
+}
+def public entity_world_scale_x(var world : Runtime2DWorldCtx; index : uint) : float {
+    return check_entity_index(world, index) ? world.entities[int(index)].worldScaleX : 1.0f
+}
+def public entity_world_scale_y(var world : Runtime2DWorldCtx; index : uint) : float {
+    return check_entity_index(world, index) ? world.entities[int(index)].worldScaleY : 1.0f
 }
 def public entity_vx(var world : Runtime2DWorldCtx; index : uint) : float {
     return check_entity_index(world, index) ? world.entities[int(index)].vx : 0.0f
@@ -1904,6 +2058,32 @@ def public first_error_code(world : Runtime2DWorldCtx) : uint {
     return world.firstErrorCode
 }
 
+def public pres_active_receipt_count(world : Runtime2DWorldCtx) : uint {
+    let n = world.receiptCount < 64u ? int(world.receiptCount) : 64
+    var active = 0u
+    for (i in range(n)) {
+        if (world.receiptIds[i] != 0ul) {
+            active = active + 1u
+        }
+    }
+    return active
+}
+
+def public pres_validate_ticket_generation(world : Runtime2DWorldCtx; ticketWorldKey : uint64;
+                                           ticketRequestId : uint64; ticketProgramVersion : uint) : uint {
+    if (ticketRequestId == 0ul || ticketWorldKey == 0ul || (ticketWorldKey & 0xFFFFul) == 0ul ||
+        (ticketWorldKey >> 16ul) == 0ul || ticketProgramVersion == 0u) {
+        return uint(SCRIPT_ERR_INVALID_HANDLE)
+    }
+    if (ticketWorldKey != world.worldKey) {
+        return uint(SCRIPT_ERR_CROSS_CONTEXT)
+    }
+    if (uint64(ticketProgramVersion) != world.programGeneration) {
+        return uint(SCRIPT_ERR_VERSION_MISMATCH)
+    }
+    return uint(SCRIPT_ERR_OK)
+}
+
 // Acknowledgment clears a snapshot slot. Index only the remaining active IDs.
 def public pres_receipt_id_at(world : Runtime2DWorldCtx; index : uint) : uint64 {
     let n = world.receiptCount < 64u ? int(world.receiptCount) : 64
@@ -1918,6 +2098,19 @@ def public pres_receipt_id_at(world : Runtime2DWorldCtx; index : uint) : uint64 
         }
     }
     return 0ul
+}
+
+def public pres_receipt_exists(world : Runtime2DWorldCtx; requestId : uint64) : bool {
+    if (requestId == 0ul) {
+        return false
+    }
+    let n = world.receiptCount < 64u ? int(world.receiptCount) : 64
+    for (i in range(n)) {
+        if (world.receiptIds[i] == requestId) {
+            return true
+        }
+    }
+    return false
 }
 
 def public pres_receipt_status(world : Runtime2DWorldCtx; requestId : uint64) : int {
@@ -1959,6 +2152,32 @@ def public pres_receipt_handle(world : Runtime2DWorldCtx; requestId : uint64) : 
     return 0ul
 }
 
+def public pres_receipt_handle_kind(world : Runtime2DWorldCtx; requestId : uint64) : uint {
+    if (requestId == 0ul) {
+        return 0u
+    }
+    let n = world.receiptCount < 64u ? int(world.receiptCount) : 64
+    for (i in range(n)) {
+        if (world.receiptIds[i] == requestId) {
+            return world.receiptHandleKinds[i]
+        }
+    }
+    return 0u
+}
+
+def public pres_receipt_handle_generation(world : Runtime2DWorldCtx; requestId : uint64) : uint {
+    if (requestId == 0ul) {
+        return 0u
+    }
+    let n = world.receiptCount < 64u ? int(world.receiptCount) : 64
+    for (i in range(n)) {
+        if (world.receiptIds[i] == requestId) {
+            return world.receiptHandleGens[i]
+        }
+    }
+    return 0u
+}
+
 def public pres_receipt_play_gen(world : Runtime2DWorldCtx; requestId : uint64) : uint {
     if (requestId == 0ul) {
         return 0u
@@ -1984,6 +2203,8 @@ def public pres_receipt_ack(var world : Runtime2DWorldCtx; requestId : uint64) :
             world.receiptStatuses[i] = SCRIPT_RECEIPT_NONE
             world.receiptErrorCodes[i] = 0u
             world.receiptResultHandles[i] = 0ul
+            world.receiptHandleKinds[i] = 0u
+            world.receiptHandleGens[i] = 0u
             world.receiptPlayGens[i] = 0u
             found = true
             break
@@ -3240,13 +3461,14 @@ def private clear_nearest_entity_result(var world : Runtime2DWorldCtx) {
     world.nearestDistSq = 0.0f
 }
 
-def public world_find_nearest_entity_filtered(var world : Runtime2DWorldCtx; cx : float; cy : float; maxRadius : float;
-                                              layerMask : uint; activeOnly : bool; boundsMode : uint) : bool {
+def private find_nearest_entity_impl(var world : Runtime2DWorldCtx; cx : float; cy : float;
+                                     hasMaxRadius : bool; maxRadius : float;
+                                     layerMask : uint; activeOnly : bool; boundsMode : uint) : bool {
     clear_nearest_entity_result(world)
     if (world.errorLatched != 0) {
         return false
     }
-    if (!is_finite_f32(cx) || !is_finite_f32(cy) || !is_nonneg_finite(maxRadius) || boundsMode > 2u) {
+    if (!is_finite_f32(cx) || !is_finite_f32(cy) || (hasMaxRadius && !is_nonneg_finite(maxRadius)) || boundsMode > 2u) {
         latch_first_error(world, 1u, 5u, world.opCount + 1u, 0u, 55ul, 0u, 0u, "invalid nearest entity query")
         return false
     }
@@ -3299,7 +3521,7 @@ def public world_find_nearest_entity_filtered(var world : Runtime2DWorldCtx; cx 
             let dy = double(world.entities[i].worldY) - oy
             distSq = dx * dx + dy * dy
         }
-        if (!(distSq <= maxRadiusSq)) {
+        if (hasMaxRadius && !(distSq <= maxRadiusSq)) {
             continue
         }
         let hi = world.entities[i].uuidHigh
@@ -3329,6 +3551,16 @@ def public world_find_nearest_entity_filtered(var world : Runtime2DWorldCtx; cx 
     world.nearestEntityIndex = bestIdx
     world.nearestDistSq = bestDistSq > maxFloat ? 3.4028234663852886e+38f : float(bestDistSq)
     return true
+}
+
+def public world_find_nearest_entity_filtered(var world : Runtime2DWorldCtx; cx : float; cy : float; maxRadius : float;
+                                              layerMask : uint; activeOnly : bool; boundsMode : uint) : bool {
+    return find_nearest_entity_impl(world, cx, cy, true, maxRadius, layerMask, activeOnly, boundsMode)
+}
+
+def public world_find_nearest_entity_filtered_uuid(var world : Runtime2DWorldCtx; cx : float; cy : float;
+                                                   layerMask : uint; activeOnly : bool; boundsMode : uint) : bool {
+    return find_nearest_entity_impl(world, cx, cy, false, 0.0f, layerMask, activeOnly, boundsMode)
 }
 
 def public world_find_nearest_entity_uuid(var world : Runtime2DWorldCtx; cx : float; cy : float; maxRadius : float) : bool {
@@ -3609,14 +3841,198 @@ def public haptics_pulse(var world : Runtime2DWorldCtx; padIndex : uint; lowFreq
     return record_world_op(world, 7u, idx)
 }
 
-def public input_consume_buffered(var world : Runtime2DWorldCtx; actionId : uint) : bool {
-    if (world.errorLatched != 0 || actionId == 0u) {
+def public camera_configure_shake(var world : Runtime2DWorldCtx; maxOffsetX : float; maxOffsetY : float;
+                                  maxRotationRad : float; traumaDecayPerSec : float; frequencyHz : float;
+                                  reducedMotion : bool; traumaCurve : uint) : bool {
+    if (world.errorLatched != 0) {
+        return false
+    }
+    if (!is_nonneg_finite(maxOffsetX) || !is_nonneg_finite(maxOffsetY) || !is_nonneg_finite(maxRotationRad) ||
+        !is_nonneg_finite(traumaDecayPerSec) || !is_pos_finite(frequencyHz) ||
+        (traumaCurve != 2u && traumaCurve != 3u)) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 7u, 56ul, 0u, 0u, "invalid camera shake config")
+        return false
+    }
+    if (world.opCount >= 2048u) {
+        world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 7u, 56ul, 2049u, 2048u, "total op capacity exceeded")
+        return false
+    }
+    if (world.cameraCount >= 64u || world.cameraShakeCmdCount >= 16u) {
+        world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 7u, 56ul, 17u, 16u, "camera shake command capacity exceeded")
+        return false
+    }
+    let sIdx = world.cameraShakeCmdCount
+    let si = int(sIdx)
+    world.cameraShakeCmds[si].maxOffsetX = maxOffsetX
+    world.cameraShakeCmds[si].maxOffsetY = maxOffsetY
+    world.cameraShakeCmds[si].maxRotationRad = maxRotationRad
+    world.cameraShakeCmds[si].traumaDecayPerSec = traumaDecayPerSec
+    world.cameraShakeCmds[si].frequencyHz = frequencyHz
+    world.cameraShakeCmds[si].reducedMotion = reducedMotion ? 1 : 0
+    world.cameraShakeCmds[si].traumaCurve = traumaCurve
+    world.cameraShakeCmdCount = sIdx + 1u
+
+    let idx = world.cameraCount
+    let i = int(idx)
+    world.cameras[i].x = 0.0f
+    world.cameras[i].y = 0.0f
+    world.cameras[i].zoom = 1.0f
+    world.cameras[i].rotation = 0.0f
+    world.cameras[i].setPosition = 0
+    world.cameras[i].setZoom = 0
+    world.cameras[i].setRotation = 0
+    world.cameras[i].snapImmediate = 0
+    world.cameras[i].feelKind = 8
+    world.cameras[i].feelU32A = sIdx
+    world.cameras[i].feelU32B = 0u
+    world.cameraCount = idx + 1u
+    return record_world_op(world, 7u, idx)
+}
+
+def public camera_configure_follow_deadzone(var world : Runtime2DWorldCtx; enabled : bool; dampingTauSec : float;
+                                            deadzoneHalfX : float; deadzoneHalfY : float; deadzoneSoftness : float;
+                                            lookaheadTime : float; maxLookaheadDist : float; lookaheadTauSec : float;
+                                            targetUuidHi : uint64; targetUuidLo : uint64;
+                                            teleportImmediate : bool) : bool {
+    if (world.errorLatched != 0) {
+        return false
+    }
+    if (!is_finite_f32(dampingTauSec) || !is_nonneg_finite(deadzoneHalfX) || !is_nonneg_finite(deadzoneHalfY) ||
+        !is_nonneg_finite(deadzoneSoftness) || !is_nonneg_finite(lookaheadTime) ||
+        !is_nonneg_finite(maxLookaheadDist) || !is_finite_f32(lookaheadTauSec)) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 7u, 56ul, 0u, 0u, "invalid camera follow deadzone config")
+        return false
+    }
+    if (world.opCount >= 2048u) {
+        world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 7u, 56ul, 2049u, 2048u, "total op capacity exceeded")
+        return false
+    }
+    if (world.cameraCount >= 64u || world.cameraFollowCmdCount >= 16u) {
+        world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 7u, 56ul, 17u, 16u, "camera follow command capacity exceeded")
+        return false
+    }
+    let fIdx = world.cameraFollowCmdCount
+    let fi = int(fIdx)
+    world.cameraFollowCmds[fi].enabled = enabled ? 1 : 0
+    world.cameraFollowCmds[fi].dampingTauSec = dampingTauSec
+    world.cameraFollowCmds[fi].deadzoneHalfX = deadzoneHalfX
+    world.cameraFollowCmds[fi].deadzoneHalfY = deadzoneHalfY
+    world.cameraFollowCmds[fi].deadzoneSoftness = deadzoneSoftness
+    world.cameraFollowCmds[fi].lookaheadTime = lookaheadTime
+    world.cameraFollowCmds[fi].maxLookaheadDist = maxLookaheadDist
+    world.cameraFollowCmds[fi].lookaheadTauSec = lookaheadTauSec
+    world.cameraFollowCmds[fi].targetUuidHigh = targetUuidHi
+    world.cameraFollowCmds[fi].targetUuidLow = targetUuidLo
+    world.cameraFollowCmds[fi].teleportImmediate = teleportImmediate ? 1 : 0
+    world.cameraFollowCmdCount = fIdx + 1u
+
+    let idx = world.cameraCount
+    let i = int(idx)
+    world.cameras[i].x = 0.0f
+    world.cameras[i].y = 0.0f
+    world.cameras[i].zoom = 1.0f
+    world.cameras[i].rotation = 0.0f
+    world.cameras[i].setPosition = 0
+    world.cameras[i].setZoom = 0
+    world.cameras[i].setRotation = 0
+    world.cameras[i].snapImmediate = 0
+    world.cameras[i].feelKind = 9
+    world.cameras[i].feelU32A = fIdx
+    world.cameras[i].feelU32B = 0u
+    world.cameraCount = idx + 1u
+    return record_world_op(world, 7u, idx)
+}
+
+def public camera_snapshot_valid(world : Runtime2DWorldCtx) : bool { return world.cameraSnapshot.valid != 0 }
+def public camera_snapshot_generation(world : Runtime2DWorldCtx) : uint64 { return world.cameraSnapshot.cameraGeneration }
+def public camera_snapshot_fixed_x(world : Runtime2DWorldCtx) : float { return world.cameraSnapshot.fixedX }
+def public camera_snapshot_fixed_y(world : Runtime2DWorldCtx) : float { return world.cameraSnapshot.fixedY }
+def public camera_snapshot_fixed_zoom(world : Runtime2DWorldCtx) : float { return world.cameraSnapshot.fixedZoom }
+def public camera_snapshot_fixed_rotation(world : Runtime2DWorldCtx) : float { return world.cameraSnapshot.fixedRotation }
+def public camera_snapshot_visual_x(world : Runtime2DWorldCtx) : float { return world.cameraSnapshot.visualX }
+def public camera_snapshot_visual_y(world : Runtime2DWorldCtx) : float { return world.cameraSnapshot.visualY }
+def public camera_snapshot_visual_zoom(world : Runtime2DWorldCtx) : float { return world.cameraSnapshot.visualZoom }
+def public camera_snapshot_shake_offset_x(world : Runtime2DWorldCtx) : float { return world.cameraSnapshot.shakeOffsetX }
+def public camera_snapshot_shake_offset_y(world : Runtime2DWorldCtx) : float { return world.cameraSnapshot.shakeOffsetY }
+def public camera_snapshot_shake_trauma(world : Runtime2DWorldCtx) : float { return world.cameraSnapshot.shakeTrauma }
+def public camera_snapshot_shake_intensity(world : Runtime2DWorldCtx) : float { return world.cameraSnapshot.shakeIntensity }
+def public camera_snapshot_follow_enabled(world : Runtime2DWorldCtx) : bool { return world.cameraSnapshot.followEnabled != 0 }
+def public camera_snapshot_reduced_motion(world : Runtime2DWorldCtx) : bool { return world.cameraSnapshot.reducedMotion != 0 }
+def public camera_snapshot_pixel_snap(world : Runtime2DWorldCtx) : bool { return world.cameraSnapshot.pixelSnap != 0 }
+def public camera_snapshot_clamp_to_bounds(world : Runtime2DWorldCtx) : bool { return world.cameraSnapshot.clampToBounds != 0 }
+
+// ============================================================================
+// Group 7: Read-Only UI Component State Feedback (1:1 Parity)
+// ============================================================================
+
+def public ui_state_theme_id(world : Runtime2DWorldCtx) : string { return world.uiFeedback.activeThemeId }
+def public ui_state_theme_generation(world : Runtime2DWorldCtx) : uint64 { return world.uiFeedback.themeGeneration }
+def public ui_active_toast_count(world : Runtime2DWorldCtx) : uint { return world.uiFeedback.activeToastCount }
+def public ui_state_queued_toast_count(world : Runtime2DWorldCtx) : uint { return world.uiFeedback.queuedToastCount }
+def public ui_state_virtual_list_count(world : Runtime2DWorldCtx) : uint { return world.uiFeedback.activeVirtualListCount }
+def public ui_state_has_pending_theme_switch(world : Runtime2DWorldCtx) : bool { return world.uiFeedback.hasPendingThemeSwitch != 0 }
+def public ui_state_has_active_confirm(world : Runtime2DWorldCtx) : bool { return world.uiFeedback.hasActiveConfirmDialog != 0 }
+def public ui_state_active_confirm_armed(world : Runtime2DWorldCtx) : bool { return world.uiFeedback.activeConfirmArmed != 0 }
+def public ui_last_confirm_has_result(world : Runtime2DWorldCtx) : bool { return world.uiFeedback.lastConfirmHasResult != 0 }
+def public ui_last_confirm_outcome(world : Runtime2DWorldCtx) : uint { return world.uiFeedback.lastConfirmOutcome }
+def public ui_last_confirm_request_tag(world : Runtime2DWorldCtx) : uint64 { return world.uiFeedback.lastConfirmRequestTag }
+def public ui_last_confirm_window_id(world : Runtime2DWorldCtx) : string { return world.uiFeedback.lastConfirmWindowId }
+def public ui_last_confirm_guard_blocked(world : Runtime2DWorldCtx) : bool { return world.uiFeedback.lastConfirmGuardBlocked != 0 }
+
+def private find_ui_virtual_list_slot(world : Runtime2DWorldCtx; listId : string) : int {
+    let n = world.uiVirtualListCount < 16u ? int(world.uiVirtualListCount) : 16
+    for (i in range(n)) {
+        if (world.uiVirtualLists[i].listId == listId) {
+            return i
+        }
+    }
+    return -1
+}
+
+def public ui_virtual_list_exists(world : Runtime2DWorldCtx; listId : string) : bool {
+    return find_ui_virtual_list_slot(world, listId) >= 0
+}
+def public ui_virtual_list_total_count(world : Runtime2DWorldCtx; listId : string) : uint {
+    let idx = find_ui_virtual_list_slot(world, listId)
+    return idx >= 0 ? world.uiVirtualLists[idx].totalItemCount : 0u
+}
+def public ui_virtual_list_first_visible(world : Runtime2DWorldCtx; listId : string) : uint {
+    let idx = find_ui_virtual_list_slot(world, listId)
+    return idx >= 0 ? world.uiVirtualLists[idx].firstVisible : 0u
+}
+def public ui_virtual_list_visible_count(world : Runtime2DWorldCtx; listId : string) : uint {
+    let idx = find_ui_virtual_list_slot(world, listId)
+    return idx >= 0 ? world.uiVirtualLists[idx].visibleCount : 0u
+}
+def public ui_virtual_list_selected_index(world : Runtime2DWorldCtx; listId : string) : int {
+    let idx = find_ui_virtual_list_slot(world, listId)
+    return idx >= 0 ? world.uiVirtualLists[idx].selectedItemIndex : -1
+}
+def public ui_virtual_list_selected_key(world : Runtime2DWorldCtx; listId : string) : uint64 {
+    let idx = find_ui_virtual_list_slot(world, listId)
+    return idx >= 0 ? world.uiVirtualLists[idx].selectedItemKey : 0ul
+}
+def public ui_virtual_list_scroll_offset(world : Runtime2DWorldCtx; listId : string) : float {
+    let idx = find_ui_virtual_list_slot(world, listId)
+    return idx >= 0 ? world.uiVirtualLists[idx].scrollOffsetPx : 0.0f
+}
+def public ui_virtual_list_max_scroll_offset(world : Runtime2DWorldCtx; listId : string) : float {
+    let idx = find_ui_virtual_list_slot(world, listId)
+    return idx >= 0 ? world.uiVirtualLists[idx].maxScrollOffsetPx : 0.0f
+}
+
+def public input_consume_buffered(var world : Runtime2DWorldCtx; actionId : uint64) : bool {
+    if (world.errorLatched != 0 || actionId == 0ul) {
         return false
     }
     let n = world.bufferedActionCount < 64u ? int(world.bufferedActionCount) : 64
     for (i in range(n)) {
         if (world.bufferedActionIds[i] == actionId) {
-            world.bufferedActionIds[i] = 0u
+            world.bufferedActionIds[i] = 0ul
             if (world.consumedBufferedCount < 64u) {
                 world.consumedBufferedIds[int(world.consumedBufferedCount)] = actionId
                 world.consumedBufferedCount = world.consumedBufferedCount + 1u
@@ -3627,8 +4043,8 @@ def public input_consume_buffered(var world : Runtime2DWorldCtx; actionId : uint
     return false
 }
 
-def public input_has_combo_match(world : Runtime2DWorldCtx; comboId : uint) : bool {
-    if (world.errorLatched != 0 || comboId == 0u) {
+def public input_has_combo_match(world : Runtime2DWorldCtx; comboId : uint64) : bool {
+    if (world.errorLatched != 0 || comboId == 0ul) {
         return false
     }
     let n = world.comboMatchCount < 16u ? int(world.comboMatchCount) : 16
@@ -3638,4 +4054,50 @@ def public input_has_combo_match(world : Runtime2DWorldCtx; comboId : uint) : bo
         }
     }
     return false
+}
+
+def public input_buffered_action_count(world : Runtime2DWorldCtx) : uint {
+    if (world.errorLatched != 0) {
+        return 0u
+    }
+    let n = world.bufferedActionCount < 64u ? int(world.bufferedActionCount) : 64
+    var active = 0u
+    for (i in range(n)) {
+        if (world.bufferedActionIds[i] != 0ul) {
+            active = active + 1u
+        }
+    }
+    return active
+}
+
+def public input_buffered_action_id_at(world : Runtime2DWorldCtx; index : uint) : uint64 {
+    if (world.errorLatched != 0 || index >= 64u) {
+        return 0ul
+    }
+    let n = world.bufferedActionCount < 64u ? int(world.bufferedActionCount) : 64
+    var active = 0u
+    for (i in range(n)) {
+        let id = world.bufferedActionIds[i]
+        if (id != 0ul) {
+            if (active == index) {
+                return id
+            }
+            active = active + 1u
+        }
+    }
+    return 0ul
+}
+
+def public input_active_combo_match_count(world : Runtime2DWorldCtx) : uint {
+    if (world.errorLatched != 0) {
+        return 0u
+    }
+    return world.comboMatchCount < 16u ? world.comboMatchCount : 16u
+}
+
+def public input_active_combo_match_id_at(world : Runtime2DWorldCtx; index : uint) : uint64 {
+    if (world.errorLatched != 0 || index >= world.comboMatchCount || index >= 16u) {
+        return 0ul
+    }
+    return world.comboMatchIds[int(index)]
 }

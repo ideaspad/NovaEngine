@@ -818,7 +818,7 @@ const ScriptEntitySnapshot* ResolveCachedEntity(ScriptWorldBridgeCtx& ctx, uint3
 // --- Group 1: Step, Input Actions, Pointers, UI Action Events & Candidate RNG ---
 uint64_t WorldKeyFn(const ScriptWorldBridgeCtx& ctx) { return ctx.stepInfo.worldKey; }
 uint64_t WorldSimTickFn(const ScriptWorldBridgeCtx& ctx) { return ctx.stepInfo.simTick; }
-float WorldFixedDtFn(const ScriptWorldBridgeCtx& ctx) { return static_cast<float>(ctx.stepInfo.fixedDt); }
+double WorldFixedDtFn(const ScriptWorldBridgeCtx& ctx) { return ctx.stepInfo.fixedDt; }
 uint32_t WorldLevelIdFn(const ScriptWorldBridgeCtx& ctx) { return ctx.stepInfo.levelId; }
 uint32_t WorldScriptVersionFn(const ScriptWorldBridgeCtx& ctx) { return ctx.stepInfo.scriptVersion; }
 bool WorldIsResetPhaseFn(const ScriptWorldBridgeCtx& ctx) { return ctx.stepInfo.phase == ScriptCallPhase::ResetCandidate; }
@@ -850,6 +850,59 @@ bool ReadActionJustReleasedFn(ScriptWorldBridgeCtx& ctx, uint64_t actionId) {
 bool ReadActionBufferedFn(ScriptWorldBridgeCtx& ctx, uint64_t actionId) {
     const ScriptActionState* st = ResolveCachedAction(ctx, actionId);
     return st != nullptr && st->buffered;
+}
+uint32_t InputDeclaredActionCountFn(const ScriptWorldBridgeCtx& ctx) {
+    if (ctx.world == nullptr) {
+        return 0u;
+    }
+    const uint32_t n = ctx.world->DeclaredActionCount();
+    return n < 64u ? n : 64u;
+}
+bool ResolveActionAt(ScriptWorldBridgeCtx& ctx, uint32_t index, ScriptActionState& out) noexcept {
+    out = ScriptActionState{};
+    if (ctx.world == nullptr) {
+        return false;
+    }
+    if (index >= 64u) {
+        const Error err{ErrorCode::InvalidArgument, StringView("Runtime2D.Script"),
+                        StringView("action index out of range"), 3u};
+        ctx.world->LatchScriptFault(err);
+        return false;
+    }
+    const Result<ScriptActionState> res = ctx.world->ReadActionAt(index);
+    if (res.IsErr()) {
+        return false;
+    }
+    out = res.Value();
+    return true;
+}
+uint64_t InputReadActionAtIdFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    ScriptActionState st{};
+    return ResolveActionAt(ctx, index, st) ? st.actionId : 0u;
+}
+float InputReadActionAtXFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    ScriptActionState st{};
+    return ResolveActionAt(ctx, index, st) ? st.x : 0.0f;
+}
+float InputReadActionAtYFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    ScriptActionState st{};
+    return ResolveActionAt(ctx, index, st) ? st.y : 0.0f;
+}
+bool InputReadActionAtHeldFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    ScriptActionState st{};
+    return ResolveActionAt(ctx, index, st) && st.held;
+}
+bool InputReadActionAtJustPressedFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    ScriptActionState st{};
+    return ResolveActionAt(ctx, index, st) && st.justPressed;
+}
+bool InputReadActionAtJustReleasedFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    ScriptActionState st{};
+    return ResolveActionAt(ctx, index, st) && st.justReleased;
+}
+bool InputReadActionAtBufferedFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    ScriptActionState st{};
+    return ResolveActionAt(ctx, index, st) && st.buffered;
 }
 bool IsKeyHeldFn(ScriptWorldBridgeCtx& ctx, uint32_t keyCode) {
     if (ctx.world == nullptr) {
@@ -1058,6 +1111,14 @@ float EntityWorldYFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
 float EntityWorldRotationFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
     const ScriptEntitySnapshot* e = ResolveCachedEntity(ctx, index);
     return e != nullptr ? e->world.rotation : 0.0f;
+}
+float EntityWorldScaleXFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    const ScriptEntitySnapshot* e = ResolveCachedEntity(ctx, index);
+    return e != nullptr ? e->world.scaleX : 1.0f;
+}
+float EntityWorldScaleYFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    const ScriptEntitySnapshot* e = ResolveCachedEntity(ctx, index);
+    return e != nullptr ? e->world.scaleY : 1.0f;
 }
 float EntityVxFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
     const ScriptEntitySnapshot* e = ResolveCachedEntity(ctx, index);
@@ -1692,6 +1753,26 @@ uint32_t FirstErrorCodeFn(const ScriptWorldBridgeCtx& ctx) {
     }
     return ctx.world != nullptr ? static_cast<uint32_t>(ctx.world->FirstErrorRecord().code) : 0u;
 }
+uint32_t PresActiveReceiptCountFn(const ScriptWorldBridgeCtx& ctx) {
+    if (ctx.world == nullptr) {
+        return 0u;
+    }
+    const uint32_t n = ctx.world->ActivePresentationReceiptCount();
+    return n < 64u ? n : 64u;
+}
+uint32_t PresValidateTicketGenerationFn(const ScriptWorldBridgeCtx& ctx, uint64_t ticketWorldKey,
+                                        uint64_t ticketRequestId, uint32_t ticketProgramVersion) {
+    if (ctx.world == nullptr) {
+        return static_cast<uint32_t>(nova::presentation::contract::ContractError::InvalidState);
+    }
+    nova::presentation::contract::AsyncTicket ticket{};
+    ticket.requestId = ticketRequestId;
+    ticket.session = 1u;
+    ticket.world.raw = ticketWorldKey;
+    ticket.programVersion = ticketProgramVersion;
+    const Result<void> res = ctx.world->ValidateTicketGeneration(ticket);
+    return static_cast<uint32_t>(ErrorCodeToContractError(res.Code()));
+}
 uint64_t PresReceiptIdAtFn(const ScriptWorldBridgeCtx& ctx, uint32_t index) {
     // Keep the same bounded active window as Nano's receiptIds[64] snapshot.
     if (ctx.world == nullptr || index >= 64u) {
@@ -1699,6 +1780,9 @@ uint64_t PresReceiptIdAtFn(const ScriptWorldBridgeCtx& ctx, uint32_t index) {
     }
     IScriptWorldContext::PresentationReceiptSummary summary{};
     return ctx.world->ReadActivePresentationReceiptAt(index, summary) ? summary.requestId : 0u;
+}
+bool PresReceiptExistsFn(const ScriptWorldBridgeCtx& ctx, uint64_t requestId) {
+    return ctx.world != nullptr && requestId != 0u && ctx.world->QueryPresentationReceipt(requestId).IsOk();
 }
 int32_t PresReceiptStatusFn(const ScriptWorldBridgeCtx& ctx, uint64_t requestId) {
     if (ctx.world == nullptr || requestId == 0u) {
@@ -1730,6 +1814,28 @@ uint64_t PresReceiptHandleFn(const ScriptWorldBridgeCtx& ctx, uint64_t requestId
     }
     const auto& rcpt = res.Value();
     return rcpt.resultHandle.IsValid() ? static_cast<uint64_t>(rcpt.resultHandle.slot) : uint64_t{0u};
+}
+uint32_t PresReceiptHandleKindFn(const ScriptWorldBridgeCtx& ctx, uint64_t requestId) {
+    if (ctx.world == nullptr || requestId == 0u) {
+        return 0u;
+    }
+    const auto res = ctx.world->QueryPresentationReceipt(requestId);
+    if (res.IsErr()) {
+        return 0u;
+    }
+    const auto& rcpt = res.Value();
+    return rcpt.resultHandle.IsValid() ? static_cast<uint32_t>(rcpt.resultHandle.kind) : 0u;
+}
+uint32_t PresReceiptHandleGenerationFn(const ScriptWorldBridgeCtx& ctx, uint64_t requestId) {
+    if (ctx.world == nullptr || requestId == 0u) {
+        return 0u;
+    }
+    const auto res = ctx.world->QueryPresentationReceipt(requestId);
+    if (res.IsErr()) {
+        return 0u;
+    }
+    const auto& rcpt = res.Value();
+    return rcpt.resultHandle.IsValid() ? rcpt.resultHandle.generation : 0u;
 }
 uint32_t PresReceiptPlayGenFn(const ScriptWorldBridgeCtx& ctx, uint64_t requestId) {
     if (ctx.world == nullptr || requestId == 0u) {
@@ -2713,8 +2819,258 @@ bool WorldFindNearestEntityFilteredFn(ScriptWorldBridgeCtx& ctx, float cx, float
     return true;
 }
 
+bool WorldFindNearestEntityFilteredUuidFn(ScriptWorldBridgeCtx& ctx, float cx, float cy,
+                                          uint32_t layerMask, bool activeOnly, uint32_t boundsMode) {
+    ctx.nearestEntity.Reset();
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
+        return false;
+    }
+    const uint32_t nextOp = ctx.batch.totalOps + 1u;
+    if (!isfinite(cx) || !isfinite(cy) || boundsMode > static_cast<uint32_t>(ScriptSpatialBoundsMode::EntityBounds)) {
+        LatchBridgeFirstError(ctx, nova::presentation::contract::ContractError::InvalidArgument,
+                              nova::presentation::contract::ErrorStage::SemanticValidate, nextOp, 55u);
+        return false;
+    }
+    ScriptSpatialQueryFilter filter{};
+    filter.layerMask = layerMask;
+    filter.activeOnly = activeOnly;
+    filter.boundsMode = static_cast<ScriptSpatialBoundsMode>(boundsMode);
+    const Result<Optional<ScriptNearestEntityMatch>> res = ctx.world->FindNearestEntity(Vec2(cx, cy), filter);
+    if (res.IsErr()) {
+        LatchBridgeFirstError(ctx, ErrorCodeToContractError(res.Code()),
+                              nova::presentation::contract::ErrorStage::FixedStepPreflight, nextOp, 55u);
+        return false;
+    }
+    if (!res.Value().HasValue()) {
+        return false;
+    }
+    const ScriptNearestEntityMatch& match = res.Value().Value();
+    ctx.nearestEntity.hit = true;
+    ctx.nearestEntity.worldKey = match.ref.worldKey != 0u ? match.ref.worldKey : ctx.stepInfo.worldKey;
+    ctx.nearestEntity.uuid = match.uuid;
+    ctx.nearestEntity.entityIndex = ResolveNearestEntitySnapshotIndex(ctx, match.uuid);
+    ctx.nearestEntity.distanceSquared = match.distanceSquared;
+    return true;
+}
+
 float WorldNearestEntityDistSqFn(const ScriptWorldBridgeCtx& ctx) {
     return ctx.nearestEntity.hit ? ctx.nearestEntity.distanceSquared : 0.0f;
+}
+
+bool CameraConfigureShakeFn(ScriptWorldBridgeCtx& ctx, float maxOffsetX, float maxOffsetY, float maxRotationRad,
+                            float traumaDecayPerSec, float frequencyHz, bool reducedMotion, uint32_t traumaCurve) {
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
+        return false;
+    }
+    const uint32_t nextOp = ctx.batch.totalOps + 1u;
+    if (!ValidateNonNegativeFinite(maxOffsetX) || !ValidateNonNegativeFinite(maxOffsetY) ||
+        !ValidateNonNegativeFinite(maxRotationRad) || !ValidateNonNegativeFinite(traumaDecayPerSec) ||
+        !ValidatePositiveFinite(frequencyHz) ||
+        (traumaCurve != static_cast<uint32_t>(ScriptCameraTraumaCurve::Quadratic) &&
+         traumaCurve != static_cast<uint32_t>(ScriptCameraTraumaCurve::Cubic))) {
+        LatchBridgeFirstError(ctx, nova::presentation::contract::ContractError::InvalidArgument,
+                              nova::presentation::contract::ErrorStage::SemanticValidate, nextOp, 56u);
+        return false;
+    }
+    uint32_t opIdx = 0u;
+    if (!BeginBridgeCoreOp(ctx, ScriptUnifiedOpCode::StageCameraRequest, 32u, opIdx)) {
+        return false;
+    }
+    ScriptCameraShakeConfig cfg{};
+    cfg.maxOffsetX = maxOffsetX;
+    cfg.maxOffsetY = maxOffsetY;
+    cfg.maxRotationRadians = maxRotationRad;
+    cfg.traumaDecayPerSecond = traumaDecayPerSec;
+    cfg.frequencyHz = frequencyHz;
+    cfg.reducedMotion = reducedMotion;
+    cfg.traumaCurve = static_cast<ScriptCameraTraumaCurve>(traumaCurve);
+    return FinishBridgeCoreOp(ctx, opIdx, ctx.world->ConfigureCameraShake(cfg));
+}
+
+bool CameraConfigureFollowDeadzoneFn(ScriptWorldBridgeCtx& ctx, bool enabled, float dampingTauSec, float deadzoneHalfX,
+                                     float deadzoneHalfY, float deadzoneSoftness, float lookaheadTime,
+                                     float maxLookaheadDist, float lookaheadTauSec, uint64_t targetUuidHi,
+                                     uint64_t targetUuidLo, bool teleportImmediate) {
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
+        return false;
+    }
+    const uint32_t nextOp = ctx.batch.totalOps + 1u;
+    if (!isfinite(dampingTauSec) || !ValidateNonNegativeFinite(deadzoneHalfX) ||
+        !ValidateNonNegativeFinite(deadzoneHalfY) || !ValidateNonNegativeFinite(deadzoneSoftness) ||
+        !ValidateNonNegativeFinite(lookaheadTime) || !ValidateNonNegativeFinite(maxLookaheadDist) ||
+        !isfinite(lookaheadTauSec)) {
+        LatchBridgeFirstError(ctx, nova::presentation::contract::ContractError::InvalidArgument,
+                              nova::presentation::contract::ErrorStage::SemanticValidate, nextOp, 56u);
+        return false;
+    }
+    uint32_t opIdx = 0u;
+    if (!BeginBridgeCoreOp(ctx, ScriptUnifiedOpCode::StageCameraRequest, 48u, opIdx)) {
+        return false;
+    }
+    ScriptCameraFollowDeadzoneConfig cfg{};
+    cfg.enabled = enabled;
+    cfg.dampingTauSeconds = dampingTauSec;
+    cfg.deadzoneHalfSize = Vec2(deadzoneHalfX, deadzoneHalfY);
+    cfg.deadzoneSoftness = deadzoneSoftness;
+    cfg.lookaheadTime = lookaheadTime;
+    cfg.maxLookaheadDistance = maxLookaheadDist;
+    cfg.lookaheadTauSeconds = lookaheadTauSec;
+    cfg.targetEntityUuid = ScriptEntityUuid{targetUuidHi, targetUuidLo};
+    cfg.teleportImmediate = teleportImmediate;
+    return FinishBridgeCoreOp(ctx, opIdx, ctx.world->ConfigureCameraFollowDeadzone(cfg));
+}
+
+bool CameraSnapshotValidFn(const ScriptWorldBridgeCtx& ctx) {
+    return ctx.world != nullptr && ctx.world->QueryCameraSnapshot().valid;
+}
+uint64_t CameraSnapshotGenerationFn(const ScriptWorldBridgeCtx& ctx) {
+    return ctx.world != nullptr ? ctx.world->QueryCameraSnapshot().cameraGeneration : 0u;
+}
+float CameraSnapshotFixedXFn(const ScriptWorldBridgeCtx& ctx) {
+    return ctx.world != nullptr ? ctx.world->QueryCameraSnapshot().fixedPosition.x : 0.0f;
+}
+float CameraSnapshotFixedYFn(const ScriptWorldBridgeCtx& ctx) {
+    return ctx.world != nullptr ? ctx.world->QueryCameraSnapshot().fixedPosition.y : 0.0f;
+}
+float CameraSnapshotFixedZoomFn(const ScriptWorldBridgeCtx& ctx) {
+    return ctx.world != nullptr ? ctx.world->QueryCameraSnapshot().fixedZoom : 1.0f;
+}
+float CameraSnapshotFixedRotationFn(const ScriptWorldBridgeCtx& ctx) {
+    return ctx.world != nullptr ? ctx.world->QueryCameraSnapshot().fixedRotation : 0.0f;
+}
+float CameraSnapshotVisualXFn(const ScriptWorldBridgeCtx& ctx) {
+    return ctx.world != nullptr ? ctx.world->QueryCameraSnapshot().visualPosition.x : 0.0f;
+}
+float CameraSnapshotVisualYFn(const ScriptWorldBridgeCtx& ctx) {
+    return ctx.world != nullptr ? ctx.world->QueryCameraSnapshot().visualPosition.y : 0.0f;
+}
+float CameraSnapshotVisualZoomFn(const ScriptWorldBridgeCtx& ctx) {
+    return ctx.world != nullptr ? ctx.world->QueryCameraSnapshot().visualZoom : 1.0f;
+}
+float CameraSnapshotShakeOffsetXFn(const ScriptWorldBridgeCtx& ctx) {
+    return ctx.world != nullptr ? ctx.world->QueryCameraSnapshot().shakeOffset.x : 0.0f;
+}
+float CameraSnapshotShakeOffsetYFn(const ScriptWorldBridgeCtx& ctx) {
+    return ctx.world != nullptr ? ctx.world->QueryCameraSnapshot().shakeOffset.y : 0.0f;
+}
+float CameraSnapshotShakeTraumaFn(const ScriptWorldBridgeCtx& ctx) {
+    return ctx.world != nullptr ? ctx.world->QueryCameraSnapshot().shakeTrauma : 0.0f;
+}
+float CameraSnapshotShakeIntensityFn(const ScriptWorldBridgeCtx& ctx) {
+    return ctx.world != nullptr ? ctx.world->QueryCameraSnapshot().shakeIntensity : 0.0f;
+}
+bool CameraSnapshotFollowEnabledFn(const ScriptWorldBridgeCtx& ctx) {
+    return ctx.world != nullptr && ctx.world->QueryCameraSnapshot().followEnabled;
+}
+bool CameraSnapshotReducedMotionFn(const ScriptWorldBridgeCtx& ctx) {
+    return ctx.world != nullptr && ctx.world->QueryCameraSnapshot().reducedMotion;
+}
+bool CameraSnapshotPixelSnapFn(const ScriptWorldBridgeCtx& ctx) {
+    return ctx.world != nullptr && ctx.world->QueryCameraSnapshot().pixelSnap;
+}
+bool CameraSnapshotClampToBoundsFn(const ScriptWorldBridgeCtx& ctx) {
+    return ctx.world != nullptr && ctx.world->QueryCameraSnapshot().clampToBounds;
+}
+
+// --- Group 7: Read-Only UI Component State Feedback (1:1 NanoAOT parity) ---
+char* UiStateThemeIdFn(const ScriptWorldBridgeCtx& ctx, das::Context* dasCtx, das::LineInfoArg* at) {
+    if (ctx.world == nullptr) {
+        return nullptr;
+    }
+    const ScriptUiStateFeedback fb = ctx.world->QueryUiStateFeedback();
+    return AllocDasString(dasCtx, at, fb.ActiveThemeId());
+}
+uint64_t UiStateThemeGenerationFn(const ScriptWorldBridgeCtx& ctx) {
+    return ctx.world != nullptr ? ctx.world->QueryUiStateFeedback().themeGeneration : 0u;
+}
+uint32_t UiActiveToastCountFn(const ScriptWorldBridgeCtx& ctx) {
+    return ctx.world != nullptr ? ctx.world->ActiveUiToastCount() : 0u;
+}
+uint32_t UiStateQueuedToastCountFn(const ScriptWorldBridgeCtx& ctx) {
+    return ctx.world != nullptr ? ctx.world->QueryUiStateFeedback().queuedToastCount : 0u;
+}
+uint32_t UiStateVirtualListCountFn(const ScriptWorldBridgeCtx& ctx) {
+    return ctx.world != nullptr ? ctx.world->QueryUiStateFeedback().activeVirtualListCount : 0u;
+}
+bool UiStateHasPendingThemeSwitchFn(const ScriptWorldBridgeCtx& ctx) {
+    return ctx.world != nullptr && ctx.world->QueryUiStateFeedback().hasPendingThemeSwitch;
+}
+bool UiStateHasActiveConfirmFn(const ScriptWorldBridgeCtx& ctx) {
+    return ctx.world != nullptr && ctx.world->QueryUiStateFeedback().hasActiveConfirmDialog;
+}
+bool UiStateActiveConfirmArmedFn(const ScriptWorldBridgeCtx& ctx) {
+    return ctx.world != nullptr && ctx.world->QueryUiStateFeedback().activeConfirmArmed;
+}
+bool UiLastConfirmHasResultFn(const ScriptWorldBridgeCtx& ctx) {
+    return ctx.world != nullptr && ctx.world->LastUiConfirmResult().hasResult;
+}
+uint32_t UiLastConfirmOutcomeFn(const ScriptWorldBridgeCtx& ctx) {
+    return ctx.world != nullptr ? static_cast<uint32_t>(ctx.world->LastUiConfirmResult().outcome) : 0u;
+}
+uint64_t UiLastConfirmRequestTagFn(const ScriptWorldBridgeCtx& ctx) {
+    return ctx.world != nullptr ? ctx.world->LastUiConfirmResult().requestTag : 0u;
+}
+char* UiLastConfirmWindowIdFn(const ScriptWorldBridgeCtx& ctx, das::Context* dasCtx, das::LineInfoArg* at) {
+    if (ctx.world == nullptr) {
+        return nullptr;
+    }
+    const ScriptUiConfirmResultFeedback cf = ctx.world->LastUiConfirmResult();
+    return AllocDasString(dasCtx, at, cf.WindowId());
+}
+bool UiLastConfirmGuardBlockedFn(const ScriptWorldBridgeCtx& ctx) {
+    return ctx.world != nullptr && ctx.world->LastUiConfirmResult().guardBlockedPrematureConfirm;
+}
+bool UiVirtualListExistsFn(const ScriptWorldBridgeCtx& ctx, const char* listId) {
+    return ctx.world != nullptr && ctx.world->QueryUiVirtualListRange(SafeView(listId)).IsOk();
+}
+uint32_t UiVirtualListTotalCountFn(const ScriptWorldBridgeCtx& ctx, const char* listId) {
+    if (ctx.world == nullptr) {
+        return 0u;
+    }
+    const auto res = ctx.world->QueryUiVirtualListRange(SafeView(listId));
+    return res.IsOk() ? res.Value().totalItemCount : 0u;
+}
+uint32_t UiVirtualListFirstVisibleFn(const ScriptWorldBridgeCtx& ctx, const char* listId) {
+    if (ctx.world == nullptr) {
+        return 0u;
+    }
+    const auto res = ctx.world->QueryUiVirtualListRange(SafeView(listId));
+    return res.IsOk() ? res.Value().firstVisible : 0u;
+}
+uint32_t UiVirtualListVisibleCountFn(const ScriptWorldBridgeCtx& ctx, const char* listId) {
+    if (ctx.world == nullptr) {
+        return 0u;
+    }
+    const auto res = ctx.world->QueryUiVirtualListRange(SafeView(listId));
+    return res.IsOk() ? res.Value().visibleCount : 0u;
+}
+int32_t UiVirtualListSelectedIndexFn(const ScriptWorldBridgeCtx& ctx, const char* listId) {
+    if (ctx.world == nullptr) {
+        return -1;
+    }
+    const auto res = ctx.world->QueryUiVirtualListRange(SafeView(listId));
+    return res.IsOk() ? res.Value().selectedItemIndex : -1;
+}
+uint64_t UiVirtualListSelectedKeyFn(const ScriptWorldBridgeCtx& ctx, const char* listId) {
+    if (ctx.world == nullptr) {
+        return 0u;
+    }
+    const auto res = ctx.world->QueryUiVirtualListRange(SafeView(listId));
+    return res.IsOk() ? res.Value().selectedItemKey : 0u;
+}
+float UiVirtualListScrollOffsetFn(const ScriptWorldBridgeCtx& ctx, const char* listId) {
+    if (ctx.world == nullptr) {
+        return 0.0f;
+    }
+    const auto res = ctx.world->QueryUiVirtualListRange(SafeView(listId));
+    return res.IsOk() ? res.Value().scrollOffsetPx : 0.0f;
+}
+float UiVirtualListMaxScrollOffsetFn(const ScriptWorldBridgeCtx& ctx, const char* listId) {
+    if (ctx.world == nullptr) {
+        return 0.0f;
+    }
+    const auto res = ctx.world->QueryUiVirtualListRange(SafeView(listId));
+    return res.IsOk() ? res.Value().maxScrollOffsetPx : 0.0f;
 }
 
 bool CameraAddTraumaFn(ScriptWorldBridgeCtx& ctx, float amount) {
@@ -2836,7 +3192,7 @@ bool HapticsPulseFn(ScriptWorldBridgeCtx& ctx, uint32_t padIndex, float lowFreq,
     return FinishBridgeCoreOp(ctx, opIdx, ctx.world->TriggerHapticsPulse(padIndex, lowFreq, highFreq, durationMs));
 }
 
-bool InputConsumeBufferedFn(ScriptWorldBridgeCtx& ctx, uint32_t actionId) {
+bool InputConsumeBufferedFn(ScriptWorldBridgeCtx& ctx, uint64_t actionId) {
     if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError ||
         actionId == 0u) {
         return false;
@@ -2844,12 +3200,42 @@ bool InputConsumeBufferedFn(ScriptWorldBridgeCtx& ctx, uint32_t actionId) {
     return ctx.world->ConsumeBufferedAction(actionId);
 }
 
-bool InputHasComboMatchFn(const ScriptWorldBridgeCtx& ctx, uint32_t comboId) {
+bool InputHasComboMatchFn(const ScriptWorldBridgeCtx& ctx, uint64_t comboId) {
     if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError ||
         comboId == 0u) {
         return false;
     }
     return ctx.world->HasComboMatch(comboId);
+}
+
+uint32_t InputBufferedActionCountFn(const ScriptWorldBridgeCtx& ctx) {
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
+        return 0u;
+    }
+    const uint32_t n = ctx.world->BufferedActionCount();
+    return n < 64u ? n : 64u;
+}
+
+uint64_t InputBufferedActionIdAtFn(const ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError || index >= 64u) {
+        return 0u;
+    }
+    return ctx.world->BufferedActionIdAt(index);
+}
+
+uint32_t InputActiveComboMatchCountFn(const ScriptWorldBridgeCtx& ctx) {
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
+        return 0u;
+    }
+    const uint32_t n = ctx.world->ActiveComboMatchCount();
+    return n < 16u ? n : 16u;
+}
+
+uint64_t InputActiveComboMatchIdAtFn(const ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError || index >= 16u) {
+        return 0u;
+    }
+    return ctx.world->ActiveComboMatchIdAt(index);
 }
 
 class Module_NovaRuntime2D final : public das::Module {
@@ -2894,6 +3280,40 @@ public:
         das::addConstant<int32_t>(*this, "SCRIPT_RECEIPT_STALE", 6);
         das::addConstant<int32_t>(*this, "SCRIPT_RECEIPT_PUBLISHED", 7);
 
+        // ContractError / nova::ErrorCode 0..28 named constants (1:1 with error.hpp & tickets.hpp).
+        static_assert(static_cast<int32_t>(ErrorCode::Ok) == 0);
+        static_assert(static_cast<int32_t>(ErrorCode::BufferTooSmall) == 28);
+        static_assert(static_cast<int32_t>(nova::presentation::contract::ContractError::BufferTooSmall) == 28);
+        das::addConstant<int32_t>(*this, "SCRIPT_ERR_OK", 0);
+        das::addConstant<int32_t>(*this, "SCRIPT_ERR_INVALID_ARGUMENT", 1);
+        das::addConstant<int32_t>(*this, "SCRIPT_ERR_NOT_FOUND", 2);
+        das::addConstant<int32_t>(*this, "SCRIPT_ERR_ALREADY_EXISTS", 3);
+        das::addConstant<int32_t>(*this, "SCRIPT_ERR_OUT_OF_CAPACITY", 4);
+        das::addConstant<int32_t>(*this, "SCRIPT_ERR_CYCLIC_DEPENDENCY", 5);
+        das::addConstant<int32_t>(*this, "SCRIPT_ERR_MISSING_DEPENDENCY", 6);
+        das::addConstant<int32_t>(*this, "SCRIPT_ERR_INVALID_HANDLE", 7);
+        das::addConstant<int32_t>(*this, "SCRIPT_ERR_INVALID_STATE", 8);
+        das::addConstant<int32_t>(*this, "SCRIPT_ERR_VERSION_MISMATCH", 9);
+        das::addConstant<int32_t>(*this, "SCRIPT_ERR_COMPILE_FAILED", 10);
+        das::addConstant<int32_t>(*this, "SCRIPT_ERR_IO_ERROR", 11);
+        das::addConstant<int32_t>(*this, "SCRIPT_ERR_UNSUPPORTED_PLATFORM", 12);
+        das::addConstant<int32_t>(*this, "SCRIPT_ERR_DEVICE_LOST", 13);
+        das::addConstant<int32_t>(*this, "SCRIPT_ERR_SURFACE_LOST", 14);
+        das::addConstant<int32_t>(*this, "SCRIPT_ERR_INTERNAL_ERROR", 15);
+        das::addConstant<int32_t>(*this, "SCRIPT_ERR_CANCELED", 16);
+        das::addConstant<int32_t>(*this, "SCRIPT_ERR_QUOTA_EXCEEDED", 17);
+        das::addConstant<int32_t>(*this, "SCRIPT_ERR_INCOMPATIBLE_CONTENT", 18);
+        das::addConstant<int32_t>(*this, "SCRIPT_ERR_OUT_OF_MEMORY", 19);
+        das::addConstant<int32_t>(*this, "SCRIPT_ERR_SIZE_OVERFLOW", 20);
+        das::addConstant<int32_t>(*this, "SCRIPT_ERR_INVALID_ALIGNMENT", 21);
+        das::addConstant<int32_t>(*this, "SCRIPT_ERR_CROSS_CONTEXT", 22);
+        das::addConstant<int32_t>(*this, "SCRIPT_ERR_DUPLICATE_KEY", 23);
+        das::addConstant<int32_t>(*this, "SCRIPT_ERR_INVALID_ENCODING", 24);
+        das::addConstant<int32_t>(*this, "SCRIPT_ERR_OVERFLOW", 25);
+        das::addConstant<int32_t>(*this, "SCRIPT_ERR_SINGULAR_MATRIX", 26);
+        das::addConstant<int32_t>(*this, "SCRIPT_ERR_STALE_LEASE", 27);
+        das::addConstant<int32_t>(*this, "SCRIPT_ERR_BUFFER_TOO_SMALL", 28);
+
         const auto mod = das::SideEffects::modifyExternal;
         const auto rd = das::SideEffects::accessExternal;
 
@@ -2932,6 +3352,14 @@ public:
         das::addExtern<DAS_BIND_FUN(ReadActionJustPressedFn)>(*this, lib, "read_action_just_pressed", rd, "ReadActionJustPressedFn");
         das::addExtern<DAS_BIND_FUN(ReadActionJustReleasedFn)>(*this, lib, "read_action_just_released", rd, "ReadActionJustReleasedFn");
         das::addExtern<DAS_BIND_FUN(ReadActionBufferedFn)>(*this, lib, "read_action_buffered", rd, "ReadActionBufferedFn");
+        das::addExtern<DAS_BIND_FUN(InputDeclaredActionCountFn)>(*this, lib, "input_declared_action_count", rd, "InputDeclaredActionCountFn");
+        das::addExtern<DAS_BIND_FUN(InputReadActionAtIdFn)>(*this, lib, "input_read_action_at_id", rd, "InputReadActionAtIdFn");
+        das::addExtern<DAS_BIND_FUN(InputReadActionAtXFn)>(*this, lib, "input_read_action_at_x", rd, "InputReadActionAtXFn");
+        das::addExtern<DAS_BIND_FUN(InputReadActionAtYFn)>(*this, lib, "input_read_action_at_y", rd, "InputReadActionAtYFn");
+        das::addExtern<DAS_BIND_FUN(InputReadActionAtHeldFn)>(*this, lib, "input_read_action_at_held", rd, "InputReadActionAtHeldFn");
+        das::addExtern<DAS_BIND_FUN(InputReadActionAtJustPressedFn)>(*this, lib, "input_read_action_at_just_pressed", rd, "InputReadActionAtJustPressedFn");
+        das::addExtern<DAS_BIND_FUN(InputReadActionAtJustReleasedFn)>(*this, lib, "input_read_action_at_just_released", rd, "InputReadActionAtJustReleasedFn");
+        das::addExtern<DAS_BIND_FUN(InputReadActionAtBufferedFn)>(*this, lib, "input_read_action_at_buffered", rd, "InputReadActionAtBufferedFn");
         das::addExtern<DAS_BIND_FUN(IsKeyHeldFn)>(*this, lib, "is_key_held", rd, "IsKeyHeldFn");
 
         das::addExtern<DAS_BIND_FUN(ActivePointerCountFn)>(*this, lib, "active_pointer_count", rd, "ActivePointerCountFn");
@@ -2981,6 +3409,8 @@ public:
         das::addExtern<DAS_BIND_FUN(EntityWorldXFn)>(*this, lib, "entity_world_x", rd, "EntityWorldXFn");
         das::addExtern<DAS_BIND_FUN(EntityWorldYFn)>(*this, lib, "entity_world_y", rd, "EntityWorldYFn");
         das::addExtern<DAS_BIND_FUN(EntityWorldRotationFn)>(*this, lib, "entity_world_rotation", rd, "EntityWorldRotationFn");
+        das::addExtern<DAS_BIND_FUN(EntityWorldScaleXFn)>(*this, lib, "entity_world_scale_x", rd, "EntityWorldScaleXFn");
+        das::addExtern<DAS_BIND_FUN(EntityWorldScaleYFn)>(*this, lib, "entity_world_scale_y", rd, "EntityWorldScaleYFn");
         das::addExtern<DAS_BIND_FUN(EntityVxFn)>(*this, lib, "entity_vx", rd, "EntityVxFn");
         das::addExtern<DAS_BIND_FUN(EntityVyFn)>(*this, lib, "entity_vy", rd, "EntityVyFn");
         das::addExtern<DAS_BIND_FUN(EntityWidthFn)>(*this, lib, "entity_width", rd, "EntityWidthFn");
@@ -3035,10 +3465,15 @@ public:
         das::addExtern<DAS_BIND_FUN(PresentationProtocolDigestFn)>(*this, lib, "presentation_protocol_digest", rd, "PresentationProtocolDigestFn");
         das::addExtern<DAS_BIND_FUN(FirstErrorOpIndexFn)>(*this, lib, "first_error_op_index", rd, "FirstErrorOpIndexFn");
         das::addExtern<DAS_BIND_FUN(FirstErrorCodeFn)>(*this, lib, "first_error_code", rd, "FirstErrorCodeFn");
+        das::addExtern<DAS_BIND_FUN(PresActiveReceiptCountFn)>(*this, lib, "pres_active_receipt_count", rd, "PresActiveReceiptCountFn");
+        das::addExtern<DAS_BIND_FUN(PresValidateTicketGenerationFn)>(*this, lib, "pres_validate_ticket_generation", rd, "PresValidateTicketGenerationFn");
         das::addExtern<DAS_BIND_FUN(PresReceiptIdAtFn)>(*this, lib, "pres_receipt_id_at", rd, "PresReceiptIdAtFn");
+        das::addExtern<DAS_BIND_FUN(PresReceiptExistsFn)>(*this, lib, "pres_receipt_exists", rd, "PresReceiptExistsFn");
         das::addExtern<DAS_BIND_FUN(PresReceiptStatusFn)>(*this, lib, "pres_receipt_status", rd, "PresReceiptStatusFn");
         das::addExtern<DAS_BIND_FUN(PresReceiptErrorFn)>(*this, lib, "pres_receipt_error", rd, "PresReceiptErrorFn");
         das::addExtern<DAS_BIND_FUN(PresReceiptHandleFn)>(*this, lib, "pres_receipt_handle", rd, "PresReceiptHandleFn");
+        das::addExtern<DAS_BIND_FUN(PresReceiptHandleKindFn)>(*this, lib, "pres_receipt_handle_kind", rd, "PresReceiptHandleKindFn");
+        das::addExtern<DAS_BIND_FUN(PresReceiptHandleGenerationFn)>(*this, lib, "pres_receipt_handle_generation", rd, "PresReceiptHandleGenerationFn");
         das::addExtern<DAS_BIND_FUN(PresReceiptPlayGenFn)>(*this, lib, "pres_receipt_play_gen", rd, "PresReceiptPlayGenFn");
         das::addExtern<DAS_BIND_FUN(PresReceiptAckFn)>(*this, lib, "pres_receipt_ack", mod, "PresReceiptAckFn");
 
@@ -3134,6 +3569,7 @@ public:
         das::addExtern<DAS_BIND_FUN(WorldFindNearestEntityFn)>(*this, lib, "world_find_nearest_entity", mod, "WorldFindNearestEntityFn");
         das::addExtern<DAS_BIND_FUN(WorldFindNearestEntityUuidFn)>(*this, lib, "world_find_nearest_entity_uuid", mod, "WorldFindNearestEntityUuidFn");
         das::addExtern<DAS_BIND_FUN(WorldFindNearestEntityFilteredFn)>(*this, lib, "world_find_nearest_entity_filtered", mod, "WorldFindNearestEntityFilteredFn");
+        das::addExtern<DAS_BIND_FUN(WorldFindNearestEntityFilteredUuidFn)>(*this, lib, "world_find_nearest_entity_filtered_uuid", mod, "WorldFindNearestEntityFilteredUuidFn");
         das::addExtern<DAS_BIND_FUN(WorldNearestEntityHitFn)>(*this, lib, "world_nearest_entity_hit", rd, "WorldNearestEntityHitFn");
         das::addExtern<DAS_BIND_FUN(WorldNearestEntityUuidHiFn)>(*this, lib, "world_nearest_entity_uuid_hi", rd, "WorldNearestEntityUuidHiFn");
         das::addExtern<DAS_BIND_FUN(WorldNearestEntityUuidLoFn)>(*this, lib, "world_nearest_entity_uuid_lo", rd, "WorldNearestEntityUuidLoFn");
@@ -3141,9 +3577,51 @@ public:
         das::addExtern<DAS_BIND_FUN(WorldNearestEntityIndexFn)>(*this, lib, "world_nearest_entity_index", rd, "WorldNearestEntityIndexFn");
         das::addExtern<DAS_BIND_FUN(WorldNearestEntityDistSqFn)>(*this, lib, "world_nearest_entity_dist_sq", rd, "WorldNearestEntityDistSqFn");
         das::addExtern<DAS_BIND_FUN(CameraAddTraumaFn)>(*this, lib, "camera_add_trauma", mod, "CameraAddTraumaFn");
+        das::addExtern<DAS_BIND_FUN(CameraConfigureShakeFn)>(*this, lib, "camera_configure_shake", mod, "CameraConfigureShakeFn");
+        das::addExtern<DAS_BIND_FUN(CameraConfigureFollowDeadzoneFn)>(*this, lib, "camera_configure_follow_deadzone", mod, "CameraConfigureFollowDeadzoneFn");
         das::addExtern<DAS_BIND_FUN(CameraSetWorldBoundsFn)>(*this, lib, "camera_set_world_bounds", mod, "CameraSetWorldBoundsFn");
         das::addExtern<DAS_BIND_FUN(CameraSetPixelSnapFn)>(*this, lib, "camera_set_pixel_snap", mod, "CameraSetPixelSnapFn");
         das::addExtern<DAS_BIND_FUN(CameraResetShakeFn)>(*this, lib, "camera_reset_shake", mod, "CameraResetShakeFn");
+        das::addExtern<DAS_BIND_FUN(CameraSnapshotValidFn)>(*this, lib, "camera_snapshot_valid", rd, "CameraSnapshotValidFn");
+        das::addExtern<DAS_BIND_FUN(CameraSnapshotGenerationFn)>(*this, lib, "camera_snapshot_generation", rd, "CameraSnapshotGenerationFn");
+        das::addExtern<DAS_BIND_FUN(CameraSnapshotFixedXFn)>(*this, lib, "camera_snapshot_fixed_x", rd, "CameraSnapshotFixedXFn");
+        das::addExtern<DAS_BIND_FUN(CameraSnapshotFixedYFn)>(*this, lib, "camera_snapshot_fixed_y", rd, "CameraSnapshotFixedYFn");
+        das::addExtern<DAS_BIND_FUN(CameraSnapshotFixedZoomFn)>(*this, lib, "camera_snapshot_fixed_zoom", rd, "CameraSnapshotFixedZoomFn");
+        das::addExtern<DAS_BIND_FUN(CameraSnapshotFixedRotationFn)>(*this, lib, "camera_snapshot_fixed_rotation", rd, "CameraSnapshotFixedRotationFn");
+        das::addExtern<DAS_BIND_FUN(CameraSnapshotVisualXFn)>(*this, lib, "camera_snapshot_visual_x", rd, "CameraSnapshotVisualXFn");
+        das::addExtern<DAS_BIND_FUN(CameraSnapshotVisualYFn)>(*this, lib, "camera_snapshot_visual_y", rd, "CameraSnapshotVisualYFn");
+        das::addExtern<DAS_BIND_FUN(CameraSnapshotVisualZoomFn)>(*this, lib, "camera_snapshot_visual_zoom", rd, "CameraSnapshotVisualZoomFn");
+        das::addExtern<DAS_BIND_FUN(CameraSnapshotShakeOffsetXFn)>(*this, lib, "camera_snapshot_shake_offset_x", rd, "CameraSnapshotShakeOffsetXFn");
+        das::addExtern<DAS_BIND_FUN(CameraSnapshotShakeOffsetYFn)>(*this, lib, "camera_snapshot_shake_offset_y", rd, "CameraSnapshotShakeOffsetYFn");
+        das::addExtern<DAS_BIND_FUN(CameraSnapshotShakeTraumaFn)>(*this, lib, "camera_snapshot_shake_trauma", rd, "CameraSnapshotShakeTraumaFn");
+        das::addExtern<DAS_BIND_FUN(CameraSnapshotShakeIntensityFn)>(*this, lib, "camera_snapshot_shake_intensity", rd, "CameraSnapshotShakeIntensityFn");
+        das::addExtern<DAS_BIND_FUN(CameraSnapshotFollowEnabledFn)>(*this, lib, "camera_snapshot_follow_enabled", rd, "CameraSnapshotFollowEnabledFn");
+        das::addExtern<DAS_BIND_FUN(CameraSnapshotReducedMotionFn)>(*this, lib, "camera_snapshot_reduced_motion", rd, "CameraSnapshotReducedMotionFn");
+        das::addExtern<DAS_BIND_FUN(CameraSnapshotPixelSnapFn)>(*this, lib, "camera_snapshot_pixel_snap", rd, "CameraSnapshotPixelSnapFn");
+        das::addExtern<DAS_BIND_FUN(CameraSnapshotClampToBoundsFn)>(*this, lib, "camera_snapshot_clamp_to_bounds", rd, "CameraSnapshotClampToBoundsFn");
+
+        // Group 7: Read-Only UI Component State Feedback.
+        das::addExtern<DAS_BIND_FUN(UiStateThemeIdFn)>(*this, lib, "ui_state_theme_id", rd, "UiStateThemeIdFn");
+        das::addExtern<DAS_BIND_FUN(UiStateThemeGenerationFn)>(*this, lib, "ui_state_theme_generation", rd, "UiStateThemeGenerationFn");
+        das::addExtern<DAS_BIND_FUN(UiActiveToastCountFn)>(*this, lib, "ui_active_toast_count", rd, "UiActiveToastCountFn");
+        das::addExtern<DAS_BIND_FUN(UiStateQueuedToastCountFn)>(*this, lib, "ui_state_queued_toast_count", rd, "UiStateQueuedToastCountFn");
+        das::addExtern<DAS_BIND_FUN(UiStateVirtualListCountFn)>(*this, lib, "ui_state_virtual_list_count", rd, "UiStateVirtualListCountFn");
+        das::addExtern<DAS_BIND_FUN(UiStateHasPendingThemeSwitchFn)>(*this, lib, "ui_state_has_pending_theme_switch", rd, "UiStateHasPendingThemeSwitchFn");
+        das::addExtern<DAS_BIND_FUN(UiStateHasActiveConfirmFn)>(*this, lib, "ui_state_has_active_confirm", rd, "UiStateHasActiveConfirmFn");
+        das::addExtern<DAS_BIND_FUN(UiStateActiveConfirmArmedFn)>(*this, lib, "ui_state_active_confirm_armed", rd, "UiStateActiveConfirmArmedFn");
+        das::addExtern<DAS_BIND_FUN(UiLastConfirmHasResultFn)>(*this, lib, "ui_last_confirm_has_result", rd, "UiLastConfirmHasResultFn");
+        das::addExtern<DAS_BIND_FUN(UiLastConfirmOutcomeFn)>(*this, lib, "ui_last_confirm_outcome", rd, "UiLastConfirmOutcomeFn");
+        das::addExtern<DAS_BIND_FUN(UiLastConfirmRequestTagFn)>(*this, lib, "ui_last_confirm_request_tag", rd, "UiLastConfirmRequestTagFn");
+        das::addExtern<DAS_BIND_FUN(UiLastConfirmWindowIdFn)>(*this, lib, "ui_last_confirm_window_id", rd, "UiLastConfirmWindowIdFn");
+        das::addExtern<DAS_BIND_FUN(UiLastConfirmGuardBlockedFn)>(*this, lib, "ui_last_confirm_guard_blocked", rd, "UiLastConfirmGuardBlockedFn");
+        das::addExtern<DAS_BIND_FUN(UiVirtualListExistsFn)>(*this, lib, "ui_virtual_list_exists", rd, "UiVirtualListExistsFn");
+        das::addExtern<DAS_BIND_FUN(UiVirtualListTotalCountFn)>(*this, lib, "ui_virtual_list_total_count", rd, "UiVirtualListTotalCountFn");
+        das::addExtern<DAS_BIND_FUN(UiVirtualListFirstVisibleFn)>(*this, lib, "ui_virtual_list_first_visible", rd, "UiVirtualListFirstVisibleFn");
+        das::addExtern<DAS_BIND_FUN(UiVirtualListVisibleCountFn)>(*this, lib, "ui_virtual_list_visible_count", rd, "UiVirtualListVisibleCountFn");
+        das::addExtern<DAS_BIND_FUN(UiVirtualListSelectedIndexFn)>(*this, lib, "ui_virtual_list_selected_index", rd, "UiVirtualListSelectedIndexFn");
+        das::addExtern<DAS_BIND_FUN(UiVirtualListSelectedKeyFn)>(*this, lib, "ui_virtual_list_selected_key", rd, "UiVirtualListSelectedKeyFn");
+        das::addExtern<DAS_BIND_FUN(UiVirtualListScrollOffsetFn)>(*this, lib, "ui_virtual_list_scroll_offset", rd, "UiVirtualListScrollOffsetFn");
+        das::addExtern<DAS_BIND_FUN(UiVirtualListMaxScrollOffsetFn)>(*this, lib, "ui_virtual_list_max_scroll_offset", rd, "UiVirtualListMaxScrollOffsetFn");
 
         // Wave 12: Hitstop, Time-Scale, Haptics & Input Buffer/Combo Queries (1:1 NanoAOT parity).
         das::addExtern<DAS_BIND_FUN(GameplayTriggerHitstopFn)>(*this, lib, "gameplay_trigger_hitstop", mod, "GameplayTriggerHitstopFn");
@@ -3151,6 +3629,10 @@ public:
         das::addExtern<DAS_BIND_FUN(HapticsPulseFn)>(*this, lib, "haptics_pulse", mod, "HapticsPulseFn");
         das::addExtern<DAS_BIND_FUN(InputConsumeBufferedFn)>(*this, lib, "input_consume_buffered", mod, "InputConsumeBufferedFn");
         das::addExtern<DAS_BIND_FUN(InputHasComboMatchFn)>(*this, lib, "input_has_combo_match", rd, "InputHasComboMatchFn");
+        das::addExtern<DAS_BIND_FUN(InputBufferedActionCountFn)>(*this, lib, "input_buffered_action_count", rd, "InputBufferedActionCountFn");
+        das::addExtern<DAS_BIND_FUN(InputBufferedActionIdAtFn)>(*this, lib, "input_buffered_action_id_at", rd, "InputBufferedActionIdAtFn");
+        das::addExtern<DAS_BIND_FUN(InputActiveComboMatchCountFn)>(*this, lib, "input_active_combo_match_count", rd, "InputActiveComboMatchCountFn");
+        das::addExtern<DAS_BIND_FUN(InputActiveComboMatchIdAtFn)>(*this, lib, "input_active_combo_match_id_at", rd, "InputActiveComboMatchIdAtFn");
     }
 };
 

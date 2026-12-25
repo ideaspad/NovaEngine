@@ -50,6 +50,7 @@ namespace {
 constexpr size_t kMaxGameplayCameraHosts = 64u;
 constexpr uint32_t kMaxStagedCameraFeelOps = 64u;
 constexpr uint32_t kMaxStagedWave12FeelOps = 64u;
+constexpr uint32_t kMaxStagedSpineScriptOps = 32u;
 constexpr size_t kStackSpatialHandleCapacity = 512u;
 
 enum class StagedWave12FeelOpKind : uint8_t {
@@ -123,11 +124,10 @@ struct GameplayCameraSlot {
     uint32_t stagedCount = 0u;
     FixedArray<StagedWave12FeelOp, kMaxStagedWave12FeelOps> stagedFeelOps{};
     uint32_t stagedFeelCount = 0u;
-    uint32_t committedHapticsCount = 0u;
-    uint32_t lastHapticsPadIndex = 0u;
-    float lastHapticsLowFreq = 0.0f;
-    float lastHapticsHighFreq = 0.0f;
-    uint32_t lastHapticsDurationMs = 0u;
+    FixedArray<ScriptSpineMixRuleCmd, kMaxStagedSpineScriptOps> stagedSpineMixRules{};
+    uint32_t stagedSpineMixRuleCount = 0u;
+    FixedArray<ScriptSpineEventVfxRuleCmd, kMaxStagedSpineScriptOps> stagedSpineEventVfxRules{};
+    uint32_t stagedSpineEventVfxRuleCount = 0u;
     bool hasStepCameraRequest = false;
     ScriptCameraRequest stepCameraReq{};
 
@@ -145,11 +145,8 @@ struct GameplayCameraSlot {
         hasTransitionCandidate = false;
         stagedCount = 0u;
         stagedFeelCount = 0u;
-        committedHapticsCount = 0u;
-        lastHapticsPadIndex = 0u;
-        lastHapticsLowFreq = 0.0f;
-        lastHapticsHighFreq = 0.0f;
-        lastHapticsDurationMs = 0u;
+        stagedSpineMixRuleCount = 0u;
+        stagedSpineEventVfxRuleCount = 0u;
         hasStepCameraRequest = false;
         stepCameraReq = ScriptCameraRequest{};
     }
@@ -660,7 +657,7 @@ struct SpatialBridgePredicateCtx {
     return PushStagedWave12FeelOp(owner, op);
 }
 
-[[nodiscard]] bool ConsumeBufferedActionBridgeCallback(void* userData, uint32_t actionId) noexcept {
+[[nodiscard]] bool ConsumeBufferedActionBridgeCallback(void* userData, uint64_t actionId) noexcept {
     auto* owner = static_cast<Runtime2DAppImpl*>(userData);
     GameplayCameraSlot* slot = FindGameplaySlot(owner);
     if (slot == nullptr || slot->boundAdapter == nullptr || !slot->boundAdapter->IsBound() ||
@@ -673,7 +670,7 @@ struct SpatialBridgePredicateCtx {
     return owner->input.ConsumeBuffered(static_cast<input::ActionId>(actionId));
 }
 
-[[nodiscard]] bool HasComboMatchBridgeCallback(void* userData, uint32_t comboId) noexcept {
+[[nodiscard]] bool HasComboMatchBridgeCallback(void* userData, uint64_t comboId) noexcept {
     auto* owner = static_cast<Runtime2DAppImpl*>(userData);
     GameplayCameraSlot* slot = FindGameplaySlot(owner);
     if (slot == nullptr || slot->boundAdapter == nullptr || !slot->boundAdapter->IsBound() ||
@@ -683,7 +680,7 @@ struct SpatialBridgePredicateCtx {
     return owner->input.HasComboMatch(static_cast<input::ComboId>(comboId));
 }
 
-[[nodiscard]] uint32_t CollectBufferedActionIds(const Runtime2DAppImpl* owner, uint32_t* outIds,
+[[nodiscard]] uint32_t CollectBufferedActionIds(const Runtime2DAppImpl* owner, uint64_t* outIds,
                                                 uint32_t cap) noexcept {
     const GameplayCameraSlot* slot = FindGameplaySlot(owner);
     if (slot == nullptr || slot->boundAdapter == nullptr || !slot->boundAdapter->IsBound() ||
@@ -696,16 +693,16 @@ struct SpatialBridgePredicateCtx {
     }
     uint32_t count = 0u;
     for (const input::ActionSnapshot& snap : frame->Actions()) {
-        if (snap.action == 0u || snap.action > UINT32_MAX) {
+        if (snap.action == 0u) {
             continue;
         }
         if (!owner->input.HasBufferedAction(snap.action) && !snap.buffered) {
             continue;
         }
-        const uint32_t id32 = static_cast<uint32_t>(snap.action);
+        const uint64_t id64 = static_cast<uint64_t>(snap.action);
         bool dup = false;
         for (uint32_t k = 0u; k < count && outIds != nullptr; ++k) {
-            if (outIds[k] == id32) {
+            if (outIds[k] == id64) {
                 dup = true;
                 break;
             }
@@ -714,7 +711,7 @@ struct SpatialBridgePredicateCtx {
             continue;
         }
         if (outIds != nullptr && count < cap) {
-            outIds[count] = id32;
+            outIds[count] = id64;
         }
         ++count;
     }
@@ -723,17 +720,17 @@ struct SpatialBridgePredicateCtx {
 
 [[nodiscard]] uint32_t BufferedActionCountBridgeCallback(void* userData) noexcept {
     auto* owner = static_cast<const Runtime2DAppImpl*>(userData);
-    uint32_t ids[64]{};
+    uint64_t ids[64]{};
     const uint32_t total = CollectBufferedActionIds(owner, ids, 64u);
     return total <= 64u ? total : 64u;
 }
 
-[[nodiscard]] uint32_t BufferedActionIdAtBridgeCallback(void* userData, uint32_t index) noexcept {
+[[nodiscard]] uint64_t BufferedActionIdAtBridgeCallback(void* userData, uint32_t index) noexcept {
     if (index >= 64u) {
         return 0u;
     }
     auto* owner = static_cast<const Runtime2DAppImpl*>(userData);
-    uint32_t ids[64]{};
+    uint64_t ids[64]{};
     const uint32_t total = CollectBufferedActionIds(owner, ids, 64u);
     return index < total ? ids[index] : 0u;
 }
@@ -747,14 +744,14 @@ struct SpatialBridgePredicateCtx {
     }
     uint32_t count = 0u;
     for (const input::ComboMatch& m : owner->input.LastComboMatches()) {
-        if (m.comboId != 0u && m.comboId <= UINT32_MAX) {
+        if (m.comboId != 0u) {
             ++count;
         }
     }
     return count;
 }
 
-[[nodiscard]] uint32_t ActiveComboMatchIdAtBridgeCallback(void* userData, uint32_t index) noexcept {
+[[nodiscard]] uint64_t ActiveComboMatchIdAtBridgeCallback(void* userData, uint32_t index) noexcept {
     auto* owner = static_cast<const Runtime2DAppImpl*>(userData);
     const GameplayCameraSlot* slot = FindGameplaySlot(owner);
     if (slot == nullptr || slot->boundAdapter == nullptr || !slot->boundAdapter->IsBound() ||
@@ -763,14 +760,165 @@ struct SpatialBridgePredicateCtx {
     }
     uint32_t seen = 0u;
     for (const input::ComboMatch& m : owner->input.LastComboMatches()) {
-        if (m.comboId != 0u && m.comboId <= UINT32_MAX) {
+        if (m.comboId != 0u) {
             if (seen == index) {
-                return static_cast<uint32_t>(m.comboId);
+                return static_cast<uint64_t>(m.comboId);
             }
             ++seen;
         }
     }
     return 0u;
+}
+
+[[nodiscard]] Result<void> StageSpineMixRuleBridgeCallback(void* userData, const ScriptSpineMixRuleCmd& cmd) noexcept {
+    auto* owner = static_cast<Runtime2DAppImpl*>(userData);
+    GameplayCameraSlot* slot = FindGameplaySlot(owner);
+    if (slot == nullptr || slot->boundAdapter == nullptr || !slot->boundAdapter->IsBound()) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidState, "Spine mix rule staged outside active bound step", 59u));
+    }
+    if (slot->boundPausedUi) {
+        const Error err = MakeRuntimeError(ErrorCode::InvalidState, "paused UI cannot stage Spine mix rules", 23u);
+        slot->boundAdapter->LatchScriptFault(err);
+        return Result<void>::Failure(err);
+    }
+    const uint32_t createdRefs = slot->boundAdapter->PresentationBudgetTracker().createdLocalRefs;
+    const auto valErr = ValidateSpineMixRuleCmd(cmd, 59u, createdRefs);
+    if (valErr.HasError()) {
+        const Error err = MakeRuntimeError(ContractErrorToErrorCode(valErr.code), "invalid Spine mix rule", 59u);
+        slot->boundAdapter->LatchScriptFault(err);
+        return Result<void>::Failure(err);
+    }
+    if (slot->stagedSpineMixRuleCount >= kMaxStagedSpineScriptOps) {
+        const Error err = MakeRuntimeError(ErrorCode::OutOfCapacity, "staged Spine mix rule queue full", 59u);
+        slot->boundAdapter->LatchScriptFault(err);
+        return Result<void>::Failure(err);
+    }
+    slot->stagedSpineMixRules[slot->stagedSpineMixRuleCount++] = cmd;
+    return Result<void>::Success();
+}
+
+[[nodiscard]] Result<void> StageSpineEventVfxRuleBridgeCallback(void* userData,
+                                                                const ScriptSpineEventVfxRuleCmd& cmd) noexcept {
+    auto* owner = static_cast<Runtime2DAppImpl*>(userData);
+    GameplayCameraSlot* slot = FindGameplaySlot(owner);
+    if (slot == nullptr || slot->boundAdapter == nullptr || !slot->boundAdapter->IsBound()) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidState, "Spine event VFX rule staged outside active bound step", 60u));
+    }
+    if (slot->boundPausedUi) {
+        const Error err = MakeRuntimeError(ErrorCode::InvalidState, "paused UI cannot stage Spine event VFX rules", 23u);
+        slot->boundAdapter->LatchScriptFault(err);
+        return Result<void>::Failure(err);
+    }
+    const uint32_t createdRefs = slot->boundAdapter->PresentationBudgetTracker().createdLocalRefs;
+    const auto valErr = ValidateSpineEventVfxRuleCmd(cmd, 60u, createdRefs);
+    if (valErr.HasError()) {
+        const Error err = MakeRuntimeError(ContractErrorToErrorCode(valErr.code), "invalid Spine event VFX rule", 60u);
+        slot->boundAdapter->LatchScriptFault(err);
+        return Result<void>::Failure(err);
+    }
+    if (slot->stagedSpineEventVfxRuleCount >= kMaxStagedSpineScriptOps) {
+        const Error err = MakeRuntimeError(ErrorCode::OutOfCapacity, "staged Spine event VFX queue full", 60u);
+        slot->boundAdapter->LatchScriptFault(err);
+        return Result<void>::Failure(err);
+    }
+    slot->stagedSpineEventVfxRules[slot->stagedSpineEventVfxRuleCount++] = cmd;
+    return Result<void>::Success();
+}
+
+[[nodiscard]] uint32_t CollectRuntimeSpineAnimEvents(const Runtime2DAppImpl* owner, ScriptSpineAnimEventSummary* out,
+                                                     uint32_t cap) noexcept {
+#if defined(NOVA_ENABLE_SPINE) && NOVA_ENABLE_SPINE
+    const GameplayCameraSlot* slot = FindGameplaySlot(owner);
+    if (slot == nullptr || slot->boundAdapter == nullptr || !slot->boundAdapter->IsBound() ||
+        slot->boundPhase == ScriptCallPhase::ResetCandidate || owner == nullptr || !owner->livePresentation.bundle) {
+        return 0u;
+    }
+    const auto& b = *owner->livePresentation.bundle;
+    if (!b.activeProfileConfig.enableSpine || !b.spineActors || !b.presentationScene ||
+        b.presentationScene->World() != owner->activeWorldKey) {
+        return 0u;
+    }
+    uint32_t written = 0u;
+    auto collectActor = [&](EntityRef entity, EntityUUID uuid) noexcept {
+        const auto* q = b.spineActors->AnimationEvents(*b.presentationScene, entity);
+        if (q == nullptr || q->IsEmpty()) {
+            return;
+        }
+        const Span<const spine_2d::SpineAnimationEvent> evs = q->Events();
+        for (size_t ei = 0u; ei < evs.Size(); ++ei) {
+            if (written >= cap) {
+                return;
+            }
+            if (out != nullptr) {
+                const spine_2d::SpineAnimationEvent& ev = evs[ei];
+                const StringView nameView = ev.name.View();
+                uint32_t fnv = 2166136261u;
+                for (size_t ci = 0u; ci < nameView.Size(); ++ci) {
+                    fnv ^= static_cast<uint8_t>(nameView.Data()[ci]);
+                    fnv *= 16777619u;
+                }
+                ScriptSpineAnimEventSummary s{};
+                s.actorUuid = ScriptEntityUuid{uuid.high, uuid.low};
+                s.advanceSeq = ev.advanceSeq;
+                s.playbackId = ev.playbackId;
+                s.trackIndex = ev.trackIndex;
+                s.eventKey = fnv;
+                s.intValue = ev.intValue;
+                s.floatValue = ev.floatValue;
+                s.eventTimeSec = ev.timeSec;
+                out[written] = s;
+            }
+            ++written;
+        }
+    };
+    if (slot->boundScene != nullptr) {
+        const auto& pool = slot->boundScene->Entities();
+        const uint32_t high = pool.HighWaterMark();
+        for (uint32_t s = 0u; s < high && written < cap; ++s) {
+            const EntityHandle h = pool.At(s);
+            if (!h.IsValid() || !pool.IsAlive(h)) {
+                continue;
+            }
+            const EntityUUID uuid = slot->boundScene->Id(h);
+            if (!uuid.Valid()) {
+                continue;
+            }
+            const EntityRef presEnt = b.presentationScene->ResolveUuid(uuid);
+            if (b.presentationScene->IsAlive(presEnt)) {
+                collectActor(presEnt, uuid);
+            }
+        }
+    }
+    return written;
+#else
+    (void)owner;
+    (void)out;
+    (void)cap;
+    return 0u;
+#endif
+}
+
+[[nodiscard]] uint32_t SpineAnimationEventCountBridgeCallback(void* userData) noexcept {
+    auto* owner = static_cast<const Runtime2DAppImpl*>(userData);
+    return CollectRuntimeSpineAnimEvents(owner, nullptr, 64u);
+}
+
+[[nodiscard]] bool ReadSpineAnimationEventAtBridgeCallback(void* userData, uint32_t index,
+                                                           ScriptSpineAnimEventSummary& out) noexcept {
+    out = ScriptSpineAnimEventSummary{};
+    if (index >= 64u) {
+        return false;
+    }
+    auto* owner = static_cast<const Runtime2DAppImpl*>(userData);
+    ScriptSpineAnimEventSummary buf[64]{};
+    const uint32_t total = CollectRuntimeSpineAnimEvents(owner, buf, 64u);
+    if (index >= total) {
+        return false;
+    }
+    out = buf[index];
+    return true;
 }
 
 void FillScriptCameraSnapshot(const Runtime2DAppImpl* owner, const GameplayCameraSlot* slot,
@@ -1104,6 +1252,8 @@ void ScriptWorldContextAdapter::Bind(Runtime2DAppImpl* owner, SceneWorld* target
             gslot->boundPausedUi = pausedUi;
             gslot->stagedCount = 0u;
             gslot->stagedFeelCount = 0u;
+            gslot->stagedSpineMixRuleCount = 0u;
+            gslot->stagedSpineEventVfxRuleCount = 0u;
             gslot->hasStepCameraRequest = false;
             gslot->stepCameraReq = ScriptCameraRequest{};
             SetGameplayProvider(GameplayProvider{
@@ -1133,14 +1283,23 @@ void ScriptWorldContextAdapter::Bind(Runtime2DAppImpl* owner, SceneWorld* target
                 &ActiveComboMatchCountBridgeCallback,
                 &ActiveComboMatchIdAtBridgeCallback,
             });
+            SetSpineScriptProvider(SpineScriptProvider{
+                m_owner,
+                &StageSpineMixRuleBridgeCallback,
+                &StageSpineEventVfxRuleBridgeCallback,
+                &SpineAnimationEventCountBridgeCallback,
+                &ReadSpineAnimationEventAtBridgeCallback,
+            });
         } else {
             ClearGameplayQueries();
             ClearFeelInputProvider();
+            ClearSpineScriptProvider();
         }
     } else {
         ClearUiFeedbackQueries();
         ClearGameplayQueries();
         ClearFeelInputProvider();
+        ClearSpineScriptProvider();
     }
 
     if (m_owner != nullptr && phase == ScriptCallPhase::FixedStep) {
@@ -1164,6 +1323,7 @@ void ScriptWorldContextAdapter::Unbind() noexcept {
     ClearUiFeedbackQueries();
     ClearGameplayQueries();
     ClearFeelInputProvider();
+    ClearSpineScriptProvider();
     m_bound = false;
     m_owner = nullptr;
     m_scene = nullptr;
@@ -1237,7 +1397,7 @@ ScriptStepInfo ScriptWorldContextAdapter::StepInfo() const noexcept {
     }
     md.worldKey = m_scene->Key();
     md.simTick = m_meta->simTick;
-    md.fixedDt = static_cast<float>(m_owner->fixedDt);
+    md.fixedDt = m_owner->fixedDt;
     md.levelId = m_meta->levelId;
     md.scriptVersion = m_meta->scriptVersion;
     md.phase = m_phase;
@@ -2301,6 +2461,8 @@ void ClearStagedGameplayCameraOps(Runtime2DAppImpl* owner) noexcept {
     if (GameplayCameraSlot* slot = FindGameplaySlot(owner)) {
         slot->stagedCount = 0u;
         slot->stagedFeelCount = 0u;
+        slot->stagedSpineMixRuleCount = 0u;
+        slot->stagedSpineEventVfxRuleCount = 0u;
         slot->hasStepCameraRequest = false;
         slot->stepCameraReq = ScriptCameraRequest{};
     }
@@ -2308,7 +2470,8 @@ void ClearStagedGameplayCameraOps(Runtime2DAppImpl* owner) noexcept {
 
 bool HasStagedGameplayCameraOps(const Runtime2DAppImpl* owner) noexcept {
     if (const GameplayCameraSlot* slot = FindGameplaySlot(owner)) {
-        return slot->stagedCount > 0u || slot->stagedFeelCount > 0u;
+        return slot->stagedCount > 0u || slot->stagedFeelCount > 0u || slot->stagedSpineMixRuleCount > 0u ||
+               slot->stagedSpineEventVfxRuleCount > 0u;
     }
     return false;
 }
@@ -2328,6 +2491,8 @@ void RestoreGameplayCameraBackup(Runtime2DAppImpl* owner) noexcept {
         }
         slot->stagedCount = 0u;
         slot->stagedFeelCount = 0u;
+        slot->stagedSpineMixRuleCount = 0u;
+        slot->stagedSpineEventVfxRuleCount = 0u;
         slot->hasStepCameraRequest = false;
         slot->stepCameraReq = ScriptCameraRequest{};
     }
@@ -2445,7 +2610,7 @@ Result<void> ApplyStagedGameplayCameraStep(Runtime2DAppImpl& owner, WorldMetaSta
 
 void CommitStagedWave12FeelOps(Runtime2DAppImpl& owner) noexcept {
     GameplayCameraSlot* slot = FindGameplaySlot(&owner);
-    if (slot == nullptr || slot->stagedFeelCount == 0u) {
+    if (slot == nullptr) {
         return;
     }
     for (uint32_t fi = 0u; fi < slot->stagedFeelCount; ++fi) {
@@ -2459,15 +2624,56 @@ void CommitStagedWave12FeelOps(Runtime2DAppImpl& owner) noexcept {
                 (void)owner.kernel->SetTimeScale(static_cast<double>(fop.valueA));
             }
         } else if (fop.kind == StagedWave12FeelOpKind::TriggerHapticsPulse) {
-            ++slot->committedHapticsCount;
-            slot->lastHapticsPadIndex = fop.padIndex;
-            slot->lastHapticsLowFreq = fop.valueA;
-            slot->lastHapticsHighFreq = fop.valueB;
-            slot->lastHapticsDurationMs = fop.durationMs;
+            // Forwards directly into the live PalHapticsController shared with Runtime2DApp::TriggerGamepadHaptics.
             CommitRuntimeWave12HapticsPulse(owner, fop.padIndex, fop.valueA, fop.valueB, fop.durationMs);
         }
     }
     slot->stagedFeelCount = 0u;
+
+#if defined(NOVA_ENABLE_SPINE) && NOVA_ENABLE_SPINE
+    if ((slot->stagedSpineMixRuleCount > 0u || slot->stagedSpineEventVfxRuleCount > 0u) &&
+        owner.livePresentation.bundle && owner.livePresentation.bundle->activeProfileConfig.enableSpine &&
+        owner.livePresentation.bundle->spineActors && owner.livePresentation.bundle->presentationScene &&
+        owner.livePresentation.bundle->presentationScene->World() == owner.activeWorldKey) {
+        auto& b = *owner.livePresentation.bundle;
+        for (uint32_t mi = 0u; mi < slot->stagedSpineMixRuleCount; ++mi) {
+            const ScriptSpineMixRuleCmd& mcmd = slot->stagedSpineMixRules[mi];
+            EntityRef ent{};
+            if (mcmd.actorUuid.IsValid()) {
+                ent = b.presentationScene->ResolveUuid(EntityUUID{mcmd.actorUuid.high, mcmd.actorUuid.low});
+            } else if (const auto* bound = b.FindBatchEntity(mcmd.targetLocalRef)) {
+                ent = bound->entity;
+            }
+            if (!b.presentationScene->IsAlive(ent) || !b.spineActors->HasLiveActor(*b.presentationScene, ent)) {
+                continue;
+            }
+            if (mcmd.fromAnimKey == 0u && mcmd.toAnimKey == 0u) {
+                (void)b.spineActors->SetDefaultMixDuration(*b.presentationScene, ent, mcmd.durationSec);
+            } else {
+                (void)b.spineActors->SetMixDurationByKey(*b.presentationScene, ent, mcmd.fromAnimKey, mcmd.toAnimKey,
+                                                         mcmd.durationSec);
+            }
+        }
+        for (uint32_t vi = 0u; vi < slot->stagedSpineEventVfxRuleCount; ++vi) {
+            const ScriptSpineEventVfxRuleCmd& vcmd = slot->stagedSpineEventVfxRules[vi];
+            uint64_t targetVfxInstId = 0u;
+            for (const auto& fx : b.liveVfxSlots.AsSpan()) {
+                if (fx.active && fx.assetGuid == vcmd.vfxAssetGuid) {
+                    targetVfxInstId = fx.instanceId;
+                    break;
+                }
+            }
+            if (targetVfxInstId != 0u) {
+                char keyBuf[24]{};
+                snprintf(keyBuf, sizeof(keyBuf), "#%u", vcmd.eventKey);
+                (void)b.spineEventVfxTriggers.SetRule(StringView(keyBuf), targetVfxInstId, vcmd.burstCount,
+                                                      vcmd.tintRgba, 0u, vcmd.tintRgba != 0xFFFFFFFFu);
+            }
+        }
+    }
+#endif
+    slot->stagedSpineMixRuleCount = 0u;
+    slot->stagedSpineEventVfxRuleCount = 0u;
 }
 
 Result<void> ApplyGameplayCameraForWorldTransition(Runtime2DAppImpl& owner, camera::Camera2DSystem& targetCamera,
@@ -2544,6 +2750,8 @@ Result<void> ApplyGameplayCameraForWorldTransition(Runtime2DAppImpl& owner, came
     slot->hasTransitionCandidate = true;
     slot->stagedCount = 0u;
     slot->stagedFeelCount = 0u;
+    slot->stagedSpineMixRuleCount = 0u;
+    slot->stagedSpineEventVfxRuleCount = 0u;
     slot->hasStepCameraRequest = false;
     slot->stepCameraReq = ScriptCameraRequest{};
     return Result<void>::Success();
@@ -2566,6 +2774,8 @@ void CommitGameplayCameraWorldTransition(Runtime2DAppImpl* owner) noexcept {
         slot->hasBackup = false;
         slot->stagedCount = 0u;
         slot->stagedFeelCount = 0u;
+        slot->stagedSpineMixRuleCount = 0u;
+        slot->stagedSpineEventVfxRuleCount = 0u;
         slot->hasStepCameraRequest = false;
         slot->stepCameraReq = ScriptCameraRequest{};
     }
@@ -2577,6 +2787,8 @@ void AbortGameplayCameraWorldTransition(Runtime2DAppImpl* owner) noexcept {
         slot->transitionCandidate = GameplayCameraFeelState{};
         slot->stagedCount = 0u;
         slot->stagedFeelCount = 0u;
+        slot->stagedSpineMixRuleCount = 0u;
+        slot->stagedSpineEventVfxRuleCount = 0u;
         slot->hasStepCameraRequest = false;
         slot->stepCameraReq = ScriptCameraRequest{};
     }

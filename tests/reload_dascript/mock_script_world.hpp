@@ -17,10 +17,12 @@ struct MockWorldField {
 class MockScriptWorldContext final : public IScriptWorldContext {
 public:
     MockScriptWorldContext() noexcept {
+        BindUiFeedbackProvider();
         BindGameplayProvider();
         BindFeelInputProvider();
     }
     ~MockScriptWorldContext() override {
+        ClearUiFeedbackQueries();
         ClearGameplayQueries();
         ClearFeelInputProvider();
     }
@@ -235,6 +237,16 @@ public:
     float lastCameraPixelsPerUnit = 0.0f;
     uint32_t cameraResetShakeCount = 0u;
     uint32_t lastCameraResetSeed = 0u;
+    uint32_t cameraShakeConfigCount = 0u;
+    ScriptCameraShakeConfig lastCameraShakeConfig{};
+    uint32_t cameraFollowConfigCount = 0u;
+    ScriptCameraFollowDeadzoneConfig lastCameraFollowConfig{};
+    ScriptCameraSnapshot cameraSnapshot{};
+
+    // Group 7: UI feedback & virtual lists state
+    ScriptUiStateFeedback uiStateFeedback{};
+    ScriptUiVirtualListRangeFeedback uiVirtualLists[16]{};
+    uint32_t uiVirtualListCount = 0u;
 
     // Wave 12 hitstop, time-scale, haptics & input buffer/combo state + telemetry
     uint32_t hitstopCount = 0u;
@@ -246,11 +258,11 @@ public:
     float lastHapticsLowFreq = 0.0f;
     float lastHapticsHighFreq = 0.0f;
     uint32_t lastHapticsDurationMs = 0u;
-    uint32_t bufferedActionIds[64]{};
+    uint64_t bufferedActionIds[64]{};
     uint32_t bufferedActionCount = 0u;
     uint32_t consumedBufferedCount = 0u;
-    uint32_t lastConsumedBufferedActionId = 0u;
-    uint32_t comboMatchIds[16]{};
+    uint64_t lastConsumedBufferedActionId = 0u;
+    uint64_t comboMatchIds[16]{};
     uint32_t comboMatchCount = 0u;
 
     void ResetStepTelemetry() noexcept {
@@ -296,6 +308,10 @@ public:
         lastCameraPixelsPerUnit = 0.0f;
         cameraResetShakeCount = 0u;
         lastCameraResetSeed = 0u;
+        cameraShakeConfigCount = 0u;
+        lastCameraShakeConfig = ScriptCameraShakeConfig{};
+        cameraFollowConfigCount = 0u;
+        lastCameraFollowConfig = ScriptCameraFollowDeadzoneConfig{};
         hitstopCount = 0u;
         lastHitstopSec = 0.0f;
         timeScaleCount = 0u;
@@ -883,6 +899,86 @@ private:
         return Result<void>::Success();
     }
 
+    static Result<void> MockConfigureCameraShake(void* userData, const ScriptCameraShakeConfig& config) noexcept {
+        auto* self = static_cast<MockScriptWorldContext*>(userData);
+        if (!isfinite(config.maxOffsetX) || config.maxOffsetX < 0.0f || !isfinite(config.maxOffsetY) ||
+            config.maxOffsetY < 0.0f || !isfinite(config.maxRotationRadians) || config.maxRotationRadians < 0.0f ||
+            !isfinite(config.traumaDecayPerSecond) || config.traumaDecayPerSecond < 0.0f ||
+            !isfinite(config.frequencyHz) || config.frequencyHz <= 0.0f ||
+            (config.traumaCurve != ScriptCameraTraumaCurve::Quadratic &&
+             config.traumaCurve != ScriptCameraTraumaCurve::Cubic)) {
+            const Error err{ErrorCode::InvalidArgument, StringView("MockWorld"), StringView("invalid shake config"), 56u};
+            self->LatchScriptFault(err);
+            return Result<void>::Failure(err);
+        }
+        ++self->cameraShakeConfigCount;
+        self->lastCameraShakeConfig = config;
+        return Result<void>::Success();
+    }
+
+    static Result<void> MockConfigureCameraFollowDeadzone(void* userData,
+                                                          const ScriptCameraFollowDeadzoneConfig& config) noexcept {
+        auto* self = static_cast<MockScriptWorldContext*>(userData);
+        if (!isfinite(config.dampingTauSeconds) || !isfinite(config.deadzoneHalfSize.x) ||
+            config.deadzoneHalfSize.x < 0.0f || !isfinite(config.deadzoneHalfSize.y) ||
+            config.deadzoneHalfSize.y < 0.0f || !isfinite(config.deadzoneSoftness) || config.deadzoneSoftness < 0.0f ||
+            !isfinite(config.lookaheadTime) || config.lookaheadTime < 0.0f ||
+            !isfinite(config.maxLookaheadDistance) || config.maxLookaheadDistance < 0.0f ||
+            !isfinite(config.lookaheadTauSeconds)) {
+            const Error err{ErrorCode::InvalidArgument, StringView("MockWorld"), StringView("invalid follow config"), 56u};
+            self->LatchScriptFault(err);
+            return Result<void>::Failure(err);
+        }
+        ++self->cameraFollowConfigCount;
+        self->lastCameraFollowConfig = config;
+        return Result<void>::Success();
+    }
+
+    static void MockQueryCameraSnapshot(void* userData, ScriptCameraSnapshot& outSnap) noexcept {
+        const auto* self = static_cast<const MockScriptWorldContext*>(userData);
+        outSnap = self->cameraSnapshot;
+    }
+
+    static void MockQueryUiState(void* userData, uint64_t, bool, ScriptUiStateFeedback& outState) noexcept {
+        const auto* self = static_cast<const MockScriptWorldContext*>(userData);
+        outState = self->uiStateFeedback;
+    }
+
+    static bool MockQueryVirtualListRange(void* userData, uint64_t, bool, StringView listId,
+                                          ScriptUiVirtualListRangeFeedback& outRange) noexcept {
+        const auto* self = static_cast<const MockScriptWorldContext*>(userData);
+        const uint32_t n = self->uiVirtualListCount < 16u ? self->uiVirtualListCount : 16u;
+        for (uint32_t i = 0u; i < n; ++i) {
+            if (self->uiVirtualLists[i].ListId() == listId) {
+                outRange = self->uiVirtualLists[i];
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static bool MockReadVirtualListAt(void* userData, uint64_t, bool, uint32_t index,
+                                      ScriptUiVirtualListRangeFeedback& outRange) noexcept {
+        const auto* self = static_cast<const MockScriptWorldContext*>(userData);
+        const uint32_t n = self->uiVirtualListCount < 16u ? self->uiVirtualListCount : 16u;
+        if (index >= n) {
+            return false;
+        }
+        outRange = self->uiVirtualLists[index];
+        return true;
+    }
+
+    void BindUiFeedbackProvider() noexcept {
+        UiFeedbackProvider up{};
+        up.userData = this;
+        up.worldKey = stepInfo.worldKey;
+        up.isResetCandidate = false;
+        up.queryUiState = &MockQueryUiState;
+        up.queryVirtualListRange = &MockQueryVirtualListRange;
+        up.readVirtualListAt = &MockReadVirtualListAt;
+        SetUiFeedbackProvider(up);
+    }
+
     void BindGameplayProvider() noexcept {
         GameplayProvider gp{};
         gp.userData = this;
@@ -890,9 +986,12 @@ private:
         gp.queryEntitiesInRadius = &MockQueryRadius;
         gp.findNearestEntity = &MockFindNearest;
         gp.addCameraTrauma = &MockAddCameraTrauma;
+        gp.configureCameraShake = &MockConfigureCameraShake;
+        gp.configureCameraFollowDeadzone = &MockConfigureCameraFollowDeadzone;
         gp.setCameraWorldBounds = &MockSetCameraWorldBounds;
         gp.setCameraPixelSnap = &MockSetCameraPixelSnap;
         gp.resetCameraShake = &MockResetCameraShake;
+        gp.queryCameraSnapshot = &MockQueryCameraSnapshot;
         SetGameplayProvider(gp);
     }
 
@@ -921,7 +1020,7 @@ private:
         return Result<void>::Success();
     }
 
-    static bool MockConsumeBufferedAction(void* userData, uint32_t actionId) noexcept {
+    static bool MockConsumeBufferedAction(void* userData, uint64_t actionId) noexcept {
         auto* self = static_cast<MockScriptWorldContext*>(userData);
         if (actionId == 0u || self->stepInfo.phase == ScriptCallPhase::ResetCandidate) {
             return false;
@@ -938,7 +1037,7 @@ private:
         return false;
     }
 
-    static bool MockHasComboMatch(void* userData, uint32_t comboId) noexcept {
+    static bool MockHasComboMatch(void* userData, uint64_t comboId) noexcept {
         const auto* self = static_cast<const MockScriptWorldContext*>(userData);
         if (comboId == 0u || self->stepInfo.phase == ScriptCallPhase::ResetCandidate) {
             return false;
@@ -967,7 +1066,7 @@ private:
         return count;
     }
 
-    static uint32_t MockBufferedActionIdAt(void* userData, uint32_t index) noexcept {
+    static uint64_t MockBufferedActionIdAt(void* userData, uint32_t index) noexcept {
         const auto* self = static_cast<const MockScriptWorldContext*>(userData);
         if (self->stepInfo.phase == ScriptCallPhase::ResetCandidate) {
             return 0u;
@@ -993,7 +1092,7 @@ private:
         return self->comboMatchCount < 16u ? self->comboMatchCount : 16u;
     }
 
-    static uint32_t MockActiveComboMatchIdAt(void* userData, uint32_t index) noexcept {
+    static uint64_t MockActiveComboMatchIdAt(void* userData, uint32_t index) noexcept {
         const auto* self = static_cast<const MockScriptWorldContext*>(userData);
         if (self->stepInfo.phase == ScriptCallPhase::ResetCandidate) {
             return 0u;

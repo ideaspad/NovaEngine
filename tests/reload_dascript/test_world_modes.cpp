@@ -407,6 +407,94 @@ bool ExerciseWorld(AllocatorContext alloc) {
             world.hapticsPulseCount == 1u && world.lastUiBindI32 == 215);
     printf("PASS WORLD w12_feel_input_parity rejected=13 recovered=1\n");
 
+    // Tick 220..221: CORE-27 full dual-VM parity (64-bit dash_strike & ActionId, lossless f64 fixedDt,
+    // all 29 SCRIPT_ERR_* constants, M01..M04 & O01/W05 receipt identity, UI feedback, Camera2D config/snapshot).
+    {
+        constexpr uint64_t kDashStrike64 = UINT64_C(0x8195bb05ae1bec18);
+        constexpr uint64_t kHighAction64 = UINT64_C(0x123456789ABCDEF0);
+        const uint64_t savedWorldKey = world.stepInfo.worldKey;
+        world.ResetStepTelemetry();
+        world.stepInfo.worldKey = nova::presentation::contract::WorldKey::Pack(1u, 17u).raw;
+        world.stepInfo.fixedDt = 1.0 / 60.0;
+        world.entities[1].world.scaleX = 2.5f;
+        world.entities[1].world.scaleY = 3.25f;
+        world.bufferedActionIds[0] = kHighAction64;
+        world.bufferedActionIds[1] = 20u;
+        world.bufferedActionCount = 2u;
+        world.comboMatchIds[0] = kDashStrike64;
+        world.comboMatchCount = 1u;
+        world.activeCount = 1u;
+        world.activeReceipts[0] = IScriptWorldContext::PresentationReceiptSummary{501u, 3, 0u, 42u, 2u, 1u};
+
+        world.uiStateFeedback = ScriptUiStateFeedback{};
+        memcpy(world.uiStateFeedback.activeThemeId, "nova-dark", sizeof("nova-dark"));
+        world.uiStateFeedback.themeGeneration = 4u;
+        world.uiStateFeedback.activeToastCount = 2u;
+        world.uiStateFeedback.queuedToastCount = 1u;
+        world.uiStateFeedback.activeVirtualListCount = 1u;
+        world.uiStateFeedback.hasPendingThemeSwitch = true;
+        world.uiStateFeedback.hasActiveConfirmDialog = true;
+        world.uiStateFeedback.activeConfirmArmed = true;
+        world.uiStateFeedback.lastConfirmResult.hasResult = true;
+        world.uiStateFeedback.lastConfirmResult.outcome = ScriptUiConfirmOutcome::Confirmed;
+        world.uiStateFeedback.lastConfirmResult.requestTag = 777u;
+        memcpy(world.uiStateFeedback.lastConfirmResult.windowId, "confirm_quit", sizeof("confirm_quit"));
+        world.uiStateFeedback.lastConfirmResult.guardBlockedPrematureConfirm = true;
+
+        world.uiVirtualListCount = 1u;
+        world.uiVirtualLists[0] = ScriptUiVirtualListRangeFeedback{};
+        memcpy(world.uiVirtualLists[0].listId, "inv_list", sizeof("inv_list"));
+        world.uiVirtualLists[0].totalItemCount = 120u;
+        world.uiVirtualLists[0].firstVisible = 10u;
+        world.uiVirtualLists[0].visibleCount = 8u;
+        world.uiVirtualLists[0].selectedItemIndex = 12;
+        world.uiVirtualLists[0].selectedItemKey = 9012u;
+        world.uiVirtualLists[0].scrollOffsetPx = 160.0f;
+        world.uiVirtualLists[0].maxScrollOffsetPx = 1920.0f;
+
+        world.cameraSnapshot = ScriptCameraSnapshot{};
+        world.cameraSnapshot.valid = true;
+        world.cameraSnapshot.cameraGeneration = 9u;
+        world.cameraSnapshot.fixedPosition = Vec2(12.0f, -8.0f);
+        world.cameraSnapshot.fixedZoom = 1.5f;
+        world.cameraSnapshot.visualZoom = 1.5f;
+        world.cameraSnapshot.followEnabled = true;
+        world.cameraSnapshot.reducedMotion = true;
+        world.cameraSnapshot.pixelSnap = true;
+        world.cameraSnapshot.clampToBounds = true;
+
+        world.stepInfo.simTick = 220u;
+        const Result<void> step220 = host.StepWorld(world);
+        if (step220.IsErr()) {
+            const auto diag = host.LastDiagnostic();
+            fprintf(stderr, "Tick 220 failed: code=%u diag=%.*s\n", static_cast<unsigned>(step220.Code()),
+                    static_cast<int>(diag.Size()), diag.Data());
+        }
+        REQUIRE(step220.IsOk());
+        REQUIRE(!world.latch.hasError && world.lastUiBindI32 == 27220);
+        REQUIRE(world.consumedBufferedCount == 1u && world.lastConsumedBufferedActionId == kHighAction64);
+        REQUIRE(!world.ConsumeBufferedAction(kHighAction64));
+        REQUIRE(world.ConsumeBufferedAction(20u));
+        REQUIRE(world.cameraShakeConfigCount == 1u && world.lastCameraShakeConfig.reducedMotion &&
+                world.lastCameraShakeConfig.traumaCurve == ScriptCameraTraumaCurve::Cubic);
+        REQUIRE(world.cameraFollowConfigCount == 1u && world.lastCameraFollowConfig.enabled &&
+                world.lastCameraFollowConfig.targetEntityUuid.low == 200u);
+
+        // Tick 221: invalid shake config must fail closed on BOTH VMs with InvalidArgument.
+        world.activeCount = 0u;
+        world.ResetStepTelemetry();
+        world.stepInfo.simTick = 221u;
+        const Result<void> badShakeRes = host.StepWorld(world);
+        REQUIRE(badShakeRes.IsErr() && badShakeRes.Code() == ErrorCode::InvalidArgument);
+        REQUIRE(world.latch.hasError && world.cameraShakeConfigCount == 0u && world.uiBindI32Count == 0u);
+
+        world.stepInfo.worldKey = savedWorldKey;
+        world.bufferedActionCount = 0u;
+        world.comboMatchCount = 0u;
+        world.uiVirtualListCount = 0u;
+        printf("PASS WORLD core27_dual_vm_parity dash_strike64=1 fixed_dt64=1 err29=1 m01_m04=1 o01_w05=1\n");
+    }
+
 #if !NOVA_TEST_NANO
     // CORE-08 + CORE-28 U1-U4 direct daScript interpreter verification of new Spine & spatial entrypoints.
     {

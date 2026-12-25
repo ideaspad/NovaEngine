@@ -149,6 +149,13 @@ bool Run(AllocatorContext alloc) noexcept {
         oob.targetLocalRef = 1u;
         oob.keyB = UINT64_C(0x100000001);
         CHECK(ValidatePresentationCommand(oob, 1u, 1u).HasError());
+
+        // 11. CORE-27 lossless IEEE-754 f64 fixedDt contract check.
+        static_assert(sizeof(ScriptStepInfo::fixedDt) == 8u, "ScriptStepInfo::fixedDt must remain 64-bit double");
+        ScriptStepInfo dtInfo{};
+        dtInfo.fixedDt = 1.0 / 60.0;
+        CHECK(dtInfo.fixedDt == (1.0 / 60.0));
+        CHECK(dtInfo.fixedDt != static_cast<double>(static_cast<float>(1.0 / 60.0)));
     }
 
     printf("PASS NANO-CONTRACT fill16=1 overwrite16=1 sentinel17_intercepted=1 import17_dup_rejected=1 export15_fail=1 reset_ov_rec02=1 reload_unsupported_continue=1\n");
