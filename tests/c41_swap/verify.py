@@ -22,6 +22,7 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
+import ctypes
 import hashlib
 import json
 import math
@@ -37,6 +38,11 @@ try:
     import brotli
 except ImportError:
     brotli = None
+
+try:
+    import psutil
+except ModuleNotFoundError:
+    psutil = None
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -518,9 +524,154 @@ def build_game_b_bundles(out_root: Path, writer_js: Path, writer_wasm: Path, env
     return meta
 
 
-def run_chrome_swap(out_root: Path, profile_dir: Path, env: dict[str, str]) -> dict[str, object]:
-    import psutil
+def _sample_process_tree_rss_windows(root_pid: int) -> dict[str, int] | None:
+    import ctypes.wintypes as wt
 
+    TH32CS_SNAPPROCESS = 0x00000002
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    PROCESS_VM_READ = 0x0010
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wt.DWORD),
+            ("cntUsage", wt.DWORD),
+            ("th32ProcessID", wt.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wt.DWORD),
+            ("cntThreads", wt.DWORD),
+            ("th32ParentProcessID", wt.DWORD),
+            ("pcPriClassBase", wt.LONG),
+            ("dwFlags", wt.DWORD),
+            ("szExeFile", ctypes.c_wchar * 260),
+        ]
+
+    class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("cb", wt.DWORD),
+            ("PageFaultCount", wt.DWORD),
+            ("PeakWorkingSetSize", ctypes.c_size_t),
+            ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t),
+            ("PeakPagefileUsage", ctypes.c_size_t),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+    kernel32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+    kernel32.Process32FirstW.argtypes = [wt.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    kernel32.Process32FirstW.restype = wt.BOOL
+    kernel32.Process32NextW.argtypes = [wt.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    kernel32.Process32NextW.restype = wt.BOOL
+    kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+    kernel32.OpenProcess.restype = wt.HANDLE
+    kernel32.CloseHandle.argtypes = [wt.HANDLE]
+    kernel32.CloseHandle.restype = wt.BOOL
+
+    get_mem = getattr(kernel32, "K32GetProcessMemoryInfo", None)
+    if get_mem is None:
+        psapi = ctypes.WinDLL("psapi", use_last_error=True)
+        get_mem = psapi.GetProcessMemoryInfo
+    get_mem.argtypes = [wt.HANDLE, ctypes.POINTER(PROCESS_MEMORY_COUNTERS), wt.DWORD]
+    get_mem.restype = wt.BOOL
+
+    snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == INVALID_HANDLE_VALUE:
+        return None
+    children: dict[int, list[int]] = {}
+    alive: set[int] = set()
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            pid = int(entry.th32ProcessID)
+            ppid = int(entry.th32ParentProcessID)
+            alive.add(pid)
+            children.setdefault(ppid, []).append(pid)
+            ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
+    finally:
+        kernel32.CloseHandle(snap)
+
+    if root_pid not in alive:
+        return None
+
+    tree_pids: list[int] = []
+    seen: set[int] = set()
+    queue = [root_pid]
+    while queue:
+        cur = queue.pop(0)
+        if cur in seen:
+            continue
+        seen.add(cur)
+        tree_pids.append(cur)
+        for child in sorted(children.get(cur, ())):
+            if child not in seen:
+                queue.append(child)
+
+    rss_total = 0
+    measured = 0
+    for pid in tree_pids:
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, False, pid)
+        if not handle:
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            continue
+        try:
+            pmc = PROCESS_MEMORY_COUNTERS()
+            pmc.cb = ctypes.sizeof(PROCESS_MEMORY_COUNTERS)
+            if get_mem(handle, ctypes.byref(pmc), pmc.cb):
+                rss_total += int(pmc.WorkingSetSize)
+                measured += 1
+        finally:
+            kernel32.CloseHandle(handle)
+
+    if measured <= 0 or rss_total <= 0:
+        return None
+    return {
+        "epochMs": time.time_ns() // 1_000_000,
+        "rssBytes": rss_total,
+        "processes": measured,
+    }
+
+
+def _sample_process_tree_rss(root_pid: int) -> dict[str, int] | None:
+    if isinstance(root_pid, bool) or not isinstance(root_pid, int) or root_pid <= 0:
+        return None
+    if psutil is not None:
+        try:
+            root_proc = psutil.Process(root_pid)
+            tree = [root_proc, *root_proc.children(recursive=True)]
+            rss_total = 0
+            measured = 0
+            for proc in tree:
+                try:
+                    rss_total += int(proc.memory_info().rss)
+                    measured += 1
+                except psutil.Error:
+                    pass
+            if measured <= 0 or rss_total <= 0:
+                return None
+            return {
+                "epochMs": time.time_ns() // 1_000_000,
+                "rssBytes": rss_total,
+                "processes": measured,
+            }
+        except psutil.Error:
+            return None
+    if sys.platform == "win32":
+        try:
+            return _sample_process_tree_rss_windows(root_pid)
+        except OSError:
+            return None
+    return None
+
+
+def run_chrome_swap(out_root: Path, profile_dir: Path, env: dict[str, str]) -> dict[str, object]:
     run_dir = out_root / "chrome_run"
     if run_dir.exists():
         shutil.rmtree(run_dir)
@@ -557,16 +708,13 @@ def run_chrome_swap(out_root: Path, profile_dir: Path, env: dict[str, str]) -> d
                     raise RuntimeError(f"Chrome swap timed out after {swap_timeout}s")
                 if pid_file.exists() and pid_file.stat().st_size > 0:
                     try:
-                        root_proc = psutil.Process(int(pid_file.read_text(encoding="utf8").strip()))
-                        tree = [root_proc, *root_proc.children(recursive=True)]
-                        rss_total = sum(p.memory_info().rss for p in tree)
-                        rss_samples.append({
-                            "epochMs": time.time_ns() // 1_000_000,
-                            "rssBytes": rss_total,
-                            "processes": len(tree),
-                        })
-                    except (psutil.Error, ValueError):
-                        pass
+                        root_pid = int(pid_file.read_text(encoding="utf8").strip())
+                    except (OSError, ValueError):
+                        root_pid = 0
+                    if root_pid > 0:
+                        sample = _sample_process_tree_rss(root_pid)
+                        if sample is not None:
+                            rss_samples.append(sample)
                 time.sleep(0.05)
             rc = proc.wait(timeout=_validate_timeout(120))
         finally:
@@ -584,6 +732,8 @@ def run_chrome_swap(out_root: Path, profile_dir: Path, env: dict[str, str]) -> d
     check(raw_path.is_file(), f"Chrome runner did not write raw.json (rc={rc})")
     raw = strict_json_loads(raw_path.read_text(encoding="utf8"))
     check(rc == 0 and not raw.get("failure"), f"Chrome run failed (rc={rc}): {raw.get('failure')} | console={raw.get('console')}")
+    if psutil is not None or sys.platform == "win32":
+        check(len(rss_samples) > 0, "Expected at least one Chrome process-tree RSS sample")
     raw["rssSummary"] = {
         "samples": len(rss_samples),
         "peakRssBytes": max((s["rssBytes"] for s in rss_samples), default=None),
