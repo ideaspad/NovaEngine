@@ -60,12 +60,12 @@ int RunSelfTest() noexcept {
     auto buildReorderedData03 = [&](ClassDB& db) noexcept -> Result<TypeID> {
         TypeInfo hudType{};
         hudType.typeGuid = kHudBindStateTypeGuid;
-        hudType.schemaVersion = 1u;
+        hudType.schemaVersion = kHudBindStateSchemaVersion;
         Result<StringName> tn = db.InternName(StringView("HudBindState"));
         if (tn.IsErr()) return Result<TypeID>::Failure(tn.GetError());
         hudType.name = tn.Value();
-        hudType.size = 64u;
-        hudType.alignment = 8u;
+        hudType.size = kHudBindStateSizeBytes;
+        hudType.alignment = kHudBindStateAlignmentBytes;
         hudType.isTriviallyRelocatable = true;
         hudType.properties = Array<PropertyInfo>(alloc);
         hudType.methods = Array<MethodInfo>(alloc);
@@ -130,12 +130,13 @@ int RunSelfTest() noexcept {
     auto makeValidBaseType = [&](ClassDB& db, TypeInfo& out, TypeGUID guid, const char* name) noexcept -> bool {
         out = TypeInfo{};
         out.typeGuid = guid;
-        out.schemaVersion = 1u;
+        out.schemaVersion = kHudBindStateSchemaVersion;
         Result<StringName> tn = db.InternName(StringView(name));
         if (tn.IsErr()) return false;
         out.name = tn.Value();
-        out.size = 64u;
-        out.alignment = 8u;
+        out.size = kHudBindStateSizeBytes;
+        out.alignment = kHudBindStateAlignmentBytes;
+        out.isTriviallyRelocatable = true;
         out.properties = Array<PropertyInfo>(alloc);
         out.methods = Array<MethodInfo>(alloc);
         out.signals = Array<SignalInfo>(alloc);
@@ -365,23 +366,60 @@ int RunSelfTest() noexcept {
 
         // Schema compatibility regression detection (CheckCompatibilityDetailed).
         {
-            ClassDB brokenDb(alloc);
-            TypeInfo brokenType{};
-            check(makeValidBaseType(brokenDb, brokenType, kHudBindStateTypeGuid, "HudBindState"),
-                  "build broken compat type");
             const PropertyFlags kNoSave = PropertyFlags::Readable | PropertyFlags::Writable | PropertyFlags::Export |
                                           PropertyFlags::Observe;
-            // Retype score (2001) from Int64 -> Bool and omit Save flag.
-            check(data03::detail::AppendProp(brokenDb, brokenType.properties, kFieldIdScore, "score", VariantType::Bool,
-                                     kNoSave, Variant::FromBool(false))
+
+            // 1. Narrowing retype: score (2001) Int64 -> Bool (also omits Save flag).
+            ClassDB narrowedDb(alloc);
+            TypeInfo narrowedType{};
+            check(makeValidBaseType(narrowedDb, narrowedType, kHudBindStateTypeGuid, "HudBindState"),
+                  "build narrowed compat type");
+            check(data03::detail::AppendProp(narrowedDb, narrowedType.properties, kFieldIdScore, "score",
+                                             VariantType::Bool, kNoSave, Variant::FromBool(false))
                       .IsOk(),
-                  "append retyped score");
-            check(brokenDb.RegisterType(brokenType).IsOk() && brokenDb.Freeze().IsOk(), "register broken compat type");
-            CompatibilityIssue issue{};
-            const Result<void> compat = brokenDb.CheckCompatibilityDetailed(db2, issue);
-            check(compat.IsErr() && issue.kind == CompatibilityIssue::Kind::PropertyTypeChanged &&
-                      issue.stableFieldId == kFieldIdScore,
-                  "detect retyped score incompatibility");
+                  "append narrowed score");
+            check(narrowedDb.RegisterType(narrowedType).IsOk() && narrowedDb.Freeze().IsOk(),
+                  "register narrowed compat type");
+            CompatibilityIssue narrowedIssue{};
+            const Result<void> narrowedCompat = narrowedDb.CheckCompatibilityDetailed(db2, narrowedIssue);
+            check(narrowedCompat.IsErr() && narrowedIssue.kind == CompatibilityIssue::Kind::PropertyTypeNarrowed &&
+                      narrowedIssue.stableFieldId == kFieldIdScore,
+                  "detect narrowed score incompatibility");
+
+            // 2. Non-narrowing incompatible retype: score (2001) Int64 -> String.
+            ClassDB changedDb(alloc);
+            TypeInfo changedType{};
+            check(makeValidBaseType(changedDb, changedType, kHudBindStateTypeGuid, "HudBindState"),
+                  "build changed compat type");
+            Result<Variant> strDef = Variant::TryFromString(alloc, StringView("0"));
+            check(strDef.IsOk(), "alloc string default for retyped score");
+            if (strDef.IsOk()) {
+                check(data03::detail::AppendProp(changedDb, changedType.properties, kFieldIdScore, "score",
+                                                 VariantType::String, kNoSave, static_cast<Variant&&>(strDef.Value()))
+                          .IsOk(),
+                      "append retyped score");
+                check(changedDb.RegisterType(changedType).IsOk() && changedDb.Freeze().IsOk(),
+                      "register changed compat type");
+                CompatibilityIssue changedIssue{};
+                const Result<void> changedCompat = changedDb.CheckCompatibilityDetailed(db2, changedIssue);
+                check(changedCompat.IsErr() && changedIssue.kind == CompatibilityIssue::Kind::PropertyTypeChanged &&
+                          changedIssue.stableFieldId == kFieldIdScore,
+                      "detect retyped score incompatibility");
+            }
+
+            // 3. Layout ABI incompatibility: HudBindState loses trivial relocatability.
+            ClassDB badLayoutDb(alloc);
+            TypeInfo badLayoutType{};
+            check(makeValidBaseType(badLayoutDb, badLayoutType, kHudBindStateTypeGuid, "HudBindState"),
+                  "build bad layout compat type");
+            badLayoutType.isTriviallyRelocatable = false;
+            check(badLayoutDb.RegisterType(badLayoutType).IsOk() && badLayoutDb.Freeze().IsOk(),
+                  "register bad layout compat type");
+            CompatibilityIssue layoutIssue{};
+            const Result<void> layoutCompat = badLayoutDb.CheckCompatibilityDetailed(db2, layoutIssue);
+            check(layoutCompat.IsErr() && layoutIssue.kind == CompatibilityIssue::Kind::TypeLayoutIncompatible &&
+                      layoutIssue.ownerGuid == kHudBindStateTypeGuid,
+                  "detect layout relocatability incompatibility");
         }
     }
 
