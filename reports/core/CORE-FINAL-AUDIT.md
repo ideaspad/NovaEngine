@@ -382,3 +382,22 @@
   - **B 组（`rev-r19-b` 5/5 PASS）**：`e32bde1`（`CORE-20` `bud02` Chrome 159+stdlib PNG+诊断 7 头加固）、`5667d3d`（`CORE-25` 6/6 段跨模块固定步事务）、`255fee8`（`CORE-27` Reflection/Schema/`export_schema.py`/WIRE-07 布局门禁 `LAYOUT_MISMATCH=0`）、`07f1d68`（`CORE-30` K-D5+`CORE-36` LIVE WebGL2+`CORE-39` `Painter2D` 零稳态分配与 `GeometryCache2D`）、`5cc5a89`（`CORE-40`+`CORE-50` `DEFECT-CORE50-01` `+0 B` 重绑与真机双 GPU）。
   - **C 组（`rev-r19-c` 4/4 PASS）**：`00d60e5`（`CORE-42`/`CORE-43` UAX #29/#14/#9 接入 UI/Win32/WebCanvas，严守 `certified=false`/`certifiedShaping=false`）、`56dcd2c`（`CORE-46`/`CORE-47` 手柄 UI 导航与 `FeedWheel` 嵌套滚动）、`cfe4eb2`（`CORE-49` 活动主题原地 `ReplaceTheme` 联合热换）、`6d271d1`（全部 5 项遗留小缺陷清零：`android/verify.py`、`android_font.cpp` 64 KB 栈+`ExceptionCheck()`、`final-review`、`P24`、`qa_core`）。
 - **核心研发最新总盘（`6d271d1`）**：**49 / 50 Done（98%） · 1 Blocked（仅 `CORE-27` 剩余 17 项跨模块脚本桥/生成器：`P0=4, P1=7, P2=6`，立即进入 Round 20 Wave C 冲击 50/50 并开展合并后全量同版跨提交+双 GPU 总验） · 0 Planned**。全部 **9/9 P0（`CORE-01..09`）已正式闭环**。正式模块成熟度诚实维持 25/25 L3（0 L4/L5）、`product_release_gate = BLOCKED`。
+
+---
+
+## 十八、Round 20–21（Wave C–D）终极冲刺：`CORE-27` 全闭环实现 **50 / 50 Done（100%）** 与合并后全量跨提交复验（`6854401..d7eb419`）
+
+- **Post-R19 合并主线 5 路并行验证（`6854401`，66 项中 64/66 PASS，仅 2 处跨提交项已于当轮清零）**：
+  - `r20-v-msvc-spine`：**26/26 PASS**（MSVC VS 17 2022 x64 Release + RmlUi + 官方 Spine 4.2 + Shipping 探针 + Win32 `ctest` 5/5 + `font_runs` 5/5 + `authoring` 34/34，0 失败 0 泄漏）。
+  - `r20-v-gpu-d3d12`：**5/5 PASS**（真机 RTX 3060 Ti D3D12 `rhi_d3d12` + `P18` 8/229 + LIVE Slang/Spine `integration` 7/7 + `P13` + `camera/2d`，0 错误 0 警告 0 泄漏）。
+  - `r20-v-e2e-wasm`：**15/15 PASS**，重点验证 **`tests/e2e_asset_bake/verify.py` 彻底解阻全绿**（`PASS E2E_ASSET_BAKE checks=165203 (py=164, cpp=55013x3) leaks=0`，Stage 4 `[348/348]` `web_smoke=passed_node_wasm`）+ 全部 14 个核心 WASM/ASan/UBSan 套件全过。
+  - `r20-v-ci-tools`：**11/12 PASS**（215/215 公共头、`reflection` 30/1715+12/1005、`android` 84+22、`final-review` 98、`P24` 40 无 `-B` 零 `__pycache__`、`qa_cli` 44、`project_builder` 308、`ci` 60、`cmake` 12、`scripts` 176、`check_docs` 211；唯一 FAIL 为预期 `test_binding_audit.py` 旧 `86/197` 断言，已于 `d7eb419` 对齐并扩至 12/12 OK）。
+  - `r20-v-gpu-webgl2`：**7/8 PASS**（真机 Chrome 159 ANGLE WebGL2 `webgl2` 22/22、`gpu_pixel_parity` 12/12、`vfx_e2e_gpu` 5/5、`bud02`、`dascript_aot`、`td030` 4 腿、`font_runs/browser` 全过；捕获 1 处跨提交回归 `tests/data03_ui_autobind/data03_schema_tool.cpp` 漏设 `isTriviallyRelocatable = true`，已于当轮 `306b65d` 修复并真机 Chrome WebGL2 复验通过）。
+- **Round 20–21 代码与审计闭合（6/6 独立复核全过：`rev-r20-code` 5/5 + `rev-r21-audit` 1/1）**：
+  - `0f861e0`（`r20-core27-pres-ops`）：在 `runtime_presentation_commands.cpp` 落地事务化零 STL `PresEffectBurst` 与 `PresTimeSubscribe` 执行器及全量 E2E 回归（清零 `CORE27-E01` P0）。
+  - `006bbb4`（`r20-core27-script-bridge`）：升级 `input_consume_buffered`/`input_has_combo_match` 64 位无损、`world_fixed_dt` `f64` 无损、导出全量 29 项 `SCRIPT_ERR_*`（常量 61/61）、补齐全部 `M01`–`M04` 及 `pres_receipt_exists`/`pres_receipt_handle_kind`/`generation`（双桥 282/282 1:1 对等，清零全部动态脚本桥 P0/P1）。
+  - `5f925c7`（`r20-core27-generator`）：在 `tools/binding_generator/generate.py` 产出 `NovaErrorCode`（29 项 `NOVA_ERR_*`）、128 位 `NovaEntityUuid`/`EntityUuid` 与 `NovaOptional*`/`Optional<T>` 静态布局断言，4 编译器 + `21/21` 单测 + `reflection` + `WIRE-07` 全过（清零 `CORE27-G01` P1）。
+  - `478c039`（`r20-cross-wire-gamepad`）：将 `Runtime2DApp::FeedGamepadButton`/`FeedGamepadStick` 端到端直连 `UiWindowStack::ProcessGamepadNavigation`/`SetInputModality`，含防粘滞与模态隔离 E2E 回归及 Win32 `ctest` 5/5 全过。
+  - `306b65d`（`r20-fix-data03-layout`）：修复 `data03_schema_tool.cpp` `isTriviallyRelocatable = true`，真机 Chrome WebGL2 `data03_ui_autobind` 全绿通过。
+  - `d7eb419`（`r21-core27-audit-sync`）：将 `audit_script_bindings.py` 全部 90 方法与 `O01`/`W05` 升级为双桥动态实测核验（零削弱，负例自测 22 组全中），实仓审计 **`90` 方法（`ok=81, defect=0, missing=0, cppHandle=6, plumbing=3`）、`282/282` 双桥、`61/61` 常量、`P0=0 / P1=0 / P2=4（仅历史兼容包装）`、`LAYOUT_MISMATCH=0 / MISSING_API=0 / BRIDGE_PARITY_DRIFT=0 / GENERATOR_GAP=0`**，`test_binding_audit` 12/12 OK，`WIRE-07` 376 项 + ASan/UBSan 全过 -> **`CORE-27` 正式转 `Done`**。
+- **核心研发终盘（`d7eb419`）**：**`CORE-01`–`CORE-50` 全部 `50 / 50 Done（100%） · 0 Blocked · 0 Planned`**。诚实成熟度边界严格不变：25 领域正式评级保持 **25/25 L3（0 L4 / 0 L5）**、**`product_release_gate = BLOCKED`**、复杂文字 `certified = false` / `certifiedShaping = false`、无物理手柄/iOS Metal/非 Adreno 真机及商业发布验证维持外部条件未测状态。
