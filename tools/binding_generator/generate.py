@@ -43,11 +43,64 @@ TYPE_MAP = {
     "Color": {"c": "NovaColor", "cpp": "Color", "tag": "color"},
     "Rect2": {"c": "NovaRect2", "cpp": "Rect2", "tag": "rect2"},
     "EntityHandle": {"c": "NovaEntityHandle", "cpp": "EntityHandle", "tag": "entity"},
+    "EntityUuid": {"c": "NovaEntityUuid", "cpp": "EntityUuid", "tag": "uuid"},
+    "EntityUUID": {"c": "NovaEntityUuid", "cpp": "EntityUuid", "tag": "uuid"},
     "AssetHandle": {"c": "NovaAssetHandle", "cpp": "AssetHandle", "tag": "asset"},
     "StringName": {"c": "NovaStringName", "cpp": "StringName", "tag": "sname"},
     "String": {"c": "NovaStringView", "cpp": "StringView", "tag": "str"},
     "Callable": {"c": "NovaCallableRef", "cpp": "CallableRef", "tag": "callable"},
+    "OptionalBool": {"c": "NovaOptionalBool", "cpp": "Optional<bool>", "tag": "opt_b"},
+    "OptionalI32": {"c": "NovaOptionalI32", "cpp": "Optional<int32_t>", "tag": "opt_i32"},
+    "OptionalI64": {"c": "NovaOptionalI64", "cpp": "Optional<int64_t>", "tag": "opt_i64"},
+    "OptionalU64": {"c": "NovaOptionalU64", "cpp": "Optional<uint64_t>", "tag": "opt_u64"},
+    "OptionalF32": {"c": "NovaOptionalF32", "cpp": "Optional<float>", "tag": "opt_f32"},
+    "OptionalF64": {"c": "NovaOptionalF64", "cpp": "Optional<double>", "tag": "opt_f64"},
+    "OptionalEntityUuid": {"c": "NovaOptionalEntityUuid", "cpp": "Optional<EntityUuid>", "tag": "opt_uuid"},
 }
+
+# Aligned 1:1 with nova::ErrorCode (engine/foundation/sequence/error.hpp, 0..28).
+NOVA_ERROR_CODES = (
+    ("Ok", "NOVA_ERR_OK", 0),
+    ("InvalidArgument", "NOVA_ERR_INVALID_ARGUMENT", 1),
+    ("NotFound", "NOVA_ERR_NOT_FOUND", 2),
+    ("AlreadyExists", "NOVA_ERR_ALREADY_EXISTS", 3),
+    ("OutOfCapacity", "NOVA_ERR_OUT_OF_CAPACITY", 4),
+    ("CyclicDependency", "NOVA_ERR_CYCLIC_DEPENDENCY", 5),
+    ("MissingDependency", "NOVA_ERR_MISSING_DEPENDENCY", 6),
+    ("InvalidHandle", "NOVA_ERR_INVALID_HANDLE", 7),
+    ("InvalidState", "NOVA_ERR_INVALID_STATE", 8),
+    ("VersionMismatch", "NOVA_ERR_VERSION_MISMATCH", 9),
+    ("CompileFailed", "NOVA_ERR_COMPILE_FAILED", 10),
+    ("IOError", "NOVA_ERR_IO_ERROR", 11),
+    ("UnsupportedPlatform", "NOVA_ERR_UNSUPPORTED_PLATFORM", 12),
+    ("DeviceLost", "NOVA_ERR_DEVICE_LOST", 13),
+    ("SurfaceLost", "NOVA_ERR_SURFACE_LOST", 14),
+    ("InternalError", "NOVA_ERR_INTERNAL_ERROR", 15),
+    ("Canceled", "NOVA_ERR_CANCELED", 16),
+    ("QuotaExceeded", "NOVA_ERR_QUOTA_EXCEEDED", 17),
+    ("IncompatibleContent", "NOVA_ERR_INCOMPATIBLE_CONTENT", 18),
+    ("OutOfMemory", "NOVA_ERR_OUT_OF_MEMORY", 19),
+    ("SizeOverflow", "NOVA_ERR_SIZE_OVERFLOW", 20),
+    ("InvalidAlignment", "NOVA_ERR_INVALID_ALIGNMENT", 21),
+    ("CrossContext", "NOVA_ERR_CROSS_CONTEXT", 22),
+    ("DuplicateKey", "NOVA_ERR_DUPLICATE_KEY", 23),
+    ("InvalidEncoding", "NOVA_ERR_INVALID_ENCODING", 24),
+    ("Overflow", "NOVA_ERR_OVERFLOW", 25),
+    ("SingularMatrix", "NOVA_ERR_SINGULAR_MATRIX", 26),
+    ("StaleLease", "NOVA_ERR_STALE_LEASE", 27),
+    ("BufferTooSmall", "NOVA_ERR_BUFFER_TOO_SMALL", 28),
+)
+
+# (suffix, c_struct, c_val_type, cpp_alias, cpp_val_type, size, align, value_offset, assert_slug)
+OPTIONAL_SPECS = (
+    ("Bool", "NovaOptionalBool", "uint8_t", "OptionalBool", "bool", 2, 1, 1, "bool"),
+    ("I32", "NovaOptionalI32", "int32_t", "OptionalI32", "int32_t", 8, 4, 4, "i32"),
+    ("I64", "NovaOptionalI64", "int64_t", "OptionalI64", "int64_t", 16, 8, 8, "i64"),
+    ("U64", "NovaOptionalU64", "uint64_t", "OptionalU64", "uint64_t", 16, 8, 8, "u64"),
+    ("F32", "NovaOptionalF32", "float", "OptionalF32", "float", 8, 4, 4, "f32"),
+    ("F64", "NovaOptionalF64", "double", "OptionalF64", "double", 16, 8, 8, "f64"),
+    ("EntityUuid", "NovaOptionalEntityUuid", "NovaEntityUuid", "OptionalEntityUuid", "EntityUuid", 24, 8, 8, "entity_uuid"),
+)
 
 FLAG_BITS = {name: (1 << index) for index, name in enumerate(FLAG_ORDER)}
 
@@ -109,7 +162,7 @@ def default_repr(default):
         return value
     if isinstance(value, (int, float)):
         return repr(value)
-    return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+    return json.dumps(value, separators=(",", ":"), sort_keys=True, ensure_ascii=False)
 
 
 def check_type(type_name, context, allow_void=False):
@@ -323,6 +376,16 @@ def render_c_header(schema, types_info, api_schema_sha256):
     lines.append(f"#define NOVA_GEN_SCHEMA_VERSION {schema['schemaVersion']}u")
     lines.append(f'#define NOVA_GEN_API_SCHEMA_SHA256 "{api_schema_sha256}"')
     lines.append("")
+    lines.append("/* Error codes (aligned 1:1 with nova::ErrorCode) */")
+    lines.append("typedef enum NovaErrorCode {")
+    for idx, (_err_name, c_macro, err_val) in enumerate(NOVA_ERROR_CODES):
+        comma = "," if idx + 1 < len(NOVA_ERROR_CODES) else ""
+        lines.append(f"    {c_macro} = {err_val}{comma}")
+    lines.append("} NovaErrorCode;")
+    lines.append(f"#define NOVA_ERR_COUNT {len(NOVA_ERROR_CODES)}u")
+    lines.append("typedef char nova_assert_error_code_ok[(NOVA_ERR_OK == 0) ? 1 : -1];")
+    lines.append("typedef char nova_assert_error_code_last[(NOVA_ERR_BUFFER_TOO_SMALL == 28) ? 1 : -1];")
+    lines.append("")
     lines.append("/* Enums */")
     for enum in schema["enums"]:
         enum_snake = to_snake(enum["name"]).upper()
@@ -342,6 +405,7 @@ def render_c_header(schema, types_info, api_schema_sha256):
     lines.append("typedef struct NovaColor { float r; float g; float b; float a; } NovaColor;")
     lines.append("typedef struct NovaRect2 { NovaVec2 position; NovaVec2 size; } NovaRect2;")
     lines.append("typedef struct NovaEntityHandle { uint32_t index; uint32_t generation; } NovaEntityHandle;")
+    lines.append("typedef struct NovaEntityUuid { uint64_t high; uint64_t low; } NovaEntityUuid;")
     lines.append(
         "typedef struct NovaEntityRef { uint64_t world_key; NovaEntityHandle handle; } NovaEntityRef;"
     )
@@ -354,6 +418,15 @@ def render_c_header(schema, types_info, api_schema_sha256):
     )
     lines.append(
         "typedef struct NovaCallableRef { NovaEntityRef target; uint32_t method_id; uint32_t script_slot; } NovaCallableRef;"
+    )
+    lines.append(
+        "typedef char nova_assert_entity_uuid_size[(sizeof(NovaEntityUuid) == 16u) ? 1 : -1];"
+    )
+    lines.append(
+        "typedef char nova_assert_entity_uuid_high_off[(offsetof(NovaEntityUuid, high) == 0u) ? 1 : -1];"
+    )
+    lines.append(
+        "typedef char nova_assert_entity_uuid_low_off[(offsetof(NovaEntityUuid, low) == 8u) ? 1 : -1];"
     )
     lines.append(
         "typedef char nova_assert_string_view_ptr_width[(sizeof(const char*) == 4u || sizeof(const char*) == 8u) ? 1 : -1];"
@@ -370,6 +443,20 @@ def render_c_header(schema, types_info, api_schema_sha256):
     lines.append(
         "typedef char nova_assert_string_view_res_off[(offsetof(NovaStringView, reserved) == sizeof(const char*) + 4u) ? 1 : -1];"
     )
+    lines.append("")
+    lines.append("/* Optional value structs (explicit hit/miss/error separation) */")
+    for _suffix, c_struct, c_val_type, _cpp_alias, _cpp_val_type, _size, _align, _val_off, _slug in OPTIONAL_SPECS:
+        lines.append(f"typedef struct {c_struct} {{ uint8_t hasValue; {c_val_type} value; }} {c_struct};")
+    for _suffix, c_struct, _c_val_type, _cpp_alias, _cpp_val_type, size, _align, val_off, slug in OPTIONAL_SPECS:
+        lines.append(
+            f"typedef char nova_assert_opt_{slug}_size[(sizeof({c_struct}) == {size}u) ? 1 : -1];"
+        )
+        lines.append(
+            f"typedef char nova_assert_opt_{slug}_has_off[(offsetof({c_struct}, hasValue) == 0u) ? 1 : -1];"
+        )
+        lines.append(
+            f"typedef char nova_assert_opt_{slug}_val_off[(offsetof({c_struct}, value) == {val_off}u) ? 1 : -1];"
+        )
     lines.append("")
     lines.append("/* Reflected types */")
     for type_info in types_info:
@@ -433,6 +520,22 @@ def render_das_header(schema, types_info, enum_lookup, api_schema_sha256):
     lines.append(f"inline constexpr uint32_t kSchemaVersion = {schema['schemaVersion']}u;")
     lines.append(f"inline constexpr const char* kApiSchemaSha256 = {cpp_string_literal(api_schema_sha256)};")
     lines.append("")
+    lines.append("/* Error codes (aligned 1:1 with nova::ErrorCode) */")
+    lines.append("enum class ErrorCode : uint16_t {")
+    for err_name, _c_macro, err_val in NOVA_ERROR_CODES:
+        lines.append(f"    {err_name} = {err_val}u,")
+    lines.append("};")
+    lines.append("")
+    lines.append(f"inline constexpr uint32_t kErrorCodeCount = {len(NOVA_ERROR_CODES)}u;")
+    for err_name, _c_macro, err_val in NOVA_ERROR_CODES:
+        lines.append(f"inline constexpr int32_t kNovaErr{err_name} = {err_val};")
+    lines.append("")
+    lines.append('static_assert(sizeof(ErrorCode) == 2u, "ErrorCode underlying size");')
+    lines.append('static_assert(static_cast<uint16_t>(ErrorCode::Ok) == 0u, "ErrorCode::Ok == 0");')
+    lines.append(
+        'static_assert(static_cast<uint16_t>(ErrorCode::BufferTooSmall) == 28u, "ErrorCode::BufferTooSmall == 28");'
+    )
+    lines.append("")
     lines.append("struct Vec2 { float x; float y; };")
     lines.append("struct Vec3 { float x; float y; float z; };")
     lines.append("struct Vec4 { float x; float y; float z; float w; };")
@@ -440,6 +543,18 @@ def render_das_header(schema, types_info, enum_lookup, api_schema_sha256):
     lines.append("struct Color { float r; float g; float b; float a; };")
     lines.append("struct Rect2 { Vec2 position; Vec2 size; };")
     lines.append("struct EntityHandle { uint32_t index; uint32_t generation; };")
+    lines.append("struct EntityUuid {")
+    lines.append("    uint64_t high = 0u;")
+    lines.append("    uint64_t low = 0u;")
+    lines.append("")
+    lines.append("    [[nodiscard]] constexpr bool IsValid() const noexcept { return high != 0u || low != 0u; }")
+    lines.append("    [[nodiscard]] constexpr bool operator==(const EntityUuid& other) const noexcept {")
+    lines.append("        return high == other.high && low == other.low;")
+    lines.append("    }")
+    lines.append("    [[nodiscard]] constexpr bool operator!=(const EntityUuid& other) const noexcept {")
+    lines.append("        return !(*this == other);")
+    lines.append("    }")
+    lines.append("};")
     lines.append("struct EntityRef { uint64_t worldKey; EntityHandle handle; };")
     lines.append("struct AssetHandle { uint64_t guid; };")
     lines.append("struct StringName { uint64_t tableInstanceId; uint32_t index; uint32_t reserved; };")
@@ -453,6 +568,10 @@ def render_das_header(schema, types_info, enum_lookup, api_schema_sha256):
     lines.append("static_assert(sizeof(Color) == 16, \"Color layout\");")
     lines.append("static_assert(sizeof(Rect2) == 16, \"Rect2 layout\");")
     lines.append("static_assert(sizeof(EntityHandle) == 8, \"EntityHandle layout\");")
+    lines.append("static_assert(sizeof(EntityUuid) == 16u, \"EntityUuid layout (128-bit)\");")
+    lines.append("static_assert(alignof(EntityUuid) == 8u, \"EntityUuid alignment\");")
+    lines.append("static_assert(offsetof(EntityUuid, high) == 0u, \"EntityUuid::high offset\");")
+    lines.append("static_assert(offsetof(EntityUuid, low) == 8u, \"EntityUuid::low offset\");")
     lines.append("static_assert(sizeof(EntityRef) == 16, \"EntityRef layout\");")
     lines.append("static_assert(sizeof(AssetHandle) == 8, \"AssetHandle layout\");")
     lines.append("static_assert(sizeof(StringName) == 16, \"StringName layout\");")
@@ -471,6 +590,43 @@ def render_das_header(schema, types_info, enum_lookup, api_schema_sha256):
         "static_assert(offsetof(StringView, reserved) == sizeof(const char*) + 4u, \"StringView::reserved offset\");"
     )
     lines.append("static_assert(sizeof(CallableRef) == 24, \"CallableRef layout\");")
+    lines.append("")
+    lines.append("/* Optional<T> (zero-STL, unambiguous hit/miss/error separation) */")
+    lines.append("template <typename T>")
+    lines.append("struct Optional {")
+    lines.append("    uint8_t hasValue = 0u;")
+    lines.append("    T value{};")
+    lines.append("")
+    lines.append("    [[nodiscard]] static constexpr Optional None() noexcept { return Optional{0u, T{}}; }")
+    lines.append("    [[nodiscard]] static constexpr Optional Some(const T& v) noexcept { return Optional{1u, v}; }")
+    lines.append("")
+    lines.append("    [[nodiscard]] constexpr bool HasValue() const noexcept { return hasValue != 0u; }")
+    lines.append("    [[nodiscard]] constexpr bool IsEmpty() const noexcept { return hasValue == 0u; }")
+    lines.append("    [[nodiscard]] constexpr explicit operator bool() const noexcept { return hasValue != 0u; }")
+    lines.append("")
+    lines.append("    [[nodiscard]] constexpr const T* TryGet() const noexcept { return hasValue != 0u ? &value : nullptr; }")
+    lines.append("    [[nodiscard]] constexpr T* TryGet() noexcept { return hasValue != 0u ? &value : nullptr; }")
+    lines.append("    [[nodiscard]] constexpr T ValueOr(const T& fallback) const noexcept {")
+    lines.append("        return hasValue != 0u ? value : fallback;")
+    lines.append("    }")
+    lines.append("    constexpr void Reset() noexcept {")
+    lines.append("        hasValue = 0u;")
+    lines.append("        value = T{};")
+    lines.append("    }")
+    lines.append("};")
+    lines.append("")
+    for _suffix, _c_struct, _c_val_type, cpp_alias, cpp_val_type, _size, _align, _val_off, _slug in OPTIONAL_SPECS:
+        lines.append(f"using {cpp_alias} = Optional<{cpp_val_type}>;")
+    lines.append("")
+    for _suffix, _c_struct, _c_val_type, cpp_alias, cpp_val_type, size, align, val_off, _slug in OPTIONAL_SPECS:
+        lines.append(f'static_assert(sizeof({cpp_alias}) == {size}u, "Optional<{cpp_val_type}> layout");')
+        lines.append(f'static_assert(alignof({cpp_alias}) == {align}u, "Optional<{cpp_val_type}> alignment");')
+        lines.append(
+            f'static_assert(offsetof({cpp_alias}, hasValue) == 0u, "Optional<{cpp_val_type}>::hasValue offset");'
+        )
+        lines.append(
+            f'static_assert(offsetof({cpp_alias}, value) == {val_off}u, "Optional<{cpp_val_type}>::value offset");'
+        )
     lines.append("")
     lines.append("struct EnumValueBinding {")
     lines.append("    const char* name;")

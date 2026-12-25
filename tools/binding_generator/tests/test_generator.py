@@ -502,6 +502,207 @@ class GeneratorTests(unittest.TestCase):
             "direct.h", '#include "engine/kernel/core/kernel.hpp"\n'
         )
         self.assertTrue(any("kernel.hpp" in finding for finding in private))
+        std_opt = verify_generated.scan_generated_source(
+            "direct_opt.hpp", "#include <optional>\nusing BadOpt = std::optional<int>;\n"
+        )
+        self.assertTrue(any("optional" in finding for finding in std_opt))
+
+    def test_error_codes_entity_uuid_and_optional_types_generation_and_compile(self):
+        raw = load_fixture()
+        # Add 128-bit EntityUuid & Optional* properties, methods, and signals to Player.
+        raw["types"][0]["properties"].append(
+            {
+                "stableFieldId": "11",
+                "name": "entity_uuid",
+                "type": "EntityUuid",
+                "exactTypeGuid": "0",
+                "flags": ["Save", "Writable", "Readable"],
+                "defaultValue": {"type": "EntityUuid", "value": {"high": "0", "low": "0"}},
+            }
+        )
+        raw["types"][0]["methods"].extend(
+            [
+                {
+                    "name": "find_nearest_uuid",
+                    "returnType": "OptionalEntityUuid",
+                    "returnTypeGuid": "0",
+                    "hasSideEffects": False,
+                    "parameters": [
+                        {
+                            "name": "origin",
+                            "type": "Vec2",
+                            "exactTypeGuid": "0",
+                            "enumTypeGuid": "0",
+                            "mutableRef": False,
+                            "hasDefault": False,
+                            "defaultValue": None,
+                        },
+                        {
+                            "name": "exclude",
+                            "type": "EntityUUID",
+                            "exactTypeGuid": "0",
+                            "enumTypeGuid": "0",
+                            "mutableRef": False,
+                            "hasDefault": False,
+                            "defaultValue": None,
+                        },
+                    ],
+                },
+                {
+                    "name": "try_read_slot",
+                    "returnType": "OptionalI64",
+                    "returnTypeGuid": "0",
+                    "hasSideEffects": False,
+                    "parameters": [
+                        {
+                            "name": "fallback_flag",
+                            "type": "OptionalBool",
+                            "exactTypeGuid": "0",
+                            "enumTypeGuid": "0",
+                            "mutableRef": False,
+                            "hasDefault": False,
+                            "defaultValue": None,
+                        },
+                        {
+                            "name": "hint_i32",
+                            "type": "OptionalI32",
+                            "exactTypeGuid": "0",
+                            "enumTypeGuid": "0",
+                            "mutableRef": False,
+                            "hasDefault": False,
+                            "defaultValue": None,
+                        },
+                        {
+                            "name": "hint_u64",
+                            "type": "OptionalU64",
+                            "exactTypeGuid": "0",
+                            "enumTypeGuid": "0",
+                            "mutableRef": False,
+                            "hasDefault": False,
+                            "defaultValue": None,
+                        },
+                        {
+                            "name": "hint_f32",
+                            "type": "OptionalF32",
+                            "exactTypeGuid": "0",
+                            "enumTypeGuid": "0",
+                            "mutableRef": False,
+                            "hasDefault": False,
+                            "defaultValue": None,
+                        },
+                        {
+                            "name": "hint_f64",
+                            "type": "OptionalF64",
+                            "exactTypeGuid": "0",
+                            "enumTypeGuid": "0",
+                            "mutableRef": False,
+                            "hasDefault": False,
+                            "defaultValue": None,
+                        },
+                    ],
+                },
+            ]
+        )
+
+        # Determinism check with reordered properties/methods and sorted dict default_repr.
+        reordered = copy.deepcopy(raw)
+        reordered["types"][0]["properties"] = list(reversed(reordered["types"][0]["properties"]))
+        reordered["types"][0]["methods"] = list(reversed(reordered["types"][0]["methods"]))
+        outputs = generate.generate_all(raw)
+        outputs_reordered = generate.generate_all(reordered)
+        self.assertEqual(outputs["engine_c_api.h"], outputs_reordered["engine_c_api.h"])
+        self.assertEqual(outputs["das_bindings.hpp"], outputs_reordered["das_bindings.hpp"])
+        self.assertEqual(
+            generate.default_repr({"type": "EntityUuid", "value": {"low": "0", "high": "0"}}),
+            generate.default_repr({"type": "EntityUuid", "value": {"high": "0", "low": "0"}}),
+        )
+
+        c_header = outputs["engine_c_api.h"]
+        das_header = outputs["das_bindings.hpp"]
+
+        # Verify all 29 ErrorCode entries match foundation/sequence/error.hpp 1:1.
+        foundation_codes = verify_generated.parse_foundation_error_codes()
+        self.assertEqual(len(foundation_codes), 29)
+        self.assertEqual(verify_generated.verify_error_code_definitions("engine_c_api.h", c_header, foundation_codes), [])
+        self.assertEqual(verify_generated.verify_error_code_definitions("das_bindings.hpp", das_header, foundation_codes), [])
+        self.assertEqual(verify_generated.verify_uuid_and_optional_layout_assertions("engine_c_api.h", c_header), [])
+        self.assertEqual(verify_generated.verify_uuid_and_optional_layout_assertions("das_bindings.hpp", das_header), [])
+        self.assertEqual(verify_generated.scan_generated_source("engine_c_api.h", c_header), [])
+        self.assertEqual(verify_generated.scan_generated_source("das_bindings.hpp", das_header), [])
+
+        # Verify EntityUuid and Optional* C signatures were emitted from TYPE_MAP.
+        self.assertIn("int32_t nova_player_get_entity_uuid(const NovaPlayer* self, NovaEntityUuid* out_value);", c_header)
+        self.assertIn("int32_t nova_player_set_entity_uuid(NovaPlayer* self, NovaEntityUuid value);", c_header)
+        self.assertIn(
+            "int32_t nova_player_find_nearest_uuid(NovaPlayer* self, NovaVec2 origin, NovaEntityUuid exclude, NovaOptionalEntityUuid* out_result);",
+            c_header,
+        )
+        self.assertIn(
+            "int32_t nova_player_try_read_slot(NovaPlayer* self, NovaOptionalBool fallback_flag, "
+            "NovaOptionalI32 hint_i32, NovaOptionalU64 hint_u64, NovaOptionalF32 hint_f32, "
+            "NovaOptionalF64 hint_f64, NovaOptionalI64* out_result);",
+            c_header,
+        )
+
+        # Compile-verify generated headers with all configured compilers.
+        c_compilers = compiler_list("NOVA_BINDING_C_COMPILERS", "emcc")
+        cpp_compilers = compiler_list("NOVA_BINDING_CPP_COMPILERS", "em++")
+        with temporary_directory() as temporary:
+            root = Path(temporary)
+            out_dir = root / "generated_core27"
+            out_dir.mkdir(parents=True)
+            for name, content in outputs.items():
+                (out_dir / name).write_text(content, encoding="utf-8", newline="\n")
+            verify_generated.verify_outputs(out_dir, c_compilers, cpp_compilers, root / "compile_core27")
+
+    def test_error_code_and_uuid_optional_negative_controls(self):
+        raw = load_fixture()
+        outputs = generate.generate_all(raw)
+        c_header = outputs["engine_c_api.h"]
+        das_header = outputs["das_bindings.hpp"]
+        foundation_codes = verify_generated.parse_foundation_error_codes()
+
+        # 1. Missing/renumbered NOVA_ERR_* in C header must fail.
+        bad_c_val = c_header.replace("NOVA_ERR_STALE_LEASE = 27", "NOVA_ERR_STALE_LEASE = 77")
+        self.assertTrue(verify_generated.verify_error_code_definitions("engine_c_api.h", bad_c_val, foundation_codes))
+        bad_c_missing = c_header.replace("    NOVA_ERR_BUFFER_TOO_SMALL = 28\n", "")
+        self.assertTrue(verify_generated.verify_error_code_definitions("engine_c_api.h", bad_c_missing, foundation_codes))
+        bad_c_count = c_header.replace("#define NOVA_ERR_COUNT 29u", "#define NOVA_ERR_COUNT 28u")
+        self.assertTrue(verify_generated.verify_error_code_definitions("engine_c_api.h", bad_c_count, foundation_codes))
+
+        # 2. Missing/renumbered ErrorCode or kNovaErr* in C++ header must fail.
+        bad_cpp_enum = das_header.replace("StaleLease = 27u,", "StaleLease = 77u,")
+        self.assertTrue(verify_generated.verify_error_code_definitions("das_bindings.hpp", bad_cpp_enum, foundation_codes))
+        bad_cpp_const = das_header.replace("kNovaErrStaleLease = 27;", "kNovaErrStaleLease = 77;")
+        self.assertTrue(verify_generated.verify_error_code_definitions("das_bindings.hpp", bad_cpp_const, foundation_codes))
+        bad_cpp_count = das_header.replace("kErrorCodeCount = 29u;", "kErrorCodeCount = 28u;")
+        self.assertTrue(verify_generated.verify_error_code_definitions("das_bindings.hpp", bad_cpp_count, foundation_codes))
+
+        # 3. Missing NovaEntityUuid / NovaOptional* layout assertions in C header must fail.
+        stripped_c_uuid = "\n".join(
+            line for line in c_header.splitlines() if "nova_assert_entity_uuid_" not in line
+        )
+        c_uuid_errs = verify_generated.verify_uuid_and_optional_layout_assertions("engine_c_api.h", stripped_c_uuid)
+        self.assertGreaterEqual(len(c_uuid_errs), 3)
+
+        stripped_c_opt = "\n".join(
+            line for line in c_header.splitlines() if "nova_assert_opt_entity_uuid_" not in line
+        )
+        c_opt_errs = verify_generated.verify_uuid_and_optional_layout_assertions("engine_c_api.h", stripped_c_opt)
+        self.assertGreaterEqual(len(c_opt_errs), 3)
+
+        # 4. Missing EntityUuid / Optional<T> layout assertions in C++ header must fail.
+        stripped_cpp_uuid = "\n".join(
+            line for line in das_header.splitlines() if not ("static_assert" in line and "EntityUuid" in line)
+        )
+        cpp_uuid_errs = verify_generated.verify_uuid_and_optional_layout_assertions("das_bindings.hpp", stripped_cpp_uuid)
+        self.assertGreaterEqual(len(cpp_uuid_errs), 4)
+
+        stripped_cpp_opt = "\n".join(
+            line for line in das_header.splitlines() if not ("static_assert" in line and "OptionalI64" in line)
+        )
+        cpp_opt_errs = verify_generated.verify_uuid_and_optional_layout_assertions("das_bindings.hpp", stripped_cpp_opt)
+        self.assertGreaterEqual(len(cpp_opt_errs), 4)
 
 
 if __name__ == "__main__":

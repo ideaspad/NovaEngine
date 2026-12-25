@@ -2,6 +2,7 @@ import copy
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -199,11 +200,14 @@ class PresentationOpsTests(unittest.TestCase):
             # 3. Interpreter vs NanoAOT parameter/return width mismatch
             nano_p = root / "templates/web/runtime2d_nano_aot_module.das"
             orig_nano = nano_p.read_text(encoding="utf-8")
-            mutated_nano = orig_nano.replace(
-                "def public world_fixed_dt(world : Runtime2DWorldCtx) : float {",
-                "def public world_fixed_dt(world : Runtime2DWorldCtx) : double {",
-                1,
-            )
+            float_sig = "def public world_fixed_dt(world : Runtime2DWorldCtx) : float {"
+            double_sig = "def public world_fixed_dt(world : Runtime2DWorldCtx) : double {"
+            if float_sig in orig_nano:
+                mutated_nano = orig_nano.replace(float_sig, double_sig, 1)
+            elif double_sig in orig_nano:
+                mutated_nano = orig_nano.replace(double_sig, float_sig, 1)
+            else:
+                self.fail("expected world_fixed_dt float or double signature in runtime2d_nano_aot_module.das")
             self.assertNotEqual(orig_nano, mutated_nano)
             nano_p.write_text(mutated_nano, encoding="utf-8")
             errs = presentation_ops.verify_repo_parity(root)
@@ -228,12 +232,46 @@ class PresentationOpsTests(unittest.TestCase):
             err_p.write_text(orig_err, encoding="utf-8")
 
     def test_width_truncation_audit_catches_narrowing_and_passes_clean_contract(self):
-        # Live repo still has legacy-claimed bridge width truncations; strict audit must flag them.
+        # Live repo check: legacy world_find_nearest_entity wrapper always truncates 128->64;
+        # fixedDt / ComboId / ActionId must be flagged iff the live sources still carry narrowed signatures
+        # and NOT flagged once widened (CORE27-W01/W02/W03).
         live_width_errs = presentation_ops.audit_bridge_width_truncations(REPO_ROOT)
-        self.assertTrue(any("world_fixed_dt" in e for e in live_width_errs), live_width_errs)
-        self.assertTrue(any("HasComboMatch" in e or "input_has_combo_match" in e for e in live_width_errs), live_width_errs)
-        self.assertTrue(any("ConsumeBufferedAction" in e or "input_consume_buffered" in e for e in live_width_errs), live_width_errs)
         self.assertTrue(any("world_find_nearest_entity" in e for e in live_width_errs), live_width_errs)
+
+        live_api = (REPO_ROOT / "engine/runtime_2d/script_world_api.hpp").read_text(encoding="utf-8")
+        live_bridge = (REPO_ROOT / "engine/runtime_2d/script_bridge_das.cpp").read_text(encoding="utf-8")
+        live_nano = (REPO_ROOT / "templates/web/runtime2d_nano_aot_module.das").read_text(encoding="utf-8")
+
+        live_fixed_dt_narrowed = bool(
+            re.search(r"\bfloat\s+WorldFixedDtFn\s*\(", live_bridge)
+            or re.search(r"def\s+public\s+world_fixed_dt\s*\([^)]*\)\s*:\s*float\b", live_nano)
+        )
+        live_combo_narrowed = bool(
+            re.search(r"bool\s+HasComboMatch\s*\(\s*uint32_t\b", live_api)
+            or re.search(r"InputHasComboMatchFn\s*\([^)]*uint32_t\b", live_bridge)
+            or re.search(r"def\s+public\s+input_has_combo_match\s*\([^)]*:\s*uint\b", live_nano)
+        )
+        live_buf_narrowed = bool(
+            re.search(r"bool\s+ConsumeBufferedAction\s*\(\s*uint32_t\b", live_api)
+            or re.search(r"InputConsumeBufferedFn\s*\([^)]*uint32_t\b", live_bridge)
+            or re.search(r"def\s+public\s+input_consume_buffered\s*\([^)]*:\s*uint\b", live_nano)
+        )
+
+        self.assertEqual(
+            any("world_fixed_dt" in e for e in live_width_errs),
+            live_fixed_dt_narrowed,
+            live_width_errs,
+        )
+        self.assertEqual(
+            any("HasComboMatch" in e or "input_has_combo_match" in e for e in live_width_errs),
+            live_combo_narrowed,
+            live_width_errs,
+        )
+        self.assertEqual(
+            any("ConsumeBufferedAction" in e or "input_consume_buffered" in e for e in live_width_errs),
+            live_buf_narrowed,
+            live_width_errs,
+        )
 
         # Synthetic clean contract must report 0 width truncations, and injected narrowing must fail-closed.
         with temporary_directory() as temporary:
@@ -347,6 +385,46 @@ class PresentationOpsTests(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("layout changed", res.stderr)
             self.assertFalse(out_dir.exists())
+
+    def test_generator_error_codes_entity_uuid_and_optional_parity(self):
+        # Verify generate.NOVA_ERROR_CODES aligns 1:1 with presentation_ops.ERROR_MAPPING
+        # and engine/foundation/sequence/error.hpp (all 29 codes 0..28).
+        expected_pairs = [(name, val) for name, val in presentation_ops.ERROR_MAPPING]
+        gen_pairs = [(name, val) for name, _c_macro, val in generate.NOVA_ERROR_CODES]
+        foundation_pairs = verify_generated.parse_foundation_error_codes()
+        self.assertEqual(len(gen_pairs), 29)
+        self.assertEqual(gen_pairs, expected_pairs)
+        self.assertEqual(gen_pairs, foundation_pairs)
+
+        raw = json.loads(RAW_FIXTURE.read_text(encoding="utf-8"))
+        outputs = generate.generate_all(raw)
+        c_header = outputs["engine_c_api.h"]
+        das_header = outputs["das_bindings.hpp"]
+
+        # Positive assertions for ErrorCode, 128-bit EntityUuid, and all 7 Optional types.
+        self.assertEqual(verify_generated.verify_error_code_definitions("engine_c_api.h", c_header, foundation_pairs), [])
+        self.assertEqual(verify_generated.verify_error_code_definitions("das_bindings.hpp", das_header, foundation_pairs), [])
+        self.assertEqual(verify_generated.verify_uuid_and_optional_layout_assertions("engine_c_api.h", c_header), [])
+        self.assertEqual(verify_generated.verify_uuid_and_optional_layout_assertions("das_bindings.hpp", das_header), [])
+        self.assertIn("EntityUuid", generate.TYPE_MAP)
+        self.assertEqual(generate.TYPE_MAP["EntityUuid"]["c"], "NovaEntityUuid")
+        self.assertEqual(generate.TYPE_MAP["EntityUuid"]["cpp"], "EntityUuid")
+        for opt_type in (
+            "OptionalBool",
+            "OptionalI32",
+            "OptionalI64",
+            "OptionalU64",
+            "OptionalF32",
+            "OptionalF64",
+            "OptionalEntityUuid",
+        ):
+            self.assertIn(opt_type, generate.TYPE_MAP)
+
+        # Negative control: mutated ErrorCode or stripped Optional layout assertion must be caught.
+        mutated_c = c_header.replace("NOVA_ERR_INVALID_ARGUMENT = 1", "NOVA_ERR_INVALID_ARGUMENT = 99")
+        self.assertTrue(verify_generated.verify_error_code_definitions("engine_c_api.h", mutated_c, foundation_pairs))
+        stripped_cpp = das_header.replace("template <typename T>\nstruct Optional {", "// stripped")
+        self.assertTrue(verify_generated.verify_uuid_and_optional_layout_assertions("das_bindings.hpp", stripped_cpp))
 
 
 if __name__ == "__main__":
