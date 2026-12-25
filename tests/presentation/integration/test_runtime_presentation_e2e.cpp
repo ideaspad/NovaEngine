@@ -2257,6 +2257,536 @@ void RunTd030MultiWindowAndDeferredHitTest() noexcept {
     P23_E2E_CHECK(heapAlloc.ActiveBytes() == 0u);
 }
 
+// ----------------------------------------------------------------------------
+// CORE27-E01 Regression: PresEffectBurst & PresTimeSubscribe Transactional Commit,
+// Receipt Status/Handle, Invalid Parameter Rejection, Duplicate-Burst Invariance,
+// Fixed-Step Rollback + Next-Valid-Op Recovery, and 0 Heap/GPU Leaks.
+// ----------------------------------------------------------------------------
+void RunCore27PresEffectBurstAndTimeSubscribeTest(Span<const uint8_t> popCat, Span<const uint8_t> popPayload,
+                                                  bool hasFourNode) noexcept {
+    using namespace nova::presentation::contract;
+
+    const float kQuietNaN = BitsToF32(0x7FC00000u);
+    const float kPosInf = BitsToF32(0x7F800000u);
+
+    HeapAllocator heapAlloc;
+    AllocatorContext alloc = heapAlloc.Context();
+
+    DeviceDesc devDesc{};
+    devDesc.backend = BackendType::Null;
+    devDesc.uploadRingBytes = 4u * 1024u * 1024u;
+    Result<Unique<NullDevice>> devRes = NullDevice::Create(alloc, devDesc);
+    P23_E2E_CHECK(devRes.IsOk() && static_cast<bool>(devRes.Value()));
+    if (devRes.IsErr()) {
+        return;
+    }
+    Unique<NullDevice> device = std::move(devRes.Value());
+
+    FlexPresentationScriptHost host{};
+    Runtime2DApp app{};
+    P23_E2E_CHECK(InitTestRuntimeApp(alloc, device.Get(), &host, app, "core27_e01", false).IsOk());
+    if (!app.IsInitialized()) {
+        return;
+    }
+
+    if (hasFourNode) {
+        PresentationMountOptions popOpts{};
+        popOpts.explicitEmptyCatalog = false;
+        P23_E2E_CHECK(MountRuntimePresentationCatalog(app, popCat, popPayload, popOpts).IsOk());
+    } else {
+        Array<uint8_t> emptyNpac = BuildEmptyNpac32(alloc);
+        PresentationMountOptions emptyOpts{};
+        emptyOpts.explicitEmptyCatalog = true;
+        P23_E2E_CHECK(MountRuntimePresentationCatalog(app, emptyNpac.AsSpan(), {}, emptyOpts).IsOk());
+        emptyNpac.Reset();
+    }
+
+    // ------------------------------------------------------------------------
+    // Part 1: PresTimeSubscribe (Entity + TweenInstance + Invalid Params + Rollback/Recovery)
+    // ------------------------------------------------------------------------
+    uint64_t nextReqId = 1u;
+
+    // 1a. Stage-time invalid parameter rejections (must fail ValidatePresentationCommand & roll back step).
+    {
+        const RuntimePresentationTelemetry telBefore = QueryRuntimePresentationTelemetry(app);
+
+        auto checkStageReject = [&](const ScriptPresentationCmd& badCmd, bool spawnFirst) noexcept {
+            host.ResetQueues();
+            if (spawnFirst) {
+                P23_E2E_CHECK(host.PushCmd(MakePrefabCmd(9001u)));
+            }
+            P23_E2E_CHECK(host.PushCmd(badCmd));
+            const Result<void> stepRes = StepFixedIdle(app, *device);
+            P23_E2E_CHECK(stepRes.IsErr());
+            P23_E2E_CHECK(host.lastStageError == ErrorCode::InvalidArgument);
+            app.ClearLastError();
+        };
+
+        // targetLocalRef == 0
+        ScriptPresentationCmd subZeroRef{};
+        subZeroRef.opcode = ScriptUnifiedOpCode::PresTimeSubscribe;
+        subZeroRef.targetLocalRef = 0u;
+        subZeroRef.keyA = 100u;
+        subZeroRef.keyB = 200u;
+        subZeroRef.u32A = 1u;
+        checkStageReject(subZeroRef, true);
+
+        // targetLocalRef out of batch range
+        ScriptPresentationCmd subOobRef = subZeroRef;
+        subOobRef.targetLocalRef = 2u;
+        checkStageReject(subOobRef, true);
+
+        // eventKey == 0
+        ScriptPresentationCmd subZeroEvent = subZeroRef;
+        subZeroEvent.targetLocalRef = 1u;
+        subZeroEvent.keyA = 0u;
+        checkStageReject(subZeroEvent, true);
+
+        // subscriptionKey == 0
+        ScriptPresentationCmd subZeroKey = subZeroRef;
+        subZeroKey.targetLocalRef = 1u;
+        subZeroKey.keyB = 0u;
+        checkStageReject(subZeroKey, true);
+
+        // playGeneration == 0
+        ScriptPresentationCmd subZeroGen = subZeroRef;
+        subZeroGen.targetLocalRef = 1u;
+        subZeroGen.u32A = 0u;
+        checkStageReject(subZeroGen, true);
+
+        // non-finite marker time (NaN / +Inf)
+        ScriptPresentationCmd subNaN = subZeroRef;
+        subNaN.targetLocalRef = 1u;
+        subNaN.f0 = kQuietNaN;
+        checkStageReject(subNaN, true);
+
+        ScriptPresentationCmd subInf = subZeroRef;
+        subInf.targetLocalRef = 1u;
+        subInf.f0 = kPosInf;
+        checkStageReject(subInf, true);
+
+        // PresEffectBurst stage-time invalid parameter rejections (targetLocalRef=0, playGen=0, scale<=0/NaN/Inf).
+        ScriptPresentationCmd burstBad{};
+        burstBad.opcode = ScriptUnifiedOpCode::PresEffectBurst;
+        burstBad.targetLocalRef = 0u;
+        burstBad.u32A = 1u;
+        burstBad.u32B = 2u;
+        burstBad.f2 = 1.0f;
+        checkStageReject(burstBad, true);
+
+        burstBad.targetLocalRef = 1u;
+        burstBad.u32A = 0u;
+        checkStageReject(burstBad, true);
+
+        burstBad.u32A = 1u;
+        burstBad.f2 = 0.0f;
+        checkStageReject(burstBad, true);
+
+        burstBad.f2 = -1.5f;
+        checkStageReject(burstBad, true);
+
+        burstBad.f2 = kQuietNaN;
+        checkStageReject(burstBad, true);
+
+        burstBad.f2 = kPosInf;
+        checkStageReject(burstBad, true);
+
+        const RuntimePresentationTelemetry telAfter = QueryRuntimePresentationTelemetry(app);
+        P23_E2E_CHECK(telAfter.committedPresentationBatches == telBefore.committedPresentationBatches);
+        P23_E2E_CHECK(telAfter.committedPresentationOps == telBefore.committedPresentationOps);
+        P23_E2E_CHECK(telAfter.presentationSceneNodeCount == telBefore.presentationSceneNodeCount);
+        P23_E2E_CHECK(telAfter.activeReceipts == telBefore.activeReceipts);
+        P23_E2E_CHECK(telAfter.logicFingerprint == telBefore.logicFingerprint);
+    }
+
+    // 1b. Fixed-step rollback of valid PresPrefabInstantiate + PresTweenSequence + PresTimeSubscribe,
+    //     followed by next-valid-op recovery reusing the exact same subscriptionKey (proving 0 leaked sub state).
+    {
+        const RuntimePresentationTelemetry telBefore = QueryRuntimePresentationTelemetry(app);
+        const uint64_t rolledBefore = app.RolledBackStepCount();
+
+        host.ResetQueues();
+        P23_E2E_CHECK(host.PushCmd(MakePrefabCmd(9101u))); // localRef 1
+        ScriptPresentationCmd tw{};
+        tw.opcode = ScriptUnifiedOpCode::PresTweenSequence;
+        tw.targetLocalRef = 1u;
+        tw.keyA = 10u;
+        tw.keyB = 1u;
+        tw.u32A = static_cast<uint32_t>(ClockDomain::VisualFrame);
+        tw.f0 = 0.0f;
+        tw.f1 = 50.0f;
+        tw.f2 = 1.0f;
+        P23_E2E_CHECK(host.PushCmd(tw)); // localRef 2
+
+        ScriptPresentationCmd subValid{};
+        subValid.opcode = ScriptUnifiedOpCode::PresTimeSubscribe;
+        subValid.targetLocalRef = 2u;
+        subValid.keyA = 5001u;
+        subValid.keyB = 7777u;
+        subValid.u32A = 1u;
+        subValid.u32B = static_cast<uint32_t>(ClockDomain::VisualFrame);
+        subValid.f0 = 0.25f;
+        P23_E2E_CHECK(host.PushCmd(subValid));
+
+        // Poison op 4: illegal eventKey == 0 forces atomic rollback of the entire fixed step.
+        ScriptPresentationCmd subBad = subValid;
+        subBad.keyA = 0u;
+        P23_E2E_CHECK(host.PushCmd(subBad));
+        P23_E2E_CHECK(StepFixedIdle(app, *device).IsErr());
+        P23_E2E_CHECK(app.RolledBackStepCount() == rolledBefore + 1u);
+        app.ClearLastError();
+
+        const RuntimePresentationTelemetry telRolled = QueryRuntimePresentationTelemetry(app);
+        P23_E2E_CHECK(telRolled.committedPresentationBatches == telBefore.committedPresentationBatches);
+        P23_E2E_CHECK(telRolled.committedPresentationOps == telBefore.committedPresentationOps);
+        P23_E2E_CHECK(telRolled.presentationSceneNodeCount == telBefore.presentationSceneNodeCount);
+        P23_E2E_CHECK(telRolled.activeTweenRoots == telBefore.activeTweenRoots);
+        P23_E2E_CHECK(telRolled.activeReceipts == telBefore.activeReceipts);
+        P23_E2E_CHECK(telRolled.logicFingerprint == telBefore.logicFingerprint);
+
+        // Next-valid-op recovery: commit Entity + Tween + Entity sub + Tween sub (reusing subKey=7777)
+        // + idempotent duplicate + conflict key + commit-time invalid parameter rejections!
+        host.ResetQueues();
+        P23_E2E_CHECK(host.PushCmd(MakePrefabCmd(9101u))); // #1, localRef 1 (Entity)
+        P23_E2E_CHECK(host.PushCmd(tw));                   // #2, localRef 2 (Tween)
+
+        ScriptPresentationCmd subEntity{};
+        subEntity.opcode = ScriptUnifiedOpCode::PresTimeSubscribe;
+        subEntity.targetLocalRef = 1u;
+        subEntity.keyA = 5000u;
+        subEntity.keyB = 7776u;
+        subEntity.u32A = 1u;
+        subEntity.f0 = 0.10f;
+        P23_E2E_CHECK(host.PushCmd(subEntity));            // #3 -> Published (Entity)
+        P23_E2E_CHECK(host.PushCmd(subValid));             // #4 -> Published (Tween, subKey=7777)
+        P23_E2E_CHECK(host.PushCmd(subValid));             // #5 -> Published (idempotent same handle/gen)
+
+        // Conflict: reuse subKey=7777 on a different eventKey -> Failed / AlreadyExists.
+        ScriptPresentationCmd subConflict = subValid;
+        subConflict.keyA = 5002u;
+        P23_E2E_CHECK(host.PushCmd(subConflict));          // #6 -> Failed / AlreadyExists
+
+        // Commit-time rejections: wrong playGen, negative marker time, forbidden SimulationFixed domain,
+        // out-of-range domain, non-zero flags, marker time overflow, and non-VFX PresEffectBurst target.
+        ScriptPresentationCmd subWrongGen = subValid;
+        subWrongGen.keyB = 7780u;
+        subWrongGen.u32A = 99u;
+        P23_E2E_CHECK(host.PushCmd(subWrongGen));          // #7 -> Failed / StaleLease
+
+        ScriptPresentationCmd subNegTime = subValid;
+        subNegTime.keyB = 7781u;
+        subNegTime.f0 = -0.25f;
+        P23_E2E_CHECK(host.PushCmd(subNegTime));           // #8 -> Failed / InvalidArgument
+
+        ScriptPresentationCmd subFixedDom = subValid;
+        subFixedDom.keyB = 7782u;
+        subFixedDom.u32B = static_cast<uint32_t>(ClockDomain::SimulationFixed);
+        P23_E2E_CHECK(host.PushCmd(subFixedDom));          // #9 -> Failed / InvalidState
+
+        ScriptPresentationCmd subBadDom = subValid;
+        subBadDom.keyB = 7783u;
+        subBadDom.u32B = 99u;
+        P23_E2E_CHECK(host.PushCmd(subBadDom));            // #10 -> Failed / InvalidArgument
+
+        ScriptPresentationCmd subBadFlags = subValid;
+        subBadFlags.keyB = 7784u;
+        subBadFlags.flags = 1u;
+        P23_E2E_CHECK(host.PushCmd(subBadFlags));          // #11 -> Failed / InvalidArgument
+
+        ScriptPresentationCmd subOverflowTime = subValid;
+        subOverflowTime.keyB = 7785u;
+        subOverflowTime.f0 = 1e30f;
+        P23_E2E_CHECK(host.PushCmd(subOverflowTime));      // #12 -> Failed / Overflow
+
+        ScriptPresentationCmd burstWrongTarget{};
+        burstWrongTarget.opcode = ScriptUnifiedOpCode::PresEffectBurst;
+        burstWrongTarget.targetLocalRef = 1u; // Entity, not a VFX effect!
+        burstWrongTarget.u32A = 1u;
+        burstWrongTarget.u32B = 2u;
+        burstWrongTarget.f2 = 1.0f;
+        P23_E2E_CHECK(host.PushCmd(burstWrongTarget));     // #13 -> Failed / NotFound
+
+        P23_E2E_CHECK(StepFixedIdle(app, *device).IsOk());
+
+        const uint64_t rStart = nextReqId;
+        nextReqId += 13u;
+        host.ResetQueues();
+        for (uint64_t r = rStart; r < nextReqId; ++r) {
+            P23_E2E_CHECK(host.PushQuery(r));
+            P23_E2E_CHECK(host.PushAck(r));
+        }
+        P23_E2E_CHECK(StepFixedIdle(app, *device).IsOk());
+
+        for (uint32_t i = 0u; i < 13u; ++i) {
+            P23_E2E_CHECK(host.queryFound[i]);
+            P23_E2E_CHECK(host.queryResults[i].IsConsistent());
+        }
+        // #1 Entity, #2 Tween, #3 Entity sub, #4 Tween sub, #5 Idempotent Tween sub -> Published/Ok
+        for (uint32_t i = 0u; i < 5u; ++i) {
+            P23_E2E_CHECK(host.queryResults[i].status == ReceiptStatus::Published);
+            P23_E2E_CHECK(host.queryResults[i].errorCode == ContractError::Ok);
+            P23_E2E_CHECK(host.queryResults[i].HasLiveResultHandle());
+        }
+        P23_E2E_CHECK(host.queryResults[2].resultHandle.kind == ObjectKind::Entity);
+        P23_E2E_CHECK(host.queryResults[2].resultHandle.slot == host.queryResults[0].resultHandle.slot);
+        P23_E2E_CHECK(host.queryResults[2].resultHandle.generation >= 1u);
+        P23_E2E_CHECK(host.queryResults[2].resultHandle.playGeneration == 1u);
+        P23_E2E_CHECK(host.queryResults[2].leaseVersion >= 1u);
+
+        P23_E2E_CHECK(host.queryResults[3].resultHandle.kind == ObjectKind::TweenInstance);
+        P23_E2E_CHECK(host.queryResults[3].resultHandle.slot == host.queryResults[1].resultHandle.slot);
+        P23_E2E_CHECK(host.queryResults[3].resultHandle.generation >= 1u);
+        P23_E2E_CHECK(host.queryResults[3].resultHandle.playGeneration ==
+                      host.queryResults[1].resultHandle.playGeneration);
+        P23_E2E_CHECK(host.queryResults[3].leaseVersion >= 1u);
+        // Idempotent re-subscription returns identical handle & generation.
+        P23_E2E_CHECK(host.queryResults[4].resultHandle == host.queryResults[3].resultHandle);
+
+        // #6..#13 -> fail-closed with exact contract errors & invalid resultHandle!
+        const ContractError expectedErrs[8] = {
+            ContractError::AlreadyExists,   // #6
+            ContractError::StaleLease,      // #7
+            ContractError::InvalidArgument, // #8
+            ContractError::InvalidState,    // #9
+            ContractError::InvalidArgument, // #10
+            ContractError::InvalidArgument, // #11
+            ContractError::Overflow,        // #12
+            ContractError::NotFound,        // #13
+        };
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            const auto& r = host.queryResults[5u + i];
+            P23_E2E_CHECK(r.status == ReceiptStatus::Failed);
+            P23_E2E_CHECK(r.errorCode == expectedErrs[i]);
+            P23_E2E_CHECK(!r.resultHandle.IsValid());
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Part 2: PresEffectBurst & PresTimeSubscribe on Live 4-Node NEF1 VFX
+    //         (Commit, Receipt, Delta Particles, Duplicate-Burst Redraw/Rebind
+    //          Invariance, Invalid Param Rejection, Rollback & Recovery)
+    // ------------------------------------------------------------------------
+    if (hasFourNode) {
+        // 2a. Fixed-step rollback containing PresEffectPlay + PresEffectBurst + PresTimeSubscribe:
+        //     must leave 0 VFX slots created and 0 ghost bursts!
+        const RuntimePresentationTelemetry telPreRollback = QueryRuntimePresentationTelemetry(app);
+        const uint64_t rolledBefore = app.RolledBackStepCount();
+
+        host.ResetQueues();
+        P23_E2E_CHECK(host.PushCmd(MakeEffectPlayCmd(kFourNodeEffectGuid, ClockDomain::VisualFrame, 200.0f, 160.0f)));
+        ScriptPresentationCmd rbBurst{};
+        rbBurst.opcode = ScriptUnifiedOpCode::PresEffectBurst;
+        rbBurst.targetLocalRef = 1u;
+        rbBurst.u32A = 1u;
+        rbBurst.u32B = 1u;
+        rbBurst.f2 = 1.25f;
+        P23_E2E_CHECK(host.PushCmd(rbBurst));
+
+        ScriptPresentationCmd rbSub{};
+        rbSub.opcode = ScriptUnifiedOpCode::PresTimeSubscribe;
+        rbSub.targetLocalRef = 1u;
+        rbSub.keyA = 8001u;
+        rbSub.keyB = 9001u;
+        rbSub.u32A = 1u;
+        P23_E2E_CHECK(host.PushCmd(rbSub));
+
+        // Trigger atomic rollback with illegal SimulationFixed clock write.
+        ScriptPresentationCmd poisonClock{};
+        poisonClock.opcode = ScriptUnifiedOpCode::PresTimeSetRate;
+        poisonClock.targetLocalRef = 1u;
+        poisonClock.u32A = static_cast<uint32_t>(ClockDomain::SimulationFixed);
+        poisonClock.f0 = 2.0f;
+        P23_E2E_CHECK(host.PushCmd(poisonClock));
+
+        P23_E2E_CHECK(StepFixedIdle(app, *device).IsErr());
+        P23_E2E_CHECK(app.RolledBackStepCount() == rolledBefore + 1u);
+        app.ClearLastError();
+
+        const RuntimePresentationTelemetry telAfterRb = QueryRuntimePresentationTelemetry(app);
+        P23_E2E_CHECK(telAfterRb.activeCpuVfxEffects == telPreRollback.activeCpuVfxEffects);
+        P23_E2E_CHECK(telAfterRb.activeCpuVfxParticles == telPreRollback.activeCpuVfxParticles);
+        P23_E2E_CHECK(telAfterRb.committedPresentationBatches == telPreRollback.committedPresentationBatches);
+        P23_E2E_CHECK(telAfterRb.committedPresentationOps == telPreRollback.committedPresentationOps);
+        P23_E2E_CHECK(telAfterRb.logicFingerprint == telPreRollback.logicFingerprint);
+
+        // 2b. Next-valid-op recovery: play 4-node NEF1 effect + same-batch PresEffectBurst +
+        //     PresTimeSubscribe + commit-time invalid PresEffectBurst checks (zero count, wrong gen,
+        //     scale overflow, non-zero flags).
+        //     4-node NEF1 (120 Hz): at step 0, emitter 10=1, emitter 20=0 (first authored burst at 0.0125s = step 2),
+        //     emitter 30=0, emitter 40=1 -> total 2 particles at step 0.
+        //     With PresEffectBurst(count=1), on substep 1 (1/120s), emitter 20 spawns 1 explicit burst particle
+        //     -> total 3 particles (proving real LiveVfx StageExplicitBurst execution!).
+        host.ResetQueues();
+        P23_E2E_CHECK(host.PushCmd(MakeEffectPlayCmd(kFourNodeEffectGuid, ClockDomain::VisualFrame, 240.0f, 180.0f)));
+        P23_E2E_CHECK(host.PushCmd(rbBurst)); // #2 -> Published/Ok (count=1, scale=1.25f)
+        P23_E2E_CHECK(host.PushCmd(rbSub));   // #3 -> Published/Ok (subKey=9001 recovered after rollback!)
+
+        ScriptPresentationCmd burstZeroCount = rbBurst;
+        burstZeroCount.u32B = 0u;
+        P23_E2E_CHECK(host.PushCmd(burstZeroCount)); // #4 -> Failed / InvalidArgument
+
+        ScriptPresentationCmd burstWrongGen = rbBurst;
+        burstWrongGen.u32A = 77u;
+        P23_E2E_CHECK(host.PushCmd(burstWrongGen));  // #5 -> Failed / StaleLease
+
+        ScriptPresentationCmd burstScaleOverflow = rbBurst;
+        burstScaleOverflow.f2 = 1e38f;
+        P23_E2E_CHECK(host.PushCmd(burstScaleOverflow)); // #6 -> Failed / Overflow (rolled back cleanly)
+
+        ScriptPresentationCmd burstBadFlags = rbBurst;
+        burstBadFlags.flags = 1u;
+        P23_E2E_CHECK(host.PushCmd(burstBadFlags));  // #7 -> Failed / InvalidArgument
+
+        P23_E2E_CHECK(StepFixedIdle(app, *device).IsOk());
+
+        const uint64_t rVfxStart = nextReqId;
+        nextReqId += 7u;
+        host.ResetQueues();
+        for (uint64_t r = rVfxStart; r < nextReqId; ++r) {
+            P23_E2E_CHECK(host.PushQuery(r));
+            P23_E2E_CHECK(host.PushAck(r));
+        }
+        P23_E2E_CHECK(StepFixedIdle(app, *device).IsOk());
+        for (uint32_t i = 0u; i < 7u; ++i) {
+            P23_E2E_CHECK(host.queryFound[i]);
+            P23_E2E_CHECK(host.queryResults[i].IsConsistent());
+        }
+        // #1 PresEffectPlay, #2 PresEffectBurst, #3 PresTimeSubscribe -> Published / Ok with valid handles!
+        for (uint32_t i = 0u; i < 3u; ++i) {
+            P23_E2E_CHECK(host.queryResults[i].status == ReceiptStatus::Published);
+            P23_E2E_CHECK(host.queryResults[i].errorCode == ContractError::Ok);
+            P23_E2E_CHECK(host.queryResults[i].HasLiveResultHandle());
+            P23_E2E_CHECK(host.queryResults[i].resultHandle.kind == ObjectKind::EffectInstance);
+        }
+        const uint64_t fxInstId = static_cast<uint64_t>(host.queryResults[0].resultHandle.slot);
+        const uint32_t fxPlayGen = host.queryResults[0].resultHandle.playGeneration;
+        P23_E2E_CHECK(fxInstId > 0u && fxPlayGen == 1u);
+        P23_E2E_CHECK(host.queryResults[1].resultHandle.slot == static_cast<uint32_t>(fxInstId));
+        P23_E2E_CHECK(host.queryResults[1].resultHandle.playGeneration == fxPlayGen);
+        P23_E2E_CHECK(host.queryResults[2].resultHandle.slot == static_cast<uint32_t>(fxInstId));
+        P23_E2E_CHECK(host.queryResults[2].resultHandle.playGeneration == fxPlayGen);
+        P23_E2E_CHECK(host.queryResults[2].resultHandle.generation >= 1u);
+        P23_E2E_CHECK(host.queryResults[2].leaseVersion >= 1u);
+
+        // #4..#7 -> fail-closed receipts with invalid handles!
+        const ContractError vfxErrs[4] = {
+            ContractError::InvalidArgument,
+            ContractError::StaleLease,
+            ContractError::Overflow,
+            ContractError::InvalidArgument,
+        };
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            const auto& r = host.queryResults[3u + i];
+            P23_E2E_CHECK(r.status == ReceiptStatus::Failed);
+            P23_E2E_CHECK(r.errorCode == vfxErrs[i]);
+            P23_E2E_CHECK(!r.resultHandle.IsValid());
+        }
+
+        // 2c. Duplicate-burst invariance:
+        //     - 3 zero-delta RenderFrame() redraws BEFORE any substep must NOT consume the pending burst
+        //       (particles remain at initial step-0 count = 2).
+        host.ResetQueues();
+        RuntimePresentationTelemetry tel = QueryRuntimePresentationTelemetry(app);
+        P23_E2E_CHECK(tel.activeCpuVfxEffects == 1u);
+        P23_E2E_CHECK(tel.activeCpuVfxParticles == 2u);
+        for (int r = 0; r < 3; ++r) {
+            (void)device->WaitIdle();
+            P23_E2E_CHECK(app.RenderFrame().IsOk());
+            tel = QueryRuntimePresentationTelemetry(app);
+            P23_E2E_CHECK(tel.activeCpuVfxParticles == 2u);
+        }
+
+        //     - Advance 1 substep (1/120 s): pending explicit burst is consumed ONCE -> particles jump 2 -> 3!
+        (void)device->WaitIdle();
+        P23_E2E_CHECK(app.AdvanceFrame(1.0 / 120.0).IsOk());
+        tel = QueryRuntimePresentationTelemetry(app);
+        P23_E2E_CHECK(tel.activeCpuVfxEffects == 1u);
+        P23_E2E_CHECK(tel.activeCpuVfxParticles == 3u);
+        P23_E2E_CHECK(tel.extractedCpuVfxQuads >= 2u);
+        const uint32_t quadsAfterBurst = tel.extractedCpuVfxQuads;
+
+        //     - 3 zero-delta RenderFrame() redraws AFTER burst consumption -> 0 duplicate bursts!
+        for (int r = 0; r < 3; ++r) {
+            (void)device->WaitIdle();
+            P23_E2E_CHECK(app.RenderFrame().IsOk());
+            tel = QueryRuntimePresentationTelemetry(app);
+            P23_E2E_CHECK(tel.activeCpuVfxParticles == 3u);
+            P23_E2E_CHECK(tel.extractedCpuVfxQuads == quadsAfterBurst);
+        }
+
+        //     - Device-lost + RebindDevice recovery -> 0 duplicate bursts & 0 GPU leaks!
+        (void)device->WaitIdle();
+        app.OnDeviceLost();
+        device->Poll();
+        device->CollectGarbage();
+        P23_E2E_CHECK(device->Stats().liveResources == 0u);
+        Result<Unique<NullDevice>> dev2Res = NullDevice::Create(alloc, devDesc);
+        P23_E2E_CHECK(dev2Res.IsOk() && static_cast<bool>(dev2Res.Value()));
+        if (dev2Res.IsOk()) {
+            device = std::move(dev2Res.Value());
+            P23_E2E_CHECK(app.RebindDevice(device.Get()).IsOk());
+            (void)device->WaitIdle();
+            P23_E2E_CHECK(app.RenderFrame().IsOk());
+            tel = QueryRuntimePresentationTelemetry(app);
+            P23_E2E_CHECK(tel.activeCpuVfxEffects == 1u);
+            P23_E2E_CHECK(tel.activeCpuVfxParticles == 3u);
+            P23_E2E_CHECK(tel.extractedCpuVfxQuads == quadsAfterBurst);
+        }
+
+        // 2d. Cross-step PresEffectBurst via keyA=instId, then release effect & verify stale burst -> NotFound.
+        host.ResetQueues();
+        P23_E2E_CHECK(host.PushCmd(MakePrefabCmd(9102u))); // localRef 1 for batch validation
+        ScriptPresentationCmd crossBurst{};
+        crossBurst.opcode = ScriptUnifiedOpCode::PresEffectBurst;
+        crossBurst.targetLocalRef = 1u;
+        crossBurst.keyA = fxInstId;
+        crossBurst.u32A = fxPlayGen;
+        crossBurst.u32B = 1u;
+        crossBurst.f2 = 1.0f;
+        P23_E2E_CHECK(host.PushCmd(crossBurst)); // Published / Ok
+
+        ScriptPresentationCmd releaseFx{};
+        releaseFx.opcode = ScriptUnifiedOpCode::PresEffectRelease;
+        releaseFx.keyA = fxInstId;
+        releaseFx.u32A = fxPlayGen;
+        P23_E2E_CHECK(host.PushCmd(releaseFx));  // Published / Ok
+
+        P23_E2E_CHECK(host.PushCmd(crossBurst)); // Failed / NotFound (released!)
+        P23_E2E_CHECK(StepFixedIdle(app, *device).IsOk());
+
+        const uint64_t rCrossStart = nextReqId;
+        nextReqId += 4u;
+        host.ResetQueues();
+        for (uint64_t r = rCrossStart; r < nextReqId; ++r) {
+            P23_E2E_CHECK(host.PushQuery(r));
+            P23_E2E_CHECK(host.PushAck(r));
+        }
+        P23_E2E_CHECK(StepFixedIdle(app, *device).IsOk());
+        P23_E2E_CHECK(host.queryFound[1] && host.queryResults[1].status == ReceiptStatus::Published &&
+                      host.queryResults[1].errorCode == ContractError::Ok &&
+                      host.queryResults[1].resultHandle.slot == static_cast<uint32_t>(fxInstId));
+        P23_E2E_CHECK(host.queryFound[2] && host.queryResults[2].status == ReceiptStatus::Published);
+        P23_E2E_CHECK(host.queryFound[3] && host.queryResults[3].status == ReceiptStatus::Failed &&
+                      host.queryResults[3].errorCode == ContractError::NotFound &&
+                      !host.queryResults[3].resultHandle.IsValid());
+    }
+
+    // ------------------------------------------------------------------------
+    // Part 3: Clean Teardown & Strict 0 Heap / 0 GPU Leak Check
+    // ------------------------------------------------------------------------
+    app.Shutdown();
+    P23_E2E_CHECK(!app.IsInitialized());
+    P23_E2E_CHECK(!app.HasRetainedMemory());
+    device->CompleteAllSubmissions();
+    device->Poll();
+    device->CollectGarbage();
+    P23_E2E_CHECK(device->Stats().liveResources == 0u);
+    device.Reset();
+    P23_E2E_CHECK(heapAlloc.ActiveCount() == 0u);
+    P23_E2E_CHECK(heapAlloc.ActiveBytes() == 0u);
+    P23_E2E_CHECK(heapAlloc.InvalidDeallocationCount() == 0u);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2688,6 +3218,7 @@ int main(int argc, char** argv) {
     RunTd026FailClosedDispatchTest();
     RunTd027ReceiptSaturationTest();
     RunTd030MultiWindowAndDeferredHitTest();
+    RunCore27PresEffectBurstAndTimeSubscribeTest(popCat.AsSpan(), popPayload.AsSpan(), scriptHost.hasFourNodeEffect);
 
     // ------------------------------------------------------------------------
     // 10. CORE-40 + CORE-50 Combined Frame, Tail-Fault Zero-Double-Step Recovery,

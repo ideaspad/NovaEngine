@@ -13,6 +13,100 @@ using namespace internal;
 
 namespace {
 
+inline constexpr size_t kMaxLiveTimeSubscriptions = 128u;
+
+struct LiveTimeSubscriptionEntry {
+    bool active = false;
+    const Renderer2D* ownerRenderer = nullptr;
+    const internal::LivePresentationBundle* ownerBundle = nullptr;
+    uint64_t session = 0u;
+    uint64_t worldKey = 0u;
+    uint64_t eventKey = 0u;
+    uint64_t subscriptionKey = 0u;
+    EntityRef targetEntity{};
+    uint32_t targetSlot = 0u;
+    uint32_t targetGeneration = 0u;
+    uint32_t targetPlayGeneration = 0u;
+    nova::presentation::contract::ObjectKind targetKind = nova::presentation::contract::ObjectKind::Invalid;
+    nova::presentation::time::ClockDomain sourceDomain = nova::presentation::time::ClockDomain::Presentation;
+    uint32_t subscriptionGeneration = 0u;
+    int64_t markerTimeUnits = 0;
+    uint64_t registeredAtTick = 0u;
+    uint64_t registeredUpdateSeq = 0u;
+};
+
+std::atomic<bool> gTimeSubLock{false};
+FixedArray<LiveTimeSubscriptionEntry, kMaxLiveTimeSubscriptions> gTimeSubscriptions{};
+
+struct TimeSubSpinGuard {
+    explicit TimeSubSpinGuard(std::atomic<bool>& lock) noexcept : m_lock(lock) {
+        while (m_lock.exchange(true, std::memory_order_acquire)) {
+        }
+    }
+    ~TimeSubSpinGuard() noexcept { m_lock.store(false, std::memory_order_release); }
+    TimeSubSpinGuard(const TimeSubSpinGuard&) = delete;
+    TimeSubSpinGuard& operator=(const TimeSubSpinGuard&) = delete;
+
+    std::atomic<bool>& m_lock;
+};
+
+[[nodiscard]] bool IsTimeSubscriptionTargetAlive(const LiveTimeSubscriptionEntry& entry,
+                                                 const internal::LivePresentationBundle& b,
+                                                 uint64_t worldKey) noexcept {
+    namespace pc = nova::presentation::contract;
+    switch (entry.targetKind) {
+        case pc::ObjectKind::EffectInstance:
+            for (size_t i = 0u; i < b.liveVfxSlots.Size(); ++i) {
+                const auto& slot = b.liveVfxSlots.Data()[i];
+                if (slot.active && slot.worldKey == worldKey &&
+                    static_cast<uint32_t>(slot.instanceId) == entry.targetSlot &&
+                    slot.playGeneration == entry.targetPlayGeneration) {
+                    return slot.gpu.Active() ? !slot.gpu.Finished()
+                                             : (slot.instance.IsInitialized() && !slot.instance.IsFinished());
+                }
+            }
+            return false;
+        case pc::ObjectKind::TweenInstance:
+            if (!b.tweenEngine) {
+                return false;
+            }
+            for (size_t i = 0u; i < b.activeTweens.Size(); ++i) {
+                const auto& rec = b.activeTweens[i];
+                if (rec.active && rec.worldKey == worldKey &&
+                    static_cast<uint32_t>(rec.instanceId) == entry.targetSlot &&
+                    rec.handle.playGeneration == entry.targetPlayGeneration) {
+                    return b.tweenEngine->IsAlive(rec.handle);
+                }
+            }
+            return false;
+        case pc::ObjectKind::Entity:
+            return b.presentationScene && b.presentationScene->World() == worldKey &&
+                   b.presentationScene->IsAlive(entry.targetEntity);
+        default:
+            return false;
+    }
+}
+
+void PruneLiveTimeSubscriptionsLocked(const Renderer2D* curRenderer,
+                                      const internal::LivePresentationBundle& b,
+                                      uint64_t session,
+                                      uint64_t worldKey) noexcept {
+    for (size_t i = 0u; i < gTimeSubscriptions.Size(); ++i) {
+        LiveTimeSubscriptionEntry& entry = gTimeSubscriptions[i];
+        if (!entry.active) {
+            continue;
+        }
+        if (entry.ownerRenderer == curRenderer) {
+            if (entry.ownerBundle != &b || entry.session != session || entry.worldKey != worldKey ||
+                !IsTimeSubscriptionTargetAlive(entry, b, worldKey)) {
+                entry.active = false;
+            }
+        } else if (internal::LookupRuntimeImplByRenderer(entry.ownerRenderer) == nullptr) {
+            entry.active = false;
+        }
+    }
+}
+
 inline constexpr uint16_t kTweenFlagLoopModeMask = 0x0007u;
 inline constexpr uint16_t kTweenFlagInfinite = 0x0008u;
 inline constexpr uint16_t kTweenFlagStartReversed = 0x0010u;
@@ -1278,6 +1372,66 @@ void Runtime2DAppImpl::CommitStagedPresentationCommands(uint64_t committedTick) 
                 }
                 break;
             }
+            case ScriptUnifiedOpCode::PresEffectBurst: {
+                if ((cmd.targetLocalRef == 0u && cmd.keyA == 0u) || cmd.keyA >= UINT32_MAX ||
+                    cmd.u32A == 0u || cmd.u32B == 0u || cmd.flags != 0u || cmd.u32C != 0u ||
+                    !isfinite(cmd.f2) || cmd.f2 <= 0.0f) {
+                    rcpt.errorCode = pc::ContractError::InvalidArgument;
+                    break;
+                }
+                internal::ReclaimInactiveVfxSlots(b);
+                internal::LiveVfxSlot* targetSlot = nullptr;
+                bool sawStaleGen = false;
+                for (size_t v = 0u; v < b.liveVfxSlots.Size(); ++v) {
+                    auto& slot = b.liveVfxSlots.Data()[v];
+                    if (!slot.active || slot.worldKey != worldKey) {
+                        continue;
+                    }
+                    const bool identified = cmd.keyA != 0u
+                        ? slot.instanceId == cmd.keyA
+                        : (slot.createdBatchTick == effectiveTick && slot.localRef == cmd.targetLocalRef);
+                    if (!identified) {
+                        continue;
+                    }
+                    if (slot.playGeneration != cmd.u32A) {
+                        sawStaleGen = true;
+                        continue;
+                    }
+                    targetSlot = &slot;
+                    break;
+                }
+                if (targetSlot == nullptr) {
+                    rcpt.errorCode = sawStaleGen ? pc::ContractError::StaleLease : pc::ContractError::NotFound;
+                    break;
+                }
+                if (targetSlot->gpu.Active()) {
+                    rcpt.errorCode = pc::ContractError::UnsupportedPlatform;
+                    break;
+                }
+                if (!targetSlot->instance.IsInitialized() || targetSlot->instance.IsFinished()) {
+                    rcpt.errorCode = pc::ContractError::StaleLease;
+                    break;
+                }
+                Result<void> burstRes = targetSlot->instance.StageUniformScale(cmd.f2);
+                if (burstRes.IsOk()) {
+                    burstRes = targetSlot->instance.StageExplicitBurst(cmd.u32B, UINT32_MAX);
+                }
+                if (burstRes.IsOk()) {
+                    burstRes = targetSlot->instance.CommitOverrides();
+                }
+                if (burstRes.IsErr()) {
+                    targetSlot->instance.RollbackOverrides();
+                    rcpt.errorCode = mapNonOkContractError(burstRes.Code());
+                    break;
+                }
+                rcpt.status = pc::ReceiptStatus::Published;
+                rcpt.errorCode = pc::ContractError::Ok;
+                rcpt.leaseVersion = b.nef1CatalogVersion;
+                rcpt.resultHandle = pc::PresentationHandle{
+                    runtimeSessionId, pc::WorldKey{worldKey}, static_cast<uint32_t>(targetSlot->instanceId), 1u,
+                    targetSlot->playGeneration, pc::ObjectKind::EffectInstance, 0u};
+                break;
+            }
             case ScriptUnifiedOpCode::PresEffectStopEmission:
             case ScriptUnifiedOpCode::PresEffectRelease: {
                 if ((cmd.targetLocalRef == 0u && cmd.keyA == 0u) ||
@@ -1325,6 +1479,220 @@ void Runtime2DAppImpl::CommitStagedPresentationCommands(uint64_t committedTick) 
                 }
                 break;
             }
+            case ScriptUnifiedOpCode::PresTimeSubscribe: {
+                if (cmd.targetLocalRef == 0u || cmd.keyA == 0u || cmd.keyB == 0u || cmd.u32A == 0u ||
+                    cmd.flags != 0u || cmd.u32C != 0u || !isfinite(cmd.f0) || !isfinite(cmd.f1) ||
+                    !isfinite(cmd.f2) || !isfinite(cmd.f3) || cmd.f0 < 0.0f) {
+                    rcpt.errorCode = pc::ContractError::InvalidArgument;
+                    break;
+                }
+                if (cmd.u32B != 0u) {
+                    if (cmd.u32B <= static_cast<uint32_t>(pc::ClockDomain::SimulationFixed)) {
+                        rcpt.errorCode = pc::ContractError::InvalidState;
+                        break;
+                    }
+                    if (cmd.u32B > static_cast<uint32_t>(pc::ClockDomain::InstanceLocal)) {
+                        rcpt.errorCode = pc::ContractError::InvalidArgument;
+                        break;
+                    }
+                }
+                if (b.clockController.Session() != runtimeSessionId || b.clockController.WorldKey() != worldKey) {
+                    rcpt.errorCode = pc::ContractError::InvalidState;
+                    break;
+                }
+                const Result<int64_t> markerUnitsRes =
+                    nova::presentation::time::SecondsToTimeUnits(static_cast<double>(cmd.f0));
+                if (markerUnitsRes.IsErr()) {
+                    rcpt.errorCode = mapNonOkContractError(markerUnitsRes.Code());
+                    break;
+                }
+                const int64_t markerUnits = markerUnitsRes.Value();
+
+                ReclaimDeadTweenRecords(b);
+                internal::ReclaimInactiveVfxSlots(b);
+
+                EntityRef resolvedEntity{};
+                uint32_t resolvedSlot = 0u;
+                uint32_t resolvedTargetGen = 0u;
+                uint32_t resolvedPlayGen = 0u;
+                pc::ObjectKind resolvedKind = pc::ObjectKind::Invalid;
+                nova::presentation::time::ClockDomain resolvedDomain =
+                    nova::presentation::time::ClockDomain::Presentation;
+                bool targetMatched = false;
+                bool targetStaleGen = false;
+
+                // 1. Check live VFX instances created in this batch.
+                for (size_t v = 0u; v < b.liveVfxSlots.Size(); ++v) {
+                    const auto& slot = b.liveVfxSlots.Data()[v];
+                    if (!slot.active || slot.worldKey != worldKey ||
+                        slot.createdBatchTick != effectiveTick || slot.localRef != cmd.targetLocalRef) {
+                        continue;
+                    }
+                    if (slot.playGeneration != cmd.u32A) {
+                        targetStaleGen = true;
+                        break;
+                    }
+                    const bool alive = slot.gpu.Active()
+                        ? !slot.gpu.Finished()
+                        : (slot.instance.IsInitialized() && !slot.instance.IsFinished());
+                    if (!alive) {
+                        targetStaleGen = true;
+                        break;
+                    }
+                    resolvedSlot = static_cast<uint32_t>(slot.instanceId);
+                    resolvedTargetGen = 1u;
+                    resolvedPlayGen = slot.playGeneration;
+                    resolvedKind = pc::ObjectKind::EffectInstance;
+                    resolvedDomain = slot.worldScaled ? nova::presentation::time::ClockDomain::Presentation
+                                                      : nova::presentation::time::ClockDomain::UiUnscaled;
+                    targetMatched = true;
+                    break;
+                }
+
+                // 2. Check live Tween instances created in this batch.
+                if (!targetMatched && !targetStaleGen) {
+                    for (size_t ti = 0u; ti < b.activeTweens.Size(); ++ti) {
+                        const auto& rec = b.activeTweens[ti];
+                        if (!rec.active || rec.worldKey != worldKey ||
+                            rec.createdBatchTick != effectiveTick || rec.localRef != cmd.targetLocalRef) {
+                            continue;
+                        }
+                        if (!b.tweenEngine || !b.tweenEngine->IsAlive(rec.handle) ||
+                            rec.handle.playGeneration != cmd.u32A) {
+                            targetStaleGen = true;
+                            break;
+                        }
+                        resolvedSlot = static_cast<uint32_t>(rec.instanceId);
+                        resolvedTargetGen = 1u;
+                        resolvedPlayGen = rec.handle.playGeneration;
+                        resolvedKind = pc::ObjectKind::TweenInstance;
+                        const Result<tween::TweenInspectInfo> info = b.tweenEngine->Inspect(rec.handle);
+                        if (info.IsOk() && info.Value().domain == tween::TimeDomain::UiUnscaled) {
+                            resolvedDomain = nova::presentation::time::ClockDomain::UiUnscaled;
+                        } else {
+                            resolvedDomain = nova::presentation::time::ClockDomain::Presentation;
+                        }
+                        targetMatched = true;
+                        break;
+                    }
+                }
+
+                // 3. Check live presentation entities created in this batch.
+                if (!targetMatched && !targetStaleGen) {
+                    const auto* ent = b.FindBatchEntity(cmd.targetLocalRef);
+                    if (ent != nullptr && b.presentationScene && b.presentationScene->IsAlive(ent->entity)) {
+                        if (cmd.u32A != 1u) {
+                            targetStaleGen = true;
+                        } else {
+                            resolvedEntity = ent->entity;
+                            resolvedSlot = ent->entity.local.Index() + 1u;
+                            resolvedTargetGen = ent->entity.local.Generation();
+                            resolvedPlayGen = 1u;
+                            resolvedKind = pc::ObjectKind::Entity;
+                            resolvedDomain = nova::presentation::time::ClockDomain::Presentation;
+                            targetMatched = true;
+                        }
+                    }
+                }
+
+                if (!targetMatched) {
+                    rcpt.errorCode = targetStaleGen ? pc::ContractError::StaleLease : pc::ContractError::NotFound;
+                    break;
+                }
+
+                if (cmd.u32B == static_cast<uint32_t>(pc::ClockDomain::UiUnscaled)) {
+                    resolvedDomain = nova::presentation::time::ClockDomain::UiUnscaled;
+                } else if (cmd.u32B == static_cast<uint32_t>(pc::ClockDomain::VisualFrame)) {
+                    resolvedDomain = nova::presentation::time::ClockDomain::Presentation;
+                }
+
+                const nova::presentation::time::PlaybackRootId rootId{
+                    runtimeSessionId, worldKey, resolvedSlot, resolvedTargetGen, resolvedPlayGen};
+                const nova::presentation::time::MarkerSpec markerSpec{
+                    static_cast<uint32_t>(cmd.keyA & UINT64_C(0xFFFFFFFF)), markerUnits};
+                if (!rootId.IsValid() || !markerSpec.IsWithinDuration(markerUnits)) {
+                    rcpt.errorCode = pc::ContractError::InvalidArgument;
+                    break;
+                }
+
+                uint32_t publishedSubGen = 0u;
+                pc::ContractError regErr = pc::ContractError::Ok;
+                {
+                    TimeSubSpinGuard guard(gTimeSubLock);
+                    PruneLiveTimeSubscriptionsLocked(&renderer, b, runtimeSessionId, worldKey);
+
+                    size_t exactIdx = gTimeSubscriptions.Size();
+                    size_t conflictIdx = gTimeSubscriptions.Size();
+                    size_t freeIdx = gTimeSubscriptions.Size();
+                    for (size_t s = 0u; s < gTimeSubscriptions.Size(); ++s) {
+                        const LiveTimeSubscriptionEntry& e = gTimeSubscriptions[s];
+                        if (!e.active) {
+                            if (freeIdx == gTimeSubscriptions.Size()) {
+                                freeIdx = s;
+                            }
+                            continue;
+                        }
+                        if (e.ownerRenderer == &renderer && e.ownerBundle == &b &&
+                            e.session == runtimeSessionId && e.worldKey == worldKey &&
+                            e.subscriptionKey == cmd.keyB) {
+                            if (e.targetKind == resolvedKind && e.targetSlot == resolvedSlot &&
+                                e.targetGeneration == resolvedTargetGen &&
+                                e.targetPlayGeneration == resolvedPlayGen && e.eventKey == cmd.keyA &&
+                                e.sourceDomain == resolvedDomain && e.markerTimeUnits == markerUnits) {
+                                exactIdx = s;
+                            } else {
+                                conflictIdx = s;
+                            }
+                            break;
+                        }
+                    }
+
+                    if (conflictIdx < gTimeSubscriptions.Size()) {
+                        regErr = pc::ContractError::AlreadyExists;
+                    } else if (exactIdx < gTimeSubscriptions.Size()) {
+                        publishedSubGen = gTimeSubscriptions[exactIdx].subscriptionGeneration;
+                    } else if (freeIdx < gTimeSubscriptions.Size()) {
+                        LiveTimeSubscriptionEntry& slot = gTimeSubscriptions[freeIdx];
+                        const uint32_t nextGen =
+                            slot.subscriptionGeneration == UINT32_MAX ? 1u : (slot.subscriptionGeneration + 1u);
+                        slot.active = true;
+                        slot.ownerRenderer = &renderer;
+                        slot.ownerBundle = &b;
+                        slot.session = runtimeSessionId;
+                        slot.worldKey = worldKey;
+                        slot.eventKey = cmd.keyA;
+                        slot.subscriptionKey = cmd.keyB;
+                        slot.targetEntity = resolvedEntity;
+                        slot.targetSlot = resolvedSlot;
+                        slot.targetGeneration = resolvedTargetGen;
+                        slot.targetPlayGeneration = resolvedPlayGen;
+                        slot.targetKind = resolvedKind;
+                        slot.sourceDomain = resolvedDomain;
+                        slot.subscriptionGeneration = nextGen;
+                        slot.markerTimeUnits = markerUnits;
+                        slot.registeredAtTick = effectiveTick;
+                        slot.registeredUpdateSeq = b.clockController.PresentationUpdateSeq();
+                        publishedSubGen = nextGen;
+                    } else {
+                        regErr = pc::ContractError::OutOfCapacity;
+                    }
+                }
+
+                if (regErr != pc::ContractError::Ok || publishedSubGen == 0u) {
+                    rcpt.errorCode = (regErr != pc::ContractError::Ok) ? regErr : pc::ContractError::InternalError;
+                    break;
+                }
+                const uint64_t clockLease = b.clockController.CommittedTick() > 0u
+                    ? b.clockController.CommittedTick()
+                    : effectiveTick;
+                rcpt.status = pc::ReceiptStatus::Published;
+                rcpt.errorCode = pc::ContractError::Ok;
+                rcpt.leaseVersion = clockLease;
+                rcpt.resultHandle = pc::PresentationHandle{
+                    runtimeSessionId, pc::WorldKey{worldKey}, resolvedSlot, publishedSubGen,
+                    resolvedPlayGen, resolvedKind, 0u};
+                break;
+            }
             case ScriptUnifiedOpCode::PresQualityRequestTier: {
                 if (cmd.u32C < static_cast<uint32_t>(nova::presentation::quality::QualityTier::Count)) {
                     b.qualityController.ResetState(static_cast<nova::presentation::quality::QualityTier>(cmd.u32C),
@@ -1359,6 +1727,7 @@ void Runtime2DAppImpl::RollbackStagedPresentationCommands() noexcept {
         b.stagedStepCmds.Clear();
         b.stagedAssemblyCmds.Clear();
     }
+    b.batchEntities.Clear();
 }
 
 namespace presentation {
