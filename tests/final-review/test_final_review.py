@@ -39,40 +39,49 @@ class AuditTests(unittest.TestCase):
 
 
     def test_window_stack_exact_three_profiles(self):
-        summary = "suites=17/17 checks=2987 failures=0 allocs=7166/7166 leaks=0 overall_fp=4e8ea2bea6afb5f2"
+        wstack = runpy.run_path(str(verify.ROOT / "tests/ui_window_stack/verify.py"))
+        self.assertEqual(len(verify.WINDOW_CASES), 25)
+        self.assertEqual(verify.WINDOW_CASES, tuple(f"PASS {case} " for case in wstack["EXPECTED_SUITES"]))
+        summary = "suites=25/25 checks=6863 failures=0 allocs=13820/13820 leaks=0 overall_fp=697f2f21b3c74377"
         log = f"ALL CHECKS PASSED: targets=3(wasm,wasm_asan,wasm_ubsan) {summary} parity=100%"
-        base_lines = [f"PASS WSTACK-{i:02} ok" for i in range(1, 18)] + ["UI_WINDOW_STACK_TESTS " + summary]
+        base_lines = [f"PASS WSTACK-{i:02} ok" for i in range(1, 26)] + ["UI_WINDOW_STACK_TESTS " + summary]
         perf_by_target = {
-            "wasm": "PERF_METRIC shallow_route_us=23.78 stack_bytes=65536",
-            "wasm_asan": "PERF_METRIC shallow_route_us=5256.81 stack_bytes=65536",
-            "wasm_ubsan": "PERF_METRIC shallow_route_us=63.34 stack_bytes=65536",
+            "wasm": "PERF_METRIC shallow_route_us=28.37 stack_bytes=65536",
+            "wasm_asan": "PERF_METRIC shallow_route_us=1574.73 stack_bytes=65536",
+            "wasm_ubsan": "PERF_METRIC shallow_route_us=66.31 stack_bytes=65536",
         }
         data = dict(crossTargetParity=True, targets={
-            name: dict(sanitizer=mode, suites="17/17", checks=2987, failures=0, leaks=0, allocs=7166,
-                       deallocs=7166, mapBytes=1, binaryBytes=1, rmluiSymbolLines=1,
+            name: dict(sanitizer=mode, suites="25/25", checks=6863, failures=0, leaks=0, allocs=13820,
+                       deallocs=13820, mapBytes=1, binaryBytes=1, rmluiSymbolLines=1,
                        stackBytes=65536, perfMetrics=dict(stack_bytes=65536),
-                       overallFingerprint="4e8ea2bea6afb5f2",
+                       overallFingerprint="697f2f21b3c74377",
                        outputLines=[*base_lines[:12], perf_by_target[name], *base_lines[12:]])
             for name, mode in (("wasm", "none"), ("wasm_asan", "address"), ("wasm_ubsan", "undefined"))
         })
         self.assertEqual(verify.window_metrics(data, log), data)
         # Cross-profile agreement cannot rescue an incomplete or duplicated sequence.
-        for mistake in ("legacy", "duplicate", "reordered", "missing"):
+        for mistake in ("legacy_13", "legacy_17", "duplicate", "reordered", "missing"):
             bad = copy.deepcopy(data)
             for row in bad["targets"].values():
                 lines = row["outputLines"]
-                if mistake == "legacy":
+                if mistake == "legacy_13":
                     row["suites"] = "13/13"
-                    del lines[-5:-1]
-                    lines[-1] = lines[-1].replace("17/17", "13/13")
+                    del lines[-13:-1]
+                    lines[-1] = lines[-1].replace("25/25", "13/13")
+                elif mistake == "legacy_17":
+                    row["suites"] = "17/17"
+                    del lines[-9:-1]
+                    lines[-1] = lines[-1].replace("25/25", "17/17")
                 elif mistake == "duplicate":
                     lines[-2] = lines[-3]
                 elif mistake == "reordered":
                     lines[-3], lines[-2] = lines[-2], lines[-3]
                 else:
                     del lines[-2]
+            expected_log = (log.replace("25/25", "13/13") if mistake == "legacy_13"
+                            else log.replace("25/25", "17/17") if mistake == "legacy_17" else log)
             with self.subTest(mistake=mistake), self.assertRaises(ValueError):
-                verify.window_metrics(bad, log.replace("17/17", "13/13") if mistake == "legacy" else log)
+                verify.window_metrics(bad, expected_log)
         for name in data["targets"]:
             for change in [None, dict(outputLines=[]), dict(outputLines=base_lines.copy()),
                            dict(outputLines=[*base_lines[:12], "PERF_METRIC stack_bytes=131072", *base_lines[12:]]),
@@ -184,6 +193,8 @@ class AuditTests(unittest.TestCase):
             return data
 
         with mock.patch.object(runpy, "run_path", side_effect=reduced):
+            self.assertFalse(verify.ci_inventory(verify.ROOT, "release")["ok"])
+        with mock.patch.object(verify, "WINDOW_CASES", verify.WINDOW_CASES[:17]):
             self.assertFalse(verify.ci_inventory(verify.ROOT, "release")["ok"])
 
     def test_historical_controls_do_not_replace_or_block_current_evidence(self):

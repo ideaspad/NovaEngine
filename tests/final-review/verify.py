@@ -919,7 +919,7 @@ def web_delivery(log):
 
 
 WINDOW_PROFILES = {"wasm": "none", "wasm_asan": "address", "wasm_ubsan": "undefined"}
-WINDOW_CASES = tuple(f"PASS WSTACK-{i:02} " for i in range(1, 18))
+WINDOW_CASES = tuple(f"PASS WSTACK-{i:02} " for i in range(1, 26))
 
 
 def window_metrics(data, log):
@@ -1534,6 +1534,7 @@ def ci_inventory(src, tier):
     expected = runpy.run_path(str(src / "ci/check_ctest.py"))["expected_tests"]()
     clean = runpy.run_path(str(src / "ci/verify_clean_build.py"))
     perf = runpy.run_path(str(src / "ci/perf_regression_gate.py"))
+    wstack = runpy.run_path(str(src / "tests/ui_window_stack/verify.py"))
     try:
         perf["load_baseline"]()
     except (ValueError, OSError, KeyError) as exc:
@@ -1556,6 +1557,7 @@ def ci_inventory(src, tier):
     if (clean["EXPECTED_CTEST_COUNTS"] != {"wasm-2d": 30}
             or clean["RUNTIME2D_SUITES"] != 28
             or WINDOW_PROFILES != {"wasm": "none", "wasm_asan": "address", "wasm_ubsan": "undefined"}
+            or WINDOW_CASES != tuple(f"PASS {case} " for case in wstack["EXPECTED_SUITES"])
             or set(clean["MODULE_TEST_OPTIONS"]) != set(TEST_OPTIONS)
             or sorted(expected.values()) != ["purity"] * 11 + ["unit"] * 19
             or {k: len(v) for k, v in metrics.items()} != {"wasm_budget_2d": 6, "check02_asset_evict": 8}):
