@@ -2,9 +2,9 @@
 
 参照 [核心研发验收矩阵 · CORE-27](../../docs/engineering/CORE_ACCEPTANCE.md#core-27)、[任务与派工台账](../../specs/core-work.md)、[证据模板](../../docs/templates/EVIDENCE.md)、[完成标准](../../docs/engineering/DEFINITION_OF_DONE.md) 与 [ADR-0012](../../docs/adr/0012-stl-boundary.md)。
 
-> **总体结论：`部分通过 / 源码修复阻塞（Blocked）`**
-> 1. **WIRE-07 生成绑定管线与新增布局/宽度/缺口门禁实测全绿（PASS）**：在基线 `f82b667` 下，于仓外隔离目录 `%TEMP%\nova-core-27` 完整执行原有及加固后的 [tests/wire07_generated_bindings/verify.py](../../tests/wire07_generated_bindings/verify.py)（Emscripten `3.1.41-git` wasm32 + 真实 daScript `0.6.6` + 真实 RmlUi `6.1` + ASan + UBSan + `binding_generator` 14 项单测），**`306/306` 检查通过、`0` 失败、`0` 泄漏、双次重跑逐字确定（`overall_hash=90c3a12502dcf83b`）**，且新增的 C++ 布局不匹配探针（`layout_rej=1`）、构建门禁 `binding_gate.py` 错布局拒绝（退出码 `2`、旧产物 SHA-256 零篡改）及 [audit_script_bindings.py](../../tests/wire07_generated_bindings/audit_script_bindings.py) `--self-test` / [test_binding_audit.py](../../tests/wire07_generated_bindings/test_binding_audit.py) 均 100% 通过。
-> 2. **正式可脚本化接口全量审计检出 `23` 项实证缺陷（`P0=8, P1=11, P2=4`）— 源码修复 `Blocked`**：对 [script_world_api.hpp](../../engine/runtime_2d/script_world_api.hpp) 全部 `86` 个 `IScriptWorldContext` 公开方法（及 3 个宿主只读自由函数）、[script_bridge_das.cpp](../../engine/runtime_2d/script_bridge_das.cpp) `190` 项 `addExtern`、[runtime2d_nano_aot_module.das](../../templates/web/runtime2d_nano_aot_module.das) `190` 项 `def public`、[runtime2d_nano_aot_host.cpp.tmpl](../../templates/web/runtime2d_nano_aot_host.cpp.tmpl) 与 [tools/binding_generator/](../../tools/binding_generator/README.md) 的逐项自动化审计证实：存在 **64→32 位 `comboId`/`bufferedActionId` 截断**（`CORE-01`）、**128→64 位 `EntityUUID` 截断与 `Optional` 三义折叠**（`CORE-05`）、**`fixedDt` `f64→f32` 缩窄**（`CORE-27/28`）、**Spine 64 位键缺 `> UINT32_MAX` 预检及 `PresEffectBurst`/`PresTimeSubscribe` 返回 `UnsupportedPlatform(12)`**（`CORE-08`）、**`haptics_pulse` 提交空转**（`CORE-09`）、**NanoAOT 空间过滤缺失 `active`/`layerMask`**（`CORE-06`）、**`entity_custom` 越界槽位双桥锁错分歧**（`CORE-28`）、**`16` 个正式 `IScriptWorldContext` 方法无脚本绑定**、**`0` 个 `SCRIPT_ERR_*` 命名错误常量导出**，以及 **`generate.py`/`export_schema.py`/`presentation_ops.py` 布局与宽度门禁缺口**。上述引擎与工具源码均由 `high20-memory` / `high20-lead` 遗留 `Review` 认领持有，本轮严守独占写集（仅修改 `tests/wire07_generated_bindings/` 与交付本报告），未修改任何上游源码。
+> **总体结论：`CORE-27 -> Done`（Round 20–21 最终闭环，`P0=0, P1=0, LAYOUT_MISMATCH=0, MISSING_API=0, BRIDGE_PARITY_DRIFT=0`）**
+> - **Round 20–21 最终闭环（基线 `306b65d`，详见 §11）**：随着 `0f861e0`（`PresEffectBurst`/`PresTimeSubscribe` 事务提交）、`006bbb4`（282/282 双桥函数、61/61 常量含全部 29 项 `SCRIPT_ERR_*`、无损 64 位 `ActionId`/`ComboId`、无损 `double` `world_fixed_dt`、M01–M04 全量双桥绑定及 `pres_receipt_exists`/`pres_receipt_handle_kind`/`pres_receipt_handle_generation`）与 `5f925c7`（`generate.py` 输出 `NovaErrorCode`/`NovaEntityUuid`/`Optional<T>`）合入 `main`，[audit_script_bindings.py](../../tests/wire07_generated_bindings/audit_script_bindings.py) 已全面切换为面向实仓双桥符号表的动态检查（零削弱），实测 **`IScriptWorldContext=90`（`ok=81, defect=0, missing=0, cppHandle=6, plumbing=3`）、`interp=282 / nano=282`、`consts=61/61`、`errorEnumsAligned=True (29)`、`P0=0, P1=0, P2=4`（仅保留 4 项诚实遗留兼容 P2 备注）**；WIRE-07 端到端实跑 **`checks=376, failures=0, leaks=0, overall_hash=2f122ad286c378af`**（ASan + UBSan 全绿），[test_binding_audit.py](../../tests/wire07_generated_bindings/test_binding_audit.py) **`12/12 OK`**，**`CORE-27` 正式闭环（50/50 `Done`）**。
+> - **历史基线记录保留**：下文 §1–§8 完整保留初审基线 `f82b667`（原 `23` 项实证缺陷，`P0=8, P1=11, P2=4`，受历史 `Review` 锁阻塞）及 WIRE-07 错布局门禁加固证据；§9 保留 Round 5 基线 `670cb16`（降至 `21` 项，闭合 `L01`/`G02`）；§10 保留 Round 19 基线 `09c7af2`（`LAYOUT_MISMATCH=0`，降至 `20` 项）。
 
 ---
 
@@ -297,3 +297,41 @@ exit=0
 | `r19-core08-28-scr` / `CORE-08` & `CORE-28` (`script_world_api.hpp`, `script_bridge_das.cpp`, `runtime2d_nano_aot_*`, `runtime_presentation_commands.cpp`) | `E01` (P0), `W03` (P0), `P02` (P1), `W04` (P1), `E04` (P2) | `PresEffectBurst`/`PresTimeSubscribe` 提交返回 `UnsupportedPlatform(12)`、`PresSpine*` 阶段预检缺 `>UINT32_MAX`、`entity_custom(slot>=4)` 锁错分歧、`world_fixed_dt` `f64→f32`、`faultCode` 7 桶压缩 |
 | `r19-core09-haptics` / `CORE-09` (`runtime_script_world.cpp`, `runtime_app.cpp`) | `E02` (P0) | `TriggerHapticsPulse` 提交计数未转发 `TriggerGamepadHaptics` |
 | 跨领域待排期脚本桥与 `generate.py` 扩展（非本任务写集） | `E03` (P1), `G01` (P1), `M02`–`M04` (P1), `O01`/`O02`/`W05`/`W06`/`W07` (P2) | 双桥缺 29 项 `SCRIPT_ERR_*` 命名常量、`generate.py` 缺 `NOVA_ERR_*`/`EntityUUID`/`Optional<T>`、UI 反馈/Camera2D/回执计数/票据校验等 10 项 `IScriptWorldContext` 绑定缺失，以及 5 项 P2 遗留兼容包装器（含 `CORE-05` 遗留 `world_find_nearest_entity`、遗留 `Runtime2DStepCtx`、回执 `NotFound`/`slot`） |
+
+---
+
+## 11. Round 20–21 最终闭合交付（`R21-CORE27-AUDIT-SYNC`：`CORE-27 -> Done`，基线 `306b65d`）
+
+> **Round 20–21 最终结论：`CORE-27 -> Done`（PASS，`50/50` 全量闭环；实仓 `P0=0, P1=0, LAYOUT_MISMATCH=0, MISSING_API=0, BRIDGE_PARITY_DRIFT=0, GENERATOR_GAP=0`）**
+> 在基线 `306b65d` 下，所有跨领域前置与上游修复已合入 `main`：
+> - `0f861e0`：`runtime_presentation_commands.cpp` 事务化接入 `PresEffectBurst` 与 `PresTimeSubscribe` 提交处理（关闭原 `CORE27-E01`/`E03` P0）。
+> - `006bbb4`：双桥同步扩至 **`282/282` 导出函数**与 **`61/61` 命名常量**（含全部 29 项 `SCRIPT_ERR_*` 覆盖 `ContractError 0..28`）；闭合 64 位 `ActionId`/`ComboId` 缓冲与连招、`double` 精度 `world_fixed_dt`、`entity_custom` 双桥锁错一致、NanoAOT 空间过滤 `active`/`layerMask`、全量 `M01`–`M04`（输入/连招枚举、UI 反馈、Camera2D 配置/快照、活跃回执计数、异步票据代次校验、过滤与无界 128 位最近实体、Spine mix/eventVFX/events、`entity_world_scale_x/y`），并新增 `pres_receipt_exists`（闭合 `O01`）及 `pres_receipt_handle_kind` + `pres_receipt_handle_generation`（闭合 `W05`）。
+> - `5f925c7`：`tools/binding_generator/generate.py` 输出 `NovaErrorCode`（`NOVA_ERR_*`）、128 位 `NovaEntityUuid` 与 `Optional<T>` ABI 类型（关闭原 `CORE27-G01` P1）。
+
+### 11.1 `R21-CORE27-AUDIT-SYNC` 审计同步改动（严格 3 文件独占写集，零削弱检查）
+
+1. [tests/wire07_generated_bindings/audit_script_bindings.py](../../tests/wire07_generated_bindings/audit_script_bindings.py)：
+   - 移除 `_METHOD_META` 中全部过时硬编码 `MISSING` 标记，为全部 `90` 个 `IScriptWorldContext` 公开方法（含 `M01`–`M04`、无界 `FindNearestEntity(origin, filter)`、4 项 Spine 方法与 `entity_world_scale_x/y`）建立完整双桥期望符号映射，并按实仓解析的 `interp_fns` 与 `nano_fns` 集合**动态校验**：任一符号在 `script_bridge_das.cpp` 或 `runtime2d_nano_aot_module.das` 任一侧缺失均立即发出 `P1 MISSING_API`。
+   - 对 `O01`（`pres_receipt_exists -> bool`）与 `W05`（`pres_receipt_handle_kind -> uint` + `pres_receipt_handle_generation -> uint`）改为双桥动态检验：任一桥缺失即发出 `OPTIONAL_AMBIGUITY` / `WIDTH_TRUNCATION`；同时加固 `SCRIPT_ERR_*` 计数校验（要求双桥覆盖全部 `29` 项错误码）及 `generate.py` `Optional<T>` 检查。
+   - 全量覆盖矩阵 `coverageBoundOk` / `coverageBoundDefect` 全部改为动态判定；保留全部 4 项诚实遗留兼容 `P2` 备注（`Runtime2DStepCtx` 有符号遗留接口、`faultCode` 遗留 7 桶、`world_find_nearest_entity` 遗留 64 位/0ul 包装器）；`--self-test` 扩充至 `positive=2, negative_layout=4, negative_trunc=4, negative_missing=2, negative_err=2, negative_strict_json=6, negative_path=2`（覆盖 M01/M03/O01/W05 合成负例与正例）。
+2. [tests/wire07_generated_bindings/test_binding_audit.py](../../tests/wire07_generated_bindings/test_binding_audit.py)：
+   - 新增 `test_dynamic_m01_m04_and_receipt_o01_w05_regression_detection`，验证在单桥缺失 `M01`–`M04`（含 `entity_world_scale_x/y`、Spine 事件与无界最近实体）或单桥缺失 `pres_receipt_exists`/`pres_receipt_handle_kind`/`pres_receipt_handle_generation` 时精准触发对应缺陷。
+   - 更新实仓断言为基线 `306b65d` 最终闭环指标：`iscriptWorldPublicMethods == 90`、`interpAddExternCount == 282`、`nanoDefPublicCount == 282`、`interpConstantCount == 61`、`nanoConstantCount == 61`、`errorEnumsAligned == True`、`errorCodeEnumCount == 29`、`coverageBoundOk == 81`、`coverageBoundDefect == 0`、`coverageMissing == 0`、`P0 == 0`、`P1 == 0`、`P2 == 4`、`LAYOUT_MISMATCH == 0`、`MISSING_API == 0`、`BRIDGE_PARITY_DRIFT == 0`、`GENERATOR_GAP == 0`。
+
+### 11.2 Round 21 实测回归记录（仓外临时目录 `D:\nova-tmp\r21-core27-audit-sync` 已验证后删除）
+
+| 运行号 | 目标 | 实际命令 | 退出码 | 实测结果 |
+| --- | --- | --- | :---: | --- |
+| `CORE27-R21-1` | 实仓全量契约审计 + 自测 | `python -B tests/wire07_generated_bindings/audit_script_bindings.py --repo .` 与 `--self-test` | `0` | `IScriptWorldContext=90 methods \| interp=282 nano=282 \| consts=61/61 \| errorEnumsAligned=True (29) \| coverage(ok=81, defect=0, missing=0, cppHandle=6, plumbing=3) \| findings=4 (P0=0, P1=0, P2=4)`；`--self-test` PASS（`positive=2 negative_layout=4 negative_trunc=4 negative_missing=2 negative_err=2 negative_strict_json=6 negative_path=2`） |
+| `CORE27-R21-2` | CORE-27 审计器单元测试 | `python -B -m unittest tests/wire07_generated_bindings/test_binding_audit.py -v` | `0` | **`Ran 12 tests — OK`**（含单桥 M01–M04/O01/W05 回归测试与零 `__pycache__` 检查） |
+| `CORE27-R21-3` | WIRE-07 端到端全量回归（wasm32 + daScript `0.6.6` + RmlUi `6.1` + ASan + UBSan + 错布局门禁 + 审计自测） | `. C:\nv41sdk\env.ps1; $env:RMLUI_SOURCE_DIR="C:/AA/.temp/NovaEngine/deps/rmlui-58c75153"; cmd /c '"D:\UnityBuildTools2022\VC\Auxiliary\Build\vcvars64.bat" >nul && python -B tests/wire07_generated_bindings/verify.py --output D:\nova-tmp\r21-core27-audit-sync\w07'` | `0` | **`PASS`** `wasm deterministic=1 checks=376 failures=0 leaks=0 overall_hash=2f122ad286c378af schema_sha256=71482505058517ab`；ASan/UBSan 双目标、`binding_gate_reject_wrong_layout`、`core27_binding_audit_selftest` 与 `binding_generator_unittests` 全 PASS（耗时 `5m23s`） |
+| `CORE27-R21-4` | 仓级文档与脚本门禁 | `python -B scripts/check_docs.py` 与 `python -B -m unittest discover -s scripts -p "test_*.py"` | `0` | `check_docs.py` **`OK 211 documents, 7 PRDs, 32 ADRs, 7 specs, 45 requirements, 45 scenarios, 45 tasks, 12 experiments, 461 execution units`**；`scripts` 单测 **`Ran 176 tests — OK`**；0 `__pycache__`，0 `git diff --check` 告警 |
+
+### 11.3 `306b65d` 保留的 4 项诚实遗留兼容 `P2` 备注（无 `P0`/`P1` 残留）
+
+| 编号 | 严重度 | 类别 | 符号 | 说明（均已有正式无损替代 API，保留以维持旧脚本二进制/源码向后兼容） |
+| --- | :---: | --- | --- | --- |
+| `CORE27-E01` | `P2` | `ERROR_CODE_GAP` | `Runtime2DWorldCtx::faultCode` / `contract_err_to_legacy_fault` | 遗留 7 桶故障码兼容镜像；正式路径通过 `first_error_code()` 与 29 项 `SCRIPT_ERR_*` 无损传递完整 `ContractError 0..28`。 |
+| `CORE27-O01` | `P2` | `OPTIONAL_AMBIGUITY` | `world_find_nearest_entity`（遗留包装器） | 遗留 0ul 哨兵包装器；正式路径通过 `world_find_nearest_entity_uuid` / `world_find_nearest_entity_filtered_uuid` + `world_nearest_entity_hit` 显式区分命中/未命中/锁错。 |
+| `CORE27-W01` | `P2` | `WIDTH_TRUNCATION` | 遗留 `Runtime2DStepCtx`：`sim_tick` / `level_id` / `get_field` / `set_field` | 过渡期有符号旧接口；正式 `Runtime2DWorldCtx` 已全面采用无符号 `uint64`/`uint`。 |
+| `CORE27-W02` | `P2` | `WIDTH_TRUNCATION` | `world_find_nearest_entity`（遗留包装器） | 遗留仅返回 `uuid.low`；正式路径通过 `world_find_nearest_entity_uuid` + `world_nearest_entity_uuid_hi/lo/world_key` 返回完整 128 位 `EntityUUID`。 |

@@ -705,12 +705,14 @@ def check_layout_compatibility(baseline_schema: dict[str, Any], candidate_schema
 
 
 # Explicit classification of IScriptWorldContext methods into functional groups and expected dual-bridge mappings.
+# Every script-callable method maps to its concrete dual-bridge symbol set and is dynamically verified against
+# the parsed `interp_fns` (script_bridge_das.cpp) and `nano_fns` (runtime2d_nano_aot_module.das) tables.
 _METHOD_META: dict[str, tuple[str, list[str], str]] = {
     # Group 1: Step, Input, Pointer, UI Events, RNG
     "StepInfo": ("Group 1: Step/Input/RNG", ["world_key", "world_sim_tick", "world_fixed_dt", "world_level_id", "world_script_version", "world_is_reset_phase", "world_is_paused", "world_viewport_width", "world_viewport_height", "world_dpr"], "BOUND"),
     "ReadAction": ("Group 1: Step/Input/RNG", ["read_action_x", "read_action_y", "read_action_held", "read_action_just_pressed", "read_action_just_released", "read_action_buffered"], "BOUND"),
-    "DeclaredActionCount": ("Group 1: Step/Input/RNG", [], "MISSING"),
-    "ReadActionAt": ("Group 1: Step/Input/RNG", [], "MISSING"),
+    "DeclaredActionCount": ("Group 1: Step/Input/RNG", ["input_declared_action_count"], "BOUND"),
+    "ReadActionAt": ("Group 1: Step/Input/RNG", ["input_read_action_at_id", "input_read_action_at_x", "input_read_action_at_y", "input_read_action_at_held", "input_read_action_at_just_pressed", "input_read_action_at_just_released", "input_read_action_at_buffered"], "BOUND"),
     "IsKeyHeld": ("Group 1: Step/Input/RNG", ["is_key_held"], "BOUND"),
     "ActivePointerCount": ("Group 1: Step/Input/RNG", ["active_pointer_count"], "BOUND"),
     "ReadPointer": ("Group 1: Step/Input/RNG", ["pointer_id", "pointer_logical_x", "pointer_logical_y", "pointer_world_x", "pointer_world_y", "pointer_wheel_x", "pointer_wheel_y", "pointer_primary_down", "pointer_primary_just_pressed", "pointer_secondary_down", "pointer_secondary_just_pressed", "pointer_middle_down", "pointer_hovered", "pointer_is_touch", "pointer_active"], "BOUND"),
@@ -725,7 +727,7 @@ _METHOD_META: dict[str, tuple[str, list[str], str]] = {
     "EntityCapacity": ("Group 2: Scene/Entities", ["entity_capacity"], "BOUND"),
     "FindEntityByUuid": ("Group 2: Scene/Entities", ["find_entity_index_by_uuid"], "BOUND"),
     "ReadEntity": ("Group 2: Scene/Entities", [], "CPP_HANDLE_COUNTERPART"),
-    "ReadEntityAt": ("Group 2: Scene/Entities", ["entity_uuid_hi", "entity_uuid_lo", "entity_parent_uuid_hi", "entity_parent_uuid_lo", "entity_kind", "entity_flags", "entity_local_x", "entity_local_y", "entity_local_rotation", "entity_local_scale_x", "entity_local_scale_y", "entity_world_x", "entity_world_y", "entity_world_rotation", "entity_vx", "entity_vy", "entity_width", "entity_height", "entity_hp", "entity_custom", "entity_alive"], "BOUND"),
+    "ReadEntityAt": ("Group 2: Scene/Entities", ["entity_uuid_hi", "entity_uuid_lo", "entity_parent_uuid_hi", "entity_parent_uuid_lo", "entity_kind", "entity_flags", "entity_active", "entity_layer_mask", "entity_local_x", "entity_local_y", "entity_local_rotation", "entity_local_scale_x", "entity_local_scale_y", "entity_world_x", "entity_world_y", "entity_world_rotation", "entity_world_scale_x", "entity_world_scale_y", "entity_vx", "entity_vy", "entity_width", "entity_height", "entity_hp", "entity_custom", "entity_alive"], "BOUND"),
     "QueueSpawnEntity": ("Group 2: Scene/Entities", ["queue_spawn_entity"], "BOUND"),
     "QueueDestroyEntity": ("Group 2: Scene/Entities", [], "CPP_HANDLE_COUNTERPART"),
     "QueueDestroyEntityByUuid": ("Group 2: Scene/Entities", ["queue_destroy_entity_by_uuid"], "BOUND"),
@@ -763,30 +765,35 @@ _METHOD_META: dict[str, tuple[str, list[str], str]] = {
     "HasPendingLifecycleRequest": ("Group 5: Lifecycle/Latch", ["has_pending_lifecycle_request"], "BOUND"),
     "ErrorLatch": ("Group 5: Lifecycle/Latch", ["has_error_latch"], "BOUND"),
     "LatchScriptFault": ("Group 5: Lifecycle/Latch", [], "HOST_PLUMBING"),
-    # Group 6: Unified Presentation Ops & Receipts (P21)
+    # Group 6: Unified Presentation Ops, Spine & Receipts (P21)
     "StagePresentationCommand": ("Group 6: Presentation/P21", ["pres_prefab_prewarm", "pres_prefab_instantiate", "pres_spine_play_track", "pres_spine_set_skin", "pres_spine_bind_socket", "pres_spine_split_slot", "pres_effect_play", "pres_effect_burst", "pres_time_subscribe"], "BOUND"),
-    "ActivePresentationReceiptCount": ("Group 6: Presentation/P21", [], "MISSING"),
+    "StageSpineMixRule": ("Group 6: Presentation/P21", ["pres_spine_set_mix_rule", "pres_spine_set_mix_rule_by_uuid"], "BOUND"),
+    "StageSpineEventVfxRule": ("Group 6: Presentation/P21", ["pres_spine_bind_event_vfx", "pres_spine_bind_event_vfx_by_uuid"], "BOUND"),
+    "SpineAnimationEventCount": ("Group 6: Presentation/P21", ["spine_anim_event_count"], "BOUND"),
+    "ReadSpineAnimationEventAt": ("Group 6: Presentation/P21", ["spine_anim_event_actor_uuid_hi", "spine_anim_event_actor_uuid_lo", "spine_anim_event_track", "spine_anim_event_key", "spine_anim_event_time_sec", "spine_anim_event_int_value", "spine_anim_event_float_value"], "BOUND"),
+    "ActivePresentationReceiptCount": ("Group 6: Presentation/P21", ["pres_active_receipt_count"], "BOUND"),
     "ReadActivePresentationReceiptAt": ("Group 6: Presentation/P21", ["pres_receipt_id_at"], "BOUND"),
-    "QueryPresentationReceipt": ("Group 6: Presentation/P21", ["pres_receipt_status", "pres_receipt_error", "pres_receipt_handle", "pres_receipt_play_gen"], "BOUND"),
+    "QueryPresentationReceipt": ("Group 6: Presentation/P21", ["pres_receipt_exists", "pres_receipt_status", "pres_receipt_error", "pres_receipt_handle", "pres_receipt_handle_kind", "pres_receipt_handle_generation", "pres_receipt_play_gen"], "BOUND"),
     "AcknowledgePresentationReceipt": ("Group 6: Presentation/P21", ["pres_receipt_ack"], "BOUND"),
     "FirstErrorRecord": ("Group 6: Presentation/P21", ["first_error_code", "first_error_op_index"], "BOUND"),
     "LatchFirstError": ("Group 6: Presentation/P21", [], "HOST_PLUMBING"),
     "PresentationProtocolDigest": ("Group 6: Presentation/P21", ["presentation_protocol_digest"], "BOUND"),
     "ActiveProgramGeneration": ("Group 6: Presentation/P21", ["world_program_generation"], "BOUND"),
-    "ValidateTicketGeneration": ("Group 6: Presentation/P21", [], "MISSING"),
+    "ValidateTicketGeneration": ("Group 6: Presentation/P21", ["pres_validate_ticket_generation"], "BOUND"),
     # Group 7: UI Component Read-Only Feedback (Non-virtual)
-    "QueryUiStateFeedback": ("Group 7: UI Feedback", [], "MISSING"),
-    "ActiveUiToastCount": ("Group 7: UI Feedback", [], "MISSING"),
-    "LastUiConfirmResult": ("Group 7: UI Feedback", [], "MISSING"),
-    "QueryUiVirtualListRange": ("Group 7: UI Feedback", [], "MISSING"),
+    "QueryUiStateFeedback": ("Group 7: UI Feedback", ["ui_state_theme_id", "ui_state_theme_generation", "ui_state_has_pending_theme_switch", "ui_state_queued_toast_count", "ui_state_has_active_confirm", "ui_state_active_confirm_armed", "ui_state_virtual_list_count"], "BOUND"),
+    "ActiveUiToastCount": ("Group 7: UI Feedback", ["ui_active_toast_count"], "BOUND"),
+    "LastUiConfirmResult": ("Group 7: UI Feedback", ["ui_last_confirm_has_result", "ui_last_confirm_outcome", "ui_last_confirm_guard_blocked", "ui_last_confirm_request_tag", "ui_last_confirm_window_id"], "BOUND"),
+    "QueryUiVirtualListRange": ("Group 7: UI Feedback", ["ui_virtual_list_exists", "ui_virtual_list_total_count", "ui_virtual_list_first_visible", "ui_virtual_list_visible_count", "ui_virtual_list_selected_index", "ui_virtual_list_selected_key", "ui_virtual_list_scroll_offset", "ui_virtual_list_max_scroll_offset"], "BOUND"),
     # Group 8: Wave 10 Spatial Queries & Camera2D Feel (Non-virtual)
-    "QueryEntitiesInRect": ("Group 8: Spatial/Camera2D", ["world_query_count_in_rect"], "BOUND"),
-    "QueryEntitiesInRadius": ("Group 8: Spatial/Camera2D", ["world_query_count_in_radius"], "BOUND"),
+    "QueryEntitiesInRect": ("Group 8: Spatial/Camera2D", ["world_query_count_in_rect", "world_query_count_in_rect_filtered"], "BOUND"),
+    "QueryEntitiesInRadius": ("Group 8: Spatial/Camera2D", ["world_query_count_in_radius", "world_query_count_in_radius_filtered"], "BOUND"),
     "FindNearestEntity": (
         "Group 8: Spatial/Camera2D",
         [
             "world_find_nearest_entity",
             "world_find_nearest_entity_uuid",
+            "world_find_nearest_entity_filtered",
             "world_nearest_entity_hit",
             "world_nearest_entity_uuid_hi",
             "world_nearest_entity_uuid_lo",
@@ -797,23 +804,33 @@ _METHOD_META: dict[str, tuple[str, list[str], str]] = {
         "BOUND",
     ),
     "AddCameraTrauma": ("Group 8: Spatial/Camera2D", ["camera_add_trauma"], "BOUND"),
-    "ConfigureCameraShake": ("Group 8: Spatial/Camera2D", [], "MISSING"),
-    "ConfigureCameraFollowDeadzone": ("Group 8: Spatial/Camera2D", [], "MISSING"),
+    "ConfigureCameraShake": ("Group 8: Spatial/Camera2D", ["camera_configure_shake"], "BOUND"),
+    "ConfigureCameraFollowDeadzone": ("Group 8: Spatial/Camera2D", ["camera_configure_follow_deadzone"], "BOUND"),
     "SetCameraWorldBounds": ("Group 8: Spatial/Camera2D", ["camera_set_world_bounds"], "BOUND"),
     "SetCameraPixelSnap": ("Group 8: Spatial/Camera2D", ["camera_set_pixel_snap"], "BOUND"),
     "ResetCameraShake": ("Group 8: Spatial/Camera2D", ["camera_reset_shake"], "BOUND"),
-    "QueryCameraSnapshot": ("Group 8: Spatial/Camera2D", [], "MISSING"),
+    "QueryCameraSnapshot": ("Group 8: Spatial/Camera2D", ["camera_snapshot_valid", "camera_snapshot_generation", "camera_snapshot_fixed_x", "camera_snapshot_fixed_y", "camera_snapshot_fixed_zoom", "camera_snapshot_fixed_rotation", "camera_snapshot_visual_x", "camera_snapshot_visual_y", "camera_snapshot_visual_zoom", "camera_snapshot_shake_offset_x", "camera_snapshot_shake_offset_y", "camera_snapshot_shake_trauma", "camera_snapshot_shake_intensity", "camera_snapshot_follow_enabled", "camera_snapshot_clamp_to_bounds", "camera_snapshot_pixel_snap", "camera_snapshot_reduced_motion"], "BOUND"),
     # Group 9: Wave 12 Hitstop, TimeScale, Haptics & Input Buffer/Combo (Non-virtual)
     "TriggerHitstop": ("Group 9: Wave 12 Feel/Input", ["gameplay_trigger_hitstop"], "BOUND"),
     "SetTimeScale": ("Group 9: Wave 12 Feel/Input", ["gameplay_set_time_scale"], "BOUND"),
     "TriggerHapticsPulse": ("Group 9: Wave 12 Feel/Input", ["haptics_pulse"], "BOUND"),
     "ConsumeBufferedAction": ("Group 9: Wave 12 Feel/Input", ["input_consume_buffered"], "BOUND"),
     "HasComboMatch": ("Group 9: Wave 12 Feel/Input", ["input_has_combo_match"], "BOUND"),
-    "BufferedActionCount": ("Group 9: Wave 12 Feel/Input", [], "MISSING"),
-    "BufferedActionIdAt": ("Group 9: Wave 12 Feel/Input", [], "MISSING"),
-    "ActiveComboMatchCount": ("Group 9: Wave 12 Feel/Input", [], "MISSING"),
-    "ActiveComboMatchIdAt": ("Group 9: Wave 12 Feel/Input", [], "MISSING"),
+    "BufferedActionCount": ("Group 9: Wave 12 Feel/Input", ["input_buffered_action_count"], "BOUND"),
+    "BufferedActionIdAt": ("Group 9: Wave 12 Feel/Input", ["input_buffered_action_id_at"], "BOUND"),
+    "ActiveComboMatchCount": ("Group 9: Wave 12 Feel/Input", ["input_active_combo_match_count"], "BOUND"),
+    "ActiveComboMatchIdAt": ("Group 9: Wave 12 Feel/Input", ["input_active_combo_match_id_at"], "BOUND"),
 }
+
+_UNBOUNDED_NEAREST_SYMS: list[str] = [
+    "world_find_nearest_entity_filtered_uuid",
+    "world_nearest_entity_hit",
+    "world_nearest_entity_uuid_hi",
+    "world_nearest_entity_uuid_lo",
+    "world_nearest_entity_world_key",
+    "world_nearest_entity_index",
+    "world_nearest_entity_dist_sq",
+]
 
 
 def _normalize_locations(locations: list[str]) -> list[str]:
@@ -944,7 +961,7 @@ def audit_repository(repo_root: Path) -> dict[str, Any]:
         )
 
     # ------------------------------------------------------------------
-    # 1. Dual-bridge exact signature & constant parity check (all 190 fns)
+    # 1. Dual-bridge exact signature & constant parity check (all exported fns)
     # ------------------------------------------------------------------
     all_bridge_names = sorted(set(interp_fns) | set(nano_fns))
     for name in all_bridge_names:
@@ -1025,13 +1042,14 @@ def audit_repository(repo_root: Path) -> dict[str, Any]:
     has_combo_nano = nano_fns.get("input_has_combo_match", {})
     rsw_combo_filter = _find_line(rsw_txt, r"m\.comboId\s*<=\s*UINT32_MAX")
     nano_combo_arr = _find_line(nano_das_txt, r"comboMatchIds\s*:\s*uint\s*\[")
-    if combo_u64_core and (
+    combo_truncated = combo_u64_core and (
         has_combo_api_u32
         or has_combo_interp.get("paramDas") == ["CTX", "uint"]
         or has_combo_nano.get("paramDas") == ["CTX", "uint"]
         or rsw_combo_filter is not None
         or nano_combo_arr is not None
-    ):
+    )
+    if combo_truncated:
         locs = []
         ln = _find_line(input_router_txt, r"using\s+ComboId\s*=\s*uint64_t")
         if ln:
@@ -1066,13 +1084,14 @@ def audit_repository(repo_root: Path) -> dict[str, Any]:
     buf_nano = nano_fns.get("input_consume_buffered", {})
     rsw_buf_filter = _find_line(rsw_txt, r"snap\.action\s*>\s*UINT32_MAX")
     nano_buf_arr = _find_line(nano_das_txt, r"bufferedActionIds\s*:\s*uint\s*\[")
-    if action_u64_api and (
+    buffered_truncated = action_u64_api and (
         buf_api_u32
         or buf_interp.get("paramDas") == ["CTX", "uint"]
         or buf_nano.get("paramDas") == ["CTX", "uint"]
         or rsw_buf_filter is not None
         or nano_buf_arr is not None
-    ):
+    )
+    if buffered_truncated:
         locs = []
         ln = _find_line(api_txt, r"bool\s+ConsumeBufferedAction\s*\(")
         if ln:
@@ -1173,7 +1192,8 @@ def audit_repository(repo_root: Path) -> dict[str, Any]:
     fixed_dt_f64 = bool(re.search(r"double\s+fixedDt\s*=", api_txt))
     fdt_interp = interp_fns.get("world_fixed_dt", {})
     fdt_nano = nano_fns.get("world_fixed_dt", {})
-    if fixed_dt_f64 and (fdt_interp.get("returnDas") == "float" or fdt_nano.get("returnDas") == "float"):
+    fixed_dt_narrowed = fixed_dt_f64 and (fdt_interp.get("returnDas") == "float" or fdt_nano.get("returnDas") == "float")
+    if fixed_dt_narrowed:
         locs = []
         ln = _find_line(api_txt, r"double\s+fixedDt\s*=")
         if ln:
@@ -1206,7 +1226,8 @@ def audit_repository(repo_root: Path) -> dict[str, Any]:
     spine_u32_checked = bool(
         re.search(r"PresSpineSetSkin[\s\S]{0,220}UINT32_MAX", val_fn_txt)
     )
-    if val_spine_merged is not None and not spine_u32_checked:
+    spine_preflight_missing = val_spine_merged is not None and not spine_u32_checked
+    if spine_preflight_missing:
         locs = [f"{api_rel}:{val_spine_merged}"]
         if interp_fns.get("pres_spine_set_skin", {}).get("line"):
             locs.append(f"{bridge_rel}:{interp_fns['pres_spine_set_skin']['line']}")
@@ -1224,19 +1245,29 @@ def audit_repository(repo_root: Path) -> dict[str, Any]:
             "Out-of-range 64-bit Spine keys (> UINT32_MAX) bypass ValidatePresentationCommand and dual-bridge preflight instead of rolling back the fixed step.",
         )
 
-    # W06: PresReceiptHandle returns only 32-bit slot of 32-byte PresentationHandle
+    # W06: PresReceiptHandle returns 32-bit slot unless companion kind & generation accessors exist in both bridges
     rcpt_handle_interp = interp_fns.get("pres_receipt_handle", {})
-    if rcpt_handle_interp and "resultHandle.slot" in rcpt_handle_interp.get("body", ""):
+    has_receipt_handle_identity = (
+        interp_fns.get("pres_receipt_handle_kind", {}).get("returnDas") == "uint"
+        and nano_fns.get("pres_receipt_handle_kind", {}).get("returnDas") == "uint"
+        and interp_fns.get("pres_receipt_handle_generation", {}).get("returnDas") == "uint"
+        and nano_fns.get("pres_receipt_handle_generation", {}).get("returnDas") == "uint"
+    )
+    if (
+        rcpt_handle_interp
+        and "resultHandle.slot" in rcpt_handle_interp.get("body", "")
+        and not has_receipt_handle_identity
+    ):
         add_finding(
             "W",
             "WIDTH_TRUNCATION",
             "P2",
             "CORE-27",
             "pres_receipt_handle",
-            "Full PresentationHandle identity (worldKey, kind, slot, generation, playGeneration) or explicit uint32 slot return",
-            "Returns uint64 containing only 32-bit resultHandle.slot (generation & kind dropped; playGen queried separately)",
+            "Full PresentationHandle identity (pres_receipt_handle + pres_receipt_handle_kind + pres_receipt_handle_generation + pres_receipt_play_gen in both bridges)",
+            "Returns uint64 containing only 32-bit resultHandle.slot without dual-bridge pres_receipt_handle_kind and pres_receipt_handle_generation accessors",
             [f"{bridge_rel}:{rcpt_handle_interp['line']}", f"{nano_das_rel}:{nano_fns.get('pres_receipt_handle', {}).get('line', 0)}"],
-            "Widened uint64 return hides that only 32-bit slot is returned; consumers expecting full 64-bit handle or generation must also query pres_receipt_play_gen.",
+            "Widened uint64 return hides that only 32-bit slot is returned; both bridges must expose pres_receipt_handle_kind and pres_receipt_handle_generation.",
         )
 
     # W07: Legacy Runtime2DStepCtx signed/unsigned narrowing (P2)
@@ -1257,28 +1288,39 @@ def audit_repository(repo_root: Path) -> dict[str, Any]:
     # ------------------------------------------------------------------
     # 3. Optional ambiguity & dual-bridge behavioral drift checks
     # ------------------------------------------------------------------
-    # O02: QueryPresentationReceipt NotFound collapsed to 0
+    # O02: QueryPresentationReceipt NotFound collapsed to 0 unless pres_receipt_exists is bound in both bridges
     rcpt_status_interp = interp_fns.get("pres_receipt_status", {})
-    if rcpt_status_interp and "res.IsErr()" in rcpt_status_interp.get("body", "") and "return 0;" in rcpt_status_interp.get("body", ""):
+    has_receipt_exists = (
+        interp_fns.get("pres_receipt_exists", {}).get("returnDas") == "bool"
+        and nano_fns.get("pres_receipt_exists", {}).get("returnDas") == "bool"
+    )
+    if (
+        rcpt_status_interp
+        and "res.IsErr()" in rcpt_status_interp.get("body", "")
+        and "return 0;" in rcpt_status_interp.get("body", "")
+        and not has_receipt_exists
+    ):
         add_finding(
             "O",
             "OPTIONAL_AMBIGUITY",
             "P2",
             "CORE-27",
             "pres_receipt_status / pres_receipt_error / pres_receipt_handle / pres_receipt_play_gen",
-            "Distinguishable NotFound vs zero-valued receipt field (e.g. pres_receipt_exists or status != 0)",
-            "Returns 0 on both NotFound and SCRIPT_RECEIPT_NONE(0) / ErrorCode::Ok(0)",
+            "Distinguishable NotFound vs zero-valued receipt field via pres_receipt_exists(world, requestId) -> bool in both bridges",
+            "Returns 0 on both NotFound and SCRIPT_RECEIPT_NONE(0) / ErrorCode::Ok(0) without dual-bridge pres_receipt_exists",
             [f"{bridge_rel}:{rcpt_status_interp['line']}", f"{nano_das_rel}:{nano_fns.get('pres_receipt_status', {}).get('line', 0)}"],
-            "Scripts cannot distinguish a missing/acknowledged receipt from a zero error code via pres_receipt_error alone.",
+            "Scripts cannot distinguish a missing/acknowledged receipt from a zero error code via pres_receipt_error alone without pres_receipt_exists in both bridges.",
         )
 
     # P01: entity_custom out-of-range slot error-latch parity drift between Interpreter and NanoAOT!
     ec_interp = interp_fns.get("entity_custom", {})
     ec_nano = nano_fns.get("entity_custom", {})
+    entity_custom_drift = False
     if ec_interp and ec_nano:
         interp_latches = "Latch" in ec_interp.get("body", "")
         nano_latches = "latch_world_fault" in ec_nano.get("body", "") or "latch_first_error" in ec_nano.get("body", "")
         if interp_latches != nano_latches:
+            entity_custom_drift = True
             add_finding(
                 "P",
                 "BRIDGE_PARITY_DRIFT",
@@ -1293,7 +1335,10 @@ def audit_repository(repo_root: Path) -> dict[str, Any]:
 
     # P02: NanoAOT spatial query missing active/layerMask filter (routed to CORE-06)
     wq_nano = nano_fns.get("world_query_count_in_rect", {})
-    if wq_nano and "layerMask" not in nano_das_txt and "entities[i].alive == 0" in wq_nano.get("body", ""):
+    spatial_filter_drift = bool(
+        wq_nano and "layerMask" not in nano_das_txt and "entities[i].alive == 0" in wq_nano.get("body", "")
+    )
+    if spatial_filter_drift:
         add_finding(
             "P",
             "BRIDGE_PARITY_DRIFT",
@@ -1332,20 +1377,25 @@ def audit_repository(repo_root: Path) -> dict[str, Any]:
             "Core error-code enums drifted out of numeric alignment.",
         )
 
-    # E01: Zero SCRIPT_ERR_* constants exported to daScript/NanoAOT
+    # E01: Named SCRIPT_ERR_* constants exported to daScript/NanoAOT covering all ContractError codes (0..28)
     interp_err_consts = [k for k in interp_consts if k.startswith("SCRIPT_ERR_")]
     nano_err_consts = [k for k in nano_consts if k.startswith("SCRIPT_ERR_")]
-    if not interp_err_consts or not nano_err_consts:
+    expected_err_const_count = len(err_enum) if err_enum else 29
+    missing_err_consts = (
+        len(interp_err_consts) < expected_err_const_count
+        or len(nano_err_consts) < expected_err_const_count
+    )
+    if missing_err_consts:
         add_finding(
             "E",
             "ERROR_CODE_GAP",
             "P1",
             "CORE-27",
             "SCRIPT_ERR_* constants (first_error_code / pres_receipt_error)",
-            "Named SCRIPT_ERR_* constants covering ContractError 0..28 in both bridges",
-            f"interp SCRIPT_ERR_*={len(interp_err_consts)}, nano SCRIPT_ERR_*={len(nano_err_consts)} (scripts must use raw magic integers)",
+            f"Named SCRIPT_ERR_* constants covering all {expected_err_const_count} ContractError codes (0..{expected_err_const_count - 1}) in both bridges",
+            f"interp SCRIPT_ERR_*={len(interp_err_consts)}, nano SCRIPT_ERR_*={len(nano_err_consts)} (expected {expected_err_const_count} in both bridges)",
             [bridge_rel, nano_das_rel],
-            "first_error_code() and pres_receipt_error() return ContractError 0..28, but neither bridge exports named error constants.",
+            "first_error_code() and pres_receipt_error() return ContractError 0..28, so both bridges must export all named SCRIPT_ERR_* constants.",
         )
 
     # E02: NanoAOT lossy 7-value legacy faultCode mirror
@@ -1365,20 +1415,21 @@ def audit_repository(repo_root: Path) -> dict[str, Any]:
 
     # E03: PresEffectBurst / PresTimeSubscribe routed to UnsupportedPlatform (12) in commit (CORE-08)
     pres_commit_switch = re.search(r"CommitStagedPresentationCommands\b[\s\S]*", pres_cmd_txt)
+    pres_unhandled_ops: list[str] = []
     if pres_commit_switch:
         commit_body = pres_commit_switch.group(0)
-        unhandled_ops = [
+        pres_unhandled_ops = [
             op
             for op in ("PresEffectBurst", "PresTimeSubscribe")
             if f"ScriptUnifiedOpCode::{op}" not in commit_body
         ]
-        if unhandled_ops:
+        if pres_unhandled_ops:
             add_finding(
                 "E",
                 "ERROR_CODE_GAP",
                 "P0",
                 "CORE-08",
-                ", ".join(unhandled_ops),
+                ", ".join(pres_unhandled_ops),
                 "Committed execution handler in runtime_presentation_commands.cpp",
                 f"Bound in both bridges & accepted by ValidatePresentationCommand, but missing in CommitStagedPresentationCommands (returns UnsupportedPlatform=12)",
                 [pres_cmd_rel, api_rel],
@@ -1387,7 +1438,8 @@ def audit_repository(repo_root: Path) -> dict[str, Any]:
 
     # E04: haptics_pulse stages into unread counter, never calls TriggerGamepadHaptics (CORE-09)
     haptics_commit_ln = _find_line(rsw_txt, r"StagedWave12FeelOpKind::TriggerHapticsPulse")
-    if haptics_commit_ln is not None and "TriggerGamepadHaptics" not in rsw_txt:
+    haptics_unforwarded = haptics_commit_ln is not None and "TriggerGamepadHaptics" not in rsw_txt
+    if haptics_unforwarded:
         add_finding(
             "E",
             "ERROR_CODE_GAP",
@@ -1492,7 +1544,8 @@ def audit_repository(repo_root: Path) -> dict[str, Any]:
     # G01: generate.py lacks NOVA_ERR_* error enum, EntityUUID(128-bit), Optional<T>, and distinct scalar C widths
     gen_has_err = "NOVA_ERR_" in gen_txt or "NovaErrorCode" in gen_txt
     gen_has_uuid = "EntityUuid" in gen_txt or "EntityUUID" in gen_txt
-    if not gen_has_err or not gen_has_uuid:
+    gen_has_optional = "Optional" in gen_txt
+    if not gen_has_err or not gen_has_uuid or not gen_has_optional:
         add_finding(
             "G",
             "GENERATOR_GAP",
@@ -1500,9 +1553,9 @@ def audit_repository(repo_root: Path) -> dict[str, Any]:
             "CORE-27",
             "tools/binding_generator/generate.py (TYPE_MAP & engine_c_api.h)",
             "Generates ErrorCode enum (NOVA_ERR_*), 128-bit EntityUUID, Optional<T>, and covers script_world_api.hpp",
-            "Only maps 14 ClassDB Variant types (no EntityUUID/Optional/ErrorCode enum; C getters/setters return raw int32_t); script_bridge_das.cpp & NanoAOT are hand-written",
+            "Missing one or more required C/C++ generated ABI types (NovaErrorCode/NOVA_ERR_*, EntityUuid/EntityUUID, Optional<T>)",
             [f"{gen_rel}:{_find_line(gen_txt, r'TYPE_MAP\s*=') or 1}"],
-            "Generated bindings currently cover synthetic ClassDB types (WIRE-07 PlayerHudState), while all 190 Runtime2D script APIs are maintained manually across two bridges.",
+            "generate.py must emit NovaErrorCode/NOVA_ERR_*, 128-bit EntityUuid, and Optional<T> ABI types.",
         )
 
     # G02: presentation_ops.py --verify-repo only compares function names, not arg/return types
@@ -1523,19 +1576,29 @@ def audit_repository(repo_root: Path) -> dict[str, Any]:
     # ------------------------------------------------------------------
     # 6. Full formal scriptable API coverage matrix (IScriptWorldContext)
     # ------------------------------------------------------------------
+    world_scale_missing = "ScriptTransform2D world" in api_txt and (
+        "entity_world_scale_x" not in interp_fns
+        or "entity_world_scale_y" not in interp_fns
+        or "entity_world_scale_x" not in nano_fns
+        or "entity_world_scale_y" not in nano_fns
+    )
     coverage_rows: list[CoverageRow] = []
     missing_api_names: list[str] = []
     # Deduplicate overloaded FindNearestEntity in method listing by keeping overload signature distinct
     for idx, m in enumerate(api_methods):
         name = m["name"]
-        group, expected_syms, kind = _METHOD_META.get(name, ("Unclassified", [], "MISSING"))
-        present_interp = [s for s in expected_syms if s in interp_fns]
-        present_nano = [s for s in expected_syms if s in nano_fns]
-        interp_ok = bool(present_interp) and len(present_interp) == len(expected_syms)
-        nano_ok = bool(present_nano) and len(present_nano) == len(expected_syms)
+        group, expected_syms, kind = _METHOD_META.get(name, ("Unclassified", [], "UNMAPPED"))
 
         # Special handling for overloaded FindNearestEntity(origin, filter) (unbounded) vs (origin, maxRadius, filter)
         is_unbounded_nearest = name == "FindNearestEntity" and "maxRadius" not in m["params"]
+        effective_syms = _UNBOUNDED_NEAREST_SYMS if is_unbounded_nearest else expected_syms
+
+        present_interp = [s for s in effective_syms if s in interp_fns]
+        present_nano = [s for s in effective_syms if s in nano_fns]
+        missing_interp = [s for s in effective_syms if s not in interp_fns]
+        missing_nano = [s for s in effective_syms if s not in nano_fns]
+        interp_ok = bool(effective_syms) and not missing_interp
+        nano_ok = bool(effective_syms) and not missing_nano
 
         if kind == "CPP_HANDLE_COUNTERPART":
             status = "CPP_HANDLE_COUNTERPART"
@@ -1545,77 +1608,89 @@ def audit_repository(repo_root: Path) -> dict[str, Any]:
             status = "HOST_PLUMBING"
             routed = "—"
             notes = "Host-internal transaction/RNG synchronization primitive."
-        elif is_unbounded_nearest:
+        elif not effective_syms or not interp_ok or not nano_ok:
             status = "MISSING"
-            routed = "CORE-05/CORE-06"
-            notes = "Unbounded FindNearestEntity(origin, filter) overload is not exposed; only maxRadius form exists (with 128->64 truncation)."
-            missing_api_names.append(f"{name}(origin, filter)")
-        elif kind == "MISSING" or not expected_syms:
-            status = "MISSING"
-            if "Ui" in name:
+            if is_unbounded_nearest:
+                routed = "CORE-05/CORE-06"
+                missing_api_names.append(f"{name}(origin, filter)")
+            elif "Ui" in name:
                 routed = "CORE-27/CORE-47"
+                missing_api_names.append(name)
             elif "Camera" in name:
                 routed = "CORE-27/CORE-36"
+                missing_api_names.append(name)
             elif "Combo" in name or "Buffered" in name or "Action" in name:
                 routed = "CORE-01/CORE-27"
+                missing_api_names.append(name)
             else:
-                routed = "CORE-27"
-            notes = "Formal public method on IScriptWorldContext has no script-callable binding in either bridge."
-            missing_api_names.append(name)
-        elif not interp_ok or not nano_ok:
-            status = "MISSING"
-            routed = "CORE-27/CORE-28"
-            notes = f"Partially missing bridge symbol(s): interp={present_interp} nano={present_nano}."
-            missing_api_names.append(name)
+                routed = "CORE-27/CORE-28"
+                missing_api_names.append(name)
+            if not effective_syms:
+                notes = "Formal public method on IScriptWorldContext has no expected dual-bridge binding mapping."
+            else:
+                notes = f"Missing bridge symbol(s): interp_missing={missing_interp} nano_missing={missing_nano}."
         else:
-            # Check whether this method is tied to an active defect
+            # Dynamically evaluate whether this bound method has any active defect
             defect_routed = "—"
             defect_note = "Bound 1:1 across Interpreter and NanoAOT."
             if name == "StepInfo":
-                defect_routed = "CORE-27/CORE-28"
-                defect_note = "world_fixed_dt truncates double -> float (f64->f32)."
+                if fixed_dt_narrowed:
+                    defect_routed = "CORE-27/CORE-28"
+                    defect_note = "world_fixed_dt truncates double -> float (f64->f32)."
             elif name == "ReadEntityAt":
-                defect_routed = "CORE-06/CORE-28"
-                defect_note = "Omits world.scaleX/world.scaleY; entity_custom slot>=4 parity drift."
+                if entity_custom_drift or world_scale_missing:
+                    defect_routed = "CORE-06/CORE-28"
+                    defect_note = "Missing world.scaleX/world.scaleY or entity_custom slot>=4 parity drift."
             elif name in ("QueryEntitiesInRect", "QueryEntitiesInRadius"):
-                defect_routed = "CORE-06"
-                defect_note = "Count-only with hardcoded filter; drops outRefs, truncated flag, and ScriptSpatialQueryFilter; NanoAOT omits active/layerMask."
+                if spatial_filter_drift:
+                    defect_routed = "CORE-06"
+                    defect_note = "NanoAOT spatial query omits active/layerMask filter."
             elif name == "FindNearestEntity":
-                if has_full_128bit_nearest:
-                    if wq_nano and "layerMask" not in nano_das_txt:
+                if is_unbounded_nearest:
+                    if spatial_filter_drift:
+                        defect_routed = "CORE-06"
+                        defect_note = "Unbounded 128-bit nearest-entity bound, but NanoAOT omits active/layerMask (CORE-06)."
+                    else:
+                        defect_note = "Unbounded filtered 128-bit EntityUUID + explicit hit bound 1:1 across Interpreter and NanoAOT."
+                elif has_full_128bit_nearest:
+                    if spatial_filter_drift:
                         defect_routed = "CORE-06"
                         defect_note = "CORE-05 128-bit world_find_nearest_entity_uuid + world_nearest_entity_* bound 1:1 (legacy wrapper retained); NanoAOT spatial filter omits active/layerMask (CORE-06)."
                     else:
-                        defect_routed = "—"
                         defect_note = "Full 128-bit EntityUUID + explicit hit bound 1:1 across Interpreter and NanoAOT."
                 else:
                     defect_routed = "CORE-05"
                     defect_note = "128->64 EntityUUID truncation & Optional collapse to 0ul; drops filter/worldKey/distSq."
-            elif name in ("AddCameraTrauma", "ResetCameraShake", "SetCameraWorldBounds"):
-                defect_routed = "CORE-27"
-                defect_note = "Omits optional seed (AddCameraTrauma/ResetCameraShake) or enabled=false (SetCameraWorldBounds)."
             elif name in ("TriggerHitstop", "SetTimeScale"):
                 if kernel_txt and "prevTimeScale" in kernel_txt and "m_timeScale = prevTimeScale" in kernel_txt:
-                    defect_routed = "—"
                     defect_note = "Bound 1:1 across Interpreter and NanoAOT; Kernel TimeScale/Hitstop PostUpdate rollback verified (CORE-07)."
                 else:
                     defect_routed = "CORE-07"
                     defect_note = "Bound 1:1, but PostUpdate rollback leaks kernel timeScale/hitstop (CORE-07)."
             elif name == "TriggerHapticsPulse":
-                defect_routed = "CORE-09"
-                defect_note = "Bound 1:1, but commit increments unread counter instead of forwarding to PAL haptics (CORE-09)."
-            elif name in ("ConsumeBufferedAction", "HasComboMatch"):
-                defect_routed = "CORE-01"
-                defect_note = "64->32 bit ID truncation (uint32_t vs uint64_t ActionId/ComboId)."
+                if haptics_unforwarded:
+                    defect_routed = "CORE-09"
+                    defect_note = "Bound 1:1, but commit increments unread counter instead of forwarding to PAL haptics (CORE-09)."
+            elif name == "ConsumeBufferedAction":
+                if buffered_truncated:
+                    defect_routed = "CORE-01"
+                    defect_note = "64->32 bit ActionId truncation (uint32_t vs uint64_t)."
+            elif name == "HasComboMatch":
+                if combo_truncated:
+                    defect_routed = "CORE-01"
+                    defect_note = "64->32 bit ComboId truncation (uint32_t vs uint64_t)."
             elif name == "StagePresentationCommand":
-                defect_routed = "CORE-08"
-                defect_note = "PresSpine* lacks >UINT32_MAX preflight; PresEffectBurst & PresTimeSubscribe return UnsupportedPlatform(12)."
+                if spine_preflight_missing or pres_unhandled_ops:
+                    defect_routed = "CORE-08"
+                    defect_note = "PresSpine* lacks >UINT32_MAX preflight or PresEffectBurst/PresTimeSubscribe unhandled at commit."
             elif name == "QueryPresentationReceipt":
-                defect_routed = "CORE-27"
-                defect_note = "NotFound collapses to 0; pres_receipt_handle returns 32-bit slot only."
+                if not has_receipt_exists or not has_receipt_handle_identity:
+                    defect_routed = "CORE-27"
+                    defect_note = "Missing pres_receipt_exists or pres_receipt_handle_kind/generation in one or both bridges."
             elif name == "FirstErrorRecord":
-                defect_routed = "CORE-27"
-                defect_note = "Exposes only code & opIndex (drops stage/fieldId/assetGuid/requiredCap/availCap); no SCRIPT_ERR_* constants."
+                if missing_err_consts:
+                    defect_routed = "CORE-27"
+                    defect_note = "Missing named SCRIPT_ERR_* constants covering all 29 ContractError codes."
 
             status = "BOUND_DEFECT" if defect_routed != "—" else "BOUND_OK"
             routed = defect_routed
@@ -1629,17 +1704,16 @@ def audit_repository(repo_root: Path) -> dict[str, Any]:
                 cppParams=m["params"],
                 interpExposed=interp_ok,
                 nanoExposed=nano_ok,
-                bridgeSymbols=expected_syms,
+                bridgeSymbols=effective_syms,
                 status=status,
                 routedCore=routed,
                 notes=notes,
             )
         )
 
-    # Check sub-field omission: ScriptEntitySnapshot::world.scaleX / scaleY
-    if "entity_world_scale_x" not in interp_fns and "entity_world_scale_x" not in nano_fns:
-        if "ScriptTransform2D world" in api_txt:
-            missing_api_names.append("ScriptEntitySnapshot::world.scaleX/scaleY")
+    # Check sub-field omission: ScriptEntitySnapshot::world.scaleX / scaleY in EITHER bridge
+    if world_scale_missing:
+        missing_api_names.append("ScriptEntitySnapshot::world.scaleX/scaleY")
 
     # Emit consolidated missing-API findings grouped by domain so each gap is crisply pinpointable
     ui_fb_missing = sorted(set(n for n in missing_api_names if "Ui" in n))
@@ -1650,8 +1724,8 @@ def audit_repository(repo_root: Path) -> dict[str, Any]:
             "P1",
             "CORE-27/CORE-47",
             ", ".join(ui_fb_missing),
-            "Script-callable read-only UI feedback bindings matching IScriptWorldContext",
-            "0/4 UI feedback methods bound in script_bridge_das.cpp or runtime2d_nano_aot_module.das",
+            "Script-callable read-only UI feedback bindings matching IScriptWorldContext in both bridges",
+            f"{len(ui_fb_missing)} UI feedback method(s) missing from script_bridge_das.cpp and/or runtime2d_nano_aot_module.das",
             [f"{api_rel}:{_find_line(api_txt, r'QueryUiStateFeedback\s*\(') or 0}"],
             "Scripts can stage UI commands via '__nova_ui' but cannot read back active theme, toast count, confirm outcome, or virtual list range.",
         )
@@ -1664,8 +1738,8 @@ def audit_repository(repo_root: Path) -> dict[str, Any]:
             "P1",
             "CORE-27/CORE-36",
             ", ".join(cam_missing),
-            "Script-callable Camera2D shake config, follow deadzone config, and snapshot readback",
-            "0/3 Camera2D config/snapshot methods bound in either bridge",
+            "Script-callable Camera2D shake config, follow deadzone config, and snapshot readback in both bridges",
+            f"{len(cam_missing)} Camera2D config/snapshot method(s) missing from script_bridge_das.cpp and/or runtime2d_nano_aot_module.das",
             [f"{api_rel}:{_find_line(api_txt, r'ConfigureCameraShake\s*\(') or 0}"],
             "Scripts cannot configure shake curve/reduced-motion, deadzone/lookahead, or read published Camera2D snapshot.",
         )
@@ -1684,8 +1758,8 @@ def audit_repository(repo_root: Path) -> dict[str, Any]:
             "P1",
             "CORE-01/CORE-27",
             ", ".join(input_enum_missing),
-            "Script-callable enumeration of declared actions, buffered action IDs, and active combo match IDs",
-            "Used only by NanoAOT PopulateWorldCtx (not exported as script functions in either bridge)",
+            "Script-callable enumeration of declared actions, buffered action IDs, and active combo match IDs in both bridges",
+            f"{len(input_enum_missing)} input/combo enumeration method(s) missing from script_bridge_das.cpp and/or runtime2d_nano_aot_module.das",
             [f"{api_rel}:{_find_line(api_txt, r'BufferedActionCount\s*\(') or 0}"],
             "Scripts must hardcode action/combo IDs and cannot enumerate active buffered actions or combo matches.",
         )
@@ -1704,10 +1778,10 @@ def audit_repository(repo_root: Path) -> dict[str, Any]:
             "P1",
             "CORE-27/CORE-06",
             ", ".join(other_missing),
-            "Full formal IScriptWorldContext scriptable surface",
-            "Not exposed in script_bridge_das.cpp or runtime2d_nano_aot_module.das",
+            "Full formal IScriptWorldContext scriptable surface in both bridges",
+            f"{len(other_missing)} formal API/accessor item(s) missing from script_bridge_das.cpp and/or runtime2d_nano_aot_module.das",
             [api_rel, bridge_rel, nano_das_rel],
-            "Missing receipt count query, async ticket generation validation, unbounded FindNearestEntity, and world scale snapshot accessors.",
+            "Missing receipt count query, async ticket generation validation, Spine mix/VFX/event bindings, unbounded FindNearestEntity, or world scale snapshot accessors.",
         )
 
     # Sort findings deterministically by (severity, category, symbol, routedCore, expected, actual)
@@ -1775,6 +1849,41 @@ def audit_repository(repo_root: Path) -> dict[str, Any]:
 
 def _write_clean_synthetic_repo(root: Path) -> None:
     """Create a minimal synthetic repo where all CORE-27 invariants pass (0 findings)."""
+    script_err_entries = (
+        ("SCRIPT_ERR_OK", 0),
+        ("SCRIPT_ERR_INVALID_ARGUMENT", 1),
+        ("SCRIPT_ERR_NOT_FOUND", 2),
+        ("SCRIPT_ERR_ALREADY_EXISTS", 3),
+        ("SCRIPT_ERR_OUT_OF_CAPACITY", 4),
+        ("SCRIPT_ERR_CYCLIC_DEPENDENCY", 5),
+        ("SCRIPT_ERR_MISSING_DEPENDENCY", 6),
+        ("SCRIPT_ERR_INVALID_HANDLE", 7),
+        ("SCRIPT_ERR_INVALID_STATE", 8),
+        ("SCRIPT_ERR_VERSION_MISMATCH", 9),
+        ("SCRIPT_ERR_COMPILE_FAILED", 10),
+        ("SCRIPT_ERR_IO_ERROR", 11),
+        ("SCRIPT_ERR_UNSUPPORTED_PLATFORM", 12),
+        ("SCRIPT_ERR_DEVICE_LOST", 13),
+        ("SCRIPT_ERR_SURFACE_LOST", 14),
+        ("SCRIPT_ERR_INTERNAL_ERROR", 15),
+        ("SCRIPT_ERR_CANCELED", 16),
+        ("SCRIPT_ERR_QUOTA_EXCEEDED", 17),
+        ("SCRIPT_ERR_INCOMPATIBLE_CONTENT", 18),
+        ("SCRIPT_ERR_OUT_OF_MEMORY", 19),
+        ("SCRIPT_ERR_SIZE_OVERFLOW", 20),
+        ("SCRIPT_ERR_INVALID_ALIGNMENT", 21),
+        ("SCRIPT_ERR_CROSS_CONTEXT", 22),
+        ("SCRIPT_ERR_DUPLICATE_KEY", 23),
+        ("SCRIPT_ERR_INVALID_ENCODING", 24),
+        ("SCRIPT_ERR_OVERFLOW", 25),
+        ("SCRIPT_ERR_SINGULAR_MATRIX", 26),
+        ("SCRIPT_ERR_STALE_LEASE", 27),
+        ("SCRIPT_ERR_BUFFER_TOO_SMALL", 28),
+    )
+    interp_err_consts_src = "".join(
+        f'  das::addConstant<int32_t>(*this, "{name}", {val});\n' for name, val in script_err_entries
+    )
+    nano_err_consts_src = "".join(f"let public {name} = {val}\n" for name, val in script_err_entries)
     files: dict[str, str] = {
         "engine/foundation/sequence/error.hpp": (
             "enum class ErrorCode : uint16_t {\n"
@@ -1833,39 +1942,39 @@ def _write_clean_synthetic_repo(root: Path) -> None:
             "bool ReadActionJustReleasedFn(ScriptWorldBridgeCtx& ctx, uint64_t actionId) { return false; }\n"
             "bool ReadActionBufferedFn(ScriptWorldBridgeCtx& ctx, uint64_t actionId) { return false; }\n"
             "void Reg() {\n"
-            '  das::addConstant<int32_t>(*this, "SCRIPT_ERR_OK", 0);\n'
-            '  das::addExtern<DAS_BIND_FUN(WorldFixedDtFn)>(*this, lib, "world_fixed_dt", rd, "WorldFixedDtFn");\n'
-            '  das::addExtern<DAS_BIND_FUN(WorldFindNearestEntityFn)>(*this, lib, "world_find_nearest_entity", mod, "WorldFindNearestEntityFn");\n'
-            '  das::addExtern<DAS_BIND_FUN(InputConsumeBufferedFn)>(*this, lib, "input_consume_buffered", mod, "InputConsumeBufferedFn");\n'
-            '  das::addExtern<DAS_BIND_FUN(InputHasComboMatchFn)>(*this, lib, "input_has_combo_match", rd, "InputHasComboMatchFn");\n'
-            '  das::addExtern<DAS_BIND_FUN(ReadActionXFn)>(*this, lib, "read_action_x", rd, "ReadActionXFn");\n'
-            '  das::addExtern<DAS_BIND_FUN(ReadActionYFn)>(*this, lib, "read_action_y", rd, "ReadActionYFn");\n'
-            '  das::addExtern<DAS_BIND_FUN(ReadActionHeldFn)>(*this, lib, "read_action_held", rd, "ReadActionHeldFn");\n'
-            '  das::addExtern<DAS_BIND_FUN(ReadActionJustPressedFn)>(*this, lib, "read_action_just_pressed", rd, "ReadActionJustPressedFn");\n'
-            '  das::addExtern<DAS_BIND_FUN(ReadActionJustReleasedFn)>(*this, lib, "read_action_just_released", rd, "ReadActionJustReleasedFn");\n'
-            '  das::addExtern<DAS_BIND_FUN(ReadActionBufferedFn)>(*this, lib, "read_action_buffered", rd, "ReadActionBufferedFn");\n'
-            "}\n"
+            + interp_err_consts_src
+            + '  das::addExtern<DAS_BIND_FUN(WorldFixedDtFn)>(*this, lib, "world_fixed_dt", rd, "WorldFixedDtFn");\n'
+            + '  das::addExtern<DAS_BIND_FUN(WorldFindNearestEntityFn)>(*this, lib, "world_find_nearest_entity", mod, "WorldFindNearestEntityFn");\n'
+            + '  das::addExtern<DAS_BIND_FUN(InputConsumeBufferedFn)>(*this, lib, "input_consume_buffered", mod, "InputConsumeBufferedFn");\n'
+            + '  das::addExtern<DAS_BIND_FUN(InputHasComboMatchFn)>(*this, lib, "input_has_combo_match", rd, "InputHasComboMatchFn");\n'
+            + '  das::addExtern<DAS_BIND_FUN(ReadActionXFn)>(*this, lib, "read_action_x", rd, "ReadActionXFn");\n'
+            + '  das::addExtern<DAS_BIND_FUN(ReadActionYFn)>(*this, lib, "read_action_y", rd, "ReadActionYFn");\n'
+            + '  das::addExtern<DAS_BIND_FUN(ReadActionHeldFn)>(*this, lib, "read_action_held", rd, "ReadActionHeldFn");\n'
+            + '  das::addExtern<DAS_BIND_FUN(ReadActionJustPressedFn)>(*this, lib, "read_action_just_pressed", rd, "ReadActionJustPressedFn");\n'
+            + '  das::addExtern<DAS_BIND_FUN(ReadActionJustReleasedFn)>(*this, lib, "read_action_just_released", rd, "ReadActionJustReleasedFn");\n'
+            + '  das::addExtern<DAS_BIND_FUN(ReadActionBufferedFn)>(*this, lib, "read_action_buffered", rd, "ReadActionBufferedFn");\n'
+            + "}\n"
         ),
         "templates/web/runtime2d_nano_aot_module.das": (
-            "let public SCRIPT_ERR_OK = 0\n"
-            "struct Runtime2DWorldCtx { fixedDt : double\n bufferedActionIds : uint64[64]\n comboMatchIds : uint64[16] }\n"
-            "def public world_fixed_dt(world : Runtime2DWorldCtx) : double { return world.fixedDt }\n"
-            "def public world_find_nearest_entity(var world : Runtime2DWorldCtx; cx : float; cy : float; maxRadius : float) : bool { return false }\n"
-            "def public input_consume_buffered(var world : Runtime2DWorldCtx; actionId : uint64) : bool { return false }\n"
-            "def public input_has_combo_match(world : Runtime2DWorldCtx; comboId : uint64) : bool { return false }\n"
-            "def public read_action_x(var world : Runtime2DWorldCtx; actionId : uint64) : float { return 0.0f }\n"
-            "def public read_action_y(var world : Runtime2DWorldCtx; actionId : uint64) : float { return 0.0f }\n"
-            "def public read_action_held(var world : Runtime2DWorldCtx; actionId : uint64) : bool { return false }\n"
-            "def public read_action_just_pressed(var world : Runtime2DWorldCtx; actionId : uint64) : bool { return false }\n"
-            "def public read_action_just_released(var world : Runtime2DWorldCtx; actionId : uint64) : bool { return false }\n"
-            "def public read_action_buffered(var world : Runtime2DWorldCtx; actionId : uint64) : bool { return false }\n"
+            nano_err_consts_src
+            + "struct Runtime2DWorldCtx { fixedDt : double\n bufferedActionIds : uint64[64]\n comboMatchIds : uint64[16] }\n"
+            + "def public world_fixed_dt(world : Runtime2DWorldCtx) : double { return world.fixedDt }\n"
+            + "def public world_find_nearest_entity(var world : Runtime2DWorldCtx; cx : float; cy : float; maxRadius : float) : bool { return false }\n"
+            + "def public input_consume_buffered(var world : Runtime2DWorldCtx; actionId : uint64) : bool { return false }\n"
+            + "def public input_has_combo_match(world : Runtime2DWorldCtx; comboId : uint64) : bool { return false }\n"
+            + "def public read_action_x(var world : Runtime2DWorldCtx; actionId : uint64) : float { return 0.0f }\n"
+            + "def public read_action_y(var world : Runtime2DWorldCtx; actionId : uint64) : float { return 0.0f }\n"
+            + "def public read_action_held(var world : Runtime2DWorldCtx; actionId : uint64) : bool { return false }\n"
+            + "def public read_action_just_pressed(var world : Runtime2DWorldCtx; actionId : uint64) : bool { return false }\n"
+            + "def public read_action_just_released(var world : Runtime2DWorldCtx; actionId : uint64) : bool { return false }\n"
+            + "def public read_action_buffered(var world : Runtime2DWorldCtx; actionId : uint64) : bool { return false }\n"
         ),
         "templates/web/runtime2d_nano_aot_host.cpp.tmpl": "// clean host\n",
         "engine/runtime_2d/runtime_script_world.cpp": "// clean\n",
         "engine/runtime_2d/runtime_presentation_commands.cpp": "// clean\n",
         "tools/project_builder/nova_builder/action_map.py": "# clean\n",
         "tools/binding_generator/generate.py": (
-            'TYPE_MAP = {"EntityUUID": {}}\n'
+            'TYPE_MAP = {"EntityUUID": {}, "Optional": {}}\n'
             'NOVA_ERR_OK = 0\n'
             'struct StringView { uint64_t data_addr; uint32_t length; uint32_t reserved; };\n'
             'static_assert(sizeof(StringView) == 16, "StringView layout");\n'
@@ -1951,14 +2060,16 @@ def run_self_test() -> int:
         expect("world_find_nearest_entity" in opt_syms, f"failed to pinpoint Optional collapse: {opt_syms}")
         expect(any("HasComboMatch" in s for s in trunc_syms), f"failed to pinpoint 64->32 comboId truncation: {trunc_syms}")
 
-        # Negative 3: Missing formal API (add QueryUiStateFeedback to IScriptWorldContext without bindings)
+        # Negative 3: Missing formal API (M01 BufferedActionCount + M03 QueryUiStateFeedback)
         miss_dir = base / "missing"
         _write_clean_synthetic_repo(miss_dir)
         p_api = miss_dir / "engine/runtime_2d/script_world_api.hpp"
         p_api.write_text(
             p_api.read_text(encoding="utf-8").replace(
                 "protected:",
-                "  ScriptUiStateFeedback QueryUiStateFeedback() const noexcept { return {}; }\nprotected:",
+                "  ScriptUiStateFeedback QueryUiStateFeedback() const noexcept { return {}; }\n"
+                "  uint32_t BufferedActionCount() const noexcept { return 0u; }\n"
+                "protected:",
             ),
             encoding="utf-8",
         )
@@ -1966,7 +2077,69 @@ def run_self_test() -> int:
         miss_findings = [f for f in res_miss["findings"] if f["category"] == "MISSING_API"]
         expect(
             any("QueryUiStateFeedback" in f["symbol"] for f in miss_findings),
-            f"failed to pinpoint missing formal API: {miss_findings}",
+            f"failed to pinpoint missing M03 formal API: {miss_findings}",
+        )
+        expect(
+            any("BufferedActionCount" in f["symbol"] for f in miss_findings),
+            f"failed to pinpoint missing M01 formal API: {miss_findings}",
+        )
+
+        # Negative 9: Dynamic O01 (pres_receipt_exists) and W05 (pres_receipt_handle_kind/generation)
+        rcpt_dir = base / "rcpt_o01_w05"
+        _write_clean_synthetic_repo(rcpt_dir)
+        p_rcpt_bridge = rcpt_dir / "engine/runtime_2d/script_bridge_das.cpp"
+        p_rcpt_bridge.write_text(
+            p_rcpt_bridge.read_text(encoding="utf-8").replace(
+                "void Reg() {",
+                "int32_t PresReceiptStatusFn(const ScriptWorldBridgeCtx& ctx, uint64_t id) { if (res.IsErr()) return 0; return 1; }\n"
+                "uint64_t PresReceiptHandleFn(const ScriptWorldBridgeCtx& ctx, uint64_t id) { return res.resultHandle.slot; }\n"
+                "void Reg() {\n"
+                '  das::addExtern<DAS_BIND_FUN(PresReceiptStatusFn)>(*this, lib, "pres_receipt_status", rd, "PresReceiptStatusFn");\n'
+                '  das::addExtern<DAS_BIND_FUN(PresReceiptHandleFn)>(*this, lib, "pres_receipt_handle", rd, "PresReceiptHandleFn");',
+            ),
+            encoding="utf-8",
+        )
+        p_rcpt_nano = rcpt_dir / "templates/web/runtime2d_nano_aot_module.das"
+        p_rcpt_nano.write_text(
+            p_rcpt_nano.read_text(encoding="utf-8")
+            + "def public pres_receipt_status(world : Runtime2DWorldCtx; id : uint64) : int { return 0 }\n"
+            + "def public pres_receipt_handle(world : Runtime2DWorldCtx; id : uint64) : uint64 { return 0ul }\n",
+            encoding="utf-8",
+        )
+        res_rcpt_miss = audit_repository(rcpt_dir)
+        expect(
+            any(f["category"] == "OPTIONAL_AMBIGUITY" and "pres_receipt_status" in f["symbol"] for f in res_rcpt_miss["findings"]),
+            f"failed to pinpoint missing pres_receipt_exists (O01): {res_rcpt_miss['findings']}",
+        )
+        expect(
+            any(f["category"] == "WIDTH_TRUNCATION" and f["symbol"] == "pres_receipt_handle" for f in res_rcpt_miss["findings"]),
+            f"failed to pinpoint missing pres_receipt_handle_kind/generation (W05): {res_rcpt_miss['findings']}",
+        )
+        # Positive companion check: adding pres_receipt_exists + pres_receipt_handle_kind/generation in both bridges clears O01 & W05
+        p_rcpt_bridge.write_text(
+            p_rcpt_bridge.read_text(encoding="utf-8").replace(
+                "void Reg() {",
+                "bool PresReceiptExistsFn(const ScriptWorldBridgeCtx& ctx, uint64_t id) { return id != 0u; }\n"
+                "uint32_t PresReceiptHandleKindFn(const ScriptWorldBridgeCtx& ctx, uint64_t id) { return 0u; }\n"
+                "uint32_t PresReceiptHandleGenerationFn(const ScriptWorldBridgeCtx& ctx, uint64_t id) { return 0u; }\n"
+                "void Reg() {\n"
+                '  das::addExtern<DAS_BIND_FUN(PresReceiptExistsFn)>(*this, lib, "pres_receipt_exists", rd, "PresReceiptExistsFn");\n'
+                '  das::addExtern<DAS_BIND_FUN(PresReceiptHandleKindFn)>(*this, lib, "pres_receipt_handle_kind", rd, "PresReceiptHandleKindFn");\n'
+                '  das::addExtern<DAS_BIND_FUN(PresReceiptHandleGenerationFn)>(*this, lib, "pres_receipt_handle_generation", rd, "PresReceiptHandleGenerationFn");',
+            ),
+            encoding="utf-8",
+        )
+        p_rcpt_nano.write_text(
+            p_rcpt_nano.read_text(encoding="utf-8")
+            + "def public pres_receipt_exists(world : Runtime2DWorldCtx; id : uint64) : bool { return id != 0ul }\n"
+            + "def public pres_receipt_handle_kind(world : Runtime2DWorldCtx; id : uint64) : uint { return 0u }\n"
+            + "def public pres_receipt_handle_generation(world : Runtime2DWorldCtx; id : uint64) : uint { return 0u }\n",
+            encoding="utf-8",
+        )
+        res_rcpt_ok = audit_repository(rcpt_dir)
+        expect(
+            res_rcpt_ok["counts"]["totalFindings"] == 0,
+            f"receipt O01+W05 positive control should have 0 findings, got {res_rcpt_ok['findings']}",
         )
 
         # Negative 4: Error-code drift (ContractError missing BufferTooSmall) + missing SCRIPT_ERR_*
@@ -2049,7 +2222,7 @@ def run_self_test() -> int:
         for msg in sorted(failures):
             print(f"FAIL: {msg}", file=sys.stderr)
         return 1
-    print("PASS audit_script_bindings --self-test (positive=1 negative_layout=4 negative_trunc=3 negative_missing=1 negative_err=2 negative_strict_json=6 negative_path=2)")
+    print("PASS audit_script_bindings --self-test (positive=2 negative_layout=4 negative_trunc=4 negative_missing=2 negative_err=2 negative_strict_json=6 negative_path=2)")
     return 0
 
 

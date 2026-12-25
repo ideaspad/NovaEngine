@@ -375,41 +375,153 @@ class Core27BindingAuditTests(unittest.TestCase):
                 layout_findings = [f for f in rep["findings"] if f["category"] == "LAYOUT_MISMATCH"]
                 self.assertTrue(layout_findings, f"expected LAYOUT_MISMATCH when {label} guard removed")
 
+    def test_dynamic_m01_m04_and_receipt_o01_w05_regression_detection(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="wire07_dyn_m01_w05_") as tmp:
+            base = Path(tmp)
+
+            # 1. Partial single-bridge removal of M01/M02/M03/M04 bindings still emits P1 MISSING_API
+            d_partial = base / "partial_missing"
+            asb._write_clean_synthetic_repo(d_partial)
+            p_api = d_partial / "engine/runtime_2d/script_world_api.hpp"
+            p_api.write_text(
+                p_api.read_text(encoding="utf-8").replace(
+                    "protected:",
+                    "  ScriptTransform2D world;\n"
+                    "  uint32_t BufferedActionCount() const noexcept { return 0u; }\n"
+                    "  uint32_t ActivePresentationReceiptCount() const noexcept { return 0u; }\n"
+                    "  uint32_t ActiveUiToastCount() const noexcept { return 0u; }\n"
+                    "  bool ConfigureCameraShake() noexcept { return false; }\n"
+                    "  uint32_t SpineAnimationEventCount() const noexcept { return 0u; }\n"
+                    "  Result<Optional<ScriptNearestEntityMatch>> FindNearestEntity(Vec2 origin, const ScriptSpatialQueryFilter& filter = {}) const noexcept { return {}; }\n"
+                    "protected:",
+                ),
+                encoding="utf-8",
+            )
+            # Bind in Interpreter ONLY, omit from NanoAOT -> must still emit MISSING_API for every single one
+            p_bridge = d_partial / "engine/runtime_2d/script_bridge_das.cpp"
+            p_bridge.write_text(
+                p_bridge.read_text(encoding="utf-8").replace(
+                    "void Reg() {",
+                    "uint32_t InputBufferedCountFn(const ScriptWorldBridgeCtx& ctx) { return 0u; }\n"
+                    "uint32_t PresActiveReceiptCountFn(const ScriptWorldBridgeCtx& ctx) { return 0u; }\n"
+                    "uint32_t UiActiveToastCountFn(const ScriptWorldBridgeCtx& ctx) { return 0u; }\n"
+                    "bool CameraConfigureShakeFn(ScriptWorldBridgeCtx& ctx) { return true; }\n"
+                    "uint32_t SpineAnimEventCountFn(const ScriptWorldBridgeCtx& ctx) { return 0u; }\n"
+                    "float EntityWorldScaleXFn(const ScriptWorldBridgeCtx& ctx, uint32_t idx) { return 1.0f; }\n"
+                    "float EntityWorldScaleYFn(const ScriptWorldBridgeCtx& ctx, uint32_t idx) { return 1.0f; }\n"
+                    "void Reg() {\n"
+                    '  das::addExtern<DAS_BIND_FUN(InputBufferedCountFn)>(*this, lib, "input_buffered_action_count", rd, "InputBufferedCountFn");\n'
+                    '  das::addExtern<DAS_BIND_FUN(PresActiveReceiptCountFn)>(*this, lib, "pres_active_receipt_count", rd, "PresActiveReceiptCountFn");\n'
+                    '  das::addExtern<DAS_BIND_FUN(UiActiveToastCountFn)>(*this, lib, "ui_active_toast_count", rd, "UiActiveToastCountFn");\n'
+                    '  das::addExtern<DAS_BIND_FUN(CameraConfigureShakeFn)>(*this, lib, "camera_configure_shake", mod, "CameraConfigureShakeFn");\n'
+                    '  das::addExtern<DAS_BIND_FUN(SpineAnimEventCountFn)>(*this, lib, "spine_anim_event_count", rd, "SpineAnimEventCountFn");\n'
+                    '  das::addExtern<DAS_BIND_FUN(EntityWorldScaleXFn)>(*this, lib, "entity_world_scale_x", rd, "EntityWorldScaleXFn");\n'
+                    '  das::addExtern<DAS_BIND_FUN(EntityWorldScaleYFn)>(*this, lib, "entity_world_scale_y", rd, "EntityWorldScaleYFn");',
+                ),
+                encoding="utf-8",
+            )
+            rep_partial = asb.audit_repository(d_partial)
+            miss_rows = [f for f in rep_partial["findings"] if f["category"] == "MISSING_API"]
+            joined_miss = " | ".join(f["symbol"] for f in miss_rows)
+            for sym in (
+                "BufferedActionCount",
+                "ActivePresentationReceiptCount",
+                "ActiveUiToastCount",
+                "ConfigureCameraShake",
+                "SpineAnimationEventCount",
+                "FindNearestEntity(origin, filter)",
+                "ScriptEntitySnapshot::world.scaleX/scaleY",
+            ):
+                self.assertIn(sym, joined_miss, f"expected P1 MISSING_API for {sym}, got {miss_rows}")
+            self.assertTrue(all(f["severity"] == "P1" for f in miss_rows))
+
+            # 2. Removing pres_receipt_exists (O01) or pres_receipt_handle_kind/generation (W05) from ONE bridge triggers finding
+            for drop_side in ("interp", "nano"):
+                d_rcpt = base / f"rcpt_drop_{drop_side}"
+                asb._write_clean_synthetic_repo(d_rcpt)
+                p_b = d_rcpt / "engine/runtime_2d/script_bridge_das.cpp"
+                p_n = d_rcpt / "templates/web/runtime2d_nano_aot_module.das"
+                extra_b_defs = (
+                    "int32_t PresReceiptStatusFn(const ScriptWorldBridgeCtx& ctx, uint64_t id) { if (res.IsErr()) return 0; return 1; }\n"
+                    "uint64_t PresReceiptHandleFn(const ScriptWorldBridgeCtx& ctx, uint64_t id) { return res.resultHandle.slot; }\n"
+                    "bool PresReceiptExistsFn(const ScriptWorldBridgeCtx& ctx, uint64_t id) { return id != 0u; }\n"
+                    "uint32_t PresReceiptHandleKindFn(const ScriptWorldBridgeCtx& ctx, uint64_t id) { return 0u; }\n"
+                    "uint32_t PresReceiptHandleGenerationFn(const ScriptWorldBridgeCtx& ctx, uint64_t id) { return 0u; }\n"
+                )
+                extra_b_reg = (
+                    '  das::addExtern<DAS_BIND_FUN(PresReceiptStatusFn)>(*this, lib, "pres_receipt_status", rd, "PresReceiptStatusFn");\n'
+                    '  das::addExtern<DAS_BIND_FUN(PresReceiptHandleFn)>(*this, lib, "pres_receipt_handle", rd, "PresReceiptHandleFn");\n'
+                )
+                if drop_side != "interp":
+                    extra_b_reg += (
+                        '  das::addExtern<DAS_BIND_FUN(PresReceiptExistsFn)>(*this, lib, "pres_receipt_exists", rd, "PresReceiptExistsFn");\n'
+                        '  das::addExtern<DAS_BIND_FUN(PresReceiptHandleKindFn)>(*this, lib, "pres_receipt_handle_kind", rd, "PresReceiptHandleKindFn");\n'
+                        '  das::addExtern<DAS_BIND_FUN(PresReceiptHandleGenerationFn)>(*this, lib, "pres_receipt_handle_generation", rd, "PresReceiptHandleGenerationFn");\n'
+                    )
+                p_b.write_text(
+                    p_b.read_text(encoding="utf-8").replace("void Reg() {", extra_b_defs + "void Reg() {\n" + extra_b_reg),
+                    encoding="utf-8",
+                )
+                extra_n = (
+                    "def public pres_receipt_status(world : Runtime2DWorldCtx; id : uint64) : int { return 0 }\n"
+                    "def public pres_receipt_handle(world : Runtime2DWorldCtx; id : uint64) : uint64 { return 0ul }\n"
+                )
+                if drop_side != "nano":
+                    extra_n += (
+                        "def public pres_receipt_exists(world : Runtime2DWorldCtx; id : uint64) : bool { return id != 0ul }\n"
+                        "def public pres_receipt_handle_kind(world : Runtime2DWorldCtx; id : uint64) : uint { return 0u }\n"
+                        "def public pres_receipt_handle_generation(world : Runtime2DWorldCtx; id : uint64) : uint { return 0u }\n"
+                    )
+                p_n.write_text(p_n.read_text(encoding="utf-8") + extra_n, encoding="utf-8")
+                rep_r = asb.audit_repository(d_rcpt)
+                self.assertTrue(
+                    any(f["category"] == "OPTIONAL_AMBIGUITY" and "pres_receipt_status" in f["symbol"] for f in rep_r["findings"]),
+                    f"drop_side={drop_side}: expected O01 finding, got {rep_r['findings']}",
+                )
+                self.assertTrue(
+                    any(f["category"] == "WIDTH_TRUNCATION" and f["symbol"] == "pres_receipt_handle" for f in rep_r["findings"]),
+                    f"drop_side={drop_side}: expected W05 finding, got {rep_r['findings']}",
+                )
+
     def test_live_repo_audit_enumerates_full_surface_and_pinpoints_known_defects(self) -> None:
         report = asb.audit_repository(REPO_ROOT)
         c = report["counts"]
-        self.assertEqual(c["iscriptWorldPublicMethods"], 86)
-        # Wave A CORE-05 (42fc2c3) added 7 full 128-bit nearest-entity functions (190 -> 197) with 1:1 parity.
-        self.assertEqual(c["interpAddExternCount"], 197)
-        self.assertEqual(c["nanoDefPublicCount"], 197)
-        self.assertEqual(c["interpConstantCount"], 32)
-        self.assertEqual(c["nanoConstantCount"], 32)
+        self.assertEqual(c["iscriptWorldPublicMethods"], 90)
+        self.assertEqual(c["interpAddExternCount"], 282)
+        self.assertEqual(c["nanoDefPublicCount"], 282)
+        self.assertEqual(c["interpConstantCount"], 61)
+        self.assertEqual(c["nanoConstantCount"], 61)
         self.assertTrue(c["errorEnumsAligned"])
         self.assertEqual(c["errorCodeEnumCount"], 29)
+        self.assertEqual(c["p0Findings"], 0)
+        self.assertEqual(c["p1Findings"], 0)
+        self.assertEqual(c["p2Findings"], 4)
+        self.assertEqual(c["totalFindings"], 4)
+        self.assertEqual(c["coverageBoundOk"], 81)
+        self.assertEqual(c["coverageBoundDefect"], 0)
+        self.assertEqual(c["coverageMissing"], 0)
+        self.assertEqual(c["coverageCppHandleCounterpart"], 6)
+        self.assertEqual(c["coverageHostPlumbing"], 3)
 
         by_cat = {}
         for f in report["findings"]:
             by_cat.setdefault(f["category"], []).append(f)
 
-        # Known width truncations & optional collapse (CORE-05 legacy wrapper downgraded P0 -> P2 once 128-bit APIs exist)
-        width_by_sym = {f["symbol"]: f for f in by_cat.get("WIDTH_TRUNCATION", [])}
-        self.assertTrue(any("HasComboMatch" in s and width_by_sym[s]["severity"] == "P0" for s in width_by_sym))
-        self.assertTrue(any("ConsumeBufferedAction" in s and width_by_sym[s]["severity"] == "P0" for s in width_by_sym))
-        self.assertTrue(any("world_find_nearest_entity" in s and width_by_sym[s]["severity"] == "P2" for s in width_by_sym))
-        self.assertIn("world_fixed_dt", width_by_sym)
-        self.assertTrue(any("PresSpineSetSkin" in s and width_by_sym[s]["severity"] == "P0" for s in width_by_sym))
-
-        opt_by_sym = {f["symbol"]: f for f in by_cat.get("OPTIONAL_AMBIGUITY", [])}
-        self.assertTrue(any("world_find_nearest_entity" in s and opt_by_sym[s]["severity"] == "P2" for s in opt_by_sym))
-
-        # Reflection C++ & export_schema.py layout guards are CLOSED on live repo (0 LAYOUT_MISMATCH findings!)
+        # All P0/P1 categories are CLOSED on live repo (0 findings!)
         self.assertEqual(by_cat.get("LAYOUT_MISMATCH", []), [])
+        self.assertEqual(by_cat.get("MISSING_API", []), [])
+        self.assertEqual(by_cat.get("BRIDGE_PARITY_DRIFT", []), [])
+        self.assertEqual(by_cat.get("GENERATOR_GAP", []), [])
 
-        # Remaining runtime_2d / script bridge findings (owned by r19-core01/06/08/09/28) stay honestly tracked
-        self.assertTrue(by_cat.get("MISSING_API"))
-        self.assertTrue(by_cat.get("ERROR_CODE_GAP"))
-        parity_syms = {f["symbol"] for f in by_cat.get("BRIDGE_PARITY_DRIFT", [])}
-        self.assertTrue(any("entity_custom" in s for s in parity_syms))
+        # Exactly 4 honest legacy backwards-compat P2 notes remain
+        self.assertTrue(all(f["severity"] == "P2" for f in report["findings"]))
+        width_syms = {f["symbol"] for f in by_cat.get("WIDTH_TRUNCATION", [])}
+        self.assertTrue(any("world_find_nearest_entity" in s for s in width_syms))
+        self.assertTrue(any("Runtime2DStepCtx" in s for s in width_syms))
+        opt_syms = {f["symbol"] for f in by_cat.get("OPTIONAL_AMBIGUITY", [])}
+        self.assertTrue(any("world_find_nearest_entity" in s for s in opt_syms))
+        err_syms = {f["symbol"] for f in by_cat.get("ERROR_CODE_GAP", [])}
+        self.assertTrue(any("faultCode" in s for s in err_syms))
 
     def test_zero_pycache_created(self) -> None:
         self.assertTrue(sys.dont_write_bytecode)
