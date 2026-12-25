@@ -1340,11 +1340,11 @@ void RunStage3Rec07CorruptAndTruncatedRecovery(const CookedSet& setA, const Cook
         {
             Array<uint8_t> nrg(alloc);
             D01_CHECK(BuildValidNrg1(nrg, 4u, 4u, 0x10u));
-            D01_CHECK(Nrg1View::Parse(nrg.AsSpan()).IsOk());
+            D01_CHECK(cook::Nrg1View::Parse(nrg.AsSpan()).IsOk());
             D01_CHECK(Nrg1TextureView::Parse(nrg.AsSpan()).IsOk());
 
             auto checkBadNrg = [&](Span<const uint8_t> bad, uint32_t maxDim = 4096u) noexcept {
-                D01_CHECK(Nrg1View::Parse(bad, maxDim).Code() == ErrorCode::IncompatibleContent);
+                D01_CHECK(cook::Nrg1View::Parse(bad, maxDim).Code() == ErrorCode::IncompatibleContent);
                 D01_CHECK(Nrg1TextureView::Parse(bad, maxDim).Code() == ErrorCode::IncompatibleContent);
             };
             checkBadNrg(Span<const uint8_t>(nrg.Data(), 7u));                // truncated header
