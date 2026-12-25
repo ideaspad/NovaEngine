@@ -3081,11 +3081,499 @@ bool RunRuntimeUiComponentsTests(HeapAllocator& heap) noexcept {
     return true;
 }
 
+struct GamepadCrossWireScriptHost final : IScriptHost2D {
+    static constexpr uint64_t kActJump = 101u;
+    static constexpr uint64_t kActDash = 102u;
+    static constexpr uint64_t kActAttack = 103u;
+    static constexpr uint64_t kActMoveStick = 104u;
+
+    uint32_t jumpPresses = 0u;
+    uint32_t dashPresses = 0u;
+    uint32_t attackPresses = 0u;
+    bool jumpHeld = false;
+    bool dashHeld = false;
+    bool attackHeld = false;
+    float stickX = 0.0f;
+    float stickY = 0.0f;
+
+    uint32_t uiConfirmOkCount = 0u;
+    uint32_t uiConfirmCancelCount = 0u;
+    uint32_t uiMenuActionCount = 0u;
+    uint32_t uiLastActionId = 0u;
+
+    Result<void> LoadSource(StringView, StringView) noexcept override { return Result<void>::Success(); }
+    Result<void> TryReload(StringView, StringView) noexcept override { return Result<void>::Success(); }
+    Result<void> Step(const ScriptTickInput&, ScriptTickOutput&) noexcept override { return Result<void>::Success(); }
+    Result<void> ExportState(Span<ScriptFieldKV>, uint32_t& out) const noexcept override {
+        out = 0u;
+        return Result<void>::Success();
+    }
+    Result<void> ImportState(Span<const ScriptFieldKV>) noexcept override { return Result<void>::Success(); }
+    Result<void> Reset() noexcept override { return Result<void>::Success(); }
+    uint32_t CurrentVersion() const noexcept override { return 1u; }
+    uint32_t BindingFailureCount() const noexcept override { return 0u; }
+    uint64_t BoundTypeGuid() const noexcept override { return UINT64_C(0x5232304750554931); }
+    bool SupportsWorldContext() const noexcept override { return true; }
+    Result<void> ResetWorld(IScriptWorldContext&) noexcept override { return Result<void>::Success(); }
+
+    Result<void> StepWorld(IScriptWorldContext& world) noexcept override {
+        if (const auto s = world.ReadAction(kActJump); s.IsOk()) {
+            if (s.Value().justPressed) {
+                ++jumpPresses;
+            }
+            jumpHeld = s.Value().held;
+        }
+        if (const auto s = world.ReadAction(kActDash); s.IsOk()) {
+            if (s.Value().justPressed) {
+                ++dashPresses;
+            }
+            dashHeld = s.Value().held;
+        }
+        if (const auto s = world.ReadAction(kActAttack); s.IsOk()) {
+            if (s.Value().justPressed) {
+                ++attackPresses;
+            }
+            attackHeld = s.Value().held;
+        }
+        if (const auto s = world.ReadAction(kActMoveStick); s.IsOk()) {
+            stickX = s.Value().x;
+            stickY = s.Value().y;
+        }
+        const uint32_t uiCount = world.UiActionEventCount();
+        for (uint32_t i = 0u; i < uiCount; ++i) {
+            const auto ev = world.ReadUiActionEvent(i);
+            if (ev.IsOk()) {
+                uiLastActionId = ev.Value().actionId;
+                if (ev.Value().actionId == 104u) {
+                    ++uiConfirmOkCount;
+                } else if (ev.Value().actionId == 105u) {
+                    ++uiConfirmCancelCount;
+                } else if (ev.Value().actionId >= 200u) {
+                    ++uiMenuActionCount;
+                }
+            }
+        }
+        return Result<void>::Success();
+    }
+};
+
+Result<void> ConfigureGamepadCrossWireHud(ui::UiWindowStack& stack) noexcept {
+    g_observedStack = &stack;
+    Result<void> r = stack.BindModelAction(StringView("game_ui"), StringView("menu_tl"), 201u);
+    if (r.IsOk()) r = stack.BindModelAction(StringView("game_ui"), StringView("menu_tr"), 202u);
+    if (r.IsOk()) r = stack.BindModelAction(StringView("game_ui"), StringView("menu_bl"), 203u);
+    if (r.IsOk()) r = stack.BindModelAction(StringView("game_ui"), StringView("confirm_ok"), 104u);
+    if (r.IsOk()) r = stack.BindModelAction(StringView("game_ui"), StringView("confirm_cancel"), 105u);
+    return r;
+}
+
+bool RunRuntimeGamepadUiCrossWireTests(HeapAllocator& heap) noexcept {
+    using namespace nova::input;
+    constexpr uint32_t kGamepadSouth = 1u;
+    constexpr uint32_t kGamepadEast = 2u;
+    constexpr uint32_t kGamepadWest = 3u;
+    constexpr uint32_t kGamepadDpadUp = 13u;
+    constexpr uint32_t kGamepadDpadDown = 14u;
+    constexpr uint32_t kGamepadDpadLeft = 15u;
+    constexpr uint32_t kGamepadDpadRight = 16u;
+    constexpr uint32_t kGamepadLeftStick = 201u;
+
+    rhi::DeviceDesc desc{};
+    desc.backend = rhi::BackendType::Null;
+    desc.uploadRingBytes = 4u * 1024u * 1024u;
+    auto devRes = rhi::NullDevice::Create(heap.Context(), desc);
+    CHECK(devRes.IsOk());
+    auto& dev = *devRes.Value();
+
+    {
+        GamepadCrossWireScriptHost host{};
+        Runtime2DApp app;
+
+        static constexpr ActionDef actions[] = {
+            {GamepadCrossWireScriptHost::kActJump, ActionValueType::Button, AggregateMode::MaxMagnitude, 0u, 1u},
+            {GamepadCrossWireScriptHost::kActDash, ActionValueType::Button, AggregateMode::MaxMagnitude, 0u, 1u},
+            {GamepadCrossWireScriptHost::kActAttack, ActionValueType::Button, AggregateMode::MaxMagnitude, 0u, 1u},
+            {GamepadCrossWireScriptHost::kActMoveStick, ActionValueType::Axis2D, AggregateMode::SumClamp, 0u, 1u},
+        };
+        static constexpr InputBinding bindings[] = {
+            {1001u, GamepadCrossWireScriptHost::kActJump, DeviceKind::Gamepad, kGamepadSouth, 0u, 0u, 0u, kNoSlot,
+             Calibration{}, kModNone},
+            {1002u, GamepadCrossWireScriptHost::kActDash, DeviceKind::Gamepad, kGamepadEast, 0u, 0u, 0u, kNoSlot,
+             Calibration{}, kModNone},
+            {1003u, GamepadCrossWireScriptHost::kActAttack, DeviceKind::Gamepad, kGamepadWest, 0u, 0u, 0u, kNoSlot,
+             Calibration{}, kModNone},
+            {1004u, GamepadCrossWireScriptHost::kActMoveStick, DeviceKind::Gamepad, kGamepadLeftStick, 0u, 0u, 0u,
+             kNoSlot, Calibration{}, kModNone},
+        };
+
+        ProjectConfig cfg{};
+        cfg.allocator = heap.Context();
+        cfg.device = &dev;
+        cfg.scriptHost = &host;
+        cfg.gameId = StringView("r20_gp_ui_wire");
+        cfg.buildId = StringView("r20-cross-wire-gamepad");
+        cfg.sessionId = 9201u;
+        cfg.initialSceneName = StringView("stage_01");
+        cfg.initialLocale = StringView("en-US");
+        cfg.width = 640u;
+        cfg.height = 384u;
+        cfg.enableUi = true;
+        cfg.headless = false;
+        cfg.workerThreadCount = 0u;
+        cfg.simulationMode = SimulationMode::ScriptDriven;
+        cfg.simulationModeExplicit = true;
+        cfg.driverPolicy = DriverSelectionPolicy::ExplicitRequired;
+        cfg.inputMappingPolicy = RuntimeInputMappingPolicy::ExplicitRequired;
+        cfg.customActions = Span<const ActionDef>(actions, 4u);
+        cfg.customBindings = Span<const InputBinding>(bindings, 4u);
+        cfg.rcssOverrideUtf8 = StringView(kThemedHudRcss);
+        // No initial HUD window pushed yet (depth == 0) so we can verify both empty-stack gameplay
+        // and multi-layer UI navigation/modal/auto-close paths in one deterministic session.
+        cfg.configureHud = &ConfigureGamepadCrossWireHud;
+
+        g_observedStack = nullptr;
+        OK(app.Initialize(cfg));
+        CHECK(g_observedStack != nullptr);
+        CHECK(app.UiWindowStackDepth() == 0u);
+
+        uint64_t hostUs = 1000u;
+        auto nextUs = [&]() noexcept -> uint64_t {
+            hostUs += 500u;
+            return hostUs;
+        };
+
+        // --------------------------------------------------------------------
+        // A. Fail-closed checks & empty-stack gameplay baseline via REAL FeedGamepadButton
+        // --------------------------------------------------------------------
+        CHECK(app.FeedGamepadButton(DeviceId{}, kGamepadSouth, true, nextUs()).Code() == ErrorCode::InvalidHandle);
+        const auto padRes = app.ConnectGamepadInput(nextUs());
+        CHECK(padRes.IsOk());
+        const DeviceId pad = padRes.Value();
+        CHECK(app.FeedGamepadButton(pad, 0u, true, nextUs()).Code() == ErrorCode::InvalidArgument);
+
+        OK(app.FeedGamepadButton(pad, kGamepadSouth, true, nextUs()));
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        CHECK(host.jumpPresses == 1u && host.jumpHeld);
+        CHECK(g_observedStack->GetInputModalityState().activeModality == ui::UiInputModality::Gamepad);
+        OK(app.FeedGamepadButton(pad, kGamepadSouth, false, nextUs()));
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        CHECK(!host.jumpHeld);
+
+        // --------------------------------------------------------------------
+        // B. Interactive overlay + KBM pointer capture canceled by FeedGamepadStick modality sync
+        // --------------------------------------------------------------------
+        static constexpr const char* kGamepadMenuRml =
+            "<rml><head><link type=\"text/rcss\" href=\"default_hud.rcss\"/></head>"
+            "<body><div style=\"position:absolute;left:40px;top:40px;width:440px;height:220px;\" data-model=\"game_ui\">"
+            "<button id=\"gp_tl\" style=\"position:absolute;left:16px;top:16px;width:120px;height:44px;margin-top:0px;\" "
+            "data-event-click=\"menu_tl(201)\">TopLeft</button>"
+            "<button id=\"gp_tr\" style=\"position:absolute;left:160px;top:16px;width:120px;height:44px;margin-top:0px;\" "
+            "data-event-click=\"menu_tr(202)\">TopRight</button>"
+            "<button id=\"gp_bl\" style=\"position:absolute;left:16px;top:96px;width:120px;height:44px;margin-top:0px;\" "
+            "data-event-click=\"menu_bl(203)\">BotLeft</button>"
+            "<button id=\"gp_dis\" style=\"position:absolute;left:160px;top:96px;width:120px;height:44px;margin-top:0px;\" "
+            "disabled=\"disabled\" data-event-click=\"confirm_cancel(105)\">Disabled</button>"
+            "<button id=\"gp_passive\" style=\"position:absolute;left:304px;top:16px;width:110px;height:44px;margin-top:0px;"
+            "pointer-events:none;focus:none;\" data-event-click=\"confirm_cancel(105)\">Passive</button>"
+            "</div></body></rml>";
+
+        UiWindowRequest menuReq{};
+        menuReq.windowId = StringView("gp_menu");
+        menuReq.mode = UiLayerMode::Overlay;
+        menuReq.rmlContent = StringView(kGamepadMenuRml);
+        menuReq.defaultFocusElementId = StringView("gp_tl");
+        menuReq.handleBackAction = true;
+        OK(app.PushUiWindow(menuReq));
+        CHECK(app.UiWindowStackDepth() == 1u && app.TopUiWindowId() == StringView("gp_menu"));
+        CHECK(g_observedStack->GetFocusedElementId() == StringView("gp_tl"));
+
+        // Press mouse button on #gp_tl -> active UI pointer capture in KeyboardMouse modality.
+        const auto tlRectRes = g_observedStack->GetWindowElementRect(StringView("gp_menu"), StringView("gp_tl"));
+        CHECK(tlRectRes.IsOk() && tlRectRes.Value().width > 0 && tlRectRes.Value().height > 0);
+        const float tlX = static_cast<float>(tlRectRes.Value().x + tlRectRes.Value().width / 2);
+        const float tlY = static_cast<float>(tlRectRes.Value().y + tlRectRes.Value().height / 2);
+        OK(app.FeedPointerButton(ControlCode(PhysicalKey::MouseLeft), true, tlX, tlY, 1u, nextUs()));
+        CHECK(g_observedStack->IsPointerCaptureActive());
+        CHECK(g_observedStack->GetInputModalityState().activeModality == ui::UiInputModality::KeyboardMouse);
+
+        // Move gamepad stick -> UiWindowStack::SetInputModality(Gamepad) cancels active pointer capture!
+        OK(app.FeedGamepadStick(pad, kGamepadLeftStick, 0.85f, 0.0f, nextUs()));
+        CHECK(g_observedStack->GetInputModalityState().activeModality == ui::UiInputModality::Gamepad);
+        CHECK(g_observedStack->GetInputModalityState().pointerHoverSuppressed);
+        CHECK(!g_observedStack->IsPointerCaptureActive());
+        // Old mouse release must not trigger a click!
+        const uint32_t menuActionsBeforeRelease = host.uiMenuActionCount;
+        OK(app.FeedPointerButton(ControlCode(PhysicalKey::MouseLeft), false, tlX, tlY, 1u, nextUs()));
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        CHECK(host.uiMenuActionCount == menuActionsBeforeRelease);
+        CHECK(g_observedStack->GetInputModalityState().activeModality == ui::UiInputModality::KeyboardMouse);
+        OK(app.FeedGamepadStick(pad, kGamepadLeftStick, 0.0f, 0.0f, nextUs()));
+
+        // --------------------------------------------------------------------
+        // C. DPad navigation via REAL FeedGamepadButton (skips disabled & passive controls)
+        // --------------------------------------------------------------------
+        OK(g_observedStack->FocusWindowElement(StringView("gp_menu"), StringView("gp_tl")));
+        CHECK(g_observedStack->GetFocusedElementId() == StringView("gp_tl"));
+
+        OK(app.FeedGamepadButton(pad, kGamepadDpadRight, true, nextUs()));
+        CHECK(g_observedStack->GetInputModalityState().activeModality == ui::UiInputModality::Gamepad);
+        CHECK(g_observedStack->GetFocusedElementId() == StringView("gp_tr"));
+        OK(app.FeedGamepadButton(pad, kGamepadDpadRight, false, nextUs()));
+
+        // Down from gp_tr must skip disabled gp_dis and land on gp_bl (or remain valid focusable).
+        OK(app.FeedGamepadButton(pad, kGamepadDpadDown, true, nextUs()));
+        CHECK(g_observedStack->GetFocusedElementId() != StringView("gp_dis"));
+        CHECK(g_observedStack->GetFocusedElementId() != StringView("gp_passive"));
+        OK(app.FeedGamepadButton(pad, kGamepadDpadDown, false, nextUs()));
+
+        // Explicitly focus gp_tl, move Down -> gp_bl, then Up -> gp_tl, then Left/Right check.
+        OK(g_observedStack->FocusWindowElement(StringView("gp_menu"), StringView("gp_tl")));
+        OK(app.FeedGamepadButton(pad, kGamepadDpadDown, true, nextUs()));
+        CHECK(g_observedStack->GetFocusedElementId() == StringView("gp_bl"));
+        OK(app.FeedGamepadButton(pad, kGamepadDpadDown, false, nextUs()));
+
+        OK(app.FeedGamepadButton(pad, kGamepadDpadUp, true, nextUs()));
+        CHECK(g_observedStack->GetFocusedElementId() == StringView("gp_tl"));
+        OK(app.FeedGamepadButton(pad, kGamepadDpadUp, false, nextUs()));
+
+        OK(app.FeedGamepadButton(pad, kGamepadDpadRight, true, nextUs()));
+        CHECK(g_observedStack->GetFocusedElementId() == StringView("gp_tr"));
+        OK(app.FeedGamepadButton(pad, kGamepadDpadRight, false, nextUs()));
+
+        OK(app.FeedGamepadButton(pad, kGamepadDpadLeft, true, nextUs()));
+        CHECK(g_observedStack->GetFocusedElementId() == StringView("gp_tl"));
+        OK(app.FeedGamepadButton(pad, kGamepadDpadLeft, false, nextUs()));
+
+        // Move focus to gp_tr so we can verify exact focus restore after modal ConfirmDialog closes!
+        OK(app.FeedGamepadButton(pad, kGamepadDpadRight, true, nextUs()));
+        OK(app.FeedGamepadButton(pad, kGamepadDpadRight, false, nextUs()));
+        CHECK(g_observedStack->GetFocusedElementId() == StringView("gp_tr"));
+
+        // --------------------------------------------------------------------
+        // D. Modal ConfirmDialog: gameplay anti-sticky release + non-bleed +
+        //    unarmed Confirm blocked -> armed Confirm auto-close + focus restore + held Confirm non-leak
+        // --------------------------------------------------------------------
+        // Hold non-nav gameplay Attack (West) BEFORE modal opens so we verify anti-sticky release while modal is open.
+        OK(app.FeedGamepadButton(pad, kGamepadWest, true, nextUs()));
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        CHECK(host.attackPresses == 1u && host.attackHeld);
+
+        static constexpr const char* kGamepadConfirmRml =
+            "<rml><head><link type=\"text/rcss\" href=\"default_hud.rcss\"/></head>"
+            "<body><div style=\"position:absolute;left:140px;top:90px;width:320px;height:160px;\" data-model=\"game_ui\">"
+            "<button id=\"btn_confirm\" style=\"position:absolute;left:20px;top:40px;width:120px;height:40px;margin-top:0px;\" "
+            "data-event-click=\"confirm_ok(104)\">Confirm</button>"
+            "<button id=\"btn_cancel\" style=\"position:absolute;left:160px;top:40px;width:120px;height:40px;margin-top:0px;\" "
+            "data-event-click=\"confirm_cancel(105)\">Cancel</button>"
+            "</div></body></rml>";
+
+        ui::UiConfirmDialogDesc confirmDesc{};
+        confirmDesc.windowDesc.windowId = StringView("gp_confirm");
+        confirmDesc.windowDesc.mode = ui::UiWindowMode::Modal;
+        confirmDesc.windowDesc.rmlContent = StringView(kGamepadConfirmRml);
+        confirmDesc.windowDesc.isInlineRml = true;
+        confirmDesc.windowDesc.defaultFocusElementId = StringView("btn_confirm");
+        confirmDesc.windowDesc.handleBackAction = true;
+        confirmDesc.confirmElementId = StringView("btn_confirm");
+        confirmDesc.cancelElementId = StringView("btn_cancel");
+        confirmDesc.requestTag = 7701u;
+        confirmDesc.confirmArmDelaySeconds = 0.25f;
+        confirmDesc.allowCancelBeforeArmed = true;
+        confirmDesc.allowBackToCancel = true;
+        confirmDesc.autoCloseOnDecision = true;
+        CHECK(PushRuntimeUiConfirmDialog(app, confirmDesc).IsOk());
+        CHECK(app.HasActiveModalUiWindow());
+        CHECK(app.UiWindowStackDepth() == 2u && app.TopUiWindowId() == StringView("gp_confirm"));
+        CHECK(g_observedStack->GetFocusedElementId() == StringView("btn_confirm"));
+        CHECK(!IsRuntimeUiConfirmDialogArmed(app, StringView("gp_confirm")));
+
+        // Release previously-held Attack (West) while modal is open -> anti-sticky release clears gameplay hold!
+        OK(app.FeedGamepadButton(pad, kGamepadWest, false, nextUs()));
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        CHECK(!host.attackHeld);
+
+        // Press non-nav Attack (West) while modal is open -> MUST NOT bleed into gameplay!
+        const uint32_t attackBeforeModal = host.attackPresses;
+        OK(app.FeedGamepadButton(pad, kGamepadWest, true, nextUs()));
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        CHECK(host.attackPresses == attackBeforeModal && !host.attackHeld);
+        OK(app.FeedGamepadButton(pad, kGamepadWest, false, nextUs()));
+
+        // Unarmed South (Confirm) press -> blocked by ConfirmGuard, 0 actions, 0 gameplay jump bleed!
+        const uint32_t jumpBeforeModal = host.jumpPresses;
+        const uint32_t confirmOkBefore = host.uiConfirmOkCount;
+        OK(app.FeedGamepadButton(pad, kGamepadSouth, true, nextUs()));
+        CHECK(app.TopUiWindowId() == StringView("gp_confirm") && app.HasActiveModalUiWindow());
+        {
+            const auto guardRes = QueryRuntimeUiConfirmDialogResult(app, StringView("gp_confirm"));
+            CHECK(guardRes.IsOk());
+            CHECK(guardRes.Value().outcome == ui::UiConfirmOutcome::Pending);
+            CHECK(guardRes.Value().guardBlockedPrematureConfirm);
+            CHECK(guardRes.Value().blockedConfirmAttempts == 1u);
+        }
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        CHECK(host.jumpPresses == jumpBeforeModal && !host.jumpHeld);
+        CHECK(host.uiConfirmOkCount == confirmOkBefore);
+        OK(app.FeedGamepadButton(pad, kGamepadSouth, false, nextUs()));
+
+        // Advance time >= 0.25s so ConfirmDialog becomes armed.
+        for (int i = 0; i < 6; ++i) {
+            OK(app.AdvanceFrame(0.05));
+            dev.CompleteAllSubmissions();
+        }
+        CHECK(IsRuntimeUiConfirmDialogArmed(app, StringView("gp_confirm")));
+
+        // Armed South (Confirm) press -> single confirm + auto-close + focus restore to gp_menu/#gp_tr + 0 gameplay bleed!
+        const uint32_t menuActionsBeforeConfirm = host.uiMenuActionCount;
+        OK(app.FeedGamepadButton(pad, kGamepadSouth, true, nextUs()));
+        CHECK(!app.HasActiveModalUiWindow());
+        CHECK(app.UiWindowStackDepth() == 1u && app.TopUiWindowId() == StringView("gp_menu"));
+        CHECK(g_observedStack->GetFocusedWindowId() == StringView("gp_menu"));
+        CHECK(g_observedStack->GetFocusedElementId() == StringView("gp_tr"));
+        {
+            const ui::UiConfirmDialogResult lastRes = QueryLastRuntimeUiConfirmDialogResult(app);
+            CHECK(lastRes.requestTag == 7701u && lastRes.outcome == ui::UiConfirmOutcome::Confirmed);
+        }
+
+        // Duplicate held South (Confirm) press BEFORE release -> MUST NOT leak to gp_menu/#gp_tr OR gameplay!
+        OK(app.FeedGamepadButton(pad, kGamepadSouth, true, nextUs()));
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        CHECK(host.uiConfirmOkCount == confirmOkBefore + 1u);
+        CHECK(host.uiMenuActionCount == menuActionsBeforeConfirm);
+        CHECK(host.jumpPresses == jumpBeforeModal && !host.jumpHeld);
+
+        // Release South (Confirm).
+        OK(app.FeedGamepadButton(pad, kGamepadSouth, false, nextUs()));
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        CHECK(host.jumpPresses == jumpBeforeModal && !host.jumpHeld);
+
+        // --------------------------------------------------------------------
+        // E. Cancel (East) closes SINGLE window + held Cancel non-leak + 0 gameplay dash bleed
+        // --------------------------------------------------------------------
+        UiWindowRequest subReq{};
+        subReq.windowId = StringView("gp_sub");
+        subReq.mode = UiLayerMode::Overlay;
+        subReq.rmlContent = StringView(kGamepadMenuRml);
+        subReq.defaultFocusElementId = StringView("gp_bl");
+        subReq.handleBackAction = true;
+        OK(app.PushUiWindow(subReq));
+        CHECK(app.UiWindowStackDepth() == 2u && app.TopUiWindowId() == StringView("gp_sub"));
+
+        const uint32_t dashBeforeCancel = host.dashPresses;
+        OK(app.FeedGamepadButton(pad, kGamepadEast, true, nextUs()));
+        // Must close ONLY gp_sub, leaving gp_menu alive with focus restored to gp_tr!
+        CHECK(app.UiWindowStackDepth() == 1u && app.TopUiWindowId() == StringView("gp_menu"));
+        CHECK(g_observedStack->GetFocusedWindowId() == StringView("gp_menu"));
+        CHECK(g_observedStack->GetFocusedElementId() == StringView("gp_tr"));
+
+        // Duplicate held East (Cancel) BEFORE release -> MUST NOT close gp_menu OR bleed dash!
+        OK(app.FeedGamepadButton(pad, kGamepadEast, true, nextUs()));
+        CHECK(app.UiWindowStackDepth() == 1u && app.TopUiWindowId() == StringView("gp_menu"));
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        CHECK(host.dashPresses == dashBeforeCancel && !host.dashHeld);
+
+        // Release East, then tap East once more -> closes gp_menu (stack depth -> 0).
+        OK(app.FeedGamepadButton(pad, kGamepadEast, false, nextUs()));
+        OK(app.FeedGamepadButton(pad, kGamepadEast, true, nextUs()));
+        CHECK(app.UiWindowStackDepth() == 0u);
+        OK(app.FeedGamepadButton(pad, kGamepadEast, false, nextUs()));
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        CHECK(host.dashPresses == dashBeforeCancel && !host.dashHeld);
+
+        // --------------------------------------------------------------------
+        // F. Empty-stack auto-close held-Confirm non-leak, DisconnectGamepadInput & OnFocusLost reset
+        // --------------------------------------------------------------------
+        // 1. Single modal ConfirmDialog (depth 1 -> 0 on auto-close): held duplicate South MUST NOT bleed to gameplay!
+        ui::UiConfirmDialogDesc zeroUnderDesc = confirmDesc;
+        zeroUnderDesc.windowDesc.windowId = StringView("gp_confirm_solo");
+        zeroUnderDesc.requestTag = 7702u;
+        zeroUnderDesc.confirmArmDelaySeconds = 0.0f;
+        CHECK(PushRuntimeUiConfirmDialog(app, zeroUnderDesc).IsOk());
+        CHECK(app.UiWindowStackDepth() == 1u && app.HasActiveModalUiWindow());
+
+        const uint32_t jumpBeforeSolo = host.jumpPresses;
+        OK(app.FeedGamepadButton(pad, kGamepadSouth, true, nextUs()));
+        CHECK(app.UiWindowStackDepth() == 0u && !app.HasActiveModalUiWindow());
+        // Held duplicate South while stack is now EMPTY must STILL be suppressed until release!
+        OK(app.FeedGamepadButton(pad, kGamepadSouth, true, nextUs()));
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        CHECK(host.jumpPresses == jumpBeforeSolo && !host.jumpHeld);
+        // After release, a fresh South press reaches gameplay cleanly!
+        OK(app.FeedGamepadButton(pad, kGamepadSouth, false, nextUs()));
+        OK(app.FeedGamepadButton(pad, kGamepadSouth, true, nextUs()));
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        CHECK(host.jumpPresses == jumpBeforeSolo + 1u && host.jumpHeld);
+        OK(app.FeedGamepadButton(pad, kGamepadSouth, false, nextUs()));
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        CHECK(!host.jumpHeld);
+
+        // 2. DisconnectGamepadInput while UI Confirm is held -> cleanly releases UI Confirm without stuck input!
+        OK(app.PushUiWindow(menuReq));
+        CHECK(app.UiWindowStackDepth() == 1u && g_observedStack->GetFocusedElementId() == StringView("gp_tl"));
+        const uint32_t menuBeforeDisc = host.uiMenuActionCount;
+        OK(app.FeedGamepadButton(pad, kGamepadSouth, true, nextUs()));
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        CHECK(host.uiMenuActionCount == menuBeforeDisc + 1u);
+        // Disconnect WITHOUT sending South release!
+        OK(app.DisconnectGamepadInput(pad, nextUs()));
+        // Reconnect new gamepad and immediately press South -> must NOT be stuck!
+        const auto pad2Res = app.ConnectGamepadInput(nextUs());
+        CHECK(pad2Res.IsOk());
+        const DeviceId pad2 = pad2Res.Value();
+        OK(app.FeedGamepadButton(pad2, kGamepadSouth, true, nextUs()));
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        CHECK(host.uiMenuActionCount == menuBeforeDisc + 2u);
+        CHECK(g_observedStack->GetFocusedElementId() == StringView("gp_tl"));
+
+        // 3. Host-blocked transition (OnFocusLost) while UI Confirm is STILL held -> cleanly releases UI Confirm!
+        OK(app.OnFocusLost(nextUs()));
+        CHECK(app.IsHostBlocked());
+        // Presses while host-blocked are ignored cleanly.
+        OK(app.FeedGamepadButton(pad2, kGamepadSouth, true, nextUs()));
+        OK(app.OnFocusGained(nextUs()));
+        CHECK(!app.IsHostBlocked());
+        // First South press after resume (without prior release) fires cleanly once!
+        OK(app.FeedGamepadButton(pad2, kGamepadSouth, true, nextUs()));
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        CHECK(host.uiMenuActionCount == menuBeforeDisc + 3u);
+        OK(app.FeedGamepadButton(pad2, kGamepadSouth, false, nextUs()));
+        OK(app.DisconnectGamepadInput(pad2, nextUs()));
+
+        OK(app.RenderFrame());
+        dev.CompleteAllSubmissions();
+        app.Shutdown();
+        CHECK(dev.WaitIdle().IsOk() && dev.Stats().liveResources == 0u);
+    }
+
+    devRes.Value().Reset();
+    return true;
+}
+
 } // namespace
 
 int main() {
     HeapAllocator heap;
     if (!RunRuntimeUiComponentsTests(heap)) {
+        return 1;
+    }
+    if (!RunRuntimeGamepadUiCrossWireTests(heap)) {
         return 1;
     }
     if (heap.ActiveCount() != 0u || heap.ActiveBytes() != 0u || heap.InvalidDeallocationCount() != 0u) {
@@ -3095,6 +3583,6 @@ int main() {
                 static_cast<unsigned long long>(heap.InvalidDeallocationCount()));
         return 2;
     }
-    puts("PASS runtime_ui_components (themes, rollback, toasts, tabs, confirm, vlist, restart, 0 leaks)");
+    puts("PASS runtime_ui_components (themes, rollback, toasts, tabs, confirm, vlist, gamepad_ui_wire, restart, 0 leaks)");
     return 0;
 }

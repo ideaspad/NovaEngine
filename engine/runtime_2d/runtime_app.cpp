@@ -329,6 +329,20 @@ struct Wave12AuxState {
     pal::DisplayMetricsTransaction displayMetrics{};
     uint64_t lastCommittedSurfaceVersion = 0u;
 
+    // Per-padSlot UI-consumed gamepad button tracking (zero-STL, bounded to kMaxRuntimeGamepadSlots).
+    // Bits 0..63 track codes 0..63 (covering canonical gamepad buttons 1..17); navMask tracks
+    // encoded UiGamepadNavAction codes (0x1000..0x1007). Held Confirm/Cancel masks ensure
+    // DisconnectGamepadInput and host-blocked transitions cleanly release held UI gamepad state.
+    uint64_t uiConsumedGamepadButtons[kMaxRuntimeGamepadSlots]{};
+    uint8_t uiConsumedGamepadNavMask[kMaxRuntimeGamepadSlots]{};
+    uint8_t uiHeldGamepadConfirmSlotMask = 0u;
+    uint8_t uiHeldGamepadCancelSlotMask = 0u;
+    // UiWindowStack::ProcessGamepadNavigation returns early when stack depth is 0 without forwarding
+    // Confirm/Cancel release to UiSystem (whose activeDocument is null while empty). Remember a pending
+    // UiSystem release so the next active window never inherits a stale held flag inside UiSystem.
+    bool uiSystemPendingConfirmRelease = false;
+    bool uiSystemPendingCancelRelease = false;
+
     bool frameTimingActive = false;
     bool simStepActive = false;
     bool renderStageActive = false;
@@ -550,6 +564,281 @@ void SeedWave12InitialDisplayMetrics(Runtime2DAppImpl& impl) noexcept {
     }
     aux->lastCommittedSurfaceVersion = impl.screenAdapter.MetricsRevision();
 }
+
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+// Canonical NovaEngine gamepad button control codes (matching tools/project_builder/nova_builder/action_map.py
+// _GAMEPAD_BUTTONS and engine/runtime_2d/tests/test_input_transaction.cpp).
+inline constexpr uint32_t kGamepadButtonSouth = 1u;
+inline constexpr uint32_t kGamepadButtonEast = 2u;
+inline constexpr uint32_t kGamepadButtonDpadUp = 13u;
+inline constexpr uint32_t kGamepadButtonDpadDown = 14u;
+inline constexpr uint32_t kGamepadButtonDpadLeft = 15u;
+inline constexpr uint32_t kGamepadButtonDpadRight = 16u;
+
+[[nodiscard]] bool TryMapGamepadButtonToUiNavAction(uint32_t code, ui::UiGamepadNavAction& outAction) noexcept {
+    if (ui::UiWindowStack::TryDecodeGamepadNavKeyCode(code, outAction)) {
+        return true;
+    }
+    switch (code) {
+        case kGamepadButtonDpadUp:
+            outAction = ui::UiGamepadNavAction::Up;
+            return true;
+        case kGamepadButtonDpadDown:
+            outAction = ui::UiGamepadNavAction::Down;
+            return true;
+        case kGamepadButtonDpadLeft:
+            outAction = ui::UiGamepadNavAction::Left;
+            return true;
+        case kGamepadButtonDpadRight:
+            outAction = ui::UiGamepadNavAction::Right;
+            return true;
+        case kGamepadButtonSouth:
+            outAction = ui::UiGamepadNavAction::Confirm;
+            return true;
+        case kGamepadButtonEast:
+            outAction = ui::UiGamepadNavAction::Cancel;
+            return true;
+        default:
+            return false;
+    }
+}
+
+void SyncRuntimeUiGamepadModality(Runtime2DAppImpl& impl) noexcept {
+    if (!impl.uiEnabled) {
+        return;
+    }
+    if (impl.uiWindowStack.IsInitialized()) {
+        (void)impl.uiWindowStack.SetInputModality(ui::UiInputModality::Gamepad);
+    } else if (impl.uiCtx.IsValid()) {
+        (void)impl.uiSystem.SetInputModality(impl.uiCtx, ui::UiInputModality::Gamepad);
+    }
+}
+
+[[nodiscard]] bool IsUiGamepadButtonConsumed(const Runtime2DAppImpl& impl, uint32_t padSlot, uint32_t code) noexcept {
+    const Wave12AuxState* aux = LookupWave12AuxState(&impl);
+    if (aux == nullptr || padSlot >= kMaxRuntimeGamepadSlots) {
+        return false;
+    }
+    ui::UiGamepadNavAction encoded = ui::UiGamepadNavAction::Up;
+    if (ui::UiWindowStack::TryDecodeGamepadNavKeyCode(code, encoded)) {
+        return (aux->uiConsumedGamepadNavMask[padSlot] & static_cast<uint8_t>(1u << static_cast<uint8_t>(encoded))) !=
+               0u;
+    }
+    if (code < 64u) {
+        return (aux->uiConsumedGamepadButtons[padSlot] & (UINT64_C(1) << code)) != 0u;
+    }
+    return false;
+}
+
+void MarkUiGamepadButtonConsumed(Runtime2DAppImpl& impl, uint32_t padSlot, uint32_t code) noexcept {
+    Wave12AuxState* aux = LookupWave12AuxState(&impl);
+    if (aux == nullptr || padSlot >= kMaxRuntimeGamepadSlots) {
+        return;
+    }
+    ui::UiGamepadNavAction encoded = ui::UiGamepadNavAction::Up;
+    if (ui::UiWindowStack::TryDecodeGamepadNavKeyCode(code, encoded)) {
+        aux->uiConsumedGamepadNavMask[padSlot] |= static_cast<uint8_t>(1u << static_cast<uint8_t>(encoded));
+        return;
+    }
+    if (code < 64u) {
+        aux->uiConsumedGamepadButtons[padSlot] |= (UINT64_C(1) << code);
+    }
+}
+
+void ClearUiGamepadButtonConsumed(Runtime2DAppImpl& impl, uint32_t padSlot, uint32_t code) noexcept {
+    Wave12AuxState* aux = LookupWave12AuxState(&impl);
+    if (aux == nullptr || padSlot >= kMaxRuntimeGamepadSlots) {
+        return;
+    }
+    ui::UiGamepadNavAction encoded = ui::UiGamepadNavAction::Up;
+    if (ui::UiWindowStack::TryDecodeGamepadNavKeyCode(code, encoded)) {
+        aux->uiConsumedGamepadNavMask[padSlot] &=
+            static_cast<uint8_t>(~(1u << static_cast<uint8_t>(encoded)));
+        return;
+    }
+    if (code < 64u) {
+        aux->uiConsumedGamepadButtons[padSlot] &= ~(UINT64_C(1) << code);
+    }
+}
+
+[[nodiscard]] bool HasUiGamepadHeldActionForSlot(const Runtime2DAppImpl& impl, uint32_t padSlot,
+                                                 ui::UiGamepadNavAction action) noexcept {
+    const Wave12AuxState* aux = LookupWave12AuxState(&impl);
+    if (aux == nullptr || padSlot >= kMaxRuntimeGamepadSlots) {
+        return false;
+    }
+    const uint8_t bit = static_cast<uint8_t>(1u << padSlot);
+    if (action == ui::UiGamepadNavAction::Confirm) {
+        return (aux->uiHeldGamepadConfirmSlotMask & bit) != 0u;
+    }
+    if (action == ui::UiGamepadNavAction::Cancel) {
+        return (aux->uiHeldGamepadCancelSlotMask & bit) != 0u;
+    }
+    return false;
+}
+
+[[nodiscard]] bool HasAnyUiGamepadHeldAction(const Runtime2DAppImpl& impl, ui::UiGamepadNavAction action) noexcept {
+    const Wave12AuxState* aux = LookupWave12AuxState(&impl);
+    if (aux == nullptr) {
+        return false;
+    }
+    if (action == ui::UiGamepadNavAction::Confirm) {
+        return aux->uiHeldGamepadConfirmSlotMask != 0u;
+    }
+    if (action == ui::UiGamepadNavAction::Cancel) {
+        return aux->uiHeldGamepadCancelSlotMask != 0u;
+    }
+    return false;
+}
+
+void MarkUiGamepadHeldActionForSlot(Runtime2DAppImpl& impl, uint32_t padSlot,
+                                    ui::UiGamepadNavAction action) noexcept {
+    Wave12AuxState* aux = LookupWave12AuxState(&impl);
+    if (aux == nullptr || padSlot >= kMaxRuntimeGamepadSlots) {
+        return;
+    }
+    const uint8_t bit = static_cast<uint8_t>(1u << padSlot);
+    if (action == ui::UiGamepadNavAction::Confirm) {
+        aux->uiHeldGamepadConfirmSlotMask |= bit;
+    } else if (action == ui::UiGamepadNavAction::Cancel) {
+        aux->uiHeldGamepadCancelSlotMask |= bit;
+    }
+}
+
+void ClearUiGamepadHeldActionForSlot(Runtime2DAppImpl& impl, uint32_t padSlot,
+                                     ui::UiGamepadNavAction action) noexcept {
+    Wave12AuxState* aux = LookupWave12AuxState(&impl);
+    if (aux == nullptr || padSlot >= kMaxRuntimeGamepadSlots) {
+        return;
+    }
+    const uint8_t bit = static_cast<uint8_t>(1u << padSlot);
+    if (action == ui::UiGamepadNavAction::Confirm) {
+        aux->uiHeldGamepadConfirmSlotMask &= static_cast<uint8_t>(~bit);
+    } else if (action == ui::UiGamepadNavAction::Cancel) {
+        aux->uiHeldGamepadCancelSlotMask &= static_cast<uint8_t>(~bit);
+    }
+}
+
+void MarkUiSystemPendingGamepadRelease(Runtime2DAppImpl& impl, ui::UiGamepadNavAction action) noexcept {
+    Wave12AuxState* aux = LookupWave12AuxState(&impl);
+    if (aux == nullptr) {
+        return;
+    }
+    if (action == ui::UiGamepadNavAction::Confirm) {
+        aux->uiSystemPendingConfirmRelease = true;
+    } else if (action == ui::UiGamepadNavAction::Cancel) {
+        aux->uiSystemPendingCancelRelease = true;
+    }
+}
+
+void FlushUiSystemPendingGamepadRelease(Runtime2DAppImpl& impl, ui::UiGamepadNavAction action) noexcept {
+    Wave12AuxState* aux = LookupWave12AuxState(&impl);
+    if (aux == nullptr || !impl.uiEnabled || !impl.uiCtx.IsValid()) {
+        return;
+    }
+    if (action == ui::UiGamepadNavAction::Confirm && aux->uiSystemPendingConfirmRelease) {
+        aux->uiSystemPendingConfirmRelease = false;
+        if (impl.uiSystem.GetInputModalityState(impl.uiCtx).activeModality == ui::UiInputModality::Gamepad) {
+            (void)impl.uiSystem.ProcessGamepadNavigation(impl.uiCtx, ui::UiGamepadNavAction::Confirm, false, 0u);
+        }
+    } else if (action == ui::UiGamepadNavAction::Cancel && aux->uiSystemPendingCancelRelease) {
+        aux->uiSystemPendingCancelRelease = false;
+        if (impl.uiSystem.GetInputModalityState(impl.uiCtx).activeModality == ui::UiInputModality::Gamepad) {
+            (void)impl.uiSystem.ProcessGamepadNavigation(impl.uiCtx, ui::UiGamepadNavAction::Cancel, false, 0u);
+        }
+    }
+}
+
+void DispatchUiGamepadHeldReleaseIfGamepadModality(Runtime2DAppImpl& impl, ui::UiGamepadNavAction action) noexcept {
+    if (!impl.uiEnabled) {
+        return;
+    }
+    if (impl.uiWindowStack.IsInitialized()) {
+        if (impl.uiWindowStack.GetInputModalityState().activeModality == ui::UiInputModality::Gamepad) {
+            if (impl.uiWindowStack.GetStackDepth() == 0u) {
+                MarkUiSystemPendingGamepadRelease(impl, action);
+            }
+            (void)impl.uiWindowStack.ProcessGamepadNavigation(action, false, ++impl.uiRouteSeq);
+        }
+    } else if (impl.uiCtx.IsValid()) {
+        if (impl.uiSystem.GetInputModalityState(impl.uiCtx).activeModality == ui::UiInputModality::Gamepad) {
+            (void)impl.uiSystem.ProcessGamepadNavigation(impl.uiCtx, action, false, ++impl.uiRouteSeq);
+        }
+    }
+}
+
+void ReleaseUiGamepadButtonStateForSlot(Runtime2DAppImpl& impl, uint32_t padSlot, uint32_t code) noexcept {
+    ClearUiGamepadButtonConsumed(impl, padSlot, code);
+    ui::UiGamepadNavAction navAction = ui::UiGamepadNavAction::Up;
+    if (!TryMapGamepadButtonToUiNavAction(code, navAction)) {
+        return;
+    }
+    if (navAction != ui::UiGamepadNavAction::Confirm && navAction != ui::UiGamepadNavAction::Cancel) {
+        return;
+    }
+    if (HasUiGamepadHeldActionForSlot(impl, padSlot, navAction)) {
+        ClearUiGamepadHeldActionForSlot(impl, padSlot, navAction);
+        if (!HasAnyUiGamepadHeldAction(impl, navAction)) {
+            DispatchUiGamepadHeldReleaseIfGamepadModality(impl, navAction);
+        }
+    }
+}
+
+void ReleaseAllUiGamepadStateForSlot(Runtime2DAppImpl& impl, uint32_t padSlot) noexcept {
+    Wave12AuxState* aux = LookupWave12AuxState(&impl);
+    if (aux == nullptr || padSlot >= kMaxRuntimeGamepadSlots) {
+        return;
+    }
+    aux->uiConsumedGamepadButtons[padSlot] = 0u;
+    aux->uiConsumedGamepadNavMask[padSlot] = 0u;
+    const uint8_t bit = static_cast<uint8_t>(1u << padSlot);
+    const bool hadConfirm = (aux->uiHeldGamepadConfirmSlotMask & bit) != 0u;
+    const bool hadCancel = (aux->uiHeldGamepadCancelSlotMask & bit) != 0u;
+    aux->uiHeldGamepadConfirmSlotMask &= static_cast<uint8_t>(~bit);
+    aux->uiHeldGamepadCancelSlotMask &= static_cast<uint8_t>(~bit);
+    if (hadConfirm && aux->uiHeldGamepadConfirmSlotMask == 0u) {
+        DispatchUiGamepadHeldReleaseIfGamepadModality(impl, ui::UiGamepadNavAction::Confirm);
+    }
+    if (hadCancel && aux->uiHeldGamepadCancelSlotMask == 0u) {
+        DispatchUiGamepadHeldReleaseIfGamepadModality(impl, ui::UiGamepadNavAction::Cancel);
+    }
+}
+
+void ResetAllUiGamepadState(Runtime2DAppImpl& impl, bool dispatchDirectUiSystemRelease) noexcept {
+    Wave12AuxState* aux = LookupWave12AuxState(&impl);
+    if (aux == nullptr) {
+        return;
+    }
+    const bool hadConfirm = aux->uiHeldGamepadConfirmSlotMask != 0u;
+    const bool hadCancel = aux->uiHeldGamepadCancelSlotMask != 0u;
+    for (uint32_t i = 0u; i < kMaxRuntimeGamepadSlots; ++i) {
+        aux->uiConsumedGamepadButtons[i] = 0u;
+        aux->uiConsumedGamepadNavMask[i] = 0u;
+    }
+    aux->uiHeldGamepadConfirmSlotMask = 0u;
+    aux->uiHeldGamepadCancelSlotMask = 0u;
+    if (impl.uiEnabled && impl.uiWindowStack.IsInitialized() && impl.uiWindowStack.GetStackDepth() == 0u) {
+        if (hadConfirm) {
+            aux->uiSystemPendingConfirmRelease = true;
+        }
+        if (hadCancel) {
+            aux->uiSystemPendingCancelRelease = true;
+        }
+    }
+    if (dispatchDirectUiSystemRelease && impl.uiEnabled && !impl.uiWindowStack.IsInitialized() &&
+        impl.uiCtx.IsValid() &&
+        impl.uiSystem.GetInputModalityState(impl.uiCtx).activeModality == ui::UiInputModality::Gamepad) {
+        if (hadConfirm) {
+            (void)impl.uiSystem.ProcessGamepadNavigation(impl.uiCtx, ui::UiGamepadNavAction::Confirm, false,
+                                                         ++impl.uiRouteSeq);
+        }
+        if (hadCancel) {
+            (void)impl.uiSystem.ProcessGamepadNavigation(impl.uiCtx, ui::UiGamepadNavAction::Cancel, false,
+                                                         ++impl.uiRouteSeq);
+        }
+    }
+}
+#endif
 
 // Cross-branch CORE-01 compatibility helper (zero-STL C++20 requires): compiles standalone on 09c7af2
 // and forwards all 6 extended ProjectConfig -> InputSystemConfig fields once merged with r19-core01-e2e.
@@ -1568,6 +1857,7 @@ void Runtime2DAppImpl::HandleHostReleaseKeys() noexcept {
     }
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
     for (auto& bits : uiConsumedKeys) bits = 0u;
+    ResetAllUiGamepadState(*this, /*dispatchDirectUiSystemRelease=*/true);
     if (uiWindowStack.IsInitialized()) {
         uiWindowStack.OnWindowFocusLost();
         if (hostServices && hostServices->lifecycle.ManualPaused() && !legacyHudFixtureEnabled) {
@@ -5205,7 +5495,16 @@ Result<void> Runtime2DApp::DisconnectGamepadInput(input::DeviceId device, uint64
         return Result<void>::Failure(MakeRuntimeError(
             ErrorCode::InvalidState, "Runtime2DApp not initialized for DisconnectGamepadInput", 127u));
     }
-    return m_impl->input.DisconnectGamepad(device, hostUs);
+    const Result<uint32_t> padSlotRes = m_impl->input.Router().PadSlot(device);
+    Result<void> r = m_impl->input.DisconnectGamepad(device, hostUs);
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    if (r.IsOk() && padSlotRes.IsOk()) {
+        ReleaseAllUiGamepadStateForSlot(*m_impl, padSlotRes.Value());
+    }
+#else
+    (void)padSlotRes;
+#endif
+    return r;
 }
 
 Result<void> Runtime2DApp::FeedGamepadButton(input::DeviceId device, uint32_t code, bool down,
@@ -5218,8 +5517,20 @@ Result<void> Runtime2DApp::FeedGamepadButton(input::DeviceId device, uint32_t co
         return Result<void>::Failure(MakeRuntimeError(
             ErrorCode::DeviceLost, "device lost; gamepad button input rejected until RebindDevice", 128u));
     }
+    if (code == 0u) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidArgument, "malformed gamepad button control code", 128u));
+    }
+    const Result<uint32_t> padSlotRes = m_impl->input.Router().PadSlot(device);
+    if (padSlotRes.IsErr()) {
+        return padSlotRes.GetError();
+    }
+    const uint32_t padSlot = padSlotRes.Value();
     if (IsHostBlocked()) {
         if (!down) {
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+            ReleaseUiGamepadButtonStateForSlot(*m_impl, padSlot, code);
+#endif
             m_impl->DiscardRolledBackInputCandidate();
             Result<void> r = m_impl->input.FeedGamepadButton(device, code, false, hostUs);
             return r ? m_impl->input.PumpOnly() : r;
@@ -5227,9 +5538,118 @@ Result<void> Runtime2DApp::FeedGamepadButton(input::DeviceId device, uint32_t co
         return Result<void>::Success();
     }
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
-    if (m_impl->uiEnabled && m_impl->uiCtx.IsValid()) {
-        (void)m_impl->uiSystem.SetInputModality(m_impl->uiCtx, ui::UiInputModality::Gamepad);
+    const bool wasUiConsumed = IsUiGamepadButtonConsumed(*m_impl, padSlot, code);
+    if (!down) {
+        ClearUiGamepadButtonConsumed(*m_impl, padSlot, code);
     }
+    if (m_impl->uiEnabled) {
+        if (down) {
+            SyncRuntimeUiGamepadModality(*m_impl);
+        }
+        ui::UiGamepadNavAction navAction = ui::UiGamepadNavAction::Up;
+        const bool isNavButton = TryMapGamepadButtonToUiNavAction(code, navAction);
+        if (m_impl->uiWindowStack.IsInitialized()) {
+            const bool hasWindows = m_impl->uiWindowStack.GetStackDepth() > 0u;
+            const bool inGamepadModality =
+                m_impl->uiWindowStack.GetInputModalityState().activeModality == ui::UiInputModality::Gamepad;
+            const bool hadHeldAction = !down && isNavButton &&
+                                       HasUiGamepadHeldActionForSlot(*m_impl, padSlot, navAction);
+            if (isNavButton && (down ? hasWindows : (inGamepadModality && (hasWindows || hadHeldAction)))) {
+                if (!down) {
+                    ClearUiGamepadHeldActionForSlot(*m_impl, padSlot, navAction);
+                }
+                const bool skipSharedRelease = !down && HasAnyUiGamepadHeldAction(*m_impl, navAction);
+                if (!skipSharedRelease) {
+                    const uint32_t depthBefore = m_impl->uiWindowStack.GetStackDepth();
+                    if (down && depthBefore > 0u &&
+                        (navAction == ui::UiGamepadNavAction::Confirm ||
+                         navAction == ui::UiGamepadNavAction::Cancel)) {
+                        FlushUiSystemPendingGamepadRelease(*m_impl, navAction);
+                    } else if (!down && depthBefore == 0u &&
+                               (navAction == ui::UiGamepadNavAction::Confirm ||
+                                navAction == ui::UiGamepadNavAction::Cancel)) {
+                        MarkUiSystemPendingGamepadRelease(*m_impl, navAction);
+                    }
+                    Result<ui::UiKeyRouteResult> navRes =
+                        m_impl->uiWindowStack.ProcessGamepadNavigation(navAction, down, ++m_impl->uiRouteSeq);
+                    if (!navRes) {
+                        return navRes.GetError();
+                    }
+                    if (down && hasWindows &&
+                        (navAction == ui::UiGamepadNavAction::Confirm ||
+                         navAction == ui::UiGamepadNavAction::Cancel)) {
+                        MarkUiGamepadHeldActionForSlot(*m_impl, padSlot, navAction);
+                    }
+                    if (m_impl->uiWindowStack.GetStackDepth() != depthBefore) {
+                        m_impl->renderer.InvalidateAllExternalTextureViews();
+                        const auto updated = m_impl->uiWindowStack.Update(0.0);
+                        if (!updated) {
+                            return updated.GetError();
+                        }
+                    }
+                    if (IsPaused() && m_impl->legacyHudFixtureEnabled) {
+                        m_impl->DrainPausedHudActions();
+                    }
+                    const bool modalDelivery = navRes.Value().blockedByModal && !navRes.Value().consumedByControl &&
+                                               m_impl->modalInputGroup != 0u;
+                    if (!modalDelivery && (navRes.Value().blockedByModal || navRes.Value().consumedByUi)) {
+                        if (down) {
+                            MarkUiGamepadButtonConsumed(*m_impl, padSlot, code);
+                            return Result<void>::Success();
+                        }
+                        // UI focus/modal may have changed between Down and Up; forward release for anti-sticky safety.
+                        Result<void> release = m_impl->input.FeedGamepadButton(device, code, false, hostUs);
+                        return release && m_impl->input.StepPhase() == input::StepPhase::Idle
+                                   ? m_impl->input.PumpOnly()
+                                   : release;
+                    }
+                }
+            } else {
+                if (!down && isNavButton) {
+                    ClearUiGamepadHeldActionForSlot(*m_impl, padSlot, navAction);
+                }
+                if (hasWindows && m_impl->uiWindowStack.HasActiveModalBarrier() && m_impl->modalInputGroup == 0u) {
+                    if (down) {
+                        MarkUiGamepadButtonConsumed(*m_impl, padSlot, code);
+                        return Result<void>::Success();
+                    }
+                    Result<void> release = m_impl->input.FeedGamepadButton(device, code, false, hostUs);
+                    return release && m_impl->input.StepPhase() == input::StepPhase::Idle
+                               ? m_impl->input.PumpOnly()
+                               : release;
+                }
+            }
+        } else if (isNavButton && m_impl->uiCtx.IsValid()) {
+            const bool inGamepadModality =
+                m_impl->uiSystem.GetInputModalityState(m_impl->uiCtx).activeModality == ui::UiInputModality::Gamepad;
+            if (down || inGamepadModality) {
+                const Result<bool> navRes =
+                    m_impl->uiSystem.ProcessGamepadNavigation(m_impl->uiCtx, navAction, down, ++m_impl->uiRouteSeq);
+                if (navRes.IsOk() && navRes.Value()) {
+                    if (down) {
+                        MarkUiGamepadButtonConsumed(*m_impl, padSlot, code);
+                        MarkUiGamepadHeldActionForSlot(*m_impl, padSlot, navAction);
+                        return Result<void>::Success();
+                    }
+                    ClearUiGamepadHeldActionForSlot(*m_impl, padSlot, navAction);
+                    Result<void> release = m_impl->input.FeedGamepadButton(device, code, false, hostUs);
+                    return release && m_impl->input.StepPhase() == input::StepPhase::Idle
+                               ? m_impl->input.PumpOnly()
+                               : release;
+                }
+            }
+            if (!down) {
+                ClearUiGamepadHeldActionForSlot(*m_impl, padSlot, navAction);
+            }
+        }
+    }
+    // A window can auto-close before Up (even leaving stack depth 0). Never let a duplicate Down while
+    // still held bleed into gameplay before the button is released.
+    if (down && wasUiConsumed) {
+        return Result<void>::Success();
+    }
+#else
+    (void)padSlot;
 #endif
     Result<void> r = m_impl->input.FeedGamepadButton(device, code, down, hostUs);
     return r && IsPaused() && m_impl->input.StepPhase() == input::StepPhase::Idle ? m_impl->input.PumpOnly() : r;
@@ -5253,8 +5673,8 @@ Result<void> Runtime2DApp::FeedGamepadAxis(input::DeviceId device, uint32_t code
         return Result<void>::Success();
     }
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
-    if ((fabsf(x) > 0.0f || fabsf(y) > 0.0f) && m_impl->uiEnabled && m_impl->uiCtx.IsValid()) {
-        (void)m_impl->uiSystem.SetInputModality(m_impl->uiCtx, ui::UiInputModality::Gamepad);
+    if ((fabsf(x) > 0.0f || fabsf(y) > 0.0f) && m_impl->input.Router().PadSlot(device).IsOk()) {
+        SyncRuntimeUiGamepadModality(*m_impl);
     }
 #endif
     if (IsPaused()) {
@@ -5281,8 +5701,8 @@ Result<void> Runtime2DApp::FeedGamepadStick(input::DeviceId device, uint32_t cod
         return Result<void>::Success();
     }
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
-    if ((fabsf(rawX) > 0.0f || fabsf(rawY) > 0.0f) && m_impl->uiEnabled && m_impl->uiCtx.IsValid()) {
-        (void)m_impl->uiSystem.SetInputModality(m_impl->uiCtx, ui::UiInputModality::Gamepad);
+    if ((fabsf(rawX) > 0.0f || fabsf(rawY) > 0.0f) && m_impl->input.Router().PadSlot(device).IsOk()) {
+        SyncRuntimeUiGamepadModality(*m_impl);
     }
 #endif
     if (IsPaused()) {
@@ -5301,16 +5721,16 @@ Result<void> Runtime2DApp::FeedGamepadStick(input::DeviceId device, uint32_t cod
         return Result<void>::Failure(MakeRuntimeError(
             ErrorCode::DeviceLost, "device lost; gamepad stick input rejected until RebindDevice", 130u));
     }
-    if (!isfinite(rawX) || !isfinite(rawY)) {
+    if (!isfinite(rawX) || !isfinite(rawY) || !input::IsValidAnalogStickConfig(config)) {
         return Result<void>::Failure(
-            MakeRuntimeError(ErrorCode::InvalidArgument, "non-finite gamepad stick input", 130u));
+            MakeRuntimeError(ErrorCode::InvalidArgument, "invalid gamepad stick input or config", 130u));
     }
     if (IsHostBlocked()) {
         return Result<void>::Success();
     }
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
-    if ((fabsf(rawX) > 0.0f || fabsf(rawY) > 0.0f) && m_impl->uiEnabled && m_impl->uiCtx.IsValid()) {
-        (void)m_impl->uiSystem.SetInputModality(m_impl->uiCtx, ui::UiInputModality::Gamepad);
+    if ((fabsf(rawX) > 0.0f || fabsf(rawY) > 0.0f) && m_impl->input.Router().PadSlot(device).IsOk()) {
+        SyncRuntimeUiGamepadModality(*m_impl);
     }
 #endif
     if (IsPaused()) {
