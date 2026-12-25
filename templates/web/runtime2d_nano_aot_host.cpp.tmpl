@@ -170,6 +170,24 @@ constexpr uint32_t FixedArrayLen(const TArr& arr) noexcept {
     return static_cast<uint32_t>(sizeof(arr) / sizeof(arr[0]));
 }
 
+template <typename T>
+struct StripRef {
+    using Type = T;
+};
+
+template <typename T>
+struct StripRef<T&> {
+    using Type = T;
+};
+
+template <typename T>
+struct StripRef<T&&> {
+    using Type = T;
+};
+
+template <typename T>
+using StripRefT = typename StripRef<T>::Type;
+
 template <typename TStandalone, typename TCtx>
 concept HasOnStep = IsCompleteType<TCtx> && requires(TStandalone& s, TCtx& c) {
     s.on_step(c);
@@ -925,7 +943,7 @@ struct NanoAotScriptHostImpl {
         }
         wctx.locCount = kLocaleKeyCount;
         if constexpr (HasWave12InputFields<TWorldCtx>) {
-            using BufElem = std::remove_reference_t<decltype(wctx.bufferedActionIds[0])>;
+            using BufElem = StripRefT<decltype(wctx.bufferedActionIds[0])>;
             const uint32_t bufCap = FixedArrayLen(wctx.bufferedActionIds);
             const uint32_t bufCount = world.BufferedActionCount();
             uint32_t bufOut = 0u;
@@ -944,7 +962,7 @@ struct NanoAotScriptHostImpl {
             wctx.bufferedActionCount = bufOut;
             wctx.consumedBufferedCount = 0u;
 
-            using ComboElem = std::remove_reference_t<decltype(wctx.comboMatchIds[0])>;
+            using ComboElem = StripRefT<decltype(wctx.comboMatchIds[0])>;
             const uint32_t comboCap = FixedArrayLen(wctx.comboMatchIds);
             const uint32_t comboCount = world.ActiveComboMatchCount();
             uint32_t comboOut = 0u;
