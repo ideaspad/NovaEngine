@@ -83,7 +83,9 @@ def check_suites(names: object, count: object, log: str) -> list[str]:
 
 
 CASES = {
-    "nova_runtime_2d_input_transaction": "C14 Runtime2D rollback, late input and pointer identity PASS",
+    "nova_runtime_2d_input_transaction": (
+        "C14 Runtime2D rollback, late input, pointer identity and Wave 10 input integration PASS"
+    ),
     "nova_frame_probe_tests": "C23 PASS Runtime2D Probe CPU, synthetic delayed GPU, device replacement, teardown",
     "nova_runtime_spine_disabled_app_tests": "PASS P23 Spine Runtime2DApp (NullDevice)",
     "nova_live_property_tests": "PASS live tween: 160 siblings, 159 bindings, atomic failure/retry, sprites, no leaks",

@@ -11,7 +11,7 @@
 
 #include "accounting/host_memory_trim.hpp"
 #include "accounting/memory_residency.hpp"
-#include "asset_manager.hpp"
+#include "../asset/asset_manager.hpp"
 #include "runtime_app.hpp"
 
 namespace nova::runtime2d {

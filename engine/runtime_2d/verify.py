@@ -393,12 +393,14 @@ def run_header_isolation_check(wasm_env: dict[str, str], out_dir: Path) -> dict:
         REPO_ROOT / "engine/platform/core",
         REPO_ROOT / "engine/kernel/core",
         REPO_ROOT / "engine/kernel/jobs",
+        REPO_ROOT / "engine/rendering",
         REPO_ROOT / "engine/rendering/rhi",
         REPO_ROOT / "engine/rendering/renderer_2d",
         REPO_ROOT / "engine/camera/2d",
         REPO_ROOT / "engine/input",
         REPO_ROOT / "engine/diagnostics",
         REPO_ROOT / "engine/scene",
+        REPO_ROOT / "engine/vfx",
     ]
     cmd = [
         *resolve_tool(emxx),

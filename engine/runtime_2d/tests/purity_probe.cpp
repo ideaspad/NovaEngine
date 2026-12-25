@@ -99,7 +99,8 @@
 #if defined(_WINDOWS_) || defined(WIN32_LEAN_AND_MEAN)
 #error "Boundary violation: Win32 OS header leaked through Runtime2D public headers"
 #endif
-#if defined(_UNISTD_H) || defined(_PTHREAD_H)
+#if defined(_UNISTD_H) || \
+    (defined(_PTHREAD_H) && !(defined(_LIBCPP___THREADING_SUPPORT) && defined(_LIBCPP_HAS_THREAD_API_PTHREAD)))
 #error "Boundary violation: POSIX OS header leaked through Runtime2D public headers"
 #endif
 

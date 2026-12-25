@@ -834,9 +834,11 @@ bool CheckProjectAtlas(ProjectConfig cfg, Span<const uint8_t> png, rhi::IDevice&
     app.ClearLastError();
     host.useUv = true;
     OK(app.StepFixedTicks(1u));
+    OK(cfg.device->WaitIdle());
     host.useUv = false;
     host.sdf = true;
     OK(app.StepFixedTicks(1u));
+    OK(cfg.device->WaitIdle());
     host.sdf = false;
 
     // Removing the first page moves the second one. Neither can inherit the other's table.
