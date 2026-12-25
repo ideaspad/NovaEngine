@@ -1710,6 +1710,21 @@ void InterruptImeOnFocusChange(ContextSlot& ctx, Rml::Element* next) noexcept {
            !el->HasAttribute("disabled") && !el->HasAttribute("readonly");
 }
 
+[[nodiscard]] bool IsEditableFormControl(const Rml::Element* el) noexcept {
+    if (el == nullptr || el->HasAttribute("disabled") || el->HasAttribute("readonly")) {
+        return false;
+    }
+    const Rml::String& tag = el->GetTagName();
+    if (tag == "textarea") {
+        return true;
+    }
+    if (tag != "input") {
+        return false;
+    }
+    const Rml::String type = el->GetAttribute<Rml::String>("type", "text");
+    return type == "text" || type == "password";
+}
+
 void SyncFocusFromRmlContext(ContextSlot& ctx) noexcept {
     if (ctx.rmlContext == nullptr) {
         return;
@@ -1732,6 +1747,44 @@ void SyncFocusFromRmlContext(ContextSlot& ctx) noexcept {
         ExtractElementPlainText(rmlFocus, ctx.ime.committedValue);
         ctx.ime.caretPos = static_cast<int32_t>(ctx.ime.committedValue.length);
     } else {
+        ctx.focusedElement = nullptr;
+        ctx.focusedElementOwner = nullptr;
+        ctx.ime.focusedElementId.Clear();
+        ctx.ime.committedValue.Clear();
+        ctx.ime.caretPos = 0;
+    }
+}
+
+// Pointer clicks on RmlUi <button> elements move RmlUi's internal focus because
+// Context::ProcessMouseButtonUp requires FindFocusElement(hover) to fire Click.
+// Sync pointer focus for editable form controls (CORE-44 D-01/D-01b/D-02) while
+// preserving explicitly focused text-bearing non-form elements across non-editable
+// button clicks and never promoting a clicked <button> into an IME target.
+void SyncPointerFocusFromRmlContext(ContextSlot& ctx) noexcept {
+    if (ctx.rmlContext == nullptr) {
+        return;
+    }
+    Rml::Element* rmlFocus = ctx.rmlContext->GetFocusElement();
+    if (rmlFocus != nullptr && !IsDocumentAliveInContext(ctx.rmlContext, rmlFocus->GetOwnerDocument())) {
+        rmlFocus = nullptr;
+    }
+    if (rmlFocus != nullptr && IsEditableFormControl(rmlFocus)) {
+        const bool genChanged =
+            ctx.ime.composing && ctx.imeCompositionGen != 0u && ctx.imeCompositionGen != ctx.keyboard.generation;
+        if (rmlFocus == ctx.focusedElement && !genChanged) {
+            return;
+        }
+        InterruptImeOnFocusChange(ctx, rmlFocus);
+        ctx.focusedElement = rmlFocus;
+        ctx.focusedElementOwner = rmlFocus->GetOwnerDocument();
+        const Rml::String& id = rmlFocus->GetId();
+        ctx.ime.focusedElementId.Assign(StringView(id.c_str(), id.size()));
+        ExtractElementPlainText(rmlFocus, ctx.ime.committedValue);
+        ctx.ime.caretPos = static_cast<int32_t>(ctx.ime.committedValue.length);
+        return;
+    }
+    if (ctx.focusedElement != nullptr && IsEditableFormControl(ctx.focusedElement) && rmlFocus != ctx.focusedElement) {
+        InterruptImeOnFocusChange(ctx, nullptr);
         ctx.focusedElement = nullptr;
         ctx.focusedElementOwner = nullptr;
         ctx.ime.focusedElementId.Clear();
@@ -1902,7 +1955,8 @@ void detail::ContextKeyboard::OnActivate(Rml::TextInputContext* active) {
     if (next != 0u) ++next;
     if (owner != nullptr && owner->alive && owner->rmlContext != nullptr) {
         if (Rml::Element* el = owner->rmlContext->GetFocusElement();
-            el != nullptr && IsDocumentAliveInContext(owner->rmlContext, el->GetOwnerDocument())) {
+            el != nullptr && IsEditableFormControl(el) &&
+            IsDocumentAliveInContext(owner->rmlContext, el->GetOwnerDocument())) {
             InterruptImeOnFocusChange(*owner, el);
             owner->focusedElement = el;
             owner->focusedElementOwner = el->GetOwnerDocument();
@@ -3053,7 +3107,7 @@ Result<bool> UiSystem::ProcessPointerButton(UiContextHandle context, int32_t but
         const bool notConsumed = pressed ? ctx->rmlContext->ProcessMouseButtonDown(buttonIndex, rmlMods)
                                          : ctx->rmlContext->ProcessMouseButtonUp(buttonIndex, rmlMods);
         consumedByRml = !notConsumed;
-        SyncFocusFromRmlContext(*ctx);
+        SyncPointerFocusFromRmlContext(*ctx);
         if (uiHitElement || consumedByRml) {
             ctx->dirty = true;
         }
@@ -3167,7 +3221,7 @@ Result<bool> UiSystem::ProcessPointerClick(UiContextHandle context, int32_t x, i
         ctx->rmlContext->ProcessMouseMove(x, y, 0);
         (void)ctx->rmlContext->ProcessMouseButtonDown(0, 0);
         (void)ctx->rmlContext->ProcessMouseButtonUp(0, 0);
-        SyncFocusFromRmlContext(*ctx);
+        SyncPointerFocusFromRmlContext(*ctx);
         ctx->dirty = true;
     }
 
