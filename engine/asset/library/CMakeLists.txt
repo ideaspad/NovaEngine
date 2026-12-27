@@ -6,6 +6,7 @@ include(CMakePackageConfigHelpers)
 option(NOVA_RESOURCES_WORLD "Build the optional bridge to NovaWorld" OFF)
 option(NOVA_WORLD_UPDATES "Build the development-only World update bridge" OFF)
 option(NOVA_SHIPPING "Build the shipping profile" ON)
+option(NOVA_RESOURCES_SHIPPING_STRIP "Strip development-only sourceMap/sources.json parsing from nova_resources" OFF)
 if(NOVA_WORLD_UPDATES AND NOT NOVA_SHIPPING STREQUAL "OFF")
     message(FATAL_ERROR "NOVA_WORLD_UPDATES requires NOVA_SHIPPING=OFF")
 endif()
@@ -93,6 +94,11 @@ resource_library(nova_resources Resources resources.hpp
     src/delivery.cpp src/pack.cpp src/block.cpp src/residency.cpp src/requests.cpp
     src/changes.cpp src/change_plan.cpp src/candidate.cpp src/batches.cpp src/retired.cpp src/texture_port.cpp
     ../../bridges/resources/resource_service.cpp)
+set_target_properties(nova_resources PROPERTIES
+    NOVA_RESOURCES_SHIPPING_STRIP "${NOVA_RESOURCES_SHIPPING_STRIP}")
+set_property(TARGET nova_resources APPEND PROPERTY EXPORT_PROPERTIES NOVA_RESOURCES_SHIPPING_STRIP)
+target_compile_definitions(nova_resources PRIVATE
+    $<$<BOOL:${NOVA_RESOURCES_SHIPPING_STRIP}>:NOVA_RESOURCES_SHIPPING_STRIP=1>)
 target_sources(nova_resources PUBLIC FILE_SET HEADERS FILES public/nova/resources_change.hpp)
 target_include_directories(nova_resources PRIVATE src .. ../../foundation)
 target_link_libraries(nova_resources PUBLIC Nova::Runtime)

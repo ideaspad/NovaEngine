@@ -154,6 +154,7 @@ Result ParseDelivery(Cursor& cursor, const MountInput& input, MountInfo& info, P
     if (!cursor.Take(',') || !cursor.Field("schema") || !cursor.Match("\"nova.library.delivery.v1\"")) {
         return Fail(Status::Invalid, Fault::Json, kFile, 0, cursor.pos);
     }
+#if !defined(NOVA_RESOURCES_SHIPPING_STRIP) || !NOVA_RESOURCES_SHIPPING_STRIP
     if (input.profile == Profile::Development) {
         if (!cursor.Take(',') || !cursor.Field("sourceMap") ||
             !ReadReference(cursor, "\"sources.json\"", info.sourceMap)) {
@@ -163,6 +164,11 @@ Result ParseDelivery(Cursor& cursor, const MountInput& input, MountInfo& info, P
             return Fail(Status::Invalid, Fault::Digest, kFile, 0, cursor.pos);
         }
     }
+#else
+    if (input.profile == Profile::Development) {
+        return Fail(Status::Incompatible, Fault::Version, kFile, 0, profileOffset);
+    }
+#endif
     if (!cursor.Take(',') || !cursor.Field("target")) {
         return Fail(Status::Invalid, Fault::Json, kFile, 0, cursor.pos);
     }

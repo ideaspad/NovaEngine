@@ -48,6 +48,12 @@ ABI_BY_PROFILE = {"development": 1, "shipping": 3}
 PROJECT_FILES = frozenset({"project.h", "project.cpp", "native.cpp", "Game.cs"})
 COMMON_NATIVE_TOOL_KEYS = ("cmake", "ninja", "xcodeVersion", "xcodeBuild")
 MANAGED_ONLY_TOOL_KEYS = ("dotnet", "dotnetSdk")
+MANAGED_OPTIONAL_TOOL_KEYS = (
+    "MSBuild.dll",
+    "Roslyn/bincore/csc.dll",
+    "Roslyn/bincore/Microsoft.CodeAnalysis.CSharp.dll",
+)
+ALL_MANAGED_TOOL_KEYS = MANAGED_ONLY_TOOL_KEYS + MANAGED_OPTIONAL_TOOL_KEYS
 
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _VERSION_RE = re.compile(r"^[1-9]\d{0,4}(?:\.(?:0|[1-9]\d{0,2})){1,2}$", re.ASCII)
@@ -458,7 +464,7 @@ def _check_tools_policy(tools: dict, language: str, label: str) -> None:
             f"managed iOS build requires .NET 10 SDK in {label}, got {tools['dotnetSdk']!r}",
         )
     else:
-        for key in MANAGED_ONLY_TOOL_KEYS:
+        for key in ALL_MANAGED_TOOL_KEYS:
             require(key not in tools, f"native no-VM iOS build must not record tools.{key} in {label}")
 
 
@@ -616,7 +622,7 @@ def group(rows: list[dict]) -> dict[str, dict]:
             tools == tools_by_language.setdefault(row["language"], tools),
             f"different {row['language']} toolchain fingerprint for {key}",
         )
-        native_subset = {k: v for k, v in tools.items() if k not in MANAGED_ONLY_TOOL_KEYS}
+        native_subset = {k: v for k, v in tools.items() if k not in ALL_MANAGED_TOOL_KEYS}
         if shared_native_tools is None:
             shared_native_tools = native_subset
         else:

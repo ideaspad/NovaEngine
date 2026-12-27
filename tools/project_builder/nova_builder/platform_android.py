@@ -72,22 +72,33 @@ def _invoke(work: Path, env: dict, label: str, command: list[str], cwd: Path | N
     return log.read_text(encoding="utf-8-sig", errors="replace")
 
 
+def _resources_prefix(sdk: Path, development: bool) -> Path:
+    """Prefer shipping-stripped NovaResources (<sdk>/resources/ship) for Shipping builds when present."""
+    if not development:
+        ship = sdk / "resources/ship"
+        if (ship / "lib/libnova_resources.a").is_file() and (ship / "lib/libnova_world_resources.a").is_file():
+            return ship
+    return sdk / "resources"
+
+
 def _packages(sdk: Path, build_dir: Path, manifest: dict, backend: str, development: bool) -> dict:
     paths = (build_dir / "packages.txt").read_text(encoding="utf-8").splitlines()
     selected = [Path(name).resolve(strict=True) for name in paths[1:]]
     profile = "dev" if development else "ship"
+    resources_dir = _resources_prefix(sdk, development)
     expected = [
-        sdk / f"graphics/{backend}/{profile}/lib/libnova_graphics.a",
-        sdk / "language/lib/libnova_language.a",
-        sdk / "ship/lib/libnova_halo.a",
-        sdk / "resources/lib/libnova_world_resources.a",
-        sdk / "world/lib/libnova_world.a",
-        sdk / "resources/lib/libnova_resources.a",
-        sdk / "runtime/lib/libnova_runtime.a",
+        (sdk / f"graphics/{backend}/{profile}/lib/libnova_graphics.a").resolve(),
+        (sdk / "language/lib/libnova_language.a").resolve(),
+        (sdk / "ship/lib/libnova_halo.a").resolve(),
+        (resources_dir / "lib/libnova_world_resources.a").resolve(),
+        (sdk / "world/lib/libnova_world.a").resolve(),
+        (resources_dir / "lib/libnova_resources.a").resolve(),
+        (sdk / "runtime/lib/libnova_runtime.a").resolve(),
     ]
     _require(bool(paths) and paths[0] == manifest["buildId"] and selected == expected,
              "link inputs outside the selected Android SDK")
-    return {p.relative_to(sdk).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in selected}
+    sdk_resolved = sdk.resolve()
+    return {p.relative_to(sdk_resolved).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in selected}
 
 
 def _check_elf(readelf: Path, nm: Path, so_path: Path, backend: str, work: Path, env: dict) -> dict:
@@ -313,7 +324,8 @@ def build(*, source: Path, sdk: Path, work: Path, output: Path, managed: bool,
 
     build_dir = work / "native"
     build_dir.mkdir()
-    _invoke(work, env, "cmake-configure", [
+    resources_dir = _resources_prefix(sdk, development)
+    cmake_cmd = [
         "cmake", "-G", "Ninja",
         "-S", str(source / "android"),
         "-B", str(build_dir),
@@ -326,7 +338,10 @@ def build(*, source: Path, sdk: Path, work: Path, output: Path, managed: bool,
         f"-DNOVA_LIBRARY_MANAGED={'ON' if managed else 'OFF'}",
         f"-DNOVA_LIBRARY_DEVELOPMENT={'ON' if development else 'OFF'}",
         f"-DNOVA_ANDROID_BACKEND={backend}",
-    ])
+    ]
+    if resources_dir != sdk / "resources":
+        cmake_cmd.append(f"-DNovaResources_DIR={(resources_dir / 'lib/cmake/NovaResources').as_posix()}")
+    _invoke(work, env, "cmake-configure", cmake_cmd)
     _invoke(work, env, "cmake-build", [
         "cmake", "--build", str(build_dir), "--parallel", str(options["jobs"]),
     ])

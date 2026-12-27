@@ -1,13 +1,15 @@
-"""Unit, negative/restore, mocked 8-cell execution, and read-only NovaRuns dry-run tests for build_matrix.py."""
+"""Unit, negative/restore, mocked 8-cell execution, --compare-dir diff, and read-only NovaRuns tests for build_matrix.py."""
 from __future__ import annotations
 
 from hashlib import sha256
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 
 _HERE = Path(__file__).resolve().parent
 _ROOT = _HERE.parents[3]
@@ -109,7 +111,7 @@ def _make_prebuilt_sdk(root: Path) -> tuple[Path, str]:
     sdk_root = root / "prebuilt-sdk"
     sdk_dir = sdk_root / "sdk"
     sdk_dir.mkdir(parents=True)
-    kit_dir, kit_pin = tam._build_android_kit(root / "tmp_kit_for_sdk")
+    kit_dir, _ = tam._build_android_kit(root / "tmp_kit_for_sdk")
     for p in sorted((kit_dir / "sdk").rglob("*")):
         if p.is_file():
             rel = p.relative_to(kit_dir / "sdk")
@@ -120,6 +122,106 @@ def _make_prebuilt_sdk(root: Path) -> tuple[Path, str]:
     manifest_bytes = _canonical_bytes(manifest)
     (sdk_root / "sdk.json").write_bytes(manifest_bytes)
     return sdk_dir, _sha(manifest_bytes)
+
+
+def _make_synthetic_compare_package(
+    parent: Path,
+    name: str,
+    *,
+    backend: str,
+    profile: str,
+    language: str,
+    include_diag_libs: bool = False,
+    leak_sources_json_rodata: bool = False,
+    extra_host_pad: int = 0,
+    kit_pin: str | None = None,
+) -> tuple[Path, str]:
+    """Create a minimal real ZIP/ELF Android package accepted by both check_managed_footprint & check_shipping_isolation."""
+    pkg = parent / name
+    app = pkg / "app"
+    (app / "p").mkdir(parents=True)
+    (app / "q").mkdir(parents=True)
+
+    delivery_p = _canonical_bytes({
+        "schema": "nova.library.delivery.v1",
+        "target": "android",
+        "profile": profile,
+        "abi": 1 if profile == "development" else 3,
+    })
+    delivery_q = _canonical_bytes({
+        "schema": "nova.library.delivery.v1",
+        "target": "android",
+        "profile": profile,
+        "abi": 1 if profile == "development" else 3,
+        "slot": "q",
+    })
+    slots = {
+        "p": {
+            "delivery.json": delivery_p,
+            "catalog.json": b'{"slot":"p"}',
+            "startup.pack": b"NPK1p-s",
+            "onDemand.pack": b"NPK1p-o",
+        },
+        "q": {
+            "delivery.json": delivery_q,
+            "catalog.json": b'{"slot":"q"}',
+            "startup.pack": b"NPK1q-s",
+            "onDemand.pack": b"NPK1q-o",
+        },
+    }
+    files_map: dict[str, str] = {}
+    for slot, items in slots.items():
+        for fname, raw in items.items():
+            (app / slot / fname).write_bytes(raw)
+            files_map[f"{slot}/{fname}"] = _sha(raw)
+
+    build_id = _sha(f"{name}-{backend}-{profile}-{language}-{include_diag_libs}-{leak_sources_json_rodata}-{extra_host_pad}".encode())
+    markers = [
+        build_id.encode("ascii"),
+        files_map["p/delivery.json"].encode("ascii"),
+        files_map["q/delivery.json"].encode("ascii"),
+    ]
+    if leak_sources_json_rodata:
+        markers.append(b"sources.json")
+    if extra_host_pad > 0:
+        markers.append(b"P" * extra_host_pad)
+    host_elf = tam._build_elf64_aarch64(tam._default_needed(backend), markers)
+
+    apk_path = app / "NovaGame.apk"
+    with zipfile.ZipFile(apk_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("AndroidManifest.xml", b"\x03\x00\x08\x00\x00\x00\x00\x00")
+        zf.writestr("lib/arm64-v8a/libnova_android_host.so", host_elf)
+        if language == "managed":
+            zf.writestr("lib/arm64-v8a/libcoreclr.so", tam._build_elf64_aarch64(["libc.so"], [b"coreclr"] * 20))
+            if include_diag_libs:
+                zf.writestr("lib/arm64-v8a/libmscordaccore.so", tam._build_elf64_aarch64(["libc.so"], [b"dac" * 500]))
+                zf.writestr("lib/arm64-v8a/libmscordbi.so", tam._build_elf64_aarch64(["libc.so"], [b"dbi" * 500]))
+        for slot, items in slots.items():
+            for fname, raw in items.items():
+                zf.writestr(f"assets/{slot}/{fname}", raw)
+
+    files_map["NovaGame.apk"] = _sha(apk_path.read_bytes())
+    receipt = {
+        "schema": "nova.platform.app.v1",
+        "target": "android",
+        "backend": backend,
+        "profile": profile,
+        "language": language,
+        "linked": True,
+        "entry": "NovaGame.apk",
+        "buildId": build_id,
+        "sdkBuildId": _sha(b"sdk"),
+        "languageBuildId": _sha(b"sdk"),
+        "inputs": {"kit": kit_pin or _sha(b"kit")},
+        "content": {
+            "p": {"delivery": files_map["p/delivery.json"]},
+            "q": {"delivery": files_map["q/delivery.json"]},
+        },
+        "files": files_map,
+    }
+    raw_receipt = _canonical_bytes(receipt)
+    (pkg / "receipt.json").write_bytes(raw_receipt)
+    return pkg, _sha(raw_receipt)
 
 
 class BuildMatrixUnitTests(unittest.TestCase):
@@ -157,12 +259,12 @@ class BuildMatrixUnitTests(unittest.TestCase):
             sdk_dir, sdk_pin = _make_prebuilt_sdk(root)
             kit_dir, kit_pin = tam._build_android_kit(root, tag="prebuilt-kit")
 
-            # Mode A: build_sdk (23 steps)
+            # Mode A: build_sdk (1 build_sdk + 1 export_kit + 8 build + 8 verify + 8 footprint + 4 isolation + 1 matrix = 31)
             out_a = root / "out_full"
             cfg_a = bm.prepare_config(
                 out=out_a, project=_PROJECT_DIR,
                 toolchain_root=tc["toolchain_root"], vma=tc["vma"],
-                content_root=croot, archive=True,
+                content_root=croot, archive=True, require_dev_diagnostics=True,
             )
             plan_a = bm.build_plan(cfg_a)
             self.assertEqual(plan_a["schema"], bm.SCHEMA)
@@ -171,16 +273,20 @@ class BuildMatrixUnitTests(unittest.TestCase):
             self.assertEqual(plan_a["sdkMode"], "build_sdk")
             self.assertTrue(plan_a["fullMatrix"])
             self.assertEqual(len(plan_a["cells"]), 8)
-            self.assertEqual(len(plan_a["steps"]), 23)
-            self.assertEqual(
-                [s["stage"] for s in plan_a["steps"][:2]],
-                ["build_sdk", "export_kit"],
-            )
+            self.assertEqual(len(plan_a["steps"]), 31)
+            self.assertEqual([s["stage"] for s in plan_a["steps"][:2]], ["build_sdk", "export_kit"])
+            fp_steps = [s for s in plan_a["steps"] if s["stage"] == "check_managed_footprint"]
+            self.assertEqual(len(fp_steps), 8)
+            for s in fp_steps:
+                if "/development/managed" in s["cell"]:
+                    self.assertIn("--require-dev-diagnostics", s["argv"])
+                else:
+                    self.assertNotIn("--require-dev-diagnostics", s["argv"])
             self.assertEqual(plan_a["steps"][-1]["stage"], "check_android_matrix")
             self.assertIn("--archive", plan_a["steps"][-1]["argv"])
             self.assertFalse(out_a.exists())
 
-            # Mode B: reuse_sdk (22 steps, no VMA needed)
+            # Mode B: reuse_sdk (30 steps, no VMA needed)
             out_b = root / "out_reuse_sdk"
             cfg_b = bm.prepare_config(
                 out=out_b, project=_PROJECT_DIR,
@@ -190,11 +296,11 @@ class BuildMatrixUnitTests(unittest.TestCase):
             )
             plan_b = bm.build_plan(cfg_b)
             self.assertEqual(plan_b["sdkMode"], "reuse_sdk")
-            self.assertEqual(len(plan_b["steps"]), 22)
+            self.assertEqual(len(plan_b["steps"]), 30)
             self.assertEqual(plan_b["steps"][0]["stage"], "export_kit")
             self.assertFalse(out_b.exists())
 
-            # Mode C: reuse_kit (21 steps, no VMA needed)
+            # Mode C: reuse_kit (29 steps, no VMA needed)
             out_c = root / "out_reuse_kit"
             cfg_c = bm.prepare_config(
                 out=out_c, project=_PROJECT_DIR,
@@ -204,11 +310,11 @@ class BuildMatrixUnitTests(unittest.TestCase):
             )
             plan_c = bm.build_plan(cfg_c)
             self.assertEqual(plan_c["sdkMode"], "reuse_kit")
-            self.assertEqual(len(plan_c["steps"]), 21)
+            self.assertEqual(len(plan_c["steps"]), 29)
             self.assertEqual(plan_c["steps"][0]["stage"], "build_app")
             self.assertFalse(out_c.exists())
 
-            # Partial --cells (native-only works even without dotnet, skips check_android_matrix)
+            # Partial --cells (native-only works without dotnet, skips check_android_matrix)
             tc_no_dotnet = _make_fake_toolchain(root / "no_dotnet", include_dotnet=False, include_vma=False)
             out_p = root / "out_partial"
             cfg_p = bm.prepare_config(
@@ -221,8 +327,8 @@ class BuildMatrixUnitTests(unittest.TestCase):
             plan_p = bm.build_plan(cfg_p)
             self.assertEqual(plan_p["status"], "DRY_RUN_PARTIAL")
             self.assertFalse(plan_p["fullMatrix"])
-            # 2 build_app + 2 verify_apk + 1 check_shipping_isolation = 5 steps
-            self.assertEqual(len(plan_p["steps"]), 5)
+            # 2 build_app + 2 verify_apk + 2 check_managed_footprint + 1 check_shipping_isolation = 7 steps
+            self.assertEqual(len(plan_p["steps"]), 7)
             self.assertFalse(any(s["stage"] == "check_android_matrix" for s in plan_p["steps"]))
 
             # CLI --dry-run determinism & --plan-out
@@ -254,7 +360,6 @@ class BuildMatrixUnitTests(unittest.TestCase):
             kit_dir, kit_pin = tam._build_android_kit(root, tag="kit-neg")
             out_dir = root / "fresh_out"
 
-            # 1) Wrong kit pin -> rejected
             with self.assertRaises(ValueError):
                 bm.prepare_config(
                     out=out_dir, project=_PROJECT_DIR,
@@ -263,7 +368,6 @@ class BuildMatrixUnitTests(unittest.TestCase):
                     content_root=croot,
                 )
 
-            # 2) Missing kit pin -> rejected
             with self.assertRaises(bm.MatrixBuildError):
                 bm.prepare_config(
                     out=out_dir, project=_PROJECT_DIR,
@@ -272,7 +376,6 @@ class BuildMatrixUnitTests(unittest.TestCase):
                     content_root=croot,
                 )
 
-            # 3) Wrong sdk pin -> rejected
             with self.assertRaises(bm.MatrixBuildError):
                 bm.prepare_config(
                     out=out_dir, project=_PROJECT_DIR,
@@ -281,7 +384,6 @@ class BuildMatrixUnitTests(unittest.TestCase):
                     content_root=croot,
                 )
 
-            # 4) Both --sdk and --kit -> rejected
             with self.assertRaisesRegex(bm.MatrixBuildError, "at most one"):
                 bm.prepare_config(
                     out=out_dir, project=_PROJECT_DIR,
@@ -291,7 +393,6 @@ class BuildMatrixUnitTests(unittest.TestCase):
                     content_root=croot,
                 )
 
-            # 5) Missing --vma in build_sdk mode -> rejected
             with self.assertRaisesRegex(bm.MatrixBuildError, "missing --vma"):
                 bm.prepare_config(
                     out=out_dir, project=_PROJECT_DIR,
@@ -299,7 +400,6 @@ class BuildMatrixUnitTests(unittest.TestCase):
                     content_root=croot,
                 )
 
-            # 6) Missing --dotnet when managed cells are selected -> rejected
             tc_no_dotnet = _make_fake_toolchain(root / "no_dn", include_dotnet=False)
             with self.assertRaisesRegex(bm.MatrixBuildError, "missing --dotnet"):
                 bm.prepare_config(
@@ -309,7 +409,6 @@ class BuildMatrixUnitTests(unittest.TestCase):
                     content_root=croot,
                 )
 
-            # 7) Divergent V05 cooked blocks between development and shipping -> rejected fail-fast
             bad_croot, _ = _make_content_root(root / "bad_v05", dev_q_salt=b"q-v05-a", ship_q_salt=b"q-v05-b")
             with self.assertRaisesRegex(bm.MatrixBuildError, "do not share identical V05"):
                 bm.prepare_config(
@@ -319,7 +418,6 @@ class BuildMatrixUnitTests(unittest.TestCase):
                     content_root=bad_croot,
                 )
 
-            # 8) Explicit content pin mismatch against current.json -> rejected
             with self.assertRaisesRegex(bm.MatrixBuildError, "pin mismatch"):
                 bm.prepare_config(
                     out=out_dir, project=_PROJECT_DIR,
@@ -329,7 +427,6 @@ class BuildMatrixUnitTests(unittest.TestCase):
                     ship_alt_pin="a" * 64,
                 )
 
-            # 9) Existing --out, --out inside repo, --out inside input, drive-relative --out -> rejected
             existing = root / "already_exists"
             existing.mkdir()
             for bad_out in (existing, _ROOT / "illegal_out_in_repo", croot / "inside_content", Path("C:relative_out")):
@@ -342,7 +439,6 @@ class BuildMatrixUnitTests(unittest.TestCase):
                             content_root=croot,
                         )
 
-            # 10) Clean restore with explicit content dirs & pins -> passes
             cfg_ok = bm.prepare_config(
                 out=out_dir, project=_PROJECT_DIR,
                 toolchain_root=tc["toolchain_root"],
@@ -358,6 +454,8 @@ class BuildMatrixUnitTests(unittest.TestCase):
 class BuildMatrixExecutionTests(unittest.TestCase):
     def _make_mock_runner(self, *, fail_stage: str | None = None,
                           corrupt_receipt_pin: bool = False,
+                          corrupt_footprint_pin: bool = False,
+                          footprint_finding: bool = False,
                           isolation_finding: bool = False,
                           corrupt_matrix_sha: bool = False):
         invocations: list[list[str]] = []
@@ -375,7 +473,6 @@ class BuildMatrixExecutionTests(unittest.TestCase):
                 out_dir = Path(arg_after("--out"))
                 sdk_dir, sdk_pin = _make_prebuilt_sdk(out_dir.parent / "_tmp_sdk_gen")
                 (out_dir / "sdk").parent.mkdir(parents=True, exist_ok=True)
-                import shutil
                 shutil.copytree(sdk_dir, out_dir / "sdk")
                 shutil.copyfile(sdk_dir.parent / "sdk.json", out_dir / "sdk.json")
                 return subprocess.CompletedProcess(argv, 0, json.dumps({
@@ -389,7 +486,7 @@ class BuildMatrixExecutionTests(unittest.TestCase):
                 if fail_stage == "export_kit":
                     return subprocess.CompletedProcess(argv, 1, "", "simulated export error")
                 out_dir = Path(arg_after("--out"))
-                kit_dir, kit_pin = tam._build_android_kit(out_dir.parent, tag=out_dir.name)
+                _, kit_pin = tam._build_android_kit(out_dir.parent, tag=out_dir.name)
                 return subprocess.CompletedProcess(argv, 0, json.dumps({
                     "target": "android", "kit": kit_pin, "files": 25,
                 }), "")
@@ -432,6 +529,50 @@ class BuildMatrixExecutionTests(unittest.TestCase):
                     "apk": {"apkSha256": _sha(pin.encode())},
                 }), "")
 
+            if script == "check_managed_footprint.py":
+                if fail_stage == "check_managed_footprint":
+                    return subprocess.CompletedProcess(argv, 1, "", "simulated footprint error")
+                pin = arg_after("--pin")
+                pkg_name = Path(arg_after("--package")).name
+                is_dev_managed = "-development-managed" in pkg_name
+                diag_bytes = 4_588_400 if is_dev_managed else 0
+                findings = [{
+                    "code": "shipping_coreclr_diag_bloat",
+                    "severity": "error",
+                    "bytes": 4_588_400,
+                    "detail": "simulated bloat finding",
+                }] if footprint_finding else []
+                doc = {
+                    "schema": "nova.platform.android.managed_footprint.v1",
+                    "status": "PASSED_OFFLINE_ONLY",
+                    "deviceExecution": "not_run",
+                    "receiptPin": ("e" * 64) if corrupt_footprint_pin else pin,
+                    "apkSha256": _sha(pin.encode()),
+                    "totals": {
+                        "apkFileBytes": 1_200_000 + diag_bytes,
+                        "uncompressedBytes": 2_000_000 + diag_bytes,
+                        "compressedBytes": 1_100_000 + (diag_bytes // 2),
+                        "entryCount": 20,
+                        "nativeLibCount": 10 if "managed" in pkg_name else 1,
+                    },
+                    "categories": {
+                        "hostLibrary": {"count": 1, "uncompressedBytes": 950_000, "compressedBytes": 400_000},
+                        "coreClrRuntime": {"count": 7 if "managed" in pkg_name else 0, "uncompressedBytes": 1_000_000 if "managed" in pkg_name else 0, "compressedBytes": 500_000 if "managed" in pkg_name else 0},
+                        "coreClrDiagnostics": {"count": 2 if is_dev_managed else 0, "uncompressedBytes": diag_bytes, "compressedBytes": diag_bytes // 2},
+                        "assets": {"count": 8, "uncompressedBytes": 10_000, "compressedBytes": 5_000},
+                        "other": {"count": 4, "uncompressedBytes": 40_000, "compressedBytes": 20_000},
+                    },
+                    "coreClrDiagnostics": {
+                        "files": [],
+                        "uncompressedBytes": diag_bytes,
+                        "compressedBytes": diag_bytes // 2,
+                        "developmentDiagnosticsPresent": is_dev_managed,
+                    },
+                    "hostElfDebugSections": [],
+                    "findings": findings,
+                }
+                return subprocess.CompletedProcess(argv, 0, json.dumps(doc), "")
+
             if script == "check_shipping_isolation.py":
                 iso_out = Path(arg_after("--out"))
                 iso_out.parent.mkdir(parents=True, exist_ok=True)
@@ -469,7 +610,7 @@ class BuildMatrixExecutionTests(unittest.TestCase):
 
         return runner, invocations
 
-    def test_mocked_full_8_cell_build_sdk_execution_and_pin_chaining(self):
+    def test_mocked_full_8_cell_build_sdk_execution_with_footprint_and_pin_chaining(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             tc = _make_fake_toolchain(root)
@@ -486,26 +627,33 @@ class BuildMatrixExecutionTests(unittest.TestCase):
             self.assertEqual(result["status"], "PASSED_OFFLINE_ONLY")
             self.assertEqual(result["deviceExecution"], "not_run")
             self.assertTrue(result["fullMatrix"])
-            self.assertEqual(result["stepsExecuted"], 23)
-            self.assertEqual(len(calls), 23)
+            self.assertEqual(result["stepsExecuted"], 31)
+            self.assertEqual(len(calls), 31)
             self.assertEqual(len(result["results"]), 8)
             self.assertEqual(result["matrixAudit"]["builds"], 8)
             self.assertEqual(result["matrixAudit"]["deviceExecution"], "not_run")
 
-            # Verify no unresolved placeholder tokens leaked into any command invocation
             for argv in calls:
                 for tok in argv:
                     self.assertFalse(tok.startswith("<") and tok.endswith(">"), f"unresolved token {tok} in {argv}")
 
-            # Verify every shipping cell ran shipping isolation and every development cell did not
             for ckey, info in result["results"].items():
                 self.assertEqual(info["apkVerify"]["status"], "PASSED_OFFLINE_ONLY")
+                fp = info["managedFootprint"]
+                self.assertIsNotNone(fp)
+                self.assertEqual(fp["status"], "PASSED_OFFLINE_ONLY")
+                self.assertEqual(fp["findingCount"], 0)
+                fp_file = Path(fp["reportPath"])
+                self.assertTrue(fp_file.is_file())
+                self.assertEqual(_sha(fp_file.read_bytes()), fp["reportSha256"])
                 if "/shipping/" in ckey:
+                    self.assertEqual(fp["coreClrDiagnosticsBytes"], 0)
                     self.assertEqual(info["shippingIsolation"]["status"], "PASSED")
                 else:
                     self.assertIsNone(info["shippingIsolation"])
+                    if ckey.endswith("/managed"):
+                        self.assertEqual(fp["coreClrDiagnosticsBytes"], 4_588_400)
 
-            # Verify summary file was persisted and matches returned summarySha256
             summary_path = Path(result["summaryPath"])
             self.assertTrue(summary_path.is_file())
             self.assertEqual(_sha(summary_path.read_bytes()), result["summarySha256"])
@@ -531,12 +679,15 @@ class BuildMatrixExecutionTests(unittest.TestCase):
             self.assertEqual(result["deviceExecution"], "not_run")
             self.assertFalse(result["fullMatrix"])
             self.assertEqual(result["matrixAudit"]["status"], "SKIPPED_PARTIAL_MATRIX")
-            self.assertEqual(len(calls), 5)
+            self.assertEqual(len(calls), 7)
 
     def test_mocked_execution_fail_closed_negatives_and_restore(self):
         cases = [
             ("fail_build_app", {"fail_stage": "build_app"}),
             ("fail_verify_apk", {"fail_stage": "verify_apk"}),
+            ("fail_footprint_exit", {"fail_stage": "check_managed_footprint"}),
+            ("fail_footprint_finding", {"footprint_finding": True}),
+            ("corrupt_footprint_pin", {"corrupt_footprint_pin": True}),
             ("fail_isolation_exit", {"fail_stage": "check_shipping_isolation"}),
             ("fail_isolation_findings", {"isolation_finding": True}),
             ("corrupt_receipt_pin", {"corrupt_receipt_pin": True}),
@@ -560,7 +711,6 @@ class BuildMatrixExecutionTests(unittest.TestCase):
                     with self.assertRaises(bm.MatrixBuildError):
                         bm.execute_matrix_build(cfg, runner=runner)
 
-            # Clean restore passes
             cfg_ok = bm.prepare_config(
                 out=root / "out_restore", project=_PROJECT_DIR,
                 toolchain_root=tc["toolchain_root"],
@@ -572,8 +722,141 @@ class BuildMatrixExecutionTests(unittest.TestCase):
             self.assertEqual(res["status"], "PASSED_OFFLINE_ONLY")
 
 
+class BuildMatrixCompareDirTests(unittest.TestCase):
+    def test_compare_dir_sdk3_vs_sdk4_improvement_regression_and_cli_determinism(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sdk3_apps = root / "run-sdk-3" / "apps"
+            sdk4_apps = root / "run-sdk-4" / "apps"
+            sdk3_apps.mkdir(parents=True)
+            sdk4_apps.mkdir(parents=True)
+
+            # Baseline (sdk-3): shipping managed has CoreCLR diag bloat + sources.json leak;
+            # shipping native has sources.json leak; dev managed preserves diag libs cleanly.
+            _make_synthetic_compare_package(
+                sdk3_apps, "apk-vulkan-shipping-managed",
+                backend="vulkan", profile="shipping", language="managed",
+                include_diag_libs=True, leak_sources_json_rodata=True,
+            )
+            _make_synthetic_compare_package(
+                sdk3_apps, "apk-vulkan-shipping-native",
+                backend="vulkan", profile="shipping", language="native",
+                include_diag_libs=False, leak_sources_json_rodata=True, extra_host_pad=256,
+            )
+            _make_synthetic_compare_package(
+                sdk3_apps, "apk-gles3-development-managed",
+                backend="gles3", profile="development", language="managed",
+                include_diag_libs=True, leak_sources_json_rodata=False,
+            )
+
+            # Candidate (sdk-4): strips CoreCLR diag libs in shipping + strips sources.json rodata;
+            # adds gles3/shipping/native.
+            _make_synthetic_compare_package(
+                sdk4_apps, "apk-vulkan-shipping-managed",
+                backend="vulkan", profile="shipping", language="managed",
+                include_diag_libs=False, leak_sources_json_rodata=False,
+            )
+            _make_synthetic_compare_package(
+                sdk4_apps, "apk-vulkan-shipping-native",
+                backend="vulkan", profile="shipping", language="native",
+                include_diag_libs=False, leak_sources_json_rodata=False, extra_host_pad=0,
+            )
+            _make_synthetic_compare_package(
+                sdk4_apps, "apk-gles3-development-managed",
+                backend="gles3", profile="development", language="managed",
+                include_diag_libs=True, leak_sources_json_rodata=False,
+            )
+            _make_synthetic_compare_package(
+                sdk4_apps, "apk-gles3-shipping-native",
+                backend="gles3", profile="shipping", language="native",
+                include_diag_libs=False, leak_sources_json_rodata=False,
+            )
+
+            diff = bm.compare_matrix_dirs(root / "run-sdk-3", root / "run-sdk-4")
+            self.assertEqual(diff["schema"], bm.DIFF_SCHEMA)
+            self.assertEqual(diff["deviceExecution"], "not_run")
+            self.assertEqual(diff["verdict"], "IMPROVED")
+            self.assertEqual(diff["summary"]["comparedCells"], 3)
+            self.assertEqual(diff["summary"]["addedCells"], ["gles3/shipping/native"])
+            self.assertEqual(diff["summary"]["removedCells"], [])
+            self.assertEqual(diff["summary"]["regressedCells"], [])
+            self.assertEqual(
+                diff["summary"]["improvedCells"],
+                ["vulkan/shipping/managed", "vulkan/shipping/native"],
+            )
+            self.assertLess(diff["summary"]["totalApkFileBytesDelta"], 0)
+            self.assertLess(diff["summary"]["totalCoreClrDiagnosticsBytesDelta"], 0)
+            self.assertEqual(diff["summary"]["totalFootprintFindingsBaseline"], 1)
+            self.assertEqual(diff["summary"]["totalFootprintFindingsCandidate"], 0)
+            self.assertEqual(diff["summary"]["totalIsolationFindingsBaseline"], 2)
+            self.assertEqual(diff["summary"]["totalIsolationFindingsCandidate"], 0)
+
+            vm_delta = diff["cells"]["vulkan/shipping/managed"]["delta"]
+            self.assertEqual(vm_delta["footprintFindingsResolved"], ["shipping_coreclr_diag_bloat"])
+            self.assertEqual(vm_delta["footprintFindingsAdded"], [])
+            self.assertEqual(vm_delta["isolationFindingsDelta"], -1)
+            self.assertTrue(vm_delta["improved"])
+            self.assertFalse(vm_delta["regressed"])
+
+            # Reversed comparison (sdk-4 -> sdk-3) MUST detect REGRESSION
+            reg = bm.compare_matrix_dirs(root / "run-sdk-4", root / "run-sdk-3")
+            self.assertEqual(reg["verdict"], "REGRESSION")
+            self.assertEqual(reg["summary"]["removedCells"], ["gles3/shipping/native"])
+            self.assertEqual(
+                reg["summary"]["regressedCells"],
+                ["vulkan/shipping/managed", "vulkan/shipping/native"],
+            )
+            self.assertEqual(
+                reg["cells"]["vulkan/shipping/managed"]["delta"]["footprintFindingsAdded"],
+                ["shipping_coreclr_diag_bloat"],
+            )
+
+            # Identical comparison is UNCHANGED
+            same = bm.compare_matrix_dirs(root / "run-sdk-4", root / "run-sdk-4")
+            self.assertEqual(same["verdict"], "UNCHANGED")
+            self.assertEqual(same["summary"]["totalApkFileBytesDelta"], 0)
+
+            # CLI determinism + --out + --fail-on-regression exit codes
+            script = _HERE / "build_matrix.py"
+            diff_out = root / "diff.json"
+            p1 = subprocess.run(
+                [sys.executable, "-B", str(script),
+                 "--compare-dir", str(root / "run-sdk-3"), str(root / "run-sdk-4"),
+                 "--out", str(diff_out), "--fail-on-regression"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p1.returncode, 0, p1.stderr)
+            p2 = subprocess.run(
+                [sys.executable, "-B", str(script),
+                 "--compare-dir", str(root / "run-sdk-3"), str(root / "run-sdk-4")],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p2.returncode, 0, p2.stderr)
+            self.assertEqual(p1.stdout, p2.stdout)
+            self.assertEqual(diff_out.read_text(encoding="utf-8"), p1.stdout)
+
+            p_reg = subprocess.run(
+                [sys.executable, "-B", str(script),
+                 "--compare-dir", str(root / "run-sdk-4"), str(root / "run-sdk-3"),
+                 "--fail-on-regression"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_reg.returncode, 1)
+            self.assertEqual(json.loads(p_reg.stdout)["verdict"], "REGRESSION")
+
+            # Duplicate cell in a flat dir must fail closed unless narrowed by glob
+            dup_dir = root / "dup_flat"
+            dup_dir.mkdir()
+            _make_synthetic_compare_package(dup_dir, "a1", backend="gles3", profile="shipping", language="native")
+            _make_synthetic_compare_package(dup_dir, "a2", backend="gles3", profile="shipping", language="native")
+            with self.assertRaisesRegex(bm.MatrixBuildError, "duplicate packages for cell"):
+                bm.compare_matrix_dirs(dup_dir, root / "run-sdk-4")
+            narrowed = bm.compare_matrix_dirs(dup_dir, root / "run-sdk-4", baseline_glob="a1")
+            self.assertEqual(narrowed["summary"]["comparedCells"], 1)
+
+
 class BuildMatrixLiveReadOnlyDryRunTests(unittest.TestCase):
-    def test_optional_readonly_dry_run_against_real_novaruns_toolchain_and_lbship04(self):
+    def test_optional_readonly_dry_run_and_compare_dir_against_real_novaruns(self):
         required = (
             _REAL_TOOLCHAIN / "android-sdk",
             _REAL_TOOLCHAIN / "jdk",
@@ -583,11 +866,13 @@ class BuildMatrixLiveReadOnlyDryRunTests(unittest.TestCase):
             _REAL_RUN_ROOT / "content-1/dev-p/current.json",
             _REAL_RUN_ROOT / "content-1/ship-q/current.json",
             _REAL_RUN_ROOT / "apk4-gles3-dm/src/project",
+            _REAL_RUN_ROOT / "apk3-gles3-sn/receipt.json",
+            _REAL_RUN_ROOT / "apk4-vulkan-sm/receipt.json",
         )
         if not all(p.exists() for p in required):
             self.skipTest("real F:/NovaRuns LBPORT-04-toolchain / LBSHIP04-android artifacts not present")
 
-        # Snapshot top-level entries before dry-run to prove strictly read-only behavior
+        # Snapshot top-level entries before tests to prove strictly read-only behavior
         tc_before = sorted(p.name for p in _REAL_TOOLCHAIN.iterdir())
         run_before = sorted(p.name for p in _REAL_RUN_ROOT.iterdir())
 
@@ -602,7 +887,7 @@ class BuildMatrixLiveReadOnlyDryRunTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_root = Path(tmp)
 
-            # 1) Read-only dry-run reusing pinned kit-4 across all 8 cells
+            # 1) Read-only dry-run reusing pinned kit-4 across all 8 cells (29 steps incl. 8 footprint)
             out_kit4 = tmp_root / "dryrun_kit4"
             p_kit4 = subprocess.run([
                 sys.executable, "-B", str(script),
@@ -620,11 +905,11 @@ class BuildMatrixLiveReadOnlyDryRunTests(unittest.TestCase):
             self.assertEqual(plan_kit4["deviceExecution"], "not_run")
             self.assertEqual(plan_kit4["sdkMode"], "reuse_kit")
             self.assertEqual(len(plan_kit4["cells"]), 8)
-            self.assertEqual(len(plan_kit4["steps"]), 21)
+            self.assertEqual(len(plan_kit4["steps"]), 29)
             self.assertEqual(plan_kit4["pins"]["kitPin"], kit4_pin)
             self.assertFalse(out_kit4.exists())
 
-            # 2) Read-only dry-run reusing pinned sdk-3 across all 8 cells
+            # 2) Read-only dry-run reusing pinned sdk-3 across all 8 cells (30 steps)
             out_sdk3 = tmp_root / "dryrun_sdk3"
             p_sdk3 = subprocess.run([
                 sys.executable, "-B", str(script),
@@ -639,7 +924,7 @@ class BuildMatrixLiveReadOnlyDryRunTests(unittest.TestCase):
             plan_sdk3 = json.loads(p_sdk3.stdout)
             self.assertEqual(plan_sdk3["status"], "DRY_RUN_READY")
             self.assertEqual(plan_sdk3["sdkMode"], "reuse_sdk")
-            self.assertEqual(len(plan_sdk3["steps"]), 22)
+            self.assertEqual(len(plan_sdk3["steps"]), 30)
             self.assertEqual(plan_sdk3["pins"]["sdkPin"], sdk3_pin)
             self.assertFalse(out_sdk3.exists())
 
@@ -655,6 +940,43 @@ class BuildMatrixLiveReadOnlyDryRunTests(unittest.TestCase):
                 "--dry-run",
             ], capture_output=True, text=True, check=False)
             self.assertEqual(p_bad.returncode, 1)
+
+            # 4) Read-only --compare-dir on real LBSHIP04-android APKs (apk3-* vs apk4-*)
+            diff_file = tmp_root / "real_diff.json"
+            p_cmp = subprocess.run([
+                sys.executable, "-B", str(script),
+                "--compare-dir", str(_REAL_RUN_ROOT), str(_REAL_RUN_ROOT),
+                "--baseline-glob", "apk3-*",
+                "--candidate-glob", "apk4-*",
+                "--out", str(diff_file),
+            ], capture_output=True, text=True, check=False)
+            self.assertEqual(p_cmp.returncode, 0, p_cmp.stderr)
+            real_diff = json.loads(p_cmp.stdout)
+            self.assertEqual(real_diff["schema"], bm.DIFF_SCHEMA)
+            self.assertEqual(real_diff["deviceExecution"], "not_run")
+            self.assertEqual(real_diff["baseline"]["cellCount"], 2)
+            self.assertEqual(real_diff["candidate"]["cellCount"], 2)
+            # Historical apk4-vulkan-sm surfaces the #39 shipping_coreclr_diag_bloat (4,588,400 B)
+            sm_cell = real_diff["cells"]["vulkan/shipping/managed"]["candidate"]
+            self.assertEqual(sm_cell["footprint"]["findingCodes"], ["shipping_coreclr_diag_bloat"])
+            self.assertEqual(sm_cell["footprint"]["coreClrDiagnosticsBytes"], 4_588_400)
+            # Historical apk3-gles3-sn / apk3-vulkan-sn surface 0 footprint findings & 1 DEV_SOURCE_MAP_REF finding
+            sn_cell = real_diff["cells"]["gles3/shipping/native"]["baseline"]
+            self.assertEqual(sn_cell["footprint"]["findingCount"], 0)
+            self.assertEqual(sn_cell["shippingIsolation"]["ruleCounts"], {"DEV_SOURCE_MAP_REF": 1})
+
+            # 5) Read-only --compare-dir comparing apk-gles3-sn-2 vs apk3-gles3-sn (same cell!)
+            if (_REAL_RUN_ROOT / "apk-gles3-sn-2/receipt.json").is_file():
+                p_same_cell = subprocess.run([
+                    sys.executable, "-B", str(script),
+                    "--compare-dir", str(_REAL_RUN_ROOT), str(_REAL_RUN_ROOT),
+                    "--baseline-glob", "apk-gles3-sn-2",
+                    "--candidate-glob", "apk3-gles3-sn",
+                ], capture_output=True, text=True, check=False)
+                self.assertEqual(p_same_cell.returncode, 0, p_same_cell.stderr)
+                same_diff = json.loads(p_same_cell.stdout)
+                self.assertEqual(same_diff["summary"]["comparedCells"], 1)
+                self.assertEqual(same_diff["cells"]["gles3/shipping/native"]["status"], "COMPARED")
 
         # Prove F:/NovaRuns was not modified
         self.assertEqual(sorted(p.name for p in _REAL_TOOLCHAIN.iterdir()), tc_before)

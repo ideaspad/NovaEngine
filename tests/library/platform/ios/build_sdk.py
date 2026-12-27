@@ -38,7 +38,7 @@ XCODE_MIN_VERSION = (27, 0, 0)
 MSL_MIN_VERSION_STR = "2.4"
 TARGET_TRIPLE_PREFIX = "arm64-apple-ios"
 
-EXPECTED_SDK_ARCHIVES = (
+EXPECTED_BASE_SDK_ARCHIVES = (
     "runtime/lib/libnova_runtime.a",
     "modules/lib/libnova_services.a",
     "ship/lib/libnova_halo.a",
@@ -50,7 +50,14 @@ EXPECTED_SDK_ARCHIVES = (
     "graphics/metal/ship/lib/libnova_graphics.a",
 )
 
-REQUIRED_SDK_METADATA = (
+EXPECTED_RESOURCES_SHIP_ARCHIVES = (
+    "resources/ship/lib/libnova_resources.a",
+    "resources/ship/lib/libnova_world_resources.a",
+)
+
+EXPECTED_SDK_ARCHIVES = EXPECTED_BASE_SDK_ARCHIVES + EXPECTED_RESOURCES_SHIP_ARCHIVES
+
+REQUIRED_BASE_SDK_METADATA = (
     "runtime/lib/cmake/NovaRuntime/NovaRuntimeConfig.cmake",
     "modules/lib/cmake/NovaModules/NovaModulesConfig.cmake",
     "ship/lib/cmake/NovaHalo/NovaHaloConfig.cmake",
@@ -63,6 +70,12 @@ REQUIRED_SDK_METADATA = (
     "graphics/metal/dev/lib/cmake/NovaGraphics/NovaGraphicsConfig.cmake",
     "graphics/metal/ship/lib/cmake/NovaGraphics/NovaGraphicsConfig.cmake",
 )
+
+REQUIRED_RESOURCES_SHIP_METADATA = (
+    "resources/ship/lib/cmake/NovaResources/NovaResourcesConfig.cmake",
+)
+
+REQUIRED_SDK_METADATA = REQUIRED_BASE_SDK_METADATA + REQUIRED_RESOURCES_SHIP_METADATA
 
 FORBIDDEN_SDK_SUFFIXES = (
     ".dylib",
@@ -386,7 +399,7 @@ def plan_sdk_steps(
     xcode_version: str = "27.0",
     python_exe: str | None = None,
 ) -> list[dict]:
-    """Return the deterministic 8-component CMake install plan for the iOS arm64 Metal SDK."""
+    """Return the deterministic 9-component CMake install plan for the iOS arm64 Metal SDK."""
     min_os_clean = validate_min_os(min_os)
     xcode_ver_norm, _ = parse_xcode_version(xcode_version)
     sysroot_str = str(sysroot).replace("\\", "/")
@@ -415,11 +428,11 @@ def plan_sdk_steps(
     language_dir = sdk / "language"
     world_dir = sdk / "world"
     resources_dir = sdk / "resources"
+    resources_ship_dir = sdk / "resources/ship"
 
     common_gfx = [
         f"-DNovaRuntime_DIR={(runtime_dir / 'lib/cmake/NovaRuntime').as_posix()}",
         f"-DNovaWorld_DIR={(world_dir / 'lib/cmake/NovaWorld').as_posix()}",
-        f"-DNovaResources_DIR={(resources_dir / 'lib/cmake/NovaResources').as_posix()}",
         "-DNOVA_GRAPHICS_TESTS=OFF",
         "-DNOVA_GRAPHICS_TRACE=OFF",
         "-DNOVA_GRAPHICS_METAL=ON",
@@ -478,6 +491,19 @@ def plan_sdk_steps(
             "cmakeArgs": [
                 *common_cmake,
                 "-DNOVA_RESOURCES_WORLD=ON",
+                "-DNOVA_RESOURCES_SHIPPING_STRIP=OFF",
+                f"-DNovaRuntime_DIR={(runtime_dir / 'lib/cmake/NovaRuntime').as_posix()}",
+                f"-DNovaWorld_DIR={(world_dir / 'lib/cmake/NovaWorld').as_posix()}",
+            ],
+        },
+        {
+            "name": "resources-ship",
+            "source": repo_root / "engine/asset/library",
+            "prefix": resources_ship_dir,
+            "cmakeArgs": [
+                *common_cmake,
+                "-DNOVA_RESOURCES_WORLD=ON",
+                "-DNOVA_RESOURCES_SHIPPING_STRIP=ON",
                 f"-DNovaRuntime_DIR={(runtime_dir / 'lib/cmake/NovaRuntime').as_posix()}",
                 f"-DNovaWorld_DIR={(world_dir / 'lib/cmake/NovaWorld').as_posix()}",
             ],
@@ -489,6 +515,7 @@ def plan_sdk_steps(
             "cmakeArgs": [
                 *common_cmake,
                 *common_gfx,
+                f"-DNovaResources_DIR={(resources_dir / 'lib/cmake/NovaResources').as_posix()}",
                 "-DNOVA_SHIPPING=OFF",
             ],
         },
@@ -499,6 +526,7 @@ def plan_sdk_steps(
             "cmakeArgs": [
                 *common_cmake,
                 *common_gfx,
+                f"-DNovaResources_DIR={(resources_ship_dir / 'lib/cmake/NovaResources').as_posix()}",
                 "-DNOVA_SHIPPING=ON",
             ],
         },
@@ -538,14 +566,28 @@ def inventory_sdk(sdk: Path) -> dict[str, str]:
     return result
 
 
-def verify_installed_sdk(sdk: Path, *, files: dict[str, str] | None = None) -> dict:
+def verify_installed_sdk(
+    sdk: Path,
+    *,
+    files: dict[str, str] | None = None,
+    require_resources_ship: bool = False,
+) -> dict:
     """Verify static archives, CMake config files, and iOS NovaLanguage manifest.json."""
     actual = inventory_sdk(sdk) if files is None else files
-    for archive in EXPECTED_SDK_ARCHIVES:
+    for archive in EXPECTED_BASE_SDK_ARCHIVES:
         _require(archive in actual, f"missing required iOS SDK static archive: {archive}")
         _require((sdk / archive).stat().st_size > 0, f"empty iOS SDK static archive: {archive}")
-    for meta in REQUIRED_SDK_METADATA:
+    for meta in REQUIRED_BASE_SDK_METADATA:
         _require(meta in actual, f"missing required iOS SDK metadata file: {meta}")
+
+    has_resources_ship_entries = any(k.startswith("resources/ship/") for k in actual)
+    check_resources_ship = require_resources_ship or has_resources_ship_entries
+    if check_resources_ship:
+        for archive in EXPECTED_RESOURCES_SHIP_ARCHIVES:
+            _require(archive in actual, f"missing required iOS SDK shipping resources archive: {archive}")
+            _require((sdk / archive).stat().st_size > 0, f"empty iOS SDK shipping resources archive: {archive}")
+        for meta in REQUIRED_RESOURCES_SHIP_METADATA:
+            _require(meta in actual, f"missing required iOS SDK shipping resources metadata: {meta}")
 
     lang_manifest_path = sdk / "language/share/NovaLanguage/manifest.json"
     manifest = _load_strict_json(lang_manifest_path.read_bytes(), "language/share/NovaLanguage/manifest.json")
@@ -558,10 +600,12 @@ def verify_installed_sdk(sdk: Path, *, files: dict[str, str] | None = None) -> d
         and _HEX64_RE.fullmatch(manifest["buildId"]) is not None,
         f"incompatible iOS NovaLanguage manifest.json: {manifest!r}",
     )
+    archive_count = len(EXPECTED_SDK_ARCHIVES) if check_resources_ship else len(EXPECTED_BASE_SDK_ARCHIVES)
     return {
         "languageBuildId": manifest["buildId"],
-        "archiveCount": len(EXPECTED_SDK_ARCHIVES),
+        "archiveCount": archive_count,
         "fileCount": len(actual),
+        "resourcesShip": check_resources_ship,
     }
 
 
@@ -575,7 +619,7 @@ def _atomic_write_bytes(path: Path, data: bytes) -> str:
     return digest
 
 
-def verify_sdk_package(out_dir: Path, pin: str) -> dict:
+def verify_sdk_package(out_dir: Path, pin: str, *, require_resources_ship: bool = False) -> dict:
     """Offline-verify an installed iOS SDK directory against its pinned sdk.json SHA-256."""
     _require(isinstance(pin, str) and _HEX64_RE.fullmatch(pin) is not None, f"invalid sdkPin: {pin!r}")
     _check_ancestors_plain(out_dir)
@@ -596,7 +640,7 @@ def verify_sdk_package(out_dir: Path, pin: str) -> dict:
     if actual_files != expected_files:
         bad = sorted(k for k in actual_files.keys() | expected_files.keys() if actual_files.get(k) != expected_files.get(k))
         raise IosSdkValidationError(f"sdk/ contents disagree with sdk.json: {bad[:5]}")
-    summary = verify_installed_sdk(sdk_dir, files=actual_files)
+    summary = verify_installed_sdk(sdk_dir, files=actual_files, require_resources_ship=require_resources_ship)
     return {
         "schema": "nova.platform.ios.sdk_verify.v1",
         "status": "PASSED_OFFLINE_ONLY",
@@ -605,6 +649,7 @@ def verify_sdk_package(out_dir: Path, pin: str) -> dict:
         "sdkPin": pin,
         "files": len(actual_files),
         "languageBuildId": summary["languageBuildId"],
+        "resourcesShip": summary["resourcesShip"],
     }
 
 
@@ -701,7 +746,7 @@ def build_ios_sdk(
         _cmake_install(work, step, jobs=jobs, env=env, cmake_exe=cmake_exe, runner=run_cmd)
 
     files = inventory_sdk(sdk)
-    summary = verify_installed_sdk(sdk, files=files)
+    summary = verify_installed_sdk(sdk, files=files, require_resources_ship=True)
     manifest_bytes = _canonical_json_bytes(files)
     manifest_path = out_resolved / "sdk.json"
     pin = _atomic_write_bytes(manifest_path, manifest_bytes)
@@ -712,6 +757,7 @@ def build_ios_sdk(
         "arch": "arm64",
         "backend": "metal",
         "staticOnly": True,
+        "resourcesShip": "resources/ship",
         "languageBuildId": summary["languageBuildId"],
         "sdkPin": pin,
         "files": len(files),
@@ -735,6 +781,7 @@ def build_ios_sdk(
         "sdkPin": pin,
         "sdkMeta": str(meta_path),
         "sdkMetaPin": meta_pin,
+        "resourcesShip": "resources/ship",
         "files": len(files),
         "languageBuildId": summary["languageBuildId"],
         "toolchain": meta["toolchain"],
@@ -752,7 +799,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--plan-only",
         action="store_true",
-        help="Emit the deterministic 8-component iOS SDK CMake plan without building (host-portable)",
+        help="Emit the deterministic 9-component iOS SDK CMake plan without building (host-portable)",
     )
     args = parser.parse_args(argv)
     try:

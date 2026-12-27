@@ -1,0 +1,48 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- HOST CONTRACT ONLY / MAC-HANDOFF-REQUIRED: LBPORT-03 iOS managed transport probe (ADR-0031). -->
+  <PropertyGroup>
+    <TargetFramework>net10.0-ios</TargetFramework>
+    <RuntimeIdentifier>ios-arm64</RuntimeIdentifier>
+    <OutputType>Exe</OutputType>
+    <AssemblyName Condition="'$(AssemblyName)' == ''">NovaIosProbe</AssemblyName>
+    <SupportedOSPlatformVersion>15.0</SupportedOSPlatformVersion>
+    <ApplicationId Condition="'$(ApplicationId)' == ''">org.novaengine.lbport03</ApplicationId>
+    <PublishAot>true</PublishAot>
+    <PublishTrimmed>true</PublishTrimmed>
+    <UseInterpreter>false</UseInterpreter>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <Deterministic>true</Deterministic>
+    <ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="Program.cs" />
+    <Compile Include="../shared/Transport.cs" Link="Transport.cs" />
+
+    <!-- Direct static P/Invoke bindings for NativeAOT: zero dynamic library loading. -->
+    <DirectPInvoke Include="__Internal" />
+    <DirectPInvoke Include="nova_transport" />
+
+    <NativeReference Include="$(NovaProbeLibrary)" Condition="'$(NovaProbeLibrary)' != ''">
+      <Kind>Static</Kind>
+      <ForceLoad>True</ForceLoad>
+      <SmartLink>False</SmartLink>
+      <IsCxx>True</IsCxx>
+      <Frameworks>UIKit Foundation</Frameworks>
+    </NativeReference>
+  </ItemGroup>
+
+  <Target Name="ValidateNovaIosProbeBaseline" BeforeTargets="BeforeBuild">
+    <Error Condition="'$(RuntimeIdentifier)' != 'ios-arm64'"
+           Text="ADR-0031 / LBPORT-03 requires RuntimeIdentifier=ios-arm64; simulator or non-arm64 builds are rejected." />
+    <Error Condition="'$(SupportedOSPlatformVersion)' != '15.0'"
+           Text="ADR-0031 / LBPORT-03 requires SupportedOSPlatformVersion=15.0; deployment floor must not drift." />
+    <Error Condition="'$(PublishAot)' != 'true' or '$(UseInterpreter)' != 'false'"
+           Text="LBPORT-03 requires PublishAot=true and UseInterpreter=false (static AOT only)." />
+  </Target>
+</Project>

@@ -666,6 +666,29 @@ def check_ipa_archive(
     }
 
 
+def resolve_resources_root(sdk: Path, *, development: bool) -> Path:
+    """Prefer shipping-stripped sdk/resources/ship for Shipping builds when present.
+
+    Falls back to sdk/resources when resources/ship is absent (backward compatibility
+    with pre-split SDKs), while failing closed if resources/ship exists but is
+    incomplete or symlinked. Development builds always use sdk/resources.
+    """
+    if development:
+        return sdk / "resources"
+    ship_root = sdk / "resources/ship"
+    if not os.path.lexists(ship_root):
+        return sdk / "resources"
+    _require(not ship_root.is_symlink() and ship_root.is_dir(), f"invalid resources/ship entry in iOS SDK: {ship_root}")
+    res_archive = ship_root / "lib/libnova_resources.a"
+    world_res_archive = ship_root / "lib/libnova_world_resources.a"
+    _require(
+        res_archive.is_file() and world_res_archive.is_file(),
+        f"incomplete shipping resources SDK under {ship_root} "
+        "(expected both libnova_resources.a and libnova_world_resources.a)",
+    )
+    return ship_root
+
+
 def _packages(sdk: Path, build_dir: Path, manifest: dict, development: bool) -> dict[str, str]:
     paths = (build_dir / "packages.txt").read_text(encoding="utf-8").splitlines()
     selected = [Path(name).resolve(strict=True) for name in paths[1:]]
@@ -673,13 +696,14 @@ def _packages(sdk: Path, build_dir: Path, manifest: dict, development: bool) -> 
     metal_gfx = sdk / f"graphics/metal/{profile}/lib/libnova_graphics.a"
     flat_gfx = sdk / f"graphics/{profile}/lib/libnova_graphics.a"
     gfx_archive = metal_gfx if metal_gfx.is_file() else flat_gfx
+    res_root = resolve_resources_root(sdk, development=development)
     expected = [
         gfx_archive,
         sdk / "language/lib/libnova_language.a",
         sdk / "ship/lib/libnova_halo.a",
-        sdk / "resources/lib/libnova_world_resources.a",
+        res_root / "lib/libnova_world_resources.a",
         sdk / "world/lib/libnova_world.a",
-        sdk / "resources/lib/libnova_resources.a",
+        res_root / "lib/libnova_resources.a",
         sdk / "runtime/lib/libnova_runtime.a",
     ]
     _require(
@@ -1112,6 +1136,8 @@ def build(
     bundle_id = str(options.get("bundle_id") or DEFAULT_BUNDLE_ID)
     app_version = str(options.get("app_version") or DEFAULT_APP_VERSION)
     build_number = str(options.get("build_number") or DEFAULT_BUILD_NUMBER)
+    res_root = resolve_resources_root(sdk, development=development)
+    resources_shipping_stripped = (not development) and (res_root == sdk / "resources/ship")
 
     build_dir = work / "native"
     build_dir.mkdir()
@@ -1125,6 +1151,8 @@ def build(
         f"-DCMAKE_OSX_DEPLOYMENT_TARGET={IOS_MIN_VERSION_STR}",
         "-DCMAKE_BUILD_TYPE=Release",
         f"-DNOVA_LIBRARY_SDK={sdk}",
+        f"-DNovaResources_DIR={res_root / 'lib/cmake/NovaResources'}",
+        f"-DNOVA_RESOURCES_SHIPPING_STRIP={'ON' if resources_shipping_stripped else 'OFF'}",
         f"-DNOVA_LIBRARY_BUILD_ID={build_id}",
         f"-DNOVA_LIBRARY_MANAGED={'ON' if managed else 'OFF'}",
         f"-DNOVA_LIBRARY_DEVELOPMENT={'ON' if development else 'OFF'}",
@@ -1182,6 +1210,7 @@ def build(
         forbidden_roots=forbidden_roots,
     )
 
+    isolation_info["resourcesShippingStripped"] = resources_shipping_stripped
     return {
         "entry": f"{DEFAULT_EXECUTABLE}.ipa",
         "backend": "metal",

@@ -1,11 +1,16 @@
 """Single-command SPEC-010 LIB readiness dashboard runner.
 
-Invokes all five read-only SPEC-010 LIB auditors:
-  1. scripts/library/check_lib_stl.py           (ADR-0012 zero-STL scan)
-  2. scripts/library/check_lib_evidence.py      (SPEC-010 independent-review audit)
-  3. tests/library/audit/check_public_surface.py (LBAUDIT-01 public header surface)
-  4. tests/library/audit/check_abi_parity.py     (LBAUDIT-01 C++/C#/Python ABI parity)
+Invokes all ten read-only SPEC-010 LIB auditors:
+  1. scripts/library/check_lib_stl.py                (ADR-0012 zero-STL scan)
+  2. scripts/library/check_lib_evidence.py           (SPEC-010 independent-review audit)
+  3. tests/library/audit/check_public_surface.py     (LBAUDIT-01 public header surface)
+  4. tests/library/audit/check_abi_parity.py         (LBAUDIT-01 C++/C#/Python ABI parity)
   5. tests/library/audit/inventory_legacy_callers.py (LBAUDIT-02 legacy caller inventory)
+  6. tests/library/audit/check_cmake_exports.py      (LBAUDIT-01 CMake export & DAG audit)
+  7. tests/library/audit/check_symbol_visibility.py  (LBAUDIT-01 C ABI symbol visibility)
+  8. tests/library/audit/check_fault_coverage.py     (LBAUDIT-01 fault/status enum coverage)
+  9. tests/library/audit/check_deterministic_builds.py (LBAUDIT-01 deterministic & shipping hygiene)
+ 10. tests/library/audit/check_doc_code_sync.py      (SPEC-010 doc-to-code sync audit)
 
 Emits deterministic text or --json output and honestly separates the automated
 engineering_gate from product_release_gate ("BLOCKED" whenever physical-device
@@ -220,6 +225,36 @@ AUDITOR_SPECS: tuple[AuditorSpec, ...] = (
         script_relpath="tests/library/audit/inventory_legacy_callers.py",
         args_factory=lambda root: ("--repo-root", str(root), "--format", "json"),
     ),
+    AuditorSpec(
+        id="cmake_exports",
+        title="LBAUDIT-01 CMake Exports & DAG",
+        script_relpath="tests/library/audit/check_cmake_exports.py",
+        args_factory=lambda root: ("--repo-root", str(root), "--json"),
+    ),
+    AuditorSpec(
+        id="symbol_visibility",
+        title="LBAUDIT-01 C ABI Symbol Visibility",
+        script_relpath="tests/library/audit/check_symbol_visibility.py",
+        args_factory=lambda root: ("--repo-root", str(root), "--json"),
+    ),
+    AuditorSpec(
+        id="fault_coverage",
+        title="LBAUDIT-01 Fault & Status Coverage",
+        script_relpath="tests/library/audit/check_fault_coverage.py",
+        args_factory=lambda root: ("--repo-root", str(root), "--json"),
+    ),
+    AuditorSpec(
+        id="deterministic_builds",
+        title="LBAUDIT-01 Deterministic & Shipping Builds",
+        script_relpath="tests/library/audit/check_deterministic_builds.py",
+        args_factory=lambda root: ("--repo-root", str(root), "--json"),
+    ),
+    AuditorSpec(
+        id="doc_code_sync",
+        title="SPEC-010 Doc-to-Code Sync",
+        script_relpath="tests/library/audit/check_doc_code_sync.py",
+        args_factory=lambda root: ("--repo-root", str(root), "--json"),
+    ),
 )
 
 RunnerFn = Callable[[AuditorSpec, Path, Sequence[str], int], SubprocessOutcome]
@@ -258,6 +293,39 @@ def _format_check_detail(check: CheckResult) -> str:
             f"matched={s.get('total_matched_files', 0)}, "
             f"lib_leaks={s.get('lib_leak_count', 0)}, "
             f"ready_to_retire={s.get('all_legacy_entries_ready_to_retire', False)}"
+        )
+    if check.id == "cmake_exports":
+        return (
+            f"packages={s.get('package_count', 0)}, "
+            f"targets={s.get('target_count', 0)}, "
+            f"findings={s.get('finding_count', 0)}"
+        )
+    if check.id == "symbol_visibility":
+        return (
+            f"files={s.get('total_files', 0)} "
+            f"(public={s.get('public_headers', 0)}, shells={s.get('shell_files', 0)}), "
+            f"extern_c={s.get('extern_c_records', 0)}, "
+            f"findings={s.get('total_findings', 0)}"
+        )
+    if check.id == "fault_coverage":
+        return (
+            f"checks={s.get('checks_passed', 0)}/{s.get('checks_total', 0)}, "
+            f"faults={s.get('fault_covered', 0)}/{s.get('fault_declared', 0)}, "
+            f"findings={s.get('findings_count', 0)}"
+        )
+    if check.id == "deterministic_builds":
+        platforms = ",".join(s.get("platforms", ())) or "-"
+        return (
+            f"files={s.get('checked_file_count', 0)}, "
+            f"platforms={platforms}, "
+            f"findings={s.get('finding_count', 0)}"
+        )
+    if check.id == "doc_code_sync":
+        return (
+            f"docs={s.get('docs_scanned', 0)}, "
+            f"links={s.get('relative_links_checked', 0)}, "
+            f"cli_flags={s.get('cli_flags_checked', 0)}, "
+            f"findings={s.get('finding_count', 0)}"
         )
     return f"rc={check.returncode}"
 
@@ -437,20 +505,124 @@ def _evaluate_auditor(
         missing_roots = inv.get("missing_scan_roots", [])
         ok = (
             outcome.returncode == 0
+            and type(lib_leak_count) is int
             and lib_leak_count == 0
+            and isinstance(missing_roots, list)
             and not missing_roots
         )
         ext_counts = inv.get("external_status_counts", {})
         summary = {
             "scanned_text_files": inv.get("scanned_text_files", 0),
             "total_matched_files": inv.get("total_matched_files", 0),
-            "lib_leak_count": lib_leak_count,
+            "lib_leak_count": lib_leak_count if type(lib_leak_count) is int else -1,
             "missing_scan_roots": list(missing_roots) if isinstance(missing_roots, list) else [],
             "all_legacy_entries_ready_to_retire": bool(inv.get("all_legacy_entries_ready_to_retire", False)),
             "external_status_counts": dict(sorted(ext_counts.items())) if isinstance(ext_counts, dict) else {},
             "checklist_sha256": payload.get("checklist_sha256", ""),
         }
         error = None if ok else f"lib_leak_count={lib_leak_count}, rc={outcome.returncode}"
+    elif spec.id == "cmake_exports":
+        finding_count = payload.get("finding_count", -1)
+        findings = payload.get("findings", [])
+        ok = (
+            outcome.returncode == 0
+            and payload.get("passed") is True
+            and type(finding_count) is int
+            and finding_count == 0
+            and isinstance(findings, list)
+            and len(findings) == 0
+        )
+        summary = {
+            "package_count": payload.get("package_count", 0),
+            "target_count": payload.get("target_count", 0),
+            "finding_count": finding_count if type(finding_count) is int else -1,
+        }
+        error = None if ok else f"cmake_exports findings={finding_count}, rc={outcome.returncode}"
+    elif spec.id == "symbol_visibility":
+        sym = payload.get("summary", {}) if isinstance(payload.get("summary"), dict) else {}
+        total_findings = sym.get("total_findings", -1)
+        findings = payload.get("findings", [])
+        ok = (
+            outcome.returncode == 0
+            and payload.get("passed") is True
+            and type(total_findings) is int
+            and total_findings == 0
+            and isinstance(findings, list)
+            and len(findings) == 0
+        )
+        summary = {
+            "total_files": sym.get("total_files", 0),
+            "public_headers": sym.get("public_headers", 0),
+            "shell_files": sym.get("shell_files", 0),
+            "extern_c_records": sym.get("extern_c_records", 0),
+            "total_findings": total_findings if type(total_findings) is int else -1,
+        }
+        error = None if ok else f"symbol_visibility findings={total_findings}, rc={outcome.returncode}"
+    elif spec.id == "fault_coverage":
+        findings = payload.get("findings", [])
+        findings_count = len(findings) if isinstance(findings, list) else -1
+        fsum = payload.get("summary", {}) if isinstance(payload.get("summary"), dict) else {}
+        checks_passed = payload.get("checks_passed", 0)
+        checks_total = payload.get("checks_total", 0)
+        ok = (
+            outcome.returncode == 0
+            and payload.get("ok") is True
+            and findings_count == 0
+            and type(checks_passed) is int
+            and type(checks_total) is int
+            and checks_total > 0
+            and checks_passed == checks_total
+        )
+        summary = {
+            "checked_files_count": len(payload.get("checked_files", [])) if isinstance(payload.get("checked_files"), list) else 0,
+            "checks_passed": checks_passed if type(checks_passed) is int else 0,
+            "checks_total": checks_total if type(checks_total) is int else 0,
+            "fault_covered": fsum.get("faultCoveredCount", 0),
+            "fault_declared": fsum.get("faultDeclaredCount", 0),
+            "failure_point_covered": fsum.get("failurePointCoveredCount", 0),
+            "failure_point_declared": fsum.get("failurePointDeclaredCount", 0),
+            "findings_count": findings_count,
+        }
+        error = None if ok else f"fault_coverage findings={findings_count}, rc={outcome.returncode}"
+    elif spec.id == "deterministic_builds":
+        finding_count = payload.get("findingCount", -1)
+        findings = payload.get("findings", [])
+        platforms = payload.get("platforms", [])
+        ok = (
+            outcome.returncode == 0
+            and payload.get("status") == "PASSED"
+            and type(finding_count) is int
+            and finding_count == 0
+            and isinstance(findings, list)
+            and len(findings) == 0
+        )
+        summary = {
+            "checked_file_count": payload.get("checkedFileCount", 0),
+            "platforms": list(platforms) if isinstance(platforms, list) else [],
+            "finding_count": finding_count if type(finding_count) is int else -1,
+        }
+        error = None if ok else f"deterministic_builds status={payload.get('status')!r}, findings={finding_count}, rc={outcome.returncode}"
+    elif spec.id == "doc_code_sync":
+        dsum = payload.get("summary", {}) if isinstance(payload.get("summary"), dict) else {}
+        finding_count = dsum.get("finding_count", -1)
+        findings = payload.get("findings", [])
+        ok = (
+            outcome.returncode == 0
+            and dsum.get("ok") is True
+            and type(finding_count) is int
+            and finding_count == 0
+            and isinstance(findings, list)
+            and len(findings) == 0
+        )
+        summary = {
+            "docs_scanned": dsum.get("docs_scanned", 0),
+            "relative_links_checked": dsum.get("relative_links_checked", 0),
+            "repo_paths_checked": dsum.get("repo_paths_checked", 0),
+            "cli_flags_checked": dsum.get("cli_flags_checked", 0),
+            "finding_count": finding_count if type(finding_count) is int else -1,
+            "report_sha256": payload.get("report_sha256", ""),
+        }
+        error = None if ok else f"doc_code_sync findings={finding_count}, rc={outcome.returncode}"
     else:
         ok = outcome.returncode == 0
         summary = {}
@@ -490,7 +662,7 @@ def run_readiness_dashboard(
     timeout: int = DEFAULT_TIMEOUT_SECONDS,
     runner: RunnerFn | None = None,
 ) -> ReadinessReport:
-    """Execute all 5 SPEC-010 LIB auditors and aggregate readiness gates."""
+    """Execute all 10 SPEC-010 LIB auditors and aggregate readiness gates."""
     resolved_root = repo_root.resolve()
     exec_fn = _default_runner if runner is None else runner
 
@@ -623,7 +795,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         choices=("engineering", "release"),
         default="engineering",
         help=(
-            "Exit-code policy: 'engineering' exits 0 iff all 5 automated checks pass "
+            "Exit-code policy: 'engineering' exits 0 iff all 10 automated checks pass "
             "(default; still reports product_release_gate=BLOCKED); 'release' exits 2 "
             "when product_release_gate is BLOCKED."
         ),

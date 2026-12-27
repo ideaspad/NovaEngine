@@ -166,6 +166,56 @@ def _make_clean_payloads(
                 "global_lbaudit_gate_blockers": legacy_blockers,
             },
         },
+        "cmake_exports": {
+            "passed": True,
+            "package_count": 9,
+            "target_count": 11,
+            "finding_count": 0,
+            "findings": [],
+        },
+        "symbol_visibility": {
+            "passed": True,
+            "summary": {
+                "total_files": 29,
+                "public_headers": 21,
+                "shell_files": 8,
+                "extern_c_records": 33,
+                "total_findings": 0,
+            },
+            "findings": [],
+        },
+        "fault_coverage": {
+            "ok": True,
+            "checked_files": ["a", "b"],
+            "checks_passed": 8,
+            "checks_total": 8,
+            "summary": {
+                "faultCoveredCount": 28,
+                "faultDeclaredCount": 28,
+                "failurePointCoveredCount": 9,
+                "failurePointDeclaredCount": 9,
+            },
+            "findings": [],
+        },
+        "deterministic_builds": {
+            "status": "PASSED",
+            "checkedFileCount": 26,
+            "platforms": ["windows", "web", "android", "ios"],
+            "findingCount": 0,
+            "findings": [],
+        },
+        "doc_code_sync": {
+            "report_sha256": "cafebabe" * 8,
+            "summary": {
+                "ok": True,
+                "docs_scanned": 16,
+                "relative_links_checked": 93,
+                "repo_paths_checked": 44,
+                "cli_flags_checked": 94,
+                "finding_count": 0,
+            },
+            "findings": [],
+        },
     }
 
 
@@ -218,7 +268,13 @@ class SyntheticReadinessTests(unittest.TestCase):
             ("public_surface", {"passed": False, "roots_scanned": [], "summary": {"total_findings": 3}}, 1),
             ("abi_parity", {"ok": False, "checked_files": [], "checks_passed": 9, "checks_total": 10, "findings": [{"code": "drift"}]}, 1),
             ("legacy_callers", {"summary": {"lib_leak_count": 1, "missing_scan_roots": [], "global_lbaudit_gate_blockers": []}}, 2),
+            ("cmake_exports", {"passed": False, "package_count": 9, "target_count": 11, "finding_count": 1, "findings": [{"code": "cycle"}]}, 1),
+            ("symbol_visibility", {"passed": False, "summary": {"total_findings": 2}, "findings": [{"code": "leak"}]}, 1),
+            ("fault_coverage", {"ok": False, "checked_files": [], "checks_passed": 7, "checks_total": 8, "summary": {}, "findings": [{"code": "gap"}]}, 1),
+            ("deterministic_builds", {"status": "FAILED", "checkedFileCount": 26, "platforms": [], "findingCount": 1, "findings": [{"code": "path"}]}, 1),
+            ("doc_code_sync", {"summary": {"ok": False, "finding_count": 2}, "findings": [{"code": "broken_link"}]}, 1),
         ]
+        self.assertEqual(len(failure_cases), len(readiness.AUDITOR_SPECS))
         for check_id, bad_payload, rc in failure_cases:
             with self.subTest(check_id=check_id):
                 payloads = _make_clean_payloads()
@@ -282,7 +338,7 @@ class SyntheticReadinessTests(unittest.TestCase):
             report = readiness.run_readiness_dashboard(empty_root)
             self.assertEqual(report.engineering_gate, "FAIL")
             self.assertEqual(report.product_release_gate, "BLOCKED")
-            self.assertEqual(len(report.checks), 5)
+            self.assertEqual(len(report.checks), 10)
             for check in report.checks:
                 self.assertFalse(check.ok)
                 self.assertEqual(check.returncode, 127)
@@ -392,11 +448,22 @@ class LiveRepoReadinessTests(unittest.TestCase):
         self.assertEqual(payload["schema"], readiness.SCHEMA_VERSION)
         self.assertEqual(payload["engineering_gate"], "PASS")
         self.assertEqual(payload["product_release_gate"], "BLOCKED")
-        self.assertEqual(payload["checks_passed"], 5)
-        self.assertEqual(payload["checks_total"], 5)
+        self.assertEqual(payload["checks_passed"], 10)
+        self.assertEqual(payload["checks_total"], 10)
         self.assertEqual(
             [c["id"] for c in payload["checks"]],
-            ["lib_stl", "lib_evidence", "public_surface", "abi_parity", "legacy_callers"],
+            [
+                "lib_stl",
+                "lib_evidence",
+                "public_surface",
+                "abi_parity",
+                "legacy_callers",
+                "cmake_exports",
+                "symbol_visibility",
+                "fault_coverage",
+                "deterministic_builds",
+                "doc_code_sync",
+            ],
         )
         self.assertTrue(all(c["ok"] for c in payload["checks"]))
         self.assertEqual(
@@ -427,8 +494,13 @@ class LiveRepoReadinessTests(unittest.TestCase):
         )
         self.assertEqual(proc_txt.returncode, 0, proc_txt.stderr)
         for token in (
-            "Engineering Gate: PASS (5/5 checks passed)",
+            "Engineering Gate: PASS (10/10 checks passed)",
             "Product Release Gate: BLOCKED",
+            "cmake_exports",
+            "symbol_visibility",
+            "fault_coverage",
+            "deterministic_builds",
+            "doc_code_sync",
             "LBPORT-02",
             "LBPORT-03",
             "LBPORT-04",

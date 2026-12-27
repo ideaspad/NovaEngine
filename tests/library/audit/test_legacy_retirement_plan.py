@@ -1,0 +1,350 @@
+"""Unit, negative mutation, and live-repo tests for LBAUDIT-02 legacy retirement readiness scanner."""
+from __future__ import annotations
+
+from contextlib import redirect_stderr, redirect_stdout
+import hashlib
+import io
+import json
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import unittest
+
+sys.dont_write_bytecode = True
+
+AUDIT_DIR = Path(__file__).resolve().parent
+if str(AUDIT_DIR) not in sys.path:
+    sys.path.insert(0, str(AUDIT_DIR))
+
+import check_legacy_retirement_plan as planner
+import inventory_legacy_callers as inventory_mod
+
+REAL_REPO_ROOT = planner.default_repo_root()
+
+
+def _seal_inventory(payload: dict) -> dict:
+    copy = {k: v for k, v in payload.items() if k != "checklist_sha256"}
+    canonical = json.dumps(
+        copy, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    copy["checklist_sha256"] = hashlib.sha256(canonical).hexdigest()
+    return copy
+
+
+class LegacyRetirementPlanUnitTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self._seed_spec_files_from_real_repo()
+        self._seed_minimal_repo_tree()
+
+    def _seed_spec_files_from_real_repo(self) -> None:
+        for rel in (
+            "specs/010-library/spec.md",
+            "specs/010-library/tasks.md",
+            "specs/010-library/work.md",
+            "specs/010-library/research.md",
+        ):
+            src = REAL_REPO_ROOT / rel
+            dst = self.root / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+        for ev in sorted((REAL_REPO_ROOT / "specs/010-library/evidence").glob("TASK-010-*.md")):
+            dst = self.root / "specs/010-library/evidence" / ev.name
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ev, dst)
+
+    def _seed_minimal_repo_tree(self) -> None:
+        # Replacement directories expected on disk.
+        for rel_dir in (
+            "cmake/library",
+            "engine/library",
+            "engine/asset/library",
+            "engine/scene/library",
+            "engine/rendering/library",
+            "engine/scripting/language",
+            "engine/extension",
+            "engine/modules/coreclr",
+            "engine/modules/managed/web",
+            "engine/modules/managed/android",
+            "engine/modules/managed/ios",
+            "shells/windows_dx12/library",
+            "shells/web/library",
+            "shells/android/library",
+            "shells/ios/library",
+            "templates/library/windows",
+            "templates/library/web",
+            "templates/library/android",
+            "templates/library/ios",
+            "tests/library",
+        ):
+            (self.root / rel_dir).mkdir(parents=True, exist_ok=True)
+        self._write("tools/project_builder/nova_builder/platform_windows.py", "# stub\n")
+        self._write("tools/project_builder/nova_builder/platform_web.py", "# stub\n")
+        self._write("tools/project_builder/nova_builder/platform_android.py", "# stub\n")
+        self._write("tools/project_builder/nova_builder/platform_ios.py", "# stub\n")
+        self._write("tools/project_builder/nova_builder/library_project.py", "# stub\n")
+
+        # Legacy entry-point directories + representative external callers.
+        self._write("engine/runtime_2d/runtime_app.cpp", "// legacy runtime_2d\n")
+        self._write("engine/modules/dascript/vm.cpp", "// legacy dascript\n")
+        self._write("templates/web/runtime2d_main.cpp.tmpl", "// legacy web template\n")
+        self._write("templates/native/native_package.cpp.tmpl", "// legacy native template\n")
+        self._write(
+            "CMakeLists.txt",
+            "option(NOVA_BUILD_RUNTIME_2D \"legacy\" ON)\n"
+            "add_subdirectory(engine/runtime_2d/presentation)\n",
+        )
+        self._write(
+            "shells/windows_dx12/legacy_host.cpp",
+            '#include "runtime_app.hpp"\n',
+        )
+        self._write(
+            "tests/runtime/legacy_check.cpp",
+            '#include "dascript_vm.hpp"\n',
+        )
+
+    def _write(self, rel: str, content: str) -> Path:
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8", newline="\n")
+        return p
+
+    def _read(self, rel: str) -> str:
+        return (self.root / rel).read_text(encoding="utf-8")
+
+    def _replace(self, rel: str, old: str, new: str) -> None:
+        text = self._read(rel)
+        self.assertIn(old, text)
+        self._write(rel, text.replace(old, new, 1))
+
+    def _finding_rules(self, report: dict) -> set[str]:
+        return {f["rule"] for f in report["integrityFindings"]}
+
+    # ------------------------------------------------------------------
+    # Positive / pre-retirement baseline tests
+    # ------------------------------------------------------------------
+
+    def test_synthetic_repo_reports_honest_blocked_pre_retirement_with_zero_findings(self) -> None:
+        report = planner.analyze_retirement_readiness(self.root)
+        self.assertTrue(report["auditPassed"], report["integrityFindings"])
+        self.assertFalse(report["retirementReady"])
+        self.assertEqual(report["verdict"], "BLOCKED_PRE_RETIREMENT")
+        self.assertEqual(report["schema"], planner.SCHEMA_VERSION)
+        self.assertEqual(len(report["affectedAcceptanceCases"]), 13)
+        self.assertEqual(report["summary"]["affectedAcceptanceBaselineDone"], 11)
+        self.assertEqual(report["summary"]["affectedAcceptanceHardwareBlocked"], 2)
+        self.assertEqual(report["summary"]["affectedAcceptancePostRetirementVerified"], 0)
+        self.assertEqual(len(report["blockers"]["hardwareGates"]), 6)
+        self.assertEqual(report["blockers"]["subpathRelocationCallerCount"], 1)
+        self.assertIn("CMakeLists.txt", report["blockers"]["subpathRelocationPaths"])
+        for entry in report["legacyEntryPoints"]:
+            self.assertFalse(entry["canRetireNow"])
+
+    def test_determinism_across_repeated_runs_and_precomputed_inventory_json(self) -> None:
+        r1 = planner.analyze_retirement_readiness(self.root)
+        r2 = planner.analyze_retirement_readiness(self.root)
+        self.assertEqual(planner.format_json(r1), planner.format_json(r2))
+        self.assertEqual(r1["planSha256"], r2["planSha256"])
+
+        inv = inventory_mod.scan_repository(self.root, include_self_internal=True)
+        inv_path = self.root / "out" / "inventory.json"
+        inv_path.parent.mkdir(parents=True, exist_ok=True)
+        inv_path.write_text(inventory_mod.format_json(inv), encoding="utf-8", newline="\n")
+
+        loaded = planner.load_inventory_json(inv_path)
+        r3 = planner.analyze_retirement_readiness(self.root, inventory_data=loaded)
+        self.assertEqual(r1["planSha256"], r3["planSha256"])
+
+    def test_fully_migrated_and_closed_fixture_becomes_retirement_ready(self) -> None:
+        # Remove legacy external callers and close all hardware/audit prerequisites in fixture.
+        self._write("CMakeLists.txt", "cmake_minimum_required(VERSION 3.23)\n")
+        (self.root / "shells/windows_dx12/legacy_host.cpp").unlink()
+        (self.root / "tests/runtime/legacy_check.cpp").unlink()
+
+        # Close TASK-010-07, TASK-010-13, and hardware/LBAUDIT-01 items in fixture copy.
+        self._replace("specs/010-library/tasks.md", "| Active | lib26-lead |", "| Done | lib26-lead |")
+        self._replace("specs/010-library/tasks.md", "| Active | lib27-coord |", "| Done | lib27-coord |")
+        work_text = self._read("specs/010-library/work.md")
+        for item in ("LBPORT-02", "LBPORT-03", "LBPORT-04", "LBSHIP-02", "LBSHIP-04", "LBSHIP-05", "LBAUDIT-01"):
+            work_text = work_text.replace(f"| {item} |", f"| {item} |")
+        lines = []
+        for line in work_text.splitlines():
+            if any(line.startswith(f"| {item} |") for item in (
+                "LBPORT-02", "LBPORT-03", "LBPORT-04",
+                "LBSHIP-02", "LBSHIP-04", "LBSHIP-05", "LBAUDIT-01",
+            )):
+                parts = line.split("|")
+                parts[8] = " Done "
+                line = "|".join(parts)
+            lines.append(line)
+        self._write("specs/010-library/work.md", "\n".join(lines) + "\n")
+
+        report = planner.analyze_retirement_readiness(self.root)
+        self.assertTrue(report["auditPassed"], report["integrityFindings"])
+        self.assertTrue(report["retirementReady"], report["blockers"])
+        self.assertEqual(report["verdict"], "READY_FOR_RETIREMENT")
+        self.assertEqual(report["summary"]["affectedAcceptanceBaselineDone"], 13)
+        self.assertEqual(report["summary"]["affectedAcceptanceHardwareBlocked"], 0)
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = planner.main(["--repo-root", str(self.root), "--require-retirement-ready", "--json"])
+        self.assertEqual(rc, 0)
+
+    # ------------------------------------------------------------------
+    # Negative tests: LIB leaks, premature/false claims, tampering, CLI
+    # ------------------------------------------------------------------
+
+    def test_lib_surface_leak_causes_audit_failed_and_nonzero_exit(self) -> None:
+        self._write("engine/library/src/bad_leak.cpp", '#include "runtime_app.hpp"\n')
+        report = planner.analyze_retirement_readiness(self.root)
+        self.assertFalse(report["auditPassed"])
+        self.assertFalse(report["retirementReady"])
+        self.assertEqual(report["verdict"], "AUDIT_FAILED")
+        self.assertIn("lib_surface_legacy_leak", self._finding_rules(report))
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = planner.main(["--repo-root", str(self.root), "--json"])
+        self.assertEqual(rc, 1)
+
+    def test_premature_lbaudit_02_or_task_14_done_rejected(self) -> None:
+        self._replace(
+            "specs/010-library/tasks.md",
+            "| TASK-010-14 | FR-010-14 | TASK-010-07,TASK-010-13 | 独立复核 |",
+            "| TASK-010-14 | FR-010-14 | TASK-010-07,TASK-010-13 | 独立复核 |",
+        )
+        # Flip TASK-010-14 Planned -> Active while TASK-010-07/13 remain Active.
+        tasks_lines = []
+        for line in self._read("specs/010-library/tasks.md").splitlines():
+            if line.startswith("| TASK-010-14 |"):
+                line = line.replace("| Planned |", "| Active |")
+            tasks_lines.append(line)
+        self._write("specs/010-library/tasks.md", "\n".join(tasks_lines) + "\n")
+
+        # Flip LBAUDIT-02 Planned -> Done prematurely.
+        work_lines = []
+        for line in self._read("specs/010-library/work.md").splitlines():
+            if line.startswith("| LBAUDIT-02 |"):
+                line = line.replace("| Planned |", "| Done |")
+            work_lines.append(line)
+        self._write("specs/010-library/work.md", "\n".join(work_lines) + "\n")
+
+        report = planner.analyze_retirement_readiness(self.root)
+        self.assertFalse(report["auditPassed"])
+        self.assertFalse(report["retirementReady"])
+        self.assertIn("premature_lbaudit_closure", self._finding_rules(report))
+
+    def test_premature_task_closure_without_evidence_or_with_open_children_rejected(self) -> None:
+        # Remove TASK-010-01 evidence file while TASK-010-01 is Done.
+        (self.root / "specs/010-library/evidence/TASK-010-01.md").unlink()
+        # Mark TASK-010-07 Done while LBPORT-02/03/04 are still open.
+        self._replace("specs/010-library/tasks.md", "| Active | lib26-lead |", "| Done | lib26-lead |")
+
+        report = planner.analyze_retirement_readiness(self.root)
+        self.assertFalse(report["auditPassed"])
+        rules = [f["rule"] for f in report["integrityFindings"]]
+        self.assertGreaterEqual(rules.count("premature_task_closure"), 2)
+
+    def test_missing_acceptance_case_in_spec_rejected(self) -> None:
+        self._replace("specs/010-library/spec.md", "TEST-010-09", "TEST-999-09")
+        report = planner.analyze_retirement_readiness(self.root)
+        self.assertFalse(report["auditPassed"])
+        self.assertIn("missing_acceptance_case", self._finding_rules(report))
+
+    def test_deleted_hardware_gate_work_item_cannot_bypass_retirement_gate(self) -> None:
+        lines = [
+            line for line in self._read("specs/010-library/work.md").splitlines()
+            if not line.startswith("| LBPORT-03 |")
+        ]
+        self._write("specs/010-library/work.md", "\n".join(lines) + "\n")
+        report = planner.analyze_retirement_readiness(self.root)
+        self.assertFalse(report["auditPassed"])
+        self.assertFalse(report["retirementReady"])
+        self.assertIn("missing_gate_work_item", self._finding_rules(report))
+
+    def test_cli_rejects_corrupt_inventory_json_with_exit_1(self) -> None:
+        bad = self.root / "bad_inv.json"
+        bad.write_text('{"schema": "wrong"}', encoding="utf-8")
+        err = io.StringIO()
+        with redirect_stderr(err):
+            rc = planner.main(["--repo-root", str(self.root), "--inventory-json", str(bad)])
+        self.assertEqual(rc, 1)
+        self.assertIn("unexpected inventory schema", err.getvalue())
+
+    def test_tampered_inventory_json_duplicate_keys_and_nan_rejected(self) -> None:
+        inv = inventory_mod.scan_repository(self.root, include_self_internal=True)
+        # 1. Tamper checklist without updating SHA-256.
+        tampered = dict(inv)
+        tampered["summary"] = dict(inv["summary"], lib_leak_count=99)
+        tampered_path = self.root / "tampered.json"
+        tampered_path.write_text(json.dumps(tampered), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "checklist_sha256 mismatch"):
+            planner.load_inventory_json(tampered_path)
+
+        # 2. Duplicate JSON key rejected.
+        dup_path = self.root / "dup.json"
+        dup_path.write_text('{"schema": "a", "schema": "b"}', encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "duplicate JSON key"):
+            planner.load_inventory_json(dup_path)
+
+        # 3. Non-finite NaN rejected.
+        nan_path = self.root / "nan.json"
+        nan_path.write_text('{"schema": "a", "x": NaN}', encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "non-finite JSON"):
+            planner.load_inventory_json(nan_path)
+
+        # 4. Contradictory inventory claiming all_legacy_entries_ready_to_retire=True rejected.
+        contradictory = dict(inv)
+        contradictory["summary"] = dict(inv["summary"], all_legacy_entries_ready_to_retire=True)
+        sealed = _seal_inventory(contradictory)
+        report = planner.analyze_retirement_readiness(self.root, inventory_data=sealed)
+        self.assertFalse(report["auditPassed"])
+        self.assertIn("inventory_readiness_contradiction", self._finding_rules(report))
+
+    def test_cli_require_retirement_ready_returns_exit_2_while_blocked(self) -> None:
+        out_path = self.root / "out" / "plan.json"
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            rc_default = planner.main(["--repo-root", str(self.root), "--json", "--out", str(out_path)])
+        self.assertEqual(rc_default, 0)
+        self.assertEqual(out_path.read_text(encoding="utf-8"), stdout.getvalue())
+        payload = json.loads(stdout.getvalue())
+        self.assertTrue(payload["auditPassed"])
+        self.assertFalse(payload["retirementReady"])
+
+        stdout2 = io.StringIO()
+        with redirect_stdout(stdout2):
+            rc_gate = planner.main(["--repo-root", str(self.root), "--require-retirement-ready"])
+        self.assertEqual(rc_gate, 2)
+        self.assertIn("BLOCKED_PRE_RETIREMENT", stdout2.getvalue())
+
+
+class LiveRepoLegacyRetirementPlanTests(unittest.TestCase):
+    """Run the LBAUDIT-02 retirement readiness scanner against the live NovaEngine repo."""
+
+    def test_live_repo_runs_cleanly_with_honest_blocked_pre_retirement(self) -> None:
+        report = planner.analyze_retirement_readiness(REAL_REPO_ROOT)
+        self.assertTrue(report["auditPassed"], report["integrityFindings"])
+        self.assertFalse(report["retirementReady"])
+        self.assertEqual(report["verdict"], "BLOCKED_PRE_RETIREMENT")
+        self.assertEqual(report["summary"]["libLeakCount"], 0)
+        self.assertEqual(report["summary"]["integrityFindingCount"], 0)
+        self.assertEqual(len(report["affectedAcceptanceCases"]), 13)
+        self.assertEqual(report["summary"]["affectedAcceptanceBaselineDone"], 11)
+        self.assertEqual(report["summary"]["affectedAcceptanceHardwareBlocked"], 2)
+        self.assertEqual(report["summary"]["affectedAcceptancePostRetirementVerified"], 0)
+        self.assertEqual(len(report["blockers"]["hardwareGates"]), 6)
+        self.assertGreater(report["summary"]["externalCallerCount"], 100)
+        self.assertGreater(report["summary"]["subpathRelocationCallerCount"], 0)
+        self.assertEqual(len(report["legacyEntryPoints"]), 4)
+        for entry in report["legacyEntryPoints"]:
+            self.assertFalse(entry["canRetireNow"])
+
+
+if __name__ == "__main__":
+    unittest.main()

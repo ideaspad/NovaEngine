@@ -19,10 +19,12 @@ import unittest
 
 _HERE = Path(__file__).resolve().parent
 _ROOT = _HERE.parents[3]
-if str(_HERE) not in sys.path:
-    sys.path.insert(0, str(_HERE))
+for _p in (_HERE, _ROOT / "tools/project_builder"):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 import build_sdk as bs
+from nova_builder import platform_ios
 
 
 def _sha(data: bytes) -> str:
@@ -32,17 +34,20 @@ def _sha(data: bytes) -> str:
 def _populate_fake_sdk(sdk: Path, *, platform: str = "ios", abi_version: int = 1,
                        call_convention: str = "cdecl",
                        build_id: str | None = None,
+                       include_resources_ship: bool = True,
                        extra_files: dict[str, bytes] | None = None,
                        omit_files: set[str] | None = None) -> str:
     omit = omit_files or set()
     lang_build_id = build_id or _sha(b"nova-ios-language-sdk-v1")
-    for rel in bs.EXPECTED_SDK_ARCHIVES:
+    archives = bs.EXPECTED_SDK_ARCHIVES if include_resources_ship else bs.EXPECTED_BASE_SDK_ARCHIVES
+    metadata = bs.REQUIRED_SDK_METADATA if include_resources_ship else bs.REQUIRED_BASE_SDK_METADATA
+    for rel in archives:
         if rel in omit:
             continue
         p = sdk / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(b"!<arch>\n" + rel.encode("ascii") + b"\n")
-    for rel in bs.REQUIRED_SDK_METADATA:
+    for rel in metadata:
         if rel in omit:
             continue
         p = sdk / rel
@@ -210,6 +215,7 @@ class IosSdkAdr0031ValidationTests(unittest.TestCase):
                     "language",
                     "world",
                     "resources",
+                    "resources-ship",
                     "graphics-metal-dev",
                     "graphics-metal-ship",
                 ],
@@ -223,14 +229,23 @@ class IosSdkAdr0031ValidationTests(unittest.TestCase):
                 self.assertIn("-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY", args)
                 self.assertIn("-DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF", args)
                 self.assertIn("-DNOVA_XCODE_VERSION=27.0", args)
+            res_dev = steps[5]
+            res_ship = steps[6]
+            self.assertEqual(res_dev["prefix"], sdk / "resources")
+            self.assertIn("-DNOVA_RESOURCES_SHIPPING_STRIP=OFF", res_dev["cmakeArgs"])
+            self.assertEqual(res_ship["prefix"], sdk / "resources/ship")
+            self.assertIn("-DNOVA_RESOURCES_SHIPPING_STRIP=ON", res_ship["cmakeArgs"])
+
             dev_gfx = steps[-2]["cmakeArgs"]
             ship_gfx = steps[-1]["cmakeArgs"]
             self.assertIn("-DNOVA_GRAPHICS_METAL=ON", dev_gfx)
             self.assertIn("-DNOVA_SHIPPING=OFF", dev_gfx)
             self.assertIn("-DNOVA_GRAPHICS_TESTS=OFF", dev_gfx)
             self.assertIn("-DNOVA_GRAPHICS_TRACE=OFF", dev_gfx)
+            self.assertIn(f"-DNovaResources_DIR={(sdk / 'resources/lib/cmake/NovaResources').as_posix()}", dev_gfx)
             self.assertIn("-DNOVA_GRAPHICS_METAL=ON", ship_gfx)
             self.assertIn("-DNOVA_SHIPPING=ON", ship_gfx)
+            self.assertIn(f"-DNovaResources_DIR={(sdk / 'resources/ship/lib/cmake/NovaResources').as_posix()}", ship_gfx)
 
             # Verify simulator sysroot is rejected even in plan_sdk_steps
             with self.assertRaises(bs.IosSdkValidationError):
@@ -280,7 +295,7 @@ class IosSdkAdr0031ValidationTests(unittest.TestCase):
             )
             self.assertEqual(len(res["sdkPin"]), 64)
             cfg_calls = [item for item in recorded if item[0].endswith("-cfg")]
-            self.assertEqual(len(cfg_calls), 8)
+            self.assertEqual(len(cfg_calls), 9)
             for _label, _cmd, env in cfg_calls:
                 self.assertEqual(env.get("DEVELOPER_DIR"), str(dev_dir.resolve()))
 
@@ -302,27 +317,35 @@ class IosSdkMockBuildAndVerifyTests(unittest.TestCase):
             )
             self.assertEqual(res["files"], len(bs.EXPECTED_SDK_ARCHIVES) + len(bs.REQUIRED_SDK_METADATA))
             self.assertEqual(len(res["sdkPin"]), 64)
+            self.assertEqual(res["resourcesShip"], "resources/ship")
             self.assertEqual(res["toolchain"]["xcodeVersion"], "27.0")
             self.assertEqual(res["toolchain"]["minimumOS"], "15.0")
             self.assertEqual(res["toolchain"]["targetTriple"], "arm64-apple-ios15.0")
 
             # Verify scrubbed env on every cmake invocation
             cmake_calls = [item for item in recorded if item[0].endswith("-cfg")]
-            self.assertEqual(len(cmake_calls), 8)
+            self.assertEqual(len(cmake_calls), 9)
             for _label, _cmd, env in cmake_calls:
                 for scrubbed in bs.SCRUBBED_ENV_KEYS:
                     self.assertNotIn(scrubbed, env)
+
+            # Verify sdk.json includes resources/ship entries
+            sdk_json = json.loads((out / "sdk.json").read_text(encoding="utf-8"))
+            for rel in bs.EXPECTED_RESOURCES_SHIP_ARCHIVES + bs.REQUIRED_RESOURCES_SHIP_METADATA:
+                self.assertIn(rel, sdk_json)
 
             # Offline verifier accepts the pinned sdk.json
             verified = bs.verify_sdk_package(out, res["sdkPin"])
             self.assertEqual(verified["status"], "PASSED_OFFLINE_ONLY")
             self.assertEqual(verified["sdkPin"], res["sdkPin"])
             self.assertEqual(verified["languageBuildId"], res["languageBuildId"])
+            self.assertTrue(verified["resourcesShip"])
 
-            # Verify sdk_meta.json matches sdkPin
+            # Verify sdk_meta.json matches sdkPin and resourcesShip
             meta = json.loads((out / "sdk_meta.json").read_text(encoding="utf-8"))
             self.assertEqual(meta["schema"], "nova.platform.ios.sdk_meta.v1")
             self.assertEqual(meta["sdkPin"], res["sdkPin"])
+            self.assertEqual(meta["resourcesShip"], "resources/ship")
             self.assertTrue(meta["staticOnly"])
 
     def test_mock_build_rejects_xcode_26_simulator_missing_tool_and_dynamic_leaks(self):
@@ -383,13 +406,133 @@ class IosSdkMockBuildAndVerifyTests(unittest.TestCase):
                     runner=r, which=w, check_sdk_exists=False,
                 )
 
-            # Missing required archive rejected
-            w, r, _ = _make_mock_macos_env(omit_sdk_files={"graphics/metal/ship/lib/libnova_graphics.a"})
+            # Missing required archive rejected (both graphics and resources/ship)
+            for omitted in (
+                "graphics/metal/ship/lib/libnova_graphics.a",
+                "resources/ship/lib/libnova_resources.a",
+                "resources/ship/lib/libnova_world_resources.a",
+                "resources/ship/lib/cmake/NovaResources/NovaResourcesConfig.cmake",
+            ):
+                w, r, _ = _make_mock_macos_env(omit_sdk_files={omitted})
+                with self.subTest(omitted=omitted), self.assertRaises(bs.IosSdkValidationError):
+                    bs.build_ios_sdk(
+                        out=root / f"missing-{_sha(omitted.encode())[:8]}",
+                        host_platform="darwin", host_arch="arm64",
+                        runner=r, which=w, check_sdk_exists=False,
+                    )
+
+    def test_resources_ship_selection_and_backward_compatible_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. SDK WITH resources/ship: Shipping selects resources/ship, Dev selects resources
+            split_out = root / "split-sdk"
+            split_sdk = split_out / "sdk"
+            lang_id = _populate_fake_sdk(split_sdk, include_resources_ship=True)
+            self.assertEqual(
+                platform_ios.resolve_resources_root(split_sdk, development=False),
+                split_sdk / "resources/ship",
+            )
+            self.assertEqual(
+                platform_ios.resolve_resources_root(split_sdk, development=True),
+                split_sdk / "resources",
+            )
+            manifest = {"buildId": lang_id}
+            bdir_ship = root / "build-ship"
+            bdir_ship.mkdir()
+            (bdir_ship / "packages.txt").write_text("\n".join([
+                lang_id,
+                str(split_sdk / "graphics/metal/ship/lib/libnova_graphics.a"),
+                str(split_sdk / "language/lib/libnova_language.a"),
+                str(split_sdk / "ship/lib/libnova_halo.a"),
+                str(split_sdk / "resources/ship/lib/libnova_world_resources.a"),
+                str(split_sdk / "world/lib/libnova_world.a"),
+                str(split_sdk / "resources/ship/lib/libnova_resources.a"),
+                str(split_sdk / "runtime/lib/libnova_runtime.a"),
+            ]) + "\n", encoding="utf-8")
+            pkgs_ship = platform_ios._packages(split_sdk, bdir_ship, manifest, development=False)
+            self.assertIn("resources/ship/lib/libnova_resources.a", pkgs_ship)
+            self.assertIn("resources/ship/lib/libnova_world_resources.a", pkgs_ship)
+            self.assertNotIn("resources/lib/libnova_resources.a", pkgs_ship)
+
+            # Unstripped resources in packages.txt MUST be rejected for Shipping when resources/ship exists
+            bdir_bad = root / "build-ship-unstripped"
+            bdir_bad.mkdir()
+            (bdir_bad / "packages.txt").write_text("\n".join([
+                lang_id,
+                str(split_sdk / "graphics/metal/ship/lib/libnova_graphics.a"),
+                str(split_sdk / "language/lib/libnova_language.a"),
+                str(split_sdk / "ship/lib/libnova_halo.a"),
+                str(split_sdk / "resources/lib/libnova_world_resources.a"),
+                str(split_sdk / "world/lib/libnova_world.a"),
+                str(split_sdk / "resources/lib/libnova_resources.a"),
+                str(split_sdk / "runtime/lib/libnova_runtime.a"),
+            ]) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "outside the selected iOS SDK"):
+                platform_ios._packages(split_sdk, bdir_bad, manifest, development=False)
+
+            # Development build on split SDK MUST use unstripped resources
+            bdir_dev = root / "build-dev"
+            bdir_dev.mkdir()
+            (bdir_dev / "packages.txt").write_text("\n".join([
+                lang_id,
+                str(split_sdk / "graphics/metal/dev/lib/libnova_graphics.a"),
+                str(split_sdk / "language/lib/libnova_language.a"),
+                str(split_sdk / "ship/lib/libnova_halo.a"),
+                str(split_sdk / "resources/lib/libnova_world_resources.a"),
+                str(split_sdk / "world/lib/libnova_world.a"),
+                str(split_sdk / "resources/lib/libnova_resources.a"),
+                str(split_sdk / "runtime/lib/libnova_runtime.a"),
+            ]) + "\n", encoding="utf-8")
+            pkgs_dev = platform_ios._packages(split_sdk, bdir_dev, manifest, development=True)
+            self.assertIn("resources/lib/libnova_resources.a", pkgs_dev)
+            self.assertNotIn("resources/ship/lib/libnova_resources.a", pkgs_dev)
+
+            # 2. Legacy SDK WITHOUT resources/ship: Shipping falls back cleanly to sdk/resources
+            legacy_out = root / "legacy-sdk"
+            legacy_sdk = legacy_out / "sdk"
+            legacy_lang_id = _populate_fake_sdk(legacy_sdk, include_resources_ship=False)
+            legacy_files = bs.inventory_sdk(legacy_sdk)
+            legacy_manifest_bytes = bs._canonical_json_bytes(legacy_files)
+            (legacy_out / "sdk.json").write_bytes(legacy_manifest_bytes)
+            legacy_pin = _sha(legacy_manifest_bytes)
+
+            verified_legacy = bs.verify_sdk_package(legacy_out, legacy_pin)
+            self.assertEqual(verified_legacy["status"], "PASSED_OFFLINE_ONLY")
+            self.assertFalse(verified_legacy["resourcesShip"])
             with self.assertRaises(bs.IosSdkValidationError):
-                bs.build_ios_sdk(
-                    out=root / "missing-archive", host_platform="darwin", host_arch="arm64",
-                    runner=r, which=w, check_sdk_exists=False,
-                )
+                bs.verify_sdk_package(legacy_out, legacy_pin, require_resources_ship=True)
+
+            self.assertEqual(
+                platform_ios.resolve_resources_root(legacy_sdk, development=False),
+                legacy_sdk / "resources",
+            )
+            bdir_legacy = root / "build-legacy-ship"
+            bdir_legacy.mkdir()
+            (bdir_legacy / "packages.txt").write_text("\n".join([
+                legacy_lang_id,
+                str(legacy_sdk / "graphics/metal/ship/lib/libnova_graphics.a"),
+                str(legacy_sdk / "language/lib/libnova_language.a"),
+                str(legacy_sdk / "ship/lib/libnova_halo.a"),
+                str(legacy_sdk / "resources/lib/libnova_world_resources.a"),
+                str(legacy_sdk / "world/lib/libnova_world.a"),
+                str(legacy_sdk / "resources/lib/libnova_resources.a"),
+                str(legacy_sdk / "runtime/lib/libnova_runtime.a"),
+            ]) + "\n", encoding="utf-8")
+            pkgs_legacy = platform_ios._packages(legacy_sdk, bdir_legacy, {"buildId": legacy_lang_id}, development=False)
+            self.assertIn("resources/lib/libnova_resources.a", pkgs_legacy)
+
+            # 3. Partial/corrupt resources/ship MUST fail closed on Shipping
+            partial_sdk = root / "partial-sdk/sdk"
+            _populate_fake_sdk(
+                partial_sdk,
+                include_resources_ship=True,
+                omit_files={"resources/ship/lib/libnova_world_resources.a"},
+            )
+            with self.assertRaisesRegex(ValueError, "incomplete shipping resources SDK"):
+                platform_ios.resolve_resources_root(partial_sdk, development=False)
+            with self.assertRaises(bs.IosSdkValidationError):
+                bs.verify_installed_sdk(partial_sdk)
 
     def test_verify_sdk_package_tamper_and_restore(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -484,7 +627,7 @@ class IosSdkMockBuildAndVerifyTests(unittest.TestCase):
         plan = json.loads(plan_proc.stdout)
         self.assertEqual(plan["schema"], "nova.platform.ios.sdk_plan.v1")
         self.assertEqual(plan["minimumOS"], "15.0")
-        self.assertEqual(len(plan["steps"]), 8)
+        self.assertEqual(len(plan["steps"]), 9)
         if sys.platform != "darwin":
             self.assertIn(bs.MAC_HANDOFF_TAG, plan["status"])
 

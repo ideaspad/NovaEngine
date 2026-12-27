@@ -1,26 +1,28 @@
-"""Pure-Python 8-cell Android arm64 matrix build & verify orchestrator (SPEC-010 LBSHIP-04).
+"""Pure-Python 8-cell Android arm64 matrix build, verify, footprint & diff orchestrator (SPEC-010 LBSHIP-04).
 
 Orchestrates the full Android arm64-v8a build and offline verification matrix:
   {gles3, vulkan} x {development, shipping} x {native, managed}
 
 Drives:
-  1. tests/library/platform/android/build_sdk.py            (when building a fresh SDK)
-  2. tools/project_builder/nova_platform.py export          (when exporting a fresh kit)
-  3. <kit>/nova_platform.py build                           (once per selected cell)
-  4. tests/library/platform/android/verify_apk.py           (once per selected cell)
-  5. tests/library/audit/check_shipping_isolation.py        (once per shipping cell)
-  6. tests/library/platform/android/check_android_matrix.py (when all 8 cells are selected)
+  1. tests/library/platform/android/build_sdk.py               (when building a fresh SDK)
+  2. tools/project_builder/nova_platform.py export             (when exporting a fresh kit)
+  3. <kit>/nova_platform.py build                              (once per selected cell)
+  4. tests/library/platform/android/verify_apk.py              (once per selected cell)
+  5. tests/library/platform/android/check_managed_footprint.py (once per selected cell)
+  6. tests/library/audit/check_shipping_isolation.py           (once per shipping cell)
+  7. tests/library/platform/android/check_android_matrix.py    (when all 8 cells are selected)
 
-Supports `--dry-run` (strict read-only validation & deterministic command plan),
-`--cells` (all 8 cells or a validated subset), `--out` (fresh out-of-repo output
-directory), and strict SHA-256 pin verification for SDK, kit, V05 p/q content,
-receipts, and final matrix reports. Never executes APKs on device
-(`deviceExecution: "not_run"`).
+Also supports deterministic read-only `--compare-dir BASELINE CANDIDATE` diff
+reporting across two Android matrix runs (e.g. `sdk-3` vs `sdk-4`), comparing
+APK sizes, CoreCLR diagnostic footprint, footprint findings, and shipping
+isolation findings. Never executes APKs on device (`deviceExecution: "not_run"`).
 """
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from dataclasses import dataclass
+from fnmatch import fnmatch
 import hashlib
 import json
 from pathlib import Path
@@ -33,15 +35,19 @@ from typing import Callable, Iterable
 _HERE = Path(__file__).resolve().parent
 _ROOT = _HERE.parents[3]
 _BUILDER_ROOT = _ROOT / "tools/project_builder"
-for _path in (_BUILDER_ROOT, _HERE):
+_AUDIT_ROOT = _ROOT / "tests/library/audit"
+for _path in (_BUILDER_ROOT, _HERE, _AUDIT_ROOT):
     _text = str(_path)
     if _text not in sys.path:
         sys.path.insert(0, _text)
 
 from nova_builder import platform as builder
 import check_android_matrix as cam
+import check_managed_footprint as cmf
+import check_shipping_isolation as csi
 
 SCHEMA = "nova.platform.android.matrix_build.v1"
+DIFF_SCHEMA = "nova.platform.android.matrix_diff.v1"
 BACKENDS = cam.BACKENDS
 PROFILES = cam.PROFILES
 LANGUAGES = cam.LANGUAGES
@@ -54,12 +60,13 @@ _PROJECT_FILES = {"project.h", "project.cpp", "native.cpp", "Game.cs"}
 _BUILD_SDK_SCRIPT = _HERE / "build_sdk.py"
 _NOVA_PLATFORM_SCRIPT = _ROOT / "tools/project_builder/nova_platform.py"
 _VERIFY_APK_SCRIPT = _HERE / "verify_apk.py"
+_CHECK_FOOTPRINT_SCRIPT = _HERE / "check_managed_footprint.py"
 _CHECK_MATRIX_SCRIPT = _HERE / "check_android_matrix.py"
 _CHECK_ISOLATION_SCRIPT = _ROOT / "tests/library/audit/check_shipping_isolation.py"
 
 
 class MatrixBuildError(ValueError):
-    """Raised when Android matrix build planning, pin checks, or execution fails."""
+    """Raised when Android matrix build planning, pin checks, comparison, or execution fails."""
 
 
 def _require(ok: bool, message: str) -> None:
@@ -319,7 +326,7 @@ def resolve_toolchain(
     )
 
 
-def _resolve_slot_from_content_root(root: Path, slot_name: str, explicit_dir: Path | None,
+def _resolve_slot_from_content_root(root: Path | None, slot_name: str, explicit_dir: Path | None,
                                     explicit_pin: str | None) -> tuple[Path, str]:
     if explicit_dir is not None:
         _reject_symlink(explicit_dir, slot_name)
@@ -417,6 +424,7 @@ class MatrixBuildConfig:
     archive: bool = False
     skip_template_check: bool = False
     skip_toolchain_verify: bool = False
+    require_dev_diagnostics: bool = False
     python_exe: str = sys.executable
 
 
@@ -424,7 +432,7 @@ def _validate_output_path(out: Path, input_roots: list[Path]) -> Path:
     _reject_drive_relative(out, "out")
     if out.exists():
         _reject_symlink(out, "out")
-        raise MatrixBuildError(f"output directory already exists (must be fresh): {out}")
+        raise MatrixBuildError(f"output path already exists (must be fresh): {out}")
     parent = out.parent
     _require(parent.is_dir(), f"output parent directory does not exist: {parent}")
     _reject_symlink(parent, "out.parent")
@@ -433,7 +441,7 @@ def _validate_output_path(out: Path, input_roots: list[Path]) -> Path:
         root_res = root.resolve()
         _require(
             not resolved.is_relative_to(root_res),
-            f"output directory {resolved} must not reside inside input/repo directory {root_res}",
+            f"output path {resolved} must not reside inside input/repo directory {root_res}",
         )
     return resolved
 
@@ -467,6 +475,7 @@ def prepare_config(
     archive: bool = False,
     skip_template_check: bool = False,
     skip_toolchain_verify: bool = False,
+    require_dev_diagnostics: bool = False,
     python_exe: str = sys.executable,
 ) -> MatrixBuildConfig:
     """Validate all inputs, pins, paths, and produce an immutable MatrixBuildConfig (strictly read-only)."""
@@ -568,6 +577,7 @@ def prepare_config(
         archive=archive,
         skip_template_check=skip_template_check,
         skip_toolchain_verify=skip_toolchain_verify,
+        require_dev_diagnostics=require_dev_diagnostics,
         python_exe=python_exe,
     )
 
@@ -683,6 +693,23 @@ def build_plan(config: MatrixBuildConfig) -> dict:
             "expectedOutputs": [],
         })
 
+        footprint_out = reports_dir / f"footprint-{slug}.json"
+        footprint_argv = [
+            py, "-B", str(_CHECK_FOOTPRINT_SCRIPT),
+            "--package", str(pkg_dir),
+            "--pin", pin_token,
+        ]
+        if profile == "development" and language == "managed" and config.require_dev_diagnostics:
+            footprint_argv.append("--require-dev-diagnostics")
+        steps.append({
+            "id": f"footprint-{slug}",
+            "stage": "check_managed_footprint",
+            "cell": ckey,
+            "script": _CHECK_FOOTPRINT_SCRIPT.relative_to(_ROOT).as_posix(),
+            "argv": footprint_argv,
+            "expectedOutputs": [str(footprint_out)],
+        })
+
         if profile == "shipping":
             iso_out = reports_dir / f"isolation-{slug}.json"
             steps.append({
@@ -785,13 +812,53 @@ def _substitute_tokens(argv: list[str], replacements: dict[str, str]) -> list[st
     return [replacements.get(item, item) for item in argv]
 
 
+def _extract_footprint_summary(doc: dict) -> dict:
+    totals = doc.get("totals")
+    categories = doc.get("categories")
+    diag = doc.get("coreClrDiagnostics")
+    _require(isinstance(totals, dict), "footprint report missing totals")
+    _require(isinstance(categories, dict), "footprint report missing categories")
+    _require(isinstance(diag, dict), "footprint report missing coreClrDiagnostics")
+    findings = doc.get("findings")
+    _require(isinstance(findings, list), "footprint report missing findings list")
+    sorted_findings = sorted(
+        (
+            {
+                "code": str(f.get("code", "")),
+                "severity": str(f.get("severity", "")),
+                "bytes": int(f.get("bytes", 0)),
+                "detail": str(f.get("detail", "")),
+            }
+            for f in findings
+        ),
+        key=lambda f: (f["code"], f["detail"]),
+    )
+    return {
+        "status": doc["status"],
+        "deviceExecution": doc["deviceExecution"],
+        "apkFileBytes": int(totals["apkFileBytes"]),
+        "uncompressedBytes": int(totals["uncompressedBytes"]),
+        "compressedBytes": int(totals["compressedBytes"]),
+        "entryCount": int(totals["entryCount"]),
+        "nativeLibCount": int(totals["nativeLibCount"]),
+        "hostLibraryBytes": int(categories["hostLibrary"]["uncompressedBytes"]),
+        "coreClrRuntimeBytes": int(categories["coreClrRuntime"]["uncompressedBytes"]),
+        "coreClrDiagnosticsBytes": int(diag["uncompressedBytes"]),
+        "coreClrDiagnosticsCompressedBytes": int(diag["compressedBytes"]),
+        "hostElfDebugSections": sorted(str(s) for s in doc.get("hostElfDebugSections", [])),
+        "findingCount": len(sorted_findings),
+        "findingCodes": sorted(f["code"] for f in sorted_findings),
+        "findings": sorted_findings,
+    }
+
+
 def execute_matrix_build(
     config: MatrixBuildConfig,
     *,
     runner: Callable[[list[str], Path], subprocess.CompletedProcess[str]] = _default_runner,
     verify_disk_outputs: bool = True,
 ) -> dict:
-    """Execute the full Android matrix build & verification pipeline into a fresh output dir."""
+    """Execute the full Android matrix build, verify, footprint, and isolation pipeline."""
     plan = build_plan(config)
     config.out.mkdir(parents=True, exist_ok=False)
     (config.out / "apps").mkdir()
@@ -853,6 +920,7 @@ def execute_matrix_build(
                 "buildId": build_id,
                 "entry": out_doc["entry"],
                 "apkVerify": None,
+                "managedFootprint": None,
                 "shippingIsolation": None,
             }
             record["receiptPin"] = receipt_pin
@@ -873,19 +941,51 @@ def execute_matrix_build(
             }
             record["status"] = out_doc["status"]
 
+        elif stage == "check_managed_footprint":
+            out_doc = _parse_stdout_json(proc, step_id)
+            _require(out_doc.get("schema") == "nova.platform.android.managed_footprint.v1",
+                     f"{cell} check_managed_footprint unexpected schema: {out_doc.get('schema')!r}")
+            _require(out_doc.get("status") == "PASSED_OFFLINE_ONLY",
+                     f"{cell} check_managed_footprint unexpected status: {out_doc.get('status')!r}")
+            _require(out_doc.get("deviceExecution") == "not_run",
+                     f"{cell} check_managed_footprint unexpected deviceExecution: {out_doc.get('deviceExecution')!r}")
+            expected_pin = cell_results[cell]["receiptPin"]
+            _require(out_doc.get("receiptPin") == expected_pin,
+                     f"{cell} check_managed_footprint receiptPin mismatch")
+            fp_summary = _extract_footprint_summary(out_doc)
+            _require(fp_summary["findingCount"] == 0,
+                     f"{cell} check_managed_footprint reported findings: {fp_summary['findingCodes']}")
+            fp_report_path = Path(step["expectedOutputs"][0])
+            encoded_fp = builder._canonical(out_doc) + b"\n"
+            with fp_report_path.open("xb") as stream:
+                stream.write(encoded_fp)
+            fp_summary["reportPath"] = str(fp_report_path)
+            fp_summary["reportSha256"] = _sha_bytes(encoded_fp)
+            cell_results[cell]["managedFootprint"] = fp_summary
+            record["status"] = out_doc["status"]
+            record["apkFileBytes"] = fp_summary["apkFileBytes"]
+            record["coreClrDiagnosticsBytes"] = fp_summary["coreClrDiagnosticsBytes"]
+
         elif stage == "check_shipping_isolation":
             iso_path = Path(step["expectedOutputs"][0])
             if verify_disk_outputs:
                 iso_doc, iso_sha = _load_json_strict(iso_path, f"isolation report for {cell}")
-                _require(iso_doc.get("status") == "PASSED" and not iso_doc.get("findings"),
-                         f"{cell} shipping isolation failed: {iso_doc.get('findings')}")
+                findings = iso_doc.get("findings", [])
+                _require(iso_doc.get("status") == "PASSED" and not findings,
+                         f"{cell} shipping isolation failed: {findings}")
                 cell_results[cell]["shippingIsolation"] = {
                     "status": iso_doc["status"],
-                    "findings": len(iso_doc.get("findings", [])),
+                    "findings": len(findings),
+                    "findingRules": sorted(str(f.get("ruleId", "")) for f in findings),
+                    "reportPath": str(iso_path),
                     "reportSha256": iso_sha,
                 }
             else:
-                cell_results[cell]["shippingIsolation"] = {"status": "PASSED", "findings": 0}
+                cell_results[cell]["shippingIsolation"] = {
+                    "status": "PASSED",
+                    "findings": 0,
+                    "findingRules": [],
+                }
             record["status"] = "PASSED"
 
         elif stage == "check_android_matrix":
@@ -937,9 +1037,330 @@ def execute_matrix_build(
     return summary
 
 
+# ---------------------------------------------------------------------------
+# Deterministic Matrix Diff Reporter (--compare-dir)
+# ---------------------------------------------------------------------------
+
+
+def _normalize_isolation_finding(finding: dict) -> dict[str, str]:
+    return {
+        "ruleId": str(finding.get("ruleId", "")),
+        "category": str(finding.get("category", "")),
+        "location": str(finding.get("location", "")),
+        "match": str(finding.get("match", "")),
+    }
+
+
+def _isolation_finding_key(finding: dict[str, str]) -> str:
+    return f"{finding['ruleId']}|{finding['location']}|{finding['match']}"
+
+
+def inspect_matrix_run_dir(
+    run_dir: Path,
+    *,
+    cells_filter: set[tuple[str, str, str]] | None = None,
+    package_glob: str = "*",
+    extra_paths: Iterable[str] | None = None,
+) -> dict:
+    """Strictly read-only audit of all Android packages in a matrix run directory.
+
+    Supports both `build_matrix.py` output directories (`<run_dir>/apps/*/receipt.json`)
+    and flat package directories (`<run_dir>/*/receipt.json`, e.g. `F:/NovaRuns/LBSHIP04-android/`).
+    Fails closed on ambiguous duplicate cells unless narrowed by `package_glob` / `cells_filter`.
+    """
+    _reject_symlink(run_dir, "run_dir")
+    _require(run_dir.is_dir(), f"missing matrix run directory: {run_dir}")
+    resolved = run_dir.resolve()
+
+    apps_sub = resolved / "apps"
+    if apps_sub.is_dir():
+        _reject_symlink(apps_sub, "apps")
+        search_root = apps_sub
+        layout = "build_matrix"
+    else:
+        search_root = resolved
+        layout = "flat"
+
+    candidates = []
+    for child in sorted(search_root.iterdir(), key=lambda p: p.name):
+        if not child.is_dir():
+            continue
+        if not fnmatch(child.name, package_glob):
+            continue
+        receipt_path = child / "receipt.json"
+        apk_path = child / "app" / "NovaGame.apk"
+        if receipt_path.is_file() and apk_path.is_file():
+            _reject_symlink(child, f"package {child.name}")
+            candidates.append(child)
+
+    _require(bool(candidates), f"no Android packages matching {package_glob!r} found under {search_root}")
+
+    cells_map: dict[str, dict] = {}
+    for pkg_dir in candidates:
+        receipt_path = pkg_dir / "receipt.json"
+        receipt_doc, receipt_pin = _load_json_strict(receipt_path, f"{pkg_dir.name}/receipt.json")
+        _require(receipt_doc.get("target") == "android",
+                 f"non-android package {pkg_dir.name}: target={receipt_doc.get('target')!r}")
+        backend = receipt_doc.get("backend")
+        profile = receipt_doc.get("profile")
+        language = receipt_doc.get("language")
+        _require(backend in BACKENDS and profile in PROFILES and language in LANGUAGES,
+                 f"invalid variant in {pkg_dir.name}: {backend}/{profile}/{language}")
+        cell_tuple = (backend, profile, language)
+        if cells_filter is not None and cell_tuple not in cells_filter:
+            continue
+
+        ckey = cell_key(cell_tuple)
+        if ckey in cells_map:
+            raise MatrixBuildError(
+                f"duplicate packages for cell {ckey} under {search_root}: "
+                f"{cells_map[ckey]['packageName']} and {pkg_dir.name} "
+                f"(narrow with --baseline-glob / --candidate-glob)"
+            )
+
+        try:
+            fp_doc = cmf.audit_package(pkg_dir, receipt_pin, fail_on_findings=False)
+        except cmf.ManagedFootprintError as exc:
+            raise MatrixBuildError(f"footprint audit failed for {pkg_dir}: {exc}") from exc
+        fp_summary = _extract_footprint_summary(fp_doc)
+
+        isolation_summary: dict | None = None
+        if profile == "shipping":
+            apk_path = pkg_dir / "app" / "NovaGame.apk"
+            try:
+                iso_doc = csi.audit_android_apk(apk_path, extra_paths=extra_paths)
+            except csi.AuditInputError as exc:
+                raise MatrixBuildError(f"shipping isolation audit failed for {apk_path}: {exc}") from exc
+            norm_findings = sorted(
+                (_normalize_isolation_finding(f) for f in iso_doc.get("findings", [])),
+                key=lambda f: (f["ruleId"], f["location"], f["match"]),
+            )
+            rule_counts = dict(sorted(Counter(f["ruleId"] for f in norm_findings).items()))
+            isolation_summary = {
+                "status": str(iso_doc["status"]),
+                "findingCount": len(norm_findings),
+                "ruleCounts": rule_counts,
+                "findings": norm_findings,
+            }
+
+        inputs_obj = receipt_doc.get("inputs") if isinstance(receipt_doc.get("inputs"), dict) else {}
+        cells_map[ckey] = {
+            "cell": ckey,
+            "backend": backend,
+            "profile": profile,
+            "language": language,
+            "packageName": pkg_dir.name,
+            "receiptPin": receipt_pin,
+            "buildId": str(receipt_doc.get("buildId", "")),
+            "kitPin": inputs_obj.get("kit"),
+            "apkSha256": fp_doc["apkSha256"],
+            "footprint": fp_summary,
+            "shippingIsolation": isolation_summary,
+        }
+
+    _require(bool(cells_map), f"no Android packages matched selected cells under {search_root}")
+    return {
+        "dir": resolved.as_posix(),
+        "layout": layout,
+        "packageGlob": package_glob,
+        "cellCount": len(cells_map),
+        "cells": {k: cells_map[k] for k in sorted(cells_map)},
+    }
+
+
+def compare_matrix_dirs(
+    baseline_dir: Path,
+    candidate_dir: Path,
+    *,
+    cells_spec: str | Iterable[str] | None = None,
+    baseline_glob: str = "*",
+    candidate_glob: str = "*",
+    extra_paths: Iterable[str] | None = None,
+) -> dict:
+    """Compare APK sizes, footprint findings, and shipping isolation findings between two Android runs."""
+    cells_filter = set(parse_cells(cells_spec)) if cells_spec is not None else None
+    baseline = inspect_matrix_run_dir(
+        baseline_dir, cells_filter=cells_filter, package_glob=baseline_glob, extra_paths=extra_paths,
+    )
+    candidate = inspect_matrix_run_dir(
+        candidate_dir, cells_filter=cells_filter, package_glob=candidate_glob, extra_paths=extra_paths,
+    )
+
+    base_cells = baseline["cells"]
+    cand_cells = candidate["cells"]
+    all_keys = sorted(set(base_cells) | set(cand_cells))
+
+    diff_cells: dict[str, dict] = {}
+    compared_count = 0
+    added_cells: list[str] = []
+    removed_cells: list[str] = []
+    regressed_cells: list[str] = []
+    improved_cells: list[str] = []
+
+    total_apk_delta = 0
+    total_diag_delta = 0
+    total_fp_base = 0
+    total_fp_cand = 0
+    total_iso_base = 0
+    total_iso_cand = 0
+
+    for ckey in all_keys:
+        b = base_cells.get(ckey)
+        c = cand_cells.get(ckey)
+
+        if b is not None:
+            total_fp_base += b["footprint"]["findingCount"]
+            if b["shippingIsolation"] is not None:
+                total_iso_base += b["shippingIsolation"]["findingCount"]
+        if c is not None:
+            total_fp_cand += c["footprint"]["findingCount"]
+            if c["shippingIsolation"] is not None:
+                total_iso_cand += c["shippingIsolation"]["findingCount"]
+
+        if b is None:
+            added_cells.append(ckey)
+            diff_cells[ckey] = {
+                "status": "ADDED",
+                "baseline": None,
+                "candidate": c,
+                "delta": None,
+            }
+            continue
+
+        if c is None:
+            removed_cells.append(ckey)
+            diff_cells[ckey] = {
+                "status": "REMOVED",
+                "baseline": b,
+                "candidate": None,
+                "delta": None,
+            }
+            continue
+
+        compared_count += 1
+        bf = b["footprint"]
+        cf = c["footprint"]
+
+        apk_delta = cf["apkFileBytes"] - bf["apkFileBytes"]
+        uncomp_delta = cf["uncompressedBytes"] - bf["uncompressedBytes"]
+        comp_delta = cf["compressedBytes"] - bf["compressedBytes"]
+        host_delta = cf["hostLibraryBytes"] - bf["hostLibraryBytes"]
+        clr_delta = cf["coreClrRuntimeBytes"] - bf["coreClrRuntimeBytes"]
+        diag_delta = cf["coreClrDiagnosticsBytes"] - bf["coreClrDiagnosticsBytes"]
+        diag_comp_delta = cf["coreClrDiagnosticsCompressedBytes"] - bf["coreClrDiagnosticsCompressedBytes"]
+
+        total_apk_delta += apk_delta
+        total_diag_delta += diag_delta
+
+        base_fp_codes = set(bf["findingCodes"])
+        cand_fp_codes = set(cf["findingCodes"])
+        fp_added = sorted(cand_fp_codes - base_fp_codes)
+        fp_resolved = sorted(base_fp_codes - cand_fp_codes)
+        fp_delta = cf["findingCount"] - bf["findingCount"]
+
+        bi = b["shippingIsolation"]
+        ci = c["shippingIsolation"]
+        if bi is not None and ci is not None:
+            base_iso_keys = {_isolation_finding_key(f) for f in bi["findings"]}
+            cand_iso_keys = {_isolation_finding_key(f) for f in ci["findings"]}
+            iso_added = sorted(cand_iso_keys - base_iso_keys)
+            iso_resolved = sorted(base_iso_keys - cand_iso_keys)
+            iso_delta: int | None = ci["findingCount"] - bi["findingCount"]
+        else:
+            iso_added = []
+            iso_resolved = []
+            iso_delta = None
+
+        regressed = bool(
+            fp_added
+            or fp_delta > 0
+            or iso_added
+            or (iso_delta is not None and iso_delta > 0)
+        )
+        improved = (not regressed) and bool(
+            fp_resolved
+            or fp_delta < 0
+            or iso_resolved
+            or (iso_delta is not None and iso_delta < 0)
+            or apk_delta < 0
+            or diag_delta < 0
+        )
+
+        if regressed:
+            regressed_cells.append(ckey)
+        elif improved:
+            improved_cells.append(ckey)
+
+        diff_cells[ckey] = {
+            "status": "COMPARED",
+            "baseline": b,
+            "candidate": c,
+            "delta": {
+                "apkSha256Changed": b["apkSha256"] != c["apkSha256"],
+                "apkFileBytesDelta": apk_delta,
+                "uncompressedBytesDelta": uncomp_delta,
+                "compressedBytesDelta": comp_delta,
+                "hostLibraryBytesDelta": host_delta,
+                "coreClrRuntimeBytesDelta": clr_delta,
+                "coreClrDiagnosticsBytesDelta": diag_delta,
+                "coreClrDiagnosticsCompressedBytesDelta": diag_comp_delta,
+                "footprintFindingsDelta": fp_delta,
+                "footprintFindingsAdded": fp_added,
+                "footprintFindingsResolved": fp_resolved,
+                "isolationFindingsDelta": iso_delta,
+                "isolationFindingsAdded": iso_added,
+                "isolationFindingsResolved": iso_resolved,
+                "regressed": regressed,
+                "improved": improved,
+            },
+        }
+
+    if regressed_cells:
+        verdict = "REGRESSION"
+    elif improved_cells:
+        verdict = "IMPROVED"
+    else:
+        verdict = "UNCHANGED"
+
+    return {
+        "schema": DIFF_SCHEMA,
+        "deviceExecution": "not_run",
+        "target": "android",
+        "verdict": verdict,
+        "baseline": {
+            "dir": baseline["dir"],
+            "layout": baseline["layout"],
+            "packageGlob": baseline["packageGlob"],
+            "cellCount": baseline["cellCount"],
+        },
+        "candidate": {
+            "dir": candidate["dir"],
+            "layout": candidate["layout"],
+            "packageGlob": candidate["packageGlob"],
+            "cellCount": candidate["cellCount"],
+        },
+        "summary": {
+            "comparedCells": compared_count,
+            "addedCells": added_cells,
+            "removedCells": removed_cells,
+            "regressedCells": regressed_cells,
+            "improvedCells": improved_cells,
+            "totalApkFileBytesDelta": total_apk_delta,
+            "totalCoreClrDiagnosticsBytesDelta": total_diag_delta,
+            "totalFootprintFindingsBaseline": total_fp_base,
+            "totalFootprintFindingsCandidate": total_fp_cand,
+            "totalFootprintFindingsDelta": total_fp_cand - total_fp_base,
+            "totalIsolationFindingsBaseline": total_iso_base,
+            "totalIsolationFindingsCandidate": total_iso_cand,
+            "totalIsolationFindingsDelta": total_iso_cand - total_iso_base,
+        },
+        "cells": diff_cells,
+    }
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--out", type=Path, required=True, help="fresh out-of-repo output directory")
+    parser.add_argument("--out", type=Path, help="fresh out-of-repo output directory (build mode) or diff JSON path (--compare-dir mode)")
     parser.add_argument("--project", type=Path, default=_ROOT / "tests/library/platform/project",
                         help="Nova library project directory (default: tests/library/platform/project)")
     parser.add_argument("--cells", default="all",
@@ -948,6 +1369,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         help="validate all inputs/pins and emit deterministic JSON command plan without writing --out")
     parser.add_argument("--plan-out", type=Path,
                         help="optional new JSON file path to save the --dry-run plan")
+
+    cmp_group = parser.add_argument_group("matrix comparison (--compare-dir)")
+    cmp_group.add_argument("--compare-dir", nargs=2, type=Path, metavar=("BASELINE_DIR", "CANDIDATE_DIR"),
+                           help="compare APK sizes, footprint findings, and shipping isolation findings between two runs (read-only)")
+    cmp_group.add_argument("--baseline-glob", default="*",
+                           help="optional package directory glob filter for BASELINE_DIR (default: '*')")
+    cmp_group.add_argument("--candidate-glob", default="*",
+                           help="optional package directory glob filter for CANDIDATE_DIR (default: '*')")
+    cmp_group.add_argument("--fail-on-regression", action="store_true",
+                           help="exit 1 in --compare-dir mode if candidate introduces new footprint or isolation findings")
+    cmp_group.add_argument("--extra-path", action="append", default=[],
+                           help="additional local path prefix to reject during --compare-dir shipping isolation scan")
 
     tc_group = parser.add_argument_group("toolchain")
     tc_group.add_argument("--toolchain-root", type=Path,
@@ -984,6 +1417,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         help="pass --skip-template-check to kit validation and check_android_matrix.py")
     parser.add_argument("--skip-toolchain-verify", action="store_true",
                         help="run pure-Python APK/matrix checks without apksigner/aapt2/llvm-readelf")
+    parser.add_argument("--require-dev-diagnostics", action="store_true",
+                        help="pass --require-dev-diagnostics to check_managed_footprint.py on development managed cells")
     return parser
 
 
@@ -991,6 +1426,28 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     try:
+        if args.compare_dir is not None:
+            baseline_dir, candidate_dir = args.compare_dir
+            cells_spec = None if args.cells == "all" else args.cells
+            diff = compare_matrix_dirs(
+                baseline_dir,
+                candidate_dir,
+                cells_spec=cells_spec,
+                baseline_glob=args.baseline_glob,
+                candidate_glob=args.candidate_glob,
+                extra_paths=args.extra_path or None,
+            )
+            rendered = builder._canonical(diff) + b"\n"
+            if args.out is not None:
+                out_path = _validate_output_path(args.out, [baseline_dir.resolve(), candidate_dir.resolve()])
+                with out_path.open("xb") as stream:
+                    stream.write(rendered)
+            sys.stdout.write(rendered.decode("utf-8"))
+            if args.fail_on_regression and diff["verdict"] == "REGRESSION":
+                return 1
+            return 0
+
+        _require(args.out is not None, "--out is required unless --compare-dir is specified")
         config = prepare_config(
             out=args.out,
             project=args.project,
@@ -1019,6 +1476,7 @@ def main(argv: list[str] | None = None) -> int:
             archive=args.archive,
             skip_template_check=args.skip_template_check,
             skip_toolchain_verify=args.skip_toolchain_verify,
+            require_dev_diagnostics=args.require_dev_diagnostics,
         )
         if args.dry_run:
             plan = build_plan(config)
@@ -1037,7 +1495,8 @@ def main(argv: list[str] | None = None) -> int:
         result = execute_matrix_build(config)
         sys.stdout.write((builder._canonical(result) + b"\n").decode("utf-8"))
         return 0
-    except (MatrixBuildError, cam.AndroidMatrixError, OSError, ValueError, KeyError, TypeError) as exc:
+    except (MatrixBuildError, cam.AndroidMatrixError, cmf.ManagedFootprintError,
+            csi.AuditInputError, OSError, ValueError, KeyError, TypeError) as exc:
         print(f"Android matrix build failed: {exc}", file=sys.stderr)
         return 1
 
