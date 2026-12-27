@@ -1,0 +1,83 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- HOST CONTRACT ONLY / MAC-HANDOFF-REQUIRED: requires macOS + Xcode 27+ + .NET 10 iOS workload. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0-ios</TargetFramework>
+    <RuntimeIdentifier>ios-arm64</RuntimeIdentifier>
+    <OutputType>Exe</OutputType>
+    <AssemblyName Condition="'$(AssemblyName)' == ''">NovaGame</AssemblyName>
+    <SupportedOSPlatformVersion>15.0</SupportedOSPlatformVersion>
+    <ApplicationId Condition="'$(ApplicationId)' == ''">org.novaengine.library</ApplicationId>
+    <PublishAot>true</PublishAot>
+    <PublishTrimmed>true</PublishTrimmed>
+    <UseInterpreter>false</UseInterpreter>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Nullable>enable</Nullable>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <Deterministic>true</Deterministic>
+    <ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(NovaDevelopment)' != 'true'">
+    <DebugSymbols>false</DebugSymbols>
+    <DebugType>none</DebugType>
+    <MtouchDebug>false</MtouchDebug>
+    <MtouchNoSymbolStrip>false</MtouchNoSymbolStrip>
+    <DeterministicSourcePaths>true</DeterministicSourcePaths>
+    <PathMap>$(MSBuildProjectDirectory)=nova/ios</PathMap>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(NovaDevelopment)' == 'true'">
+    <DefineConstants>$(DefineConstants);NOVA_LIBRARY_DEVELOPMENT</DefineConstants>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="AppDelegate.cs" />
+    <Compile Include="Game.cs" />
+    <Compile Include="sdk/Nova.Language.cs" />
+    <Compile Include="sdk/Nova.Language.g.cs" />
+
+    <!-- Direct static P/Invoke binding for NativeAOT: zero dynamic library loading (App Store compliant). -->
+    <DirectPInvoke Include="__Internal" />
+    <DirectPInvoke Include="nova_web_bridge" />
+
+    <NativeReference Include="$(NovaHostLibrary)" Condition="'$(NovaHostLibrary)' != ''">
+      <Kind>Static</Kind>
+      <ForceLoad>True</ForceLoad>
+      <SmartLink>False</SmartLink>
+      <IsCxx>True</IsCxx>
+      <Frameworks>Metal QuartzCore UIKit Foundation CoreGraphics AVFoundation</Frameworks>
+    </NativeReference>
+
+    <NativeReference Include="$(NovaStaticLibraries)" Condition="'$(NovaStaticLibraries)' != ''">
+      <Kind>Static</Kind>
+      <ForceLoad>False</ForceLoad>
+      <SmartLink>False</SmartLink>
+      <IsCxx>True</IsCxx>
+    </NativeReference>
+
+    <None Include="$(NovaInfoPlist)" Link="Info.plist" LogicalName="Info.plist"
+          Condition="'$(NovaInfoPlist)' != ''" />
+    <None Include="Info.plist" LogicalName="Info.plist"
+          Condition="'$(NovaInfoPlist)' == '' and Exists('Info.plist')" />
+
+    <BundleResource Include="$(NovaContentDir)/p/**"
+                    Link="p/%(RecursiveDir)%(Filename)%(Extension)"
+                    LogicalName="p/%(RecursiveDir)%(Filename)%(Extension)"
+                    Condition="'$(NovaContentDir)' != ''" />
+    <BundleResource Include="$(NovaContentDir)/q/**"
+                    Link="q/%(RecursiveDir)%(Filename)%(Extension)"
+                    LogicalName="q/%(RecursiveDir)%(Filename)%(Extension)"
+                    Condition="'$(NovaContentDir)' != ''" />
+
+    <AssemblyMetadata Include="NovaBuildId" Value="$(NovaBuildId)" Condition="'$(NovaBuildId)' != ''" />
+  </ItemGroup>
+
+  <Target Name="ValidateNovaIosBaseline" BeforeTargets="BeforeBuild">
+    <Error Condition="'$(RuntimeIdentifier)' != 'ios-arm64'"
+           Text="ADR-0031 requires RuntimeIdentifier=ios-arm64; simulator or non-arm64 builds are rejected." />
+    <Error Condition="'$(SupportedOSPlatformVersion)' != '15.0'"
+           Text="ADR-0031 requires SupportedOSPlatformVersion=15.0; deployment floor must not drift." />
+  </Target>
+</Project>

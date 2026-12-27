@@ -121,6 +121,14 @@ OUTSIDE_BATCH_CLASSIFICATION = {
         "device_or_external_blocked",
         "LBSHIP-04 offline APK verifier needs a pinned Android arm64 build; physical Android device runs remain required",
     ),
+    "tests/library/platform/android/verify_vulkan_log.py": (
+        "device_or_external_blocked",
+        "LBSHIP-04 Android Vulkan/host log verifier requires captured physical Android ARM64 NOVA_VULKAN and NOVA_ANDROID streams",
+    ),
+    "tests/library/platform/ios/verify_ipa.py": (
+        "device_or_external_blocked",
+        "LBSHIP-02 offline IPA verifier needs a pinned macOS/Xcode 27+ iOS arm64 Metal build; physical iOS device runs remain required",
+    ),
     "tests/library/platform/mobile_web/verify_mobile.py": (
         "device_or_external_blocked",
         "LBSHIP-05 mobile browser verifier needs frozen LBSHIP-03 matrix and physical Android Chrome + iOS Safari runs",
