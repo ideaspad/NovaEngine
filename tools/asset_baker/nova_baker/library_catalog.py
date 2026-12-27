@@ -18,7 +18,7 @@ from .source_index import SourceIndex, _check_path, _guid, _key, _local
 
 _NAME = "catalog.json"
 _SCHEMA = "nova.library.catalog"
-_TARGET = {"windows": 1, "web": 2}
+_TARGET = {"windows": 1, "web": 2, "android": 3}
 _GROUP = {"startup": 1, "onDemand": 2}
 _TYPE = {"Texture": 1, "Prefab": 2, "float32": 3, "uint32": 4}
 _RESOURCE = {"Texture": "b500000000000001", "Prefab": "b500000000000002"}

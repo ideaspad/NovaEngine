@@ -117,6 +117,14 @@ OUTSIDE_BATCH_CLASSIFICATION = {
         "device_or_external_blocked",
         "LBSHIP-01 needs a pinned Windows application and an interactive D3D12 desktop or its recorded run",
     ),
+    "tests/library/platform/android/verify_apk.py": (
+        "device_or_external_blocked",
+        "LBSHIP-04 offline APK verifier needs a pinned Android arm64 build; physical Android device runs remain required",
+    ),
+    "tests/library/platform/mobile_web/verify_mobile.py": (
+        "device_or_external_blocked",
+        "LBSHIP-05 mobile browser verifier needs frozen LBSHIP-03 matrix and physical Android Chrome + iOS Safari runs",
+    ),
     "tests/library/resources/graphics/verify.py": (
         "device_or_external_blocked",
         "TASK-010-10 checks captured Windows and Web graphics runs against their original builds",

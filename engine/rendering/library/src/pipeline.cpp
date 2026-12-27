@@ -9,6 +9,14 @@ namespace {
 constexpr auto kBackend = rhi::BackendType::WebGL2;
 constexpr StringView kVertexEntry = "main";
 constexpr StringView kFragmentEntry = "main";
+#elif defined(NOVA_BACKEND_GLES3)
+constexpr auto kBackend = rhi::BackendType::WebGL2;
+constexpr StringView kVertexEntry = "main";
+constexpr StringView kFragmentEntry = "main";
+#elif defined(NOVA_BACKEND_VULKAN)
+constexpr auto kBackend = rhi::BackendType::Vulkan;
+constexpr StringView kVertexEntry = "main";
+constexpr StringView kFragmentEntry = "main";
 #elif defined(NOVA_BACKEND_D3D12)
 constexpr auto kBackend = rhi::BackendType::D3D12;
 constexpr StringView kVertexEntry = "vs";
@@ -55,9 +63,9 @@ Result<rhi::RenderPipelineHandle> CreateRaster(rhi::IDevice& gpu, const Pipeline
     desc.primitive.topology = rhi::PrimitiveTopology::TriangleList;
     desc.primitive.cullMode = rhi::CullMode::None;
     desc.colorTargets = {&target, 1};
-#if defined(NOVA_BACKEND_WEBGL2)
-    // WebGL2 links a combined sampler even for texelFetch. Require the reflected
-    // fragment uniform and bind image 0 and sampler 1 to texture unit 0.
+#if defined(NOVA_BACKEND_WEBGL2) || defined(NOVA_BACKEND_GLES3)
+    // OpenGL ES / WebGL2 link a combined sampler even for texelFetch. Require the
+    // reflected fragment uniform and bind image 0 and sampler 1 to texture unit 0.
     rhi::PipelineCombinedSamplerMapping mapping{};
     mapping.samplerBinding = 1;
     mapping.visibility = rhi::ShaderStage::Fragment;
@@ -82,7 +90,7 @@ Result<rhi::RenderPipelineHandle> CreateRaster(rhi::IDevice& gpu, const Pipeline
 Status BuildPipeline(rhi::IDevice& gpu, Pipeline& pipeline) noexcept {
     constexpr rhi::BindingLayoutEntry bindings[] = {
         {0, rhi::BindingType::SampledTexture, rhi::ShaderStage::Fragment},
-#if defined(NOVA_BACKEND_WEBGL2)
+#if defined(NOVA_BACKEND_WEBGL2) || defined(NOVA_BACKEND_GLES3) || defined(NOVA_BACKEND_VULKAN)
         {1, rhi::BindingType::Sampler, rhi::ShaderStage::Fragment},
 #endif
     };
@@ -91,7 +99,7 @@ Status BuildPipeline(rhi::IDevice& gpu, Pipeline& pipeline) noexcept {
         return PipelineError(layout.Code());
     }
     pipeline.layout = layout.Value();
-#if defined(NOVA_BACKEND_WEBGL2)
+#if defined(NOVA_BACKEND_WEBGL2) || defined(NOVA_BACKEND_GLES3) || defined(NOVA_BACKEND_VULKAN)
     const auto sampler = gpu.CreateSampler({});
     if (sampler.IsErr()) {
         return PipelineError(sampler.Code());

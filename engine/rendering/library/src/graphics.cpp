@@ -332,6 +332,10 @@ Status Open(resources::Store& store, Config& config) noexcept {
     if (current.target != resources::Target::Web) {
         return Status::Incompatible;
     }
+#elif defined(NOVA_BACKEND_GLES3) || defined(NOVA_BACKEND_VULKAN)
+    if (current.target != resources::Target::Android) {
+        return Status::Incompatible;
+    }
 #else
     if (current.target != resources::Target::Windows) {
         return Status::Incompatible;

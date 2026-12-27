@@ -1,0 +1,239 @@
+#include "graphics_internal.hpp"
+
+#include "gles3_device.hpp"
+
+#include <android/native_window.h>
+
+namespace nova::graphics::detail {
+namespace {
+
+class AndroidGlesSurface final : public rhi::ISurface {
+public:
+    AndroidGlesSurface(ANativeWindow* nativeWindow, rhi::Extent2D size) noexcept
+        : m_window(nativeWindow), m_extent(size) {}
+
+    [[nodiscard]] rhi::Extent2D Extent() const noexcept override { return m_extent; }
+    [[nodiscard]] rhi::SurfaceState State() const noexcept override {
+        return m_window ? rhi::SurfaceState::Active : rhi::SurfaceState::Lost;
+    }
+    [[nodiscard]] rhi::Format PreferredFormat() const noexcept override { return rhi::Format::RGBA8Unorm; }
+    void Recover() noexcept override {}
+
+    void UpdateExtent(rhi::Extent2D size) noexcept { m_extent = size; }
+    [[nodiscard]] ANativeWindow* Window() const noexcept { return m_window; }
+
+private:
+    ANativeWindow* m_window = nullptr;
+    rhi::Extent2D m_extent{};
+};
+
+struct Gles3Host {
+    Gles3Host(AllocatorContext alloc, ANativeWindow* window, rhi::Extent2D size) noexcept
+        : allocator(alloc), surface(window, size), extent(size) {}
+
+    ~Gles3Host() noexcept { device.Reset(); }
+
+    AllocatorContext allocator;
+    AndroidGlesSurface surface;
+    rhi::Extent2D extent;
+    rhi::SwapchainImage acquired{};
+    Unique<rhi::gles3::Gles3Device> device{};
+    bool shutdownDrained = false;
+};
+
+Status Failure(const Error& error) noexcept {
+    switch (error.code) {
+        case ErrorCode::UnsupportedPlatform:
+            return Status::Unsupported;
+        case ErrorCode::OutOfCapacity:
+        case ErrorCode::OutOfMemory:
+            return Status::Capacity;
+        case ErrorCode::DeviceLost:
+        case ErrorCode::SurfaceLost:
+            return Status::Unavailable;
+        case ErrorCode::InvalidHandle:
+            return Status::Stale;
+        case ErrorCode::InvalidArgument:
+            return Status::Invalid;
+        default:
+            return Status::Failed;
+    }
+}
+
+bool PollShutdown(Backend& backend) noexcept {
+    auto* host = static_cast<Gles3Host*>(backend.host);
+    if (!host || !host->device) {
+        return true;
+    }
+    if (host->shutdownDrained || host->device->IsLost()) {
+        return true;
+    }
+    host->device->Poll();
+    if (host->device->IsLost() ||
+        host->device->CompletedSubmissionValue() >= host->device->LastSubmittedToken().value) {
+        host->shutdownDrained = true;
+        return true;
+    }
+    return false;
+}
+
+bool OwnsImage(const Gles3Host& host, const rhi::SwapchainImage& image) noexcept {
+    const auto& held = host.acquired;
+    return held.valid && rhi::IsValidSwapchainImage(image, host.device->GetEpoch()) && held.epoch == image.epoch &&
+           held.imageIndex == image.imageIndex && held.texture == image.texture && held.view == image.view;
+}
+
+} // namespace
+
+Status OpenBackend(Backend& backend, AllocatorContext allocator, const Surface& target) noexcept {
+    if (backend.host || backend.gpu || backend.chain) {
+        return Status::Conflict;
+    }
+    if (target.canvas) {
+        return Status::Unsupported;
+    }
+    if (!target.window || !target.width || !target.height || !allocator.IsValid()) {
+        return Status::Invalid;
+    }
+    auto* nativeWindow = static_cast<ANativeWindow*>(target.window);
+    auto host = MakeUnique<Gles3Host>(allocator, allocator, nativeWindow, rhi::Extent2D{target.width, target.height});
+    if (!host) {
+        return Status::Capacity;
+    }
+    rhi::gles3::Gles3DeviceDesc desc{};
+    desc.nativeWindow = target.window;
+    desc.width = target.width;
+    desc.height = target.height;
+    desc.depth = false;
+    desc.stencil = false;
+    auto created = rhi::gles3::Gles3Device::Create(allocator, desc);
+    if (created.IsErr()) {
+        return Failure(created.GetError());
+    }
+    host->device = std::move(created.Value());
+    rhi::SwapchainDesc chainDesc{};
+    chainDesc.label = "NovaGraphicsGLES3";
+    chainDesc.surface = &host->surface;
+    chainDesc.width = target.width;
+    chainDesc.height = target.height;
+    chainDesc.format = rhi::Format::RGBA8Unorm;
+    chainDesc.imageCount = 3;
+    chainDesc.vsync = true;
+    const auto chain = host->device->CreateSwapchain(chainDesc);
+    if (chain.IsErr()) {
+        return Failure(chain.GetError());
+    }
+    backend.chain = chain.Value();
+    backend.gpu = host->device.Get();
+    backend.pollShutdown = PollShutdown;
+    backend.adapterVendor = 0;
+    backend.adapterDevice = 0;
+    backend.host = host.Release();
+    return Status::Ok;
+}
+
+void CloseBackend(Backend& backend) noexcept {
+    auto* host = static_cast<Gles3Host*>(backend.host);
+    if (host) {
+        if (backend.chain && !host->acquired.valid && !host->device->IsLost()) {
+            (void)host->device->DestroySwapchain(backend.chain);
+        }
+        const AllocatorContext allocator = host->allocator;
+        host->~Gles3Host();
+        (void)allocator.DeallocateRaw(host, sizeof(Gles3Host), alignof(Gles3Host));
+    }
+    backend = {};
+}
+
+Status ResizeTarget(Backend& backend, const Surface& target) noexcept {
+    auto* host = static_cast<Gles3Host*>(backend.host);
+    if (!host || !backend.chain || host->device->IsLost() || !target.window ||
+        target.window != host->surface.Window() || !target.width || !target.height) {
+        return Status::Unavailable;
+    }
+    if (host->acquired.valid) {
+        return Status::Unavailable;
+    }
+    host->device->Poll();
+    if (host->device->IsLost()) {
+        return Status::Unavailable;
+    }
+    const auto surfaceResized = host->device->ResizeSurface(target.width, target.height);
+    if (surfaceResized.IsErr()) {
+        return Failure(surfaceResized.GetError());
+    }
+    const auto chainResized = host->device->ReconfigureSwapchain(backend.chain, target.width, target.height);
+    if (chainResized.IsErr()) {
+        return Failure(chainResized.GetError());
+    }
+    host->extent = {target.width, target.height};
+    host->surface.UpdateExtent(host->extent);
+    return Status::Ok;
+}
+
+Status AcquireTarget(Backend& backend, rhi::SwapchainImage& image) noexcept {
+    auto* host = static_cast<Gles3Host*>(backend.host);
+    if (!host || host->device->IsLost() || !host->extent.width || !host->extent.height) {
+        return Status::Unavailable;
+    }
+    host->device->Poll();
+    if (host->device->IsLost()) {
+        return Status::Unavailable;
+    }
+    if (!host->acquired.valid) {
+        const auto next = host->device->AcquireNextImage(backend.chain);
+        if (next.IsErr()) {
+            return Failure(next.GetError());
+        }
+        host->acquired = next.Value();
+    }
+    image = host->acquired;
+    return Status::Ok;
+}
+
+Status PresentTarget(Backend& backend, const rhi::SwapchainImage& image, rhi::SubmissionToken token) noexcept {
+    auto* host = static_cast<Gles3Host*>(backend.host);
+    if (!host || host->device->IsLost()) {
+        return Status::Unavailable;
+    }
+    if (!OwnsImage(*host, image) || !token.MatchesEpoch(image.epoch)) {
+        return Status::Stale;
+    }
+    const auto presented = host->device->Present(backend.chain, image, token);
+    if (presented.IsErr()) {
+        const Error& error = presented.GetError();
+        if (error.code != ErrorCode::InvalidState && error.code != ErrorCode::InvalidArgument &&
+            error.code != ErrorCode::InvalidHandle) {
+            host->acquired = {};
+        }
+        return Failure(error);
+    }
+    host->acquired = {};
+    return Status::Ok;
+}
+
+Status ReadPixels(Backend& backend, const rhi::SwapchainImage& image, Pixels pixels) noexcept {
+    auto* host = static_cast<Gles3Host*>(backend.host);
+    if (!host || host->device->IsLost()) {
+        return Status::Unavailable;
+    }
+    if (!OwnsImage(*host, image)) {
+        return Status::Stale;
+    }
+    if (!pixels.rgba) {
+        return pixels.bytes ? Status::Invalid : Status::Unavailable;
+    }
+    const uint64_t bytes = uint64_t(host->extent.width) * host->extent.height * 4;
+    if (pixels.bytes < bytes) {
+        return Status::Capacity;
+    }
+    const auto read = host->device->ReadTextureRGBA8TopLeft(image.texture, 0, {pixels.rgba, static_cast<size_t>(bytes)});
+    return read.IsOk() ? Status::Ok : Failure(read.GetError());
+}
+
+bool ConfirmLost(Backend& backend) noexcept {
+    const auto* host = static_cast<const Gles3Host*>(backend.host);
+    return host && host->device && (host->device->IsLost() || host->device->GetContextInfo().contextLost);
+}
+
+} // namespace nova::graphics::detail

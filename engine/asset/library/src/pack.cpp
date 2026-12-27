@@ -83,7 +83,8 @@ Result HashRange(const Source& source, File file, uint64_t job, uint64_t start, 
 Result ReadPackage(const Directory& directory, File file, uint64_t job, const Output* outputs, uint32_t count,
                    bool verified, IoStats& io) noexcept {
     if ((file != File::Startup && file != File::OnDemand) || (count && !outputs) ||
-        (directory.info.target != Target::Windows && directory.info.target != Target::Web)) {
+        (directory.info.target != Target::Windows && directory.info.target != Target::Web &&
+         directory.info.target != Target::Android)) {
         return Fail(Status::Invalid, Fault::Argument, file);
     }
     const Package& pack = file == File::Startup ? directory.startup : directory.onDemand;

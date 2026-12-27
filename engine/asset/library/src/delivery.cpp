@@ -155,7 +155,9 @@ Result ParseDelivery(Cursor& cursor, const MountInput& input, MountInfo& info, P
     if (!cursor.String(target) || !cursor.Take('}') || cursor.pos != cursor.size) {
         return Fail(Status::Invalid, Fault::Json, kFile, 0, cursor.pos);
     }
-    if (!Equal(target, input.target == Target::Windows ? "windows" : "web")) {
+    const char* expectedTarget = input.target == Target::Windows ? "windows"
+                                 : (input.target == Target::Web ? "web" : "android");
+    if (!Equal(target, expectedTarget)) {
         return Fail(Status::Incompatible, Fault::Version, kFile, 0, targetOffset);
     }
     info.delivery = input.delivery;
@@ -278,7 +280,9 @@ Result ParseCatalog(Directory& directory, const PackTable& declared, const Servi
     if (version != 1) {
         return Fail(Status::Incompatible, Fault::Version, kFile, 0, cursor.pos);
     }
-    if (!Equal(target, directory.info.target == Target::Windows ? "windows" : "web")) {
+    const char* expectedTarget = directory.info.target == Target::Windows ? "windows"
+                                 : (directory.info.target == Target::Web ? "web" : "android");
+    if (!Equal(target, expectedTarget)) {
         return Fail(Status::Invalid, Fault::Catalog, kFile, 0, cursor.pos);
     }
     return CheckPacks(directory, declared, packs);

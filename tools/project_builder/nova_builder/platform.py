@@ -29,8 +29,15 @@ _SOURCES = {
         ("templates/library/web", "web", "index.html main.js native.js CMakeLists.txt"),
         ("engine/modules/managed/web", "managed", "NovaBrowser.csproj Browser.cs bootstrap.js opacity.cpp"),
     ),
+    "android": (
+        ("shells/android/library", "android", "host.cpp native_activity.cpp"),
+        ("templates/library/android", "android", "CMakeLists.txt AndroidManifest.xml"),
+        ("engine/modules/managed/android", "managed", "NovaAndroid.csproj MainActivity.cs"),
+    ),
 }
-_ENTRY = {"windows": ("NovaGame.exe", "d3d12"), "web": ("index.html", "webgl2")}
+_ENTRY = {"windows": ("NovaGame.exe", "d3d12"), "web": ("index.html", "webgl2"),
+          "android": ("NovaGame.apk", "gles3")}
+_ANDROID_BACKENDS = ("gles3", "vulkan")
 _ABI = {"development": 1, "shipping": 3}
 _LANGUAGES = ("native", "managed")
 
@@ -281,13 +288,49 @@ def _tools(target, managed, options):
         if managed:
             _check(options["feed"].is_dir(), "missing local .NET Web feed")
             files["feed"] = hashlib.sha256(_canonical(_files(options["feed"]))).hexdigest()
+    if target == "android":
+        ndk = options["ndk"]
+        files["ndkToolchain"] = _sha(ndk / "build/cmake/android.toolchain.cmake")
+        android_sdk = options["android_sdk"]
+        bt_versions = sorted(p for p in (android_sdk / "build-tools").iterdir() if p.is_dir())
+        _check(bool(bt_versions), "missing Android build-tools")
+        bt = bt_versions[-1]
+        aapt2 = bt / ("aapt2.exe" if sys.platform == "win32" else "aapt2")
+        files["aapt2"] = _sha(aapt2)
+        files["backend"] = options.get("backend", "gles3")
     return files
 
 
 def _linked_image(app: Path, receipt: dict):
     """Catch a stale link or mixed publish tree before freezing its file list."""
-    windows = receipt["target"] == "windows"
+    target = receipt["target"]
+    windows = target == "windows"
     managed = receipt["language"] == "managed"
+    if target == "android":
+        import zipfile
+        apk = app / "NovaGame.apk"
+        _check(apk.is_file(), "missing NovaGame.apk")
+        with zipfile.ZipFile(apk, "r") as zf:
+            names = set(zf.namelist())
+            _check("lib/arm64-v8a/libnova_android_host.so" in names, "missing arm64 host shared library in APK")
+            payload = zf.read("lib/arm64-v8a/libnova_android_host.so")
+            identifiers = [receipt["buildId"], *(entry["delivery"] for entry in receipt["content"].values())]
+            _check(all(key.encode("ascii") in payload for key in identifiers),
+                   "Android host library does not match application or content identity")
+            for slot in ("p", "q"):
+                for fname in ("delivery.json", "catalog.json", "startup.pack", "onDemand.pack"):
+                    asset_name = f"assets/{slot}/{fname}"
+                    _check(asset_name in names, f"missing {asset_name} in APK")
+                    _check(hashlib.sha256(zf.read(asset_name)).hexdigest() == receipt["files"][f"{slot}/{fname}"],
+                           f"APK asset mismatch for {asset_name}")
+            if receipt["profile"] == "shipping":
+                _check(not any(n.endswith("sources.json") for n in names), "shipping APK contains sources.json")
+            if managed:
+                _check("lib/arm64-v8a/libcoreclr.so" in names, "managed Android APK missing libcoreclr.so")
+            else:
+                _check("lib/arm64-v8a/libcoreclr.so" not in names and not any(n.endswith(".dll") for n in names),
+                       "native Android APK must not embed CoreCLR or managed assemblies")
+        return
     if windows:
         binary = app / "NovaGame.exe"
     elif not managed:
@@ -320,8 +363,10 @@ def _linked_image(app: Path, receipt: dict):
 def _deployment(app: Path, receipt: dict):
     target, profile, language = (receipt[k] for k in ("target", "profile", "language"))
     _check(target in _ENTRY and profile in _ABI and language in _LANGUAGES, "invalid application variant")
+    expected_entry, expected_backend = _ENTRY[target]
+    valid_backend = (receipt["backend"] in _ANDROID_BACKENDS) if target == "android" else (receipt["backend"] == expected_backend)
     _check(receipt["schema"] == "nova.platform.app.v1" and receipt["linked"] is True
-           and (receipt["entry"], receipt["backend"]) == _ENTRY[target], "wrong application or entry")
+           and receipt["entry"] == expected_entry and valid_backend, "wrong application or entry")
     inputs = receipt["inputs"]
     _check(receipt["buildId"] == hashlib.sha256(_canonical(inputs)).hexdigest()
            and (inputs["target"], inputs["profile"], inputs["language"], inputs["abi"]) ==
@@ -340,6 +385,8 @@ def _deployment(app: Path, receipt: dict):
             required.update(("Game.dll", "Game.deps.json", "Game.runtimeconfig.json", receipt["runtime"]["hostfxr"]))
             paths = {name for name in paths if not name.startswith("dotnet/")}
             paths.add(receipt["runtime"]["hostfxr"])
+    elif target == "android":
+        pass
     else:
         required.update(("main.js", "bootstrap.js"))
         if managed:
@@ -371,7 +418,15 @@ def build(*, kit_pin: str, project: Path, base: Path, base_pin: str, alternate: 
         required += ["emscripten", "cache", "build_node"]
         if managed:
             required.append("feed")
+    elif target == "android":
+        required += ["ndk", "android_sdk", "java"]
     options = {"jobs": jobs}
+    if target == "android":
+        backend_name = paths.get("backend") or "gles3"
+        _check(backend_name in _ANDROID_BACKENDS, f"unsupported Android backend {backend_name}")
+        options["backend"] = backend_name
+        if paths.get("nuget_cache"):
+            options["nuget_cache"] = paths["nuget_cache"].resolve(strict=True)
     for name in required:
         _check(paths.get(name), f"missing --{name.replace('_', '-')}")
         options[name] = paths[name].resolve(strict=True)
@@ -449,8 +504,9 @@ def main(argv=None):
     app.add_argument("--profile", required=True, choices=_ABI)
     app.add_argument("--language", required=True, choices=_LANGUAGES)
     app.add_argument("--jobs", type=int, default=2)
-    for tool in ("dotnet", "emscripten", "cache", "build-node", "feed"):
+    for tool in ("dotnet", "emscripten", "cache", "build-node", "feed", "ndk", "android-sdk", "java", "nuget-cache"):
         app.add_argument("--" + tool, type=Path)
+    app.add_argument("--backend", choices=_ANDROID_BACKENDS, default="gles3")
     app.add_argument("--out", type=Path, required=True)
     check = commands.add_parser("verify", help="verify an application against a saved receipt", allow_abbrev=False)
     check.add_argument("--package", type=Path, required=True)

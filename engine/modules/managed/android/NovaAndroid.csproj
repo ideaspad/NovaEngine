@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-android</TargetFramework>
+    <RuntimeIdentifier>android-arm64</RuntimeIdentifier>
+    <OutputType>Exe</OutputType>
+    <SupportedOSPlatformVersion>29.0</SupportedOSPlatformVersion>
+    <ApplicationId>org.novaengine.library</ApplicationId>
+    <UseMonoRuntime>false</UseMonoRuntime>
+    <AndroidPackageFormats>apk</AndroidPackageFormats>
+    <EmbedAssembliesIntoApk>true</EmbedAssembliesIntoApk>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Nullable>enable</Nullable>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <Deterministic>true</Deterministic>
+    <ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="MainActivity.cs" />
+    <Compile Include="Game.cs" />
+    <Compile Include="sdk/Nova.Language.cs" />
+    <Compile Include="sdk/Nova.Language.g.cs" />
+    <AndroidNativeLibrary Include="$(NovaHostLibrary)" Abi="arm64-v8a" />
+    <AndroidAsset Include="$(NovaContentDir)/p/**" Link="p/%(RecursiveDir)%(Filename)%(Extension)" />
+    <AndroidAsset Include="$(NovaContentDir)/q/**" Link="q/%(RecursiveDir)%(Filename)%(Extension)" />
+  </ItemGroup>
+</Project>
