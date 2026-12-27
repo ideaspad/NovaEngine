@@ -1,10 +1,12 @@
 # 实施安排与里程碑
 
-**当前实施顺序 · 2026-12-24**　[核心研发派工台账](core-work.md) · [逐项验收](../docs/engineering/CORE_ACCEPTANCE.md)。先修正调用路径与事务，按依赖并行推进基础设施、场景与运行时、图形与表现、UI 与文字，最后做同版工程复核。独立游戏与商业发布准备后置。
+**新架构实施顺序**　按 [SPEC-010](010-library/plan.md) 先打通外部原生消费者，然后推进帧模型、模块、托管端验证与资源身份，再汇合场景、SDK、构建、加载和开发会话。平台验收与旧路径退出分别举证。执行前置以[包依赖](010-library/tasks.md)和[子项附加前置](010-library/work.md)为准，读[分包交接](010-library/plan.md#详设与交付范围)区分样本和集成责任。下文保留早期计划和证据要求，本轮不启动新增表现研发。
+
+**原实施顺序 · 2026-12-24**　[核心研发派工台账](core-work.md) · [逐项验收](../docs/engineering/CORE_ACCEPTANCE.md)。先修正调用路径与事务，按依赖并行推进基础设施、场景与运行时、图形与表现、UI 与文字，最后做同版工程复核。独立游戏与商业发布准备后置。
 
 **未发布期**　按 [ADR-0030](../docs/adr/0030-pre-release-iteration.md) 直接修改契约并整套重建，取消前版兼容要求。[特效主规格](../docs/vfx.md) · [粒子实施拆解](vfx-plan.md) · [专项验收](../docs/engineering/VFX_ACCEPTANCE.md)。
 
-**二维表现**　[五阶段实施计划](presentation-plan.md)从数据与时间开始，依次接通角色、技能、正式工程与增强档。按[台账](presentation-work.md)推进，P23 先交兼容路径，P24 再接通过验证的 Compute 路径，P25 同版复核。
+**既有二维表现计划**　[五阶段实施计划](presentation-plan.md)从数据与时间开始，依次接通角色、技能、正式工程与增强档。按[台账](presentation-work.md)推进，P23 先交兼容路径，P24 再接通过验证的 Compute 路径，P25 同版复核。
 
 [ADR-0020](../docs/adr/0020-core-scope.md) 保留离线二维范围、25 个核心领域并移出小游戏与自研动画。[ADR-0024](../docs/adr/0024-four-platform-delivery.md)（取代 [ADR-0021](../docs/adr/0021-drop-native-windows.md)，当前不支持鸿蒙）确立 **Windows、Android、iOS、Web（WASM + WebGL2，桌面与移动浏览器同一制品分测）均为正式游戏交付与开发验证目标**。已退役的内置工程与专项按 [ADR-0022](../docs/adr/0022-showcase-regression.md) 保留历史记录。
 
@@ -14,7 +16,7 @@
 
 从 [25 领域交付总表](../docs/engineering/PRODUCTION_READINESS.md)选出要解决的缺口，找到对应的 M0–M5 工作包和 [SPEC-009 质量要求](009-industrial/plan.md)。开工时就约定本次交付结果、正式消费者、反例、恢复操作和证据。实施与复核共用这份约定，交接时引用同一份证据。IA–IE、IG 是可跨里程碑复用的质量要求，不再单列一次工业化交付。
 
-## 当前核心引擎实施顺序
+## 原核心引擎实施顺序
 
 本轮执行 [TASK-009-08 至 11](009-industrial/tasks.md)，沿用 IB 集成阶段。下表按[子项真实前置](009-industrial/work.md)计算最早批次。只等本项直接依赖完成并交回，无需等待整批。启动前核实上游结论、范围、环境和共享资源。
 

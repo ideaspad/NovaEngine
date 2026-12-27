@@ -1,5 +1,7 @@
 # NovaEngine 技术方案评审与选型建议
 
+**后续选择**　库式引擎、默认语言、应用调度、资源和开发会话的取舍见 [RFC-0020](rfc/0020-engine-library.md) 与 [ADR-0033](adr/0033-engine-library.md)。下列 D 编号、脚本候选和探索期实验保留原条件便于复查。固定步、跨平台游戏状态相同以及统一逻辑迁移已退出引擎目标。
+
 **评审状态　基础库来源和 STL 使用边界已定，A01–A10 仍是候选。** 评审覆盖[架构总纲与各模块规格](../README.md)，分别列出能力目标、候选实现及可推翻判断的证据。
 
 **A07 / A08 实施规格**　[RFC-0013](rfc/0013-rendering-architecture.md) 按 Unity SRP Core 与 URP 的行为独立实现有序图和二维调度，沿用 Nova 绘制与合批模块，按 Filament 的驱动及材质链路整改 RHI 和 Shader。PixiJS 只用于算法对照。[G01](../specs/rendering-plan.md) 与[原生后端设计](rfc/0014-native-graphics.md)已定稿，性能收益尚无新实测。

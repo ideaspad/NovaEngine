@@ -1,5 +1,7 @@
 # 输入动作与映射系统规范（Input System）
 
+**LIB 输入边界**　按 [ADR-0033](adr/0033-engine-library.md) 和[应用帧](architecture/target/runtime.md)分配输入。入队、有效焦点、开帧交付、UI 消费和游戏消费分别留证。以下 tick 分配和回放只适用于旧驱动或自选固定步的项目，保留队列容量、捕获、取消及压力反例。见 [V02 和 V07](../specs/010-library/contracts/README.md)。
+
 [总纲 §4.1、§5](architecture.md) · [平台](platform.md) · [屏幕坐标](camera.md) · [UI 与窗口栈](ui.md) · [Probe](ai-probe.md) · [交付总表](engineering/PRODUCTION_READINESS.md) · [当前交接](HANDOFF.md) · [工程欠项](engineering/TECH_DEBT.md)
 
 ## 1. 数据流与拦截优先级架构

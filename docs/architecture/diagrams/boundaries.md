@@ -4,14 +4,19 @@
 
 ```mermaid
 flowchart TD
-    Scene --> Kernel
+    Project["项目装配"] --> Host
+    Project --> Kernel
+    Project --> Game["游戏应用"]
+    Project --> Adapter["语言适配器"]
+    Adapter --> Public["公开接口"]
+    Scene --> Foundation
     Kernel --> Foundation["Nova Foundation · 迁自 Godot Core"]
     PrivateBridge["私有接入实现"] --> Vendor["第三方依赖 · 内部允许 STL"]
     PrivateBridge --> Foundation
     PAL --> Foundation
     Asset --> PAL
     Asset --> Kernel
-    Scripting --> Scene
+    Adapter --> Scene
     Bridge["UI 绘制桥"] --> Graphics2D
     Graphics2D --> RenderCore
     RenderCore --> Kernel
@@ -37,12 +42,13 @@ flowchart LR
     U --> D
     U --> N
     U --> I
-    U --> H["独立玩法入口的纯模拟壳"]
+    U --> H["独立无头消费者"]
     W --> E["四平台目标设备证据"]
     D --> E
     N --> E
     I --> E
-    H --> T["权威轨迹"]
+    H --> T["公开行为与失败回执"]
+    W --> T
 ```
 
-对照三次链接。离线工具只带所需基础库，纯模拟不带窗口、图形或 UI，替换图形后端复用场景与脚本目标。[扩展](../EXTENSIONS.md)隔离需检查接入与移除前后的受保护源码、链接图和同输入回放。
+对照三次链接。离线工具只带所需接口，最小原生应用不带窗口、图形、UI 或 VM，替换图形后端复用场景和应用逻辑。[模块组合](../target/modules.md)检查扩展接入与移除前后的受保护源码、链接图与公开行为。

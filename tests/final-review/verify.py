@@ -104,6 +104,31 @@ OUTSIDE_BATCH_CATEGORIES = (
 )
 # Explicit attribution for every non-registered verifier script in the repository so uncategorized == 0.
 OUTSIDE_BATCH_CLASSIFICATION = {
+    # SPEC-010 consumers take separately produced inputs. These rows grant no execution credit.
+    "tests/library/language/desktop/verify_changes.py": (
+        "legacy_or_manual_probe",
+        "TASK-010-06 managed edit and SDK mismatch check requires an existing desktop consumer build",
+    ),
+    "tests/library/language/web/verify.py": (
+        "device_or_external_blocked",
+        "TASK-010-06 Node replay requires a separately published browser-wasm sample and its pinned manifest",
+    ),
+    "tests/library/platform/windows/verify.py": (
+        "device_or_external_blocked",
+        "LBSHIP-01 needs a pinned Windows application and an interactive D3D12 desktop or its recorded run",
+    ),
+    "tests/library/resources/graphics/verify.py": (
+        "device_or_external_blocked",
+        "TASK-010-10 checks captured Windows and Web graphics runs against their original builds",
+    ),
+    "tests/library/trace/verify.py": (
+        "device_or_external_blocked",
+        "LBTRACE-01 offline replay requires both platform captures, matching consumer builds and fixture data",
+    ),
+    "tests/library/trace/updates/verify.py": (
+        "device_or_external_blocked",
+        "LBTRACE-02 offline replay requires paired update sessions, builds and the matching resource versions",
+    ),
     # Covered by root 30/30 CTest profiles, CI clean-build orchestrator, or registered parent suites:
     "ci/verify_clean_build.py": (
         "covered_by_parent_suite",

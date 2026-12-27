@@ -1,0 +1,54 @@
+{
+  "abiVersion": 1,
+  "runtimeVersion": 1,
+  "callConvention": "cdecl",
+  "statusCodes": {
+    "Ok": 0, "Incompatible": 1, "Invalid": 2, "Stale": 3,
+    "WrongThread": 4, "Overflow": 5, "Capacity": 6, "NotReady": 7,
+    "Pending": 8, "Unsupported": 9, "Unavailable": 10, "Conflict": 11,
+    "Cancelled": 12, "Failed": 13, "Reentrant": 14, "Denied": 15, "InvalidUtf8": 16
+  },
+  "records": {
+    "Scope": {"id": "u32", "generation": "u32", "registration": "u64", "frameId": "u64"},
+    "Request": {"id": "u32", "generation": "u32", "serial": "u64", "registration": "u64"},
+    "Batch": {
+      "version": "u32", "bytes": "u32", "id": "u32", "generation": "u32",
+      "count": "u32", "stride": "u32", "readableBytes": "u32", "capacityBytes": "u32",
+      "input": "const void*", "output": "void*"
+    },
+    "Text": {
+      "version": "u32", "bytes": "u32", "id": "u32", "generation": "u32",
+      "lengthBytes": "u32", "readableBytes": "u32", "capacityBytes": "u32", "reserved": "u32",
+      "input": "const u8*", "output": "u8*"
+    },
+    "Result": {"status": "u32", "requiredBytes": "u32", "writtenCount": "u32"},
+    "TextResult": {"status": "u32", "requiredBytes": "u32", "writtenBytes": "u32"},
+    "HaloToken": {"owner": "u64", "slot": "u32", "generation": "u32"},
+    "HaloDefinition": {"textureGuid": "u64", "localId": "u64", "hasLocalId": "u32", "opacity": "f32"},
+    "HaloResult": {"status": "u32", "mismatch": "u32", "field": "u64"},
+    "Api": {"version": "u32", "bytes": "u32"},
+    "Game": {"version": "u32", "bytes": "u32", "api": "const Api*"}
+  },
+  "functions": {
+    "Api": {
+      "batch": ["u32", "const Scope*", "const Batch*", "Result*"],
+      "copyUtf8": ["u32", "const Scope*", "const Text*", "TextResult*"],
+      "haloCreate": ["u32", "const Scope*", "const HaloDefinition*", "HaloToken*", "HaloResult*"],
+      "haloSetOpacity": ["u32", "const Scope*", "const HaloToken*", "f32", "HaloResult*"],
+      "haloCommit": ["u32", "const Scope*", "const HaloToken*", "HaloResult*"],
+      "haloRead": ["u32", "const Scope*", "const HaloToken*", "HaloDefinition*", "HaloResult*"],
+      "haloDestroy": ["u32", "const Scope*", "const HaloToken*", "HaloResult*"],
+      "beginRequest": ["u32", "const Scope*", "Request*"],
+      "cancelRequest": ["u32", "const Request*"],
+      "postCompletion": ["u32", "const Request*", "u64"],
+      "requestStop": ["u32", "const Scope*"]
+    },
+    "Game": {
+      "start": ["u32", "const Scope*"],
+      "frame": ["u32", "const Scope*", "u64", "u64"],
+      "stop": ["u32", "const Scope*"],
+      "deliver": ["u32", "const Request*", "u64"],
+      "settle": ["void", "const Request*", "u32"]
+    }
+  }
+}

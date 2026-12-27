@@ -1,0 +1,53 @@
+cmake_minimum_required(VERSION 3.23)
+project(NovaLanguageConsumer LANGUAGES C CXX)
+
+set(CMAKE_DISABLE_PRECOMPILE_HEADERS ON)
+set(CMAKE_UNITY_BUILD OFF)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_C_EXTENSIONS OFF)
+set(CMAKE_FIND_USE_PACKAGE_REGISTRY OFF)
+set(CMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY OFF)
+if(MSVC)
+    string(REPLACE "/EHsc" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
+endif()
+
+find_package(NovaLanguage CONFIG REQUIRED)
+foreach(input IN ITEMS vectors.h v04.h utf8_vectors.hpp)
+    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/${input}")
+        message(FATAL_ERROR "Missing isolated input ${input}. Stage this project with run_isolated.py")
+    endif()
+endforeach()
+
+file(READ "${NovaLanguage_MANIFEST}" manifest)
+string(JSON build_id GET "${manifest}" buildId)
+string(JSON halo_id GET "${manifest}" haloDigest)
+if(NOT build_id STREQUAL NovaLanguage_BUILD_ID OR NOT halo_id STREQUAL NovaHalo_DIGEST)
+    message(FATAL_ERROR "NovaLanguage manifest disagrees with the installed SDK")
+endif()
+
+add_executable(language_consumer native.cpp c99.c)
+target_compile_features(language_consumer PRIVATE cxx_std_20 c_std_99)
+target_link_libraries(language_consumer PRIVATE Nova::Language)
+target_include_directories(language_consumer PRIVATE fixtures)
+foreach(header IN ITEMS language.h language_host.hpp)
+    set(unit "${CMAKE_CURRENT_BINARY_DIR}/include_${header}.cpp")
+    file(WRITE "${unit}" "#include <nova/${header}>\n")
+    target_sources(language_consumer PRIVATE "${unit}")
+endforeach()
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/include_language.c" "#include <nova/language.h>\n")
+target_sources(language_consumer PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/include_language.c")
+
+if(MSVC)
+    target_compile_options(language_consumer PRIVATE /W4 /WX /utf-8
+        "$<$<COMPILE_LANGUAGE:CXX>:/permissive-;/GR-;/EHs-c->")
+    target_link_options(language_consumer PRIVATE "/MAP:${CMAKE_CURRENT_BINARY_DIR}/language_consumer.map")
+else()
+    target_compile_options(language_consumer PRIVATE -Wall -Wextra -Werror
+        "$<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions;-fno-rtti>")
+endif()
+
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/resolved-$<CONFIG>.txt"
+    CONTENT "$<TARGET_FILE:Nova::Language>\n$<TARGET_FILE:Nova::Runtime>\n$<TARGET_FILE:Nova::Halo>\n${NovaLanguage_INCLUDE_DIR}\n${NovaLanguage_MANIFEST}\n$<JOIN:${NovaLanguage_CSHARP_SOURCES},\n>\n${NovaLanguage_BUILD_ID}\n${NovaHalo_ARCHIVE_DIGEST}\n")
+enable_testing()
+add_test(NAME installed_language COMMAND language_consumer "${NovaLanguage_BUILD_ID}")
+set_tests_properties(installed_language PROPERTIES TIMEOUT 30)

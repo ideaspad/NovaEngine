@@ -141,6 +141,10 @@ public:
     [[nodiscard]] Result<SubmissionToken> Submit(const CommandBuffer& commands) override;
     [[nodiscard]] Result<void> WaitIdle() override;
     void Poll() noexcept override;
+    [[nodiscard]] bool ConfirmRemoval() noexcept;
+    // Exclusive terminal use after all submissions have stopped. Preserve the
+    // same zero-initialized marker until teardown, even on a logical timeout.
+    [[nodiscard]] bool PollShutdown(u64& marker) noexcept;
     [[nodiscard]] Result<void> Readback(TextureHandle source, Span<u8> rgba);
     [[nodiscard]] Result<void> ExecuteComputePasses(Span<const D3D12ComputePassDesc> passes);
     [[nodiscard]] Result<void> ReadbackBuffer(BufferHandle source, u64 offset, Span<u8> outBytes);
@@ -162,6 +166,8 @@ private:
     Impl* m_impl = nullptr;
     ComputeCache* m_computeCache = nullptr;
     bool m_ready = false;
+    enum class ShutdownFence : u8 { Idle, Pending, Drained };
+    ShutdownFence m_shutdown = ShutdownFence::Idle;
     void FlushComputeCache() noexcept;
     void DestroyComputeCache() noexcept;
     [[nodiscard]] Result<void> OnBackendPreflightFrame(const FramePreflightRequest& request) const noexcept override;

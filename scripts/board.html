@@ -30,7 +30,7 @@ nav{display:flex;flex-direction:column;gap:7px}nav div{display:grid;grid-templat
 @media(max-width:800px){main{width:96%}header{display:block;padding:14px}article{display:block}section{height:40vh}aside{margin-top:10px;height:auto}.row{font-size:12px;padding:9px 6px;grid-template-columns:1fr 1.7fr 1fr}.row span:last-child{display:none}nav button{font-size:12px;padding:6px}code{font-size:11px}#tools>*{max-width:100%}}
 </style></head>
 <body>
-<header><div><strong>NOVAENGINE</strong><h1>研发任务看板</h1><small id="total"></small></div><small>离线快照　@BUILD@<br>子项交付只用于调度。生产验收须核对正式制品、设备与预算证据。</small></header>
+<header><div><strong>NOVAENGINE</strong><h1>研发任务看板</h1><small id="total"></small></div><small>离线快照　@BUILD@<br>可准备只核对登记表，写入前另查预约和工作区。<br>领域评级来自原实施基线，不计入 LIB 交付。</small></header>
 <main>
 <div id="overview" role="region" aria-label="全局指标"></div>
 <details id="domains" hidden><summary id="domainTitle"></summary>
@@ -43,13 +43,14 @@ nav{display:flex;flex-direction:column;gap:7px}nav div{display:grid;grid-templat
 <button id="reset">全部阶段</button></div>
 <div id="stats" aria-live="polite"></div>
 <article><section id="list" aria-label="任务列表"></section><aside id="detail" aria-label="任务详情"></aside></article>
-<footer class="dim">可准备表示已满足清单前置，仍需人工核对环境。工时为单人初估，不含等待。修改任务表后重新生成快照。</footer>
+<footer class="dim">LIB 接手见 specs/010-library/plan.md。生产验收须核对正式制品、设备与预算证据。工时为单人初估，不含等待。修改任务表后重新生成快照。</footer>
 </main>
 <script type="application/json" id="data">@REGISTRY@</script>
 <script>
 const data=JSON.parse(document.getElementById('data').textContent), all=data.units, packs=data.packages;
 const $=s=>document.querySelector(s), readiness=Array.isArray(data.readiness)?data.readiness:[];
 const milestones={M0:'选型验证',M1:'无头核心',M2:'二维渲染',M3:'完整玩法',M4:'工具与性能',M5:'二维交付终审'};
+const library={LIB:'库式引擎'};
 const industry={IA:'可靠性',IB:'正式集成',IC:'内容',ID:'预算',IE:'长稳兼容',IG:'独立验证'};
 const words={Planned:'已规划',Ready:'已就绪',Review:'待复核',Active:'执行中',Blocked:'已阻塞',Done:'已交付'};
 const label=s=>words[s]||s, esc=x=>String(x).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
@@ -75,9 +76,9 @@ function overview(){
   }
   return '<div class="counts">'+[...counts].map(([k,v])=>'<span>'+esc(k)+' <strong>'+v+'</strong></span>').join('')+'</div>'
  };
- $('#overview').innerHTML=metric('任务交付 · Done / 总数',progress('M0–M5',milestones)+progress('工业化新增 IA–IE、IG',industry))
-  +metric('领域初判 · L0–L5',distribution('level',['L0','L1','L2','L3','L4','L5']))
-  +metric('正式集成',distribution('integration'))+metric('生产验收',distribution('release'));
+ $('#overview').innerHTML=metric('任务交付 · Done / 总数',progress('LIB 库式引擎',library)+progress('M0–M5',milestones)+progress('工业化新增 IA–IE、IG',industry))
+  +metric('原领域初判 · L0–L5',distribution('level',['L0','L1','L2','L3','L4','L5']))
+  +metric('原基线集成',distribution('integration'))+metric('原基线生产验收',distribution('release'));
  if(!readiness.length)return;
  $('#domains').hidden=false;
  $('#domainTitle').textContent=readiness.length+' 个领域 · 查看缺口与证据，点击领域定位任务';
@@ -112,7 +113,7 @@ function scope(p,id=''){
   const a=all.filter(x=>x.phase===k);
   return '<button data-phase="'+k+'" class="'+(k===p?'on':'')+'" aria-pressed="'+(k===p)+'"><b>'+k+'</b>'+n+'<small>'+cnt(a,'Done')+' / '+a.length+' 已交付</small></button>'
  }).join('');
- $('nav').innerHTML='<div>'+buttons(milestones)+'</div><div class="industry">'+buttons(industry)+'</div>';
+ $('nav').innerHTML='<div>'+buttons(milestones)+'</div><div class="industry">'+buttons(library)+buttons(industry)+'</div>';
  render()
 }
 function render(){
@@ -138,11 +139,15 @@ function show(id){
  let html=(trail.length?'<button id="back">← 返回</button>　':'')+'<code>'+esc(id)+'</code>　'+tag((u||p).status);
  if(u){
  html+='<h2>'+esc(u.title)+'</h2>'+pick(u.parent,u.parent+' · '+p.role)+line('估算',['','0.5–1','1–3','3–5'][u.size]+' 人日')+line('独占条件',u.resource==='-'?'无另列设备':u.resource)
- +'<h3>验收与反例</h3>'+line('预期',u.normal)+line('反例',u.fault)+line('范围',u.paths)+line('方案',u.design.replace(/\]\([^)]+\)/g,']').replace(/[\[\]]/g,''))
+ +'<h3>验收与反例</h3>'+line('预期',u.normal)+line('反例',u.fault)+line('候选范围',u.paths)+line('方案（相对 specs/coverage.md）',clean(u.design))
  +'<h3>直接前置</h3>'+refs(up)
  +'<div class="flow">↓<br><strong>'+esc(id)+'　'+esc(u.title)+'</strong><br>↓</div>'
  }else html+='<h2>'+esc(p.role)+' · 工作包</h2>'+line('写入范围',p.scope)+'<h3>工作包前置</h3>'+refs(p.deps)+'<h3>所属实施任务</h3>'+refs(up);
  html+='<h3>直接下游</h3>'+refs(down.map(x=>x.id))+'<h3>场景与证据</h3>'+line('追踪',[p.product,p.fr,p.test,p.experiment].join(' / '))+line('场景',p.scenario)+line('负责人',(u||p).owner)+line('证据',clean((u||p).proof))+line('登记位置',(u||p).source);
+ if((u&&u.phase==='LIB')||id.startsWith('TASK-010-')){
+  html+=line('接手','specs/010-library/plan.md')+line('登记','specs/010-library/contracts/dispatch.md');
+  if(id==='LBBASE-01')html+=line('首项','specs/010-library/contracts/first-consumer.md')
+ }
  detail.innerHTML=html;detail.scrollTop=0
 }
 $('nav').onclick=e=>{const b=e.target.closest('button');if(b)scope(phase===b.dataset.phase?'':b.dataset.phase)};

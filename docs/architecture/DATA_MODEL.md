@@ -4,14 +4,14 @@
 
 | 对象与关系 | 身份 / 版本 | 持久化和失效规则 |
 | --- | --- | --- |
-| session → 多个 World → 多个实体 | session、64 位 WorldKey、局部 EntityHandle，跨 World 用 EntityRef | [Scene §3](../scene.md) 校验世界和实体代次，场景资产用 EntityUUID 重映射，槽位可复用 |
-| 实体 → 组件、脚本实例 | 类型与字段用 TypeGUID、stableFieldId，进程内可用短 ID | [ClassDB §2](../scripting.md) 分别选取序列化、观察和迁移字段，字段显示名可变 |
-| World → 输入、命令、事实 | 动作按 targetTick、sourceOrder、sequence，事实用 tick、phase、producerOrder、sourceKey、ordinal | [Scene §4](../scene.md) 按世界归并，回放不用本机指针与墙钟 |
-| 游戏 → Bundle → 依赖图 | gameId、格式与 ABI、必需能力、逻辑清单和平台派生清单 | [资产 §4](../asset.md) 校验入口互斥、GUID 唯一、强依赖闭包和目标摘要 |
-| 资产 → 运行记录 → GPU 资源 | AssetGUID、内容哈希、加载代次、请求序号、设备代次 | [资产 §2](../asset.md) 丢弃晚到结果，退休等待围栏和读者退出 |
+| Runtime → World → 实体 | 实例、World、Entity 分级带代次 | [场景](target/scene.md)在运行时校验归属，工程节点用资产内 LocalId |
+| 实体 → 原生组件 | TypeGUID、stableFieldId，组件槽与独立代次 | [类型描述](target/metadata.md)区分公开、资源和开发字段，重建组件使旧引用失效 |
+| Host → 应用帧 → 游戏 | 实例、FrameId、输入顺序及焦点代次 | [应用帧](target/runtime.md)成功后交付一次，游戏决定业务推进 |
+| 工程 → 目录 → 依赖 | BuildId、ContentRevision、格式、能力与类型版本 | [工程](target/project.md)按实际目标核对代码与目录兼容性 |
+| 源资产 → 子项 → GPU | AssetGuid、ResourceKey、LocalId、加载序号与设备代次 | [资源](target/delivery.md)隔离迟到结果，退役等待围栏和读者 |
 | 活动内容 → 版本基线 | 内容摘要、安全版本和提交代次 | [打包 §6](../packaging.md) 原子提交并校验兼容与安全下限（存档持久化已按 [ADR-0016](../adr/0016-drop-save.md) 移出） |
-| Probe 会话 → 请求 → 快照或任务 | id、sessionId、WorldKey、tick、frameId、deviceEpoch | [Probe §2–3](../ai-probe.md) 64 位字段用字符串，缺失观测用 null，重置后拒绝旧请求 |
+| 开发会话 → 请求 → 观察 | 会话、序号、实例代次、代码与内容版本、帧和目标 | [会话](target/devtools.md)过期拒绝，缺失观测带原因 |
 
 **变更检查**　列出生产者、消费者以及受影响的清单、生成物和缓存。格式或语义改变时更新相应版本或摘要，重建受影响的产物。以同代真实样本核对写入、读取及默认值，用错代标识、截断载荷、越界长度和错误摘要验证拒载。跨目标分别比语义与布局，禁止将内存结构直接当跨端格式。
 
-**运行中替换**　同代脚本热重载仍按[脚本 §6.2](../scripting.md)逐项迁移活动实例。中途失败要验证原状态、待发事件及下一次交互。包格式迭代不要求新引擎恢复上一代的内存快照。
+**运行中替换**　[完整数据模型](../../specs/010-library/data-model.md)区分目录生效和实际使用。逻辑热更为游戏与语言策略。包格式迭代不要求新引擎恢复前代内存快照。

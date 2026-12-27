@@ -1,0 +1,72 @@
+@PACKAGE_INIT@
+unset(NovaGraphics_NOT_FOUND_MESSAGE)
+# Reject unknown required components before importing irreversible targets.
+foreach(_nova_part IN LISTS NovaGraphics_FIND_COMPONENTS)
+    if(NovaGraphics_FIND_REQUIRED_${_nova_part})
+        set(NovaGraphics_FOUND FALSE)
+        set(NovaGraphics_NOT_FOUND_MESSAGE "Unsupported NovaGraphics component: ${_nova_part}")
+        unset(_nova_part)
+        return()
+    endif()
+endforeach()
+unset(_nova_part)
+if(TARGET Nova::Graphics)
+    get_target_property(_nova_graphics_origin Nova::Graphics NOVA_GRAPHICS_ORIGIN)
+    if(NOT _nova_graphics_origin STREQUAL CMAKE_CURRENT_LIST_DIR)
+        set(NovaGraphics_FOUND FALSE)
+        set(NovaGraphics_NOT_FOUND_MESSAGE "Nova::Graphics already imported from a different installation")
+        return()
+    endif()
+endif()
+set(NovaGraphics_BACKEND "@_backend@")
+set(NovaGraphics_TESTS @NOVA_GRAPHICS_TESTS@)
+set(NovaGraphics_SHIPPING @NOVA_SHIPPING@)
+set(NovaGraphics_TRACE @NOVA_GRAPHICS_TRACE@)
+# Fault archives require deliberate opt-in. Check the selected package here
+# so an external project receives the same contract as the example app.
+if((NovaGraphics_TRACE AND NOT NOVA_GRAPHICS_TRACE) OR
+   (NOT NovaGraphics_TRACE AND NOVA_GRAPHICS_TRACE) OR
+   (NovaGraphics_TESTS AND NOT NOVA_GRAPHICS_TESTS) OR
+   (NOT NovaGraphics_TESTS AND NOVA_GRAPHICS_TESTS) OR
+   (DEFINED NOVA_SHIPPING AND
+    ((NovaGraphics_SHIPPING AND NOT NOVA_SHIPPING) OR
+     (NOT NovaGraphics_SHIPPING AND NOVA_SHIPPING))))
+    set(NovaGraphics_FOUND FALSE)
+    set(NovaGraphics_NOT_FOUND_MESSAGE "Graphics SDK profile mismatch")
+    return()
+endif()
+set(_nova_graphics_test_header "@PACKAGE_CMAKE_INSTALL_INCLUDEDIR@/nova/graphics_test.hpp")
+if((NovaGraphics_TESTS AND NOT EXISTS "${_nova_graphics_test_header}") OR
+   (NOT NovaGraphics_TESTS AND EXISTS "${_nova_graphics_test_header}"))
+    set(NovaGraphics_FOUND FALSE)
+    set(NovaGraphics_NOT_FOUND_MESSAGE "Graphics SDK test header mismatch")
+    return()
+endif()
+set(_nova_graphics_trace_header "@PACKAGE_CMAKE_INSTALL_INCLUDEDIR@/nova/graphics_trace.hpp")
+if((NovaGraphics_TRACE AND NOT EXISTS "${_nova_graphics_trace_header}") OR
+   (NOT NovaGraphics_TRACE AND EXISTS "${_nova_graphics_trace_header}"))
+    set(NovaGraphics_FOUND FALSE)
+    set(NovaGraphics_NOT_FOUND_MESSAGE "Graphics SDK trace header mismatch")
+    return()
+endif()
+# A previous lookup may have used different roots and update options.
+if(CMAKE_DISABLE_FIND_PACKAGE_NovaResources)
+    set(NovaGraphics_FOUND FALSE)
+    set(NovaGraphics_NOT_FOUND_MESSAGE "NovaResources lookup is disabled")
+    return()
+endif()
+find_package(NovaResources 1.0.0 EXACT CONFIG QUIET COMPONENTS WorldResources)
+if(NOT NovaResources_FOUND OR NOT NovaResources_WorldResources_FOUND OR
+   NOT TARGET Nova::Resources OR NOT TARGET Nova::WorldResources)
+    set(NovaGraphics_FOUND FALSE)
+    set(NovaGraphics_NOT_FOUND_MESSAGE "Missing or incompatible NovaResources: ${NovaResources_NOT_FOUND_MESSAGE}")
+    return()
+endif()
+if(NOT NovaResources_TEXTURE_PORT_VERSION STREQUAL "1")
+    set(NovaGraphics_FOUND FALSE)
+    set(NovaGraphics_NOT_FOUND_MESSAGE "NovaResources texture port 1 is required")
+    return()
+endif()
+include("${CMAKE_CURRENT_LIST_DIR}/NovaGraphicsTargets.cmake")
+set_property(TARGET Nova::Graphics PROPERTY NOVA_GRAPHICS_ORIGIN "${CMAKE_CURRENT_LIST_DIR}")
+check_required_components(NovaGraphics)

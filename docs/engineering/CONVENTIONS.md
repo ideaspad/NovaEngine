@@ -8,6 +8,6 @@
 
 ## 引擎实现期约定
 
-目录和编译依赖见[架构总纲 §5](../architecture.md)。全部 C++ 遵循 [C++ 编码规范](CPP_STYLE.md) 和 [ADR-0012 自有代码与第三方边界](../adr/0012-stl-boundary.md)，涉及原生扩展时同时核对[脚本 §4](../scripting.md) 的 C ABI 定义。
+目录和编译依赖见[架构总纲 §5](../architecture.md)。全部 C++ 遵循 [C++ 编码规范](CPP_STYLE.md) 和 [ADR-0012 自有代码与第三方边界](../adr/0012-stl-boundary.md)，新增扩展同时核对[模块装配](../architecture/target/modules.md)和[传输样本](../../specs/010-library/contracts/language-sample.md)。旧脚本桥仍按[脚本规格](../scripting.md)核对对应版本。
 
 优先使用已有值类型、能力接口和有界容器。新依赖记录用途、确切提交、许可、补丁、宿主与目标差异、升级与移除办法。生成产物从权威描述重建，核对干净重建差异。引入核心依赖遵循 [决策流程](../adr/README.md)。

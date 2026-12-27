@@ -1,0 +1,60 @@
+@PACKAGE_INIT@
+
+# Nova::Halo is the complete sample project's static SDK. Its SelectedTypes
+# table is unique in a linked image. Combine all project type declarations
+# before generation. Do not mix separately generated registry archives.
+if(TARGET Nova::Halo)
+    # CMake's generated import quietly reuses an existing target. Reject a
+    # different package before changing the description visible to the caller.
+    get_target_property(_halo_origin Nova::Halo NOVA_HALO_PACKAGE)
+    if(NOT _halo_origin STREQUAL "${CMAKE_CURRENT_LIST_FILE}|@NOVA_HALO_ARCHIVE_DIGEST@")
+        set(NovaHalo_FOUND FALSE)
+        set(NovaHalo_NOT_FOUND_MESSAGE "NovaHalo target already belongs to another installation")
+        return()
+    endif()
+    unset(_halo_origin)
+endif()
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "@CMAKE_SYSTEM_NAME@" OR
+   (CMAKE_CXX_COMPILER_ARCHITECTURE_ID AND NOT "@CMAKE_CXX_COMPILER_ARCHITECTURE_ID@" STREQUAL "" AND
+    NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "@CMAKE_CXX_COMPILER_ARCHITECTURE_ID@") OR
+   (CMAKE_ANDROID_ARCH_ABI AND NOT "@CMAKE_ANDROID_ARCH_ABI@" STREQUAL "" AND
+    NOT CMAKE_ANDROID_ARCH_ABI STREQUAL "@CMAKE_ANDROID_ARCH_ABI@"))
+    set(NovaHalo_FOUND FALSE)
+    set(NovaHalo_NOT_FOUND_MESSAGE
+        "NovaHalo target @CMAKE_SYSTEM_NAME@ @CMAKE_CXX_COMPILER_ARCHITECTURE_ID@ @CMAKE_ANDROID_ARCH_ABI@ does not match ${CMAKE_SYSTEM_NAME} ${CMAKE_CXX_COMPILER_ARCHITECTURE_ID} ${CMAKE_ANDROID_ARCH_ABI}")
+    return()
+endif()
+set_and_check(NovaHalo_DESCRIPTION "${PACKAGE_PREFIX_DIR}/share/NovaHalo/halo.json")
+set_and_check(NovaHalo_EXAMPLE "${PACKAGE_PREFIX_DIR}/share/NovaHalo/example.cpp")
+set_and_check(_halo_metadata "${PACKAGE_PREFIX_DIR}/include/nova/metadata.hpp")
+file(SHA256 "${_halo_metadata}" _halo_actual)
+if(NOT _halo_actual STREQUAL "@metadata_digest@")
+    set(NovaHalo_FOUND FALSE)
+    set(NovaHalo_NOT_FOUND_MESSAGE "NovaHalo shared header mismatch: ${_halo_metadata}")
+    return()
+endif()
+unset(_halo_metadata)
+set(NovaHalo_DIGEST "@NOVA_HALO_DIGEST@")
+unset(NovaHalo_DEV_DESCRIPTION)
+unset(NovaHalo_DEV_DIGEST)
+@NOVA_HALO_DEV_DESCRIPTION_LINE@
+set(NovaHalo_ARCHIVE_DIGEST "@NOVA_HALO_ARCHIVE_DIGEST@")
+set_and_check(_halo_archive "${PACKAGE_PREFIX_DIR}/lib/@NOVA_HALO_ARCHIVE@")
+file(SHA256 "${_halo_archive}" _halo_actual)
+if(NOT _halo_actual STREQUAL NovaHalo_ARCHIVE_DIGEST)
+    set(NovaHalo_FOUND FALSE)
+    set(NovaHalo_NOT_FOUND_MESSAGE "NovaHalo archive digest mismatch: ${_halo_archive}")
+    return()
+endif()
+file(SHA256 "${NovaHalo_DESCRIPTION}" _halo_actual)
+if(NOT _halo_actual STREQUAL NovaHalo_DIGEST)
+    set(NovaHalo_FOUND FALSE)
+    set(NovaHalo_NOT_FOUND_MESSAGE "NovaHalo descriptor digest mismatch: ${NovaHalo_DESCRIPTION}")
+    return()
+endif()
+unset(_halo_archive)
+unset(_halo_actual)
+include("${CMAKE_CURRENT_LIST_DIR}/NovaHaloTargets.cmake")
+set_property(TARGET Nova::Halo PROPERTY NOVA_HALO_PACKAGE
+    "${CMAKE_CURRENT_LIST_FILE}|@NOVA_HALO_ARCHIVE_DIGEST@")
+check_required_components(NovaHalo)

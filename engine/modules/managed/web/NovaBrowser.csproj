@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk.WebAssembly">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RuntimeIdentifier>browser-wasm</RuntimeIdentifier>
+    <OutputType>Exe</OutputType>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Nullable>enable</Nullable>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <PublishTrimmed>true</PublishTrimmed>
+    <DeterministicSourcePaths>true</DeterministicSourcePaths>
+    <WasmNativeDebugSymbols>false</WasmNativeDebugSymbols>
+    <EmccExtraCFlags>&quot;-ffile-prefix-map=$(NetCoreRoot)=/_sdk/&quot;</EmccExtraCFlags>
+    <RunAOTCompilation>false</RunAOTCompilation>
+    <WasmBuildNative>true</WasmBuildNative>
+    <EmccExtraLDFlags>-Wl,-Map=nova.map @WEBGL_FLAGS@</EmccExtraLDFlags>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <SourceRoot Include="$(MSBuildProjectDirectory)/" />
+    <Compile Include="Browser.cs;Game.cs;sdk/Nova.Language.cs;sdk/Nova.Language.g.cs" />
+    <NativeFileReference Include="sdk/nova_web_bridge.a" />
+    <NativeFileReference Include="sdk/libnova_graphics.a;sdk/libnova_language.a;sdk/libnova_halo.a" />
+    <NativeFileReference Include="sdk/libnova_world_resources.a;sdk/libnova_world.a;sdk/libnova_resources.a;sdk/libnova_runtime.a" />
+  </ItemGroup>
+</Project>

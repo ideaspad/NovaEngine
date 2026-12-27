@@ -1,0 +1,13 @@
+{
+  "types": [
+    {
+      "guid": "a001002003004005", "name": "Halo", "retired": [4],
+      "fields": [
+        {"id": 1, "name": "texture", "type": "Texture", "unit": "asset", "required": true},
+        {"id": 2, "name": "opacity", "type": "float32", "unit": "ratio", "required": false,
+         "default": 1, "range": [0, 1], "finite": true},
+        {"id": 3, "name": "submittedCount", "type": "uint32", "unit": "commits", "required": false}
+      ]
+    }
+  ]
+}

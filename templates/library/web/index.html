@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Nova</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      min-height: 100dvh;
+      display: grid;
+      place-content: center;
+      color: #e8ebf0;
+      background: #101319;
+      font: 16px/1.4 system-ui, sans-serif;
+    }
+    canvas {
+      display: block;
+      width: min(640px, 100vw, calc((100vh - 64px) * 16 / 9));
+      width: min(640px, 100vw, calc((100dvh - 64px) * 16 / 9));
+      height: auto;
+      aspect-ratio: 16/9;
+      background: #000;
+      touch-action: none;
+      user-select: none;
+    }
+    canvas:focus-visible { outline: 2px solid #9db4e8; outline-offset: -2px; }
+    footer { display: flex; align-items: center; justify-content: space-between; padding: 6px; }
+    button { padding: 0.55em 1em; font: inherit; color: inherit; background: #282e39; border: 0; border-radius: 6px; }
+    button:enabled { cursor: pointer; }
+    button:disabled { opacity: 0.55; }
+  </style>
+</head>
+<body>
+  <main>
+    <canvas id="canvas" width="640" height="360" tabindex="0" aria-label="游戏画面"></canvas>
+    <footer>
+      <output id="status" aria-live="polite">正在加载…</output>
+      <button type="button" id="quit">退出</button>
+    </footer>
+  </main>
+  <script type="module" src="./main.js"></script>
+</body>
+</html>

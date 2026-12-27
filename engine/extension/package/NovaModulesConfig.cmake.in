@@ -1,0 +1,101 @@
+@PACKAGE_INIT@
+# Check existing imports before exporting paths or adding components.
+file(REAL_PATH "${CMAKE_CURRENT_LIST_DIR}" _nova_modules_origin)
+# A shared lib/cmake directory need not imply a shared SDK prefix.
+file(REAL_PATH "${PACKAGE_PREFIX_DIR}" _nova_modules_prefix)
+unset(NovaModules_NOT_FOUND_MESSAGE)
+set(NovaModules_Modules_FOUND FALSE)
+set(NovaModules_Services_FOUND FALSE)
+# Imported targets cannot be removed after an unsuccessful component lookup.
+foreach(_nova_part IN LISTS NovaModules_FIND_COMPONENTS)
+    if(NovaModules_FIND_REQUIRED_${_nova_part} AND NOT _nova_part MATCHES "^(Modules|Services)$")
+        set(NovaModules_FOUND FALSE)
+        set(NovaModules_NOT_FOUND_MESSAGE "Unsupported NovaModules component: ${_nova_part}")
+        return()
+    endif()
+endforeach()
+unset(_nova_part)
+
+if(TARGET Nova::Modules)
+    get_target_property(_nova_modules_origin_prior Nova::Modules NOVA_PACKAGE_ORIGIN)
+    get_target_property(_nova_modules_prefix_prior Nova::Modules NOVA_PACKAGE_PREFIX)
+    if(NOT _nova_modules_origin_prior STREQUAL _nova_modules_origin OR
+       NOT _nova_modules_prefix_prior STREQUAL _nova_modules_prefix)
+        set(NovaModules_FOUND FALSE)
+        set(NovaModules_NOT_FOUND_MESSAGE "Nova::Modules already imported from a different installation")
+        return()
+    endif()
+    unset(_nova_modules_origin_prior)
+    unset(_nova_modules_prefix_prior)
+endif()
+if(TARGET Nova::Services)
+    get_target_property(_nova_modules_origin_prior Nova::Services NOVA_PACKAGE_ORIGIN)
+    get_target_property(_nova_modules_prefix_prior Nova::Services NOVA_PACKAGE_PREFIX)
+    if(NOT _nova_modules_origin_prior STREQUAL _nova_modules_origin OR
+       NOT _nova_modules_prefix_prior STREQUAL _nova_modules_prefix)
+        set(NovaModules_FOUND FALSE)
+        set(NovaModules_NOT_FOUND_MESSAGE "Nova::Services already imported from a different installation")
+        return()
+    endif()
+    unset(_nova_modules_origin_prior)
+    unset(_nova_modules_prefix_prior)
+endif()
+
+set(NovaModules_INCLUDE_DIR "@PACKAGE_CMAKE_INSTALL_INCLUDEDIR@")
+set(NovaModules_HEADER "${NovaModules_INCLUDE_DIR}/nova/modules.hpp")
+set(NovaModules_GENERATOR "@PACKAGE__tool_dir@/generate.py")
+set(NovaModules_TARGETS "${CMAKE_CURRENT_LIST_DIR}/NovaModulesTargets.cmake")
+# This package may be an optional dependency of a header-only consumer.
+# Reject incomplete installations before importing any targets. Let the
+# caller's REQUIRED/QUIET mode decide whether a missing package is fatal.
+foreach(_nova_file IN ITEMS NovaModules_HEADER NovaModules_GENERATOR NovaModules_TARGETS)
+    if(NOT EXISTS "${${_nova_file}}" OR IS_DIRECTORY "${${_nova_file}}")
+        set(NovaModules_FOUND FALSE)
+        set(NovaModules_NOT_FOUND_MESSAGE "Missing file for ${_nova_file}: ${${_nova_file}}")
+        unset(_nova_file)
+        return()
+    endif()
+endforeach()
+unset(_nova_file)
+set(NovaModules_Modules_FOUND TRUE)
+
+# Resolve the Runtime only when requested. Tools can consume a relocated
+# registration package even if the target SDK is not installed.
+if("Services" IN_LIST NovaModules_FIND_COMPONENTS AND @NOVA_BUILD_SERVICES@)
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "@CMAKE_SYSTEM_NAME@" OR
+       (CMAKE_CXX_COMPILER_ARCHITECTURE_ID AND NOT "@CMAKE_CXX_COMPILER_ARCHITECTURE_ID@" STREQUAL "" AND
+        NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "@CMAKE_CXX_COMPILER_ARCHITECTURE_ID@") OR
+       (CMAKE_ANDROID_ARCH_ABI AND NOT "@CMAKE_ANDROID_ARCH_ABI@" STREQUAL "" AND
+        NOT CMAKE_ANDROID_ARCH_ABI STREQUAL "@CMAKE_ANDROID_ARCH_ABI@"))
+        set(NovaModules_NOT_FOUND_MESSAGE
+            "Services target @CMAKE_SYSTEM_NAME@ @CMAKE_CXX_COMPILER_ARCHITECTURE_ID@ @CMAKE_ANDROID_ARCH_ABI@ does not match ${CMAKE_SYSTEM_NAME} ${CMAKE_CXX_COMPILER_ARCHITECTURE_ID} ${CMAKE_ANDROID_ARCH_ABI}")
+    else()
+        # Recheck the selected installation even in a repeated component lookup.
+        find_package(NovaRuntime 1.0.0 EXACT CONFIG QUIET)
+        if(CMAKE_DISABLE_FIND_PACKAGE_NovaRuntime)
+            set(NovaModules_NOT_FOUND_MESSAGE "NovaRuntime lookup is disabled")
+        elseif(NovaRuntime_FOUND AND TARGET Nova::Runtime)
+            set_and_check(NovaModules_SERVICES_HEADER "${NovaModules_INCLUDE_DIR}/nova/services.hpp")
+            set(NovaModules_Services_FOUND TRUE)
+        else()
+            set(NovaModules_NOT_FOUND_MESSAGE "Missing or incompatible NovaRuntime: ${NovaRuntime_NOT_FOUND_MESSAGE}")
+        endif()
+    endif()
+elseif("Services" IN_LIST NovaModules_FIND_COMPONENTS AND NovaModules_FIND_REQUIRED_Services)
+    set(NovaModules_NOT_FOUND_MESSAGE "Services requires NovaModules built with NOVA_BUILD_SERVICES=ON")
+endif()
+set(NovaModules_FOUND TRUE)
+check_required_components(NovaModules)
+if(NOT NovaModules_FOUND)
+    return()
+endif()
+include("${NovaModules_TARGETS}")
+set_property(TARGET Nova::Modules PROPERTY NOVA_PACKAGE_ORIGIN "${_nova_modules_origin}")
+set_property(TARGET Nova::Modules PROPERTY NOVA_PACKAGE_PREFIX "${_nova_modules_prefix}")
+if(NovaModules_Services_FOUND)
+    include("${CMAKE_CURRENT_LIST_DIR}/NovaServicesTargets.cmake")
+    set_property(TARGET Nova::Services PROPERTY NOVA_PACKAGE_ORIGIN "${_nova_modules_origin}")
+    set_property(TARGET Nova::Services PROPERTY NOVA_PACKAGE_PREFIX "${_nova_modules_prefix}")
+endif()
+unset(_nova_modules_origin)
+unset(_nova_modules_prefix)

@@ -1,6 +1,7 @@
 # ADR-0002 脚本抽象与双路径
 
-状态：Proposed
+状态：Superseded
+决定依据：[ADR-0033 取代旧脚本候选，保留原验证记录](0033-engine-library.md)
 原编号：A02
 
 [总纲 §2](../architecture.md) · [评审 §2](../design-review.md) · [主规格](../scripting.md) · [决策索引](README.md)

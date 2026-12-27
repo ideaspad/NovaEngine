@@ -1,0 +1,176 @@
+#include "graphics_internal.hpp"
+#include "quad_shaders.hpp"
+
+#include <stddef.h>
+
+namespace nova::graphics::detail {
+namespace {
+#if defined(NOVA_BACKEND_WEBGL2)
+constexpr auto kBackend = rhi::BackendType::WebGL2;
+constexpr StringView kVertexEntry = "main";
+constexpr StringView kFragmentEntry = "main";
+#elif defined(NOVA_BACKEND_D3D12)
+constexpr auto kBackend = rhi::BackendType::D3D12;
+constexpr StringView kVertexEntry = "vs";
+constexpr StringView kFragmentEntry = "ps";
+#else
+#error "Select a supported graphics backend and its matching quad shaders."
+#endif
+
+Status PipelineError(ErrorCode error) noexcept {
+    switch (error) {
+        case ErrorCode::UnsupportedPlatform:
+            return Status::Unsupported;
+        case ErrorCode::OutOfCapacity:
+        case ErrorCode::OutOfMemory:
+            return Status::Capacity;
+        case ErrorCode::DeviceLost:
+        case ErrorCode::SurfaceLost:
+            return Status::Unavailable;
+        default:
+            return Status::Failed;
+    }
+}
+
+Result<rhi::RenderPipelineHandle> CreateRaster(rhi::IDevice& gpu, const Pipeline& pipeline) noexcept {
+    static_assert(sizeof(Vertex) == 48 && offsetof(Vertex, bounds) == 32);
+    constexpr rhi::VertexBufferLayout buffer{0, sizeof(Vertex), false};
+    constexpr rhi::VertexAttribute attributes[] = {
+        {0, 0, rhi::VertexFormat::Float32x2, offsetof(Vertex, x)},
+        {1, 0, rhi::VertexFormat::Float32x2, offsetof(Vertex, u)},
+        {2, 0, rhi::VertexFormat::Float32x4, offsetof(Vertex, rgba)},
+        {3, 0, rhi::VertexFormat::Float32x4, offsetof(Vertex, bounds)},
+    };
+    rhi::ColorTargetState target{};
+    target.format = rhi::Format::RGBA8Unorm;
+    target.blend.enabled = true;
+    target.blend.color = {rhi::BlendFactor::SrcAlpha, rhi::BlendFactor::OneMinusSrcAlpha};
+    target.blend.alpha = {rhi::BlendFactor::One, rhi::BlendFactor::OneMinusSrcAlpha};
+
+    rhi::RenderPipelineDesc desc{};
+    desc.layout = pipeline.root;
+    desc.vertexShader = pipeline.vertex;
+    desc.fragmentShader = pipeline.fragment;
+    desc.vertexLayout = {{&buffer, 1}, {attributes, 4}};
+    desc.primitive.topology = rhi::PrimitiveTopology::TriangleList;
+    desc.primitive.cullMode = rhi::CullMode::None;
+    desc.colorTargets = {&target, 1};
+#if defined(NOVA_BACKEND_WEBGL2)
+    // WebGL2 links a combined sampler even for texelFetch. Require the reflected
+    // fragment uniform and bind image 0 and sampler 1 to texture unit 0.
+    rhi::PipelineCombinedSamplerMapping mapping{};
+    mapping.samplerBinding = 1;
+    mapping.visibility = rhi::ShaderStage::Fragment;
+    mapping.aliases[0] = {rhi::ShaderStage::Fragment, "uTexture"};
+    mapping.aliasCount = 1;
+    constexpr rhi::PipelineShaderInputDesc inputs[] = {
+        {0, rhi::ShaderScalarType::Float32, 2},
+        {1, rhi::ShaderScalarType::Float32, 2},
+        {2, rhi::ShaderScalarType::Float32, 4},
+        {3, rhi::ShaderScalarType::Float32, 4},
+    };
+    rhi::PipelineProgramDesc program{};
+    program.targetBackend = kBackend;
+    program.outputOrientation = rhi::PipelineOutputOrientation::Direct;
+    program.inputs = {inputs, 4};
+    program.combinedSamplers = {&mapping, 1};
+    desc.programDesc = &program;
+#endif
+    return gpu.CreateRenderPipeline(desc);
+}
+
+Status BuildPipeline(rhi::IDevice& gpu, Pipeline& pipeline) noexcept {
+    constexpr rhi::BindingLayoutEntry bindings[] = {
+        {0, rhi::BindingType::SampledTexture, rhi::ShaderStage::Fragment},
+#if defined(NOVA_BACKEND_WEBGL2)
+        {1, rhi::BindingType::Sampler, rhi::ShaderStage::Fragment},
+#endif
+    };
+    const auto layout = gpu.CreateBindGroupLayout({{}, 0, {bindings, sizeof(bindings) / sizeof(bindings[0])}});
+    if (layout.IsErr()) {
+        return PipelineError(layout.Code());
+    }
+    pipeline.layout = layout.Value();
+#if defined(NOVA_BACKEND_WEBGL2)
+    const auto sampler = gpu.CreateSampler({});
+    if (sampler.IsErr()) {
+        return PipelineError(sampler.Code());
+    }
+    pipeline.sampler = sampler.Value();
+#endif
+    const auto root = gpu.CreatePipelineLayout({{}, {&pipeline.layout, 1}});
+    if (root.IsErr()) {
+        return PipelineError(root.Code());
+    }
+    pipeline.root = root.Value();
+
+    const StringView vs{reinterpret_cast<const char*>(kVertexShader), sizeof(kVertexShader)};
+    const StringView ps{reinterpret_cast<const char*>(kFragmentShader), sizeof(kFragmentShader)};
+    const auto vertex = gpu.CreateShaderModule({{}, rhi::ShaderStage::Vertex, kVertexEntry, vs});
+    if (vertex.IsErr()) {
+        return PipelineError(vertex.Code());
+    }
+    pipeline.vertex = vertex.Value();
+    const auto fragment = gpu.CreateShaderModule({{}, rhi::ShaderStage::Fragment, kFragmentEntry, ps});
+    if (fragment.IsErr()) {
+        return PipelineError(fragment.Code());
+    }
+    pipeline.fragment = fragment.Value();
+    const auto raster = CreateRaster(gpu, pipeline);
+    if (raster.IsErr()) {
+        return PipelineError(raster.Code());
+    }
+    pipeline.raster = raster.Value();
+    return Status::Ok;
+}
+
+void ReleasePipeline(rhi::IDevice& gpu, const Pipeline& pipeline) noexcept {
+    if (pipeline.raster) {
+        (void)gpu.DestroyRenderPipeline(pipeline.raster);
+    }
+    if (pipeline.fragment) {
+        (void)gpu.DestroyShaderModule(pipeline.fragment);
+    }
+    if (pipeline.vertex) {
+        (void)gpu.DestroyShaderModule(pipeline.vertex);
+    }
+    if (pipeline.root) {
+        (void)gpu.DestroyPipelineLayout(pipeline.root);
+    }
+    if (pipeline.sampler) {
+        (void)gpu.DestroySampler(pipeline.sampler);
+    }
+    if (pipeline.layout) {
+        (void)gpu.DestroyBindGroupLayout(pipeline.layout);
+    }
+}
+} // namespace
+
+Status CreatePipeline(Display& display) noexcept {
+    rhi::IDevice* gpu = display.backend.gpu;
+    if (!gpu || gpu->IsLost()) {
+        return Status::Unavailable;
+    }
+    if (gpu->GetBackendType() != kBackend) {
+        return Status::Unsupported;
+    }
+    if (display.pipeline.raster) {
+        return Status::Conflict;
+    }
+    Pipeline candidate{};
+    const Status status = BuildPipeline(*gpu, candidate);
+    if (status != Status::Ok) {
+        ReleasePipeline(*gpu, candidate);
+        return status;
+    }
+    display.pipeline = candidate;
+    return Status::Ok;
+}
+
+void DestroyPipeline(Display& display) noexcept {
+    if (display.backend.gpu) {
+        ReleasePipeline(*display.backend.gpu, display.pipeline);
+    }
+    display.pipeline = {};
+}
+} // namespace nova::graphics::detail

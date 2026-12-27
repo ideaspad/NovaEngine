@@ -1,0 +1,50 @@
+{
+  "schema": 1,
+  "version": 1,
+  "modules": ["Glow"],
+  "definitions": [
+    {"name": "RuntimeCore"},
+    {"name": "ImportHelpers"},
+    {"name": "Glow", "public": ["RuntimeCore"], "toolOnly": ["ImportHelpers"],
+     "platforms": ["windows", "linux", "android", "ios", "web"]}
+  ],
+  "types": [
+    {
+      "guid": "a001002003004005",
+      "name": "Halo",
+      "provider": "Glow",
+      "example": "example.cpp",
+      "ownership": "Context owns slots, the caller releases each token before close",
+      "thread": "Serialize calls per context on its owning application thread",
+      "capabilities": ["Texture"],
+      "retired": [4],
+      "fields": [
+        {"id": 1, "name": "texture", "type": "Texture", "unit": "asset", "required": true,
+         "direction": "inout", "permissions": ["create", "prefab", "read", "inspect"]},
+        {"id": 2, "name": "opacity", "type": "float32", "unit": "ratio", "required": false,
+         "direction": "inout", "default": 1, "range": [0, 1], "finite": true,
+         "permissions": ["create", "prefab", "read", "update", "inspect", "write"], "setter": "setOpacity"},
+        {"id": 3, "name": "submittedCount", "type": "uint32", "unit": "commits", "required": false,
+         "direction": "out", "permissions": ["inspect"], "development": true}
+      ],
+      "methods": [
+        {"id": 1, "name": "open", "parameters": ["Context*&"], "phase": "setup",
+         "effect": "Allocate one context into an empty output", "failure": "No context allocated"},
+        {"id": 2, "name": "close", "parameters": ["Context*&"], "phase": "shutdown",
+         "effect": "Release empty context and clear the pointer", "failure": "Live tokens block release"},
+        {"id": 3, "name": "create", "parameters": ["Context&", "const Definition&", "Token&"], "phase": "active",
+         "effect": "Validate, copy initial values and return an identity in a zero-initialized Token",
+         "failure": "No slot acquired. A nonempty output token returns Conflict"},
+        {"id": 4, "name": "setOpacity", "parameters": ["Context&", "Token", "float"], "phase": "active",
+         "effect": "Validate field 2 then stage its value", "failure": "No change to pending, visible or dirty state"},
+        {"id": 5, "name": "commit", "parameters": ["Context&", "Token"], "phase": "active",
+         "effect": "Publish a dirty value once", "failure": "No change to visible value"},
+        {"id": 6, "name": "read", "parameters": ["Context&", "Token", "Definition&"], "phase": "active",
+         "effect": "Copy committed values", "failure": "Output unchanged"},
+        {"id": 7, "name": "destroy", "parameters": ["Context&", "Token"], "phase": "active",
+         "effect": "Invalidate the slot generation. The argument is passed by value. Use Token{} for the next create",
+         "failure": "No slot released"}
+      ]
+    }
+  ]
+}

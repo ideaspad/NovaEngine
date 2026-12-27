@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk.WebAssembly">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RuntimeIdentifier>browser-wasm</RuntimeIdentifier>
+    <OutputType>Exe</OutputType>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Nullable>enable</Nullable>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <WasmBuildNative>true</WasmBuildNative>
+    <EmccExtraLDFlags>-Wl,-Map=web.map</EmccExtraLDFlags>
+  </PropertyGroup>
+  <ItemGroup>
+    <NativeFileReference Include="sdk/nova_web_bridge.a" />
+    <NativeFileReference Include="sdk/libnova_language.a" />
+    <NativeFileReference Include="sdk/libnova_runtime.a" />
+    <NativeFileReference Include="sdk/libnova_halo.a" />
+  </ItemGroup>
+</Project>

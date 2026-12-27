@@ -1,5 +1,7 @@
 # ADR-0018 跨模块事务提交与失败恢复
 
+> [ADR-0033](0033-engine-library.md) 对下列范围作出更新。保留引擎技术操作的隔离与恢复，移出游戏状态事务和强制回放。下文保留原评审记录。
+
 状态：Accepted
 
 [RFC-0008](../rfc/0008-production.md) · [失败恢复契约](../architecture/FAILURE_RECOVERY.md) · PRD-002、PRD-003、PRD-006 · [ADR-0003](0003-kernel.md)、[ADR-0004](0004-scene.md)

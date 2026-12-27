@@ -1,0 +1,68 @@
+{
+  "version": "LBLANG-01-pre-1",
+  "retry": "embedded",
+  "pairs": [
+    ["empty","",""],
+    ["nul","00","0000"],
+    ["leading_and_trailing_nul","004100","000000410000"],
+    ["embedded","4100e4b8adf09f9880","004100004e2dd83dde00"],
+    ["two_byte_edges","7fc280dfbf","007f008007ff"],
+    ["three_byte_edges","e0a080ed9fbfee8080efbfbf","0800d7ffe000ffff"],
+    ["four_byte_edges","f0908080f48fbfbf","d800dc00dbffdfff"],
+    ["bom_is_payload","efbbbf41","feff0041"],
+    ["literal_replacement","efbfbd","fffd"],
+    ["composed","c3a9","00e9"],
+    ["decomposed","65cc81","00650301"]
+  ],
+  "badUtf8": [
+    ["orphan","80"],
+    ["overlong_nul","c080"],
+    ["overlong_2","c1bf"],
+    ["overlong_3","e09fbf"],
+    ["overlong_4","f08fbfbf"],
+    ["high_surrogate","eda080"],
+    ["low_surrogate","edbfbf"],
+    ["cesu8_pair","eda0bdedb880"],
+    ["above_unicode","f4908080"],
+    ["bad_lead","f5808080"],
+    ["bad_ff","ff"],
+    ["bad_middle","e228a1"],
+    ["short_2","c2"],
+    ["short_3","e4b8"],
+    ["short_4","f09f98"],
+    ["bad_after_nul","410080"]
+  ],
+  "badUtf16": [
+    ["high","d800"],
+    ["low","dc00"],
+    ["reversed","dc00d800"],
+    ["high_before_ascii","d8000041"],
+    ["high_after_nul","00410000dbff"]
+  ],
+  "slices": [
+    ["skip_invalid_tail","4100ff",2,"ok","00410000"],
+    ["truncate_valid","e4b8ad",2,"badUtf8",null],
+    ["utf16_count_as_bytes","4100e4b8adf09f9880",5,"ok","004100004e2d"],
+    ["too_long","41",2,"inputShort",null],
+    ["uint_max_small_storage","41",4294967295,"inputShort",null],
+    ["uint_overflow","41",4294967296,"overflow",null],
+    ["negative_before_cast","41",-1,"overflow",null]
+  ],
+  "capacities": [
+    ["embedded",0,"outputShort",9,0],
+    ["embedded",8,"outputShort",9,0],
+    ["embedded",9,"ok",9,9],
+    ["embedded",10,"ok",9,9],
+    ["empty",0,"ok",0,0]
+  ],
+  "arithmeticOnly": [
+    [4294967295,4294967295,0,"fits"],
+    [4294967295,4294967294,1,"fits"],
+    [4294967295,4294967294,2,"outOfRange"],
+    [4294967295,4294967296,0,"overflow"],
+    [4294967295,0,4294967296,"overflow"],
+    [4294967295,0,4294967295,"fits"],
+    [2147483648,0,2147483648,"fits"],
+    [2147483647,0,2147483648,"outOfRange"]
+  ]
+}

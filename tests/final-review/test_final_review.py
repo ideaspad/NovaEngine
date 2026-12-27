@@ -745,6 +745,12 @@ class AuditTests(unittest.TestCase):
             "tests/harden_kernel/verify_fixed_step.py": "legacy_or_manual_probe",
             "tests/reload_dascript/verify_web_reload.py": "device_or_external_blocked",
             "tests/presentation/integration/verify_property_frames.py": "legacy_or_manual_probe",
+            "tests/library/language/desktop/verify_changes.py": "legacy_or_manual_probe",
+            "tests/library/language/web/verify.py": "device_or_external_blocked",
+            "tests/library/platform/windows/verify.py": "device_or_external_blocked",
+            "tests/library/resources/graphics/verify.py": "device_or_external_blocked",
+            "tests/library/trace/verify.py": "device_or_external_blocked",
+            "tests/library/trace/updates/verify.py": "device_or_external_blocked",
         }
         frozen = dict.fromkeys([*verify.SUITES.values(), *known], "a" * 64)
         for ignored in ("tests/final-review/verify.py", "tests/harden_kernel/test_step.py"):
@@ -754,6 +760,11 @@ class AuditTests(unittest.TestCase):
             "tests/reload_dascript/new_target/verify.py",
             "tests/reload_dascript/verify_web_reload_extra.py",
             "tests/presentation/integration/verify_property_frames_extra.py",
+            "tests/library/language/desktop/verify_changes_extra.py",
+            "tests/library/platform/windows/verify_future.py",
+            "tests/library/platform/web/verify.py",
+            "tests/library/trace/updates/verify_future.py",
+            "tests/library/trace/other_profile/verify.py",
         ]
         for tier in verify.TIER_CHOICES:
             with self.subTest(tier=tier):

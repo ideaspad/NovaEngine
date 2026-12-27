@@ -1,0 +1,18 @@
+{
+  "modules": ["Glow"],
+  "definitions": [
+    {"name": "RuntimeCore"},
+    {"name": "ImportHelpers"},
+    {"name": "Glow", "public": ["RuntimeCore"], "toolOnly": ["ImportHelpers"],
+     "platforms": ["windows", "web"],
+     "sources": {"tool": ["tool.cpp"], "game": ["game.cpp"]},
+     "types": [
+       {"guid": "a001002003004005", "name": "Halo", "header": "halo.hpp",
+        "tool": "project::kHaloImporter", "game": "project::kHaloFactory"}
+     ]},
+    {"name": "Unselected", "sources": {"game": ["must_not_compile.cpp"]}}
+  ],
+  "requires": [
+    {"guid": "a001002003004005", "name": "Halo", "source": "fx.json", "field": "nodes[0].component"}
+  ]
+}

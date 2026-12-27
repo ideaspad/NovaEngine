@@ -6,6 +6,7 @@
 #include <dxgi1_6.h>
 #include <windows.h>
 
+#include <atomic>
 #include <stdio.h>
 
 #include "sync/resource_state.hpp"
@@ -13,6 +14,10 @@
 namespace nova::rhi {
 namespace {
 constexpr u32 kFrames = 8;
+constexpr u32 kMaxComputePasses = 32;
+// UINT64_MAX means removal. Reserve the preceding value for PollShutdown,
+// even if the last ordinary queue signal failed.
+constexpr u64 kLastWorkSerial = UINT64_MAX - 2;
 constexpr u32 kSlots = 8192;
 constexpr u32 kHeaps = 128;
 constexpr u64 kGranule = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
@@ -250,6 +255,91 @@ bool ValidateDxilContainer(Span<const u8> data, ShaderStage expectedStage, const
     outReason = "";
     return true;
 }
+// Direct (pre-library) owners can destroy a device immediately after a failed
+// queue signal. Never keep their allocator, window wrapper, log, or C++ device.
+// Reserve the transfer storage before accepting work. The Win32 process heap
+// outlives every client allocator. No heap allocation is needed during loss.
+struct RetiredQueue {
+    RetiredQueue* next = nullptr;
+    ID3D12Device* device = nullptr;
+    ID3D12CommandQueue* queue = nullptr;
+    ID3D12Fence* fence = nullptr;
+    HANDLE event = nullptr;
+    u64 serial = 0;
+    u64 marker = 0;
+    u32 count = 0;
+    // Frames, native slots, backing heaps, failed compute, and the remaining
+    // attachments (readback, chain, signature, two descriptors and timestamps).
+    IUnknown* objects[kFrames * 6 + kSlots * 3 + kHeaps + kMaxComputePasses * 2 + 7];
+
+    template <class T> void Take(T*& value) noexcept {
+        if (value) {
+            objects[count++] = value;
+            value = nullptr;
+        }
+    }
+
+    bool Finished() noexcept {
+        if (FAILED(device->GetDeviceRemovedReason())) {
+            return true;
+        }
+        if (!marker) {
+            if (serial < UINT64_MAX - 1 && queue->Signal(fence, serial + 1) == S_OK) {
+                marker = ++serial;
+            }
+            return false;
+        }
+        const u64 value = fence->GetCompletedValue();
+        return value != UINT64_MAX && value >= marker;
+    }
+
+    static RetiredQueue* Reserve() noexcept {
+        void* memory = HeapAlloc(GetProcessHeap(), 0, sizeof(RetiredQueue));
+        return memory ? new (memory) RetiredQueue : nullptr;
+    }
+
+    static void Release(RetiredQueue* record) noexcept {
+        if (!record) {
+            return;
+        }
+        for (u32 i = 0; i < record->count; ++i) {
+            Drop(record->objects[i]);
+        }
+        Drop(record->queue);
+        Drop(record->fence);
+        if (record->event) {
+            CloseHandle(record->event);
+        }
+        Drop(record->device);
+        record->~RetiredQueue();
+        HeapFree(GetProcessHeap(), 0, record);
+    }
+};
+
+// No callback can outlive the module. A new device opening or closing takes
+// one whole list, works without a lock, then returns any unfinished queues.
+// An unresponsive queue stays isolated. It is never reused as a device.
+std::atomic<RetiredQueue*> retiredQueues{nullptr};
+
+void KeepQueue(RetiredQueue* record) noexcept {
+    record->next = retiredQueues.load(std::memory_order_relaxed);
+    while (!retiredQueues.compare_exchange_weak(record->next, record, std::memory_order_release,
+                                                std::memory_order_relaxed)) {
+    }
+}
+
+void CollectQueues() noexcept {
+    RetiredQueue* record = retiredQueues.exchange(nullptr, std::memory_order_acquire);
+    while (record) {
+        RetiredQueue* next = record->next;
+        if (record->Finished()) {
+            RetiredQueue::Release(record);
+        } else {
+            KeepQueue(record);
+        }
+        record = next;
+    }
+}
 } // namespace
 
 Extent2D D3D12Surface::Extent() const noexcept {
@@ -293,6 +383,11 @@ struct D3D12Device::Impl {
     char cacheDriverVersion[24]{}; // four decimal uint16 fields and three separators
     ID3D12CommandQueue* queue = nullptr;
     ID3D12Fence* fence = nullptr;
+    RetiredQueue* reserve = nullptr;
+    bool closing = false;
+    ID3D12Resource* heldReadback = nullptr;
+    ID3D12PipelineState* heldPipelines[kMaxComputePasses]{};
+    ID3D12RootSignature* heldRoots[kMaxComputePasses]{};
 #if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
     ID3D12QueryHeap* timestampHeap = nullptr;
     ID3D12Resource* timestampReadback = nullptr;
@@ -357,6 +452,7 @@ struct D3D12Device::Impl {
         auto* view = owner.m_textureViews.Find(h, code);
         return view ? Find(ResourceKind::Texture, view->texture.value) : nullptr;
     }
+    void KeepUnfinished(u64 marker) noexcept;
     void Release(Native& n);
     Result<void> Init(bool validation);
     Result<void> Status(HRESULT hr, const char* origin);
@@ -369,6 +465,7 @@ struct D3D12Device::Impl {
     Result<void> Begin(Frame& frame, u64 bytes);
     Result<void> CheckStream(const CommandBuffer& commands);
     Result<void> Send(Frame& frame, u64 token);
+    Result<void> SendReadback(Frame& frame, ID3D12Resource*& destination);
     Result<void> Record(Frame& frame, const CommandBuffer& commands, bool& output);
     Result<void> Bind(Frame& frame, Native& root, const CommandSetBindGroupPayload& payload);
     Result<void> BuildLayout(Native& n, const PipelineLayoutDesc& layout);

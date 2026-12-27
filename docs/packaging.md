@@ -1,5 +1,7 @@
 # 多平台游戏导出、裁剪配置、Shader 变体治理与扩展边界（Packaging & Export）
 
+> **[ADR-0033](adr/0033-engine-library.md) 后续开发**　[开放工程与构建](architecture/target/project.md)定义目标契约。保留按目标裁剪、包验证和安全规则。分开记录 BuildId 与 ContentRevision。旧默认脚本、固定字段及模板选项只描述旧制品，真机要求见[分端交付](architecture/target/platforms.md)。
+
 > [方案评审稿](./design-review.md) · **所属总纲**：[architecture.md](./architecture.md) · **全平台 PAL**：[platform.md](./platform.md) · **资产与 Bundle**：[asset.md](./asset.md) · **RHI & Shader**：[rhi.md](./rhi.md)<br>
 > 领域 25 的现行范围见 [ADR-0020](adr/0020-core-scope.md) 与 [ADR-0024](adr/0024-four-platform-delivery.md)（取代 [ADR-0021](adr/0021-drop-native-windows.md)）。现行正式游戏交付与开发验证目标为 **Windows、Android、iOS、Web（WASM + WebGL2，覆盖桌面与移动浏览器）四平台**；小游戏平台（微信、抖音）、鸿蒙（HarmonyOS NEXT / `ohos`）与领域 17 自研动画不纳入当前支持范围。Web 使用 `--compile-native`。原生平台分两步生成静态输入并调用对应工具链。签名清单、可执行文件、系统签发和真机验收分别核对。
 >

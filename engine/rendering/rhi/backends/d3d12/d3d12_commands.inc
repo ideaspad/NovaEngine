@@ -1,5 +1,8 @@
 // One allocator, upload arena and descriptor pair per fence-gated submission slot.
 Result<void> D3D12Device::Impl::Begin(Frame& f, u64 bytes) {
+    if (closing || owner.m_shutdown != ShutdownFence::Idle) {
+        return Fail("queue is draining");
+    }
     auto r = Wait(f.fence);
     if (r.IsErr())
         return r;
@@ -234,10 +237,8 @@ Result<void> D3D12Device::Readback(TextureHandle h, Span<u8> rgba) {
         p.Transition(f, *n, D3D12_RESOURCE_STATE_COPY_SOURCE);
         f.list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
         p.Transition(f, *n, n->state);
-        r = p.Send(f, 0);
+        r = p.SendReadback(f, staging);
     }
-    if (r.IsOk())
-        r = p.Wait(f.fence);
     if (r.IsOk()) {
         void* data = nullptr;
         r = p.Status(staging->Map(0, nullptr, &data), "Map readback");
@@ -263,6 +264,9 @@ Result<void> D3D12Device::Impl::Send(Frame& f, u64 token) {
     HRESULT hr = f.list->Close();
     if (FAILED(hr))
         return Status(hr, "command close");
+    if (serial >= kLastWorkSerial || closing || owner.m_shutdown != ShutdownFence::Idle) {
+        return Fail("queue unavailable for submission", ErrorCode::OutOfCapacity);
+    }
     ID3D12CommandList* lists[]{f.list};
     queue->ExecuteCommandLists(1, lists);
     hr = queue->Signal(fence, ++serial);
@@ -278,6 +282,26 @@ Result<void> D3D12Device::Impl::Send(Frame& f, u64 token) {
     if (token)
         signals[&f - frames] = {serial, token};
     return Ok();
+}
+Result<void> D3D12Device::Impl::SendReadback(Frame& frame, ID3D12Resource*& destination) {
+    const u64 before = serial;
+    auto result = Send(frame, 0);
+    if (result.IsOk()) {
+        result = Wait(frame.fence);
+    }
+    if (result.IsErr() && serial != before) {
+        // ExecuteCommandLists has run, even if its queue signal failed.
+        // The CPU error proves nothing about the lifetime of the copy.
+        // Quarantine this device, including on a failed event registration.
+        // No new readback can start after MarkDeviceLost. The owner drains
+        // the queue or confirms removal before releasing the device.
+        heldReadback = destination;
+        destination = nullptr;
+        if (!owner.IsLost()) {
+            owner.MarkDeviceLost(ErrorCode::DeviceLost);
+        }
+    }
+    return result;
 }
 void D3D12Device::Impl::Transition(Frame& f, Native& n, D3D12_RESOURCE_STATES next) {
     if (n.candidate == next)

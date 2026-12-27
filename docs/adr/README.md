@@ -1,5 +1,7 @@
 # 架构决策登记册
 
+[ADR-0033 库式引擎、应用所有权与 AI 开发边界](0033-engine-library.md) 为后续研发依据。A02 已取代，A03–A05、A09 仅保留适用部分。领域 19–22 的名称、驱动和事务范围按[总纲](../architecture.md)读取。
+
 [ADR-0022 内置工程和专项回归方案（已撤销）](0022-showcase-regression.md)
 
 [A01–A10 原始定义](../architecture.md) · [D1、D2、D5 技术评审](../design-review.md) · [提案](../rfc/README.md) · [新增模板](TEMPLATE.md)
@@ -9,7 +11,7 @@
 | 原编号 | 记录 | 主要定义 |
 | --- | --- | --- |
 | A01 | [ADR-0001 跨端核心与离线宿主](0001-platform.md) | [platform](../platform.md) |
-| A02 | [ADR-0002 脚本抽象与双路径](0002-scripting.md) | [scripting](../scripting.md) |
+| A02 | [ADR-0002 脚本抽象与双路径（已取代）](0002-scripting.md) | [scripting](../scripting.md) |
 | A03 | [ADR-0003 双平面微内核](0003-kernel.md) | [kernel](../kernel.md) |
 | A04 | [ADR-0004 多世界与混合实体](0004-scene.md) | [scene](../scene.md) |
 | A05 | [ADR-0005 玩法对象和批量调用](0005-scripting.md) | [scripting](../scripting.md) |

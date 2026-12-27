@@ -10,8 +10,13 @@ Result<void> D3D12Device::Open(D3D12Surface& surface, D3D12Diagnostics& diagnost
     void* mem = m_allocator.AllocateRaw(sizeof(Impl), alignof(Impl));
     if (!mem)
         return Fail("device allocation", ErrorCode::OutOfMemory);
+    CollectQueues();
     diagnostics = {};
     m_impl = new (mem) Impl{*this, surface, diagnostics};
+    m_impl->reserve = RetiredQueue::Reserve();
+    if (!m_impl->reserve) {
+        return Fail("terminal queue storage", ErrorCode::OutOfMemory);
+    }
     auto r = m_impl->Init(validation);
     m_initialized = r.IsOk();
     return r;
@@ -21,14 +26,79 @@ ShaderCacheIdentity D3D12Device::GetShaderCacheIdentity() const noexcept {
         return {};
     return {m_impl->cacheVendorId, m_impl->cacheDeviceId, StringView(m_impl->cacheDriverVersion)};
 }
+void D3D12Device::Impl::KeepUnfinished(u64 marker) noexcept {
+    auto* record = reserve;
+    reserve = nullptr;
+    record->serial = serial;
+    record->marker = marker;
+    record->device = dev;
+    dev = nullptr;
+    record->queue = queue;
+    queue = nullptr;
+    record->fence = fence;
+    fence = nullptr;
+    record->event = event;
+    event = nullptr;
+    for (auto& slot : frames) {
+        record->Take(slot.passList);
+        record->Take(slot.list);
+        record->Take(slot.allocator);
+        record->Take(slot.views.heap);
+        record->Take(slot.samplers.heap);
+        record->Take(slot.staging);
+    }
+    for (auto& obj : objects) {
+        record->Take(obj.resource);
+        record->Take(obj.pso);
+        record->Take(obj.root);
+    }
+    for (auto& block : blocks) {
+        record->Take(block.heap);
+    }
+    for (u32 i = 0; i < kMaxComputePasses; ++i) {
+        record->Take(heldPipelines[i]);
+        record->Take(heldRoots[i]);
+    }
+    record->Take(heldReadback);
+    record->Take(chain);
+    record->Take(drawIndexedSignature);
+    record->Take(dsv.heap);
+    record->Take(rtv.heap);
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
+    record->Take(timestampReadback);
+    record->Take(timestampHeap);
+#endif
+    // This owner did not drain. Do not report a clean shutdown or run a
+    // live-object audit against work still owned by the queue.
+    ++log.errors;
+    log.liveAuditComplete = false;
+    KeepQueue(record);
+}
 D3D12Device::~D3D12Device() {
     if (!m_impl) {
         DestroyComputeCache();
         return;
     }
     auto& p = *m_impl;
-    if (m_initialized && !IsLost())
-        (void)WaitIdle();
+    CollectQueues();
+    if (m_initialized && p.serial && m_shutdown != ShutdownFence::Drained &&
+        (p.closing || IsLost() || WaitIdle().IsErr())) {
+        // Legacy direct owners may leave scope after WaitIdle fails. Do not
+        // alter a terminal marker already issued by an asynchronous host.
+        u64 marker = m_shutdown == ShutdownFence::Pending ? p.serial : 0;
+        bool finished = PollShutdown(marker);
+        if (!finished && marker && SUCCEEDED(p.fence->SetEventOnCompletion(marker, p.event))) {
+            // The event can still be signaled by an earlier wait. Only a
+            // subsequent fence observation or device removal is conclusive.
+            (void)WaitForSingleObject(p.event, 10000);
+        }
+        if (!finished && !PollShutdown(marker)) {
+            if (!IsLost()) {
+                MarkDeviceLost(ErrorCode::DeviceLost);
+            }
+            p.KeepUnfinished(marker);
+        }
+    }
     EnqueueAllDeferredForTeardown();
     DestroyComputeCache();
     for (auto& f : p.frames) {
@@ -48,6 +118,11 @@ D3D12Device::~D3D12Device() {
             block.mask = 0;
         }
     }
+    for (u32 i = 0; i < kMaxComputePasses; ++i) {
+        Drop(p.heldPipelines[i]);
+        Drop(p.heldRoots[i]);
+    }
+    Drop(p.heldReadback);
     Drop(p.chain);
     Drop(p.drawIndexedSignature);
     Drop(p.dsv.heap);
@@ -60,8 +135,11 @@ D3D12Device::~D3D12Device() {
     Drop(p.fence);
     if (p.event)
         CloseHandle(p.event);
-    p.Audit();
-    p.AuditLiveObjects();
+    if (p.dev) {
+        p.Audit();
+        p.AuditLiveObjects();
+    }
+    RetiredQueue::Release(p.reserve);
     Drop(p.info);
     Drop(p.dev);
     Drop(p.factory);
@@ -609,6 +687,60 @@ bool D3D12Device::SelfTestDredParser(D3D12Diagnostics& out) noexcept {
 }
 #endif
 
+bool D3D12Device::ConfirmRemoval() noexcept {
+    if (!m_initialized || !m_impl || !m_impl->dev) {
+        return false;
+    }
+    auto& p = *m_impl;
+    // A timeout or failed signal may already have set IsLost(). Only the
+    // device itself can confirm removal, including after a previous timeout.
+    const HRESULT reason = p.dev->GetDeviceRemovedReason();
+    if (SUCCEEDED(reason)) {
+        return false;
+    }
+    if (!IsLost()) {
+        MarkDeviceLost(ErrorCode::DeviceLost);
+    } else if (p.log.removedReason != reason && !p.log.dredCaptured) {
+        p.ReadDredDiagnostics();
+    }
+    p.log.removedReason = reason;
+    return true;
+}
+
+bool D3D12Device::PollShutdown(u64& marker) noexcept {
+    if (m_shutdown == ShutdownFence::Drained || ConfirmRemoval()) {
+        return true;
+    }
+    if (!m_initialized || !m_impl || !m_impl->dev || !m_impl->queue || !m_impl->fence) {
+        return false;
+    }
+    auto& p = *m_impl;
+    // Bypass WaitIdle and Poll. This queue marker never enters the ordinary
+    // submission table and must not advance any abandoned token.
+    if (m_shutdown == ShutdownFence::Idle) {
+        if (marker || p.serial >= UINT64_MAX - 1) {
+            return false;
+        }
+        p.closing = true;
+        const u64 next = p.serial + 1;
+        if (p.queue->Signal(p.fence, next) == S_OK) {
+            p.serial = next;
+            marker = next;
+            m_shutdown = ShutdownFence::Pending;
+        }
+        return false;
+    }
+    if (marker == UINT64_MAX || marker != p.serial) {
+        return false;
+    }
+    const u64 reached = p.fence->GetCompletedValue();
+    if (reached == UINT64_MAX || reached < marker) {
+        return false;
+    }
+    m_shutdown = ShutdownFence::Drained;
+    return true;
+}
+
 void D3D12Device::Poll() noexcept {
     if (!m_initialized || IsLost())
         return;
@@ -628,15 +760,18 @@ Result<void> D3D12Device::Impl::Wait(u64 value) {
     owner.Poll();
     if (owner.IsLost())
         return Fail("device removed", ErrorCode::DeviceLost);
-    if (fence->GetCompletedValue() < value) {
+    // A removal sentinel is never a completion, even between two polls.
+    u64 reached = fence->GetCompletedValue();
+    if (reached != UINT64_MAX && reached < value) {
         ++log.fenceWaits;
         HRESULT hr = fence->SetEventOnCompletion(value, event);
         if (FAILED(hr))
             return Status(hr, "SetEventOnCompletion");
-        if (WaitForSingleObject(event, 10000) != WAIT_OBJECT_0 || fence->GetCompletedValue() < value) {
-            owner.MarkDeviceLost(ErrorCode::DeviceLost);
-            return Fail("fence timeout", ErrorCode::DeviceLost);
-        }
+        reached = WaitForSingleObject(event, 10000) == WAIT_OBJECT_0 ? fence->GetCompletedValue() : 0;
+    }
+    if (reached == UINT64_MAX || reached < value) {
+        owner.MarkDeviceLost(ErrorCode::DeviceLost);
+        return Fail(reached == UINT64_MAX ? "fence lost" : "fence timeout", ErrorCode::DeviceLost);
     }
     owner.Poll();
     if (owner.IsLost())
@@ -649,6 +784,12 @@ Result<void> D3D12Device::WaitIdle() {
     if (r.IsErr())
         return r;
     auto& p = *m_impl;
+    if (p.closing || m_shutdown != ShutdownFence::Idle) {
+        return Fail("queue is draining");
+    }
+    if (p.serial >= kLastWorkSerial) {
+        return Fail("queue serial exhausted", ErrorCode::OutOfCapacity);
+    }
     HRESULT hr = p.queue->Signal(p.fence, ++p.serial);
     if (FAILED(hr))
         return p.Status(hr, "idle signal");
@@ -675,8 +816,13 @@ void D3D12Device::OnBackendDestroy(ResourceKind kind, u64 raw, u64) noexcept {
     if (!m_impl || (kind != ResourceKind::Texture && kind != ResourceKind::Buffer &&
                     kind != ResourceKind::PipelineLayout && kind != ResourceKind::RenderPipeline))
         return;
-    if (auto* n = m_impl->Find(kind, raw))
-        m_impl->Release(*n);
+    // MarkDeviceLost drains CPU deletion records even on a logical timeout.
+    // Leave the native slots owned by Impl until teardown has proved safety.
+    if (!IsLost()) {
+        if (auto* n = m_impl->Find(kind, raw)) {
+            m_impl->Release(*n);
+        }
+    }
 }
 Result<void> D3D12Device::Impl::Allocate(Native& n, D3D12_RESOURCE_DESC desc, D3D12_HEAP_FLAGS flags,
                                          const TextureDesc* texture) {

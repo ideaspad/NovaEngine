@@ -1,0 +1,57 @@
+cmake_minimum_required(VERSION 3.23)
+project(NovaSurfaceConsumer LANGUAGES CXX)
+set(CMAKE_FIND_USE_PACKAGE_REGISTRY OFF)
+set(CMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY OFF)
+set(NOVA_SHIPPING OFF)
+set(NOVA_GRAPHICS_TRACE ON)
+set(NOVA_GRAPHICS_TESTS OFF)
+set(NOVA_WORLD_UPDATES OFF)
+find_package(NovaTrace 1.0.0 EXACT CONFIG REQUIRED)
+if(NOT NovaGraphics_TRACE OR NovaGraphics_TESTS OR NovaGraphics_SHIPPING)
+    message(FATAL_ERROR "A regular development SDK is required")
+endif()
+
+set(sources case.cpp ../app.cpp ../frame.cpp ../scene.cpp ../hud.cpp ../../resources/project/io.cpp)
+if(WIN32 AND MSVC AND NovaGraphics_BACKEND STREQUAL "d3d12")
+    string(REPLACE "/EHsc" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
+    list(APPEND sources windows.cpp)
+elseif(EMSCRIPTEN AND NovaGraphics_BACKEND STREQUAL "webgl2")
+    list(APPEND sources web.cpp)
+else()
+    message(FATAL_ERROR "The SDK must match the target host")
+endif()
+
+add_executable(nova_surface ${sources})
+set_target_properties(nova_surface PROPERTIES CXX_EXTENSIONS OFF UNITY_BUILD OFF DISABLE_PRECOMPILE_HEADERS ON)
+target_compile_features(nova_surface PRIVATE cxx_std_20)
+target_link_libraries(nova_surface PRIVATE Nova::Trace)
+target_include_directories(nova_surface PRIVATE .. ../../resources)
+target_compile_definitions(nova_surface PRIVATE NOVA_GRAPHICS_TRACE=1 NOVA_SHIPPING=0)
+if(MSVC)
+    # Track installed headers even when Ninja cannot parse localized /showIncludes.
+    set(layout "${CMAKE_CURRENT_SOURCE_DIR}/case.hpp"
+               "${CMAKE_CURRENT_SOURCE_DIR}/../app.hpp"
+               "${CMAKE_CURRENT_SOURCE_DIR}/../../resources/project/io.hpp")
+    foreach(owner IN ITEMS Trace Graphics WorldResources Resources World Runtime)
+        if(TARGET Nova::${owner})
+            get_target_property(headers Nova::${owner} HEADER_SET)
+            if(headers)
+                list(APPEND layout ${headers})
+            endif()
+        endif()
+    endforeach()
+    set_property(SOURCE ${sources} APPEND PROPERTY OBJECT_DEPENDS "${layout}")
+    target_compile_options(nova_surface PRIVATE /W4 /WX /GR- /EHs-c- /permissive- /utf-8 /Zc:__cplusplus)
+    target_compile_definitions(nova_surface PRIVATE _HAS_EXCEPTIONS=0)
+    target_link_libraries(nova_surface PRIVATE user32)
+    target_link_options(nova_surface PRIVATE /MAP:nova_surface.map)
+else()
+    target_compile_options(nova_surface PRIVATE -Wall -Wextra -Werror -fno-exceptions -fno-rtti -ffp-contract=off)
+    target_link_options(nova_surface PRIVATE -sMODULARIZE=1 -sEXPORT_NAME=NovaSurface
+        -sEXPORTED_RUNTIME_METHODS=FS,callMain -sALLOW_MEMORY_GROWTH=1 -sENVIRONMENT=web
+        -sEXIT_RUNTIME=1 -sFORCE_FILESYSTEM=1 -Wl,-Map=nova_surface.map)
+endif()
+add_custom_command(TARGET nova_surface POST_BUILD
+    BYPRODUCTS nova_surface.map
+    COMMAND "${CMAKE_COMMAND}" -E sha256sum nova_surface.map
+    VERBATIM)

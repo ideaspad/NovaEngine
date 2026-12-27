@@ -1,10 +1,12 @@
 # 功能覆盖与写入分工
 
+**LIB 实施范围**　表末 LB 组对应 [SPEC-010](010-library/tasks.md)。按所属包号查[详设索引](010-library/tasks.md)。07、13 按[分端写入范围](010-library/work.md#分端写入范围)分开登记。候选范围不代替逐路径预约。M0–M5 与 SPEC-009 保留原分母，新阶段单独计数。
+
 **核心研发写入范围 · 2026-12-24**　[核心研发派工台账](core-work.md) · [逐项验收](../docs/engineering/CORE_ACCEPTANCE.md)。CORE-01 至 CORE-50 关联下方原 C 组。源码定位供拆分任务，实际写权按协作规程逐文件登记。跨组共享文件由集成负责人串行交接。
 
 **新增表现能力**　[01–16 技术对照](../docs/rfc/0016-presentation.md)由[P00–P25](presentation-work.md)分派。[V00–V17](../docs/engineering/PRESENTATION_ACCEPTANCE.md)关联原需求并增加反例，沿用现有领域与统计口径。
 
-当前范围按 [ADR-0020](../docs/adr/0020-core-scope.md)、[ADR-0022](../docs/adr/0022-showcase-regression.md)、[ADR-0023](../docs/adr/0023-drop-remote-ci-repro.md) 与 [ADR-0024](../docs/adr/0024-four-platform-delivery.md)（取代 [ADR-0021](../docs/adr/0021-drop-native-windows.md)）执行。C01–C26 是[当前核心实施包](009-industrial/tasks.md)的实际分工，17 保留空位。只在对应行列出的范围内写入。原有路径若已退役仅供追溯。C26 具体判据见 [Testing 与 CI](../docs/engineering/TESTING.md)。
+当前范围按 [ADR-0020](../docs/adr/0020-core-scope.md)、[ADR-0022](../docs/adr/0022-showcase-regression.md)、[ADR-0023](../docs/adr/0023-drop-remote-ci-repro.md) 与 [ADR-0024](../docs/adr/0024-four-platform-delivery.md)（取代 [ADR-0021](../docs/adr/0021-drop-native-windows.md)）执行。C01–C26 是[原核心实施包](009-industrial/tasks.md)的实际分工，17 保留空位。只在对应行列出的范围内写入。原有路径若已退役仅供追溯。C26 具体判据见 [Testing 与 CI](../docs/engineering/TESTING.md)。
 
 **领域 07–10、22 的图形写集**　见[二维渲染分包 §2–4](rendering-plan.md)。实际领用与互斥登记见[派工台账](rendering-work.md)。G01 已明确跨包接口、举证责任、内置 Shader 额外写集和唯一写者。原生适配见 [RFC-0014](../docs/rfc/0014-native-graphics.md) 与 [ADR-0026](../docs/adr/0026-native-graphics.md)（Windows Native 正式后端为 Direct3D 12 / DX12，N02 写集为 `engine/rendering/rhi/backends/d3d12/` 与 `shells/windows_dx12/`；下方 M2 `VK` 与 M3 `WIN` 历史行仅作追溯，不改动既有 45/461 分母）。已完成的 C 组只作基线。
 
@@ -134,3 +136,17 @@
 | C24 | IB | TASK-009-09 | 开发观察 | [ai-probe](../docs/ai-probe.md) §2,5 | engine/ai_probe/,tests/harden_ai_probe/,tests/probe08_gpu/ | 1 |
 | C25 | IB | TASK-009-10 | 离线导出 | [packaging](../docs/packaging.md) §3,5,6,8 | engine/packaging/,tools/project_builder/,tests/export/,scripts/test_publish_recovery.py,templates/web/runtime2d_nano_aot_module.das,templates/web/runtime2d_nano_aot_host.cpp.tmpl,templates/web/runtime2d_nano_aot_host.hpp.tmpl,templates/web/runtime2d_host.js.tmpl,templates/web/runtime2d_main.cpp.tmpl,templates/web/runtime2d_CMakeLists.txt.tmpl | 1 |
 | C26 | IB | TASK-009-11 | 工程门禁 | [packaging](../docs/packaging.md) §8 / [roadmap](../docs/roadmap.md) §4.1 | ci/,tests/final-review/ | 2 |
+| LBBASE | LIB | TASK-010-01 | 原生库边界 | [architecture](../docs/architecture.md) §3,4.1,5.1 | engine/library/public/,engine/library/src/,tests/library/embed/,cmake/library/ | 2 |
+| LBFRAME | LIB | TASK-010-02 | 帧和生命周期 | [architecture](../docs/architecture.md) §3,4.1,5.1 | engine/kernel/,engine/library/,engine/input/,tests/library/frame/ | 3 |
+| LBMOD | LIB | TASK-010-03 | 模块装配 | [architecture](../docs/architecture.md) §3,4.1,5.1 | engine/extension/,engine/bridges/registration/,tools/project_builder/nova_builder/modules/,tests/library/modules/ | 2 |
+| LBTYPE | LIB | TASK-010-04 | 公开声明与 SDK | [architecture](../docs/architecture.md) §3,4.1,5.1 | engine/reflection/,tools/binding_generator/,tests/library/metadata/ | 2 |
+| LBWORLD | LIB | TASK-010-05 | 世界与直接提交 | [architecture](../docs/architecture.md) §3,4.1,5.1 | engine/scene/,engine/bridges/scene/,tests/library/world/ | 3 |
+| LBLANG | LIB | TASK-010-06 | 原生接口与 C# | [architecture](../docs/architecture.md) §3,4.1,5.1 | engine/scripting/,engine/modules/coreclr/,sdk/csharp/,tests/library/language/ | 3 |
+| LBPORT | LIB | TASK-010-07 | 各端托管执行 | [architecture](../docs/architecture.md) §3,4.1,5.1 | tests/library/managed/,probes/library_managed/ | 5 |
+| LBASSET | LIB | TASK-010-08 | 开放资源工程 | [architecture](../docs/architecture.md) §3,4.1,5.1 | tools/asset_baker/,tools/project_builder/nova_builder/assets/,tests/library/assets/ | 2 |
+| LBCOOK | LIB | TASK-010-09 | 构建与制品 | [architecture](../docs/architecture.md) §3,4.1,5.1 | tools/project_builder/,tools/asset_baker/,templates/library/,tests/library/build/,tests/library/.gitignore | 3 |
+| LBRES | LIB | TASK-010-10 | 资源加载与同代切换 | [architecture](../docs/architecture.md) §3,4.1,5.1 | engine/library/public/nova/frame.hpp,engine/library/src/runtime.cpp,engine/scene/library/,engine/asset/,engine/bridges/resources/,engine/rendering/,tests/library/resources/ | 3 |
+| LBDEV | LIB | TASK-010-11 | 工程查询与真实会话 | [architecture](../docs/architecture.md) §3,4.1,5.1 | tools/qa_cli/,engine/ai_probe/,engine/diagnostics/,engine/bridges/dev_session/,shells/headless/,tests/library/session/ | 2 |
+| LBTRACE | LIB | TASK-010-12 | 截帧与来源 | [architecture](../docs/architecture.md) §3,4.1,5.1 | engine/bridges/trace/,engine/bridges/dev_session/,engine/ai_probe/,engine/rendering/,engine/scene/library/,engine/asset/library/,engine/bridges/resources/,cmake/library/NovaRuntimeConfig.cmake.in,engine/extension/package/NovaModulesConfig.cmake.in,engine/reflection/package/NovaMetadataConfig.cmake.in,tools/qa_cli/,tools/project_builder/nova_builder/dev_watch.py,tests/library/trace/,tests/library/resources/run_isolated.py,tests/library/resources/graphics/build_web.py,tests/final-review/verify.py,tests/final-review/test_final_review.py | 2 |
+| LBSHIP | LIB | TASK-010-13 | 四端交付复核 | [architecture](../docs/architecture.md) §3,4.1,5.1 | shells/windows_dx12/,shells/android/,shells/ios/,shells/web/,templates/library/,engine/modules/managed/,engine/modules/coreclr/,engine/scripting/,sdk/csharp/,tools/project_builder/,tests/library/platform/,ci/library/,tests/final-review/verify.py,tests/final-review/test_final_review.py | 5 |
+| LBAUDIT | LIB | TASK-010-14 | 隔离和旧路径退出 | [architecture](../docs/architecture.md) §3,4.1,5.1 | CMakeLists.txt,cmake/,engine/kernel/,engine/modules/dascript/,engine/runtime_2d/,engine/scripting/,engine/extension/,tools/binding_generator/,tools/project_builder/,templates/library/,templates/web/,templates/native/,shells/,ci/,tests/library/audit/,tests/final-review/,tests/runtime/,tests/dascript_aot/,tests/reload_dascript/,tests/web_host/,tests/export/,scripts/library/,scripts/test_ctest_discovery.py | 2 |

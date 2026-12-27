@@ -1,5 +1,7 @@
 # 微内核与基础库（Foundation & Kernel）
 
+> **[ADR-0033](adr/0033-engine-library.md) 后续开发**　[装配与帧](architecture/target/runtime.md)定义目标契约。保留生命周期、任务、作用域和逆序清理。原固定步、回放和业务状态事务只解释旧驱动。游戏决定零至多次推进，内核不代为调度模拟。另见[模块组合](architecture/target/modules.md)。
+
 > [方案评审稿](./design-review.md) · **所属总纲**：[architecture.md](./architecture.md)<br>
 > **职责边界**：提供不依赖全局游戏状态的基础库（`Foundation`）和负责模块装配、服务发现、作用域副作用托管与固定阶段调度的控制平面微内核（`Kernel`）。
 

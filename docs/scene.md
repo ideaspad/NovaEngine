@@ -1,5 +1,7 @@
 # 场景与混合实体架构（Scene & Multi-World Runtime）
 
+> **[ADR-0033](adr/0033-engine-library.md) 后续开发**　[对象与批次](architecture/target/scene.md)定义目标契约。新设计以 World 隔离和模块持有组件数据为主。代码与资源可共用工厂，也可直接提交批次。下文固定步、事件回放、强制脚本对象和旧持久身份按原基线追溯。
+
 > [方案评审稿](./design-review.md) · **所属总纲**：[architecture.md](./architecture.md) · **微内核底座**：[kernel.md](./kernel.md) · **当前交接**：[HANDOFF.md](./HANDOFF.md) · **工程欠项**：[TECH_DEBT.md](./engineering/TECH_DEBT.md)<br>
 > **职责边界**：定义实体标识、组件存储、场景层级、Multi-World 隔离、延迟结构变更、双缓冲事件流、确定性固定步长主循环与回放契约。
 

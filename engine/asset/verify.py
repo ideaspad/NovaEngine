@@ -26,7 +26,7 @@ RUN_TIMEOUT_SEC = 120
 
 FORBIDDEN_STL_SRC_RE = re.compile(
     r"\bstd::(?!(?:"
-    r"atomic(?:_flag)?|memory_order_\w+|move|forward|swap|thread|this_thread|numeric_limits|"
+    r"atomic(?:_flag)?|memory_order_\w+|move|forward|swap|thread|this_thread|mutex|numeric_limits|"
     r"is_(?:trivially_copyable|standard_layout|copy_constructible|copy_assignable|"
     r"move_constructible|move_assignable|trivially_destructible|same|unsigned|signed|"
     r"integral|enum|aggregate|empty|polymorphic)_v|"
@@ -113,6 +113,9 @@ def parse_strict_json(text: str, label: str):
 
 
 def audit_zero_stl_sources(base_dir: Path = HERE) -> tuple[list[Path], list[Path]]:
+    # ADR-0012 permits std::mutex as a low-level synchronization primitive.
+    mutex_sample = "#include <mutex>\nstd::mutex gate{};\nstd::mutex& ref = gate;\n"
+    require(FORBIDDEN_STL_SRC_RE.search(mutex_sample) is None, "STL scanner rejects std::mutex")
     # Negative self-check ensures the ADR-0012 scanner cannot silently become a no-op.
     for sample in (
         "#include <vector>\n",
@@ -125,6 +128,8 @@ def audit_zero_stl_sources(base_dir: Path = HERE) -> tuple[list[Path], list[Path
         "std::unique_ptr<int> p;\n",
         "std::function<void()> f;\n",
         "std::sort(a, b);\n",
+        "std::mutex_guard guard;\n",
+        "std::lock_guard<std::mutex> guard(gate);\n",
     ):
         require(FORBIDDEN_STL_SRC_RE.search(sample) is not None, f"STL scanner self-check failed: {sample!r}")
 

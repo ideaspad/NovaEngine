@@ -1,6 +1,12 @@
 # 统一交付任务索引
 
-**当前派工入口 · 2026-12-25（Rounds 1–21 终盘基线 `d7eb419`）**　[核心研发派工台账](../specs/core-work.md) · [逐项验收](engineering/CORE_ACCEPTANCE.md) · [同版工程复核汇总](../reports/core/CORE-FINAL-AUDIT.md)。历史 225 条遗留锁已释放完成，全部 7/7 Wave 13 代码分支已合入主线；**`CORE-01`–`CORE-50` 全部 50/50 已独立复核正式闭环（50 Done / 0 Blocked / 0 Planned）**，全部 9/9 P0 闭环、脚本绑定动态审计 `P0=0 / P1=0 / MISSING_API=0`。接手后续独立游戏生产验证、外部硬件平台实测或发布准备前，仍请先运行 `python -B scripts/agent_claims.py list --legacy` 并按[角色与登记](engineering/COLLABORATION.md)逐路径登记。
+**下一轮研发**　从 [SPEC-010 交接](../specs/010-library/plan.md)进入 [LIB 任务](../specs/010-library/work.md)。先读 [ADR-0033](adr/0033-engine-library.md) 与[总纲](architecture.md)。执行 `python -B scripts/board.py --phase LIB` 后按[登记与交证](../specs/010-library/contracts/dispatch.md)核实[工作包](../specs/010-library/tasks.md)、候选范围、前置、预约和独立复核。
+
+## 既有任务和证据
+
+原 45 包与 CORE 记录供追溯，不能据此推断 LIB 已开发。以下顺序只适用于复查原工作，既有 Active、Blocked、Review 行仍有占用。
+
+**历史派工记录 · 2026-12-25（Rounds 1–21 终盘基线 `d7eb419`）**　[核心研发派工台账](../specs/core-work.md) · [逐项验收](engineering/CORE_ACCEPTANCE.md) · [同版工程复核汇总](../reports/core/CORE-FINAL-AUDIT.md)。历史 225 条遗留锁已释放完成，全部 7/7 Wave 13 代码分支已合入主线；**`CORE-01`–`CORE-50` 全部 50/50 已独立复核正式闭环（50 Done / 0 Blocked / 0 Planned）**，全部 9/9 P0 闭环、脚本绑定动态审计 `P0=0 / P1=0 / MISSING_API=0`。接手后续独立游戏生产验证、外部硬件平台实测或发布准备前，仍请先运行 `python -B scripts/agent_claims.py list --legacy` 并按[角色与登记](engineering/COLLABORATION.md)逐路径登记。
 
 **Rounds 1–13 加固与联验摘要（`33aaac9`）**　Rounds 1–5 完成 50/50 独立复核与未占用缺陷修复（Round 5 将 `CORE-13` 转 Done）；Rounds 6–13 在严格遵守 [ADR-0012](adr/0012-stl-boundary.md) 零 STL 约束与零 ABI 破坏前提下，持续完成全部未占用核心源码、公共头、构建工具链、CI 门禁与核心验证器深度修复/加固（均经独立复核合入主线）。Post-R12 主线联合验证（`f07d8d2`，32/32 项全过、0 失败 0 泄漏）覆盖 MSVC x64 Release 11/11（0 `LNK4044`、`nova_wave_integration_tests` 12,940 项、`nova_foundation_tests` 68/9,136、`nova_verify_foundation_links` 36/36）、双真机 GPU（RTX 3060 Ti D3D12 `passed_hardware_d3d12` 与 Chrome ANGLE WebGL 2.0 22/22 982 项）及跨后端 `gpu_pixel_parity` 12/12 场景全过，并复核 `scripts/test_*.py` 176/176 与 `check_docs.py` 211 文档 0 错；Round 13（`f07d8d2..a75e753`，15/15 复核通过、66 文件，汇总于 `33aaac9`）修复 `NovaViewElement` 重入与 `DebugDraw2D` 溢出/枚举缺陷，完成剩余未占用引擎头、CI 门禁（`45 -> 60`）与核心验证器闭环。**诚实成熟度与发布门禁（严禁外推）**：25 个核心领域正式评级保持 **25/25 L3（0 L4 / 0 L5）**（见[25 领域交付总表](engineering/PRODUCTION_READINESS.md)），**`product_release_gate = BLOCKED`**，复杂文本与 RTL 保持 **`certified = false` / `certifiedShaping = false`**；macOS / Xcode 27 / iOS Metal & Safari、Android NDK 实编与物理非 Adreno 多 GPU、移动端浏览器实测、第 2 款外部独立游戏、人工盲测（`BLIND-03` / `PILOT-01..04`）及商业签名发布均维持未测/阻塞。
 
@@ -42,6 +48,7 @@
 
 | 阶段 | 项数 | 工作包与状态来源 | 执行顺序 |
 | --- | --- | --- | --- |
+| [LIB 库式引擎](../specs/010-library/plan.md) | 14 | [TASK-010-01 至 14](../specs/010-library/tasks.md) | 先做 LBBASE-01，按[执行子项](../specs/010-library/work.md)分别验证原生、托管、内容、开发会话和实机 |
 | [M0 选型验证](../specs/001-m0/plan.md) | 10 | [TASK-001-00 至 09](../specs/001-m0/tasks.md) | 复核空壳和基础库，核对现行 Web 目标与 Shader，合并脚本与 UI 后同壳复测 |
 | [M1 无头核心](../specs/002-m1/plan.md) | 4 | [TASK-002-01 至 03、05](../specs/002-m1/tasks.md) | 装配 → 世界与本地回放 → 脚本 → 故障回归 |
 | [M2 二维渲染](../specs/003-m2/plan.md) | 3 | [TASK-003-01 至 03](../specs/003-m2/tasks.md) | 命令状态 → 两个真实后端与二维画序 |
@@ -55,7 +62,7 @@
 | [IE 长稳与同代契约](../specs/009-industrial/plan.md) | 1 | [TASK-009-05](../specs/009-industrial/tasks.md) | 执行失败迁移、插件重载、运行时检测与长稳压力 |
 | [IG 独立项目与发布验证](../specs/009-industrial/plan.md) | 1 | [TASK-009-07](../specs/009-industrial/tasks.md) | 外部作者提供独立工程后复核，交付同局画面与盲测及逐目标证据 |
 
-## 执行入口
+## 原任务执行入口
 
 [各领域共用的验收项](../specs/009-industrial/work.md) · [25 领域交付总表](engineering/PRODUCTION_READINESS.md)
 

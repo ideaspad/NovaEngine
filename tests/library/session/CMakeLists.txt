@@ -1,0 +1,142 @@
+cmake_minimum_required(VERSION 3.23)
+project(NovaSessionConsumer LANGUAGES CXX)
+
+option(NOVA_SESSION_DEVELOPMENT "Build the local inspection and control bridge with a development SDK" OFF)
+set(CMAKE_FIND_USE_PACKAGE_REGISTRY OFF)
+set(CMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY OFF)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_DISABLE_PRECOMPILE_HEADERS ON)
+set(CMAKE_UNITY_BUILD OFF)
+if(MSVC)
+    string(REPLACE "/EHsc" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
+endif()
+
+find_package(NovaRuntime CONFIG REQUIRED)
+find_package(NovaHalo CONFIG REQUIRED)
+if(NOVA_SESSION_DEVELOPMENT)
+    if(NOT NovaHalo_DEV_DESCRIPTION OR NOT NovaHalo_DEV_DIGEST)
+        message(FATAL_ERROR "Local inspection requires the development NovaHalo SDK")
+    endif()
+elseif(DEFINED NovaHalo_DEV_DESCRIPTION OR DEFINED NovaHalo_DEV_DIGEST)
+    message(FATAL_ERROR "The shipping host requires the shipping NovaHalo SDK")
+endif()
+# Prevent reuse of a build tree containing development tools in a shipping test.
+if(DEFINED NOVA_SESSION_PROFILE AND NOT NOVA_SESSION_PROFILE STREQUAL NOVA_SESSION_DEVELOPMENT)
+    message(FATAL_ERROR "Use separate build directories for development and shipping")
+endif()
+set(NOVA_SESSION_PROFILE "${NOVA_SESSION_DEVELOPMENT}" CACHE INTERNAL "Selected SDK profile")
+
+get_filename_component(root "${CMAKE_CURRENT_SOURCE_DIR}/../../.." ABSOLUTE)
+set(host "${root}/shells/headless/library_host.cpp")
+add_executable(nova_session_host "${host}")
+target_link_libraries(nova_session_host PRIVATE Nova::Runtime Nova::Halo)
+target_compile_definitions(nova_session_host PRIVATE NOVA_SESSION_DEVELOPMENT=$<BOOL:${NOVA_SESSION_DEVELOPMENT}>)
+add_executable(nova_session_example "${NovaHalo_EXAMPLE}")
+target_link_libraries(nova_session_example PRIVATE Nova::Halo)
+foreach(target IN ITEMS nova_session_host nova_session_example)
+    target_compile_features(${target} PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(${target} PRIVATE /W4 /WX /permissive- /GR- /EHs-c- /fp:precise /utf-8)
+        target_link_options(${target} PRIVATE "/MAP:${CMAKE_CURRENT_BINARY_DIR}/${target}.map")
+    else()
+        target_compile_options(${target} PRIVATE -Wall -Wextra -Werror -fno-rtti -fno-exceptions -fno-fast-math)
+    endif()
+endforeach()
+
+if(NOVA_SESSION_DEVELOPMENT)
+    set(bridge "${root}/engine/bridges/dev_session")
+    # Both the command implementation and its host callback contract are private
+    # to the development executable. Neither is an installed Runtime dependency.
+    target_sources(nova_session_host PRIVATE "${bridge}/session.cpp" "${bridge}/session.hpp")
+    target_include_directories(nova_session_host PRIVATE "${bridge}")
+    file(READ "${NovaHalo_DESCRIPTION}" public)
+    file(READ "${NovaHalo_DEV_DESCRIPTION}" development)
+    string(JSON version GET "${public}" version)
+    string(JSON signature GET "${public}" signature)
+    string(JSON public_digest GET "${development}" digest)
+    string(JSON guid GET "${public}" types 0 guid)
+    string(JSON dev_guid GET "${development}" types 0 guid)
+    if(NOT public_digest STREQUAL NovaHalo_DIGEST OR NOT guid STREQUAL dev_guid)
+        message(FATAL_ERROR "Development description does not match the public SDK")
+    endif()
+
+    # Only declared permissions may become active in a live session.
+    set(inspect_mask 0)
+    set(write_mask 0)
+    string(JSON field_count LENGTH "${development}" types 0 fields)
+    math(EXPR last_field "${field_count} - 1")
+    foreach(index RANGE 0 ${last_field})
+        string(JSON field GET "${development}" types 0 fields ${index})
+        string(JSON id GET "${field}" stableId)
+        if(NOT id MATCHES "^[123]$")
+            message(FATAL_ERROR "The Halo consumer cannot decode field ${id}")
+        endif()
+        string(JSON count LENGTH "${field}" permissions)
+        math(EXPR end "${count} - 1")
+        if(count GREATER 0)
+            foreach(i RANGE 0 ${end})
+                string(JSON access GET "${field}" permissions ${i})
+                if(access STREQUAL "inspect" OR access STREQUAL "write")
+                    math(EXPR ${access}_mask "${${access}_mask} | (1 << ${id})")
+                endif()
+            endforeach()
+        endif()
+    endforeach()
+
+    # Reconfigure on source and installed-input changes. The identity belongs
+    # to this host and SDK composition, not to the common public type alone.
+    get_target_property(runtime_archive Nova::Runtime IMPORTED_LOCATION_RELEASE)
+    get_target_property(halo_headers Nova::Halo INTERFACE_INCLUDE_DIRECTORIES)
+    set(inputs "${host}" "${bridge}/session.cpp" "${bridge}/session.hpp" "${CMAKE_CURRENT_LIST_FILE}"
+        "${runtime_archive}" "${NovaRuntime_INCLUDE_DIR}/nova/runtime.hpp" "${NovaRuntime_INCLUDE_DIR}/nova/frame.hpp"
+        "${halo_headers}/nova/metadata.hpp" "${halo_headers}/nova/halo.hpp" "${halo_headers}/nova/halo_dev.hpp"
+        "${NovaHalo_DESCRIPTION}" "${NovaHalo_DEV_DESCRIPTION}" "${NovaHalo_EXAMPLE}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${inputs})
+    set(identity "${CMAKE_SYSTEM_NAME}|${CMAKE_SYSTEM_PROCESSOR}|${CMAKE_CXX_COMPILER_ID}|${CMAKE_CXX_COMPILER_VERSION}")
+    string(APPEND identity "|${NovaHalo_ARCHIVE_DIGEST}|${CMAKE_CXX_FLAGS}")
+    foreach(input IN LISTS inputs)
+        file(SHA256 "${input}" hash)
+        string(APPEND identity "|${hash}")
+    endforeach()
+    file(SHA256 "${NovaHalo_EXAMPLE}" example_digest)
+    configure_file("${NovaHalo_DESCRIPTION}" halo.json COPYONLY)
+    configure_file("${NovaHalo_DEV_DESCRIPTION}" halo_dev.json COPYONLY)
+    configure_file("${NovaHalo_EXAMPLE}" example.cpp COPYONLY)
+    target_compile_definitions(nova_session_host PRIVATE
+        NOVA_SESSION_INSPECT_MASK=${inspect_mask} NOVA_SESSION_WRITE_MASK=${write_mask}
+        NOVA_SESSION_EXAMPLE_DIGEST="${example_digest}"
+        NOVA_SESSION_DIGEST="${NovaHalo_DIGEST}" NOVA_SESSION_DEV_DIGEST="${NovaHalo_DEV_DIGEST}"
+        NOVA_SESSION_GUID=0x${guid}ULL NOVA_SESSION_VERSION=${version}u NOVA_SESSION_SIGNATURE=0x${signature}ULL)
+
+    function(session_config config output)
+        string(TOUPPER "${config}" key)
+        string(SHA256 build_id "${identity}|${config}|${CMAKE_CXX_FLAGS_${key}}")
+        if(CMAKE_CONFIGURATION_TYPES)
+            target_compile_definitions(nova_session_host PRIVATE
+                "$<$<CONFIG:${config}>:NOVA_SESSION_BUILD=\"${build_id}\">")
+        else()
+            target_compile_definitions(nova_session_host PRIVATE NOVA_SESSION_BUILD="${build_id}")
+        endif()
+        file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/${output}"
+            "{\n  \"protocol\":1,\n  \"BuildId\":\"${build_id}\",\n  \"version\":${version},\n"
+            "  \"signature\":\"${signature}\",\n  \"digest\":\"${NovaHalo_DIGEST}\",\n"
+            "  \"developmentDigest\":\"${NovaHalo_DEV_DIGEST}\",\n  \"description\":\"halo.json\",\n"
+            "  \"developmentDescription\":\"halo_dev.json\",\n  \"example\":\"example.cpp\",\n"
+            "  \"exampleDigest\":\"${example_digest}\"\n}\n")
+    endfunction()
+    if(CMAKE_CONFIGURATION_TYPES)
+        foreach(config IN LISTS CMAKE_CONFIGURATION_TYPES)
+            if(config STREQUAL "Release")
+                session_config("${config}" manifest.json)
+            else()
+                session_config("${config}" "manifest-${config}.json")
+            endif()
+        endforeach()
+    else()
+        session_config("${CMAKE_BUILD_TYPE}" manifest.json)
+    endif()
+endif()
+
+enable_testing()
+add_test(NAME nova_session_host COMMAND nova_session_host)
+add_test(NAME nova_session_example COMMAND nova_session_example)

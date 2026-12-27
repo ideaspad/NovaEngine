@@ -11,7 +11,7 @@ import sys
 import tempfile
 
 from check_docs import ROOT, check
-from work_plan import INDUSTRIAL, MILESTONES, PHASES
+from work_plan import INDUSTRIAL, LIBRARY, MILESTONES, PHASES
 
 ACTION_GATES = frozenset({"可准备", "待核环境", "Ready", "Blocked", "Active", "Review", "资源占用"})
 UNIT_STR_FIELDS = ("id", "phase", "status", "gate", "title", "resource", "owner")
@@ -244,9 +244,13 @@ def main():
             summary,
             "实施项交付数仅用于调度。二维产品验收请核对 GAME、REG、AUD 和设备预算。",
         ]
-        for name, stages in (("M0–M5", MILESTONES), ("IA–IE、IG", INDUSTRIAL)):
+        for name, stages in (("M0–M5", MILESTONES), ("IA–IE、IG", INDUSTRIAL), ("LIB", LIBRARY)):
             items = [u for u in units if u["phase"] in stages]
             lines.append(f"{name} 研发交付 {sum(u['status'] == 'Done' for u in items)}/{len(items)}")
+        if args.phase in LIBRARY:
+            lines.append("LIB 接手见 specs/010-library/plan.md。可准备只核对登记表，写入前另查预约和工作区。")
+        if readiness:
+            lines.append("以下领域评级来自原实施基线，不能据此判定 LIB 已集成或已放行。")
         for key, name in (("level", "成熟度初判"), ("integration", "正式集成"), ("release", "生产验收")):
             counts = Counter(domain[key] for domain in readiness)
             summary_parts = " / ".join(f"{k} {v}" for k, v in sorted(counts.items()))

@@ -1,6 +1,6 @@
 # NovaEngine 协作入口
 
-适用范围为 GameEngine 子树。先读 [README](README.md) 和 [当前交接](docs/HANDOFF.md)。M0 已开始隔离实验，选型仍在评审。这里的多 Agent 指参与研发的协作者，区别于运行时的游戏 AI 和本地 Probe。
+适用于含本文件、`engine/`、`scripts/`、`specs/` 的 NovaEngine 项目根及子树，旧文档称 GameEngine。先读 [README](README.md) 和[旧实现交接](docs/HANDOFF.md)，后者用于核对历史基线与占用。**新架构开发从 [SPEC-010 交接](specs/010-library/plan.md)进入**，按 [ADR-0033](docs/adr/0033-engine-library.md)、[LIB 子项](specs/010-library/work.md)和[登记及交证示例](specs/010-library/contracts/dispatch.md)执行。多 Agent 指参与研发的协作者，区别于运行时的游戏 AI 和本地 Probe。
 
 ## 共享工作区
 
@@ -10,7 +10,7 @@
 
 ## 子代理调度
 
-GameEngine 每个会话最多并行运行 20 个子代理（subagent），主代理另计。主代理统一拆分和调度任务，独立任务充足时并行启动 20 个子代理。可独立执行的任务较少时按需启动，若会话并发上限较低则分批执行。子代理不重复扩派。共享文件写入和独占设备仍按协作流程串行交接。
+NovaEngine 每个会话最多并行运行 64 个子代理（subagent），主代理另计。主代理统一拆分和调度任务。独立任务充足且环境允许时并行启动 64 个子代理。任务较少时按需启动，环境并发上限较低时按实际可用名额分批执行。子代理不重复扩派。共享文件写入和独占设备仍按协作流程串行交接。
 
 ## 接任务
 
@@ -25,5 +25,5 @@ GameEngine 每个会话最多并行运行 20 个子代理（subagent），主代
 - 实现成本、存量代码和缺少现成库不能作为放宽已定要求的依据。先验证满足要求的实现路径，保留失败输入与结果。确有阻塞时说明具体依赖、替代方案和复测条件，继续推进可独立完成的部分。
 - 复用已有边界。公共 API、ABI、核心依赖、业务规则、发布能力和预算变更先写影响与迁移方案。文档中的 C++ 片段、工具路径和版本候选需经验证。
 - 不删减失败用例，不扩大依赖方向，不硬编码凭据，不将模拟、桌面或静态档结果外推。只改认领范围，保留并发差异。提交时按授权逐路径核对。
-- 在 GameEngine 下用 Python 3.11+ 执行 `python scripts/check_docs.py` 和 `python -B -m unittest discover -s scripts -p "test_*.py"`。M0 探针构建和回归命令统一维护在 [测试指南](docs/engineering/TESTING.md)。
+- 在项目根用 Python 3.11+ 执行 `python scripts/check_docs.py` 和 `python -B -m unittest discover -s scripts -p "test_*.py"`。M0 探针构建和回归命令统一维护在 [测试指南](docs/engineering/TESTING.md)。
 - 对照 [完成标准](docs/engineering/DEFINITION_OF_DONE.md)，交付文件、用例、实际命令、环境、结果、缺口与下一步。任务负责人回报本任务，集成负责人合并共享索引、交接和变更记录。

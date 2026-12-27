@@ -471,8 +471,9 @@ Result<void> D3D12Device::ExecuteComputePasses(Span<const D3D12ComputePassDesc> 
     auto ready = EnsureOperational();
     if (ready.IsErr())
         return ready;
-    if (passes.IsEmpty() || passes.Size() > 32u)
+    if (passes.IsEmpty() || passes.Size() > kMaxComputePasses) {
         return Fail("compute pass count must be 1..32", ErrorCode::InvalidArgument);
+    }
 
     auto& p = *m_impl;
     for (auto& obj : p.objects) {
@@ -534,10 +535,10 @@ Result<void> D3D12Device::ExecuteComputePasses(Span<const D3D12ComputePassDesc> 
         m_computeCache = new (mem) ComputeCache{};
     }
 
-    ID3D12RootSignature* rootSigs[32]{};
-    ID3D12PipelineState* psos[32]{};
-    u32 rootSigSlots[32]{};
-    u32 psoSlots[32]{};
+    ID3D12RootSignature* rootSigs[kMaxComputePasses]{};
+    ID3D12PipelineState* psos[kMaxComputePasses]{};
+    u32 rootSigSlots[kMaxComputePasses]{};
+    u32 psoSlots[kMaxComputePasses]{};
     for (size_t i = 0; i < passes.Size(); ++i) {
         rootSigSlots[i] = kInvalidComputeCacheSlot;
         psoSlots[i] = kInvalidComputeCacheSlot;
@@ -692,6 +693,7 @@ Result<void> D3D12Device::ExecuteComputePasses(Span<const D3D12ComputePassDesc> 
         }
     }
 
+    const u64 before = p.serial;
     r = p.Send(f, 0u);
     if (r.IsOk() && m_computeCache && !IsLost()) {
         for (size_t pi = 0; pi < passes.Size(); ++pi) {
@@ -710,9 +712,22 @@ Result<void> D3D12Device::ExecuteComputePasses(Span<const D3D12ComputePassDesc> 
     if (r.IsOk())
         r = p.Wait(f.fence);
 
-    cleanupPipelines();
-    if (r.IsErr())
+    if (r.IsErr() && p.serial != before) {
+        // Loss invalidates the cache immediately. The command list also
+        // needs its own references until terminal queue completion.
+        for (size_t pi = 0; pi < passes.Size(); ++pi) {
+            p.heldPipelines[pi] = psos[pi];
+            p.heldRoots[pi] = rootSigs[pi];
+        }
+        if (!IsLost()) {
+            MarkDeviceLost(ErrorCode::DeviceLost);
+        }
         return r;
+    }
+    cleanupPipelines();
+    if (r.IsErr()) {
+        return r;
+    }
 
     for (auto& n : p.objects) {
         if (!n.resource)
@@ -763,15 +778,13 @@ Result<void> D3D12Device::ReadbackBuffer(BufferHandle source, u64 offset, Span<u
             p.Transition(f, *n, D3D12_RESOURCE_STATE_COPY_DEST);
             f.list->CopyBufferRegion(n->resource, 0u, f.staging, f.cursor, n->modified);
             f.cursor += Align(n->modified, 512u);
-            n->modified = 0u;
         }
         p.Transition(f, *n, D3D12_RESOURCE_STATE_COPY_SOURCE);
         f.list->CopyBufferRegion(rbResource, 0u, n->resource, offset, outBytes.Size());
-        r = p.Send(f, 0u);
+        r = p.SendReadback(f, rbResource);
     }
-    if (r.IsOk())
-        r = p.Wait(f.fence);
     if (r.IsOk()) {
+        n->modified = 0u;
         n->state = D3D12_RESOURCE_STATE_COMMON;
         void* mapped = nullptr;
         D3D12_RANGE readRange{0u, outBytes.Size()};
@@ -938,11 +951,19 @@ Result<void> D3D12Device::ExecuteSingleIndirectOrDirectDraw(const D3D12IndirectD
         f.list->ExecuteIndirect(p.drawIndexedSignature, 1u, indNative->resource, desc.indirectOffset, nullptr, 0u);
     }
 
+    const u64 before = p.serial;
     r = p.Send(f, 0u);
-    if (r.IsOk())
+    if (r.IsOk()) {
         r = p.Wait(f.fence);
-    if (r.IsErr())
+    }
+    if (r.IsErr()) {
+        // Direct draws publish no ordinary submission ticket. Retiring
+        // the source buffers now could race the GPU.
+        if (p.serial != before && !IsLost()) {
+            MarkDeviceLost(ErrorCode::DeviceLost);
+        }
         return r;
+    }
 
     for (auto& obj : p.objects) {
         if (!obj.resource)

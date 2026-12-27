@@ -1,5 +1,7 @@
 # 调试可视化、性能剖析与崩溃诊断规范（Diagnostics & Profiling）
 
+> **[ADR-0033](adr/0033-engine-library.md) 后续开发**　[观察与追溯](architecture/target/devtools.md)定义目标契约。诊断样本按实例、应用帧、代码、内容和设备关联。旧 tick 只在游戏提供时附加。精度、开销、缺测与日志脱敏继续按下文验收。
+
 > [方案评审稿](./design-review.md) · **所属总纲**：[architecture.md](./architecture.md) · **底层 RHI 统计**：[rhi.md](./rhi.md) · **AI 诊断协同**：[ai-probe.md](./ai-probe.md)<br>
 > **范围**　按 [ADR-0020](adr/0020-core-scope.md) 和 [ADR-0024](adr/0024-four-platform-delivery.md)，覆盖 Windows、Android、iOS 与 Web（桌面与移动浏览器同一 Web 制品分测）四平台正式交付与开发验证。基础 API 只依赖 Foundation，PAL 提供单调时钟，宿主负责采样与持久化，Renderer/UI 适配器负责可视化。领域 23 的实施顺序见 §6。
 

@@ -1,5 +1,7 @@
 # 核心研发验收矩阵
 
+**适用范围**　本表用于原 CORE 交付。新架构按 [ADR-0033](../adr/0033-engine-library.md) 和 [SPEC-010](../../specs/010-library/spec.md) 执行，复用旧反例时按[迁移对照](../../specs/010-library/research.md)明确保留的工程保证。
+
 [任务、依赖与写入登记](../../specs/core-work.md) · [完成标准](DEFINITION_OF_DONE.md) · [验证命令](TESTING.md) · [证据模板](../templates/EVIDENCE.md) · [恢复契约](../rfc/0019-runtime-transactions.md)
 
 **适用范围**　核心研发的工程验收。首批依据 `ad91a17`。只有 CORE-01 的 Python 生成差分在本轮实际运行。其余以源码核查和拟验收场景为起点，不能按缺陷数或已通过数统计。下列路径是现有测试的扩展入口，并不表示现成断言已覆盖场景。台账独占维护负责人、依赖与状态，本页按同号给出验收输入和判据。

@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk.WebAssembly">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RuntimeIdentifier>browser-wasm</RuntimeIdentifier>
+    <OutputType>Exe</OutputType>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <WasmBuildNative>true</WasmBuildNative>
+    <EmccExtraLDFlags>-std=c++20 -I../../../engine/library/public -I../../../tests/library/embed/contract</EmccExtraLDFlags>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../shared/Transport.cs" />
+    <NativeFileReference Include="../shared/nova_transport.cpp" />
+    <NativeFileReference Include="../../../engine/library/src/runtime.cpp" />
+    <NativeFileReference Include="../../../tests/library/embed/contract/v04.cpp" />
+  </ItemGroup>
+</Project>

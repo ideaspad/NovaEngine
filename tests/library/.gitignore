@@ -1,0 +1,7 @@
+# The SPEC-010 build suite is source, even though build/ is ignored at the root.
+!/build/
+/build/*
+!/build/*.py
+!/build/*.cpp
+!/build/*.hpp
+!/build/CMakeLists.txt

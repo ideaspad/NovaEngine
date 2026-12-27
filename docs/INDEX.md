@@ -1,6 +1,14 @@
 # NovaEngine 文档地图
 
-**核心引擎研发 · 2026-12-24**　[核心研发派工台账](../specs/core-work.md) · [逐项验收](engineering/CORE_ACCEPTANCE.md)。领取 CORE-01 至 CORE-50、查看依赖和回传证据。旧交接与各领域历史等级保留。
+**下一代架构和研发交接**　[负责人决定](adr/0033-engine-library.md) · [复核反例与备选](rfc/0020-engine-library.md) · [总纲、架构图和十篇详细设计](architecture.md) · [迁移对照](../specs/010-library/research.md)
+
+| 要做的事 | 首先阅读 | 验证出口 |
+| --- | --- | --- |
+| 认领开发任务 | [实施顺序与首项](../specs/010-library/plan.md)及[工作包](../specs/010-library/tasks.md) | [LIB 子项](../specs/010-library/work.md)与[范围](../specs/coverage.md) |
+| 第一次实际接手 | [外部消费者与最小复验](../specs/010-library/contracts/first-consumer.md) | [领任务、受阻和独立交证](../specs/010-library/contracts/dispatch.md) |
+| 定接口或接消费者 | [最低公共契约](../specs/010-library/contracts/README.md)及[数据与身份](../specs/010-library/data-model.md) | [需求与测试](../specs/010-library/spec.md)及[实验矩阵](roadmap.md) |
+
+**核心引擎研发 · 2026-12-24**　[核心研发派工台账](../specs/core-work.md) · [逐项验收](engineering/CORE_ACCEPTANCE.md)。回查 CORE-01 至 CORE-50 的依赖和证据。旧交接与各领域历史等级保留。
 
 **未发布期**　按 [ADR-0030](adr/0030-pre-release-iteration.md) 直接修改契约并整套重建，取消前版兼容要求。[特效主规格](vfx.md) · [粒子实施拆解](../specs/vfx-plan.md) · [专项验收](engineering/VFX_ACCEPTANCE.md)。
 
@@ -8,25 +16,27 @@
 
 **R32 · 2026-12-18**　[历史交接](../reports/r32-status.md) · [任务台账](../specs/r32-work.md) · [25 领域 L4 复核](../reports/r32-domains.md)。基线 `7a737b2` 加 R32 改动。工程回归 46/46，性能 14/14，G16 桌面双档各 11 项通过。N04 已核四份同源包输入，待 Mac 同版验收及独立复核。25 个领域保持 L3，发布仍为 BLOCKED。
 
-## 研发与交付入口
+## 既有专项与证据入口
+
+下列资料用于迁移和复测。新任务按上方 LIB 工作包分配。旧任务仍持有的写入范围必须核对，本轮不扩展表现系统。
 
 **N03 iOS Metal**　[部署基线](adr/0031-ios-metal-baseline.md) · [能力与增强方案](rfc/0018-metal-capabilities.md) · [开发分包与命令](../specs/metal-plan.md) · [A0–A8 验收](engineering/RENDERING_ACCEPTANCE.md#ios-metal-兼容性)
 
-**二维游戏表现**　[选型边界](adr/0029-presentation.md)确定 RmlUi、官方 Spine、自研特效与对照方向。[技术方案](rfc/0016-presentation.md)串联 01–12、RenderTexture、动态绘图和两项接入。按[实施计划](../specs/presentation-plan.md)查阶段，按[台账](../specs/presentation-work.md)领取 P00–P25，按[验收矩阵](engineering/PRESENTATION_ACCEPTANCE.md)复测。
+**二维游戏表现**　[选型边界](adr/0029-presentation.md)确定 RmlUi、官方 Spine、自研特效与对照方向。[技术方案](rfc/0016-presentation.md)串联 01–12、RenderTexture、动态绘图和两项接入。按[实施计划](../specs/presentation-plan.md)查阶段，按[台账](../specs/presentation-work.md)回查 P00–P25，按[验收矩阵](engineering/PRESENTATION_ACCEPTANCE.md)复测。
 
 **二维渲染整改**　从[架构一致性](adr/0025-architecture-consistency.md)、[渲染架构](rfc/0013-rendering-architecture.md)与[原生后端](rfc/0014-native-graphics.md)了解取舍。查[R32 台账](../specs/r32-work.md)与[原派工记录](../specs/rendering-work.md)，按协作规程登记，按[分包表](../specs/rendering-plan.md)查范围，按[集成契约](architecture/RUNTIME_INTEGRATION.md)交接，按[验收矩阵](engineering/RENDERING_ACCEPTANCE.md)复核。
 
 历史 C 组从 [TASK-009-08 至 11 执行说明](../specs/009-industrial/plan.md)进入。各模块“实施决定”说明技术选择，C 组执行表规定交付结果，覆盖表规定写入范围。
 
-- [总体架构 §4–5](architecture.md)定义各模块的职责与依赖。技术取舍随各模块规格维护，跨模块问题查[方案评审](design-review.md)。按[实施顺序](../specs/implementation.md)查优先级，按[原任务表](../specs/009-industrial/work.md)查交付物。
+- [总体架构 §4–5](architecture.md)定义各模块的职责与依赖。技术取舍随各模块规格维护，跨模块问题查[方案评审](design-review.md)。按[原实施顺序](../specs/implementation.md)查历史优先级，按[原任务表](../specs/009-industrial/work.md)查交付物。
 
 - **[25 领域交付总表](engineering/PRODUCTION_READINESS.md)** 统一列出每个领域的实现、验收、证据和下一步。查[工作包](TASKS.md)定位负责人和写入范围，查[完成标准](engineering/DEFINITION_OF_DONE.md)确定一次交接应提供的证据。
-- 从 [Runtime2D 规格](runtime-2d.md)查[正式调用链](architecture/RUNTIME_INTEGRATION.md)、[游戏职责](architecture/GAME_BOUNDARY.md)和[失败恢复](architecture/FAILURE_RECOVERY.md)。
+- 从 [Runtime2D 规格](runtime-2d.md)查[原正式调用链](architecture/RUNTIME_INTEGRATION.md)、[游戏职责](architecture/GAME_BOUNDARY.md)和[失败恢复](architecture/FAILURE_RECOVERY.md)。
 - 验收前核对[性能预算](engineering/PERFORMANCE_BUDGET.md)、[兼容与迁移](engineering/COMPATIBILITY.md)、[本地隔离构建与终审回读](operations/DEPLOYMENT.md)和[独立作者及设备验证](engineering/PRODUCTION_VALIDATION.md)。
 
 [项目入口与子系统目录](../README.md) · [Agent 入口](../AGENTS.md) · [历史交接](HANDOFF.md) · [任务索引](TASKS.md) · [变更记录](../CHANGELOG.md)
 
-[Claude Code 入口](../CLAUDE.md) 和 [Cursor 规则](../.cursor/rules/nova.mdc) 只指向公共指南。若工具从父仓库启动，显式提供 GameEngine/AGENTS.md 路径。
+[Claude Code 入口](../CLAUDE.md) 和 [Cursor 规则](../.cursor/rules/nova.mdc) 只指向公共指南。若工具从父仓库启动，显式提供本项目根的 AGENTS.md 路径。
 
 ## 按问题取用上下文
 
@@ -34,12 +44,12 @@
 | --- | --- | --- |
 | 为什么做、给谁用、需要哪些能力 | [PRD](product/PRD.md) · [项目原则](CONSTITUTION.md) | 产品负责人确认目标，集成负责人同步范围变化 |
 | 怎样判定、分母是什么 | [实验矩阵与预算](roadmap.md) §2–4 · [非功能需求](architecture/NFR.md) | 验证负责人在实验前登记条件，改口径另开基线 |
-| 哪些技术仍有争议 | [选型评审 D1、D2、D5](design-review.md) · [RFC](rfc/README.md) · [ADR](adr/README.md)（现行平台与原生图形：[ADR-0024](adr/0024-four-platform-delivery.md)、[ADR-0026](adr/0026-native-graphics.md) Windows DX12 / Android GLES3+Vulkan / iOS Metal） | 提案人记录备选，决策负责人记录结论与替代关系 |
+| 哪些技术仍有争议 | [LIB 需要实测的选择](../specs/010-library/research.md#需要实测后再决定) · [选型评审 D1、D2、D5](design-review.md) · [RFC](rfc/README.md) · [ADR](adr/README.md)（现行平台与原生图形：[ADR-0024](adr/0024-four-platform-delivery.md)、[ADR-0026](adr/0026-native-graphics.md) Windows DX12 / Android GLES3+Vulkan / iOS Metal） | 提案人记录备选，决策负责人记录结论与替代关系 |
 | 系统依赖和职责 | [总纲及运行图](architecture.md) · [25 保留领域 / 10 排除系统与四方边界](architecture/EXTENSIONS.md) · [边界图](architecture/diagrams/boundaries.md) · [领域](architecture/DOMAIN.md) · [术语](GLOSSARY.md) | 架构负责人维护跨模块边界，模块负责人维护各自规格 |
 | 基础库迁什么、第三方如何接入 | [Godot Core 迁移](foundation.md) · [内存](memory.md) · [任务调度](job-system.md) · [第三方边界](third-party.md) | 自有基础类型和依赖桥分开核对，实验范围见[迁移记录](../probes/foundation/evidence.md) |
 | 数据、兼容与调用 | [数据模型](architecture/DATA_MODEL.md) · [API](architecture/API.md) | 接口提供方和消费者共同审查，具体字段以链接的模块章节为准 |
-| 各模块何时做、依赖什么 | [实施安排与 D4](../specs/implementation.md) · [分阶段计划](../specs/README.md) | 跨阶段安排集中维护，各阶段 plan.md 细化执行与依赖 |
-| 当前进度与缺口 | [25 领域交付总表](engineering/PRODUCTION_READINESS.md) · [任务登记](TASKS.md) | 各领域只维护一行结论，具体负责人、状态和证据来源保留在原任务行 |
+| 各模块何时做、依赖什么 | [LIB 依赖](../specs/010-library/plan.md#按依赖推进) · [原实施安排与 D4](../specs/implementation.md) · [分阶段计划](../specs/README.md) | 跨阶段安排集中维护，各阶段 plan.md 细化执行与依赖 |
+| 当前进度与缺口 | [LIB 任务状态](../specs/010-library/work.md) · [既有 25 领域交付总表](engineering/PRODUCTION_READINESS.md) · [任务登记](TASKS.md) | 各领域只维护一行结论，具体负责人、状态和证据来源保留在原任务行 |
 | 怎样并行开发 | [分工与冲突处理](engineering/COLLABORATION.md) · [工程约定](engineering/CONVENTIONS.md) · [交接模板](templates/HANDOFF.md) | 集成负责人分配写入权，任务负责人交还证据 |
 | 怎样编写和评审 C++ | [C++ 编码规范](engineering/CPP_STYLE.md) | 模块负责人按改动核对命名、所有权、错误、跨端边界及回归用例 |
 | 质量、安全和债务 | [Testing & CI 工业级体系](engineering/TESTING.md) · [本地验证指南](../ci/README.md) · [ADR-0023](adr/0023-drop-remote-ci-repro.md) · [证据模板](templates/EVIDENCE.md) · [安全](engineering/SECURITY.md) · [技术债](engineering/TECH_DEBT.md) · [完成标准](engineering/DEFINITION_OF_DONE.md) | 测试与独立复核人检查，未决风险保留关闭条件 |

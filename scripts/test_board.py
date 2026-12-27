@@ -84,6 +84,25 @@ class BoardTests(unittest.TestCase):
         return dict(id=did, name="Domain", level=level,
                     integration=integration, release=release)
 
+    def test_library_view_separates_historical_ratings_and_write_access(self):
+        unit = self._unit("LBBASE-01", phase="LIB", gate="可准备", owner="-")
+
+        def registry(root, *, board):
+            board.update(units=[unit], readiness=[self._domain("22")])
+            return [], "validated"
+
+        self.check.side_effect = registry
+        self.assertEqual(self.invoke("--phase", "LIB"), 0)
+        report = self.out.getvalue()
+        self.assertIn("LIB 研发交付 0/1", report)
+        self.assertIn("LBBASE-01 可准备", report)
+        self.assertLess(report.index("原实施基线"), report.index("正式接入"))
+        html = board.render({"units": [unit], "packages": {}, "phase": "LIB"})
+        for output in (html, report):
+            self.assertIn("另查预约和工作区", output)
+            self.assertIn("specs/010-library/plan.md", output)
+        self.run.assert_not_called()
+
     def test_corrupt_or_truncated_task_files_fail_closed_without_traceback(self):
         for exc in (UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid byte"),
                     OSError("truncated file"), ValueError("corrupt markdown")):

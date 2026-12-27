@@ -1,0 +1,74 @@
+@PACKAGE_INIT@
+
+# Refuse a second target with the same name before replacing any consumer values.
+if(TARGET Nova::Language)
+    get_target_property(_lang_origin Nova::Language NOVA_LANGUAGE_PACKAGE)
+    if(NOT _lang_origin STREQUAL "${CMAKE_CURRENT_LIST_FILE}|@build_id@")
+        set(NovaLanguage_FOUND FALSE)
+        set(NovaLanguage_NOT_FOUND_MESSAGE "Nova::Language already belongs to another installation")
+        return()
+    endif()
+endif()
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "@CMAKE_SYSTEM_NAME@" OR
+   (CMAKE_CXX_COMPILER_ARCHITECTURE_ID AND NOT "@CMAKE_CXX_COMPILER_ARCHITECTURE_ID@" STREQUAL "" AND
+    NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "@CMAKE_CXX_COMPILER_ARCHITECTURE_ID@") OR
+   (CMAKE_ANDROID_ARCH_ABI AND NOT CMAKE_ANDROID_ARCH_ABI STREQUAL "@CMAKE_ANDROID_ARCH_ABI@") OR
+   NOT CMAKE_SIZEOF_VOID_P EQUAL @CMAKE_SIZEOF_VOID_P@)
+    set(NovaLanguage_FOUND FALSE)
+    set(NovaLanguage_NOT_FOUND_MESSAGE "NovaLanguage does not match the requested target")
+    return()
+endif()
+
+set(_lang_prefix "${PACKAGE_PREFIX_DIR}")
+include(CMakeFindDependencyMacro)
+find_dependency(NovaRuntime 1.0.0 EXACT CONFIG)
+find_dependency(NovaHalo CONFIG)
+get_target_property(_lang_runtime Nova::Runtime IMPORTED_LOCATION_@runtime_config@)
+if(NOT EXISTS "${_lang_runtime}" OR NOT NovaHalo_DIGEST STREQUAL "@NovaHalo_DIGEST@" OR
+   NOT NovaHalo_ARCHIVE_DIGEST STREQUAL "@NovaHalo_ARCHIVE_DIGEST@")
+    set(NovaLanguage_FOUND FALSE)
+    set(NovaLanguage_NOT_FOUND_MESSAGE "NovaLanguage dependency mismatch")
+    return()
+endif()
+
+# Inspect the target actually used by the linker, including a pre-existing
+# imported target. A subsequent find_package can change the prefix variables
+# without replacing that target. Compare contents so relocation stays valid.
+get_target_property(_lang_rt_inc Nova::Runtime INTERFACE_INCLUDE_DIRECTORIES)
+get_target_property(_lang_halo_inc Nova::Halo INTERFACE_INCLUDE_DIRECTORIES)
+string(REGEX REPLACE "^[$]<BUILD_INTERFACE:([^>]+)>$" "\\1" _lang_rt_inc "${_lang_rt_inc}")
+if(NOT IS_DIRECTORY "${_lang_rt_inc}" OR NOT IS_DIRECTORY "${_lang_halo_inc}")
+    set(NovaLanguage_FOUND FALSE)
+    set(NovaLanguage_NOT_FOUND_MESSAGE "NovaLanguage dependency include directories mismatch")
+    return()
+endif()
+set(_lang_files
+    "${_lang_prefix}/include/nova/language.h" "${_lang_prefix}/include/nova/language_host.hpp"
+    "${_lang_prefix}/share/NovaLanguage/Nova.Language.g.cs" "${_lang_prefix}/share/NovaLanguage/Nova.Language.cs"
+    "${_lang_prefix}/share/NovaLanguage/manifest.json"
+    "${_lang_rt_inc}/nova/runtime.hpp" "${_lang_rt_inc}/nova/frame.hpp"
+    "${_lang_halo_inc}/nova/halo.hpp" "${_lang_halo_inc}/nova/metadata.hpp"
+    "${_lang_runtime}" "${_lang_prefix}/lib/@archive@")
+file(READ "${CMAKE_CURRENT_LIST_DIR}/archive.sha256" _lang_archive_hash)
+set(_lang_hashes "@hashes@" "@dependency_hashes@" "@runtime_digest@" "${_lang_archive_hash}")
+foreach(_lang_path _lang_hash IN ZIP_LISTS _lang_files _lang_hashes)
+    if(EXISTS "${_lang_path}")
+        file(SHA256 "${_lang_path}" _lang_actual)
+    else()
+        set(_lang_actual "missing")
+    endif()
+    if(NOT _lang_actual STREQUAL _lang_hash)
+        set(NovaLanguage_FOUND FALSE)
+        set(NovaLanguage_NOT_FOUND_MESSAGE "NovaLanguage file mismatch: ${_lang_path}")
+        return()
+    endif()
+endforeach()
+
+set(NovaLanguage_INCLUDE_DIR "${_lang_prefix}/include")
+set(NovaLanguage_CSHARP_SOURCES
+    "${_lang_prefix}/share/NovaLanguage/Nova.Language.g.cs" "${_lang_prefix}/share/NovaLanguage/Nova.Language.cs")
+set(NovaLanguage_MANIFEST "${_lang_prefix}/share/NovaLanguage/manifest.json")
+set(NovaLanguage_BUILD_ID "@build_id@")
+include("${CMAKE_CURRENT_LIST_DIR}/NovaLanguageTargets.cmake")
+set_property(TARGET Nova::Language PROPERTY NOVA_LANGUAGE_PACKAGE "${CMAKE_CURRENT_LIST_FILE}|@build_id@")
+check_required_components(NovaLanguage)

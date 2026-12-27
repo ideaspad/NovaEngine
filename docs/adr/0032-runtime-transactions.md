@@ -1,5 +1,7 @@
 # ADR-0032 运行时的提交、恢复与表现目标
 
+> [ADR-0033](0033-engine-library.md) 对下列范围作出更新。保留技术资源的提交边界作为参考，固定步业务迁移不再是核心要求。下文保留原评审记录。
+
 状态：Proposed
 
 2026-12-20，high20-lead。关联 [RFC-0019](../rfc/0019-runtime-transactions.md)、[ADR-0012](0012-stl-boundary.md) 和 [ADR-0030](0030-pre-release-iteration.md)。

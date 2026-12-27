@@ -1,5 +1,7 @@
 # 全平台抽象层与宿主壳规范（Platform Abstraction Layer & Shells）
 
+**LIB 宿主接入**　按[应用帧](architecture/target/runtime.md)处理启动、输入、挂起、停止和恢复。帧机会不指定业务步数。C++ 与 C#、模板与实际运行、开发壳与正式导出按[平台矩阵](architecture/target/platforms.md)分开取证。
+
 > [方案评审稿](./design-review.md) · **所属总纲**：[architecture.md](./architecture.md)<br>
 > **职责边界**　向二维运行时提供窗口表面、宿主帧循环、输入、异步虚拟文件系统和字形光栅化五项接口。公共头不得引入平台 SDK，扩展能力由壳按需注册。按 [ADR-0020](adr/0020-core-scope.md) 与 [ADR-0024](adr/0024-four-platform-delivery.md)（取代 [ADR-0021](adr/0021-drop-native-windows.md)），**Windows、Android、iOS、Web（WASM + WebGL2）均为正式游戏交付与开发验证目标**，小游戏平台与鸿蒙当前不纳入支持范围。各端实现、实测版本与待验项见 [R32 交接](../reports/r32-status.md)。
 

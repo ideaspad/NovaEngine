@@ -6,7 +6,8 @@ from pathlib import PurePosixPath
 
 MILESTONES = tuple(f"M{i}" for i in range(6))
 INDUSTRIAL = tuple("I" + letter for letter in "ABCDEG")
-PHASES = MILESTONES + INDUSTRIAL
+LIBRARY = ("LIB",)
+PHASES = MILESTONES + INDUSTRIAL + LIBRARY
 RESERVED = {"Active", "Blocked", "Review"}
 STATES = RESERVED | {"Planned", "Ready", "Done"}
 SECTIONS = re.compile(r"^##+ (\d+(?:\.\d+)*)[. ]", re.M)
@@ -161,6 +162,80 @@ def _find_canonical_cycles(deps):
     return cycles
 
 
+def _parallel_scopes(docs, name, rows, groups, check_scopes, errors):
+    """Allow a work table to narrow sibling paths without renaming existing units."""
+    if not re.search(r"^\|\s*分端子范围\s*\|", _prose_text(docs.get(name, "")), re.M):
+        return {}
+    paths_by_unit = {}
+    siblings = defaultdict(list)
+    for loc, (paths, key) in rows(docs, name, "分端子范围", 2, errors):
+        group = groups.get(key.partition("-")[0])
+        if key in paths_by_unit or not group or not split(paths):
+            errors.append(f"{loc}: invalid or duplicate parallel unit {key}")
+            continue
+        for path in split(paths):
+            if not any(contains(root, path) for root in split(group["paths"])):
+                errors.append(f"{loc}: outside {key} group scope: {path}")
+        paths_by_unit[key] = paths
+        siblings[group["parent"]].append((key, "Active", paths, loc))
+    # Disjoint groups from one package may run simultaneously. Different packages
+    # still use their complete candidate scopes for the duration of a reservation.
+    for entries in siblings.values():
+        check_scopes(entries, errors)
+    return paths_by_unit
+
+
+def _check_library_evidence(docs, rows, packages, units, errors):
+    """A historical report alone cannot release a library dependency."""
+    tables = {}
+    for key, item in (*packages.items(), *units.items()):
+        parent = item.get("parent", key)
+        if not parent.startswith("TASK-010-") or item["status"] != "Done":
+            continue
+        report = f"evidence/{parent}.md"
+        links = re.findall(r"\[[^]]+\]\(([^)#]+)(?:#[^)]*)?\)", item["proof"])
+        if report not in links:
+            errors.append(f"{item['source']}: {key} needs a current LIB report {report}")
+            continue
+        if report not in tables:
+            tables[report] = {}
+            for loc, row in rows(docs, "specs/010-library/" + report, "复核对象", 7, errors):
+                if row[0] in tables[report]:
+                    errors.append(f"{loc}: duplicate LIB review for {row[0]}")
+                tables[report][row[0]] = row
+        record = tables[report].get(key)
+        if (not record or record[1] != item.get("test") or record[-1] != "通过"
+                or any(value in {"-", "待补", "未测", "待复核"} for value in record[2:6])
+                or record[5] == item["owner"]):
+            errors.append(f"{item['source']}: missing or invalid independent LIB review for {key}")
+
+
+def _check_platform_handoffs(packages, units, deps, errors):
+    """Start each delivery against its own probe. Keep approval of the whole matrix separate."""
+    probes, delivery, audit = "TASK-010-07", "TASK-010-13", "TASK-010-14"
+    if delivery not in packages:
+        return
+    if set(deps[delivery]) != {"TASK-010-06", "TASK-010-10", "TASK-010-12"}:
+        errors.append(f"{delivery}: expected common prerequisites 06, 10 and 12 only")
+    # The device/language mapping cannot be inferred from the numeric suffix.
+    # In particular, a desktop probe cannot authorize the mobile browser row.
+    targets = {"LBSHIP-01": "LBPORT-01", "LBSHIP-02": "LBPORT-03", "LBSHIP-03": "LBPORT-05",
+               "LBSHIP-04": "LBPORT-04", "LBSHIP-05": "LBPORT-02"}
+    for key, probe in targets.items():
+        expected = set(deps[delivery]) | {probe}
+        if key == "LBSHIP-05":
+            expected.add("LBSHIP-03")
+        if (units.get(key, {}).get("parent") != delivery or units.get(probe, {}).get("parent") != probes
+                or set(deps.get(key, ())) != expected):
+            errors.append(f"{key}: requires its platform probe {probe}")
+    if "LBSHIP-03" not in deps.get("LBSHIP-05", ()):
+        errors.append("LBSHIP-05: requires the same Web delivery as LBSHIP-03")
+    if packages[delivery]["status"] == "Done" and packages.get(probes, {}).get("status") != "Done":
+        errors.append(f"{delivery}: cannot close before independent package review of {probes}")
+    if audit in packages and not {probes, delivery}.issubset(deps[audit]):
+        errors.append(f"{audit}: requires both {probes} and {delivery}")
+
+
 def build(docs, rows, check_scopes, errors):
     packages, scenarios, units, groups = {}, {}, {}, {}
     children, deps = defaultdict(list), {}
@@ -240,6 +315,7 @@ def build(docs, rows, check_scopes, errors):
 
     for prefix in folders:
         name = prefix+"work.md"
+        parallel = _parallel_scopes(docs, name, rows, groups, check_scopes, errors)
         for loc, fields in rows(docs, name, "子项", 10, errors):
             key, title, before, normal, fault, size, resource, status, owner, proof = fields
             code = key.split("-")[0]
@@ -247,11 +323,18 @@ def build(docs, rows, check_scopes, errors):
             if not g or key in units or not re.fullmatch("[A-Z][A-Z0-9]*-(?:0[1-9]|[1-9][0-9])", key):
                 errors.append(f"{loc}: unknown or duplicate unit {key}")
                 continue
-            expected = ("specs/009-industrial/work.md" if g["phase"] in INDUSTRIAL
-                        else "-" + g["phase"].lower() + "/work.md")
-            if not name.endswith(expected) or (g["phase"] in INDUSTRIAL and not g["parent"].startswith("TASK-009-")):
+            if key in parallel:
+                g = dict(g, paths=parallel.pop(key))
+            phase, parent = g["phase"], g["parent"]
+            if phase in LIBRARY or parent.startswith("TASK-010-") or prefix == "specs/010-library/":
+                valid = (phase in LIBRARY and parent.startswith("TASK-010-")
+                         and prefix == "specs/010-library/")
+            elif phase in INDUSTRIAL:
+                valid = name == "specs/009-industrial/work.md" and parent.startswith("TASK-009-")
+            else:
+                valid = name.endswith("-" + phase.lower() + "/work.md")
+            if not valid:
                 errors.append(f"{loc}: wrong execution phase {key}")
-            parent = g["parent"]
             p = packages[parent]
             children[parent].append(key)
             counts[code] += 1
@@ -270,6 +353,8 @@ def build(docs, rows, check_scopes, errors):
             if status in {"Review", "Blocked", "Done"} and not re.search(r"\[[^]]+\]\([^)]+\)", proof):
                 errors.append(f"{loc}: missing evidence {key}")
             if status in RESERVED and not inherited:
+                if phase in LIBRARY and status == "Active" and p["status"] in {"Blocked", "Review"}:
+                    errors.append(f"{loc}: active LIB unit {key} under paused parent {parent}")
                 if p["status"] not in RESERVED:
                     errors.append(f"{loc}: parent not reserved {parent}")
                 scopes.append((key, status, g["paths"], loc))
@@ -284,7 +369,11 @@ def build(docs, rows, check_scopes, errors):
                               resource=resource, status=status, owner=owner, proof=proof,
                               source=loc, deps=deps[key], role=p["role"], fr=p["fr"],
                               test=p.get("test", "-"), experiment=p.get("experiment", "-"))
+        for key in sorted(parallel):
+            errors.append(f"{name}: parallel scope without execution unit {key}")
     check_scopes(scopes, errors)
+    _check_platform_handoffs(packages, units, deps, errors)
+    _check_library_evidence(docs, rows, packages, units, errors)
     for parent in sorted(packages):
         if not children[parent]:
             errors.append(f"{parent}: missing execution units")

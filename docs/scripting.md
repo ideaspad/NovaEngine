@@ -1,4 +1,6 @@
-# 多语言脚本架构、反射与 `daScript` 集成规范（Scripting & Reflection）
+# 脚本与反射的旧实现和迁移入口（Scripting & Reflection）
+
+> **[ADR-0033](adr/0033-engine-library.md) 后续开发**　[语言接入](architecture/target/language.md)定义目标契约。下文 daScript、Nano、脚本状态块、热更迁移及旧 ABI 用于回归。首接 C# 与 CoreCLR，逻辑更新由语言运行时和游戏决定。公开面以[类型与 SDK](architecture/target/metadata.md)为准。
 
 > [方案评审稿](./design-review.md) · **所属总纲**：[architecture.md](./architecture.md) · **实体底座**：[scene.md](./scene.md)<br>
 > **职责边界**：建立引擎无关的反射中心与 Godot 式多语言插件架构，并将 `GaijinEntertainment/daScript` (`daslang`) 深度集成为高性能主脚本运行时候选。

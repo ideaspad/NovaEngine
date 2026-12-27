@@ -1,5 +1,7 @@
 # 离线二维核心范围与扩展边界（25 保留领域 / 10 排除系统）
 
+[ADR-0033](../adr/0033-engine-library.md) 沿用原领域编号，调整 19–22 的职责。表内路径是迁移定位，具体实现和完成度按 [LIB 计划](../../specs/010-library/plan.md)单独验收。
+
 [ADR-0029](../adr/0029-presentation.md) 保留 25 个领域。官方 [Spine](presentation/spine.md) 是可选扩展，挂点由运行壳装配。[属性补间](presentation/tween.md)与[自研特效](presentation/vfx.md)只改变表现，均不恢复领域 17。[RmlUi](presentation/rmlui.md) 继续归领域 15、16。跨层写者见[实施台账](../../specs/presentation-work.md)。
 
 25 个领域的编号与[成熟度表](../engineering/PRODUCTION_READINESS.md)对应。下文列出职责范围，实际正式路径及缺口以[消费者表](RUNTIME_INTEGRATION.md)和[验收证据](../engineering/AUDIT_20261216.md)为准。领域 22 的装配和生命周期见 [Runtime2D](../runtime-2d.md)。
@@ -14,43 +16,43 @@
 
 按 [ADR-0024](../adr/0024-four-platform-delivery.md)（取代 [ADR-0021](../adr/0021-drop-native-windows.md)），**Windows、Android、iOS、Web（WASM + WebGL2）均为正式游戏交付与开发验证目标**：
 
-- **Web（WASM + WebGL2）**：桌面与移动浏览器使用同一制品，真机分别验证触控、软键盘、屏幕旋转、安全区、前后台切换、上下文恢复与帧间隔；Emscripten WASM `30/30` CTest + WASM ASan/UBSan/LSan 承担 Web 端核心单测与消毒回归。
-- **Windows（Native）**：正式桌面游戏交付与开发验证目标（同时承担宿主机离线工具链运行）。因历史 [ADR-0021](../adr/0021-drop-native-windows.md) Wave 1–5 已删除原 `shells/windows_vulkan/`、`engine/ui/win32_glyph.cpp`、Win32 Surface、`templates/windows/` 与 MinGW CTest/ASan 路径，后续按 [ADR-0024](../adr/0024-four-platform-delivery.md)、[ADR-0026](../adr/0026-native-graphics.md) 与 [RFC-0014](../rfc/0014-native-graphics.md) 落地 Direct3D 12（DX12）图形后端（`engine/rendering/rhi/backends/d3d12/`）、`shells/windows_dx12/`、系统字形桥、原生测试门禁与正式导出。
-- **Android（Native）**：正式移动游戏交付与开发验证目标（[platform.md](../platform.md)，`shells/android/`、GLES3 / Android Vulkan、物理真机验证）。在现有原生壳基础上，需补齐正式 APK/AAB 可编译导出、字体、签名与真机长稳验收，不替代移动浏览器 WebGL2 验收。
-- **iOS（Native）**：正式移动游戏交付与开发验证目标。当前仓库仅具 `tools/project_builder` 模板骨架，后续需新建 `shells/ios/`、冻结 Metal/MoltenVK 图形后端与 CoreText 字形桥，并补齐 macOS/Xcode 交叉构建、真机验证与正式 IPA 导出。
+- **Web**　同一 WASM 与 WebGL2 制品在桌面和移动真浏览器分别验证。单元测试与消毒器结果只覆盖对应构建。
+- **Windows**　[原生图形](../adr/0026-native-graphics.md)采用 Win32 与 D3D12，验正式导出、系统输入、呈现和恢复。Windows 同时承担离线工具链。
+- **Android**　[原生图形](../adr/0028-android-vulkan11.md)分开验证 GLES3 与 Vulkan 1.1 及以上，提交目标 APK 或 AAB、签名和物理真机证据。
+- **iOS**　以 [ADR-0031](../adr/0031-ios-metal-baseline.md) 为准，使用原生 Metal。按[平台矩阵](target/platforms.md)分列构建、部署、签名、真机与恢复。
 - **纯核心仓库与不纳入当前范围的平台**：按 [ADR-0022](../adr/0022-showcase-regression.md) 保持纯核心引擎仓库定位，不在仓内维护内置 `examples/` 与 Showcase 专项；按 [ADR-0020](../adr/0020-core-scope.md) 微信/抖音小游戏平台保持退出状态；鸿蒙（HarmonyOS NEXT / `ohos`）不纳入当前支持范围（见已撤销的 [ADR-0027](../adr/0027-five-platform-delivery.md)）。将来如接入其他平台，须复用核心并通过 PAL、运行壳与 Packaging 独立适配验证。
 
 平台目标独立于领域编号。原领域 17 自研动画系统移出，保留空位，后续编号不变，18 号二维特效继续维护。
 
 ## 1. 现行 25 个保留模块与工程领域（In-Scope）
 
-按“核心与平台 / 图形与二维渲染 / 内容与本地化 / 界面系统 / 二维特效 / 脚本与集成运行时 / 工具链与工程质量”七个分组，现行离线二维引擎正式建设与维护以下 **25 个模块及工程领域**：
+按“核心与平台 / 图形与二维渲染 / 内容与本地化 / 界面系统 / 二维特效 / 公开类型与应用接入 / 工具链与工程质量”七个分组，现行离线二维引擎正式建设与维护以下 **25 个模块及工程领域**：
 
 | 编号 | 领域分组 | 保留模块 / 工程领域 | 代码与资产位置 | 权威文档与入口 | 核心职责摘要 |
 | ---: | --- | --- | --- | --- | --- |
 | 1 | 核心与平台 | **Foundation（基础库与容器）** | `engine/foundation/` | [foundation.md](../foundation.md) | 迁自 Godot Core 的零 STL 容器、字符串、数学、哈希、代际句柄与结果类型 |
 | 2 | 核心与平台 | **Memory Management（内存与分域计量）** | `engine/foundation/memory/`、`engine/foundation/accounting/` | [memory.md](../memory.md) | `AllocatorContext`、显式所有权、OOM 恢复与按域实时/峰值 `MemoryAccounting` |
 | 3 | 核心与平台 | **Job System（并行任务调度）** | `engine/kernel/jobs/` | [job-system.md](../job-system.md) | 分波任务图、`Batch::ParallelFor`、工作线程排空与单线程宿主的等价分片回退 |
-| 4 | 核心与平台 | **Kernel（微内核与主循环）** | `engine/kernel/core/` | [kernel.md](../kernel.md) | `ModuleGraph`、`EffectScope`、`ServiceRegistry`、生命周期装配与固定步调度 |
+| 4 | 核心与平台 | **Kernel** | `engine/kernel/core/` | [装配](target/modules.md) | 生命周期、依赖、作用域和技术同步，不决定业务推进次数 |
 | 5 | 核心与平台 | **PAL（平台抽象层）** | `engine/platform/` | [platform.md](../platform.md) | 窗口表面、帧驱动、原始输入、VFS、时钟与宿主字形注入（原生头隔离在适配层） |
-| 6 | 核心与平台 | **Scene & Multi-World（场景与多世界）** | `engine/scene/` | [scene.md](../scene.md) | 多世界隔离、`WorldKey`、组件池、层级变换、Prefab、确定性时间线与结构提交点 |
+| 6 | 核心与平台 | **Scene & Multi-World** | `engine/scene/` | [场景对象](target/scene.md) | 世界隔离、代次、层级、原生组件及 Prefab，支持直接批次与对象并存 |
 | 7 | 图形与二维渲染 | **RHI（图形硬件抽象与后端）** | `engine/rendering/rhi/` | [rhi.md](../rhi.md) | WebGPU 风格三层 RHI、Tier 0–3 能力档、`Null` / `Vulkan 1.1 及以上` / `WebGL2` / `GLES3` 后端 |
 | 8 | 图形与二维渲染 | **Shader Pipeline（着色器离线编译与管线）** | `engine/rendering/shader/`、`tools/shader_compiler/` | [rhi.md](../rhi.md) | 两段式离线编译（首选 Slang，GLSL 450 对照）、SPIR-V 校验、反射与运行时管线缓存 |
 | 9 | 图形与二维渲染 | **RenderCore & RenderGraph（渲染调度核心）** | `engine/rendering/core/` | [renderer-2d.md](../renderer-2d.md) | `RenderWorld`、`Viewport`、`Canvas`、`RenderTarget`、有序 Pass 资源读写声明与屏障生成 |
 | 10 | 图形与二维渲染 | **Renderer2D / Graphics2D（二维渲染合批）** | `engine/rendering/renderer_2d/` | [renderer-2d.md](../renderer-2d.md) | 48 B 实例与 20 B 网格、保序合批、9-Slice、混合模式、Scissor 裁剪与外部 PNG 上传 |
 | 11 | 图形与二维渲染 | **Camera2D & Screen Adaptation（相机与适配）** | `engine/camera/2d/` | [camera.md](../camera.md) | 二维正交相机、多分辨率缩放策略、安全区与绘制/UI 共享坐标投影样本 |
-| 12 | 内容与本地化 | **Asset Pipeline & Baker（资产管线与烘焙）** | `engine/asset/`、`tools/asset_baker/` | [asset.md](../asset.md) | 离线资源烘焙、`AssetGUID`、内容包挂载、异步水合、首次持锁预算预留与侵入式 LRU 回收 |
+| 12 | 内容与本地化 | **Asset Pipeline & Baker** | `engine/asset/`、`tools/asset_baker/` | [源身份](target/assets.md) · [加载](target/delivery.md) | AssetGuid、ResourceKey、离线依赖图、分包、同代切换及安全退役 |
 | 13 | 内容与本地化 | **Localization & i18n（多语言与本地化）** | `engine/localization/` | [localization.md](../localization.md) | 不可变语言快照、参数格式化、字体回退、CJK/BiDi 校验与 UI 原子切换 |
-| 14 | 内容与本地化 | **Input Action System（输入动作系统）** | `engine/input/` | [input.md](../input.md) | 输入上下文映射、动作/轴解析、UI 命中与固定步消费分离、确定性输入轨迹回放 |
+| 14 | 内容与本地化 | **Input Action System** | `engine/input/` | [动作](../input.md) · [帧内交付](target/runtime.md) | 输入映射、焦点代次、边沿交付和 UI 消费，游戏决定模拟分配 |
 | 15 | 界面系统 | **UI Core & RmlUi Bridge（界面核心桥）** | `engine/ui/` | [ui.md](../ui.md) | 纯 C++ `RmlUi 6.1`（无 FreeType）布局接入、字体桥、数据绑定与 `Graphics2D` 绘制桥 |
 | 16 | 界面系统 | **UI Window Stack & Interaction（窗口栈与交互）** | `engine/ui/window_stack/` | [ui.md](../ui.md) | 分层页面/弹窗栈、输入焦点路由、中文点击命中、SafeArea 适配与状态机切换 |
 | 18 | 二维特效 | **2D VFX System（二维粒子与特效）** | `engine/vfx/` | [vfx.md](../vfx.md) | SoA 粒子与拖尾模拟、视口无关输出、预算降级档位与零 STL 数据驱动发射器加载 |
-| 19 | 脚本与集成运行时 | **Reflection & ClassDB（反射与绑定生成）** | `engine/reflection/`、`tools/binding_generator/` | [scripting.md](../scripting.md) | `Variant`、`ClassDB`、稳定字段 Schema、批量调用桥与自动化绑定代码生成 |
-| 20 | 脚本与集成运行时 | **Scripting & Hot Reload（脚本宿主与热更）** | `engine/scripting/` | [scripting.md](../scripting.md) | 语言无关宿主抽象、候选拷贝事务性步进（异常零污染回滚）与状态保留热重载 |
-| 21 | 脚本与集成运行时 | **daScript Runtime & C ABI Extension（脚本实现与扩展 ABI）** | `engine/modules/dascript/`、`engine/extension/`、`engine/bridges/` | [scripting.md](../scripting.md) | 内置 `daScript`（解释器 / Standalone Nano AOT / `.nvprog`）私有桥及类 GDExtension 纯 C ABI |
-| 22 | 脚本与集成运行时 | **Runtime2D & Platform Shells（二维运行时与宿主壳）** | `engine/runtime_2d/`、`shells/` | [architecture.md](../architecture.md) | 离线二维一体化装配运行时（含零 STL 外部 PNG 解码）、Windows/Android/iOS/Web 四平台运行壳与无头验证壳 |
+| 19 | 公开类型与应用接入 | **公开类型与生成** | `engine/reflection/`、`tools/binding_generator/` | [公开元数据](target/metadata.md) | 类型、字段、约束、绑定与查询共用公开声明 |
+| 20 | 公开类型与应用接入 | **语言适配和更新基础** | `engine/scripting/` | [语言边界](target/language.md) | 生命周期、委托、取消与清理，项目决定逻辑更新方式 |
+| 21 | 公开类型与应用接入 | **C# SDK 与原生边界** | `engine/modules/`、`engine/extension/` | [SDK](target/metadata.md) · [模块](target/modules.md) | 首接 CoreCLR，原生可独立使用。其他语言按需扩展 |
+| 22 | 公开类型与应用接入 | **Runtime 与 Host** | `engine/runtime_2d/`、`shells/` | [应用帧](target/runtime.md) | Host 驱动，应用编排，运行库保证技术生命周期与帧边界 |
 | 23 | 工具链与工程质量 | **Diagnostics & Profiling（诊断与性能剖析）** | `engine/diagnostics/` | [diagnostics.md](../diagnostics.md) | 运行期指标采集、分域内存归因、CPU/GPU 剖析、DebugDraw 与脱敏结构化日志 |
-| 24 | 工具链与工程质量 | **AI Probe & Local QA CLI（本地探测与 QA 控制）** | `engine/ai_probe/`、`tools/qa_cli/` | [ai-probe.md](../ai-probe.md) | 本地 6 项确定性控制原语（编译检查、步进、查询、输入、真实 GPU 截帧、热更）与 `nova_qa` CLI |
+| 24 | 工具链与工程质量 | **开发会话与本地工具** | `engine/ai_probe/`、`tools/qa_cli/` | [开发会话](target/devtools.md) | 契约检索、实例控制、真实截帧和来源候选，发行物剔除控制端 |
 | 25 | 工具链与工程质量 | **Packaging & Project Builder（打包与工程导出）** | `engine/packaging/`、`tools/project_builder/`、`templates/` | [packaging.md](../packaging.md) | `FeatureProfile` 裁剪、Web 模板生成与 WASM 编译、Ed25519 签名与 `build-manifest.json` 制品清单 |
 | 26 | 工具链与工程质量 | **Testing & CI（测试与持续集成体系）** | `tests/`、`ci/`、`scripts/` | [TESTING.md](../engineering/TESTING.md) | 工业级 15 项自动验证与持续集成能力：单元/集成/跨端/内存/图形/性能/压测/长稳/故障注入/兼容/构建/门禁/性能回归/报告/真机验证 |
 
@@ -63,15 +65,15 @@
 | 维度 | Diagnostics（`engine/diagnostics/`） | AI Probe（`engine/ai_probe/`、`tools/qa_cli/`） | Testing & CI（`tests/`、`ci/`、`scripts/`） | Packaging（`engine/packaging/`、`tools/project_builder/`） |
 | --- | --- | --- | --- | --- |
 | **一句话职责** | **采集与分析运行数据** | **观测、查询与控制运行引擎** | **自动验证、判定结果、发现回归、保障质量** | **构建、烘焙、打包与导出制品** |
-| **核心能力** | Counter/Gauge/Histogram 指标、CPU/GPU Trace、分域内存归因、DebugDraw、脱敏结构化日志与崩溃上下文 | 6 原语：`CompileCheck`、`StepHeadless`、语义/DOM 查询、确定性输入注入、真实 GPU 截帧、`HotReload` | 编排 15 项测试与门禁（单元/集成/跨端/Sanitizer/图形/基准/压测/长稳/故障注入/兼容/干净构建/报告/真机），输出 Pass/Fail/Blocked 裁决 | 依赖解析、`FeatureProfile` 裁剪、资产与 Shader 汇合、Web 导出与编译、Ed25519 签名与 `build-manifest.json` 签发 |
+| **核心能力** | Counter/Gauge/Histogram 指标、CPU/GPU Trace、分域内存归因、DebugDraw、脱敏结构化日志与崩溃上下文 | 实例授权、应用帧单步、输入、检查、真实截帧与来源追溯 | 编排 15 项测试与门禁（单元/集成/跨端/Sanitizer/图形/基准/压测/长稳/故障注入/兼容/干净构建/报告/真机），输出 Pass/Fail/Blocked 裁决 | 依赖解析、`FeatureProfile` 裁剪、资产与 Shader 汇合、Web 导出与编译、Ed25519 签名与 `build-manifest.json` 签发 |
 | **链接与发行边界** | 基础 API 仅依赖 `Foundation`；Shipping 编译期宏剔除 DebugDraw 与重型 Trace，仅留低成本基础计数与脱敏日志 | 仅限 Debug/Development 壳与本地工具接入；**严禁编入 Shipping 发行产物** | 本地测试与回归基础设施，**永不链接进游戏运行时库** | 导出器保留在离线工具侧不入 Runtime；运行时仅按需链接最小包加载/校验接口 |
-| **主要产物** | 不可变诊断快照（`Unavailable` 与 `0` 显式区分）、结构化日志、火焰图/帧耗采样 | 编译诊断 JSON、场景/DOM 语义快照、关联 tick 与设备代次的真实 GPU 回读帧 | JUnit XML、`clean_build_report.json`、`budget_audit.json`、`inventory.json`、像素差异报告与各套件 `evidence.md` | Web 模板、WASM 与宿主脚本、内容 Bundle、链接图/SBOM、`build-manifest.json` |
+| **主要产物** | 不可变诊断快照（`Unavailable` 与 `0` 显式区分）、结构化日志、火焰图/帧耗采样 | 命令回执、场景与 UI 观察、关联应用帧和设备代次的真实 GPU 回读帧 | JUnit XML、`clean_build_report.json`、`budget_audit.json`、`inventory.json`、像素差异报告与各套件 `evidence.md` | Web 模板、WASM 与宿主脚本、内容 Bundle、链接图/SBOM、`build-manifest.json` |
 | **严禁越界事项** | 不驱动游戏步进，不做测试 Pass/Fail 裁决，不导出或打包制品 | 不是测试框架或 CI 门禁（不替代自动化回归判定），不替代 Diagnostics 底层剖析，不进入发行包 | 不编入正式游戏代码，不替游戏实现生产监控，不绕过 Packaging 私造非同源制品冒充交付 | 不替代 Testing & CI 做出质量或发布放行裁决（内置 `--smoke` 仅作产物基本存活检查），不把 AI Probe 带入发行物 |
 
 ```mermaid
 flowchart LR
     PKG["Packaging<br/>构建 / 烘焙 / 打包 / 签名清单"] -->|"带 BuildId 与 SHA-256 的同一制品"| TCI["Testing & CI<br/>自动验证 / 回归发现 / Pass-Fail 门禁"]
-    TCI -->|"调用 6 原语操控与查询（开发/测试档）"| PROBE["AI Probe<br/>观测 / 查询 / 确定性控制 / GPU 截帧"]
+    TCI -->|"通过实例会话操作与查询（开发/测试档）"| PROBE["AI Probe<br/>观测 / 查询 / 应用帧控制 / GPU 截帧"]
     TCI -->|"消费快照、分域内存与告警数据"| DIAG["Diagnostics<br/>指标采集 / 剖析 / 结构化日志"]
     PROBE -->|"语义快照 / DOM / 回读帧"| TCI
     DIAG -->|"不可变运行期诊断数据"| TCI
@@ -87,10 +89,10 @@ flowchart LR
 | 编号 | 排除系统 | 决策依据 | 未来可复用的接口和提交位置 | 不得改变的边界 |
 | ---: | --- | --- | --- | --- |
 | 1 | **音频（Audio）** | [ADR-0015](../adr/0015-offline-2d.md) | 按事件身份消费已发布事实，通过资产接口借用载荷，设备由宿主注入 | 设备回调不访问可变世界；重试和回放不重复触发外部效果 |
-| 2 | **二维物理（2D Physics）** | [ADR-0015](../adr/0015-offline-2d.md) | 消费 Scene 的固定步快照，按预先声明的顺序提交命令和事实 | 后端对象不进入实体或脚本 ABI；关闭模块后基础场景仍能独立步进 |
+| 2 | **二维物理（2D Physics）** | [ADR-0015](../adr/0015-offline-2d.md) | 消费应用提交的场景快照，按预先声明的顺序提交命令和事实 | 后端对象不进入实体或脚本 ABI；关闭模块后基础场景仍能独立步进 |
 | 3 | **Tilemap 地图（地图与流式内容）** | [ADR-0015](../adr/0015-offline-2d.md) | 从 Asset 取得带版本的内容批次，在 Scene 结构提交点切换 | 资源到达时刻和相机视距不能决定权威状态；撤销批次后旧回调失效 |
 | 4 | **编辑器（Visual Editor）** | [ADR-0015](../adr/0015-offline-2d.md) | 独立工具进程或工具壳消费反射、序列化、离线构建和受限观察接口 | 预览与运行会话各自拥有独立世界；发行物不带工具库、写入入口或开发协议 |
-| 5 | **二维导航（2D Navigation）** | [ADR-0015](../adr/0015-offline-2d.md) | 读取版本化二维空间快照，在固定步安全点回传寻路与避障命令 | 查询结果必须核对请求序号与快照版本；基础场景无需链接寻路或导航网格实现 |
+| 5 | **二维导航（2D Navigation）** | [ADR-0015](../adr/0015-offline-2d.md) | 读取版本化二维空间快照，在应用选定的安全点回传寻路与避障命令 | 查询结果必须核对请求序号与快照版本；基础场景无需链接寻路或导航网格实现 |
 | 6 | **网络（Networking & Multiplayer）** | [ADR-0015](../adr/0015-offline-2d.md) | 在输入和快照边界适配外部数据，按版本、权限和时序预检后入队 | 会话身份单独映射；外部标识不能直接解引用本地句柄；离线启动不依赖连接或时钟校准 |
 | 7 | **游戏 AI（Gameplay AI）** | [ADR-0015](../adr/0015-offline-2d.md) | 通过脚本接口或独立决策适配层读取只读世界快照，在固定步提交意图命令 | 严格区别于开发期本地 `AI Probe`；行为树/GOAP/效用 AI 运行库不侵入核心 Scene 与脚本 ABI |
 | 8 | **3D 相关系统（3D Rendering & Spatial）** | [ADR-0015](../adr/0015-offline-2d.md) | 新消费者独立依赖 RenderCore 的资源和绘制阶段声明，通过视口或已发布纹理交换结果 | 3D 变换、剔除、光照和排序留在扩展内；不得扩大二维 48 B 实例 / 20 B 顶点布局或提升基础设备要求 |
@@ -111,10 +113,10 @@ flowchart LR
 
 ## 5. 重新启用前的验收
 
-对同一核心版本保留三组证据。首次接入前记录受保护源码、直接依赖、链接图、包体、驻留和固定输入回放。启用后以独立消费者验证正常路径、坏版本、队列满、初始化中断、晚到回调和再次加载。移除后清理构建目录，重新生成离线二维与无头产物，核对以下条件。
+对同一核心版本保留三组证据。首次接入前记录受保护源码、直接依赖、链接图、包体、驻留和固定输入样本。启用后以独立消费者验证正常路径、坏版本、队列满、初始化中断、晚到回调和再次加载。移除后清理构建目录，重新生成离线二维与无头产物，核对以下条件。
 
 - 编译无需该扩展的头文件、生成器或 SDK，产物无相关库、导出符号、资源、注册项与后台工作。
-- 基础项目可从本地源重新构建，启动、固定步回放、重开与内容切换均通过。比较首次分歧、额外副作用和残留资源。
+- 基础项目可从本地源重新构建，启动、应用帧交付、重开与内容切换均通过。比较首次分歧、额外副作用和残留资源。
 - 记录与接入前的体积、耗时、驻留和布局差异。涉及新增共享接口或预算的变更须先说明版本迁移、受影响消费者及撤回条件，并按项目决策流程确认。
 
 以上是将来恢复范围时的检查项。当前只需保证离线二维核心与 25 个保留模块不依赖上述 10 个排除系统。

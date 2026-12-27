@@ -1,5 +1,7 @@
 # 11 表现时间与事件
 
+**应用范围**　以下固定步、确认页、补步与回放描述既有表现系统和对应夹具。LIB 按[运行时模型](../target/runtime.md)交付应用帧，游戏自行选择推进次数。重绘只消费[已提取的显示数据](../target/scene.md#一次推进多处绘制)。迁移时保留暂停、取消、额度与旧代隔离，不能为了补画重复调用游戏。
+
 [RFC-0016 §3](../../rfc/0016-presentation.md) · [ADR-0018 固定步原子性](../../adr/0018-failure-recovery.md) · [内核记账](../../kernel.md) · [场景事件 §4.1](../../scene.md) · [P05 台账](../../../specs/presentation-work.md) · [V11 验收](../../engineering/PRESENTATION_ACCEPTANCE.md)
 
 ## 1. 对标范围与真实入口

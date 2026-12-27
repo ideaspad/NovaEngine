@@ -1,6 +1,6 @@
 # 构建、交付与回退
 
-按 [ADR-0020](../adr/0020-core-scope.md)、[ADR-0024](../adr/0024-four-platform-delivery.md)（取代 [ADR-0021](../adr/0021-drop-native-windows.md)）与[范围与扩展边界](../architecture/EXTENSIONS.md)核对 25 个保留领域和 10 个排除系统。领域 17 自研动画、小游戏平台与鸿蒙不纳入当前范围，保留时钟和 VFX。**正式游戏交付与开发验证目标为 Windows、Android、iOS、Web（WASM + WebGL2，含桌面与移动浏览器）四平台**（当前已打通 Web 导出，Windows/Android/iOS 正式编译导出与运行壳缺口见 ADR-0024）。文档与脚本检查、[本地构建和回归](../../ci/README.md)、[Testing & CI 规范](../engineering/TESTING.md)分别留证。可构建、可运行、真机验收与发行批准逐项记录。以下核对表用于[打包与发布](../packaging.md)。
+按 [ADR-0020](../adr/0020-core-scope.md)、[ADR-0024](../adr/0024-four-platform-delivery.md)（取代 [ADR-0021](../adr/0021-drop-native-windows.md)）与[范围与扩展边界](../architecture/EXTENSIONS.md)核对 25 个保留领域和 10 个排除系统。领域 17 自研动画、小游戏平台与鸿蒙不纳入当前范围，保留时钟和 VFX。**正式游戏交付与开发验证目标为 Windows、Android、iOS、Web（WASM + WebGL2，含桌面与移动浏览器）四平台**。原实现与新目标分开验收，LIB 按[分端矩阵](../architecture/target/platforms.md)分别复核导出、编译、安装、执行与呈现。文档与脚本检查、[本地构建和回归](../../ci/README.md)、[Testing & CI 规范](../engineering/TESTING.md)分别留证。可构建、可运行、真机验收与发行批准逐项记录。以下核对表用于[打包与发布](../packaging.md)。
 
 ## 四方职责边界与发布质量闭环
 
@@ -11,7 +11,7 @@
 | **[Packaging](../packaging.md)** | 离线烘焙整合、按 `FeatureProfile` 裁剪、Web 模板生成与 WASM 编译、Ed25519 签名与 `build-manifest.json` 制品清单生成 | 导出工具代码不进游戏 Runtime；内置 `--smoke` 仅作产物基本存活检查，不替代 Testing & CI 质量裁决 |
 | **[Testing & CI](../engineering/TESTING.md)** | 对 Packaging 产出的同一制品执行 PR / Nightly / Release 三层自动验证与 15 项工业级能力门禁，做出 `Pass / Fail / Blocked / Uncertified` 判定并发现功能/性能回归 | 永不链接进游戏运行时；禁止跨 `revision` 拼接证据或将未测项记为通过 |
 | **[Diagnostics](../diagnostics.md)** | 在运行期采集 CPU/GPU 耗时、分域内存归因与脱敏结构化日志，向 Testing & CI 输出不可变诊断快照 | Shipping 档编译期宏剔除 DebugDraw 与重型 Trace；不执行测试断言或打包 |
-| **[AI Probe](../ai-probe.md)** | 在开发/测试档提供 6 项确定性本地观测、DOM 查询、输入操控与真实 GPU 离屏截帧能力供 Testing & CI 调用 | **严禁编入 Shipping 发行包**；本身不构成 CI 门禁或回归裁决框架 |
+| **[AI Probe](../ai-probe.md)** | 在开发和测试档按授权提供本地观测、DOM 查询、输入控制与截帧。LIB 按[实际会话](../architecture/target/devtools.md)核验，离线回放与真实 GPU 读回分开 | **严禁编入 Shipping 发行包**；本身不构成 CI 门禁或回归裁决框架 |
 
 ## 源码与文档交付
 
@@ -51,9 +51,9 @@ python -B ci/verify_clean_build.py --output "$out" --jobs 4
 | --- | --- | --- | --- |
 | 工程失败 | 1 | 1 | 留存首个失败与日志，停止晋级 |
 | 工程通过，产品被阻塞 | 0 | 2 | 查 `budget_audit.json` 中的 `gates.release_blockers`，保留阻塞并禁止发布 |
-| 工程通过，产品获批 | 0 | 0 | 再核对性能报告与对应目标的渠道授权 |
+| 目标条件，工程通过且产品获批 | 0 | 0 | 再核对性能报告与对应目标的渠道授权 |
 
-Release 必须使用 `--tier release --gate-mode release`，同时核对 `engineering_regression_gate=pass` 和 `product_release_gate=approved`。当前预算台账仍有未验项，产品保持阻塞。退出码 2 时继续收集性能对比，保留发布阻塞结果。
+Release 必须使用 `--tier release --gate-mode release`，同时核对 `engineering_regression_gate=pass` 和 `product_release_gate=approved`。当前本地终审只生成未复核台账，不能导入独立批准。按[发布检查](../engineering/PRODUCTION_VALIDATION.md#发布检查)逐目标交证，产品保持阻塞。退出码 2 时继续收集性能对比，保留发布阻塞结果。
 
 [桌面性能基线](../../ci/perf_baseline.json)保留 WASM 体积与 CHECK-02 资源淘汰两套共 14 个生效阈值。终审的 `perf_gate` 执行比较器单测。Nightly 与 Release 本地批次另用[性能比较器](../../ci/perf_regression_gate.py)的 `--require-all-suites` 核对本批两份实测报告。保留基线摘要、机器与驱动、构建档、原始样本、超限指标和结果。历史趋势与目标设备预算须分别复核。
 

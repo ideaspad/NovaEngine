@@ -1,8 +1,10 @@
 # Runtime2D 与平台运行壳
 
+> **[ADR-0033](adr/0033-engine-library.md) 后续开发**　[应用生命周期](architecture/target/runtime.md)定义目标契约。原 Runtime2D 接入和故障用例保留作迁移输入。新 Host 负责开帧配对，游戏负责业务状态。旧驱动字段、模拟步和脚本恢复不约束新应用。
+
 领域 22 · [范围](architecture/EXTENSIONS.md) · [PRD-001 至 007](product/PRD.md) · [TEST-006-03](../specs/006-m5/spec.md)
 
-本文规定离线二维游戏从启动到退出的目标行为。第 1 至 4 节供实现与验收使用，第 5 节单列现有证据。接口和目标状态分开核对，本文不批准新增 ABI 或平台承诺。
+本文记录旧 Runtime2D 从启动到退出的行为。第 1 至 4 节供原实现复测和迁移使用，第 5 节单列现有证据。接口和目标状态分开核对，本文不批准新增 ABI 或平台承诺。
 
 按 [ADR-0020](adr/0020-core-scope.md) 和 [ADR-0024](adr/0024-four-platform-delivery.md)（取代 [ADR-0021](adr/0021-drop-native-windows.md)），**Windows、Android、iOS、Web（WASM + WebGL2）均为正式游戏交付与开发验证目标**（小游戏宿主与鸿蒙不纳入当前范围）。当前 Web 运行壳已接通完整 Runtime2D，Android 真机完整 Runtime2D 覆盖与正式导出待补齐，Windows 原生壳（历史清理后待重建）与 iOS 原生壳（待新建）按 [ADR-0024](adr/0024-four-platform-delivery.md) 推进。
 

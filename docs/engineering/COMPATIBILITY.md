@@ -37,14 +37,18 @@
 
 **确认变更范围。** 在对应任务记录契约差异、受影响的源码与派生物、重建顺序和拒绝点。先更新声明、生成器和读写端，再更新消费者与测试。隔离失效缓存，从当前源全量重建，与独立干净构建核对清单、摘要及首个有效输入。失败修正源内容并重新生成。没有同代有效组合时明确拒绝启动。
 
-**显式选择驱动。** [构建器](../../tools/project_builder/nova_builder/pipeline.py)对正式 Web runtime-2d 工程要求显式声明 `simulationMode`，缺失或指定 `default-sandbox` 均拒绝。按[驱动选择](../architecture/GAME_BOUNDARY.md)与[宿主](../../engine/runtime_2d/runtime_app.cpp)复核以下场景。
+**驱动的适用范围。** LIB 按[项目入口](../architecture/target/project.md)和[运行模型](../architecture/target/runtime.md)验证 Game Application，最小宿主不要求 `simulationMode`、`on_step` 或脚本字段快照。内容按兼容性和挂载代次切换。逻辑更新由游戏与语言运行时决定。
+
+**原工程显式选择驱动。** [构建器](../../tools/project_builder/nova_builder/pipeline.py)对正式 Web runtime-2d 工程要求显式声明 `simulationMode`，缺失或指定 `default-sandbox` 均拒绝。按[驱动选择](../architecture/GAME_BOUNDARY.md)与[宿主](../../engine/runtime_2d/runtime_app.cpp)复核以下场景。
 
 - 计分、角色和关卡规则由工程提供。Web 脚本工程在 `nova.project.json` 根层设置 `simulationMode` 为 `script-driven`，消除与 `runtime2d.simulationMode` 的冲突。用 `entryScript` 指定导出 `on_step` 的脚本，将入口和依赖列入 `requiredProjectFiles`。按[导出说明](../packaging.md)重新编译，核对清单、[模板](../../templates/web/runtime2d_main.cpp.tmpl)编入的模式和首步轨迹。仅更改 `runtimeMode` 或构建档无法选择玩法驱动。
 - 自行装配的宿主通过 `ProjectConfig.simulation` 提供 `IGameSimulation`，保持实例存活至退出完成。分别移除驱动、制造声明冲突、破坏脚本入口，核对构建阶段能识别的错误均阻止替换输出，启动阶段发现错误时不推进首步。旧包不得静默改按纯脚本解释。
 
 ## 同代内容替换与回退怎样验收
 
-**核对状态边界。** 按[当前快照布局](../../engine/runtime_2d/runtime2d_types.hpp)，[解释档](../../engine/runtime_2d/script_bridge_das.cpp)和[静态档](../../templates/web/runtime2d_nano_aot_host.cpp.tmpl)均容纳 16 个脚本字段。满载覆盖已有 ID 应成功，新增第 17 个 ID 返回 `OutOfCapacity`。在同一步先改旧值再超限，核对导出状态与上次提交一致，修正后重试只提交一次。静态档改脚本须重新编译。
+**LIB 验收。** 对同一 BuildId 验证 A → B → A，拒绝第一代 A 的旧完成。保留原读者直至释放，按[交付契约](../architecture/target/delivery.md)验证下一次有效操作。以下槽位与令牌用例只约束对应旧实现。
+
+**核对原状态边界。** 按[当前快照布局](../../engine/runtime_2d/runtime2d_types.hpp)，[解释档](../../engine/runtime_2d/script_bridge_das.cpp)和[静态档](../../templates/web/runtime2d_nano_aot_host.cpp.tmpl)均容纳 16 个脚本字段。满载覆盖已有 ID 应成功，新增第 17 个 ID 返回 `OutOfCapacity`。在同一步先改旧值再超限，核对导出状态与上次提交一致，修正后重试只提交一次。静态档改脚本须重新编译。
 
 **隔离插件候选。** [C ABI 宿主](../../engine/extension/nova_extension.c)每个宿主只有一个活动令牌。签发新令牌会替换旧令牌，入口失败清理新增注册和分配不会恢复旧令牌。保留当前局时，在独立宿主中准备同代候选并隔离插件状态，禁止向活动宿主提前签发替代令牌。注入注册失败后清理候选，用活动实例再调用并验证最终可销毁。若无法隔离，拒绝在线切换，保留当前挂载，改用整包重启切换。SUST-03 的专项结果不能证明同宿主双令牌并存。
 

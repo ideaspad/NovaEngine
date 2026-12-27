@@ -1,0 +1,202 @@
+#include "graphics_internal.hpp"
+
+namespace nova::graphics::detail {
+namespace {
+constexpr uint32_t kVertices = 6;
+constexpr size_t kBatchBytes = rhi::CommandRecordStride(sizeof(rhi::CommandSetBindGroupPayload)) +
+                               rhi::CommandRecordStride(sizeof(rhi::CommandSetScissorPayload)) +
+                               rhi::CommandRecordStride(sizeof(rhi::CommandDrawPayload));
+constexpr size_t kPassBytes = rhi::CommandRecordStride(sizeof(rhi::CommandBeginRenderPassPayload)) +
+                              rhi::CommandRecordStride(sizeof(rhi::CommandSetPipelinePayload)) +
+                              rhi::CommandRecordStride(sizeof(rhi::CommandSetViewportPayload)) +
+                              rhi::CommandRecordStride(sizeof(rhi::CommandSetVertexBufferPayload)) +
+                              rhi::CommandRecordStride(sizeof(rhi::CommandEndRenderPassPayload));
+
+bool SameBatch(const Quad& a, const Quad& b) noexcept {
+    return a.texture == b.texture && a.clip.x == b.clip.x && a.clip.y == b.clip.y && a.clip.width == b.clip.width &&
+           a.clip.height == b.clip.height;
+}
+
+Transient* ReserveSlot(Display& display) noexcept {
+    auto& slots = display.transient;
+    for (Transient& slot : slots) {
+        if (!slot.buffer.IsValid() && !slot.quarantined) {
+            return &slot;
+        }
+    }
+    const size_t used = slots.Size();
+    const size_t limit = display.limits.images;
+    if (used >= limit) {
+        return nullptr;
+    }
+    if (used == slots.Capacity()) {
+        const size_t capacity = used >= limit / 2 ? limit : used * 2 + 1;
+        if (!slots.Reserve(capacity)) {
+            return nullptr;
+        }
+    }
+    return slots.TryEmplaceBack() ? &slots[used] : nullptr;
+}
+
+Status BufferStatus(ErrorCode code) noexcept {
+    switch (code) {
+        case ErrorCode::Ok:
+            return Status::Ok;
+        case ErrorCode::OutOfCapacity:
+        case ErrorCode::OutOfMemory:
+            return Status::Capacity;
+        case ErrorCode::DeviceLost:
+        case ErrorCode::SurfaceLost:
+            return Status::Unavailable;
+        default:
+            return Status::Failed;
+    }
+}
+
+Status UploadVertices(Display& display, const Packet& packet, rhi::BufferHandle buffer) noexcept {
+    Array<Vertex> data(display.heap.Context());
+    if (!data.Reserve(packet.quads.Size() * kVertices)) {
+        return Status::Capacity;
+    }
+    for (const Quad& quad : packet.quads) {
+        for (const Vertex& vertex : quad.vertices) {
+            if (!data.TryPushBack(vertex)) {
+                return Status::Capacity;
+            }
+        }
+    }
+    const size_t bytes = data.Size() * sizeof(Vertex);
+    const Span<const uint8_t> span(reinterpret_cast<const uint8_t*>(data.Data()), bytes);
+    return BufferStatus(display.backend.gpu->WriteBuffer(buffer, 0, span).Code());
+}
+
+bool DrawRuns(const Display& display, const Packet& packet, rhi::CommandEncoder& encoder,
+              rhi::BufferHandle buffer) noexcept {
+    const float width = static_cast<float>(display.surface.width);
+    const float height = static_cast<float>(display.surface.height);
+    if (encoder.SetPipeline(display.pipeline.raster).IsErr() ||
+        encoder.SetViewport({0, 0, width, height, 0, 1}).IsErr() || encoder.SetVertexBuffer(0, buffer).IsErr()) {
+        return false;
+    }
+    // Only adjacent records can coalesce. Reordering would change alpha blending.
+    uint32_t first = 0;
+    while (first < packet.quads.Size()) {
+        const Quad& quad = packet.quads[first];
+        uint32_t end = first + 1;
+        while (end < packet.quads.Size() && SameBatch(quad, packet.quads[end])) {
+            ++end;
+        }
+        const Rect& clip = quad.clip;
+        const rhi::Rect2D area{static_cast<int32_t>(clip.x), static_cast<int32_t>(clip.y), clip.width, clip.height};
+        if (encoder.SetScissor(area).IsErr() || encoder.SetBindGroup(0, display.images[quad.texture].group).IsErr() ||
+            encoder.Draw((end - first) * kVertices, 1, first * kVertices).IsErr()) {
+            return false;
+        }
+        first = end;
+    }
+    return true;
+}
+
+Status Encode(Display& display, const Packet& packet, Transient* slot, uint32_t batches, rhi::SwapchainImage& target,
+              rhi::CommandBuffer& commands) noexcept {
+    rhi::CommandEncoderDescriptor desc{};
+    desc.arenaCapacityBytes = kPassBytes + batches * kBatchBytes;
+    desc.commandLimit = 5 + 3 * batches;
+    rhi::CommandEncoder encoder;
+    if (encoder.Initialize(*display.backend.gpu, display.heap.Context(), desc).IsErr()) {
+        return Status::Capacity;
+    }
+    if (slot) {
+        rhi::BufferDesc vertices{};
+        vertices.usage = rhi::BufferUsage::Vertex | rhi::BufferUsage::CopyDst;
+        vertices.memory = rhi::MemoryType::CPUToGPU;
+        vertices.size = packet.quads.Size() * kVertices * sizeof(Vertex);
+        const auto buffer = display.backend.gpu->CreateBuffer(vertices);
+        if (buffer.IsErr()) {
+            return BufferStatus(buffer.Code());
+        }
+        *slot = {buffer.Value()};
+    }
+    // The backend keeps an acquired but unpresented target for retry or shutdown.
+    const Status acquired = AcquireTarget(display.backend, target);
+    if (acquired != Status::Ok) {
+        return acquired;
+    }
+    rhi::RenderPassColorAttachment color{};
+    color.view = target.view;
+    color.clearValue = {0, 0, 0, 1};
+    rhi::RenderPassDesc pass{};
+    pass.colorAttachments = Span<const rhi::RenderPassColorAttachment>(&color, 1);
+    if (encoder.BeginRenderPass(pass).IsErr() || (slot && !DrawRuns(display, packet, encoder, slot->buffer)) ||
+        encoder.EndRenderPass().IsErr() || encoder.FinishInto(commands).IsErr()) {
+        return Status::Failed;
+    }
+    // A direct write can reserve upload storage until the next submission.
+    // Only consume it once the target and the entire command buffer are valid.
+    return slot ? UploadVertices(display, packet, slot->buffer) : Status::Ok;
+}
+} // namespace
+
+Status Render(Display& display, const Packet& packet, Pixels pixels, Receipt& receipt) noexcept {
+    const auto& quads = packet.quads;
+    if (quads.Size() > display.limits.records || quads.Size() > UINT32_MAX / kVertices ||
+        quads.Size() > SIZE_MAX / (sizeof(Vertex) * kVertices) ||
+        quads.Size() > (SIZE_MAX - kPassBytes) / kBatchBytes) {
+        return Status::Capacity;
+    }
+    uint32_t batches = 0;
+    for (size_t i = 0; i < quads.Size(); ++i) {
+        const Quad& quad = quads[i];
+        if (quad.texture >= display.images.Size() || display.images[quad.texture].pool != Pool::Current ||
+            display.images[quad.texture].quarantined) {
+            return Status::Stale;
+        }
+        if (!i || !SameBatch(quads[i - 1], quad)) {
+            ++batches;
+        }
+    }
+    Transient* slot = batches ? ReserveSlot(display) : nullptr;
+    if (batches && !slot) {
+        return Status::Capacity;
+    }
+    rhi::SwapchainImage target{};
+    rhi::CommandBuffer commands;
+    auto& gpu = *display.backend.gpu;
+    const Status encoded = Encode(display, packet, slot, batches, target, commands);
+    if (encoded != Status::Ok) {
+        // No submission. A failed destroy stays in the table for the owner poll.
+        if (slot && slot->buffer.IsValid() && gpu.DestroyBuffer(slot->buffer).IsOk()) {
+            *slot = {};
+        }
+        return encoded;
+    }
+    const auto submitted = gpu.Submit(commands);
+    if (submitted.IsErr() || !submitted.Value().MatchesEpoch(gpu.GetEpoch())) {
+        // The driver may have consumed some commands. Earlier upload tickets
+        // cannot establish completion of this submission.
+        if (slot) {
+            slot->quarantined = true;
+        }
+        for (const Quad& quad : quads) {
+            display.images[quad.texture].quarantined = true;
+        }
+        display.stats.state = State::Quarantined;
+        return Status::Failed;
+    }
+    const rhi::SubmissionToken ticket = submitted.Value();
+    if (slot) {
+        slot->token = ticket;
+    }
+    for (const Quad& quad : quads) {
+        display.images[quad.texture].last = ticket;
+    }
+    ++display.stats.submitted;
+    receipt.token = {display.runtime, display.stats.device, ticket.epoch, ticket.value};
+    receipt.readback = pixels.rgba || pixels.bytes ? ReadPixels(display.backend, target, pixels) : Status::Unavailable;
+    receipt.present = PresentTarget(display.backend, target, ticket);
+    if (receipt.present == Status::Ok) {
+        ++display.stats.presented;
+    }
+    return Status::Ok;
+}
+} // namespace nova::graphics::detail

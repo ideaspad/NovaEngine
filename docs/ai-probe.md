@@ -1,5 +1,7 @@
 # AI-Native 与本地 QA 闭环规范（Local AI Probe）
 
+> **[ADR-0033](adr/0033-engine-library.md) 后续开发**　[开发会话](architecture/target/devtools.md)定义目标契约。应用帧单步与同会话回执取代强制模拟步。保留旧协议作对照。编译在工具侧，实际控制仅开发目标可用，逻辑热更按项目能力选择。
+
 > [方案评审稿](./design-review.md) · **所属总纲**：[architecture.md](./architecture.md) · **脚本集成**：[scripting.md](./scripting.md) · **UI 自省**：[ui.md](./ui.md)<br>
 > **核心理念**：不依赖任何云端模型服务、云端编排或云端沙箱；通过 6 个本地确定性控制原语与机器可读语义快照，打通 **“AI 读文档 -> 写 `.das + .rml` -> 编译诊断 -> Headless/GPU 操控与 DOM 检查 -> 保留状态热更 -> 回归验收”** 全链路。
 
