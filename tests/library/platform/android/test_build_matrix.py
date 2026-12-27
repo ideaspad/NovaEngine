@@ -1,0 +1,665 @@
+"""Unit, negative/restore, mocked 8-cell execution, and read-only NovaRuns dry-run tests for build_matrix.py."""
+from __future__ import annotations
+
+from hashlib import sha256
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+_HERE = Path(__file__).resolve().parent
+_ROOT = _HERE.parents[3]
+_BUILDER_ROOT = _ROOT / "tools/project_builder"
+for _path in (_HERE, _BUILDER_ROOT):
+    _text = str(_path)
+    if _text not in sys.path:
+        sys.path.insert(0, _text)
+
+from nova_builder import platform as builder
+import build_matrix as bm
+import check_android_matrix as cam
+import test_android_matrix as tam
+
+_REAL_TOOLCHAIN = Path("F:/NovaRuns/LBPORT-04-toolchain")
+_REAL_RUN_ROOT = Path("F:/NovaRuns/LBSHIP04-android")
+_PROJECT_DIR = _ROOT / "tests/library/platform/project"
+
+
+def _sha(data: bytes) -> str:
+    return sha256(data).hexdigest()
+
+
+def _canonical_bytes(obj: dict) -> bytes:
+    return builder._canonical(obj) + b"\n"
+
+
+def _make_fake_toolchain(root: Path, *, include_dotnet: bool = True, include_vma: bool = True) -> dict[str, Path]:
+    tc = root / "toolchain"
+    ndk = tc / "android-sdk/ndk/28.2.13676358"
+    android_sdk = tc / "android-sdk"
+    java = tc / "jdk/jdk-21.0.13"
+    host_tag = "windows-x86_64" if sys.platform == "win32" else "linux-x86_64"
+
+    files = [
+        ndk / "build/cmake/android.toolchain.cmake",
+        ndk / "toolchains/llvm/prebuilt" / host_tag / "bin" / ("llvm-readelf.exe" if sys.platform == "win32" else "llvm-readelf"),
+        ndk / "toolchains/llvm/prebuilt" / host_tag / "bin" / ("llvm-nm.exe" if sys.platform == "win32" else "llvm-nm"),
+        android_sdk / "build-tools/36.0.0" / ("aapt2.exe" if sys.platform == "win32" else "aapt2"),
+        android_sdk / "build-tools/36.0.0" / ("apksigner.bat" if sys.platform == "win32" else "apksigner"),
+        android_sdk / "build-tools/36.0.0" / ("zipalign.exe" if sys.platform == "win32" else "zipalign"),
+        android_sdk / "platforms/android-36/android.jar",
+        java / "bin" / ("keytool.exe" if sys.platform == "win32" else "keytool"),
+    ]
+    for f in files:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(f"stub:{f.name}\n".encode("ascii"))
+
+    paths = {"toolchain_root": tc, "ndk": ndk, "android_sdk": android_sdk, "java": java}
+    if include_dotnet:
+        dotnet = tc / "dotnet" / ("dotnet.exe" if sys.platform == "win32" else "dotnet")
+        dotnet.parent.mkdir(parents=True, exist_ok=True)
+        dotnet.write_bytes(b"stub:dotnet\n")
+        nuget = tc / "nugetcache"
+        nuget.mkdir(parents=True, exist_ok=True)
+        paths["dotnet"] = dotnet
+        paths["nuget_cache"] = nuget
+
+    if include_vma:
+        vma = root / "vma"
+        vma.mkdir(parents=True, exist_ok=True)
+        (vma / "vk_mem_alloc.h").write_bytes(b"// stub vma\n")
+        paths["vma"] = vma
+    return paths
+
+
+def _make_content_root(root: Path, *, dev_q_salt: bytes = b"q-v05", ship_q_salt: bytes = b"q-v05") -> tuple[Path, dict]:
+    croot = root / "content-root"
+    croot.mkdir(parents=True)
+    dev_p, dev_p_pin, dev_q, dev_q_pin = tam._build_v05_content_pair(root / "raw_dev", "development", q_salt=dev_q_salt)
+    ship_p, ship_p_pin, ship_q, ship_q_pin = tam._build_v05_content_pair(root / "raw_ship", "shipping", q_salt=ship_q_salt)
+
+    mapping = {
+        "dev-p": (dev_p, dev_p_pin),
+        "dev-q": (dev_q, dev_q_pin),
+        "ship-p": (ship_p, ship_p_pin),
+        "ship-q": (ship_q, ship_q_pin),
+    }
+    pins = {}
+    for slot, (src, pin) in mapping.items():
+        slot_root = croot / slot
+        rel = f"content-{pin[:12]}"
+        dst = slot_root / rel
+        dst.parent.mkdir(parents=True)
+        dst.mkdir()
+        for child in src.iterdir():
+            (dst / child.name).write_bytes(child.read_bytes())
+        cur = {
+            "schema": "nova.library.content.v2",
+            "directory": rel,
+            "delivery": {"file": "delivery.json", "sha256": pin},
+        }
+        (slot_root / "current.json").write_bytes(_canonical_bytes(cur))
+        pins[slot] = (dst, pin)
+    return croot, pins
+
+
+def _make_prebuilt_sdk(root: Path) -> tuple[Path, str]:
+    sdk_root = root / "prebuilt-sdk"
+    sdk_dir = sdk_root / "sdk"
+    sdk_dir.mkdir(parents=True)
+    kit_dir, kit_pin = tam._build_android_kit(root / "tmp_kit_for_sdk")
+    for p in sorted((kit_dir / "sdk").rglob("*")):
+        if p.is_file():
+            rel = p.relative_to(kit_dir / "sdk")
+            dst = sdk_dir / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(p.read_bytes())
+    manifest = builder._files(sdk_dir)
+    manifest_bytes = _canonical_bytes(manifest)
+    (sdk_root / "sdk.json").write_bytes(manifest_bytes)
+    return sdk_dir, _sha(manifest_bytes)
+
+
+class BuildMatrixUnitTests(unittest.TestCase):
+    def test_parse_cells_valid_and_negative(self):
+        self.assertEqual(bm.parse_cells(None), bm.ALL_CELLS)
+        self.assertEqual(bm.parse_cells("all"), bm.ALL_CELLS)
+        self.assertEqual(len(bm.parse_cells("all")), 8)
+
+        subset = bm.parse_cells("android/vulkan/shipping/managed,gles3/development/native")
+        self.assertEqual(
+            subset,
+            (("gles3", "development", "native"), ("vulkan", "shipping", "managed")),
+        )
+
+        for bad in (
+            "",
+            "   ",
+            "all,gles3/development/native",
+            "gles3/development/native,gles3/development/native",
+            "metal/shipping/native",
+            "vulkan/debug/native",
+            "vulkan/shipping/rust",
+            "only/two",
+            "web/gles3/shipping/native",
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(bm.MatrixBuildError):
+                    bm.parse_cells(bad)
+
+    def test_dry_run_all_three_sdk_modes_and_cli_determinism(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tc = _make_fake_toolchain(root)
+            croot, _ = _make_content_root(root)
+            sdk_dir, sdk_pin = _make_prebuilt_sdk(root)
+            kit_dir, kit_pin = tam._build_android_kit(root, tag="prebuilt-kit")
+
+            # Mode A: build_sdk (23 steps)
+            out_a = root / "out_full"
+            cfg_a = bm.prepare_config(
+                out=out_a, project=_PROJECT_DIR,
+                toolchain_root=tc["toolchain_root"], vma=tc["vma"],
+                content_root=croot, archive=True,
+            )
+            plan_a = bm.build_plan(cfg_a)
+            self.assertEqual(plan_a["schema"], bm.SCHEMA)
+            self.assertEqual(plan_a["status"], "DRY_RUN_READY")
+            self.assertEqual(plan_a["deviceExecution"], "not_run")
+            self.assertEqual(plan_a["sdkMode"], "build_sdk")
+            self.assertTrue(plan_a["fullMatrix"])
+            self.assertEqual(len(plan_a["cells"]), 8)
+            self.assertEqual(len(plan_a["steps"]), 23)
+            self.assertEqual(
+                [s["stage"] for s in plan_a["steps"][:2]],
+                ["build_sdk", "export_kit"],
+            )
+            self.assertEqual(plan_a["steps"][-1]["stage"], "check_android_matrix")
+            self.assertIn("--archive", plan_a["steps"][-1]["argv"])
+            self.assertFalse(out_a.exists())
+
+            # Mode B: reuse_sdk (22 steps, no VMA needed)
+            out_b = root / "out_reuse_sdk"
+            cfg_b = bm.prepare_config(
+                out=out_b, project=_PROJECT_DIR,
+                toolchain_root=tc["toolchain_root"],
+                sdk_dir=sdk_dir, sdk_pin=sdk_pin,
+                content_root=croot,
+            )
+            plan_b = bm.build_plan(cfg_b)
+            self.assertEqual(plan_b["sdkMode"], "reuse_sdk")
+            self.assertEqual(len(plan_b["steps"]), 22)
+            self.assertEqual(plan_b["steps"][0]["stage"], "export_kit")
+            self.assertFalse(out_b.exists())
+
+            # Mode C: reuse_kit (21 steps, no VMA needed)
+            out_c = root / "out_reuse_kit"
+            cfg_c = bm.prepare_config(
+                out=out_c, project=_PROJECT_DIR,
+                toolchain_root=tc["toolchain_root"],
+                kit_dir=kit_dir, kit_pin=kit_pin,
+                content_root=croot,
+            )
+            plan_c = bm.build_plan(cfg_c)
+            self.assertEqual(plan_c["sdkMode"], "reuse_kit")
+            self.assertEqual(len(plan_c["steps"]), 21)
+            self.assertEqual(plan_c["steps"][0]["stage"], "build_app")
+            self.assertFalse(out_c.exists())
+
+            # Partial --cells (native-only works even without dotnet, skips check_android_matrix)
+            tc_no_dotnet = _make_fake_toolchain(root / "no_dotnet", include_dotnet=False, include_vma=False)
+            out_p = root / "out_partial"
+            cfg_p = bm.prepare_config(
+                out=out_p, project=_PROJECT_DIR,
+                cells_spec="vulkan/shipping/native,gles3/development/native",
+                toolchain_root=tc_no_dotnet["toolchain_root"],
+                kit_dir=kit_dir, kit_pin=kit_pin,
+                content_root=croot,
+            )
+            plan_p = bm.build_plan(cfg_p)
+            self.assertEqual(plan_p["status"], "DRY_RUN_PARTIAL")
+            self.assertFalse(plan_p["fullMatrix"])
+            # 2 build_app + 2 verify_apk + 1 check_shipping_isolation = 5 steps
+            self.assertEqual(len(plan_p["steps"]), 5)
+            self.assertFalse(any(s["stage"] == "check_android_matrix" for s in plan_p["steps"]))
+
+            # CLI --dry-run determinism & --plan-out
+            script = _HERE / "build_matrix.py"
+            plan_file = root / "saved_plan.json"
+            cmd = [
+                sys.executable, "-B", str(script),
+                "--out", str(root / "cli_out"),
+                "--project", str(_PROJECT_DIR),
+                "--toolchain-root", str(tc["toolchain_root"]),
+                "--kit", str(kit_dir), "--kit-pin", kit_pin,
+                "--content-root", str(croot),
+                "--dry-run",
+            ]
+            p1 = subprocess.run(cmd + ["--plan-out", str(plan_file)], capture_output=True, text=True, check=False)
+            self.assertEqual(p1.returncode, 0, p1.stderr)
+            p2 = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            self.assertEqual(p2.returncode, 0, p2.stderr)
+            self.assertEqual(p1.stdout, p2.stdout)
+            self.assertEqual(plan_file.read_text(encoding="utf-8"), p1.stdout)
+            self.assertFalse((root / "cli_out").exists())
+
+    def test_negative_pins_paths_content_and_restore(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tc = _make_fake_toolchain(root)
+            croot, pins = _make_content_root(root)
+            sdk_dir, sdk_pin = _make_prebuilt_sdk(root)
+            kit_dir, kit_pin = tam._build_android_kit(root, tag="kit-neg")
+            out_dir = root / "fresh_out"
+
+            # 1) Wrong kit pin -> rejected
+            with self.assertRaises(ValueError):
+                bm.prepare_config(
+                    out=out_dir, project=_PROJECT_DIR,
+                    toolchain_root=tc["toolchain_root"],
+                    kit_dir=kit_dir, kit_pin="0" * 64,
+                    content_root=croot,
+                )
+
+            # 2) Missing kit pin -> rejected
+            with self.assertRaises(bm.MatrixBuildError):
+                bm.prepare_config(
+                    out=out_dir, project=_PROJECT_DIR,
+                    toolchain_root=tc["toolchain_root"],
+                    kit_dir=kit_dir, kit_pin=None,
+                    content_root=croot,
+                )
+
+            # 3) Wrong sdk pin -> rejected
+            with self.assertRaises(bm.MatrixBuildError):
+                bm.prepare_config(
+                    out=out_dir, project=_PROJECT_DIR,
+                    toolchain_root=tc["toolchain_root"],
+                    sdk_dir=sdk_dir, sdk_pin="f" * 64,
+                    content_root=croot,
+                )
+
+            # 4) Both --sdk and --kit -> rejected
+            with self.assertRaisesRegex(bm.MatrixBuildError, "at most one"):
+                bm.prepare_config(
+                    out=out_dir, project=_PROJECT_DIR,
+                    toolchain_root=tc["toolchain_root"],
+                    sdk_dir=sdk_dir, sdk_pin=sdk_pin,
+                    kit_dir=kit_dir, kit_pin=kit_pin,
+                    content_root=croot,
+                )
+
+            # 5) Missing --vma in build_sdk mode -> rejected
+            with self.assertRaisesRegex(bm.MatrixBuildError, "missing --vma"):
+                bm.prepare_config(
+                    out=out_dir, project=_PROJECT_DIR,
+                    toolchain_root=tc["toolchain_root"],
+                    content_root=croot,
+                )
+
+            # 6) Missing --dotnet when managed cells are selected -> rejected
+            tc_no_dotnet = _make_fake_toolchain(root / "no_dn", include_dotnet=False)
+            with self.assertRaisesRegex(bm.MatrixBuildError, "missing --dotnet"):
+                bm.prepare_config(
+                    out=out_dir, project=_PROJECT_DIR,
+                    toolchain_root=tc_no_dotnet["toolchain_root"],
+                    kit_dir=kit_dir, kit_pin=kit_pin,
+                    content_root=croot,
+                )
+
+            # 7) Divergent V05 cooked blocks between development and shipping -> rejected fail-fast
+            bad_croot, _ = _make_content_root(root / "bad_v05", dev_q_salt=b"q-v05-a", ship_q_salt=b"q-v05-b")
+            with self.assertRaisesRegex(bm.MatrixBuildError, "do not share identical V05"):
+                bm.prepare_config(
+                    out=out_dir, project=_PROJECT_DIR,
+                    toolchain_root=tc["toolchain_root"],
+                    kit_dir=kit_dir, kit_pin=kit_pin,
+                    content_root=bad_croot,
+                )
+
+            # 8) Explicit content pin mismatch against current.json -> rejected
+            with self.assertRaisesRegex(bm.MatrixBuildError, "pin mismatch"):
+                bm.prepare_config(
+                    out=out_dir, project=_PROJECT_DIR,
+                    toolchain_root=tc["toolchain_root"],
+                    kit_dir=kit_dir, kit_pin=kit_pin,
+                    content_root=croot,
+                    ship_alt_pin="a" * 64,
+                )
+
+            # 9) Existing --out, --out inside repo, --out inside input, drive-relative --out -> rejected
+            existing = root / "already_exists"
+            existing.mkdir()
+            for bad_out in (existing, _ROOT / "illegal_out_in_repo", croot / "inside_content", Path("C:relative_out")):
+                with self.subTest(bad_out=str(bad_out)):
+                    with self.assertRaises(bm.MatrixBuildError):
+                        bm.prepare_config(
+                            out=bad_out, project=_PROJECT_DIR,
+                            toolchain_root=tc["toolchain_root"],
+                            kit_dir=kit_dir, kit_pin=kit_pin,
+                            content_root=croot,
+                        )
+
+            # 10) Clean restore with explicit content dirs & pins -> passes
+            cfg_ok = bm.prepare_config(
+                out=out_dir, project=_PROJECT_DIR,
+                toolchain_root=tc["toolchain_root"],
+                kit_dir=kit_dir, kit_pin=kit_pin,
+                dev_base=pins["dev-p"][0], dev_base_pin=pins["dev-p"][1],
+                dev_alt=pins["dev-q"][0], dev_alt_pin=pins["dev-q"][1],
+                ship_base=pins["ship-p"][0], ship_base_pin=pins["ship-p"][1],
+                ship_alt=pins["ship-q"][0], ship_alt_pin=pins["ship-q"][1],
+            )
+            self.assertEqual(bm.build_plan(cfg_ok)["status"], "DRY_RUN_READY")
+
+
+class BuildMatrixExecutionTests(unittest.TestCase):
+    def _make_mock_runner(self, *, fail_stage: str | None = None,
+                          corrupt_receipt_pin: bool = False,
+                          isolation_finding: bool = False,
+                          corrupt_matrix_sha: bool = False):
+        invocations: list[list[str]] = []
+
+        def runner(argv: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+            invocations.append(argv)
+            script = Path(argv[2]).name
+
+            def arg_after(flag: str) -> str:
+                return argv[argv.index(flag) + 1]
+
+            if script == "build_sdk.py":
+                if fail_stage == "build_sdk":
+                    return subprocess.CompletedProcess(argv, 1, "", "simulated build_sdk error")
+                out_dir = Path(arg_after("--out"))
+                sdk_dir, sdk_pin = _make_prebuilt_sdk(out_dir.parent / "_tmp_sdk_gen")
+                (out_dir / "sdk").parent.mkdir(parents=True, exist_ok=True)
+                import shutil
+                shutil.copytree(sdk_dir, out_dir / "sdk")
+                shutil.copyfile(sdk_dir.parent / "sdk.json", out_dir / "sdk.json")
+                return subprocess.CompletedProcess(argv, 0, json.dumps({
+                    "sdk": str(out_dir / "sdk"),
+                    "sdkJson": str(out_dir / "sdk.json"),
+                    "sdkPin": sdk_pin,
+                    "files": 10,
+                }), "")
+
+            if script == "nova_platform.py" and argv[3] == "export":
+                if fail_stage == "export_kit":
+                    return subprocess.CompletedProcess(argv, 1, "", "simulated export error")
+                out_dir = Path(arg_after("--out"))
+                kit_dir, kit_pin = tam._build_android_kit(out_dir.parent, tag=out_dir.name)
+                return subprocess.CompletedProcess(argv, 0, json.dumps({
+                    "target": "android", "kit": kit_pin, "files": 25,
+                }), "")
+
+            if script == "nova_platform.py" and argv[3] == "build":
+                if fail_stage == "build_app":
+                    return subprocess.CompletedProcess(argv, 1, "", "simulated build error")
+                pkg_dir = Path(arg_after("--out"))
+                backend = arg_after("--backend")
+                profile = arg_after("--profile")
+                language = arg_after("--language")
+                pkg_dir.mkdir(parents=True)
+                (pkg_dir / "app").mkdir()
+                (pkg_dir / "app/NovaGame.apk").write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+                build_id = _sha(f"{backend}-{profile}-{language}".encode())
+                receipt_bytes = _canonical_bytes({
+                    "schema": "nova.platform.app.v1",
+                    "target": "android",
+                    "backend": backend,
+                    "profile": profile,
+                    "language": language,
+                    "buildId": build_id,
+                    "entry": "NovaGame.apk",
+                })
+                (pkg_dir / "receipt.json").write_bytes(receipt_bytes)
+                reported_pin = ("0" * 64) if corrupt_receipt_pin else _sha(receipt_bytes)
+                return subprocess.CompletedProcess(argv, 0, json.dumps({
+                    "receipt": reported_pin, "buildId": build_id, "files": 9, "entry": "NovaGame.apk",
+                }), "")
+
+            if script == "verify_apk.py":
+                if fail_stage == "verify_apk":
+                    return subprocess.CompletedProcess(argv, 1, "", "simulated verify_apk error")
+                pin = arg_after("--pin")
+                return subprocess.CompletedProcess(argv, 0, json.dumps({
+                    "schema": "nova.platform.android.offline_verify.v1",
+                    "status": "PASSED_OFFLINE_ONLY",
+                    "deviceExecution": "not_run",
+                    "receiptPin": pin,
+                    "apk": {"apkSha256": _sha(pin.encode())},
+                }), "")
+
+            if script == "check_shipping_isolation.py":
+                iso_out = Path(arg_after("--out"))
+                iso_out.parent.mkdir(parents=True, exist_ok=True)
+                if fail_stage == "check_shipping_isolation":
+                    return subprocess.CompletedProcess(argv, 1, "", "simulated isolation error")
+                doc = {
+                    "schema": "nova.library.shipping_isolation.v1",
+                    "status": "FAILED" if isolation_finding else "PASSED",
+                    "findings": [{"ruleId": "LOCAL_WORKSPACE_PATH"}] if isolation_finding else [],
+                }
+                iso_out.write_bytes(_canonical_bytes(doc))
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            if script == "check_android_matrix.py":
+                if fail_stage == "check_android_matrix":
+                    return subprocess.CompletedProcess(argv, 1, "", "simulated matrix audit error")
+                out_path = Path(arg_after("--out"))
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                report_bytes = _canonical_bytes({
+                    "schema": cam.MATRIX_SCHEMA,
+                    "status": "PASSED_OFFLINE_ONLY",
+                    "deviceExecution": "not_run",
+                    "builds": {},
+                })
+                out_path.write_bytes(report_bytes)
+                reported_sha = ("f" * 64) if corrupt_matrix_sha else _sha(report_bytes)
+                return subprocess.CompletedProcess(argv, 0, json.dumps({
+                    "sha256": reported_sha,
+                    "builds": 8,
+                    "status": "PASSED_OFFLINE_ONLY",
+                    "deviceExecution": "not_run",
+                }), "")
+
+            raise AssertionError(f"unexpected invocation: {argv}")
+
+        return runner, invocations
+
+    def test_mocked_full_8_cell_build_sdk_execution_and_pin_chaining(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tc = _make_fake_toolchain(root)
+            croot, _ = _make_content_root(root)
+            out_dir = root / "run_full_exec"
+            cfg = bm.prepare_config(
+                out=out_dir, project=_PROJECT_DIR,
+                toolchain_root=tc["toolchain_root"], vma=tc["vma"],
+                content_root=croot,
+            )
+            runner, calls = self._make_mock_runner()
+            result = bm.execute_matrix_build(cfg, runner=runner)
+
+            self.assertEqual(result["status"], "PASSED_OFFLINE_ONLY")
+            self.assertEqual(result["deviceExecution"], "not_run")
+            self.assertTrue(result["fullMatrix"])
+            self.assertEqual(result["stepsExecuted"], 23)
+            self.assertEqual(len(calls), 23)
+            self.assertEqual(len(result["results"]), 8)
+            self.assertEqual(result["matrixAudit"]["builds"], 8)
+            self.assertEqual(result["matrixAudit"]["deviceExecution"], "not_run")
+
+            # Verify no unresolved placeholder tokens leaked into any command invocation
+            for argv in calls:
+                for tok in argv:
+                    self.assertFalse(tok.startswith("<") and tok.endswith(">"), f"unresolved token {tok} in {argv}")
+
+            # Verify every shipping cell ran shipping isolation and every development cell did not
+            for ckey, info in result["results"].items():
+                self.assertEqual(info["apkVerify"]["status"], "PASSED_OFFLINE_ONLY")
+                if "/shipping/" in ckey:
+                    self.assertEqual(info["shippingIsolation"]["status"], "PASSED")
+                else:
+                    self.assertIsNone(info["shippingIsolation"])
+
+            # Verify summary file was persisted and matches returned summarySha256
+            summary_path = Path(result["summaryPath"])
+            self.assertTrue(summary_path.is_file())
+            self.assertEqual(_sha(summary_path.read_bytes()), result["summarySha256"])
+
+    def test_mocked_partial_cells_execution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tc = _make_fake_toolchain(root)
+            croot, _ = _make_content_root(root)
+            kit_dir, kit_pin = tam._build_android_kit(root, tag="kit-partial")
+            out_dir = root / "run_partial_exec"
+            cfg = bm.prepare_config(
+                out=out_dir, project=_PROJECT_DIR,
+                cells_spec="vulkan/shipping/native,gles3/development/native",
+                toolchain_root=tc["toolchain_root"],
+                kit_dir=kit_dir, kit_pin=kit_pin,
+                content_root=croot,
+            )
+            runner, calls = self._make_mock_runner()
+            result = bm.execute_matrix_build(cfg, runner=runner)
+
+            self.assertEqual(result["status"], "PASSED_PARTIAL_OFFLINE_ONLY")
+            self.assertEqual(result["deviceExecution"], "not_run")
+            self.assertFalse(result["fullMatrix"])
+            self.assertEqual(result["matrixAudit"]["status"], "SKIPPED_PARTIAL_MATRIX")
+            self.assertEqual(len(calls), 5)
+
+    def test_mocked_execution_fail_closed_negatives_and_restore(self):
+        cases = [
+            ("fail_build_app", {"fail_stage": "build_app"}),
+            ("fail_verify_apk", {"fail_stage": "verify_apk"}),
+            ("fail_isolation_exit", {"fail_stage": "check_shipping_isolation"}),
+            ("fail_isolation_findings", {"isolation_finding": True}),
+            ("corrupt_receipt_pin", {"corrupt_receipt_pin": True}),
+            ("corrupt_matrix_sha", {"corrupt_matrix_sha": True}),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tc = _make_fake_toolchain(root)
+            croot, _ = _make_content_root(root)
+            kit_dir, kit_pin = tam._build_android_kit(root, tag="kit-fail")
+
+            for label, kwargs in cases:
+                with self.subTest(case=label):
+                    cfg = bm.prepare_config(
+                        out=root / f"out_{label}", project=_PROJECT_DIR,
+                        toolchain_root=tc["toolchain_root"],
+                        kit_dir=kit_dir, kit_pin=kit_pin,
+                        content_root=croot,
+                    )
+                    runner, _ = self._make_mock_runner(**kwargs)
+                    with self.assertRaises(bm.MatrixBuildError):
+                        bm.execute_matrix_build(cfg, runner=runner)
+
+            # Clean restore passes
+            cfg_ok = bm.prepare_config(
+                out=root / "out_restore", project=_PROJECT_DIR,
+                toolchain_root=tc["toolchain_root"],
+                kit_dir=kit_dir, kit_pin=kit_pin,
+                content_root=croot,
+            )
+            runner_ok, _ = self._make_mock_runner()
+            res = bm.execute_matrix_build(cfg_ok, runner=runner_ok)
+            self.assertEqual(res["status"], "PASSED_OFFLINE_ONLY")
+
+
+class BuildMatrixLiveReadOnlyDryRunTests(unittest.TestCase):
+    def test_optional_readonly_dry_run_against_real_novaruns_toolchain_and_lbship04(self):
+        required = (
+            _REAL_TOOLCHAIN / "android-sdk",
+            _REAL_TOOLCHAIN / "jdk",
+            _REAL_TOOLCHAIN / "dotnet",
+            _REAL_RUN_ROOT / "kit-4/kit.json",
+            _REAL_RUN_ROOT / "sdk-3/sdk.json",
+            _REAL_RUN_ROOT / "content-1/dev-p/current.json",
+            _REAL_RUN_ROOT / "content-1/ship-q/current.json",
+            _REAL_RUN_ROOT / "apk4-gles3-dm/src/project",
+        )
+        if not all(p.exists() for p in required):
+            self.skipTest("real F:/NovaRuns LBPORT-04-toolchain / LBSHIP04-android artifacts not present")
+
+        # Snapshot top-level entries before dry-run to prove strictly read-only behavior
+        tc_before = sorted(p.name for p in _REAL_TOOLCHAIN.iterdir())
+        run_before = sorted(p.name for p in _REAL_RUN_ROOT.iterdir())
+
+        kit4_dir = _REAL_RUN_ROOT / "kit-4"
+        kit4_pin = _sha((kit4_dir / "kit.json").read_bytes())
+        sdk3_dir = _REAL_RUN_ROOT / "sdk-3/sdk"
+        sdk3_pin = _sha((_REAL_RUN_ROOT / "sdk-3/sdk.json").read_bytes())
+        content_root = _REAL_RUN_ROOT / "content-1"
+        lf_project = _REAL_RUN_ROOT / "apk4-gles3-dm/src/project"
+        script = _HERE / "build_matrix.py"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+
+            # 1) Read-only dry-run reusing pinned kit-4 across all 8 cells
+            out_kit4 = tmp_root / "dryrun_kit4"
+            p_kit4 = subprocess.run([
+                sys.executable, "-B", str(script),
+                "--out", str(out_kit4),
+                "--project", str(lf_project),
+                "--toolchain-root", str(_REAL_TOOLCHAIN),
+                "--kit", str(kit4_dir), "--kit-pin", kit4_pin,
+                "--content-root", str(content_root),
+                "--skip-template-check",
+                "--dry-run",
+            ], capture_output=True, text=True, check=False)
+            self.assertEqual(p_kit4.returncode, 0, p_kit4.stderr)
+            plan_kit4 = json.loads(p_kit4.stdout)
+            self.assertEqual(plan_kit4["status"], "DRY_RUN_READY")
+            self.assertEqual(plan_kit4["deviceExecution"], "not_run")
+            self.assertEqual(plan_kit4["sdkMode"], "reuse_kit")
+            self.assertEqual(len(plan_kit4["cells"]), 8)
+            self.assertEqual(len(plan_kit4["steps"]), 21)
+            self.assertEqual(plan_kit4["pins"]["kitPin"], kit4_pin)
+            self.assertFalse(out_kit4.exists())
+
+            # 2) Read-only dry-run reusing pinned sdk-3 across all 8 cells
+            out_sdk3 = tmp_root / "dryrun_sdk3"
+            p_sdk3 = subprocess.run([
+                sys.executable, "-B", str(script),
+                "--out", str(out_sdk3),
+                "--project", str(_PROJECT_DIR),
+                "--toolchain-root", str(_REAL_TOOLCHAIN),
+                "--sdk", str(sdk3_dir), "--sdk-pin", sdk3_pin,
+                "--content-root", str(content_root),
+                "--dry-run",
+            ], capture_output=True, text=True, check=False)
+            self.assertEqual(p_sdk3.returncode, 0, p_sdk3.stderr)
+            plan_sdk3 = json.loads(p_sdk3.stdout)
+            self.assertEqual(plan_sdk3["status"], "DRY_RUN_READY")
+            self.assertEqual(plan_sdk3["sdkMode"], "reuse_sdk")
+            self.assertEqual(len(plan_sdk3["steps"]), 22)
+            self.assertEqual(plan_sdk3["pins"]["sdkPin"], sdk3_pin)
+            self.assertFalse(out_sdk3.exists())
+
+            # 3) Negative: wrong --kit-pin against real kit-4 must fail closed
+            p_bad = subprocess.run([
+                sys.executable, "-B", str(script),
+                "--out", str(tmp_root / "dryrun_bad_pin"),
+                "--project", str(lf_project),
+                "--toolchain-root", str(_REAL_TOOLCHAIN),
+                "--kit", str(kit4_dir), "--kit-pin", "0" * 64,
+                "--content-root", str(content_root),
+                "--skip-template-check",
+                "--dry-run",
+            ], capture_output=True, text=True, check=False)
+            self.assertEqual(p_bad.returncode, 1)
+
+        # Prove F:/NovaRuns was not modified
+        self.assertEqual(sorted(p.name for p in _REAL_TOOLCHAIN.iterdir()), tc_before)
+        self.assertEqual(sorted(p.name for p in _REAL_RUN_ROOT.iterdir()), run_before)
+
+
+if __name__ == "__main__":
+    unittest.main()

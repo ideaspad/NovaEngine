@@ -15,6 +15,12 @@ import subprocess
 import sys
 import zipfile
 
+_GLES3_USES_FEATURE = '<uses-feature android:glEsVersion="0x00030000" android:required="true" />'
+_VULKAN_USES_FEATURE = (
+    '<uses-feature android:name="android.hardware.vulkan.version" '
+    'android:version="0x401000" android:required="true" />'
+)
+
 
 def _require(ok: bool, message: str) -> None:
     if not ok:
@@ -124,11 +130,19 @@ def _package_native_apk(source: Path, work: Path, output: Path, so_path: Path, b
     apksigner = _find_tool(bt, "apksigner.bat", "apksigner")
 
     manifest_text = (source / "android/AndroidManifest.xml").read_text(encoding="utf-8")
+    _require(
+        manifest_text.count(_GLES3_USES_FEATURE) == 1,
+        "expected exactly one GLES3 <uses-feature> in AndroidManifest.xml",
+    )
     if backend == "vulkan":
-        manifest_text = manifest_text.replace(
-            '<uses-feature android:glEsVersion="0x00030000" android:required="true" />',
-            '<uses-feature android:name="android.hardware.vulkan.version" android:version="0x401000" android:required="true" />',
+        replaced = manifest_text.replace(_GLES3_USES_FEATURE, _VULKAN_USES_FEATURE, 1)
+        _require(
+            replaced != manifest_text
+            and _VULKAN_USES_FEATURE in replaced
+            and _GLES3_USES_FEATURE not in replaced,
+            "failed to replace GLES3 <uses-feature> with Vulkan <uses-feature> in AndroidManifest.xml",
         )
+        manifest_text = replaced
     pkg_dir = work / "native-apk"
     pkg_dir.mkdir()
     manifest = pkg_dir / "AndroidManifest.xml"
@@ -171,8 +185,30 @@ def _package_native_apk(source: Path, work: Path, output: Path, so_path: Path, b
     return final_apk
 
 
+def _managed_manifest(backend: str) -> str:
+    _require(backend in ("gles3", "vulkan"), f"unsupported Android backend: {backend}")
+    feature = _VULKAN_USES_FEATURE if backend == "vulkan" else _GLES3_USES_FEATURE
+    return "\n".join([
+        '<?xml version="1.0" encoding="utf-8"?>',
+        '<manifest xmlns:android="http://schemas.android.com/apk/res/android"',
+        '    package="org.novaengine.library"',
+        '    android:versionCode="1"',
+        '    android:versionName="1.0.0">',
+        '  <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="36" />',
+        f'  {feature}',
+        '  <application android:label="org.novaengine.library" android:allowBackup="false" />',
+        '</manifest>',
+        '',
+    ])
+
+
 def _package_managed_apk(source: Path, sdk: Path, work: Path, output: Path, so_path: Path,
-                         options: dict, env: dict) -> Path:
+                         options: dict, env: dict, backend: str | None = None,
+                         development: bool = True) -> Path:
+    resolved_backend = backend if backend is not None else options.get("backend", "gles3")
+    _require(resolved_backend in ("gles3", "vulkan"), f"unsupported Android backend: {resolved_backend}")
+    _require(type(development) is bool, "invalid Android development flag")
+
     proj_dir = work / "managed-app"
     (proj_dir / "sdk").mkdir(parents=True)
     shutil.copyfile(source / "managed/NovaAndroid.csproj", proj_dir / "NovaAndroid.csproj")
@@ -180,6 +216,16 @@ def _package_managed_apk(source: Path, sdk: Path, work: Path, output: Path, so_p
     shutil.copyfile(source / "project/Game.cs", proj_dir / "Game.cs")
     for cs in ("Nova.Language.cs", "Nova.Language.g.cs"):
         shutil.copyfile(sdk / "language/share/NovaLanguage" / cs, proj_dir / "sdk" / cs)
+
+    manifest_path = proj_dir / "AndroidManifest.xml"
+    manifest_text = _managed_manifest(resolved_backend)
+    if resolved_backend == "vulkan":
+        _require(_VULKAN_USES_FEATURE in manifest_text and _GLES3_USES_FEATURE not in manifest_text,
+                 "managed Vulkan AndroidManifest.xml missing Vulkan <uses-feature>")
+    else:
+        _require(_GLES3_USES_FEATURE in manifest_text and _VULKAN_USES_FEATURE not in manifest_text,
+                 "managed GLES3 AndroidManifest.xml missing GLES3 <uses-feature>")
+    manifest_path.write_text(manifest_text, encoding="utf-8", newline="\n")
 
     content_stage = work / "managed-assets"
     for slot in ("p", "q"):
@@ -212,6 +258,9 @@ def _package_managed_apk(source: Path, sdk: Path, work: Path, output: Path, so_p
         f"-p:JavaSdkDirectory={java_home}",
         f"-p:NovaHostLibrary={so_path}",
         f"-p:NovaContentDir={content_stage}",
+        f"-p:NovaBackend={resolved_backend}",
+        f"-p:NovaDevelopment={'true' if development else 'false'}",
+        "-p:AndroidManifest=AndroidManifest.xml",
         f"-p:_ApkDebugKeyStore={work / 'debug.keystore'}",
         f"-p:OutputPath={publish_dir}{os.sep}",
         "-p:RestoreIgnoreFailedSources=true",
@@ -226,7 +275,7 @@ def _package_managed_apk(source: Path, sdk: Path, work: Path, output: Path, so_p
     shutil.copyfile(apks[0], final_apk)
     bt = _build_tools(android_sdk)
     apksigner = _find_tool(bt, "apksigner.bat", "apksigner")
-    _invoke(work, env, "apksigner-verify", [str(apksigner), "verify", "--verbose", str(final_apk)])
+    _invoke(work, managed_env, "apksigner-verify", [str(apksigner), "verify", "--verbose", str(final_apk)])
     return final_apk
 
 
@@ -292,7 +341,8 @@ def build(*, source: Path, sdk: Path, work: Path, output: Path, managed: bool,
     elf_info = _check_elf(readelf, nm, so_path, backend, work, env)
 
     if managed:
-        _package_managed_apk(source, sdk, work, output, so_path, options, env)
+        _package_managed_apk(source, sdk, work, output, so_path, options, env,
+                             backend=backend, development=development)
     else:
         _package_native_apk(source, work, output, so_path, backend, android_sdk, java_home, env)
 

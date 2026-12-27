@@ -10,7 +10,7 @@ struct Digest {
     constexpr bool operator==(const Digest&) const noexcept = default;
 };
 enum class File : uint32_t { None, Delivery, Catalog, Startup, OnDemand };
-enum class Target : uint32_t { None, Windows, Web, Android };
+enum class Target : uint32_t { None, Windows, Web, Android, Ios };
 enum class Profile : uint32_t { None, Development, Shipping };
 enum class Kind : uint32_t { None, Texture, Prefab, Float32, UInt32 };
 enum class Fault : uint32_t {

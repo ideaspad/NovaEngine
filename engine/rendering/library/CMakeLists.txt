@@ -8,6 +8,7 @@ set(CMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY OFF)
 option(NOVA_GRAPHICS_TESTS "Build an isolated device fault-injection variant" OFF)
 option(NOVA_SHIPPING "Exclude development facilities" ON)
 option(NOVA_GRAPHICS_TRACE "Expose the development-only submission observer" OFF)
+option(NOVA_GRAPHICS_METAL "Build the iOS Metal graphics backend (Apple arm64 iPhoneOS only)" OFF)
 if(NOVA_GRAPHICS_TRACE AND NOVA_SHIPPING)
     message(FATAL_ERROR "Graphics trace is unavailable in shipping builds")
 endif()
@@ -60,13 +61,46 @@ elseif(WIN32 AND MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8)
     find_program(NOVA_DXC NAMES dxc.exe REQUIRED)
     set(_inputs "${_src}/quad.hlsl" "${NOVA_DXC}")
     set(_args --dxc "${NOVA_DXC}")
+elseif(APPLE AND NOVA_GRAPHICS_METAL)
+    # ADR-0031: iPhoneOS arm64 + Metal baseline (iOS 15.0+, Apple3, MSL 2.4; Simulator forbidden).
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS" OR NOT CMAKE_OSX_ARCHITECTURES STREQUAL "arm64" OR
+       CMAKE_OSX_SYSROOT MATCHES "[Ss]imulator")
+        message(FATAL_ERROR "NovaGraphics Metal backend requires arm64 iPhoneOS (ADR-0031: iOS 15.0+, non-simulator)")
+    endif()
+    if(NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET OR CMAKE_OSX_DEPLOYMENT_TARGET VERSION_LESS "15.0")
+        message(FATAL_ERROR "NovaGraphics Metal backend requires CMAKE_OSX_DEPLOYMENT_TARGET >= 15.0 (ADR-0031)")
+    endif()
+    enable_language(OBJCXX)
+    set(_backend metal)
+    set(_define NOVA_BACKEND_METAL)
+    set(_backend_source src/metal.mm)
+    set(_platform backends/metal/metal_device.mm)
+    find_program(NOVA_XCRUN NAMES xcrun REQUIRED)
 else()
-    message(FATAL_ERROR "NovaGraphics requires MSVC x64/D3D12, Emscripten/WebGL2, or Android (GLES3/Vulkan)")
+    message(FATAL_ERROR "NovaGraphics requires MSVC x64/D3D12, Emscripten/WebGL2, Android (GLES3/Vulkan), or Apple iOS/Metal (NOVA_GRAPHICS_METAL=ON)")
 endif()
-add_custom_command(OUTPUT "${_shaders}"
-    COMMAND "${Python3_EXECUTABLE}" -B "${_src}/build_shaders.py"
-        --backend ${_backend} --out "${_shaders}" ${_args}
-    DEPENDS "${_src}/build_shaders.py" ${_inputs} VERBATIM)
+if(NOT DEFINED _backend_source)
+    set(_backend_source src/${_backend}.cpp)
+endif()
+if(APPLE AND NOVA_GRAPHICS_METAL)
+    set(_metal_air "${_generated}/quad_metal.air")
+    set(_metal_lib "${_generated}/quad_metal.metallib")
+    set(_metal_emit "import hashlib,os,pathlib,sys,tempfile; p=pathlib.Path(sys.argv[1]); o=pathlib.Path(sys.argv[2]); d=p.read_bytes(); assert len(d)>4 and d[:4]==b'MTLB', 'invalid metallib'; h=hashlib.sha256(d).digest(); arr=lambda n,b: f'inline constexpr unsigned char {n}[] = {{\\n' + '\\n'.join('    ' + ', '.join(f'0x{x:02x}' for x in b[i:i+16]) + ',' for i in range(0,len(b),16)) + '\\n}};'; txt='\\n\\n'.join(('#pragma once','namespace nova::graphics::detail {',arr('kVertexShader',d),arr('kFragmentShader',d),arr('kVertexShaderDigest',h),arr('kFragmentShaderDigest',h),'} // namespace nova::graphics::detail'))+'\\n'; o.parent.mkdir(parents=True,exist_ok=True); fd,tmp=tempfile.mkstemp(dir=o.parent,suffix='.hpp'); os.write(fd,txt.encode('ascii')); os.close(fd); os.replace(tmp,o)")
+    add_custom_command(OUTPUT "${_shaders}"
+        COMMAND "${NOVA_XCRUN}" --sdk iphoneos metal -std=ios-metal2.4
+            "-mios-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET}"
+            -c "${_src}/quad_metal.metal" -o "${_metal_air}"
+        COMMAND "${NOVA_XCRUN}" --sdk iphoneos metal
+            "-mios-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET}"
+            "${_metal_air}" -o "${_metal_lib}"
+        COMMAND "${Python3_EXECUTABLE}" -B -c "${_metal_emit}" "${_metal_lib}" "${_shaders}"
+        DEPENDS "${_src}/quad_metal.metal" VERBATIM)
+else()
+    add_custom_command(OUTPUT "${_shaders}"
+        COMMAND "${Python3_EXECUTABLE}" -B "${_src}/build_shaders.py"
+            --backend ${_backend} --out "${_shaders}" ${_args}
+        DEPENDS "${_src}/build_shaders.py" ${_inputs} VERBATIM)
+endif()
 
 # Select only the existing RHI and platform units. A standalone source
 # distribution needs neither the legacy test hosts nor the root build.
@@ -76,7 +110,7 @@ set(_rhi_units device/rhi_types.cpp device/device_base.cpp device/release_owner.
     binding/pipeline_cache.cpp commands/command_stream.cpp commands/command_encoder.cpp
     sync/barrier_compiler.cpp sync/tracker.cpp ${_platform})
 list(TRANSFORM _rhi_units PREPEND "${_rhi}/")
-set(_units src/graphics.cpp src/${_backend}.cpp src/pipeline.cpp src/vertices.cpp
+set(_units src/graphics.cpp ${_backend_source} src/pipeline.cpp src/vertices.cpp
     src/render.cpp src/packet.cpp src/upload.cpp src/retire.cpp src/images.cpp src/first_use.cpp)
 if(MSVC)
     string(REPLACE "/EHsc" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
@@ -112,6 +146,15 @@ else()
         else()
             target_link_libraries(nova_graphics INTERFACE vulkan android log)
         endif()
+    elseif(APPLE AND NOVA_GRAPHICS_METAL)
+        set_target_properties(nova_graphics PROPERTIES
+            OBJCXX_STANDARD 20
+            OBJCXX_STANDARD_REQUIRED YES
+            OBJCXX_EXTENSIONS OFF)
+        target_compile_definitions(nova_graphics PRIVATE NOVA_GRAPHICS_METAL=1)
+        target_compile_options(nova_graphics PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc -fblocks>)
+        target_link_libraries(nova_graphics INTERFACE
+            "-framework Metal" "-framework QuartzCore" "-framework Foundation")
     endif()
 endif()
 if(NOVA_GRAPHICS_TRACE)

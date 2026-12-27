@@ -21,7 +21,7 @@ REPO_ROOT = parity.default_repo_root()
 
 
 def _clone_audited_files(dest: Path) -> Path:
-    """Copy the six real audited files from the repository into a fresh temp workspace."""
+    """Copy all audited files from the repository into a fresh temp workspace."""
     for rel in parity.REQUIRED_FILES.values():
         src = REPO_ROOT / rel
         target = dest / rel
@@ -30,12 +30,12 @@ def _clone_audited_files(dest: Path) -> Path:
     return dest
 
 
-def _mutate_text(root: Path, key: str, old: str, new: str) -> None:
+def _mutate_text(root: Path, key: str, old: str, new: str, *, count: int = 1) -> None:
     path = root / parity.REQUIRED_FILES[key]
     text = path.read_text(encoding="utf-8")
     if old not in text:
         raise AssertionError(f"expected substring {old!r} not found in {path}")
-    path.write_text(text.replace(old, new, 1), encoding="utf-8")
+    path.write_text(text.replace(old, new, count), encoding="utf-8")
 
 
 def _mutate_abi_json(root: Path, mutator) -> None:
@@ -45,13 +45,109 @@ def _mutate_abi_json(root: Path, mutator) -> None:
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 
+def _upgrade_to_four_targets(root: Path, *, pack_style: str = "switch", project_const: bool = False) -> None:
+    """Configure a cloned workspace to a specific 4-target (Windows/Web/Android/Ios) parity style."""
+    if not project_const:
+        _mutate_text(
+            root,
+            "library_project_py",
+            'target in _TARGETS',
+            'target in ("windows", "web", "android", "ios")',
+        )
+        _mutate_text(
+            root,
+            "library_project_py",
+            'receipt.get("target") in _TARGETS',
+            'receipt.get("target") in ("windows", "web", "android", "ios")',
+        )
+
+    if pack_style == "helper":
+        return
+
+    _mutate_text(
+        root,
+        "pack_cpp",
+        "uint8_t TargetCode(Target target) noexcept {\n"
+        "    switch (target) {\n"
+        "    case Target::Windows:\n"
+        "        return 1;\n"
+        "    case Target::Web:\n"
+        "        return 2;\n"
+        "    case Target::Android:\n"
+        "        return 3;\n"
+        "    case Target::Ios:\n"
+        "        return 4;\n"
+        "    case Target::None:\n"
+        "    default:\n"
+        "        return 0;\n"
+        "    }\n"
+        "}\n\n",
+        "",
+    )
+
+    if pack_style == "switch":
+        _mutate_text(
+            root,
+            "pack_cpp",
+            "    const uint8_t targetCode = TargetCode(directory.info.target);\n"
+            "    if (!targetCode) {\n"
+            "        return Fail(Status::Invalid, Fault::Argument, file);\n"
+            "    }\n"
+            "\n"
+            "    // NPK1 v1 encodes a little-endian count, four reserved zero bytes and two independent pins.\n"
+            "    uint8_t expected[kPackHeader] = {'N', 'P', 'K', '1', 1, 0};\n"
+            "    expected[6] = targetCode;",
+            "    // NPK1 v1 encodes a little-endian count, four reserved zero bytes and two independent pins.\n"
+            "    uint8_t expected[kPackHeader] = {'N', 'P', 'K', '1', 1, 0};\n"
+            "    switch (directory.info.target) {\n"
+            "    case Target::Windows: expected[6] = 1; break;\n"
+            "    case Target::Web: expected[6] = 2; break;\n"
+            "    case Target::Android: expected[6] = 3; break;\n"
+            "    case Target::Ios: expected[6] = 4; break;\n"
+            "    default: return Fail(Status::Invalid, Fault::Argument, file);\n"
+            "    }",
+        )
+        _mutate_text(
+            root,
+            "pack_cpp",
+            "        !TargetCode(directory.info.target)) {",
+            "        (directory.info.target != Target::Windows && directory.info.target != Target::Web &&\n"
+            "         directory.info.target != Target::Android && directory.info.target != Target::Ios)) {",
+        )
+    elif pack_style == "static_cast":
+        _mutate_text(
+            root,
+            "pack_cpp",
+            "    const uint8_t targetCode = TargetCode(directory.info.target);\n"
+            "    if (!targetCode) {\n"
+            "        return Fail(Status::Invalid, Fault::Argument, file);\n"
+            "    }\n"
+            "\n"
+            "    // NPK1 v1 encodes a little-endian count, four reserved zero bytes and two independent pins.\n"
+            "    uint8_t expected[kPackHeader] = {'N', 'P', 'K', '1', 1, 0};\n"
+            "    expected[6] = targetCode;",
+            "    // NPK1 v1 encodes a little-endian count, four reserved zero bytes and two independent pins.\n"
+            "    uint8_t expected[kPackHeader] = {'N', 'P', 'K', '1', 1, 0};\n"
+            "    expected[6] = static_cast<uint8_t>(directory.info.target);",
+        )
+        _mutate_text(
+            root,
+            "pack_cpp",
+            "        !TargetCode(directory.info.target)) {",
+            "        (directory.info.target != Target::Windows && directory.info.target != Target::Web &&\n"
+            "         directory.info.target != Target::Android && directory.info.target != Target::Ios)) {",
+        )
+    else:
+        raise ValueError(f"unknown pack_style {pack_style!r}")
+
+
 class RealRepoParityTests(unittest.TestCase):
     def test_real_repo_passes_all_checks(self) -> None:
         report = parity.verify_abi_parity(REPO_ROOT)
         self.assertTrue(report.ok, f"unexpected findings: {report.findings}")
         self.assertEqual(report.findings, ())
         self.assertEqual(report.checks_passed, report.checks_total)
-        self.assertEqual(report.checks_total, 10)
+        self.assertEqual(report.checks_total, 11)
         self.assertEqual(report.matrix["abiVersion"], 1)
         self.assertEqual(report.matrix["runtimeVersion"], 1)
         self.assertEqual(report.matrix["callConvention"], "cdecl")
@@ -66,7 +162,12 @@ class RealRepoParityTests(unittest.TestCase):
             ["Created", "Starting", "Ready", "InFrame", "Stopping", "Stopped"],
         )
         self.assertEqual(len(report.matrix["apiFunctions"]), 11)
-        self.assertEqual(report.matrix["catalogTargets"], {"windows": 1, "web": 2, "android": 3})
+        # Dynamic target checks: works whether the live repo has 3 targets (12dd10f) or 4 targets (+Ios).
+        expected_targets = {k.lower(): v for k, v in report.matrix["targets"].items() if k != "None"}
+        self.assertEqual(report.matrix["catalogTargets"], expected_targets)
+        self.assertEqual(report.matrix["packGuardTargets"], sorted(expected_targets.keys()))
+        self.assertEqual(report.matrix["projectTargets"], sorted(expected_targets.keys()))
+        self.assertEqual(report.matrix["platformTargets"], sorted(expected_targets.keys()))
         self.assertEqual(
             report.matrix["catalogTypes"],
             {"Texture": 1, "Prefab": 2, "float32": 3, "uint32": 4},
@@ -81,14 +182,49 @@ class RealRepoParityTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         payload = json.loads(buf.getvalue())
         self.assertTrue(payload["ok"])
-        self.assertEqual(payload["checks_passed"], 10)
+        self.assertEqual(payload["checks_passed"], 11)
         self.assertEqual(payload["findings"], [])
 
         buf_text = io.StringIO()
         with redirect_stdout(buf_text):
             rc_text = parity.main(["--repo-root", str(REPO_ROOT)])
         self.assertEqual(rc_text, 0)
-        self.assertIn("ABI & Enum Parity Audit: PASS (10/10 checks passed)", buf_text.getvalue())
+        self.assertIn("ABI & Enum Parity Audit: PASS (11/11 checks passed)", buf_text.getvalue())
+
+
+class FourTargetCompatibilityTests(unittest.TestCase):
+    def test_four_target_ios_switch_passes_strictly_with_zero_warnings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _clone_audited_files(Path(tmp))
+            _upgrade_to_four_targets(root, pack_style="switch")
+            report = parity.verify_abi_parity(root, strict_pack_header=True)
+            self.assertTrue(report.ok, f"findings={report.findings}")
+            self.assertEqual(report.warnings, ())
+            self.assertEqual(
+                report.matrix["catalogTargets"],
+                {"windows": 1, "web": 2, "android": 3, "ios": 4},
+            )
+            self.assertEqual(
+                report.matrix["packHeaderMap"],
+                {"windows": 1, "web": 2, "android": 3, "ios": 4},
+            )
+            self.assertEqual(report.matrix["projectTargets"], ["android", "ios", "web", "windows"])
+
+    def test_four_target_ios_helper_and_project_const_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _clone_audited_files(Path(tmp))
+            _upgrade_to_four_targets(root, pack_style="helper", project_const=True)
+            report = parity.verify_abi_parity(root, strict_pack_header=True)
+            self.assertTrue(report.ok, f"findings={report.findings}")
+            self.assertEqual(report.warnings, ())
+
+    def test_four_target_ios_static_cast_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _clone_audited_files(Path(tmp))
+            _upgrade_to_four_targets(root, pack_style="static_cast")
+            report = parity.verify_abi_parity(root, strict_pack_header=True)
+            self.assertTrue(report.ok, f"findings={report.findings}")
+            self.assertTrue(report.matrix["packUsesStaticCast"])
 
 
 class ParserUnitTests(unittest.TestCase):
@@ -152,11 +288,11 @@ class ParserUnitTests(unittest.TestCase):
 
 
 class NegativeMutationTests(unittest.TestCase):
-    def _run_mutated(self, mutator) -> parity.ParityReport:
+    def _run_mutated(self, mutator, *, strict_pack_header: bool = False) -> parity.ParityReport:
         with tempfile.TemporaryDirectory() as tmp:
             root = _clone_audited_files(Path(tmp))
             mutator(root)
-            return parity.verify_abi_parity(root)
+            return parity.verify_abi_parity(root, strict_pack_header=strict_pack_header)
 
     def _assert_has_code(self, report: parity.ParityReport, expected_code: str) -> None:
         self.assertFalse(report.ok, f"expected failure with code {expected_code!r}, but report passed")
@@ -182,6 +318,109 @@ class NegativeMutationTests(unittest.TestCase):
             payload = json.loads(buf.getvalue())
             self.assertFalse(payload["ok"])
             self.assertTrue(any(f["code"] == "runtime_version_mismatch" for f in payload["findings"]))
+
+    # --- pack.cpp & library_project.py mutations ---
+    def test_strict_pack_header_catches_baseline_legacy_ternary(self) -> None:
+        report = self._run_mutated(lambda _root: None, strict_pack_header=True)
+        # Only expected to fail when the repo still has the legacy ternary.
+        if report.matrix.get("catalogTargets") == {"windows": 1, "web": 2, "android": 3}:
+            self._assert_has_code(report, "pack_header_target_mismatch")
+
+    def test_pack_cpp_wrong_two_way_ternary_fails_even_without_strict_flag(self) -> None:
+        def mutate(root: Path) -> None:
+            _mutate_text(
+                root,
+                "pack_cpp",
+                "    const uint8_t targetCode = TargetCode(directory.info.target);\n"
+                "    if (!targetCode) {\n"
+                "        return Fail(Status::Invalid, Fault::Argument, file);\n"
+                "    }\n"
+                "\n"
+                "    // NPK1 v1 encodes a little-endian count, four reserved zero bytes and two independent pins.\n"
+                "    uint8_t expected[kPackHeader] = {'N', 'P', 'K', '1', 1, 0};\n"
+                "    expected[6] = targetCode;",
+                "    // NPK1 v1 encodes a little-endian count, four reserved zero bytes and two independent pins.\n"
+                "    uint8_t expected[kPackHeader] = {'N', 'P', 'K', '1', 1, 0};\n"
+                "    expected[6] = directory.info.target == Target::Windows ? 1 : 9;",
+            )
+
+        report = self._run_mutated(mutate)
+        self._assert_has_code(report, "pack_header_target_mismatch")
+
+    def test_pack_cpp_missing_ios_in_four_target_tree_fails_closed(self) -> None:
+        def mutate(root: Path) -> None:
+            _upgrade_to_four_targets(root, pack_style="switch")
+            _mutate_text(
+                root,
+                "pack_cpp",
+                "    case Target::Ios: expected[6] = 4; break;\n",
+                "",
+            )
+
+        report = self._run_mutated(mutate)
+        self._assert_has_code(report, "pack_header_target_mismatch")
+
+    def test_pack_cpp_wrong_ios_byte_fails_closed(self) -> None:
+        def mutate(root: Path) -> None:
+            _upgrade_to_four_targets(root, pack_style="switch")
+            _mutate_text(
+                root,
+                "pack_cpp",
+                "case Target::Ios: expected[6] = 4;",
+                "case Target::Ios: expected[6] = 5;",
+            )
+
+        report = self._run_mutated(mutate)
+        self._assert_has_code(report, "pack_header_target_mismatch")
+
+    def test_pack_cpp_guard_missing_android_fails_closed(self) -> None:
+        def mutate(root: Path) -> None:
+            _mutate_text(
+                root,
+                "pack_cpp",
+                "    case Target::Android:\n        return 3;\n",
+                "",
+            )
+
+        report = self._run_mutated(mutate)
+        self._assert_has_code(report, "pack_target_guard_drift")
+
+    def test_library_project_target_whitelist_drift_fails_closed(self) -> None:
+        def mutate(root: Path) -> None:
+            _mutate_text(
+                root,
+                "library_project_py",
+                '_TARGETS = ("windows", "web", "android", "ios")',
+                '_TARGETS = ("windows", "web")',
+            )
+
+        report = self._run_mutated(mutate)
+        self._assert_has_code(report, "library_project_targets_drift")
+
+    def test_library_project_receipt_target_drift_fails_closed(self) -> None:
+        def mutate(root: Path) -> None:
+            _upgrade_to_four_targets(root, pack_style="switch")
+            _mutate_text(
+                root,
+                "library_project_py",
+                'receipt.get("target") in ("windows", "web", "android", "ios")',
+                'receipt.get("target") in ("windows", "web", "android")',
+            )
+
+        report = self._run_mutated(mutate)
+        self._assert_has_code(report, "library_project_targets_drift")
+
+    def test_library_project_profile_whitelist_drift_fails_closed(self) -> None:
+        def mutate(root: Path) -> None:
+            _mutate_text(
+                root,
+                "library_project_py",
+                'profile in ("development", "shipping")',
+                'profile in ("development", "shipping", "staging")',
+            )
+
+        report = self._run_mutated(mutate)
+        self._assert_has_code(report, "library_project_profiles_drift")
 
     # --- abi.json mutations ---
     def test_abi_duplicate_json_key_rejected(self) -> None:
@@ -369,12 +608,13 @@ class NegativeMutationTests(unittest.TestCase):
             _mutate_text(
                 root,
                 "resources_hpp",
-                "enum class Target : uint32_t { None, Windows, Web, Android };",
                 "enum class Target : uint32_t { None, Windows, Web, Android, Ios };",
+                "enum class Target : uint32_t { None, Windows, Web, Android, Ios, Linux };",
             )
 
         report = self._run_mutated(mutate)
         self._assert_has_code(report, "target_enum_drift")
+        self._assert_has_code(report, "pack_target_guard_drift")
 
     def test_resources_kind_explicit_value_drift_detected(self) -> None:
         def mutate(root: Path) -> None:
@@ -421,8 +661,8 @@ class NegativeMutationTests(unittest.TestCase):
             _mutate_text(
                 root,
                 "library_catalog_py",
-                '_TARGET = {"windows": 1, "web": 2, "android": 3}',
-                '_TARGET = {"windows": 1, "web": 2, "android": 4}',
+                '_TARGET = {"windows": 1, "web": 2, "android": 3, "ios": 4}',
+                '_TARGET = {"windows": 1, "web": 2, "android": 5, "ios": 4}',
             )
 
         report = self._run_mutated(mutate)
@@ -445,8 +685,8 @@ class NegativeMutationTests(unittest.TestCase):
             _mutate_text(
                 root,
                 "library_catalog_py",
-                '_TARGET = {"windows": 1, "web": 2, "android": 3}',
-                '_TARGET = {"windows": 1, "web": 2, "android": 3, "web": 2}',
+                '_TARGET = {"windows": 1, "web": 2, "android": 3, "ios": 4}',
+                '_TARGET = {"windows": 1, "web": 2, "android": 3, "ios": 4, "web": 2}',
             )
 
         report = self._run_mutated(mutate)
@@ -494,8 +734,8 @@ class NegativeMutationTests(unittest.TestCase):
             _mutate_text(
                 root,
                 "platform_py",
-                '"android": ("NovaGame.apk", "gles3")}',
-                '"android": ("NovaGame.apk", "gles3"), "ios": ("NovaGame.ipa", "metal")}',
+                '"ios": ("NovaGame.ipa", "metal")}',
+                '"ios": ("NovaGame.ipa", "metal"), "linux": ("NovaGame", "vulkan")}',
             )
 
         report = self._run_mutated(mutate)

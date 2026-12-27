@@ -121,6 +121,10 @@ OUTSIDE_BATCH_CLASSIFICATION = {
         "device_or_external_blocked",
         "LBSHIP-04 offline APK verifier needs a pinned Android arm64 build; physical Android device runs remain required",
     ),
+    "tests/library/platform/android/verify_gles3_log.py": (
+        "device_or_external_blocked",
+        "LBSHIP-04 Android GLES3/host log verifier requires captured physical Android ARM64 NOVA_ANDROID streams",
+    ),
     "tests/library/platform/android/verify_vulkan_log.py": (
         "device_or_external_blocked",
         "LBSHIP-04 Android Vulkan/host log verifier requires captured physical Android ARM64 NOVA_VULKAN and NOVA_ANDROID streams",

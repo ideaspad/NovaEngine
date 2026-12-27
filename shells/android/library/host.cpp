@@ -32,6 +32,7 @@ constexpr const char* kBackendName = "gles3";
 struct AndroidHost {
     app::Application application{};
     ANativeWindow* window = nullptr;
+    void* entry = nullptr;
     uint64_t frame = 0;
     uint64_t generation = 1;
     bool started = false;
@@ -47,6 +48,114 @@ struct AndroidHost {
 };
 
 AndroidHost g_host{};
+
+void ResetHostState() noexcept {
+    g_host.started = false;
+    g_host.stopping = false;
+    g_host.stopError = Status::Ok;
+    g_host.active = false;
+    g_host.lost = false;
+    g_host.frame = 0;
+    g_host.generation = 1;
+    g_host.read = true;
+    g_host.entry = nullptr;
+    g_host.dirP[0] = '\0';
+    g_host.dirQ[0] = '\0';
+}
+
+void ReleasePixelBuffer() noexcept {
+    free(g_host.pixels);
+    g_host.pixels = nullptr;
+    g_host.capacity = 0;
+}
+
+Status DrainStop(app::Application& application) noexcept {
+    constexpr uint32_t kMaxStopPumps = 1024;
+    Status status = Status::Pending;
+    for (uint32_t i = 0; i < kMaxStopPumps; ++i) {
+        status = app::Stop(application);
+        if (status != Status::Pending) {
+            return status;
+        }
+    }
+    return status;
+}
+
+Status BuildConfig(ANativeWindow* window, uint32_t width, uint32_t height, uint64_t generation, void* entry,
+                   app::Config& out) noexcept {
+    out = {};
+    out.surface = {window, nullptr, width, height, 1, generation};
+    out.target = r::Target::Android;
+    out.profile = NOVA_LIBRARY_DEVELOPMENT ? r::Profile::Development : r::Profile::Shipping;
+    out.abi = app::kAbi;
+    out.packages[0] = {g_host.dirP, app::kPackages[0].compatibility, app::kPackages[0].delivery};
+    out.packages[1] = {g_host.dirQ, app::kPackages[1].compatibility, app::kPackages[1].delivery};
+
+#if NOVA_LIBRARY_MANAGED
+    if (!entry || reinterpret_cast<NovaLangEntryFn>(entry)(&NovaLangBind, &out.game) != NOVA_LANG_OK) {
+        return Status::Incompatible;
+    }
+#else
+    if (entry || !project::BindNative(out.game)) {
+        return Status::Incompatible;
+    }
+#endif
+    return Status::Ok;
+}
+
+Status RecreateApplication(ANativeWindow* nextWin, uint32_t width, uint32_t height, uint64_t generation) noexcept {
+#if NOVA_LIBRARY_MANAGED
+    if (!g_host.entry) {
+        ANativeWindow_release(nextWin);
+        return Status::Incompatible;
+    }
+#else
+    if (g_host.entry) {
+        ANativeWindow_release(nextWin);
+        return Status::Incompatible;
+    }
+#endif
+    const Status stopped = DrainStop(g_host.application);
+    if (stopped != Status::Ok) {
+        ANativeWindow_release(nextWin);
+        if (stopped != Status::Pending) {
+            ReleasePixelBuffer();
+            if (g_host.window && g_host.window != nextWin) {
+                ANativeWindow_release(g_host.window);
+                g_host.window = nullptr;
+            }
+            ResetHostState();
+        }
+        return stopped;
+    }
+    app::Config config{};
+    Status result = BuildConfig(nextWin, width, height, generation, g_host.entry, config);
+    if (result == Status::Ok) {
+        result = app::Open(g_host.application, config);
+    }
+    if (result == Status::Ok) {
+        result = SetSuspended(g_host.application.runtime, true);
+    }
+    if (result != Status::Ok) {
+        (void)DrainStop(g_host.application);
+        ReleasePixelBuffer();
+        ANativeWindow_release(nextWin);
+        if (g_host.window && g_host.window != nextWin) {
+            ANativeWindow_release(g_host.window);
+            g_host.window = nullptr;
+        }
+        ResetHostState();
+        return result;
+    }
+    if (g_host.window && g_host.window != nextWin) {
+        ANativeWindow_release(g_host.window);
+    }
+    g_host.window = nextWin;
+    g_host.frame = 0;
+    g_host.lost = false;
+    g_host.read = true;
+    return Status::Ok;
+}
 
 uint64_t MonotonicNs() noexcept {
     struct timespec ts {};
@@ -222,24 +331,12 @@ int NovaAndroidStart(void* entry, void* nativeWindow, const char* contentRoot, i
     ANativeWindow_acquire(window);
 
     app::Config config{};
-    config.surface = {window, nullptr, static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1, 1};
-    config.target = r::Target::Android;
-    config.profile = NOVA_LIBRARY_DEVELOPMENT ? r::Profile::Development : r::Profile::Shipping;
-    config.abi = app::kAbi;
-    config.packages[0] = {g_host.dirP, app::kPackages[0].compatibility, app::kPackages[0].delivery};
-    config.packages[1] = {g_host.dirQ, app::kPackages[1].compatibility, app::kPackages[1].delivery};
-
-#if NOVA_LIBRARY_MANAGED
-    if (!entry || reinterpret_cast<NovaLangEntryFn>(entry)(&NovaLangBind, &config.game) != NOVA_LANG_OK) {
+    const Status configured =
+        BuildConfig(window, static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1, entry, config);
+    if (configured != Status::Ok) {
         ANativeWindow_release(window);
-        return Result(Status::Incompatible);
+        return Result(configured);
     }
-#else
-    if (entry || !project::BindNative(config.game)) {
-        ANativeWindow_release(window);
-        return Result(Status::Incompatible);
-    }
-#endif
 
     const Status reserved = Reserve(config.surface.width, config.surface.height);
     if (reserved != Status::Ok) {
@@ -247,8 +344,15 @@ int NovaAndroidStart(void* entry, void* nativeWindow, const char* contentRoot, i
         return Result(reserved);
     }
     g_host.window = window;
+    g_host.entry = entry;
+    g_host.frame = 0;
     g_host.generation = 1;
     g_host.started = true;
+    g_host.stopping = false;
+    g_host.stopError = Status::Ok;
+    g_host.active = false;
+    g_host.lost = false;
+    g_host.read = true;
     const Status opened = app::Open(g_host.application, config);
     __android_log_print(
         ANDROID_LOG_INFO, kLogTag,
@@ -257,10 +361,11 @@ int NovaAndroidStart(void* entry, void* nativeWindow, const char* contentRoot, i
         kBackendName, NOVA_LIBRARY_BUILD_ID, g_host.application.runtime.id, g_host.application.runtime.generation,
         config.abi, Boolean(NOVA_LIBRARY_MANAGED != 0), Boolean(NOVA_LIBRARY_DEVELOPMENT != 0), Result(opened));
     if (opened != Status::Ok) {
-        (void)app::Stop(g_host.application);
-        g_host.started = false;
+        (void)DrainStop(g_host.application);
+        ReleasePixelBuffer();
         ANativeWindow_release(g_host.window);
         g_host.window = nullptr;
+        ResetHostState();
     }
     return Result(opened);
 }
@@ -299,15 +404,45 @@ int NovaAndroidState(int flags, void* nativeWindow, int width, int height) noexc
         target.width = static_cast<uint32_t>(width);
         target.height = static_cast<uint32_t>(height);
         target.generation = ++g_host.generation;
-        const Status changed =
-            (g_host.lost || windowChanged) ? app::Recover(application, target) : app::Resize(application, target);
+
+        Status changed = Status::Ok;
+        bool reopened = false;
+        if (g_host.lost || windowChanged) {
+            changed = app::Recover(application, target);
+            if (changed == Status::Conflict) {
+                // Display is still Ready (driver did not report device loss).
+                // On the same ANativeWindow, Resize reconfigures the swapchain in-place;
+                // on a newly created ANativeWindow, cleanly recreate the Application.
+                if (!windowChanged) {
+                    changed = app::Resize(application, target);
+                    if (changed == Status::Unavailable) {
+                        g::Stats gpu{};
+                        if (g::Inspect(*application.display, gpu) == Status::Ok && gpu.state == g::State::Lost) {
+                            changed = app::Recover(application, target);
+                        }
+                    }
+                } else {
+                    reopened = true;
+                    changed = RecreateApplication(nextWin, target.width, target.height, target.generation);
+                }
+            }
+        } else {
+            changed = app::Resize(application, target);
+            if (changed == Status::Unavailable) {
+                g::Stats gpu{};
+                if (g::Inspect(*application.display, gpu) == Status::Ok && gpu.state == g::State::Lost) {
+                    changed = app::Recover(application, target);
+                }
+            }
+        }
+
         if (changed != Status::Ok) {
-            if (nextWin != g_host.window) {
+            if (!reopened && nextWin != g_host.window) {
                 ANativeWindow_release(nextWin);
             }
             return Result(changed);
         }
-        if (nextWin != g_host.window) {
+        if (!reopened && nextWin != g_host.window) {
             if (g_host.window) {
                 ANativeWindow_release(g_host.window);
             }
@@ -412,14 +547,13 @@ int NovaAndroidStop() noexcept {
     const Status cleanup = app::Stop(g_host.application);
     const Status stopped = cleanup == Status::Ok ? g_host.stopError : cleanup;
     if (stopped != Status::Pending) {
-        free(g_host.pixels);
-        g_host.pixels = nullptr;
-        g_host.capacity = 0;
+        ReleasePixelBuffer();
         if (g_host.window) {
             ANativeWindow_release(g_host.window);
             g_host.window = nullptr;
         }
-        g_host.started = false;
+        const uint64_t finalFrame = g_host.frame;
+        ResetHostState();
         const project::Game& game = g_host.application.finalGame;
         __android_log_print(
             ANDROID_LOG_INFO, kLogTag,
@@ -427,7 +561,7 @@ int NovaAndroidStop() noexcept {
             ",\"status\":%d,\"runtime\":%u,\"display\":%s,\"state\":%s,\"gameFrames\":%" PRIu64
             ",\"callbacks\":%" PRIu64 ",\"settled\":%" PRIu64 ",\"cancelled\":%" PRIu64
             ",\"sourceReferences\":%" PRIu64 "}",
-            kBackendName, g_host.frame, Result(stopped), g_host.application.runtime.id,
+            kBackendName, finalFrame, Result(stopped), g_host.application.runtime.id,
             Boolean(g_host.application.display != nullptr), Boolean(g_host.application.state != nullptr), game.frames,
             game.callbacks, game.settled, game.cancelled, g_host.application.sourceReferences);
     }

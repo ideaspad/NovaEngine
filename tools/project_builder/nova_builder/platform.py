@@ -34,10 +34,16 @@ _SOURCES = {
         ("templates/library/android", "android", "CMakeLists.txt AndroidManifest.xml"),
         ("engine/modules/managed/android", "managed", "NovaAndroid.csproj MainActivity.cs"),
     ),
+    "ios": (
+        ("shells/ios/library", "ios", "host.hpp host.mm"),
+        ("templates/library/ios", "ios", "CMakeLists.txt Info.plist.in"),
+        ("engine/modules/managed/ios", "managed", "NovaIos.csproj AppDelegate.cs"),
+    ),
 }
 _ENTRY = {"windows": ("NovaGame.exe", "d3d12"), "web": ("index.html", "webgl2"),
-          "android": ("NovaGame.apk", "gles3")}
+          "android": ("NovaGame.apk", "gles3"), "ios": ("NovaGame.ipa", "metal")}
 _ANDROID_BACKENDS = ("gles3", "vulkan")
+_IOS_BACKENDS = ("metal",)
 _ABI = {"development": 1, "shipping": 3}
 _LANGUAGES = ("native", "managed")
 
@@ -244,6 +250,9 @@ def _header(contents, abi):
 
 
 def _tools(target, managed, options):
+    if target == "ios":
+        from . import platform_ios
+        platform_ios.require_macos_host()
     paths = {"cmake": "cmake", "ninja": "ninja"}
     if target == "windows":
         paths.update(compiler="cl", linker="link", inspector="dumpbin")
@@ -298,6 +307,30 @@ def _tools(target, managed, options):
         aapt2 = bt / ("aapt2.exe" if sys.platform == "win32" else "aapt2")
         files["aapt2"] = _sha(aapt2)
         files["backend"] = options.get("backend", "gles3")
+    if target == "ios":
+        from . import platform_ios
+        probe_env = os.environ.copy()
+        xcode = options.get("xcode")
+        if xcode is not None:
+            dev_dir = xcode / "Contents/Developer" if (xcode / "Contents/Developer").is_dir() else xcode
+            _check(dev_dir.is_dir(), f"invalid Xcode developer directory: {xcode}")
+            probe_env["DEVELOPER_DIR"] = str(dev_dir)
+        xcodebuild = shutil.which("xcodebuild", path=probe_env.get("PATH"))
+        xcrun = shutil.which("xcrun", path=probe_env.get("PATH"))
+        _check(xcodebuild, "missing tool xcodebuild for ios")
+        _check(xcrun, "missing tool xcrun for ios")
+        files["xcodebuild"] = _sha(Path(xcodebuild))
+        files["xcrun"] = _sha(Path(xcrun))
+        ver = subprocess.run([xcodebuild, "-version"], env=probe_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        _check(ver.returncode == 0, "xcodebuild -version failed for ios")
+        xcode_ver, _, xcode_build = platform_ios.parse_xcodebuild_version_output(
+            ver.stdout.decode("utf-8-sig", errors="replace")
+        )
+        files["xcodeVersion"] = xcode_ver
+        files["xcodeBuild"] = xcode_build
+        files["backend"] = "metal"
+        files["minimumOS"] = platform_ios.IOS_MIN_VERSION_STR
+        files["targetTriple"] = platform_ios.TARGET_TRIPLE
     return files
 
 
@@ -330,6 +363,74 @@ def _linked_image(app: Path, receipt: dict):
             else:
                 _check("lib/arm64-v8a/libcoreclr.so" not in names and not any(n.endswith(".dll") for n in names),
                        "native Android APK must not embed CoreCLR or managed assemblies")
+        return
+    if target == "ios":
+        import zipfile
+        from . import platform_ios
+        ipa = app / "NovaGame.ipa"
+        _check(ipa.is_file(), "missing NovaGame.ipa")
+        with zipfile.ZipFile(ipa, "r") as zf:
+            names = set(zf.namelist())
+            plist_entry = "Payload/NovaGame.app/Info.plist"
+            exe_entry = "Payload/NovaGame.app/NovaGame"
+            _check(plist_entry in names, "missing Payload/NovaGame.app/Info.plist in IPA")
+            _check(exe_entry in names, "missing Payload/NovaGame.app/NovaGame in IPA")
+            plist_bytes = zf.read(plist_entry)
+            platform_ios.check_info_plist(plist_bytes, expected_build_id=receipt["buildId"])
+            payload = zf.read(exe_entry)
+            platform_ios.inspect_macho_binary(
+                payload,
+                expected_min_ios=platform_ios.IOS_MIN_VERSION_PACKED,
+                require_system_frameworks=True,
+            )
+            identifiers = [receipt["buildId"], *(entry["delivery"] for entry in receipt["content"].values())]
+            _check(all(key.encode("ascii") in payload for key in identifiers),
+                   "iOS host executable does not match application or content identity")
+            for slot in ("p", "q"):
+                for fname in ("delivery.json", "catalog.json", "startup.pack", "onDemand.pack"):
+                    asset_name = f"Payload/NovaGame.app/{slot}/{fname}"
+                    _check(asset_name in names, f"missing {asset_name} in IPA")
+                    _check(hashlib.sha256(zf.read(asset_name)).hexdigest() == receipt["files"][f"{slot}/{fname}"],
+                           f"IPA asset mismatch for {asset_name}")
+            for entry in sorted(names):
+                if entry.endswith("/"):
+                    continue
+                low = entry.lower()
+                rel = entry[len("Payload/NovaGame.app/"):] if entry.startswith("Payload/NovaGame.app/") else entry
+                rel_low = rel.lower()
+                _check(
+                    not rel_low.startswith("frameworks/")
+                    and ".framework/" not in low
+                    and ".xcframework/" not in low
+                    and not any(low.endswith(sfx) for sfx in platform_ios.FORBIDDEN_BUNDLE_SUFFIXES),
+                    f"iOS IPA violates App Store static-only policy: {entry}",
+                )
+            if receipt["profile"] == "shipping":
+                _check(not any(n.lower().endswith("sources.json") for n in names),
+                       "shipping IPA contains sources.json")
+                for sym in platform_ios.FORBIDDEN_SHIPPING_SYMBOLS:
+                    _check(sym.encode("ascii") not in payload,
+                           f"shipping IPA contains forbidden development symbol {sym}")
+                platform_ios._scan_text_for_local_paths(payload, exe_entry)
+                platform_ios._scan_text_for_local_paths(plist_bytes, plist_entry)
+            if managed:
+                managed_markers = (
+                    b"Desktop.Game.Enter", b"Nova.IosHost", b"NovaMetalView",
+                    b"NovaIos", b"System.Private.CoreLib", b"Microsoft.iOS", b"Nova.Language",
+                )
+                has_marker = any(m in payload for m in managed_markers)
+                has_aot = any(n.lower().endswith((".dll", ".aotdata")) for n in names)
+                _check(has_marker or has_aot, "managed iOS IPA missing managed runtime or entry evidence")
+            else:
+                _check(
+                    not any(
+                        n.lower().endswith((".dll", ".aotdata"))
+                        or "coreclr" in n.lower()
+                        or "monosgen" in n.lower()
+                        for n in names
+                    ),
+                    "native iOS IPA must not embed managed assemblies or VM runtimes",
+                )
         return
     if windows:
         binary = app / "NovaGame.exe"
@@ -385,7 +486,7 @@ def _deployment(app: Path, receipt: dict):
             required.update(("Game.dll", "Game.deps.json", "Game.runtimeconfig.json", receipt["runtime"]["hostfxr"]))
             paths = {name for name in paths if not name.startswith("dotnet/")}
             paths.add(receipt["runtime"]["hostfxr"])
-    elif target == "android":
+    elif target in ("android", "ios"):
         pass
     else:
         required.update(("main.js", "bootstrap.js"))
@@ -427,9 +528,24 @@ def build(*, kit_pin: str, project: Path, base: Path, base_pin: str, alternate: 
         options["backend"] = backend_name
         if paths.get("nuget_cache"):
             options["nuget_cache"] = paths["nuget_cache"].resolve(strict=True)
+    elif target == "ios":
+        from . import platform_ios
+        backend_name = paths.get("backend") or "metal"
+        _check(backend_name in _IOS_BACKENDS,
+               f"unsupported iOS backend {backend_name} (ADR-0031 permits metal only)")
+        options["backend"] = backend_name
+        for opt_path in ("xcode", "nuget_cache", "provisioning_profile", "entitlements"):
+            if paths.get(opt_path):
+                options[opt_path] = Path(paths[opt_path]).resolve(strict=True)
+        for opt_str in ("bundle_id", "app_version", "build_number", "signing_identity"):
+            if paths.get(opt_str):
+                options[opt_str] = str(paths[opt_str])
     for name in required:
         _check(paths.get(name), f"missing --{name.replace('_', '-')}")
         options[name] = paths[name].resolve(strict=True)
+    if target == "ios":
+        from . import platform_ios
+        platform_ios.require_macos_host()
     project_files = _files(project)
     _check(project_files.keys() == _PROJECT, f"expected project files {sorted(_PROJECT)}")
     content = _pair(base, base_pin, alternate, alternate_pin, target, profile)
@@ -504,9 +620,12 @@ def main(argv=None):
     app.add_argument("--profile", required=True, choices=_ABI)
     app.add_argument("--language", required=True, choices=_LANGUAGES)
     app.add_argument("--jobs", type=int, default=2)
-    for tool in ("dotnet", "emscripten", "cache", "build-node", "feed", "ndk", "android-sdk", "java", "nuget-cache"):
+    for tool in ("dotnet", "emscripten", "cache", "build-node", "feed", "ndk", "android-sdk", "java",
+                 "nuget-cache", "xcode", "provisioning-profile", "entitlements"):
         app.add_argument("--" + tool, type=Path)
-    app.add_argument("--backend", choices=_ANDROID_BACKENDS, default="gles3")
+    for ios_opt in ("bundle-id", "app-version", "build-number", "signing-identity"):
+        app.add_argument("--" + ios_opt)
+    app.add_argument("--backend", choices=_ANDROID_BACKENDS, default=None)
     app.add_argument("--out", type=Path, required=True)
     check = commands.add_parser("verify", help="verify an application against a saved receipt", allow_abbrev=False)
     check.add_argument("--package", type=Path, required=True)

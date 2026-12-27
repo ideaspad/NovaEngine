@@ -13,6 +13,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
+#if !defined(_WIN32) || defined(NOVA_ANDROID_POSIX_SHIMS)
+#include <sched.h>
+#endif
 
 extern "C" {
 int NovaAndroidStart(void* entry, void* nativeWindow, const char* contentRoot, int width, int height) noexcept;
@@ -52,6 +56,30 @@ bool MakeDir(const char* path) noexcept {
     return mkdir(path, 0700) == 0 || errno == EEXIST;
 }
 
+constexpr bool Truncated(int written, size_t capacity) noexcept {
+    return written <= 0 || static_cast<size_t>(written) >= capacity;
+}
+
+NativeShell* ShellFrom(ANativeActivity* activity) noexcept {
+    return activity ? static_cast<NativeShell*>(activity->instance) : nullptr;
+}
+
+void ResetPointer(NativeShell& shell) noexcept {
+    shell.pointerDown = false;
+    shell.pointerId = -1;
+}
+
+void YieldStop() noexcept {
+#if !defined(_WIN32) || defined(NOVA_ANDROID_POSIX_SHIMS)
+    if (sched_yield() != 0) {
+        struct timespec ts {};
+        ts.tv_sec = 0;
+        ts.tv_nsec = 1000000L;
+        (void)nanosleep(&ts, nullptr);
+    }
+#endif
+}
+
 bool ExtractAsset(AAssetManager* mgr, const char* assetRel, const char* dstPath) noexcept {
     AAsset* asset = AAssetManager_open(mgr, assetRel, AASSET_MODE_STREAMING);
     if (!asset) {
@@ -86,10 +114,13 @@ bool ExtractAsset(AAssetManager* mgr, const char* assetRel, const char* dstPath)
 }
 
 bool ExtractContent(ANativeActivity* activity, char (&root)[512]) noexcept {
-    if (!activity || !activity->internalDataPath || !activity->assetManager) {
+    if (!activity || !activity->internalDataPath || !activity->internalDataPath[0] || !activity->assetManager) {
         return false;
     }
-    if (snprintf(root, sizeof(root), "%s/nova_content", activity->internalDataPath) <= 0) {
+    const int rootLen = snprintf(root, sizeof(root), "%s/nova_content", activity->internalDataPath);
+    if (Truncated(rootLen, sizeof(root))) {
+        root[0] = '\0';
+        __android_log_print(ANDROID_LOG_ERROR, kTag, "content root path truncated");
         return false;
     }
     if (!MakeDir(root)) {
@@ -99,15 +130,23 @@ bool ExtractContent(ANativeActivity* activity, char (&root)[512]) noexcept {
     constexpr const char* kFiles[] = {"delivery.json", "catalog.json", "startup.pack", "onDemand.pack"};
     for (const char* dir : kDirs) {
         char sub[512]{};
-        snprintf(sub, sizeof(sub), "%s/%s", root, dir);
+        const int subLen = snprintf(sub, sizeof(sub), "%s/%s", root, dir);
+        if (Truncated(subLen, sizeof(sub))) {
+            __android_log_print(ANDROID_LOG_ERROR, kTag, "content subdir path truncated for %s", dir);
+            return false;
+        }
         if (!MakeDir(sub)) {
             return false;
         }
         for (const char* file : kFiles) {
             char rel[128]{};
             char dst[512]{};
-            snprintf(rel, sizeof(rel), "%s/%s", dir, file);
-            snprintf(dst, sizeof(dst), "%s/%s/%s", root, dir, file);
+            const int relLen = snprintf(rel, sizeof(rel), "%s/%s", dir, file);
+            const int dstLen = snprintf(dst, sizeof(dst), "%s/%s/%s", root, dir, file);
+            if (Truncated(relLen, sizeof(rel)) || Truncated(dstLen, sizeof(dst))) {
+                __android_log_print(ANDROID_LOG_ERROR, kTag, "asset path truncated for %s/%s", dir, file);
+                return false;
+            }
             if (!ExtractAsset(activity->assetManager, rel, dst)) {
                 __android_log_print(ANDROID_LOG_ERROR, kTag, "failed extracting asset %s", rel);
                 return false;
@@ -152,14 +191,12 @@ int OnInputEvent(int /*fd*/, int /*events*/, void* data) {
                 handled = 1;
             } else if ((masked == AMOTION_EVENT_ACTION_UP || masked == AMOTION_EVENT_ACTION_POINTER_UP) &&
                        shell->pointerDown && pid == shell->pointerId) {
-                shell->pointerDown = false;
-                shell->pointerId = -1;
+                ResetPointer(*shell);
                 (void)NovaAndroidInput(kUncapture, 1, x, y);
                 (void)NovaAndroidTick();
                 handled = 1;
             } else if (masked == AMOTION_EVENT_ACTION_CANCEL && shell->pointerDown) {
-                shell->pointerDown = false;
-                shell->pointerId = -1;
+                ResetPointer(*shell);
                 SyncState(*shell, false, true);
                 handled = 1;
             }
@@ -170,13 +207,19 @@ int OnInputEvent(int /*fd*/, int /*events*/, void* data) {
 }
 
 void OnStart(ANativeActivity* activity) {
-    auto* shell = static_cast<NativeShell*>(activity->instance);
+    NativeShell* shell = ShellFrom(activity);
+    if (!shell) {
+        return;
+    }
     shell->visible = true;
     SyncState(*shell);
 }
 
 void OnResume(ANativeActivity* activity) {
-    auto* shell = static_cast<NativeShell*>(activity->instance);
+    NativeShell* shell = ShellFrom(activity);
+    if (!shell) {
+        return;
+    }
     shell->visible = true;
     SyncState(*shell);
     if (shell->started) {
@@ -185,21 +228,33 @@ void OnResume(ANativeActivity* activity) {
 }
 
 void OnPause(ANativeActivity* activity) {
-    auto* shell = static_cast<NativeShell*>(activity->instance);
+    NativeShell* shell = ShellFrom(activity);
+    if (!shell) {
+        return;
+    }
     shell->visible = false;
-    shell->pointerDown = false;
+    ResetPointer(*shell);
     SyncState(*shell, false, true);
 }
 
 void OnStop(ANativeActivity* activity) {
-    auto* shell = static_cast<NativeShell*>(activity->instance);
+    NativeShell* shell = ShellFrom(activity);
+    if (!shell) {
+        return;
+    }
     shell->visible = false;
     SyncState(*shell);
 }
 
 void OnWindowFocusChanged(ANativeActivity* activity, int hasFocus) {
-    auto* shell = static_cast<NativeShell*>(activity->instance);
+    NativeShell* shell = ShellFrom(activity);
+    if (!shell) {
+        return;
+    }
     shell->focused = hasFocus != 0;
+    if (!shell->focused) {
+        ResetPointer(*shell);
+    }
     SyncState(*shell, false, !shell->focused);
     if (shell->started && shell->focused && shell->visible) {
         (void)NovaAndroidTick();
@@ -207,7 +262,10 @@ void OnWindowFocusChanged(ANativeActivity* activity, int hasFocus) {
 }
 
 void OnNativeWindowCreated(ANativeActivity* activity, ANativeWindow* window) {
-    auto* shell = static_cast<NativeShell*>(activity->instance);
+    NativeShell* shell = ShellFrom(activity);
+    if (!shell || !window) {
+        return;
+    }
     shell->window = window;
     shell->width = ANativeWindow_getWidth(window);
     shell->height = ANativeWindow_getHeight(window);
@@ -224,7 +282,10 @@ void OnNativeWindowCreated(ANativeActivity* activity, ANativeWindow* window) {
 }
 
 void OnNativeWindowResized(ANativeActivity* activity, ANativeWindow* window) {
-    auto* shell = static_cast<NativeShell*>(activity->instance);
+    NativeShell* shell = ShellFrom(activity);
+    if (!shell || !window) {
+        return;
+    }
     shell->window = window;
     shell->width = ANativeWindow_getWidth(window);
     shell->height = ANativeWindow_getHeight(window);
@@ -235,15 +296,22 @@ void OnNativeWindowResized(ANativeActivity* activity, ANativeWindow* window) {
 }
 
 void OnNativeWindowDestroyed(ANativeActivity* activity, ANativeWindow* /*window*/) {
-    auto* shell = static_cast<NativeShell*>(activity->instance);
+    NativeShell* shell = ShellFrom(activity);
+    if (!shell) {
+        return;
+    }
     shell->window = nullptr;
     shell->width = 0;
     shell->height = 0;
+    ResetPointer(*shell);
     SyncState(*shell, true, true);
 }
 
 void OnInputQueueCreated(ANativeActivity* activity, AInputQueue* queue) {
-    auto* shell = static_cast<NativeShell*>(activity->instance);
+    NativeShell* shell = ShellFrom(activity);
+    if (!shell || !queue) {
+        return;
+    }
     shell->queue = queue;
     shell->looper = ALooper_forThread();
     if (shell->looper) {
@@ -252,25 +320,37 @@ void OnInputQueueCreated(ANativeActivity* activity, AInputQueue* queue) {
 }
 
 void OnInputQueueDestroyed(ANativeActivity* activity, AInputQueue* queue) {
-    auto* shell = static_cast<NativeShell*>(activity->instance);
-    AInputQueue_detachLooper(queue);
-    shell->queue = nullptr;
+    NativeShell* shell = ShellFrom(activity);
+    if (!shell) {
+        return;
+    }
+    if (queue) {
+        AInputQueue_detachLooper(queue);
+    }
+    if (!queue || shell->queue == queue) {
+        shell->queue = nullptr;
+    }
 }
 
 void OnDestroy(ANativeActivity* activity) {
-    auto* shell = static_cast<NativeShell*>(activity->instance);
-    if (shell) {
-        while (NovaAndroidStop() == 1) {
-        }
-        delete shell;
-        activity->instance = nullptr;
+    NativeShell* shell = ShellFrom(activity);
+    if (!shell) {
+        return;
     }
+    while (NovaAndroidStop() == 1) {
+        YieldStop();
+    }
+    delete shell;
+    activity->instance = nullptr;
 }
 
 } // namespace
 
 extern "C" __attribute__((visibility("default"))) void ANativeActivity_onCreate(
     ANativeActivity* activity, void* /*savedState*/, size_t /*savedStateSize*/) {
+    if (!activity || !activity->callbacks) {
+        return;
+    }
     auto* shell = new (std::nothrow) NativeShell{};
     if (!shell) {
         return;

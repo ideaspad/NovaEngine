@@ -13,6 +13,10 @@
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
     <Deterministic>true</Deterministic>
     <ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>
+    <NovaDevelopment Condition="'$(NovaDevelopment)' == '' and '$(NovaShipping)' == 'true'">false</NovaDevelopment>
+    <NovaDevelopment Condition="'$(NovaDevelopment)' == ''">true</NovaDevelopment>
+    <AndroidIncludeDebugSymbols Condition="'$(NovaDevelopment)' != 'true'">false</AndroidIncludeDebugSymbols>
+    <AndroidManifest Condition="'$(AndroidManifest)' == '' and Exists('AndroidManifest.xml')">AndroidManifest.xml</AndroidManifest>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="MainActivity.cs" />
@@ -23,4 +27,19 @@
     <AndroidAsset Include="$(NovaContentDir)/p/**" Link="p/%(RecursiveDir)%(Filename)%(Extension)" />
     <AndroidAsset Include="$(NovaContentDir)/q/**" Link="q/%(RecursiveDir)%(Filename)%(Extension)" />
   </ItemGroup>
+  <!-- Strip CoreCLR diagnostic DAC/DBI libraries in Shipping builds; preserve in Development. -->
+  <ItemGroup Condition="'$(NovaDevelopment)' != 'true'">
+    <_ExcludedNativeLibraries Include="libmscordaccore" />
+    <_ExcludedNativeLibraries Include="libmscordbi" />
+  </ItemGroup>
+  <Target Name="_NovaStripShippingCoreClrDiagnostics"
+          AfterTargets="_IncludeNativeSystemLibraries"
+          Condition="'$(NovaDevelopment)' != 'true'">
+    <ItemGroup>
+      <FrameworkNativeLibrary Remove="@(FrameworkNativeLibrary)"
+          Condition="'%(Filename)%(Extension)' == 'libmscordaccore.so' Or '%(Filename)%(Extension)' == 'libmscordbi.so'" />
+      <AndroidNativeLibrary Remove="@(AndroidNativeLibrary)"
+          Condition="'%(Filename)%(Extension)' == 'libmscordaccore.so' Or '%(Filename)%(Extension)' == 'libmscordbi.so'" />
+    </ItemGroup>
+  </Target>
 </Project>

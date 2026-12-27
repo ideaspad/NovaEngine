@@ -1,0 +1,657 @@
+"""Single-command SPEC-010 LIB readiness dashboard runner.
+
+Invokes all five read-only SPEC-010 LIB auditors:
+  1. scripts/library/check_lib_stl.py           (ADR-0012 zero-STL scan)
+  2. scripts/library/check_lib_evidence.py      (SPEC-010 independent-review audit)
+  3. tests/library/audit/check_public_surface.py (LBAUDIT-01 public header surface)
+  4. tests/library/audit/check_abi_parity.py     (LBAUDIT-01 C++/C#/Python ABI parity)
+  5. tests/library/audit/inventory_legacy_callers.py (LBAUDIT-02 legacy caller inventory)
+
+Emits deterministic text or --json output and honestly separates the automated
+engineering_gate from product_release_gate ("BLOCKED" whenever physical-device
+items such as LBPORT-02/03/04, LBSHIP-02/04/05, or TASK-010-14 / LBAUDIT-01/02
+remain open or legacy retirement is incomplete). Strictly read-only.
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import subprocess
+import sys
+from typing import Any, Callable, Iterable, Sequence
+
+sys.dont_write_bytecode = True
+
+SCHEMA_VERSION = "nova.library.readiness.dashboard.v1"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_TIMEOUT_SECONDS = 120
+
+
+@dataclass(frozen=True)
+class AuditorSpec:
+    id: str
+    title: str
+    script_relpath: str
+    args_factory: Callable[[Path], tuple[str, ...]]
+
+
+@dataclass(frozen=True)
+class SubprocessOutcome:
+    returncode: int
+    stdout: str
+    stderr: str
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class CheckResult:
+    id: str
+    title: str
+    script: str
+    ok: bool
+    returncode: int
+    summary: dict[str, Any]
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "title": self.title,
+            "script": self.script,
+            "status": "PASS" if self.ok else "FAIL",
+            "ok": self.ok,
+            "returncode": self.returncode,
+            "summary": self.summary,
+            "error": self.error,
+        }
+
+
+@dataclass(frozen=True)
+class ReadinessReport:
+    schema: str
+    engineering_gate: str  # "PASS" | "FAIL"
+    product_release_gate: str  # "BLOCKED" | "READY_FOR_FINAL_REVIEW"
+    checks: tuple[CheckResult, ...]
+    physical_device_blockers: tuple[dict[str, Any], ...]
+    downstream_audit_blockers: tuple[dict[str, Any], ...]
+    open_packages: tuple[dict[str, Any], ...]
+    legacy_gate_blockers: tuple[str, ...]
+    release_blocker_reasons: tuple[str, ...]
+
+    @property
+    def engineering_ok(self) -> bool:
+        return self.engineering_gate == "PASS"
+
+    @property
+    def physical_device_blocker_ids(self) -> tuple[str, ...]:
+        return tuple(str(item["id"]) for item in self.physical_device_blockers)
+
+    @property
+    def downstream_audit_blocker_ids(self) -> tuple[str, ...]:
+        return tuple(str(item["id"]) for item in self.downstream_audit_blockers)
+
+    @property
+    def open_package_ids(self) -> tuple[str, ...]:
+        return tuple(str(item["id"]) for item in self.open_packages)
+
+    @property
+    def release_blocker_ids(self) -> tuple[str, ...]:
+        return tuple(
+            dict.fromkeys(
+                (
+                    *self.physical_device_blocker_ids,
+                    *self.downstream_audit_blocker_ids,
+                    *self.open_package_ids,
+                )
+            )
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        checks_passed = sum(1 for c in self.checks if c.ok)
+        return {
+            "schema": self.schema,
+            "engineering_gate": self.engineering_gate,
+            "product_release_gate": self.product_release_gate,
+            "checks_passed": checks_passed,
+            "checks_total": len(self.checks),
+            "checks": [c.to_dict() for c in self.checks],
+            "physical_device_blocker_ids": list(self.physical_device_blocker_ids),
+            "physical_device_blockers": list(self.physical_device_blockers),
+            "downstream_audit_blocker_ids": list(self.downstream_audit_blocker_ids),
+            "downstream_audit_blockers": list(self.downstream_audit_blockers),
+            "open_package_ids": list(self.open_package_ids),
+            "open_packages": list(self.open_packages),
+            "legacy_gate_blockers": list(self.legacy_gate_blockers),
+            "release_blocker_ids": list(self.release_blocker_ids),
+            "release_blocker_reasons": list(self.release_blocker_reasons),
+        }
+
+    def format_text(self) -> str:
+        checks_passed = sum(1 for c in self.checks if c.ok)
+        lines = [
+            f"SPEC-010 LIB Readiness Dashboard ({self.schema})",
+            (
+                f"Engineering Gate: {self.engineering_gate} ({checks_passed}/{len(self.checks)} checks passed) | "
+                f"Product Release Gate: {self.product_release_gate}"
+            ),
+            "",
+            "Automated Checks:",
+        ]
+
+        for check in self.checks:
+            tag = "PASS" if check.ok else "FAIL"
+            detail = _format_check_detail(check)
+            lines.append(f"  - [{tag}] {check.id} ({check.script}): {detail}")
+
+        lines.append("")
+        lines.append("Physical-Device Blockers:")
+        if self.physical_device_blockers:
+            for item in self.physical_device_blockers:
+                prereqs = ", ".join(item.get("open_prereqs") or ()) or "-"
+                verdict = item.get("review_verdict") or "-"
+                lines.append(
+                    f"  - {item['id']} ({item['parent']}) [{item['status']}] "
+                    f"env={item['environment']} owner={item['owner']} "
+                    f"verdict={verdict} open_prereqs={prereqs}"
+                )
+        else:
+            lines.append("  - none")
+
+        lines.append("")
+        lines.append("Open Packages & Downstream Audit Blockers:")
+        if self.open_packages:
+            for pkg in self.open_packages:
+                prereqs = ", ".join(pkg.get("open_prereqs") or ()) or "-"
+                verdict = pkg.get("review_verdict") or "-"
+                lines.append(
+                    f"  - {pkg['id']} [{pkg['status']}] owner={pkg['owner']} "
+                    f"verdict={verdict} open_prereqs={prereqs}"
+                )
+        if self.downstream_audit_blockers:
+            for unit in self.downstream_audit_blockers:
+                prereqs = ", ".join(unit.get("open_prereqs") or ()) or "-"
+                lines.append(
+                    f"  - {unit['id']} ({unit['parent']}) [{unit['status']}] "
+                    f"open_prereqs={prereqs}"
+                )
+        if not self.open_packages and not self.downstream_audit_blockers:
+            lines.append("  - none")
+
+        if self.release_blocker_reasons:
+            lines.append("")
+            lines.append("Release Gate Blockers:")
+            for reason in self.release_blocker_reasons:
+                lines.append(f"  - {reason}")
+
+        return "\n".join(lines)
+
+
+AUDITOR_SPECS: tuple[AuditorSpec, ...] = (
+    AuditorSpec(
+        id="lib_stl",
+        title="ADR-0012 Zero-STL LIB Scan",
+        script_relpath="scripts/library/check_lib_stl.py",
+        args_factory=lambda root: ("--root", str(root), "--json"),
+    ),
+    AuditorSpec(
+        id="lib_evidence",
+        title="SPEC-010 Evidence Consistency",
+        script_relpath="scripts/library/check_lib_evidence.py",
+        args_factory=lambda root: ("--root", str(root), "--json"),
+    ),
+    AuditorSpec(
+        id="public_surface",
+        title="LBAUDIT-01 Public Header Surface",
+        script_relpath="tests/library/audit/check_public_surface.py",
+        args_factory=lambda root: ("--repo-root", str(root), "--json"),
+    ),
+    AuditorSpec(
+        id="abi_parity",
+        title="LBAUDIT-01 ABI & Enum Parity",
+        script_relpath="tests/library/audit/check_abi_parity.py",
+        args_factory=lambda root: ("--repo-root", str(root), "--json"),
+    ),
+    AuditorSpec(
+        id="legacy_callers",
+        title="LBAUDIT-02 Legacy Caller Inventory",
+        script_relpath="tests/library/audit/inventory_legacy_callers.py",
+        args_factory=lambda root: ("--repo-root", str(root), "--format", "json"),
+    ),
+)
+
+RunnerFn = Callable[[AuditorSpec, Path, Sequence[str], int], SubprocessOutcome]
+
+
+def _format_check_detail(check: CheckResult) -> str:
+    if check.error:
+        return f"error={check.error} (rc={check.returncode})"
+    s = check.summary
+    if check.id == "lib_stl":
+        return (
+            f"files={s.get('files_scanned', 0)}, targets={s.get('targets_count', 0)}, "
+            f"violations={s.get('violation_count', 0)}"
+        )
+    if check.id == "lib_evidence":
+        return (
+            f"packages_done={s.get('packages_done', 0)}/{s.get('packages_total', 0)}, "
+            f"units_done={s.get('units_done', 0)}/{s.get('units_total', 0)}, "
+            f"verified_done={s.get('done_items_verified', 0)}, "
+            f"findings={s.get('findings', 0)}"
+        )
+    if check.id == "public_surface":
+        return (
+            f"headers={s.get('total_headers', 0)} "
+            f"(shipping={s.get('shipping_headers', 0)}, dev={s.get('dev_only_headers', 0)}), "
+            f"findings={s.get('total_findings', 0)}"
+        )
+    if check.id == "abi_parity":
+        return (
+            f"checks={s.get('checks_passed', 0)}/{s.get('checks_total', 0)}, "
+            f"findings={s.get('findings_count', 0)}"
+        )
+    if check.id == "legacy_callers":
+        return (
+            f"scanned={s.get('scanned_text_files', 0)}, "
+            f"matched={s.get('total_matched_files', 0)}, "
+            f"lib_leaks={s.get('lib_leak_count', 0)}, "
+            f"ready_to_retire={s.get('all_legacy_entries_ready_to_retire', False)}"
+        )
+    return f"rc={check.returncode}"
+
+
+def _reject_non_finite_json(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant not allowed: {token}")
+
+
+def _parse_json_object(raw: str) -> tuple[dict[str, Any] | None, str | None]:
+    if not raw or not raw.strip():
+        return None, "empty JSON stdout"
+    try:
+        parsed = json.loads(raw, parse_constant=_reject_non_finite_json)
+    except (json.JSONDecodeError, ValueError) as exc:
+        return None, f"invalid JSON output: {exc}"
+    if not isinstance(parsed, dict):
+        return None, f"expected JSON object, got {type(parsed).__name__}"
+    return parsed, None
+
+
+def _default_runner(
+    spec: AuditorSpec,
+    repo_root: Path,
+    args: Sequence[str],
+    timeout: int,
+) -> SubprocessOutcome:
+    script_path = repo_root / spec.script_relpath
+    if not script_path.is_file():
+        return SubprocessOutcome(
+            returncode=127,
+            stdout="",
+            stderr="",
+            error=f"missing auditor script: {spec.script_relpath}",
+        )
+    cmd = [sys.executable, "-B", str(script_path), *args]
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return SubprocessOutcome(
+            returncode=124,
+            stdout="",
+            stderr="",
+            error=f"auditor timed out after {timeout}s",
+        )
+    except OSError as exc:
+        return SubprocessOutcome(
+            returncode=126,
+            stdout="",
+            stderr="",
+            error=f"failed to launch auditor: {type(exc).__name__}",
+        )
+    return SubprocessOutcome(
+        returncode=proc.returncode,
+        stdout=proc.stdout,
+        stderr=proc.stderr,
+    )
+
+
+def _evaluate_auditor(
+    spec: AuditorSpec,
+    outcome: SubprocessOutcome,
+) -> tuple[CheckResult, dict[str, Any] | None]:
+    if outcome.error is not None:
+        return (
+            CheckResult(
+                id=spec.id,
+                title=spec.title,
+                script=spec.script_relpath,
+                ok=False,
+                returncode=outcome.returncode,
+                summary={},
+                error=outcome.error,
+            ),
+            None,
+        )
+
+    payload, parse_err = _parse_json_object(outcome.stdout)
+    if parse_err is not None or payload is None:
+        detail = parse_err or "invalid JSON output"
+        stderr_snippet = outcome.stderr.strip().splitlines()[:1]
+        if stderr_snippet:
+            detail = f"{detail}; stderr={stderr_snippet[0]}"
+        return (
+            CheckResult(
+                id=spec.id,
+                title=spec.title,
+                script=spec.script_relpath,
+                ok=False,
+                returncode=outcome.returncode,
+                summary={},
+                error=detail,
+            ),
+            None,
+        )
+
+    if spec.id == "lib_stl":
+        violation_count = payload.get("violation_count")
+        missing_targets = payload.get("missing_targets", [])
+        ok = (
+            outcome.returncode == 0
+            and payload.get("ok") is True
+            and violation_count == 0
+            and not missing_targets
+        )
+        summary = {
+            "files_scanned": payload.get("files_scanned", 0),
+            "targets_count": len(payload.get("targets", [])),
+            "missing_targets": list(missing_targets) if isinstance(missing_targets, list) else [],
+            "violation_count": violation_count if type(violation_count) is int else -1,
+        }
+        error = None if ok else (f"STL violations={violation_count}" if violation_count else f"rc={outcome.returncode}")
+    elif spec.id == "lib_evidence":
+        counts = payload.get("counts", {}) if isinstance(payload.get("counts"), dict) else {}
+        findings_count = counts.get("findings", -1)
+        ok = (
+            outcome.returncode == 0
+            and payload.get("ok") is True
+            and findings_count == 0
+        )
+        summary = {
+            "packages_total": counts.get("packages_total", 0),
+            "packages_done": counts.get("packages_done", 0),
+            "packages_open": counts.get("packages_open", 0),
+            "units_total": counts.get("units_total", 0),
+            "units_done": counts.get("units_done", 0),
+            "units_open": counts.get("units_open", 0),
+            "units_blocked": counts.get("units_blocked", 0),
+            "units_planned": counts.get("units_planned", 0),
+            "done_items_verified": counts.get("done_items_verified", 0),
+            "evidence_files_parsed": counts.get("evidence_files_parsed", 0),
+            "findings": findings_count,
+        }
+        error = None if ok else f"evidence findings={findings_count}, rc={outcome.returncode}"
+    elif spec.id == "public_surface":
+        surf = payload.get("summary", {}) if isinstance(payload.get("summary"), dict) else {}
+        total_findings = surf.get("total_findings", -1)
+        ok = (
+            outcome.returncode == 0
+            and payload.get("passed") is True
+            and total_findings == 0
+        )
+        summary = {
+            "roots_scanned_count": len(payload.get("roots_scanned", [])),
+            "total_headers": surf.get("total_headers", 0),
+            "shipping_headers": surf.get("shipping_headers", 0),
+            "dev_only_headers": surf.get("dev_only_headers", 0),
+            "total_findings": total_findings,
+        }
+        error = None if ok else f"public surface findings={total_findings}, rc={outcome.returncode}"
+    elif spec.id == "abi_parity":
+        findings = payload.get("findings", [])
+        findings_count = len(findings) if isinstance(findings, list) else -1
+        ok = (
+            outcome.returncode == 0
+            and payload.get("ok") is True
+            and findings_count == 0
+        )
+        summary = {
+            "checked_files_count": len(payload.get("checked_files", [])),
+            "checks_passed": payload.get("checks_passed", 0),
+            "checks_total": payload.get("checks_total", 0),
+            "findings_count": findings_count,
+        }
+        error = None if ok else f"ABI parity findings={findings_count}, rc={outcome.returncode}"
+    elif spec.id == "legacy_callers":
+        inv = payload.get("summary", {}) if isinstance(payload.get("summary"), dict) else {}
+        lib_leak_count = inv.get("lib_leak_count", -1)
+        missing_roots = inv.get("missing_scan_roots", [])
+        ok = (
+            outcome.returncode == 0
+            and lib_leak_count == 0
+            and not missing_roots
+        )
+        ext_counts = inv.get("external_status_counts", {})
+        summary = {
+            "scanned_text_files": inv.get("scanned_text_files", 0),
+            "total_matched_files": inv.get("total_matched_files", 0),
+            "lib_leak_count": lib_leak_count,
+            "missing_scan_roots": list(missing_roots) if isinstance(missing_roots, list) else [],
+            "all_legacy_entries_ready_to_retire": bool(inv.get("all_legacy_entries_ready_to_retire", False)),
+            "external_status_counts": dict(sorted(ext_counts.items())) if isinstance(ext_counts, dict) else {},
+            "checklist_sha256": payload.get("checklist_sha256", ""),
+        }
+        error = None if ok else f"lib_leak_count={lib_leak_count}, rc={outcome.returncode}"
+    else:
+        ok = outcome.returncode == 0
+        summary = {}
+        error = None if ok else f"rc={outcome.returncode}"
+
+    return (
+        CheckResult(
+            id=spec.id,
+            title=spec.title,
+            script=spec.script_relpath,
+            ok=ok,
+            returncode=outcome.returncode,
+            summary=summary,
+            error=error,
+        ),
+        payload,
+    )
+
+
+def _normalize_open_record(raw: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": str(raw.get("id", "")),
+        "parent": str(raw.get("parent", "")),
+        "status": str(raw.get("status", "")),
+        "owner": str(raw.get("owner", "-")),
+        "environment": str(raw.get("environment", "-")),
+        "category": str(raw.get("category", "open")),
+        "open_prereqs": list(raw.get("open_prereqs", [])),
+        "transitive_device_blockers": list(raw.get("transitive_device_blockers", [])),
+        "review_verdict": raw.get("review_verdict"),
+    }
+
+
+def run_readiness_dashboard(
+    repo_root: Path = REPO_ROOT,
+    *,
+    timeout: int = DEFAULT_TIMEOUT_SECONDS,
+    runner: RunnerFn | None = None,
+) -> ReadinessReport:
+    """Execute all 5 SPEC-010 LIB auditors and aggregate readiness gates."""
+    resolved_root = repo_root.resolve()
+    exec_fn = _default_runner if runner is None else runner
+
+    results: list[CheckResult] = []
+    payloads: dict[str, dict[str, Any]] = {}
+
+    for spec in AUDITOR_SPECS:
+        args = spec.args_factory(resolved_root)
+        outcome = exec_fn(spec, resolved_root, args, timeout)
+        result, payload = _evaluate_auditor(spec, outcome)
+        results.append(result)
+        if payload is not None:
+            payloads[spec.id] = payload
+
+    engineering_ok = all(r.ok for r in results)
+    engineering_gate = "PASS" if engineering_ok else "FAIL"
+
+    evidence_payload = payloads.get("lib_evidence", {})
+    raw_open_units = evidence_payload.get("open_units", [])
+    raw_open_packages = evidence_payload.get("open_packages", [])
+
+    physical_device_blockers: list[dict[str, Any]] = []
+    downstream_audit_blockers: list[dict[str, Any]] = []
+    if isinstance(raw_open_units, list):
+        for item in raw_open_units:
+            if not isinstance(item, dict):
+                continue
+            normalized = _normalize_open_record(item)
+            if normalized["category"] == "physical-device":
+                physical_device_blockers.append(normalized)
+            else:
+                downstream_audit_blockers.append(normalized)
+
+    open_packages: list[dict[str, Any]] = []
+    if isinstance(raw_open_packages, list):
+        for item in raw_open_packages:
+            if isinstance(item, dict):
+                open_packages.append(_normalize_open_record(item))
+
+    legacy_summary = (
+        payloads.get("legacy_callers", {}).get("summary", {})
+        if isinstance(payloads.get("legacy_callers"), dict)
+        else {}
+    )
+    raw_legacy_blockers = legacy_summary.get("global_lbaudit_gate_blockers", [])
+    legacy_gate_blockers = (
+        tuple(sorted(str(x) for x in raw_legacy_blockers))
+        if isinstance(raw_legacy_blockers, list)
+        else ()
+    )
+    all_legacy_ready = bool(legacy_summary.get("all_legacy_entries_ready_to_retire", False))
+
+    release_blocker_reasons: list[str] = []
+    if not engineering_ok:
+        failed_ids = ", ".join(r.id for r in results if not r.ok)
+        release_blocker_reasons.append(f"Automated engineering auditors failed: {failed_ids}")
+    if "lib_evidence" not in payloads:
+        release_blocker_reasons.append("Evidence consistency report unavailable (fail-closed)")
+    if physical_device_blockers:
+        ids = ", ".join(item["id"] for item in physical_device_blockers)
+        release_blocker_reasons.append(
+            f"Physical-device validation incomplete ({len(physical_device_blockers)} items): {ids}"
+        )
+    if open_packages:
+        ids = ", ".join(f"{item['id']}({item['status']})" for item in open_packages)
+        release_blocker_reasons.append(
+            f"SPEC-010 packages still open ({len(open_packages)}): {ids}"
+        )
+    if downstream_audit_blockers:
+        ids = ", ".join(item["id"] for item in downstream_audit_blockers)
+        release_blocker_reasons.append(
+            f"Downstream audit items gated ({len(downstream_audit_blockers)}): {ids}"
+        )
+    if "legacy_callers" not in payloads:
+        release_blocker_reasons.append("Legacy caller inventory unavailable (fail-closed)")
+    elif not all_legacy_ready or legacy_gate_blockers:
+        release_blocker_reasons.append(
+            "Legacy production entry points cannot retire yet "
+            f"(all_legacy_entries_ready_to_retire={all_legacy_ready}, "
+            f"gate_blockers={len(legacy_gate_blockers)})"
+        )
+
+    product_release_gate = "BLOCKED" if release_blocker_reasons else "READY_FOR_FINAL_REVIEW"
+
+    return ReadinessReport(
+        schema=SCHEMA_VERSION,
+        engineering_gate=engineering_gate,
+        product_release_gate=product_release_gate,
+        checks=tuple(results),
+        physical_device_blockers=tuple(physical_device_blockers),
+        downstream_audit_blockers=tuple(downstream_audit_blockers),
+        open_packages=tuple(open_packages),
+        legacy_gate_blockers=legacy_gate_blockers,
+        release_blocker_reasons=tuple(release_blocker_reasons),
+    )
+
+
+def _safe_print(text: str, *, stream=None, json_fallback_obj: object | None = None) -> None:
+    target = sys.stdout if stream is None else stream
+    try:
+        print(text, file=target)
+    except UnicodeEncodeError:
+        if json_fallback_obj is not None:
+            print(
+                json.dumps(json_fallback_obj, ensure_ascii=True, indent=2, sort_keys=True),
+                file=target,
+            )
+            return
+        encoding = getattr(target, "encoding", None) or "utf-8"
+        print(text.encode(encoding, "backslashreplace").decode(encoding), file=target)
+
+
+def main(argv: Iterable[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Single-command read-only SPEC-010 LIB readiness dashboard runner."
+    )
+    parser.add_argument(
+        "--root",
+        type=Path,
+        default=REPO_ROOT,
+        help="NovaEngine repository root (defaults to auto-detected repo root).",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit deterministic JSON readiness report to stdout.",
+    )
+    parser.add_argument(
+        "--gate-mode",
+        choices=("engineering", "release"),
+        default="engineering",
+        help=(
+            "Exit-code policy: 'engineering' exits 0 iff all 5 automated checks pass "
+            "(default; still reports product_release_gate=BLOCKED); 'release' exits 2 "
+            "when product_release_gate is BLOCKED."
+        ),
+    )
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=DEFAULT_TIMEOUT_SECONDS,
+        help=f"Per-auditor timeout in seconds (default: {DEFAULT_TIMEOUT_SECONDS}).",
+    )
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    report = run_readiness_dashboard(args.root, timeout=args.timeout)
+    if args.json:
+        payload = report.to_dict()
+        _safe_print(
+            json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True),
+            json_fallback_obj=payload,
+        )
+    else:
+        _safe_print(report.format_text())
+
+    if not report.engineering_ok:
+        return 1
+    if args.gate_mode == "release" and report.product_release_gate != "READY_FOR_FINAL_REVIEW":
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -273,7 +273,8 @@ Result ReadStartup(Store& store, Catalog& catalog, IoStats& io) noexcept {
 Result FirstMount(Store& store, const MountInput& input, MountInfo& out, IoStats& io) noexcept {
     const Source source = input.source;
     if (!source.retain || !source.release || !source.size || !source.read || !input.abi ||
-        (input.target != Target::Windows && input.target != Target::Web && input.target != Target::Android) ||
+        (input.target != Target::Windows && input.target != Target::Web && input.target != Target::Android &&
+         input.target != Target::Ios) ||
         (input.profile != Profile::Development && input.profile != Profile::Shipping)) {
         return Fail(Status::Invalid, Fault::Argument);
     }

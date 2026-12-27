@@ -7,6 +7,22 @@ bool InPackage(const Entry& entry, File file, uint64_t start, uint64_t end) noex
            entry.bytes <= kMaxBlock && entry.bytes <= end - entry.offset;
 }
 
+uint8_t TargetCode(Target target) noexcept {
+    switch (target) {
+    case Target::Windows:
+        return 1;
+    case Target::Web:
+        return 2;
+    case Target::Android:
+        return 3;
+    case Target::Ios:
+        return 4;
+    case Target::None:
+    default:
+        return 0;
+    }
+}
+
 // The first pass must cover exactly the packed index, without holes or overlapping ranges.
 Result CheckOrder(const Directory& directory, File file, const Package& pack) noexcept {
     const Range order = pack.order;
@@ -41,9 +57,14 @@ Result ReadHeader(const Directory& directory, File file, uint64_t job, uint32_t 
         return read;
     }
 
+    const uint8_t targetCode = TargetCode(directory.info.target);
+    if (!targetCode) {
+        return Fail(Status::Invalid, Fault::Argument, file);
+    }
+
     // NPK1 v1 encodes a little-endian count, four reserved zero bytes and two independent pins.
     uint8_t expected[kPackHeader] = {'N', 'P', 'K', '1', 1, 0};
-    expected[6] = directory.info.target == Target::Windows ? 1 : 2;
+    expected[6] = targetCode;
     expected[7] = file == File::Startup ? 1 : 2;
     for (uint32_t i = 0; i < 4; ++i) {
         expected[8 + i] = static_cast<uint8_t>(count >> (8 * i));
@@ -83,8 +104,7 @@ Result HashRange(const Source& source, File file, uint64_t job, uint64_t start, 
 Result ReadPackage(const Directory& directory, File file, uint64_t job, const Output* outputs, uint32_t count,
                    bool verified, IoStats& io) noexcept {
     if ((file != File::Startup && file != File::OnDemand) || (count && !outputs) ||
-        (directory.info.target != Target::Windows && directory.info.target != Target::Web &&
-         directory.info.target != Target::Android)) {
+        !TargetCode(directory.info.target)) {
         return Fail(Status::Invalid, Fault::Argument, file);
     }
     const Package& pack = file == File::Startup ? directory.startup : directory.onDemand;

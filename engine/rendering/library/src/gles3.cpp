@@ -147,23 +147,38 @@ void CloseBackend(Backend& backend) noexcept {
 
 Status ResizeTarget(Backend& backend, const Surface& target) noexcept {
     auto* host = static_cast<Gles3Host*>(backend.host);
-    if (!host || !backend.chain || host->device->IsLost() || !target.window ||
-        target.window != host->surface.Window() || !target.width || !target.height) {
+    if (!host || !backend.chain || host->device->IsLost() || host->device->GetContextInfo().contextLost ||
+        !target.window || target.window != host->surface.Window() || !target.width || !target.height) {
         return Status::Unavailable;
     }
     if (host->acquired.valid) {
         return Status::Unavailable;
     }
     host->device->Poll();
-    if (host->device->IsLost()) {
+    if (host->device->IsLost() || host->device->GetContextInfo().contextLost) {
         return Status::Unavailable;
     }
+    const rhi::Extent2D previous = host->extent;
     const auto surfaceResized = host->device->ResizeSurface(target.width, target.height);
     if (surfaceResized.IsErr()) {
         return Failure(surfaceResized.GetError());
     }
     const auto chainResized = host->device->ReconfigureSwapchain(backend.chain, target.width, target.height);
     if (chainResized.IsErr()) {
+        bool restored = false;
+        if (previous.width && previous.height && !host->device->IsLost() &&
+            !host->device->GetContextInfo().contextLost) {
+            if (host->device->ResizeSurface(previous.width, previous.height).IsOk()) {
+                const auto& info = host->device->GetContextInfo();
+                restored = !host->device->IsLost() && !info.contextLost && info.surfaceWidth == previous.width &&
+                           info.surfaceHeight == previous.height;
+            }
+        }
+        if (!restored) {
+            // Fail closed when the live EGL surface extent cannot be restored to match the old swapchain.
+            host->extent = {0, 0};
+            host->surface.UpdateExtent(host->extent);
+        }
         return Failure(chainResized.GetError());
     }
     host->extent = {target.width, target.height};

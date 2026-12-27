@@ -27,6 +27,7 @@ from nova_baker.source_index import _check_path, scan_project
 
 
 _PROJECT = "nova.project.json"
+_TARGETS = ("windows", "web", "android", "ios")
 _MODULES = (
     {"name": "RuntimeCore"},
     {"name": "Resources", "public": ["RuntimeCore"]},
@@ -60,7 +61,7 @@ def _read(root, name, limit=MAX_MANIFEST_BYTES):
 
 
 def _application(project, target):
-    _require(target in ("windows", "web", "android"), "target", "unsupported_target", target=target)
+    _require(target in _TARGETS, "target", "unsupported_target", target=target)
     allowed = {"application", "host", "modules", "assetRoots", "identityFiles", "namespace",
                "groups", "collections", "metadata"}
     for name in project.get("collections", {}):
@@ -457,7 +458,7 @@ def _cache_root(cache, out, root, tools):
 def _identity(receipt):
     return (receipt.get("profile") in ("development", "shipping")
             and type(receipt.get("abi")) is int and 0 < receipt["abi"] < 2**32
-            and receipt.get("target") in ("windows", "web", "android") and receipt.get("linked") is False
+            and receipt.get("target") in _TARGETS and receipt.get("linked") is False
             and all(isinstance(receipt.get(k), str) and re.fullmatch("[0-9a-f]{64}", receipt[k])
                     for k in ("contentRevision", "buildId", "compatibility")))
 

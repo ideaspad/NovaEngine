@@ -21,6 +21,10 @@ constexpr StringView kFragmentEntry = "main";
 constexpr auto kBackend = rhi::BackendType::D3D12;
 constexpr StringView kVertexEntry = "vs";
 constexpr StringView kFragmentEntry = "ps";
+#elif defined(__APPLE__) && defined(NOVA_GRAPHICS_METAL)
+constexpr auto kBackend = rhi::BackendType::Metal;
+constexpr StringView kVertexEntry = "vs";
+constexpr StringView kFragmentEntry = "ps";
 #else
 #error "Select a supported graphics backend and its matching quad shaders."
 #endif
@@ -83,6 +87,31 @@ Result<rhi::RenderPipelineHandle> CreateRaster(rhi::IDevice& gpu, const Pipeline
     program.inputs = {inputs, 4};
     program.combinedSamplers = {&mapping, 1};
     desc.programDesc = &program;
+#elif defined(__APPLE__) && defined(NOVA_GRAPHICS_METAL)
+    // MetalDevice requires explicit vertex input layout, per-stage Metal binding
+    // remaps, and offline metallib SHA-256 digests; Direct orientation compiles
+    // both offscreen RGBA8 and onscreen BGRA8 render pipeline states.
+    constexpr rhi::PipelineShaderInputDesc inputs[] = {
+        {0, rhi::ShaderScalarType::Float32, 2},
+        {1, rhi::ShaderScalarType::Float32, 2},
+        {2, rhi::ShaderScalarType::Float32, 4},
+        {3, rhi::ShaderScalarType::Float32, 4},
+    };
+    constexpr rhi::PipelineMetalBinding metalBindings[] = {
+        {rhi::ShaderStage::Fragment, 0u, 0u, 0u, rhi::BindingType::SampledTexture, 0u},
+    };
+    rhi::PipelineProgramDesc program{};
+    program.targetBackend = kBackend;
+    program.outputOrientation = rhi::PipelineOutputOrientation::Direct;
+    static_assert(sizeof(kVertexShaderDigest) == sizeof(program.vertexPayloadDigest.bytes));
+    static_assert(sizeof(kFragmentShaderDigest) == sizeof(program.fragmentPayloadDigest.bytes));
+    for (size_t i = 0; i < sizeof(program.vertexPayloadDigest.bytes); ++i) {
+        program.vertexPayloadDigest.bytes[i] = kVertexShaderDigest[i];
+        program.fragmentPayloadDigest.bytes[i] = kFragmentShaderDigest[i];
+    }
+    program.inputs = {inputs, 4};
+    program.metalBindings = {metalBindings, 1};
+    desc.programDesc = &program;
 #endif
     return gpu.CreateRenderPipeline(desc);
 }
@@ -114,6 +143,33 @@ Status BuildPipeline(rhi::IDevice& gpu, Pipeline& pipeline) noexcept {
 
     const StringView vs{reinterpret_cast<const char*>(kVertexShader), sizeof(kVertexShader)};
     const StringView ps{reinterpret_cast<const char*>(kFragmentShader), sizeof(kFragmentShader)};
+#if defined(__APPLE__) && defined(NOVA_GRAPHICS_METAL)
+    constexpr rhi::MetalBindingRemap kFragMetalBindings[] = {
+        {0u, 0u, 0u, 2u, 0u},
+    };
+    rhi::ShaderModuleDesc vertexDesc{};
+    vertexDesc.stage = rhi::ShaderStage::Vertex;
+    vertexDesc.entryPoint = kVertexEntry;
+    vertexDesc.source = vs;
+    vertexDesc.payloadDigest = {kVertexShaderDigest, sizeof(kVertexShaderDigest)};
+    const auto vertex = gpu.CreateShaderModule(vertexDesc);
+    if (vertex.IsErr()) {
+        return PipelineError(vertex.Code());
+    }
+    pipeline.vertex = vertex.Value();
+
+    rhi::ShaderModuleDesc fragmentDesc{};
+    fragmentDesc.stage = rhi::ShaderStage::Fragment;
+    fragmentDesc.entryPoint = kFragmentEntry;
+    fragmentDesc.source = ps;
+    fragmentDesc.metalBindings = {kFragMetalBindings, 1};
+    fragmentDesc.payloadDigest = {kFragmentShaderDigest, sizeof(kFragmentShaderDigest)};
+    const auto fragment = gpu.CreateShaderModule(fragmentDesc);
+    if (fragment.IsErr()) {
+        return PipelineError(fragment.Code());
+    }
+    pipeline.fragment = fragment.Value();
+#else
     const auto vertex = gpu.CreateShaderModule({{}, rhi::ShaderStage::Vertex, kVertexEntry, vs});
     if (vertex.IsErr()) {
         return PipelineError(vertex.Code());
@@ -124,6 +180,7 @@ Status BuildPipeline(rhi::IDevice& gpu, Pipeline& pipeline) noexcept {
         return PipelineError(fragment.Code());
     }
     pipeline.fragment = fragment.Value();
+#endif
     const auto raster = CreateRaster(gpu, pipeline);
     if (raster.IsErr()) {
         return PipelineError(raster.Code());

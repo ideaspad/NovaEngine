@@ -336,6 +336,10 @@ Status Open(resources::Store& store, Config& config) noexcept {
     if (current.target != resources::Target::Android) {
         return Status::Incompatible;
     }
+#elif defined(__APPLE__) && defined(NOVA_GRAPHICS_METAL)
+    if (current.target != resources::Target::Ios) {
+        return Status::Incompatible;
+    }
 #else
     if (current.target != resources::Target::Windows) {
         return Status::Incompatible;

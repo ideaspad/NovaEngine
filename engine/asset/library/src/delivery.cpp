@@ -16,6 +16,22 @@ struct PackTable {
     bool hasOnDemand = false;
 };
 
+const char* TargetName(Target target) noexcept {
+    switch (target) {
+    case Target::Windows:
+        return "windows";
+    case Target::Web:
+        return "web";
+    case Target::Android:
+        return "android";
+    case Target::Ios:
+        return "ios";
+    case Target::None:
+    default:
+        return nullptr;
+    }
+}
+
 Result ReadManifest(const Directory& directory, File file, const Digest& pin, Buffer& buffer, IoStats& stats) noexcept {
     uint64_t bytes = 0;
     Result result = Size(directory.source, file, bytes);
@@ -155,8 +171,10 @@ Result ParseDelivery(Cursor& cursor, const MountInput& input, MountInfo& info, P
     if (!cursor.String(target) || !cursor.Take('}') || cursor.pos != cursor.size) {
         return Fail(Status::Invalid, Fault::Json, kFile, 0, cursor.pos);
     }
-    const char* expectedTarget = input.target == Target::Windows ? "windows"
-                                 : (input.target == Target::Web ? "web" : "android");
+    const char* expectedTarget = TargetName(input.target);
+    if (!expectedTarget) {
+        return Fail(Status::Invalid, Fault::Argument, kFile, 0, targetOffset);
+    }
     if (!Equal(target, expectedTarget)) {
         return Fail(Status::Incompatible, Fault::Version, kFile, 0, targetOffset);
     }
@@ -280,8 +298,10 @@ Result ParseCatalog(Directory& directory, const PackTable& declared, const Servi
     if (version != 1) {
         return Fail(Status::Incompatible, Fault::Version, kFile, 0, cursor.pos);
     }
-    const char* expectedTarget = directory.info.target == Target::Windows ? "windows"
-                                 : (directory.info.target == Target::Web ? "web" : "android");
+    const char* expectedTarget = TargetName(directory.info.target);
+    if (!expectedTarget) {
+        return Fail(Status::Invalid, Fault::Argument, kFile, 0, cursor.pos);
+    }
     if (!Equal(target, expectedTarget)) {
         return Fail(Status::Invalid, Fault::Catalog, kFile, 0, cursor.pos);
     }

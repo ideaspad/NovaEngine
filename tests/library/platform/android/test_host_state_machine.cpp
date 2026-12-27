@@ -595,7 +595,46 @@ void CaseViewportBoundsAndSurfaceTransitions() noexcept {
     NOVA_CHECK(NovaAndroidTick() == AsInt(nova::Status::Pending));
     NOVA_CHECK(NovaAndroidInput(kKindCapture, 1, 10, 10) == AsInt(nova::Status::Unavailable));
 
-    // Clean stop releases win2.
+    // Bug (b) contract 1: Same-window recovery when Display stayed Ready (driver did not report
+    // device loss, so app::Recover returns Status::Conflict) must fall back to app::Resize cleanly.
+    const uint32_t resizesBeforeConflict = nova::test_stubs::ResizeCount();
+    const uint64_t genBeforeSameWinConflict = nova::test_stubs::LastSurfaceGeneration();
+    nova::test_stubs::SetNextRecoverStatus(nova::Status::Conflict);
+    NOVA_CHECK(NovaAndroidState(kActive, &win2, 1080, 2400) == AsInt(nova::Status::Ok));
+    NOVA_CHECK(nova::test_stubs::ResizeCount() == resizesBeforeConflict + 1);
+    NOVA_CHECK(nova::test_stubs::LastSurfaceGeneration() == genBeforeSameWinConflict + 1);
+    NOVA_CHECK(win2.refCount == 1);
+    NOVA_CHECK(NovaAndroidTick() == AsInt(nova::Status::Ok));
+
+    // Bug (b) contract 2: Window recreation (win2 -> win3) after kLost when Display stayed Ready
+    // (app::Recover returns Status::Conflict) must cleanly recreate Application on win3 without
+    // returning Conflict, release win2, advance generation, reset frame counter, and tick cleanly.
+    NOVA_CHECK(NovaAndroidState(kLost | kCancel, nullptr, 0, 0) == AsInt(nova::Status::Ok));
+    const uint32_t stopsBeforeRecreate = nova::test_stubs::StopCount();
+    const uint64_t genBeforeRecreate = nova::test_stubs::LastSurfaceGeneration();
+    nova::test_stubs::SetNextRecoverStatus(nova::Status::Conflict);
+    NOVA_CHECK(NovaAndroidState(kActive, &win3, 720, 1280) == AsInt(nova::Status::Ok));
+    NOVA_CHECK(nova::test_stubs::StopCount() == stopsBeforeRecreate + 1);
+    NOVA_CHECK(nova::test_stubs::LastSurfaceGeneration() == genBeforeRecreate + 1);
+    NOVA_CHECK(win2.refCount == 0);
+    NOVA_CHECK(win3.refCount == 1);
+    // Viewport bounds reflect win3 (720x1280) and tick succeeds on recreated runtime (frame 1).
+    NOVA_CHECK(NovaAndroidInput(kKindCapture, 1, 720, 100) == AsInt(nova::Status::Invalid));
+    NOVA_CHECK(NovaAndroidInput(kKindCapture, 1, 719, 1279) == AsInt(nova::Status::Ok));
+    NOVA_CHECK(NovaAndroidTick() == AsInt(nova::Status::Ok));
+
+    // Bug (b) contract 3: Failed window recreation (app::Recover Conflict + app::Open failure)
+    // must drain stop, free pixels, release BOTH old & new windows, and reset host for clean restart.
+    nova::test_stubs::SetNextRecoverStatus(nova::Status::Conflict);
+    nova::test_stubs::SetNextOpenStatus(nova::Status::Failed);
+    NOVA_CHECK(NovaAndroidState(kActive, &win1, 640, 480) == AsInt(nova::Status::Failed));
+    NOVA_CHECK(win1.refCount == 0);
+    NOVA_CHECK(win2.refCount == 0);
+    NOVA_CHECK(win3.refCount == 0);
+
+    // Clean restart after failed recreation succeeds and stops with zero leaks.
+    NOVA_CHECK(NovaAndroidStart(ValidEntryPtr(), &win1, "/data/nova", 640, 480) == AsInt(nova::Status::Ok));
+    NOVA_CHECK(win1.refCount == 1);
     NOVA_CHECK(NovaAndroidStop() == AsInt(nova::Status::Ok));
     NOVA_CHECK(win1.refCount == 0);
     NOVA_CHECK(win2.refCount == 0);
@@ -650,9 +689,17 @@ void CaseStopReleaseCleanupPending() noexcept {
     NOVA_CHECK(win.refCount == 0);
     NOVA_CHECK(CountLogsContaining("\"event\":\"release\"") == 1);
 
-    // Single-lifetime guard: restart in same process after stop is rejected cleanly.
-    NOVA_CHECK(NovaAndroidStart(ValidEntryPtr(), &win, "/data/nova", 1080, 2400) == AsInt(nova::Status::Invalid));
+    // Bug (a) contract: NovaAndroidStop() resets stopping/stopError/active/lost/frame/read,
+    // allowing same-process Activity restart (NovaAndroidStart -> State -> Input -> Tick -> Stop).
+    NOVA_CHECK(NovaAndroidStart(ValidEntryPtr(), &win, "/data/nova", 1080, 2400) == AsInt(nova::Status::Ok));
+    NOVA_CHECK(win.refCount == 1);
+    NOVA_CHECK(NovaAndroidState(kActive, &win, 1080, 2400) == AsInt(nova::Status::Ok));
+    NOVA_CHECK(NovaAndroidInput(kKindCapture, 1, 540, 1200) == AsInt(nova::Status::Ok));
+    // Tick verifies frame was reset to 0 so new runtime's frameId == 1 matches g_host.frame + 1.
+    NOVA_CHECK(NovaAndroidTick() == AsInt(nova::Status::Ok));
+    NOVA_CHECK(NovaAndroidStop() == AsInt(nova::Status::Ok));
     NOVA_CHECK(win.refCount == 0);
+    NOVA_CHECK(CountLogsContaining("\"event\":\"release\"") == 2);
 }
 
 // Case 5: Stop when runtime is already in Stopping && stopRequested (StopInput branch).
@@ -677,9 +724,17 @@ void CaseStopWhileRuntimeAlreadyStopping() noexcept {
     NOVA_CHECK(win.refCount == 0);
     NOVA_CHECK(HasLogContaining("\"event\":\"release\""));
     NOVA_CHECK(HasLogContaining("\"status\":0"));
+
+    // Verify clean restart after Stopping-path shutdown too.
+    NOVA_CHECK(NovaAndroidStart(ValidEntryPtr(), &win, "/data/nova", 800, 600) == AsInt(nova::Status::Ok));
+    NOVA_CHECK(NovaAndroidState(kActive, &win, 800, 600) == AsInt(nova::Status::Ok));
+    NOVA_CHECK(NovaAndroidTick() == AsInt(nova::Status::Ok));
+    NOVA_CHECK(NovaAndroidStop() == AsInt(nova::Status::Ok));
+    NOVA_CHECK(win.refCount == 0);
 }
 
-// Case 6: Start failure rollback (entry mismatch & app::Open failure) releases window & resets started.
+// Case 6: Start failure rollback (entry mismatch & app::Open failure) drains Pending stop,
+// frees pixels, releases window, and resets host state.
 void CaseStartFailureCleanup() noexcept {
     nova::test_stubs::Reset();
 
@@ -699,15 +754,19 @@ void CaseStartFailureCleanup() noexcept {
     NOVA_CHECK(win.refCount == 0);
 #endif
 
-    // app::Open failure triggers app::Stop rollback, resets started=false, and releases window.
+    // Bug (c) contract: app::Open failure must drain app::Stop() across multiple Status::Pending
+    // responses (3 Pending + 1 final Ok = 4 calls), free g_host.pixels, release window, and reset state.
     nova::test_stubs::SetNextOpenStatus(nova::Status::Failed);
+    nova::test_stubs::SetStopPendingCalls(3);
     NOVA_CHECK(NovaAndroidStart(ValidEntryPtr(), &win, "/data/nova", 1080, 2400) == AsInt(nova::Status::Failed));
     NOVA_CHECK(win.refCount == 0);
-    NOVA_CHECK(nova::test_stubs::StopCount() == 1);
+    NOVA_CHECK(nova::test_stubs::StopCount() == 4);
 
-    // Because started was reset and stopping was never set, a subsequent valid start succeeds!
-    NOVA_CHECK(NovaAndroidStart(ValidEntryPtr(), &win, "/data/nova", 1080, 2400) == AsInt(nova::Status::Ok));
+    // Subsequent valid start (including fresh pixel buffer reservation at larger extent) succeeds!
+    NOVA_CHECK(NovaAndroidStart(ValidEntryPtr(), &win, "/data/nova", 1440, 3200) == AsInt(nova::Status::Ok));
     NOVA_CHECK(win.refCount == 1);
+    NOVA_CHECK(NovaAndroidState(kActive, &win, 1440, 3200) == AsInt(nova::Status::Ok));
+    NOVA_CHECK(NovaAndroidTick() == AsInt(nova::Status::Ok));
     NOVA_CHECK(NovaAndroidStop() == AsInt(nova::Status::Ok));
     NOVA_CHECK(win.refCount == 0);
 }

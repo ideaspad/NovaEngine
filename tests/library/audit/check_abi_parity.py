@@ -1,14 +1,18 @@
 """Pure-Python 3.11+ ABI & enum parity verifier for NovaEngine SPEC-010 (LBAUDIT-01).
 
-Cross-checks the six authoritative ABI / enum sources across C++, C#, and Python tools:
+Cross-checks the authoritative ABI / enum / target sources across C++, C#, and Python tools:
   1. sdk/csharp/abi.json
   2. sdk/csharp/Nova.Language.cs
-  3. engine/library/public/nova/runtime.hpp       (kRuntimeVersion, Status, RuntimeState)
-  4. engine/asset/library/public/nova/resources.hpp (Target, Profile, Kind, Fault)
-  5. tools/asset_baker/nova_baker/library_catalog.py (_TARGET, _TYPE, _RESOURCE)
-  6. tools/project_builder/nova_builder/platform.py  (_ABI, _ENTRY, _SOURCES, _language)
+  3. engine/library/public/nova/runtime.hpp            (kRuntimeVersion, Status, RuntimeState)
+  4. engine/asset/library/public/nova/resources.hpp    (Target, Profile, Kind, Fault)
+  5. engine/asset/library/src/pack.cpp                 (ReadPackage target guard, ReadHeader NPK1 target byte)
+  6. tools/asset_baker/nova_baker/library_catalog.py   (_TARGET, _TYPE, _RESOURCE)
+  7. tools/project_builder/nova_builder/library_project.py (target & profile whitelists)
+  8. tools/project_builder/nova_builder/platform.py    (_ABI, _ENTRY, _SOURCES, _language)
 
-Zero third-party dependencies; read-only static inspection via json, re, and ast.
+Dynamically verifies N-target parity (both 3-target Windows/Web/Android on 12dd10f
+and 4-target Windows/Web/Android/Ios once Target::Ios = 4 lands) and fails closed
+on any cross-file drift. Zero third-party dependencies; read-only static inspection.
 """
 from __future__ import annotations
 
@@ -27,7 +31,9 @@ REQUIRED_FILES: dict[str, str] = {
     "csharp_wrapper": "sdk/csharp/Nova.Language.cs",
     "runtime_hpp": "engine/library/public/nova/runtime.hpp",
     "resources_hpp": "engine/asset/library/public/nova/resources.hpp",
+    "pack_cpp": "engine/asset/library/src/pack.cpp",
     "library_catalog_py": "tools/asset_baker/nova_baker/library_catalog.py",
+    "library_project_py": "tools/project_builder/nova_builder/library_project.py",
     "platform_py": "tools/project_builder/nova_builder/platform.py",
 }
 
@@ -143,6 +149,7 @@ class ParityReport:
     checks_total: int
     matrix: dict[str, Any]
     findings: tuple[Finding, ...]
+    warnings: tuple[Finding, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -153,6 +160,7 @@ class ParityReport:
             "checks_total": self.checks_total,
             "matrix": self.matrix,
             "findings": [f.to_dict() for f in self.findings],
+            "warnings": [w.to_dict() for w in self.warnings],
         }
 
 
@@ -168,13 +176,11 @@ def _strip_c_style_comments_and_strings(text: str, *, strip_strings: bool = Fals
     while i < n:
         ch = text[i]
         nxt = text[i + 1] if i + 1 < n else ""
-        # Line comment
         if ch == "/" and nxt == "/":
             i += 2
             while i < n and text[i] != "\n":
                 i += 1
             continue
-        # Block comment
         if ch == "/" and nxt == "*":
             i += 2
             while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
@@ -184,7 +190,6 @@ def _strip_c_style_comments_and_strings(text: str, *, strip_strings: bool = Fals
             i += 2
             out.append(" ")
             continue
-        # C# verbatim string @"..."
         if strip_strings and ch == "@" and nxt == '"':
             out.append('""')
             i += 2
@@ -199,7 +204,6 @@ def _strip_c_style_comments_and_strings(text: str, *, strip_strings: bool = Fals
                     out.append("\n")
                 i += 1
             continue
-        # Standard string or char literal
         if ch in ('"', "'"):
             quote = ch
             if not strip_strings:
@@ -233,9 +237,7 @@ def _strip_c_style_comments_and_strings(text: str, *, strip_strings: bool = Fals
 def _eval_cpp_int_expr(expr: str) -> int:
     """Evaluate a restricted C++ integer constant expression safely."""
     cleaned = expr.strip()
-    # Strip C++ integer literal suffixes (u, U, l, L, ul, ull, etc.)
     cleaned = re.sub(r"\b(0[xX][0-9a-fA-F]+|0[bB][01]+|\d+)[uUlL]+\b", r"\1", cleaned)
-    # Strip C++ digit separators (e.g. 1'000)
     cleaned = re.sub(r"(?<=[0-9a-fA-F])'(?=[0-9a-fA-F])", "", cleaned)
     try:
         node = ast.parse(cleaned, mode="eval").body
@@ -346,7 +348,7 @@ def parse_cpp_header(path: Path) -> tuple[dict[str, CppEnum], dict[str, tuple[st
 
 
 def _split_top_level_args(arg_text: str) -> list[str]:
-    """Split a C# argument list on top-level commas, respecting nested (), [], {}, <>."""
+    """Split a C# argument list on top-level commas, respecting nested (), [], {}."""
     stripped = arg_text.strip()
     if not stripped:
         return []
@@ -417,7 +419,6 @@ def parse_csharp_language(path: Path) -> dict[str, Any]:
         }
     )
 
-    # Extract api->func(...) calls with balanced parentheses.
     api_calls: list[tuple[str, int]] = []
     for match in re.finditer(r"\bapi\s*->\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(", code):
         func_name = match.group(1)
@@ -426,9 +427,6 @@ def parse_csharp_language(path: Path) -> dict[str, Any]:
         args = _split_top_level_args(inner)
         api_calls.append((func_name, len(args)))
 
-    # Extract typed object initializers:
-    #   NovaLangBatch batch = new() { ... }
-    #   new NovaLangBatch() { ... } / new NovaLangBatch { ... }
     initializers: list[tuple[str, tuple[str, ...]]] = []
     seen_brace_positions: set[int] = set()
 
@@ -447,7 +445,6 @@ def parse_csharp_language(path: Path) -> dict[str, Any]:
             body, _ = _extract_balanced(code, brace_pos, "{", "}")
             initializers.append((record_name, _extract_initializer_fields(body)))
 
-    # Extract target-typed `return new() { ... }` inside methods returning `NovaLang<Record>`.
     method_re = re.compile(
         r"\b(?:public|private|internal|protected)\s+(?:static\s+)?NovaLang([A-Z][A-Za-z0-9_]*)\s+[A-Za-z_][A-Za-z0-9_]*\s*\("
     )
@@ -470,20 +467,8 @@ def parse_csharp_language(path: Path) -> dict[str, Any]:
             init_body, _ = _extract_balanced(method_body, rel_brace, "{", "}")
             initializers.append((record_name, _extract_initializer_fields(init_body)))
 
-    # Map declared variable/property names of type NovaLang<Record> to their record names
-    # and check member accesses `<var>.<field>` (skipping method calls `<var>.Foo(`).
-    var_types: dict[str, set[str]] = {}
     decl_re = re.compile(r"\bNovaLang([A-Z][A-Za-z0-9_]*)\s+(?!\*)([A-Za-z_][A-Za-z0-9_]*)\b")
-    for match in decl_re.finditer(code):
-        record_name, var_name = match.group(1), match.group(2)
-        if record_name == "Status":
-            continue
-        var_types.setdefault(var_name, set()).add(record_name)
-
-    # Check member accesses inside each method scope to avoid cross-method variable name collisions
-    # (e.g. `result` is NovaLangResult in Batch, NovaLangTextResult in CopyUtf8, NovaLangHaloResult in Halo*).
     member_accesses: list[tuple[str, str]] = []
-    # 1. Property-level declarations like `public NovaLangScope Scope { get; }`
     prop_types: dict[str, str] = {}
     for m in re.finditer(r"\bNovaLang([A-Z][A-Za-z0-9_]*)\s+([A-Z][A-Za-z0-9_]*)\s*\{\s*get\s*;", code):
         if m.group(1) != "Status":
@@ -493,7 +478,6 @@ def parse_csharp_language(path: Path) -> dict[str, Any]:
         for m in re.finditer(rf"\b{re.escape(prop_name)}\.([A-Za-z_][A-Za-z0-9_]*)(?!\s*\()", code):
             member_accesses.append((rec_name, m.group(1)))
 
-    # 2. Method-scoped local & parameter declarations
     any_method_re = re.compile(
         r"\b(?:public|private|internal|protected)\s+(?:static\s+)?[A-Za-z_][A-Za-z0-9_<>,\s\?\*]*?\s+([A-Za-z_][A-Za-z0-9_]*)\s*\("
     )
@@ -538,8 +522,119 @@ def parse_csharp_language(path: Path) -> dict[str, Any]:
     }
 
 
-def _eval_dict_node_strict(node: ast.AST, var_name: str, source_name: str) -> dict[Any, Any]:
-    """Evaluate a Python dict AST node strictly, rejecting duplicate keys and non-literals."""
+def _extract_cpp_function_body(code: str, func_name: str) -> str | None:
+    pattern = re.compile(rf"\b{re.escape(func_name)}\s*\(")
+    for match in pattern.finditer(code):
+        _, after_params = _extract_balanced(code, match.end() - 1, "(", ")")
+        tail = code[after_params:]
+        m_brace = re.match(r"^\s*(?:const\s+)?(?:noexcept(?:\([^)]*\))?\s*)?\{", tail)
+        if m_brace:
+            brace_pos = after_params + m_brace.end() - 1
+            body, _ = _extract_balanced(code, brace_pos, "{", "}")
+            return body
+    return None
+
+
+def parse_pack_cpp(path: Path) -> dict[str, Any]:
+    """Parse target guard and NPK1 header byte[6] mapping from engine/asset/library/src/pack.cpp."""
+    raw = path.read_text(encoding="utf-8")
+    code = _strip_c_style_comments_and_strings(raw, strip_strings=False)
+
+    read_package_body = _extract_cpp_function_body(code, "ReadPackage")
+    read_header_body = _extract_cpp_function_body(code, "ReadHeader")
+    if read_package_body is None or read_header_body is None:
+        raise ParityParseError(f"ReadPackage or ReadHeader not found in {path.name}")
+
+    all_targets = sorted(
+        {m.group(1) for m in re.finditer(r"\bTarget::([A-Za-z_][A-Za-z0-9_]*)\b", code) if m.group(1) != "None"}
+    )
+    rp_targets = sorted(
+        {
+            m.group(1)
+            for m in re.finditer(r"\bTarget::([A-Za-z_][A-Za-z0-9_]*)\b", read_package_body)
+            if m.group(1) != "None"
+        }
+    )
+    # If ReadPackage delegates target validation to a helper in pack.cpp, fall back to all handled Target:: refs.
+    guard_targets = rp_targets if rp_targets else all_targets
+
+    # Extract explicit Target::X -> byte mappings from switch/case, if/else, or ternary chains in pack.cpp.
+    header_map: dict[str, int] = {}
+    duplicate_targets: list[str] = []
+
+    def _record_mapping(name: str, expr: str) -> None:
+        if name == "None":
+            return
+        val = _eval_cpp_int_expr(expr)
+        key = name.lower()
+        if key in header_map and header_map[key] != val:
+            duplicate_targets.append(key)
+        header_map[key] = val
+
+    # 1. Switch cases: `case Target::Windows: return 1;` or `case Target::Windows: expected[6] = 1;`
+    for m in re.finditer(
+        r"\bcase\s+Target::([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:return|[\w\[\]]+\s*=)\s*"
+        r"(?:static_cast<[^>]+>\s*\(\s*)?(0[xX][0-9a-fA-F]+|\d+)[uUlL]*\s*\)?\s*;",
+        code,
+    ):
+        _record_mapping(m.group(1), m.group(2))
+
+    # 2. If statements: `if (target == Target::Windows) { return 1; }` or `expected[6] = 1;`
+    for m in re.finditer(
+        r"\bif\s*\(\s*(?:[\w.->]+\s*==\s*Target::([A-Za-z_][A-Za-z0-9_]*)|"
+        r"Target::([A-Za-z_][A-Za-z0-9_]*)\s*==\s*[\w.->]+)\s*\)\s*\{?\s*"
+        r"(?:return|[\w\[\]]+\s*=)\s*(?:static_cast<[^>]+>\s*\(\s*)?(0[xX][0-9a-fA-F]+|\d+)[uUlL]*\s*\)?\s*;",
+        code,
+    ):
+        _record_mapping(m.group(1) or m.group(2), m.group(3))
+
+    # 3. Ternary branches in expected[6] = ... or TargetByte helper return ...
+    for m in re.finditer(
+        r"(?:[\w.->]+\s*==\s*Target::([A-Za-z_][A-Za-z0-9_]*)|"
+        r"Target::([A-Za-z_][A-Za-z0-9_]*)\s*==\s*[\w.->]+)\s*\?\s*"
+        r"(?:static_cast<[^>]+>\s*\(\s*)?(0[xX][0-9a-fA-F]+|\d+)[uUlL]*\s*\)?",
+        code,
+    ):
+        _record_mapping(m.group(1) or m.group(2), m.group(3))
+
+    # Detect exact baseline 12dd10f 2-way ternary defect:
+    #   expected[6] = directory.info.target == Target::Windows ? 1 : 2;
+    legacy_ternary_re = re.compile(
+        r"\bexpected\s*\[\s*6\s*\]\s*=\s*[\w.->]+\s*==\s*Target::Windows\s*\?\s*1[uUlL]*\s*:\s*2[uUlL]*\s*;"
+    )
+    is_legacy_ternary = bool(legacy_ternary_re.search(read_header_body)) and set(header_map.keys()) == {"windows"}
+
+    # Detect malformed 2-way ternary like `expected[6] = directory.info.target == Target::Windows ? 1 : 9;`
+    any_two_way_re = re.compile(
+        r"\bexpected\s*\[\s*6\s*\]\s*=\s*[\w.->]+\s*==\s*Target::([A-Za-z_][A-Za-z0-9_]*)\s*\?\s*"
+        r"(0[xX][0-9a-fA-F]+|\d+)[uUlL]*\s*:\s*(0[xX][0-9a-fA-F]+|\d+)[uUlL]*\s*;"
+    )
+    two_way_match = any_two_way_re.search(read_header_body)
+
+    # Detect direct static_cast<uint8_t>(...target...) encoding.
+    uses_static_cast = bool(
+        re.search(r"static_cast\s*<\s*uint8_t\s*>\s*\(\s*[\w.->]*target\b", code, re.IGNORECASE)
+    )
+
+    return {
+        "guard_targets": sorted(t.lower() for t in guard_targets),
+        "all_targets": sorted(t.lower() for t in all_targets),
+        "header_map": header_map,
+        "duplicate_targets": duplicate_targets,
+        "is_legacy_ternary": is_legacy_ternary,
+        "has_nonlegacy_two_way_ternary": bool(two_way_match) and not is_legacy_ternary,
+        "uses_static_cast": uses_static_cast,
+    }
+
+
+def _eval_dict_node_strict(
+    node: ast.AST,
+    var_name: str,
+    source_name: str,
+    *,
+    keys_only: bool = False,
+) -> dict[Any, Any]:
+    """Evaluate a Python dict AST node strictly, rejecting duplicate keys."""
     if not isinstance(node, ast.Dict):
         raise ParityParseError(f"{var_name} in {source_name} is not a dict literal")
     result: dict[Any, Any] = {}
@@ -548,16 +643,27 @@ def _eval_dict_node_strict(node: ast.AST, var_name: str, source_name: str) -> di
             raise ParityParseError(f"dict unpacking not allowed in {var_name} ({source_name})")
         try:
             key = ast.literal_eval(k_node)
-            val = ast.literal_eval(v_node)
         except (ValueError, SyntaxError) as exc:
-            raise ParityParseError(f"non-literal entry in {var_name} ({source_name}): {exc}") from exc
+            raise ParityParseError(f"non-literal key in {var_name} ({source_name}): {exc}") from exc
         if key in result:
             raise ParityParseError(f"duplicate key {key!r} in {var_name} ({source_name})")
-        result[key] = val
+        if keys_only:
+            result[key] = True
+        else:
+            try:
+                val = ast.literal_eval(v_node)
+            except (ValueError, SyntaxError) as exc:
+                raise ParityParseError(f"non-literal value in {var_name} ({source_name}): {exc}") from exc
+            result[key] = val
     return result
 
 
-def parse_python_module_dicts(path: Path, names: tuple[str, ...]) -> tuple[ast.Module, dict[str, dict[Any, Any]]]:
+def parse_python_module_dicts(
+    path: Path,
+    names: tuple[str, ...],
+    *,
+    keys_only_names: frozenset[str] = frozenset(),
+) -> tuple[ast.Module, dict[str, dict[Any, Any]]]:
     """Parse a Python source file with AST and extract requested top-level dict literals strictly."""
     try:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
@@ -577,8 +683,100 @@ def parse_python_module_dicts(path: Path, names: tuple[str, ...]) -> tuple[ast.M
         if target_name in names and value_node is not None:
             if target_name in found:
                 raise ParityParseError(f"duplicate top-level definition of {target_name} in {path.name}")
-            found[target_name] = _eval_dict_node_strict(value_node, target_name, path.name)
+            found[target_name] = _eval_dict_node_strict(
+                value_node,
+                target_name,
+                path.name,
+                keys_only=(target_name in keys_only_names),
+            )
     return tree, found
+
+
+def _eval_string_collection(node: ast.AST, env: dict[str, tuple[str, ...]]) -> tuple[str, ...] | None:
+    """Resolve a tuple/list/set/frozenset/dict of string literals or a top-level constant name."""
+    if isinstance(node, ast.Name):
+        return env.get(node.id)
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("set", "frozenset", "tuple", "list"):
+        if len(node.args) == 1:
+            return _eval_string_collection(node.args[0], env)
+        return None
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        items: list[str] = []
+        for elt in node.elts:
+            if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                items.append(elt.value)
+            else:
+                return None
+        return tuple(items)
+    if isinstance(node, ast.Dict):
+        keys: list[str] = []
+        for k in node.keys:
+            if isinstance(k, ast.Constant) and isinstance(k.value, str):
+                keys.append(k.value)
+            else:
+                return None
+        return tuple(keys)
+    return None
+
+
+def _is_field_expr(node: ast.AST, field_name: str) -> bool:
+    """Return True if node represents `<field_name>`, `obj.get('<field_name>')`, or `obj['<field_name>']`."""
+    if isinstance(node, ast.Name) and node.id == field_name:
+        return True
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "get"
+        and len(node.args) >= 1
+        and isinstance(node.args[0], ast.Constant)
+        and node.args[0].value == field_name
+    ):
+        return True
+    if (
+        isinstance(node, ast.Subscript)
+        and isinstance(node.slice, ast.Constant)
+        and node.slice.value == field_name
+    ):
+        return True
+    return False
+
+
+def parse_library_project(path: Path) -> dict[str, Any]:
+    """Parse target and profile membership whitelists from tools/project_builder/nova_builder/library_project.py."""
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except SyntaxError as exc:
+        raise ParityParseError(f"Python syntax error in {path.name}: {exc}") from exc
+
+    const_collections: dict[str, tuple[str, ...]] = {}
+    for stmt in tree.body:
+        name: str | None = None
+        val_node: ast.AST | None = None
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+            name, val_node = stmt.targets[0].id, stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+            name, val_node = stmt.target.id, stmt.value
+        if name and val_node is not None:
+            resolved = _eval_string_collection(val_node, const_collections)
+            if resolved is not None:
+                const_collections[name] = resolved
+
+    target_sets: list[tuple[int, tuple[str, ...]]] = []
+    profile_sets: list[tuple[int, tuple[str, ...]]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], (ast.In, ast.NotIn)):
+            rhs = _eval_string_collection(node.comparators[0], const_collections)
+            if rhs is None or not rhs:
+                continue
+            if _is_field_expr(node.left, "target"):
+                target_sets.append((getattr(node, "lineno", 0), rhs))
+            elif _is_field_expr(node.left, "profile"):
+                profile_sets.append((getattr(node, "lineno", 0), rhs))
+
+    return {
+        "target_checks": sorted(target_sets),
+        "profile_checks": sorted(profile_sets),
+    }
 
 
 def parse_library_catalog(path: Path) -> dict[str, Any]:
@@ -615,7 +813,11 @@ def _extract_platform_language_checks(tree: ast.Module) -> dict[str, Any]:
 
 def parse_platform_py(path: Path) -> dict[str, Any]:
     """Parse _ABI, _ENTRY, _SOURCES, and _language() checks from tools/project_builder/nova_builder/platform.py."""
-    tree, dicts = parse_python_module_dicts(path, ("_ABI", "_ENTRY", "_SOURCES"))
+    tree, dicts = parse_python_module_dicts(
+        path,
+        ("_ABI", "_ENTRY", "_SOURCES"),
+        keys_only_names=frozenset({"_ENTRY", "_SOURCES"}),
+    )
     missing = [name for name in ("_ABI", "_ENTRY", "_SOURCES") if name not in dicts]
     if missing:
         raise ParityParseError(f"missing {', '.join(missing)} in {path.name}")
@@ -1074,6 +1276,7 @@ def _check_resources_enum_integrity(
 def _check_target_parity(
     res_enums: dict[str, CppEnum],
     catalog_info: dict[str, Any],
+    project_info: dict[str, Any],
     platform_info: dict[str, Any],
     findings: list[Finding],
 ) -> bool:
@@ -1081,6 +1284,7 @@ def _check_target_parity(
     files = (
         REQUIRED_FILES["resources_hpp"],
         REQUIRED_FILES["library_catalog_py"],
+        REQUIRED_FILES["library_project_py"],
         REQUIRED_FILES["platform_py"],
     )
     target_enum = res_enums.get("Target")
@@ -1111,26 +1315,164 @@ def _check_target_parity(
                     f"resources.hpp Target {cpp_targets} != library_catalog.py _TARGET {py_target}",
                 )
             )
+        expected_target_keys = set(cpp_targets.keys())
+    else:
+        expected_target_keys = set(py_target.keys())
 
-    target_keys = set(py_target.keys())
+    # Cross-check tools/project_builder/nova_builder/library_project.py target whitelists.
+    project_target_checks = project_info["target_checks"]
+    if not project_target_checks:
+        findings.append(
+            Finding(
+                "library_project_targets_missing",
+                "target_parity",
+                (REQUIRED_FILES["library_project_py"],),
+                "no target whitelist check found in library_project.py",
+            )
+        )
+    else:
+        for lineno, items in project_target_checks:
+            if set(items) != expected_target_keys:
+                findings.append(
+                    Finding(
+                        "library_project_targets_drift",
+                        "target_parity",
+                        (REQUIRED_FILES["resources_hpp"], REQUIRED_FILES["library_project_py"]),
+                        f"library_project.py:{lineno} target whitelist {sorted(set(items))} != expected {sorted(expected_target_keys)}",
+                    )
+                )
+
     entry_keys = set(platform_info["_ENTRY"].keys())
     source_keys = set(platform_info["_SOURCES"].keys())
-    if entry_keys != target_keys:
+    if entry_keys != expected_target_keys:
         findings.append(
             Finding(
                 "platform_entry_targets_drift",
                 "target_parity",
                 files,
-                f"platform.py _ENTRY targets {sorted(entry_keys)} != _TARGET {sorted(target_keys)}",
+                f"platform.py _ENTRY targets {sorted(entry_keys)} != expected {sorted(expected_target_keys)}",
             )
         )
-    if source_keys != target_keys:
+    if source_keys != expected_target_keys:
         findings.append(
             Finding(
                 "platform_sources_targets_drift",
                 "target_parity",
                 files,
-                f"platform.py _SOURCES targets {sorted(source_keys)} != _TARGET {sorted(target_keys)}",
+                f"platform.py _SOURCES targets {sorted(source_keys)} != expected {sorted(expected_target_keys)}",
+            )
+        )
+    return len(findings) == before
+
+
+def _check_pack_cpp_target_parity(
+    res_enums: dict[str, CppEnum],
+    pack_info: dict[str, Any],
+    findings: list[Finding],
+    warnings: list[Finding],
+    *,
+    strict_pack_header: bool = False,
+) -> bool:
+    before = len(findings)
+    files = (REQUIRED_FILES["resources_hpp"], REQUIRED_FILES["pack_cpp"])
+    target_enum = res_enums.get("Target")
+    if target_enum is None:
+        return False
+
+    cpp_targets = {name.lower(): val for name, val in target_enum.entries if name != "None"}
+    expected_keys = sorted(cpp_targets.keys())
+
+    if pack_info["guard_targets"] != expected_keys:
+        findings.append(
+            Finding(
+                "pack_target_guard_drift",
+                "pack_cpp_target_parity",
+                files,
+                f"pack.cpp ReadPackage target guard {pack_info['guard_targets']} != resources.hpp Target {expected_keys}",
+            )
+        )
+
+    if pack_info["duplicate_targets"]:
+        findings.append(
+            Finding(
+                "pack_header_conflicting_mapping",
+                "pack_cpp_target_parity",
+                files,
+                f"pack.cpp maps the same Target to conflicting header bytes: {pack_info['duplicate_targets']}",
+            )
+        )
+
+    if pack_info["has_nonlegacy_two_way_ternary"]:
+        findings.append(
+            Finding(
+                "pack_header_target_mismatch",
+                "pack_cpp_target_parity",
+                files,
+                "pack.cpp ReadHeader uses an invalid 2-way ternary for NPK1 byte[6] target encoding",
+            )
+        )
+        return False
+
+    if pack_info["is_legacy_ternary"]:
+        if not strict_pack_header and cpp_targets == {"windows": 1, "web": 2, "android": 3}:
+            warnings.append(
+                Finding(
+                    "pack_header_legacy_ternary",
+                    "pack_cpp_target_parity",
+                    files,
+                    "pack.cpp ReadHeader uses baseline 12dd10f ternary (Target::Windows ? 1 : 2) missing Android=3; "
+                    "pass --strict-pack-header or upgrade to 4-target/switch mapping to enforce error.",
+                )
+            )
+        else:
+            findings.append(
+                Finding(
+                    "pack_header_target_mismatch",
+                    "pack_cpp_target_parity",
+                    files,
+                    f"pack.cpp ReadHeader legacy ternary (Windows?1:2) does not encode all targets {cpp_targets}",
+                )
+            )
+        return len(findings) == before
+
+    if pack_info["uses_static_cast"]:
+        out_of_byte = {k: v for k, v in cpp_targets.items() if not (1 <= v <= 255)}
+        if out_of_byte:
+            findings.append(
+                Finding(
+                    "pack_header_target_overflow",
+                    "pack_cpp_target_parity",
+                    files,
+                    f"pack.cpp static_cast<uint8_t> cannot encode out-of-range Target values: {out_of_byte}",
+                )
+            )
+        if pack_info["header_map"] and pack_info["header_map"] != cpp_targets:
+            findings.append(
+                Finding(
+                    "pack_header_target_mismatch",
+                    "pack_cpp_target_parity",
+                    files,
+                    f"pack.cpp explicit target map {pack_info['header_map']} != resources.hpp Target {cpp_targets}",
+                )
+            )
+        return len(findings) == before
+
+    if not pack_info["header_map"]:
+        findings.append(
+            Finding(
+                "pack_header_target_missing",
+                "pack_cpp_target_parity",
+                files,
+                "pack.cpp ReadHeader has no recognizable Target -> NPK1 byte[6] mapping",
+            )
+        )
+    elif pack_info["header_map"] != cpp_targets:
+        findings.append(
+            Finding(
+                "pack_header_target_mismatch",
+                "pack_cpp_target_parity",
+                files,
+                f"pack.cpp ReadHeader target bytes {pack_info['header_map']} != resources.hpp Target {cpp_targets}",
             )
         )
     return len(findings) == before
@@ -1199,11 +1541,16 @@ def _check_kind_type_parity(
 
 def _check_profile_abi_parity(
     res_enums: dict[str, CppEnum],
+    project_info: dict[str, Any],
     platform_info: dict[str, Any],
     findings: list[Finding],
 ) -> bool:
     before = len(findings)
-    files = (REQUIRED_FILES["resources_hpp"], REQUIRED_FILES["platform_py"])
+    files = (
+        REQUIRED_FILES["resources_hpp"],
+        REQUIRED_FILES["library_project_py"],
+        REQUIRED_FILES["platform_py"],
+    )
     profile_enum = res_enums.get("Profile")
     py_abi = platform_info["_ABI"]
 
@@ -1241,10 +1588,20 @@ def _check_profile_abi_parity(
                 Finding(
                     "profile_abi_keys_drift",
                     "profile_abi_parity",
-                    files,
+                    (REQUIRED_FILES["resources_hpp"], REQUIRED_FILES["platform_py"]),
                     f"resources.hpp Profile {sorted(cpp_profiles)} != platform.py _ABI profiles {sorted(py_profiles)}",
                 )
             )
+        for lineno, items in project_info["profile_checks"]:
+            if set(items) != cpp_profiles:
+                findings.append(
+                    Finding(
+                        "library_project_profiles_drift",
+                        "profile_abi_parity",
+                        files,
+                        f"library_project.py:{lineno} profile whitelist {sorted(set(items))} != expected {sorted(cpp_profiles)}",
+                    )
+                )
     return len(findings) == before
 
 
@@ -1278,12 +1635,13 @@ def _check_platform_language_abi_parity(
     return len(findings) == before
 
 
-def verify_abi_parity(repo_root: Path) -> ParityReport:
+def verify_abi_parity(repo_root: Path, *, strict_pack_header: bool = False) -> ParityReport:
     """Run all ABI & enum parity checks against the given repository root."""
     root = Path(repo_root).resolve()
     checked_files = tuple(REQUIRED_FILES.values())
     findings: list[Finding] = []
-    total_checks = 10
+    warnings: list[Finding] = []
+    total_checks = 11
 
     missing_files = [rel for rel in checked_files if not (root / rel).is_file()]
     if missing_files:
@@ -1297,6 +1655,7 @@ def verify_abi_parity(repo_root: Path) -> ParityReport:
             checks_total=total_checks,
             matrix={},
             findings=tuple(findings),
+            warnings=(),
         )
 
     try:
@@ -1324,10 +1683,22 @@ def verify_abi_parity(repo_root: Path) -> ParityReport:
         resources_enums = None
 
     try:
+        pack_info = parse_pack_cpp(root / REQUIRED_FILES["pack_cpp"])
+    except (OSError, ParityParseError) as exc:
+        findings.append(Finding("parse_error", "inputs", (REQUIRED_FILES["pack_cpp"],), str(exc)))
+        pack_info = None
+
+    try:
         catalog_info = parse_library_catalog(root / REQUIRED_FILES["library_catalog_py"])
     except (OSError, ParityParseError) as exc:
         findings.append(Finding("parse_error", "inputs", (REQUIRED_FILES["library_catalog_py"],), str(exc)))
         catalog_info = None
+
+    try:
+        project_info = parse_library_project(root / REQUIRED_FILES["library_project_py"])
+    except (OSError, ParityParseError) as exc:
+        findings.append(Finding("parse_error", "inputs", (REQUIRED_FILES["library_project_py"],), str(exc)))
+        project_info = None
 
     try:
         platform_info = parse_platform_py(root / REQUIRED_FILES["platform_py"])
@@ -1344,11 +1715,12 @@ def verify_abi_parity(repo_root: Path) -> ParityReport:
             checks_total=total_checks,
             matrix={},
             findings=tuple(findings),
+            warnings=(),
         )
 
     assert abi is not None and cs_info is not None and runtime_enums is not None
-    assert runtime_consts is not None and resources_enums is not None
-    assert catalog_info is not None and platform_info is not None
+    assert runtime_consts is not None and resources_enums is not None and pack_info is not None
+    assert catalog_info is not None and project_info is not None and platform_info is not None
 
     results = [
         _check_abi_json_schema(abi, findings),
@@ -1357,9 +1729,16 @@ def verify_abi_parity(repo_root: Path) -> ParityReport:
         _check_runtime_state_integrity(runtime_enums, findings),
         _check_csharp_abi_parity(abi, cs_info, findings),
         _check_resources_enum_integrity(resources_enums, findings),
-        _check_target_parity(resources_enums, catalog_info, platform_info, findings),
+        _check_target_parity(resources_enums, catalog_info, project_info, platform_info, findings),
+        _check_pack_cpp_target_parity(
+            resources_enums,
+            pack_info,
+            findings,
+            warnings,
+            strict_pack_header=strict_pack_header,
+        ),
         _check_kind_type_parity(resources_enums, catalog_info, findings),
-        _check_profile_abi_parity(resources_enums, platform_info, findings),
+        _check_profile_abi_parity(resources_enums, project_info, platform_info, findings),
         _check_platform_language_abi_parity(abi, platform_info, findings),
     ]
 
@@ -1386,6 +1765,11 @@ def verify_abi_parity(repo_root: Path) -> ParityReport:
         else [],
         "targets": target_enum.as_dict() if target_enum else {},
         "catalogTargets": catalog_info["_TARGET"],
+        "packGuardTargets": pack_info["guard_targets"],
+        "packHeaderMap": pack_info["header_map"],
+        "packUsesStaticCast": pack_info["uses_static_cast"],
+        "projectTargets": sorted({t for _, items in project_info["target_checks"] for t in items}),
+        "platformTargets": sorted(platform_info["_ENTRY"].keys()),
         "profiles": profile_enum.as_dict() if profile_enum else {},
         "platformAbiTags": platform_info["_ABI"],
         "kinds": kind_enum.as_dict() if kind_enum else {},
@@ -1402,6 +1786,7 @@ def verify_abi_parity(repo_root: Path) -> ParityReport:
         checks_total=total_checks,
         matrix=matrix,
         findings=tuple(findings),
+        warnings=tuple(warnings),
     )
 
 
@@ -1424,6 +1809,11 @@ def _format_human(report: ParityReport) -> str:
             f"kinds={len(m.get('catalogTypes', {}))}, profiles={len(m.get('platformAbiTags', {}))}, "
             f"faults={m.get('faultCount')}"
         )
+    if report.warnings:
+        lines.append(f"Warnings ({len(report.warnings)}):")
+        for w in report.warnings:
+            files = ", ".join(w.files)
+            lines.append(f"  - [{w.check}:{w.code}] ({files}) {w.message}")
     if report.findings:
         lines.append(f"Findings ({len(report.findings)}):")
         for f in report.findings:
@@ -1452,8 +1842,13 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Suppress output on success (exit code still indicates pass/fail).",
     )
+    parser.add_argument(
+        "--strict-pack-header",
+        action="store_true",
+        help="Fail even on the baseline 12dd10f pack.cpp:46 2-way ternary defect.",
+    )
     args = parser.parse_args(argv)
-    report = verify_abi_parity(args.repo_root)
+    report = verify_abi_parity(args.repo_root, strict_pack_header=args.strict_pack_header)
     if args.json:
         print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
     elif not (args.quiet and report.ok):

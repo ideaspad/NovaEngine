@@ -34,7 +34,7 @@ from project_fixture import BLADE, MAIN, PREVIEW, write_project
 # Independent v1 binary struct decoders matching NovaEngine's NPK1 / NBL1 contract.
 PACK_HEADER = struct.Struct("<4sHBBII32s32s")
 BLOCK_HEADER = struct.Struct("<4sHBBQII")
-TARGET_CODES = {"windows": 1, "web": 2, "android": 3}
+TARGET_CODES = {"windows": 1, "web": 2, "android": 3, "ios": 4}
 GROUP_CODES = {"startup": 1, "onDemand": 2}
 ANDROID_TARGET_CODE = 3
 V05_GUIDS = {BLADE, MAIN, PREVIEW}
@@ -846,6 +846,624 @@ class AndroidTargetCookTests(unittest.TestCase):
         self._assert_pack_binary(new_dir, new_catalog, "startup", [BLADE, MAIN],
                                  expected_pixels=GREEN + RED * 3)
         self._assert_pack_binary(new_dir, new_catalog, "onDemand", [PREVIEW])
+
+    @staticmethod
+    def _msvc_env(scratch: Path) -> dict[str, str]:
+        """Initialize an x64 MSVC environment via vswhere + vcvars64.bat (or reuse PATH cl.exe)."""
+        if shutil.which("cl"):
+            return dict(os.environ)
+        locator = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / (
+            "Microsoft Visual Studio/Installer/vswhere.exe"
+        )
+        if not locator.is_file():
+            raise RuntimeError(f"vswhere.exe not found at {locator}")
+        vs = subprocess.check_output(
+            [
+                str(locator), "-latest", "-products", "*", "-utf8",
+                "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                "-property", "installationPath",
+            ],
+            cwd=ROOT,
+            encoding="utf-8",
+        ).strip()
+        vcvars = Path(vs) / "VC/Auxiliary/Build/vcvars64.bat"
+        if not vs or not vcvars.is_file():
+            raise RuntimeError(f"vcvars64.bat unavailable under {vs!r}")
+        env = {
+            k: os.environ[k]
+            for k in (
+                "SYSTEMROOT", "COMSPEC", "WINDIR", "PROGRAMDATA", "PROGRAMFILES",
+                "PROGRAMFILES(X86)", "PROGRAMW6432", "PATHEXT", "SYSTEMDRIVE",
+                "PROCESSOR_ARCHITECTURE",
+            )
+            if k in os.environ
+        }
+        system = Path(env["SYSTEMROOT"])
+        base_paths = [system / "System32", system, system / "System32/Wbem"]
+        tmp = scratch / "vc-tmp"
+        tmp.mkdir(exist_ok=True)
+        env.update(
+            PATH=os.pathsep.join(map(str, base_paths)),
+            TEMP=str(tmp),
+            TMP=str(tmp),
+            VSLANG="1033",
+            VSCMD_SKIP_SENDTELEMETRY="1",
+            NOVA_VCVARS=str(vcvars),
+        )
+        setup = subprocess.check_output(
+            f'"{env["COMSPEC"]}" /d /u /c call "%NOVA_VCVARS%" >nul && set',
+            cwd=ROOT,
+            env=env,
+            encoding="utf-16-le",
+        )
+        for line in setup.splitlines():
+            name, _, value = line.partition("=")
+            if name.upper() in {"PATH", "INCLUDE", "LIB", "LIBPATH", "VCTOOLSVERSION", "WINDOWSSDKVERSION"}:
+                env[name.upper()] = value
+        if not env.get("INCLUDE") or not env.get("LIB"):
+            raise RuntimeError("vcvars64.bat failed to populate INCLUDE/LIB")
+        return env
+
+    @staticmethod
+    def _cook_delivery_for_cpp(project: Path, stage: Path, target: str) -> tuple[dict, bytes]:
+        """Cook a V05 catalog + shipping delivery.json for any target supported by library_catalog."""
+        index = scan_project(project)
+        edges = [
+            {
+                "source": ref.source,
+                "field": ref.field,
+                "target": ref.target,
+                "localId": ref.local_id,
+                "expectedType": "Texture",
+                "typeGuid": "b500000000000002",
+                "stableFieldId": "1",
+                "nodeLocalId": "1",
+            }
+            for ref in sorted(index.references, key=lambda r: (r.source, r.field))
+        ]
+        graph = build_import_graph(index, resolve_groups(index), edges)
+        compatibility = sha256(f"cpp-pack-parity:{target}:shipping:abi1".encode("utf-8")).hexdigest()
+        catalog = write_catalog(stage, index, graph, target=target, compatibility=compatibility)
+        catalog_bytes = (stage / "catalog.json").read_bytes()
+        content_rev = sha256(catalog_bytes).hexdigest()
+        build_id = sha256(f"cpp-build:{target}".encode("utf-8")).hexdigest()
+        delivery = {
+            "abi": 1,
+            "buildId": build_id,
+            "catalog": {"file": "catalog.json", "sha256": content_rev},
+            "compatibility": compatibility,
+            "contentRevision": content_rev,
+            "linked": False,
+            "packs": catalog["packs"],
+            "profile": "shipping",
+            "schema": "nova.library.delivery.v1",
+            "target": target,
+        }
+        delivery_raw = canonical(delivery)
+        (stage / "delivery.json").write_bytes(delivery_raw)
+        return delivery, delivery_raw
+
+    def test_cpp20_pack_read_header_accepts_all_four_targets_and_rejects_mismatches(self):
+        """Compile and run real C++20 engine/asset/library pack.cpp + delivery.cpp against all 4 targets."""
+        cpp_work = self.work / "cpp-pack-harness"
+        cpp_work.mkdir()
+
+        # Cook real V05 deliveries for Windows(1), Web(2), Android(3), and Ios(4).
+        args = []
+        for target in ("windows", "web", "android", "ios"):
+            stage = cpp_work / f"delivery-{target}"
+            delivery, delivery_raw = self._cook_delivery_for_cpp(self.project, stage, target)
+            self.assertEqual((stage / "startup.pack").read_bytes()[6], TARGET_CODES[target])
+            self.assertEqual((stage / "onDemand.pack").read_bytes()[6], TARGET_CODES[target])
+            args.extend([
+                str(stage),
+                delivery["compatibility"],
+                sha256(delivery_raw).hexdigest(),
+            ])
+
+        harness_cpp = cpp_work / "test_pack_targets.cpp"
+        harness_cpp.write_text(
+            r"""
+#include "catalog.hpp"
+#include "memory/allocator.hpp"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+namespace nova::resources::detail {
+
+namespace {
+Result SourceError(Status status, File file, uint64_t offset) noexcept {
+    if (status == Status::Unavailable) {
+        return Fail(status, Fault::Missing, file, 0, offset);
+    }
+    if (status == Status::Cancelled) {
+        return Fail(status, Fault::Cancelled, file, 0, offset);
+    }
+    return Fail(status == Status::Pending ? Status::Invalid : status, Fault::Source, file, 0, offset);
+}
+} // namespace
+
+Result Size(const Source& source, File file, uint64_t& actual) noexcept {
+    uint64_t size = 0;
+    const Status status = source.size(source.context, file, size);
+    if (status != Status::Ok) {
+        return SourceError(status, file, 0);
+    }
+    actual = size;
+    return {};
+}
+
+Result Fetch(const Source& source, File file, uint64_t job, uint64_t offset, uint8_t* dst, uint32_t count,
+             IoStats& stats) noexcept {
+    if (!dst || !count || offset > UINT64_MAX - count) {
+        return Fail(Status::Invalid, Fault::Argument, file, 0, offset);
+    }
+    uint32_t actual = 0;
+    const Status status = source.read(source.context, file, job, offset, dst, count, actual);
+    ++stats.operations;
+    if (actual > count) {
+        return Fail(Status::Invalid, Fault::Source, file, 0, offset);
+    }
+    stats.bytes += actual;
+    if (status != Status::Ok) {
+        return SourceError(status, file, offset + actual);
+    }
+    if (actual != count) {
+        return Fail(Status::Invalid, Fault::Truncated, file, 0, offset + actual, count - actual);
+    }
+    return {};
+}
+
+uint32_t Find(const Directory& directory, uint64_t guid) noexcept {
+    uint32_t first = 0;
+    uint32_t end = static_cast<uint32_t>(directory.entries.Size());
+    while (first < end) {
+        const uint32_t mid = first + (end - first) / 2;
+        const uint64_t value = directory.entries[mid].guid;
+        if (guid == value) {
+            return mid;
+        }
+        if (guid < value) {
+            end = mid;
+        } else {
+            first = mid + 1;
+        }
+    }
+    return kNone;
+}
+
+const Slice* FindSlice(const Directory& directory, const Entry& entry, uint64_t localId) noexcept {
+    uint32_t first = entry.slices.first;
+    uint32_t end = first + entry.slices.count;
+    while (first < end) {
+        const uint32_t mid = first + (end - first) / 2;
+        const Slice& slice = directory.slices[mid];
+        if (slice.localId == localId) {
+            return &slice;
+        }
+        if (localId < slice.localId) {
+            end = mid;
+        } else {
+            first = mid + 1;
+        }
+    }
+    return nullptr;
+}
+
+} // namespace nova::resources::detail
+
+namespace {
+
+using namespace nova;
+using namespace nova::resources;
+using namespace nova::resources::detail;
+
+static_assert(static_cast<uint32_t>(Target::None) == 0);
+static_assert(static_cast<uint32_t>(Target::Windows) == 1);
+static_assert(static_cast<uint32_t>(Target::Web) == 2);
+static_assert(static_cast<uint32_t>(Target::Android) == 3);
+static_assert(static_cast<uint32_t>(Target::Ios) == 4);
+
+struct OwnedFile {
+    uint8_t* data = nullptr;
+    uint64_t size = 0;
+    ~OwnedFile() {
+        free(data);
+    }
+    bool Load(const char* dir, const char* name) {
+        char path[1024];
+        const int n = snprintf(path, sizeof(path), "%s/%s", dir, name);
+        if (n <= 0 || static_cast<size_t>(n) >= sizeof(path)) {
+            return false;
+        }
+        FILE* fp = nullptr;
+#if defined(_MSC_VER)
+        if (fopen_s(&fp, path, "rb") != 0 || !fp) {
+            return false;
+        }
+#else
+        fp = fopen(path, "rb");
+        if (!fp) {
+            return false;
+        }
+#endif
+        if (fseek(fp, 0, SEEK_END) != 0) {
+            fclose(fp);
+            return false;
+        }
+        const long len = ftell(fp);
+        if (len < 0 || fseek(fp, 0, SEEK_SET) != 0) {
+            fclose(fp);
+            return false;
+        }
+        uint8_t* buf = static_cast<uint8_t*>(malloc(static_cast<size_t>(len) + 1));
+        if (!buf) {
+            fclose(fp);
+            return false;
+        }
+        const size_t got = len ? fread(buf, 1, static_cast<size_t>(len), fp) : 0;
+        fclose(fp);
+        if (got != static_cast<size_t>(len)) {
+            free(buf);
+            return false;
+        }
+        free(data);
+        data = buf;
+        size = static_cast<uint64_t>(len);
+        return true;
+    }
+};
+
+struct MemorySource {
+    OwnedFile files[4];
+    int patchFile = -1;
+    uint64_t patchOffset = 0;
+    uint8_t patchByte = 0;
+    int64_t sizeDelta = 0;
+
+    static int Slot(File file) noexcept {
+        switch (file) {
+        case File::Delivery:
+            return 0;
+        case File::Catalog:
+            return 1;
+        case File::Startup:
+            return 2;
+        case File::OnDemand:
+            return 3;
+        case File::None:
+        default:
+            return -1;
+        }
+    }
+
+    static Status Retain(void*) noexcept { return Status::Ok; }
+    static void Release(void*) noexcept {}
+
+    static Status SizeFn(void* ctx, File file, uint64_t& bytes) noexcept {
+        auto* self = static_cast<MemorySource*>(ctx);
+        const int idx = Slot(file);
+        if (idx < 0 || !self->files[idx].data) {
+            return Status::Unavailable;
+        }
+        uint64_t sz = self->files[idx].size;
+        if (idx == self->patchFile) {
+            if (self->sizeDelta < 0 && static_cast<uint64_t>(-self->sizeDelta) > sz) {
+                sz = 0;
+            } else {
+                sz = static_cast<uint64_t>(static_cast<int64_t>(sz) + self->sizeDelta);
+            }
+        }
+        bytes = sz;
+        return Status::Ok;
+    }
+
+    static Status ReadFn(void* ctx, File file, uint64_t, uint64_t offset, uint8_t* dst, uint32_t count,
+                         uint32_t& actual) noexcept {
+        auto* self = static_cast<MemorySource*>(ctx);
+        const int idx = Slot(file);
+        if (idx < 0 || !self->files[idx].data) {
+            actual = 0;
+            return Status::Unavailable;
+        }
+        uint64_t sz = 0;
+        (void)SizeFn(ctx, file, sz);
+        if (offset >= sz) {
+            actual = 0;
+            return Status::Ok;
+        }
+        const uint64_t avail = sz - offset;
+        const uint32_t take = avail < count ? static_cast<uint32_t>(avail) : count;
+        for (uint32_t i = 0; i < take; ++i) {
+            const uint64_t pos = offset + i;
+            if (idx == self->patchFile && self->sizeDelta == 0 && pos == self->patchOffset) {
+                dst[i] = self->patchByte;
+            } else if (pos < self->files[idx].size) {
+                dst[i] = self->files[idx].data[pos];
+            } else {
+                dst[i] = 0;
+            }
+        }
+        actual = take;
+        return Status::Ok;
+    }
+
+    Source Make() noexcept {
+        return {this, &Retain, &Release, &SizeFn, &ReadFn, nullptr};
+    }
+};
+
+bool ParseHexDigest(const char* hex, Digest& out) noexcept {
+    if (!hex || strlen(hex) != 64) {
+        return false;
+    }
+    for (int i = 0; i < 32; ++i) {
+        uint8_t hi = 0;
+        uint8_t lo = 0;
+        const char c0 = hex[i * 2];
+        const char c1 = hex[i * 2 + 1];
+        if (c0 >= '0' && c0 <= '9') hi = static_cast<uint8_t>(c0 - '0');
+        else if (c0 >= 'a' && c0 <= 'f') hi = static_cast<uint8_t>(c0 - 'a' + 10);
+        else return false;
+        if (c1 >= '0' && c1 <= '9') lo = static_cast<uint8_t>(c1 - '0');
+        else if (c1 >= 'a' && c1 <= 'f') lo = static_cast<uint8_t>(c1 - 'a' + 10);
+        else return false;
+        out.bytes[i] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+    return true;
+}
+
+Result RunReadPack(const Directory& directory, File file, IoStats& io) noexcept {
+    const Package& pack = file == File::Startup ? directory.startup : directory.onDemand;
+    Output outputs[8]{};
+    uint8_t* bufs[8]{};
+    const uint32_t count = pack.order.count;
+    if (count > 8) {
+        return Fail(Status::Capacity, Fault::Memory, file);
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t entryIdx = directory.packed[pack.order.first + i];
+        const Entry& entry = directory.entries[entryIdx];
+        bufs[i] = static_cast<uint8_t*>(malloc(entry.bytes));
+        if (!bufs[i]) {
+            for (uint32_t j = 0; j < i; ++j) free(bufs[j]);
+            return Fail(Status::Capacity, Fault::Memory, file);
+        }
+        outputs[i] = {entryIdx, bufs[i]};
+    }
+    const Result res = ReadPackage(directory, file, 0, outputs, count, false, io);
+    for (uint32_t i = 0; i < count; ++i) {
+        free(bufs[i]);
+    }
+    return res;
+}
+
+int CheckTarget(const char* dirPath, const char* compatHex, const char* delivHex, Target target,
+                uint8_t expectedByte) {
+    HeapAllocator heap;
+    {
+        MemorySource src;
+        if (!src.files[0].Load(dirPath, "delivery.json") || !src.files[1].Load(dirPath, "catalog.json") ||
+            !src.files[2].Load(dirPath, "startup.pack") || !src.files[3].Load(dirPath, "onDemand.pack")) {
+            fprintf(stderr, "failed loading files from %s\n", dirPath);
+            return 1;
+        }
+        MountInput input{};
+        input.source = src.Make();
+        input.target = target;
+        input.profile = Profile::Shipping;
+        input.abi = 1;
+        if (!ParseHexDigest(compatHex, input.compatibility) || !ParseHexDigest(delivHex, input.delivery)) {
+            fprintf(stderr, "invalid digest hex\n");
+            return 2;
+        }
+        ServiceConfig cfg{};
+        Directory dir(heap.Context());
+        dir.source = input.source;
+        IoStats io{};
+        const Result loaded = LoadDirectory(dir, input, cfg, io);
+        if (loaded.status != Status::Ok) {
+            fprintf(stderr, "LoadDirectory failed for target=%u status=%u fault=%u\n",
+                    static_cast<unsigned>(target), static_cast<unsigned>(loaded.status),
+                    static_cast<unsigned>(loaded.fault));
+            return 3;
+        }
+        const Result sOk = RunReadPack(dir, File::Startup, io);
+        if (sOk.status != Status::Ok) {
+            fprintf(stderr, "ReadPackage(Startup) failed for target=%u status=%u fault=%u offset=%llu\n",
+                    static_cast<unsigned>(target), static_cast<unsigned>(sOk.status),
+                    static_cast<unsigned>(sOk.fault), static_cast<unsigned long long>(sOk.offset));
+            return 4;
+        }
+        const Result dOk = RunReadPack(dir, File::OnDemand, io);
+        if (dOk.status != Status::Ok) {
+            fprintf(stderr, "ReadPackage(OnDemand) failed for target=%u status=%u fault=%u offset=%llu\n",
+                    static_cast<unsigned>(target), static_cast<unsigned>(dOk.status),
+                    static_cast<unsigned>(dOk.fault), static_cast<unsigned long long>(dOk.offset));
+            return 5;
+        }
+
+        // Mutate byte 6 (NPK1 target byte) to every wrong code and assert ReadHeader rejects at offset 6.
+        const uint8_t wrongCodes[] = {0, 1, 2, 3, 4, 5, 255};
+        for (size_t i = 0; i < sizeof(wrongCodes); ++i) {
+            const uint8_t bad = wrongCodes[i];
+            if (bad == expectedByte) {
+                continue;
+            }
+            for (int f = 0; f < 2; ++f) {
+                const File packFile = f == 0 ? File::Startup : File::OnDemand;
+                src.patchFile = MemorySource::Slot(packFile);
+                src.patchOffset = 6;
+                src.patchByte = bad;
+                src.sizeDelta = 0;
+                const Result badRes = RunReadPack(dir, packFile, io);
+                if (badRes.status != Status::Invalid || badRes.fault != Fault::Pack || badRes.offset != 6) {
+                    fprintf(stderr, "expected pack fault@6 for target=%u file=%d bad=%u got status=%u fault=%u off=%llu\n",
+                            static_cast<unsigned>(target), f, static_cast<unsigned>(bad),
+                            static_cast<unsigned>(badRes.status), static_cast<unsigned>(badRes.fault),
+                            static_cast<unsigned long long>(badRes.offset));
+                    return 6;
+                }
+            }
+        }
+
+        // Truncated and trailing pack rejection.
+        src.patchFile = MemorySource::Slot(File::Startup);
+        src.sizeDelta = -1;
+        const Result truncRes = RunReadPack(dir, File::Startup, io);
+        if (truncRes.status != Status::Invalid || truncRes.fault != Fault::Truncated) {
+            fprintf(stderr, "expected Truncated fault for target=%u\n", static_cast<unsigned>(target));
+            return 7;
+        }
+        src.sizeDelta = 1;
+        const Result trailRes = RunReadPack(dir, File::Startup, io);
+        if (trailRes.status != Status::Invalid || trailRes.fault != Fault::Trailing) {
+            fprintf(stderr, "expected Trailing fault for target=%u\n", static_cast<unsigned>(target));
+            return 8;
+        }
+        src.patchFile = -1;
+        src.sizeDelta = 0;
+
+        // Fail-closed unknown targets in ReadPackage.
+        const Target unknownTargets[] = {Target::None, static_cast<Target>(5), static_cast<Target>(99)};
+        for (size_t i = 0; i < sizeof(unknownTargets) / sizeof(unknownTargets[0]); ++i) {
+            dir.info.target = unknownTargets[i];
+            const Result unkRes = RunReadPack(dir, File::Startup, io);
+            if (unkRes.status != Status::Invalid || unkRes.fault != Fault::Argument) {
+                fprintf(stderr, "expected Argument fault for unknown ReadPackage target=%u\n",
+                        static_cast<unsigned>(unknownTargets[i]));
+                return 9;
+            }
+        }
+        dir.info.target = target;
+
+        // Cross-target MountInput rejection and fail-closed unknown target in LoadDirectory.
+        const Target otherTarget = target == Target::Ios ? Target::Android : Target::Ios;
+        {
+            MountInput cross = input;
+            cross.target = otherTarget;
+            Directory otherDir(heap.Context());
+            otherDir.source = cross.source;
+            const Result crossRes = LoadDirectory(otherDir, cross, cfg, io);
+            if (crossRes.status != Status::Incompatible || crossRes.fault != Fault::Version) {
+                fprintf(stderr, "expected Incompatible/Version for cross-target mount\n");
+                return 10;
+            }
+        }
+        for (size_t i = 0; i < sizeof(unknownTargets) / sizeof(unknownTargets[0]); ++i) {
+            MountInput badMount = input;
+            badMount.target = unknownTargets[i];
+            Directory badDir(heap.Context());
+            badDir.source = badMount.source;
+            const Result badLoad = LoadDirectory(badDir, badMount, cfg, io);
+            if (badLoad.status != Status::Invalid || badLoad.fault != Fault::Argument) {
+                fprintf(stderr, "expected Invalid/Argument for unknown LoadDirectory target=%u\n",
+                        static_cast<unsigned>(unknownTargets[i]));
+                return 11;
+            }
+        }
+    }
+    if (heap.ActiveBytes() != 0) {
+        fprintf(stderr, "leaked %llu bytes in HeapAllocator\n",
+                static_cast<unsigned long long>(heap.ActiveBytes()));
+        return 12;
+    }
+    return 0;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc != 1 + 4 * 3) {
+        fprintf(stderr, "usage: %s (<dir> <compat> <delivery>) x 4\n", argv[0]);
+        return 20;
+    }
+    const Target targets[4] = {Target::Windows, Target::Web, Target::Android, Target::Ios};
+    const uint8_t codes[4] = {1, 2, 3, 4};
+    for (int i = 0; i < 4; ++i) {
+        const int rc = CheckTarget(argv[1 + i * 3], argv[2 + i * 3], argv[3 + i * 3], targets[i], codes[i]);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+    printf("CPP_PACK_TARGETS_OK: windows=1 web=2 android=3 ios=4\n");
+    return 0;
+}
+""",
+            encoding="utf-8",
+        )
+
+        includes = [
+            ROOT / "engine/asset/library/public",
+            ROOT / "engine/asset/library/src",
+            ROOT / "engine/asset",
+            ROOT / "engine/foundation",
+            ROOT / "engine/library/public",
+        ]
+        sources = [
+            ROOT / "engine/asset/library/src/pack.cpp",
+            ROOT / "engine/asset/library/src/delivery.cpp",
+            ROOT / "engine/asset/library/src/block.cpp",
+            ROOT / "engine/asset/library/src/catalog_json.cpp",
+            ROOT / "engine/asset/library/src/catalog_assets.cpp",
+            ROOT / "engine/asset/library/src/catalog_graph.cpp",
+            harness_cpp,
+        ]
+        exe = cpp_work / ("test_pack_targets.exe" if os.name == "nt" else "test_pack_targets")
+
+        if os.name == "nt":
+            env = self._msvc_env(cpp_work)
+            cl = shutil.which("cl", path=env["PATH"]) or "cl"
+            common_flags = [
+                cl, "/nologo", "/std:c++20", "/W4", "/WX", "/permissive-", "/GR-", "/EHs-c-",
+                "/utf-8", "/D_HAS_EXCEPTIONS=0", *[f"/I{inc}" for inc in includes],
+            ]
+            # 1) Compile-check resources.cpp directly under /W4 /WX to verify zero warnings/errors.
+            res_obj = cpp_work / "resources.obj"
+            comp_res = subprocess.run(
+                [*common_flags, "/c", str(ROOT / "engine/asset/library/src/resources.cpp"), f"/Fo{res_obj}"],
+                cwd=cpp_work, env=env, capture_output=True, encoding="utf-8", timeout=120,
+            )
+            self.assertEqual(comp_res.returncode, 0, comp_res.stdout + comp_res.stderr)
+
+            # 2) Compile and link pack.cpp + delivery.cpp + block.cpp + catalog_*.cpp + harness.
+            build = subprocess.run(
+                [*common_flags, *[str(s) for s in sources], f"/Fe{exe}"],
+                cwd=cpp_work, env=env, capture_output=True, encoding="utf-8", timeout=120,
+            )
+            self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+        else:
+            cxx = shutil.which("clang++") or shutil.which("g++")
+            if not cxx:
+                self.skipTest("No C++20 compiler available on non-Windows host")
+            common_flags = [
+                cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-fno-rtti", "-fno-exceptions",
+                *[f"-I{inc}" for inc in includes],
+            ]
+            comp_res = subprocess.run(
+                [*common_flags, "-c", str(ROOT / "engine/asset/library/src/resources.cpp"),
+                 "-o", str(cpp_work / "resources.o")],
+                cwd=cpp_work, capture_output=True, encoding="utf-8", timeout=120,
+            )
+            self.assertEqual(comp_res.returncode, 0, comp_res.stdout + comp_res.stderr)
+            build = subprocess.run(
+                [*common_flags, *[str(s) for s in sources], "-o", str(exe)],
+                cwd=cpp_work, capture_output=True, encoding="utf-8", timeout=120,
+            )
+            self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+
+        run = subprocess.run(
+            [str(exe), *args],
+            cwd=cpp_work,
+            capture_output=True,
+            encoding="utf-8",
+            timeout=60,
+        )
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("CPP_PACK_TARGETS_OK: windows=1 web=2 android=3 ios=4", run.stdout)
 
 
 if __name__ == "__main__":

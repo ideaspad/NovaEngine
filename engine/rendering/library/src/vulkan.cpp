@@ -130,8 +130,8 @@ Status OpenBackend(Backend& backend, AllocatorContext allocator, const Surface& 
         return Status::Capacity;
     }
     const auto opened = host->device->Open(target.window, host->surface, host->log, kValidation);
-    LogVulkanNegotiation(host->log, opened.IsOk());
     if (opened.IsErr()) {
+        LogVulkanNegotiation(host->log, false);
         // Explicit capability rejection; never silently substitute GLES3.
         return Failure(opened.GetError());
     }
@@ -145,8 +145,11 @@ Status OpenBackend(Backend& backend, AllocatorContext allocator, const Surface& 
     chainDesc.vsync = true;
     const auto chain = host->device->CreateSwapchain(chainDesc);
     if (chain.IsErr()) {
+        host->log.startup.FailAt(rhi::vulkan::Stage::Allocator);
+        LogVulkanNegotiation(host->log, false);
         return Failure(chain.GetError());
     }
+    LogVulkanNegotiation(host->log, true);
     const auto& startup = host->log.startup;
     const auto* selected = (startup.selected < startup.examined && startup.selected < startup.kMaxAdapters)
                                ? &startup.adapters[startup.selected]
