@@ -17,10 +17,11 @@
 python -B tests/library/platform/android/runtime_provenance/verify.py `
   --package $package --pin $receiptPin `
   --sources $sources $sourcesPin `
-  --dotnet-root $dotnetRoot --package-cache $packageCache
+  --dotnet-root $dotnetRoot --package-cache $packageCache `
+  --emit-isolation-manifest $isolationManifestOut
 ```
 
-工具仅静态读取指定文件，向标准输出写一份 JSON。它不启动 .NET、读取签名密钥、加载包内代码或操作设备。保留报告、执行参数、输入摘要和退出码。测试入口如下。
+工具仅静态读取指定文件，向标准输出写一份 JSON。可选的 `--emit-isolation-manifest` 仅在复核结果为 `MATCHED`、`profile == "shipping"`、`language == "managed"` 且程序集存储中的所有命中全部属于 `Mono.Android.Runtime.dll` 的上游路径前缀 `/Users/runner/work/1/s/android/src/Mono.Android.Runtime/` 时，才会写出规范化 UTF-8 JSON（`nova.library.runtime_provenance.v1`，按 `libmonodroid.so`、`libassemblies.arm64-v8a.blob.so` 与展开的 `Mono.Android.Runtime.dll` 的 SHA-256 精确钉住），并在标准输出报告中附加 `isolationManifest`（含 `path` 与 `sha256`）。`development` 包、任何非上游程序集（如 `NovaAndroid.dll`）命中或符号链接/重解析点目标路径都会闭环拒绝且不写出文件。导出的清单及其 SHA-256 摘要可供 `tests/library/audit/check_shipping_isolation.py --runtime-provenance` 与 `tests/library/platform/android/check_assembly_store.py --runtime-provenance` 使用。工具不启动 .NET、读取签名密钥、加载包内代码或操作设备。保留报告、执行参数、输入摘要和退出码。测试入口如下。
 
 ```powershell
 python -B -m unittest discover -s tests/library/platform/android/runtime_provenance -p "test_*.py"
@@ -50,4 +51,4 @@ python -B -m unittest discover -s tests/library/platform/android/runtime_provena
 
 ## 判定范围
 
-退出 0 和 `MATCHED` 只说明上述字节与元数据匹配。输入核对失败返回 1 和 `REJECTED`，命令行参数错误返回 2。检查不改变 BuildId 规则，无法证明编译过程中的因果关系、发布者身份、强名称或 APK 签名有效性。来源匹配时程序集扫描仍可能报告 `FAILED`。不把相同路径的重复观测相加，继续分别执行[应用验包与发行隔离](../README.md)、真机交互和独立复核。
+退出 0 和 `MATCHED` 只说明上述字节与元数据匹配。输入核对失败返回 1 和 `REJECTED`，命令行参数错误返回 2。检查不改变 BuildId 规则，无法证明编译过程中的因果关系、发布者身份、强名称或 APK 签名有效性。即便来源匹配并结合 `--emit-isolation-manifest` 导出的清单通过发行隔离与程序集存储检查，也不替代 APK 签名核验或物理真机执行。来源匹配时程序集扫描仍可能报告 `FAILED`。不把相同路径的重复观测相加，继续分别执行[应用验包与发行隔离](../README.md)、真机交互和独立复核。

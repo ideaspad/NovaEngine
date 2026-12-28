@@ -36,6 +36,12 @@ MEMBERS = {
 }
 HEX = re.compile(r"[a-f0-9]{64}")
 MIB = 1 << 20
+ISOLATION_MANIFEST_SCHEMA = "nova.library.runtime_provenance.v1"
+ISOLATION_RUNTIME_NAME = "Microsoft.Android.Runtime.CoreCLR.36"
+ISOLATION_VENDOR = "Microsoft Corporation"
+MONODROID_ALLOWED_PREFIX = "/Users/runner/work/1/s/android/src/native/"
+STORE_ALLOWED_PREFIX = "/Users/runner/work/1/s/android/src/Mono.A"
+MANAGED_ALLOWED_PREFIX = "/Users/runner/work/1/s/android/src/Mono.Android.Runtime/"
 
 
 def _require(ok, message):
@@ -206,7 +212,125 @@ def _contents(apk, raw, receipt, packs, stages):
     _require(inner["sha256"] == stages["R2R/shrunk"]["sha256"], "expanded assembly mismatch")
     return {"member": store.STORE, "sha256": expanded["sha256"], "version": expanded["version"],
             "assembly": DLL, "expanded": inner, "findingCount": expanded["findingCount"],
-            "scanStatus": expanded["status"]}
+            "findings": expanded["findings"], "scanStatus": expanded["status"]}
+
+
+def build_isolation_provenance_manifest(report: dict) -> dict:
+    """Build a pinned nova.library.runtime_provenance.v1 manifest from a verified shipping report."""
+    _require(isinstance(report, dict), "invalid provenance report")
+    _require(report.get("status") == "MATCHED", "provenance report status must be MATCHED")
+    _require(report.get("profile") == "shipping", "isolation provenance manifest requires shipping profile")
+    _require(report.get("language") == "managed", "isolation provenance manifest requires managed language")
+
+    packages = report.get("packages")
+    _require(isinstance(packages, dict), "missing packages in provenance report")
+    host_pkg = packages.get(HOST)
+    clr_pkg = packages.get(CLR)
+    _require(isinstance(host_pkg, dict) and isinstance(clr_pkg, dict), "missing Android/CoreCLR package metadata")
+    android_version = host_pkg.get("version")
+    runtime_version = clr_pkg.get("version")
+    _require(isinstance(android_version, str) and bool(android_version.strip()), "missing Android runtime version")
+    _require(isinstance(runtime_version, str) and bool(runtime_version.strip()), "missing CoreCLR runtime version")
+    managed_pkg = packages.get(MANAGED)
+    if isinstance(managed_pkg, dict) and "version" in managed_pkg:
+        _require(managed_pkg["version"] == android_version, "inconsistent Android runtime versions")
+
+    monodroid_member = LIB + "libmonodroid.so"
+    if "apkMember" in host_pkg:
+        _require(host_pkg["apkMember"] == monodroid_member, "unexpected host runtime APK member")
+    monodroid_sha = host_pkg.get("apkMemberSha256")
+    _require(isinstance(monodroid_sha, str) and HEX.fullmatch(monodroid_sha) is not None,
+             "missing libmonodroid.so SHA-256")
+
+    assembly_store = report.get("assemblyStore")
+    _require(isinstance(assembly_store, dict), "missing assemblyStore in provenance report")
+    _require(assembly_store.get("member") == store.STORE, "unexpected assembly store member")
+    _require(assembly_store.get("assembly") == DLL, "unexpected assembly store target assembly")
+    store_sha = assembly_store.get("sha256")
+    _require(isinstance(store_sha, str) and HEX.fullmatch(store_sha) is not None, "missing assembly store SHA-256")
+
+    expanded = assembly_store.get("expanded")
+    _require(isinstance(expanded, dict), "missing expanded assembly metadata")
+    expanded_sha = expanded.get("sha256")
+    _require(isinstance(expanded_sha, str) and HEX.fullmatch(expanded_sha) is not None,
+             "missing expanded assembly SHA-256")
+
+    findings = assembly_store.get("findings")
+    _require(isinstance(findings, list), "missing assemblyStore findings")
+    if "findingCount" in assembly_store:
+        _require(assembly_store["findingCount"] == len(findings), "inconsistent assemblyStore findingCount")
+
+    allowed_locations = {f"{store.STORE}!{DLL}", f"{store.STORE}!{DLL}!pdb"}
+    for finding in findings:
+        if not isinstance(finding, dict):
+            raise ValueError("unexpected non-upstream assembly finding in store")
+        loc = finding.get("location")
+        rule_id = finding.get("ruleId")
+        match = finding.get("match")
+        if (
+            loc not in allowed_locations
+            or rule_id != "LOCAL_WORKSPACE_PATH"
+            or not isinstance(match, str)
+            or not match.startswith(MANAGED_ALLOWED_PREFIX)
+            or ".." in PurePosixPath(match).parts
+        ):
+            raise ValueError("unexpected non-upstream assembly finding in store")
+
+    return {
+        "schema": ISOLATION_MANIFEST_SCHEMA,
+        "target": "android",
+        "runtimeName": ISOLATION_RUNTIME_NAME,
+        "runtimeVersion": f"{android_version} / {runtime_version}",
+        "vendor": ISOLATION_VENDOR,
+        "files": {
+            monodroid_member: {
+                "sha256": monodroid_sha,
+                "allowedRuleIds": ["LOCAL_WORKSPACE_PATH"],
+                "allowedPrefixes": [MONODROID_ALLOWED_PREFIX],
+            },
+            store.STORE: {
+                "sha256": store_sha,
+                "allowedRuleIds": ["LOCAL_WORKSPACE_PATH"],
+                "allowedPrefixes": [STORE_ALLOWED_PREFIX],
+            },
+            f"{store.STORE}!{DLL}": {
+                "sha256": expanded_sha,
+                "allowedRuleIds": ["LOCAL_WORKSPACE_PATH"],
+                "allowedPrefixes": [MANAGED_ALLOWED_PREFIX],
+            },
+        },
+    }
+
+
+def _check_output_path(out_path: Path) -> None:
+    _require(isinstance(out_path, Path) and bool(str(out_path)), "invalid isolation manifest output path")
+    for parent in reversed(out_path.parents):
+        if parent == parent.parent and parent.is_absolute():
+            continue
+        try:
+            parent.lstat()
+        except FileNotFoundError:
+            continue
+        isolation._reject_symlink(parent)
+        _require(parent.is_dir(), f"output parent is not a directory: {parent}")
+    try:
+        out_path.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        isolation._reject_symlink(out_path)
+        _require(not out_path.is_dir(), f"output path is a directory: {out_path}")
+
+
+def _write_isolation_manifest(out_path: Path, manifest: dict) -> dict:
+    _check_output_path(out_path)
+    raw = (json.dumps(manifest, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
+    digest = _sha(raw)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _check_output_path(out_path)
+    out_path.write_bytes(raw)
+    _require(_sha(out_path.read_bytes()) == digest, f"short write to {out_path}")
+    return {"path": str(out_path), "sha256": digest}
 
 
 def verify(package: Path, pin: str, sources: Path, sources_pin: str, dotnet_root: Path, package_cache: Path):
@@ -232,10 +356,15 @@ def main(argv=None):
     parser.add_argument("--sources", nargs=2, metavar=("JSON", "SHA256"), required=True)
     parser.add_argument("--dotnet-root", type=Path, required=True)
     parser.add_argument("--package-cache", type=Path, required=True)
+    parser.add_argument("--emit-isolation-manifest", type=Path,
+                        help="write a pinned nova.library.runtime_provenance.v1 manifest for shipping isolation")
     args = parser.parse_args(argv)
     try:
         report = verify(args.package, args.pin, Path(args.sources[0]), args.sources[1],
                         args.dotnet_root, args.package_cache)
+        if args.emit_isolation_manifest is not None:
+            manifest = build_isolation_provenance_manifest(report)
+            report["isolationManifest"] = _write_isolation_manifest(args.emit_isolation_manifest, manifest)
     except (ValueError, OSError, TypeError, LookupError, AttributeError, RuntimeError,
             zipfile.BadZipFile, zlib.error, struct.error, EOFError, ET.ParseError, OverflowError) as exc:
         print(json.dumps({"status": "REJECTED", "error": str(exc)}))

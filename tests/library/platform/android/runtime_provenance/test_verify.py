@@ -5,9 +5,14 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
+import struct
+import subprocess
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 if __package__:
@@ -290,6 +295,222 @@ class RuntimeProofTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(json.loads(capture.getvalue())["status"], "REJECTED")
         self.assertEqual(self.apk.read_bytes(), b"broken")
+
+    def _run_cli(self, *extra_args):
+        capture = io.StringIO()
+        argv = ["--package", str(self.app), "--pin", self.pin, "--sources", str(self.sources),
+                self.sources_pin, "--dotnet-root", str(self.dn), "--package-cache", str(self.cache),
+                *extra_args]
+        with contextlib.redirect_stdout(capture):
+            code = check.main(argv)
+        return code, json.loads(capture.getvalue())
+
+    def _set_ready_to_run_output(self, pe_bytes):
+        self.output = pe_bytes
+        self.spec["readyToRunSha256"] = sha(self.output)
+        self.sources_pin = dump(self.sources, self.spec)
+        for stage in ("R2R", "R2R/shrunk"):
+            (self.rid / stage / check.DLL).write_bytes(self.output)
+
+    def _store_with_dlls(self, dlls):
+        names = tuple(dlls.keys())
+        names_blob = bytearray()
+        for base in names:
+            for suffix in (".dll", ".ni.dll"):
+                raw = (base + suffix).encode()
+                names_blob.extend(struct.pack("<I", len(raw)) + raw)
+        count = len(names) * 2
+        index = b"".join(struct.pack("<QIB", k, k % count, k % 2) for k in range(2 * count))
+        header = struct.pack("<4s4I", b"XABA", check.store.VERSION, count, count * 2, len(index)) + index
+        table = bytearray(count * 28)
+        data = bytearray()
+        for i, base in enumerate(names):
+            dll = dlls[base]
+            encoded = fixture.literal(dll)
+            extent = struct.pack("<4sII", b"XALZ", len(names) - 1 - i, len(dll)) + encoded
+            offset = len(header) + len(table) + len(names_blob) + len(data)
+            struct.pack_into("<3I", table, i * 56, i, offset, len(extent))
+            data.extend(extent)
+        return bytes(header + table + names_blob + data)
+
+    def test_emit_isolation_manifest_on_valid_shipping_managed_package(self):
+        upstream_r2r = fixture.pe(b"/Users/runner/work/1/s/android/src/Mono.Android.Runtime/AndroidRuntime.pdb")
+        self._set_ready_to_run_output(upstream_r2r)
+        self.build("vulkan", "shipping")
+
+        code_no_emit, report_no_emit = self._run_cli()
+        self.assertEqual(code_no_emit, 0)
+        self.assertEqual(report_no_emit["status"], "MATCHED")
+        self.assertNotIn("isolationManifest", report_no_emit)
+
+        out_path = self.sources.parent / "out" / "android_runtime_provenance.json"
+        code, report = self._run_cli("--emit-isolation-manifest", str(out_path))
+        self.assertEqual(code, 0)
+        self.assertEqual(report["status"], "MATCHED")
+        self.assertTrue(out_path.is_file())
+
+        raw_bytes = out_path.read_bytes()
+        expected_manifest = {
+            "schema": "nova.library.runtime_provenance.v1",
+            "target": "android",
+            "runtimeName": "Microsoft.Android.Runtime.CoreCLR.36",
+            "runtimeVersion": "36.1.2 / 10.0.14",
+            "vendor": "Microsoft Corporation",
+            "files": {
+                "lib/arm64-v8a/libmonodroid.so": {
+                    "sha256": sha(self.upstream[check.HOST]),
+                    "allowedRuleIds": ["LOCAL_WORKSPACE_PATH"],
+                    "allowedPrefixes": ["/Users/runner/work/1/s/android/src/native/"],
+                },
+                "lib/arm64-v8a/libassemblies.arm64-v8a.blob.so": {
+                    "sha256": report["assemblyStore"]["sha256"],
+                    "allowedRuleIds": ["LOCAL_WORKSPACE_PATH"],
+                    "allowedPrefixes": ["/Users/runner/work/1/s/android/src/Mono.A"],
+                },
+                "lib/arm64-v8a/libassemblies.arm64-v8a.blob.so!Mono.Android.Runtime.dll": {
+                    "sha256": sha(upstream_r2r),
+                    "allowedRuleIds": ["LOCAL_WORKSPACE_PATH"],
+                    "allowedPrefixes": ["/Users/runner/work/1/s/android/src/Mono.Android.Runtime/"],
+                },
+            },
+        }
+        expected_bytes = (json.dumps(expected_manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        self.assertEqual(raw_bytes, expected_bytes)
+        self.assertEqual(report["isolationManifest"], {
+            "path": str(out_path),
+            "sha256": sha(expected_bytes),
+        })
+
+    def test_emit_isolation_manifest_refuses_development_package(self):
+        upstream_r2r = fixture.pe(b"/Users/runner/work/1/s/android/src/Mono.Android.Runtime/AndroidRuntime.pdb")
+        self._set_ready_to_run_output(upstream_r2r)
+        self.build("vulkan", "development")
+
+        dev_report = self.verify()
+        self.assertEqual(dev_report["status"], "MATCHED")
+        self.assertEqual(dev_report["profile"], "development")
+        with self.assertRaisesRegex(ValueError, "shipping profile"):
+            check.build_isolation_provenance_manifest(dev_report)
+
+        out_path = self.sources.parent / "dev_manifest.json"
+        code, report = self._run_cli("--emit-isolation-manifest", str(out_path))
+        self.assertEqual(code, 1)
+        self.assertEqual(report["status"], "REJECTED")
+        self.assertIn("shipping profile", report["error"])
+        self.assertFalse(out_path.exists())
+
+    def test_emit_isolation_manifest_refuses_non_upstream_assembly_finding(self):
+        upstream_r2r = fixture.pe(b"/Users/runner/work/1/s/android/src/Mono.Android.Runtime/AndroidRuntime.pdb")
+        self._set_ready_to_run_output(upstream_r2r)
+        self.build("vulkan", "shipping")
+
+        for label, nova_pe in (
+            ("local_path_in_nova_android", fixture.pe(b"F:/NovaEngine/NovaAndroid.pdb")),
+            ("spoofed_upstream_prefix_in_nova_android",
+             fixture.pe(b"/Users/runner/work/1/s/android/src/Mono.Android.Runtime/Spoof.pdb")),
+        ):
+            with self.subTest(case=label):
+                payload = self._store_with_dlls({
+                    "Mono.Android.Runtime": upstream_r2r,
+                    "System.Private.CoreLib": fixture.pe(),
+                    "NovaAndroid": nova_pe,
+                    "NovaAndroid.r2r": fixture.pe(),
+                })
+                self.change(check.store.STORE, fixture.elf(payload))
+                out_path = self.sources.parent / f"{label}.json"
+                code, report = self._run_cli("--emit-isolation-manifest", str(out_path))
+                self.assertEqual(code, 1)
+                self.assertEqual(report["status"], "REJECTED")
+                self.assertIn("unexpected non-upstream assembly finding in store", report["error"])
+                self.assertFalse(out_path.exists())
+
+        # Non-matching prefix inside Mono.Android.Runtime.dll itself must also fail closed.
+        self._set_ready_to_run_output(fixture.pe(b"/Users/runner/work/Runtime.pdb"))
+        self.build("vulkan", "shipping")
+        out_path = self.sources.parent / "bad_prefix.json"
+        code, report = self._run_cli("--emit-isolation-manifest", str(out_path))
+        self.assertEqual(code, 1)
+        self.assertEqual(report["status"], "REJECTED")
+        self.assertIn("unexpected non-upstream assembly finding in store", report["error"])
+        self.assertFalse(out_path.exists())
+
+        # Direct helper checks for tampered report status/language/findingCount/ruleId.
+        self._set_ready_to_run_output(upstream_r2r)
+        self.build("vulkan", "shipping")
+        valid = self.verify()
+        for mutate in (
+            lambda r: {**r, "status": "REJECTED"},
+            lambda r: {**r, "language": "native"},
+            lambda r: {**r, "assemblyStore": {**r["assemblyStore"], "findingCount": 0}},
+            lambda r: {**r, "assemblyStore": {**r["assemblyStore"], "findings": [{
+                "location": f"{check.store.STORE}!{check.DLL}",
+                "ruleId": "DEV_INSPECT_SYMBOL",
+                "match": "/Users/runner/work/1/s/android/src/Mono.Android.Runtime/X.cs",
+            }]}},
+        ):
+            with self.assertRaises(ValueError):
+                check.build_isolation_provenance_manifest(mutate(valid))
+
+    def test_emit_isolation_manifest_refuses_symlink_or_reparse_output(self):
+        upstream_r2r = fixture.pe(b"/Users/runner/work/1/s/android/src/Mono.Android.Runtime/AndroidRuntime.pdb")
+        self._set_ready_to_run_output(upstream_r2r)
+        self.build("vulkan", "shipping")
+
+        root = self.sources.parent
+        real_dir = root / "real_out"
+        real_dir.mkdir()
+        link_dir = root / "link_out"
+        created_dir_link = False
+        if sys.platform == "win32":
+            proc = subprocess.run(["cmd", "/c", "mklink", "/J", str(link_dir), str(real_dir)],
+                                  capture_output=True, check=False)
+            created_dir_link = proc.returncode == 0
+            if created_dir_link:
+                self.addCleanup(lambda: link_dir.rmdir() if link_dir.exists() else None)
+        else:
+            try:
+                os.symlink(real_dir, link_dir, target_is_directory=True)
+                created_dir_link = True
+            except OSError:
+                created_dir_link = False
+
+        if created_dir_link:
+            for candidate in (link_dir / "manifest.json", link_dir / "nested" / "manifest.json"):
+                code, report = self._run_cli("--emit-isolation-manifest", str(candidate))
+                self.assertEqual(code, 1)
+                self.assertEqual(report["status"], "REJECTED")
+                self.assertIn("symlink or reparse point rejected", report["error"])
+            self.assertEqual(list(real_dir.iterdir()), [])
+
+        # Target file reparse/symlink rejection (tested deterministically via _reject_symlink
+        # and with a real symlink whenever OS privileges allow).
+        target = root / "target_manifest.json"
+        target.write_bytes(b"original")
+        orig_reject = check.isolation._reject_symlink
+
+        def fake_reject(path: Path) -> None:
+            if path.resolve() == target.resolve():
+                raise check.isolation.AuditInputError(f"symlink or reparse point rejected: {path}")
+            orig_reject(path)
+
+        with patch.object(check.isolation, "_reject_symlink", side_effect=fake_reject):
+            code, report = self._run_cli("--emit-isolation-manifest", str(target))
+        self.assertEqual(code, 1)
+        self.assertEqual(report["status"], "REJECTED")
+        self.assertIn("symlink or reparse point rejected", report["error"])
+        self.assertEqual(target.read_bytes(), b"original")
+
+        file_link = root / "linked_manifest.json"
+        try:
+            os.symlink(target, file_link)
+        except OSError:
+            pass
+        else:
+            code, report = self._run_cli("--emit-isolation-manifest", str(file_link))
+            self.assertEqual(code, 1)
+            self.assertEqual(report["status"], "REJECTED")
+            self.assertIn("symlink or reparse point rejected", report["error"])
+            self.assertEqual(target.read_bytes(), b"original")
 
 
 if __name__ == "__main__":

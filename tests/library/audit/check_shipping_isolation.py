@@ -213,9 +213,35 @@ _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 _FORBIDDEN_PROVENANCE_DEBUG_NAMES = frozenset({"createdump.exe", "mscordbi.dll", "sources.json"})
 _FORBIDDEN_PROVENANCE_DEBUG_SUFFIXES = (".pdb", ".map", ".dsym", ".ilk", ".exp")
-_FORBIDDEN_PROVENANCE_FIRST_PARTY_NAMES = frozenset({"novagame.exe", "game.dll", "nova.wasm", "nova.js"})
+_FORBIDDEN_PROVENANCE_FIRST_PARTY_NAMES = frozenset(
+    {
+        "novagame.exe",
+        "game.dll",
+        "nova.wasm",
+        "nova.js",
+        "novaandroid.dll",
+        "novaandroid.r2r.dll",
+        "libnova_android_host.so",
+    }
+)
 _FORBIDDEN_PROVENANCE_FIRST_PARTY_PREFIXES = ("p/", "q/", "assets/p/", "assets/q/")
 _FORBIDDEN_PROVENANCE_LOCAL_PREFIXES = ("f:/novaengine/", "c:/users/", "/users/", "/home/")
+_HOSTED_CI_POSIX_PREFIX_RE = re.compile(
+    r"^/users/runner/work/1/s/[a-z0-9._-]+/[a-z0-9._/-]+$"
+)
+_ANDROID_ASSEMBLY_STORE_REL = "lib/arm64-v8a/libassemblies.arm64-v8a.blob.so"
+_NESTED_DLL_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+\.dll$")
+_FINDING_SUBLOCATION_SUFFIXES = (
+    "!pdb",
+    "!export",
+    "!import",
+    "!import-dll",
+    "!DT_NEEDED",
+    "!symtab",
+    "!LC_LOAD_DYLIB",
+    "!LC_RPATH",
+    "!LC_SYMTAB",
+)
 _DRIVE_ROOT_RE = re.compile(r"^[A-Za-z]:/*$")
 _DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 
@@ -1016,6 +1042,46 @@ def _parse_macho(data: bytes, location: str) -> dict[str, object]:
 # ---------------------------------------------------------------------------
 
 
+def _validate_provenance_artifact_name(base_lower: str, rel: str) -> None:
+    if (
+        base_lower in _FORBIDDEN_PROVENANCE_DEBUG_NAMES
+        or base_lower.startswith("mscordaccore")
+        or "diasymreader" in base_lower
+        or base_lower.endswith(_FORBIDDEN_PROVENANCE_DEBUG_SUFFIXES)
+    ):
+        raise AuditInputError(
+            f"runtime provenance manifest must not exempt debug/diagnostic artifact: {rel!r}"
+        )
+
+    if (
+        base_lower in _FORBIDDEN_PROVENANCE_FIRST_PARTY_NAMES
+        or base_lower.startswith("libnova_")
+        or (base_lower.startswith("nova_") and base_lower.endswith((".dll", ".lib")))
+    ):
+        raise AuditInputError(
+            f"runtime provenance manifest must not exempt first-party Nova/game artifact: {rel!r}"
+        )
+
+
+def _is_allowed_hosted_ci_posix_prefix(norm_lower: str) -> bool:
+    if "//" in norm_lower:
+        return False
+    stripped = norm_lower.rstrip("/")
+    if any(seg in (".", "..") for seg in stripped.split("/")):
+        return False
+    return _HOSTED_CI_POSIX_PREFIX_RE.fullmatch(stripped) is not None
+
+
+def _strip_finding_sublocation(location: str) -> str:
+    for suffix in _FINDING_SUBLOCATION_SUFFIXES:
+        if location.endswith(suffix):
+            return location[: -len(suffix)]
+    custom_idx = location.rfind("!custom:")
+    if custom_idx != -1:
+        return location[:custom_idx]
+    return location
+
+
 def _validate_provenance_rel_path(rel: object) -> str:
     if not isinstance(rel, str) or not rel:
         raise AuditInputError("runtime provenance file path must be a non-empty string")
@@ -1023,6 +1089,26 @@ def _validate_provenance_rel_path(rel: object) -> str:
         raise AuditInputError(f"unsafe runtime provenance file path: {rel!r}")
     if _DRIVE_PREFIX_RE.match(rel):
         raise AuditInputError(f"runtime provenance file path must not contain a drive letter: {rel!r}")
+
+    if "!" in rel:
+        bang_parts = rel.split("!")
+        if len(bang_parts) != 2:
+            raise AuditInputError(f"unsafe nested runtime provenance file path: {rel!r}")
+        outer, inner = bang_parts
+        if outer != _ANDROID_ASSEMBLY_STORE_REL:
+            raise AuditInputError(
+                f"nested runtime provenance member only allowed under {_ANDROID_ASSEMBLY_STORE_REL!r}: {rel!r}"
+            )
+        if (
+            "/" in inner
+            or ".." in inner
+            or inner.startswith(".")
+            or _NESTED_DLL_NAME_RE.fullmatch(inner) is None
+        ):
+            raise AuditInputError(f"invalid nested assembly-store member name: {rel!r}")
+        _validate_provenance_artifact_name(inner.lower(), rel)
+        return rel
+
     parts = PurePosixPath(rel).parts
     if not parts or any(part in ("", ".", "..") for part in parts):
         raise AuditInputError(f"runtime provenance file path contains unsafe segment: {rel!r}")
@@ -1030,16 +1116,11 @@ def _validate_provenance_rel_path(rel: object) -> str:
     rel_lower = rel.lower()
     base_lower = PurePosixPath(rel).name.lower()
 
-    if (
-        base_lower in _FORBIDDEN_PROVENANCE_DEBUG_NAMES
-        or base_lower.startswith("mscordaccore")
-        or "diasymreader" in base_lower
-        or base_lower.endswith(_FORBIDDEN_PROVENANCE_DEBUG_SUFFIXES)
-        or any(part.lower().endswith(".dsym") for part in parts)
-    ):
+    if any(part.lower().endswith(".dsym") for part in parts):
         raise AuditInputError(
             f"runtime provenance manifest must not exempt debug/diagnostic artifact: {rel!r}"
         )
+    _validate_provenance_artifact_name(base_lower, rel)
 
     is_ios_delivery_slot = (
         len(parts) >= 4
@@ -1047,13 +1128,7 @@ def _validate_provenance_rel_path(rel: object) -> str:
         and parts[1].lower().endswith(".app")
         and parts[2].lower() in ("p", "q")
     )
-    if (
-        base_lower in _FORBIDDEN_PROVENANCE_FIRST_PARTY_NAMES
-        or base_lower.startswith("libnova_")
-        or (base_lower.startswith("nova_") and base_lower.endswith((".dll", ".lib")))
-        or rel_lower.startswith(_FORBIDDEN_PROVENANCE_FIRST_PARTY_PREFIXES)
-        or is_ios_delivery_slot
-    ):
+    if rel_lower.startswith(_FORBIDDEN_PROVENANCE_FIRST_PARTY_PREFIXES) or is_ios_delivery_slot:
         raise AuditInputError(
             f"runtime provenance manifest must not exempt first-party Nova/game artifact: {rel!r}"
         )
@@ -1077,6 +1152,8 @@ def _validate_provenance_prefix(rel: str, raw_prefix: object, extra_prefixes: tu
     norm_lower = norm.casefold()
     norm_dir = norm_lower.rstrip("/") + "/"
     for forbidden in _FORBIDDEN_PROVENANCE_LOCAL_PREFIXES:
+        if forbidden == "/users/" and _is_allowed_hosted_ci_posix_prefix(norm_lower):
+            continue
         if (
             norm_dir.startswith(forbidden)
             or forbidden.startswith(norm_lower)
@@ -1254,7 +1331,7 @@ def _apply_runtime_provenance(
     verified_findings: list[dict[str, object]] = []
 
     for finding in findings:
-        base_loc = finding.location.split("!", 1)[0]
+        base_loc = _strip_finding_sublocation(finding.location)
         if base_loc in verified_file_set and finding.ruleId == "LOCAL_WORKSPACE_PATH":
             entry = provenance.files[base_loc]
             norm_match = _normalize_slashes(finding.match).casefold()
@@ -1286,6 +1363,34 @@ def _apply_runtime_provenance(
         "verifiedFindings": verified_findings,
     }
     return remaining, provenance_report
+
+
+def load_runtime_provenance(
+    spec: tuple[str | Path, str],
+    *,
+    expected_target: str,
+    extra_prefixes: Iterable[str] | None = None,
+) -> RuntimeProvenanceManifest:
+    """Load and cryptographically verify a pinned third-party runtime provenance manifest."""
+    return _load_runtime_provenance(
+        spec,
+        expected_target=expected_target,
+        extra_prefixes=_normalize_extra_prefixes(extra_prefixes),
+    )
+
+
+def apply_runtime_provenance(
+    findings: Iterable[Finding],
+    *,
+    file_digests: dict[str, str],
+    provenance: RuntimeProvenanceManifest,
+) -> tuple[list[Finding], dict[str, object]]:
+    """Filter findings covered by a verified third-party runtime provenance manifest."""
+    return _apply_runtime_provenance(
+        list(findings),
+        file_digests=file_digests,
+        provenance=provenance,
+    )
 
 
 # ---------------------------------------------------------------------------

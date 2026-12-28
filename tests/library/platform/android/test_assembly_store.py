@@ -50,9 +50,15 @@ def pe(path=b""):
 
 NAMES = ("System.Private.CoreLib", "Mono.Android.Runtime", "NovaAndroid", "NovaAndroid.r2r")
 DESCRIPTORS = 20 + len(NAMES) * 4 * 13
+MONO_PDB_PATH = (
+    b"/Users/runner/work/1/s/android/src/Mono.Android.Runtime/"
+    b"obj/Release/net10.0-android/Mono.Android.Runtime.pdb"
+)
+MONODROID_NATIVE_PATH = b"/Users/runner/work/1/s/android/src/native/monodroid/jni.cc"
 
 
-def store(first=None, block=None, names=NAMES):
+def store(first=None, block=None, names=NAMES, *, overrides=None):
+    overrides = overrides or {}
     names_blob = bytearray()
     for base in names:
         for suffix in (".dll", ".ni.dll"):
@@ -63,9 +69,14 @@ def store(first=None, block=None, names=NAMES):
     header = struct.pack("<4s4I", b"XABA", check.VERSION, count, count * 2, len(index)) + index
     table = bytearray(count * 28)
     data = bytearray()
-    for i in range(len(names)):
-        dll = first if i == 0 and first is not None else pe()
-        encoded = block if i == 0 and block is not None else literal(dll)
+    for i, base in enumerate(names):
+        if base in overrides:
+            dll, encoded = overrides[base]
+            if encoded is None:
+                encoded = literal(dll)
+        else:
+            dll = first if i == 0 and first is not None else pe()
+            encoded = block if i == 0 and block is not None else literal(dll)
         extent = struct.pack("<4sII", b"XALZ", len(names) - 1 - i, len(dll)) + encoded
         offset = len(header) + len(table) + len(names_blob) + len(data)
         struct.pack_into("<3I", table, i * 56, i, offset, len(extent))
@@ -95,7 +106,31 @@ def hidden_path():
     return store(bytes(data), block)
 
 
-def package(root, payload, *, profile="shipping", language="managed", extra=None):
+def compressed_runner_pe(path=MONO_PDB_PATH):
+    # Split '/Users/runner/...' across an LZ4 back-reference for 'runner' so raw
+    # APK scanning does not match the outer store blob while scan_store sees it.
+    data = bytearray(pe(path))
+    data[700:706] = b"runner"
+    block = literal(data[:799], 2) + struct.pack("<H", 99) + literal(data[805:])
+    return bytes(data), block
+
+
+def write_provenance_manifest(directory, files, *, target="android"):
+    manifest = {
+        "schema": "nova.library.runtime_provenance.v1",
+        "target": target,
+        "runtimeName": ".NET Android CoreCLR",
+        "runtimeVersion": "10.0.0",
+        "vendor": "Microsoft",
+        "files": files,
+    }
+    raw = json.dumps(manifest, indent=2, sort_keys=True).encode("utf-8")
+    path = directory / "runtime_provenance.json"
+    path.write_bytes(raw)
+    return path, sha(raw)
+
+
+def package(root, payload, *, profile="shipping", language="managed", extra=None, extra_entries=None):
     app = root / "app"
     app.mkdir(exist_ok=True)
     files = {}
@@ -122,6 +157,8 @@ def package(root, payload, *, profile="shipping", language="managed", extra=None
             zf.writestr(check.STORE, elf(payload))
         if extra:
             zf.writestr(extra, b"forbidden")
+        for member, content in (extra_entries or {}).items():
+            zf.writestr(member, content)
     files["NovaGame.apk"] = sha(apk.read_bytes())
     encoded = json.dumps(receipt).encode()
     (root / "receipt.json").write_bytes(encoded)
@@ -228,17 +265,50 @@ class StoreTests(unittest.TestCase):
         self.assertTrue(any(f["category"] == "sources_json" and f["encoding"] == "utf-16-le" for f in findings))
         self.assertTrue(any("novaInspect" in f["match"] for f in findings))
 
+    def test_scan_store_runtime_provenance_opt_in(self):
+        mono_dll, mono_block = compressed_runner_pe()
+        blob = elf(store(overrides={"Mono.Android.Runtime": (mono_dll, mono_block)}))
+
+        strict = check.scan_store(blob)
+        self.assertEqual(strict["status"], "FAILED")
+        self.assertEqual(strict["findingCount"], 1)
+        self.assertNotIn("runtimeProvenance", strict)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest, pin = write_provenance_manifest(
+                Path(tmp),
+                {
+                    f"{check.STORE}!Mono.Android.Runtime.dll": {
+                        "sha256": sha(mono_dll),
+                        "allowedRuleIds": ["LOCAL_WORKSPACE_PATH"],
+                        "allowedPrefixes": ["/Users/runner/work/1/s/android/src/Mono.Android.Runtime/"],
+                    }
+                },
+            )
+            verified = check.scan_store(blob, runtime_provenance=(manifest, pin))
+
+        self.assertEqual(verified["status"], "PASSED")
+        self.assertEqual(verified["findingCount"], 0)
+        self.assertEqual(verified["findings"], [])
+        prov = verified["runtimeProvenance"]
+        self.assertEqual(prov["verifiedFiles"], [f"{check.STORE}!Mono.Android.Runtime.dll"])
+        self.assertEqual(prov["verifiedFindingCount"], 1)
+        self.assertEqual(prov["verifiedFindings"][0]["fileSha256"], sha(mono_dll))
+
 
 class PackageTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        self.root = Path(tmp.name) / "package"
+        self.root.mkdir()
+        self.manifest_dir = Path(tmp.name) / "provenance"
+        self.manifest_dir.mkdir()
 
-    def run_cli(self, pin, expected):
+    def run_cli(self, pin, expected, *, extra_args=()):
         stdout, stderr = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-            code = check.main(["--package", str(self.root), "--pin", pin])
+            code = check.main(["--package", str(self.root), "--pin", pin, *extra_args])
         self.assertEqual(code, expected, stderr.getvalue())
         if code == 2:
             self.assertEqual(stdout.getvalue(), "")
@@ -308,6 +378,172 @@ class PackageTests(unittest.TestCase):
         receipt["files"]["NovaGame.apk"] = sha(raw)
         path.write_bytes(json.dumps(receipt).encode())
         self.run_cli(sha(path.read_bytes()), 2)
+
+    def _build_runtime_provenance_fixture(self, *, nova_override=None):
+        mono_dll, mono_block = compressed_runner_pe()
+        monodroid_so = elf(MONODROID_NATIVE_PATH + b"\x00")
+        overrides = {"Mono.Android.Runtime": (mono_dll, mono_block)}
+        if nova_override is not None:
+            overrides["NovaAndroid"] = nova_override
+        pin = package(
+            self.root,
+            store(overrides=overrides),
+            extra_entries={"lib/arm64-v8a/libmonodroid.so": monodroid_so},
+        )
+        manifest_files = {
+            "lib/arm64-v8a/libmonodroid.so": {
+                "sha256": sha(monodroid_so),
+                "allowedRuleIds": ["LOCAL_WORKSPACE_PATH"],
+                "allowedPrefixes": ["/Users/runner/work/1/s/android/src/native/"],
+            },
+            f"{check.STORE}!Mono.Android.Runtime.dll": {
+                "sha256": sha(mono_dll),
+                "allowedRuleIds": ["LOCAL_WORKSPACE_PATH"],
+                "allowedPrefixes": ["/Users/runner/work/1/s/android/src/Mono.Android.Runtime/"],
+            },
+        }
+        return pin, mono_dll, monodroid_so, manifest_files
+
+    def test_runtime_provenance_clean_pass_and_default_strict_still_fails(self):
+        pin, mono_dll, monodroid_so, manifest_files = self._build_runtime_provenance_fixture()
+
+        # Default mode without --runtime-provenance MUST still fail (exit 1)
+        # and omit runtimeProvenance from the report schema.
+        strict_report = self.run_cli(pin, 1)
+        self.assertEqual(strict_report["status"], "FAILED")
+        self.assertEqual(strict_report["shippingIsolation"]["status"], "FAILED")
+        self.assertEqual(strict_report["shippingIsolation"]["findingCount"], 1)
+        self.assertNotIn("runtimeProvenance", strict_report["shippingIsolation"])
+        self.assertEqual(strict_report["assemblyStore"]["status"], "FAILED")
+        self.assertEqual(strict_report["assemblyStore"]["findingCount"], 1)
+        self.assertNotIn("runtimeProvenance", strict_report["assemblyStore"])
+
+        # Opt-in --runtime-provenance verifies both libmonodroid.so and unpacked Mono.Android.Runtime.dll.
+        manifest, manifest_pin = write_provenance_manifest(self.manifest_dir, manifest_files)
+        report = self.run_cli(
+            pin,
+            0,
+            extra_args=("--runtime-provenance", str(manifest), manifest_pin),
+        )
+        self.assertEqual(report["status"], "PASSED_OFFLINE_ONLY")
+        self.assertEqual(report["shippingIsolation"]["status"], "PASSED")
+        self.assertEqual(report["shippingIsolation"]["findingCount"], 0)
+        iso_prov = report["shippingIsolation"]["runtimeProvenance"]
+        self.assertEqual(iso_prov["manifestSha256"], manifest_pin)
+        self.assertEqual(iso_prov["verifiedFiles"], ["lib/arm64-v8a/libmonodroid.so"])
+        self.assertEqual(iso_prov["verifiedFindingCount"], 1)
+        self.assertEqual(iso_prov["verifiedFindings"][0]["fileSha256"], sha(monodroid_so))
+
+        self.assertEqual(report["assemblyStore"]["status"], "PASSED")
+        self.assertEqual(report["assemblyStore"]["findingCount"], 0)
+        self.assertEqual(report["assemblyStore"]["findings"], [])
+        store_prov = report["assemblyStore"]["runtimeProvenance"]
+        self.assertEqual(store_prov["manifestSha256"], manifest_pin)
+        self.assertEqual(store_prov["verifiedFiles"], [f"{check.STORE}!Mono.Android.Runtime.dll"])
+        self.assertEqual(store_prov["verifiedFindingCount"], 1)
+        self.assertEqual(store_prov["verifiedFindings"][0]["fileSha256"], sha(mono_dll))
+        self.assertEqual(
+            store_prov["verifiedFindings"][0]["location"],
+            f"{check.STORE}!Mono.Android.Runtime.dll!pdb",
+        )
+
+    def test_runtime_provenance_tampered_mono_android_runtime_digest_fails(self):
+        pin, _mono_dll, _monodroid_so, manifest_files = self._build_runtime_provenance_fixture()
+        mono_key = f"{check.STORE}!Mono.Android.Runtime.dll"
+        manifest_files[mono_key]["sha256"] = "0" * 64
+        manifest, manifest_pin = write_provenance_manifest(self.manifest_dir, manifest_files)
+
+        report = self.run_cli(
+            pin,
+            1,
+            extra_args=("--runtime-provenance", str(manifest), manifest_pin),
+        )
+        self.assertEqual(report["status"], "FAILED")
+        self.assertEqual(report["shippingIsolation"]["status"], "PASSED")
+        self.assertEqual(report["assemblyStore"]["status"], "FAILED")
+        findings = report["assemblyStore"]["findings"]
+        self.assertTrue(
+            any(
+                f["ruleId"] == "RUNTIME_PROVENANCE_DIGEST_MISMATCH" and f["location"] == mono_key
+                for f in findings
+            ),
+            findings,
+        )
+        self.assertTrue(
+            any(
+                f["ruleId"] == "LOCAL_WORKSPACE_PATH" and f["location"] == f"{mono_key}!pdb"
+                for f in findings
+            ),
+            findings,
+        )
+        self.assertEqual(report["assemblyStore"]["runtimeProvenance"]["verifiedFiles"], [])
+
+    def test_runtime_provenance_nova_android_leak_still_fails(self):
+        for leaked_path in (
+            b"F:/NovaEngine/engine/platform/android/NovaAndroid.pdb",
+            MONO_PDB_PATH,
+        ):
+            with self.subTest(leaked_path=leaked_path):
+                nova_dll, nova_block = (
+                    compressed_runner_pe(leaked_path)
+                    if leaked_path == MONO_PDB_PATH
+                    else (pe(leaked_path), None)
+                )
+                pin, _mono_dll, _monodroid_so, manifest_files = self._build_runtime_provenance_fixture(
+                    nova_override=(nova_dll, nova_block),
+                )
+                manifest, manifest_pin = write_provenance_manifest(self.manifest_dir, manifest_files)
+
+                report = self.run_cli(
+                    pin,
+                    1,
+                    extra_args=("--runtime-provenance", str(manifest), manifest_pin),
+                )
+                self.assertEqual(report["status"], "FAILED")
+                self.assertEqual(report["assemblyStore"]["status"], "FAILED")
+                self.assertEqual(
+                    report["assemblyStore"]["runtimeProvenance"]["verifiedFiles"],
+                    [f"{check.STORE}!Mono.Android.Runtime.dll"],
+                )
+                self.assertTrue(
+                    any(
+                        f["location"] == f"{check.STORE}!NovaAndroid.dll!pdb"
+                        and f["ruleId"] == "LOCAL_WORKSPACE_PATH"
+                        for f in report["assemblyStore"]["findings"]
+                    ),
+                    report["assemblyStore"]["findings"],
+                )
+
+    def test_runtime_provenance_invalid_manifest_or_pin_exits_2(self):
+        pin, _mono_dll, _monodroid_so, manifest_files = self._build_runtime_provenance_fixture()
+        manifest, _manifest_pin = write_provenance_manifest(self.manifest_dir, manifest_files)
+
+        # Wrong manifest SHA-256 pin -> exit 2.
+        self.run_cli(pin, 2, extra_args=("--runtime-provenance", str(manifest), "f" * 64))
+
+        # Wrong target -> exit 2.
+        wrong_target, wrong_target_pin = write_provenance_manifest(
+            self.manifest_dir, manifest_files, target="windows"
+        )
+        self.run_cli(pin, 2, extra_args=("--runtime-provenance", str(wrong_target), wrong_target_pin))
+
+        # Attempting to pin first-party NovaAndroid.dll -> exit 2.
+        bad_files = dict(manifest_files)
+        bad_files[f"{check.STORE}!NovaAndroid.dll"] = {
+            "sha256": sha(pe()),
+            "allowedRuleIds": ["LOCAL_WORKSPACE_PATH"],
+            "allowedPrefixes": ["/Users/runner/work/1/s/android/src/Mono.Android.Runtime/"],
+        }
+        bad_manifest, bad_pin = write_provenance_manifest(self.manifest_dir, bad_files)
+        self.run_cli(pin, 2, extra_args=("--runtime-provenance", str(bad_manifest), bad_pin))
+
+        # Duplicate JSON keys in manifest -> exit 2.
+        dup_raw = manifest.read_bytes().replace(
+            b'"target": "android"', b'"target": "android", "target": "android"', 1
+        )
+        dup_path = self.manifest_dir / "dup_provenance.json"
+        dup_path.write_bytes(dup_raw)
+        self.run_cli(pin, 2, extra_args=("--runtime-provenance", str(dup_path), sha(dup_raw)))
 
 
 if __name__ == "__main__":

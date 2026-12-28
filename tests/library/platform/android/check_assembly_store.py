@@ -230,14 +230,31 @@ def _check_ready_to_run(data: bytes) -> None:
                          and record.find(b"\0", 24) == size - 1, "invalid CodeView path")
 
 
-def scan_store(blob: bytes) -> dict:
+def scan_store(
+    blob: bytes,
+    *,
+    runtime_provenance: tuple[str | Path, str] | isolation.RuntimeProvenanceManifest | None = None,
+) -> dict:
+    provenance = (
+        runtime_provenance
+        if isinstance(runtime_provenance, isolation.RuntimeProvenanceManifest)
+        else isolation._load_runtime_provenance(
+            runtime_provenance, expected_target="android", extra_prefixes=()
+        )
+        if runtime_provenance is not None
+        else None
+    )
     assemblies = {}
-    findings = []
+    findings: list[isolation.Finding] = []
+    file_digests: dict[str, str] = {}
     for name, index, data in _assemblies(_payload(blob)):
         _check_ready_to_run(data)
+        digest = _sha(data)
+        location = f"{STORE}!{name}"
+        file_digests[location] = digest
         collector = isolation._FindingCollector()
-        metadata = isolation._scan_pe_bytes(data, f"{STORE}!{name}", collector)
-        assemblies[name] = {"index": index, "bytes": len(data), "sha256": _sha(data),
+        metadata = isolation._scan_pe_bytes(data, location, collector)
+        assemblies[name] = {"index": index, "bytes": len(data), "sha256": digest,
                             "pdbPaths": metadata["pdbPaths"]}
         # CodeView and a printable run can expose exactly the same path.
         # Keep the more specific PE location (visited first) once per DLL.
@@ -246,15 +263,45 @@ def scan_store(blob: bytes) -> dict:
             key = (finding.ruleId, finding.match)
             if key not in seen:
                 seen.add(key)
-                findings.append(finding.to_dict())
+                findings.append(finding)
     _require({"NovaAndroid.dll", "NovaAndroid.r2r.dll", "Mono.Android.Runtime.dll",
               "System.Private.CoreLib.dll"} <= assemblies.keys(), "missing required Android assemblies")
-    return {"member": STORE, "sha256": _sha(blob), "version": VERSION, "assemblies": assemblies,
-            "expandedBytes": sum(d["bytes"] for d in assemblies.values()),
-            "status": "FAILED" if findings else "PASSED", "findingCount": len(findings), "findings": findings}
+    provenance_report: dict[str, object] | None = None
+    if provenance is not None:
+        findings, provenance_report = isolation._apply_runtime_provenance(
+            findings,
+            file_digests=file_digests,
+            provenance=provenance,
+        )
+    serialized = [finding.to_dict() for finding in findings]
+    result = {
+        "member": STORE,
+        "sha256": _sha(blob),
+        "version": VERSION,
+        "assemblies": assemblies,
+        "expandedBytes": sum(d["bytes"] for d in assemblies.values()),
+        "status": "FAILED" if serialized else "PASSED",
+        "findingCount": len(serialized),
+        "findings": serialized,
+    }
+    if provenance_report is not None:
+        result["runtimeProvenance"] = provenance_report
+    return result
 
 
-def audit_package(package: Path, pin: str) -> dict:
+def audit_package(
+    package: Path,
+    pin: str,
+    *,
+    runtime_provenance: tuple[str | Path, str] | None = None,
+) -> dict:
+    provenance = (
+        isolation._load_runtime_provenance(
+            runtime_provenance, expected_target="android", extra_prefixes=()
+        )
+        if runtime_provenance is not None
+        else None
+    )
     apk = package / "app/NovaGame.apk"
     receipt_path = package / "receipt.json"
     for path in (package, receipt_path, apk.parent, apk):
@@ -283,17 +330,22 @@ def audit_package(package: Path, pin: str) -> dict:
         blob = archive.read(stores[0])
     del raw
     apk_info = verify_apk.inspect_apk_contents(apk, receipt)
-    expanded = scan_store(blob)
-    original = isolation.audit_android_apk(apk)
+    expanded = scan_store(blob, runtime_provenance=provenance)
+    original = isolation.audit_android_apk(apk, runtime_provenance=runtime_provenance)
     _require(original["sha256"] == apk_info["apkSha256"] == digest,
              "APK changed during audit")
     passed = original["status"] == expanded["status"] == "PASSED"
+    shipping_isolation = {
+        key: original[key] for key in ("schema", "status", "findingCount", "summaryByCategory")
+    }
+    if "runtimeProvenance" in original:
+        shipping_isolation["runtimeProvenance"] = original["runtimeProvenance"]
     return {
         "schema": "nova.platform.android.assembly_store.v1",
         "status": "PASSED_OFFLINE_ONLY" if passed else "FAILED",
         "deviceExecution": "not_run", "receiptPin": pin, "apkSha256": original["sha256"],
         "backend": receipt["backend"], "language": receipt["language"], "profile": receipt["profile"],
-        "shippingIsolation": {key: original[key] for key in ("schema", "status", "findingCount", "summaryByCategory")},
+        "shippingIsolation": shipping_isolation,
         "assemblyStore": expanded,
     }
 
@@ -302,9 +354,17 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--package", type=Path, required=True)
     parser.add_argument("--pin", required=True, help="pinned receipt.json SHA-256")
+    parser.add_argument(
+        "--runtime-provenance",
+        nargs=2,
+        metavar=("MANIFEST", "SHA256"),
+        default=None,
+        help="opt-in SHA-256 pinned third-party runtime provenance manifest",
+    )
     args = parser.parse_args(argv)
+    provenance_arg = tuple(args.runtime_provenance) if args.runtime_provenance is not None else None
     try:
-        report = audit_package(args.package, args.pin)
+        report = audit_package(args.package, args.pin, runtime_provenance=provenance_arg)
     except (ValueError, OSError, KeyError, TypeError, AttributeError, struct.error,
             zipfile.BadZipFile, zlib.error, RuntimeError) as exc:
         print(f"Android assembly store input error: {exc}", file=sys.stderr)

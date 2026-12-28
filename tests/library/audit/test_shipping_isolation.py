@@ -1375,6 +1375,367 @@ class ShippingIsolationTest(unittest.TestCase):
         self.assertEqual(web_rep["findingCount"], 0)
         self.assertEqual(web_rep["runtimeProvenance"]["verifiedFindingCount"], 1)
 
+    # --- 32-36: Android dotnet/android hosted-CI runtime provenance & nested assembly store ---
+
+    def _build_android_dotnet_apk(
+        self,
+        name: str = "NovaAndroidManaged.apk",
+        *,
+        monodroid_extra: bytes = b"/Users/runner/work/1/s/android/src/native/clr/host/host.cc\x00",
+        store_extra: bytes = b"/Users/runner/work/1/s/android/src/Mono.A\x00",
+    ) -> tuple[Path, bytes, bytes]:
+        monodroid_so = build_elf64_aarch64(
+            needed=["libandroid.so", "liblog.so"],
+            symbols=["monodroid_runtime_init"],
+            extra_rodata=monodroid_extra,
+        )
+        store_so = build_elf64_aarch64(
+            needed=[],
+            symbols=["xaba_payload"],
+            extra_rodata=store_extra,
+        )
+        apk = self._clean_apk(
+            name,
+            extra={
+                "lib/arm64-v8a/libmonodroid.so": monodroid_so,
+                "lib/arm64-v8a/libassemblies.arm64-v8a.blob.so": store_so,
+            },
+        )
+        return apk, monodroid_so, store_so
+
+    def _make_android_manifest_doc(
+        self,
+        files: dict[str, dict[str, object]],
+    ) -> dict[str, object]:
+        return {
+            "schema": auditor.RUNTIME_PROVENANCE_SCHEMA,
+            "target": "android",
+            "runtimeName": "Microsoft.Android.Runtime.35.android-arm64",
+            "runtimeVersion": "35.0.105",
+            "vendor": "Microsoft Corporation",
+            "files": files,
+        }
+
+    def test_32_android_runtime_provenance_passes_pinned_apk_and_default_fails(self) -> None:
+        apk, monodroid_so, store_so = self._build_android_dotnet_apk("AndroidProvPass.apk")
+        monodroid_sha = hashlib.sha256(monodroid_so).hexdigest()
+        store_sha = hashlib.sha256(store_so).hexdigest()
+        nested_dll_sha = "a" * 64
+
+        # Default mode (no provenance) -> FAILED (exit 1)
+        default_rep = auditor.audit_android_apk(apk)
+        self.assertEqual(default_rep["status"], "FAILED")
+        self.assertEqual(default_rep["findingCount"], 2)
+        self.assertNotIn("runtimeProvenance", default_rep)
+        self.assertEqual(auditor.main(["--target", "android", "--input", str(apk), "--quiet"]), 1)
+
+        # Shared manifest including APK .so entries AND a nested assembly-store member entry
+        manifest_path, pin = self._write_provenance_manifest(
+            "dotnet_android_provenance.json",
+            self._make_android_manifest_doc(
+                {
+                    "lib/arm64-v8a/libmonodroid.so": {
+                        "sha256": monodroid_sha,
+                        "allowedRuleIds": ["LOCAL_WORKSPACE_PATH"],
+                        "allowedPrefixes": ["/Users/runner/work/1/s/android/src/"],
+                    },
+                    "lib/arm64-v8a/libassemblies.arm64-v8a.blob.so": {
+                        "sha256": store_sha,
+                        "allowedRuleIds": ["LOCAL_WORKSPACE_PATH"],
+                        "allowedPrefixes": ["/Users/runner/work/1/s/android/src/"],
+                    },
+                    "lib/arm64-v8a/libassemblies.arm64-v8a.blob.so!Mono.Android.Runtime.dll": {
+                        "sha256": nested_dll_sha,
+                        "allowedRuleIds": ["LOCAL_WORKSPACE_PATH"],
+                        "allowedPrefixes": ["/Users/runner/work/1/s/android/src/"],
+                    },
+                }
+            ),
+        )
+
+        out_json = self.root / "reports/android_prov_pass.json"
+        rc = auditor.main(
+            [
+                "--target",
+                "android",
+                "--input",
+                str(apk),
+                "--runtime-provenance",
+                str(manifest_path),
+                pin,
+                "--out",
+                str(out_json),
+                "--quiet",
+            ]
+        )
+        self.assertEqual(rc, 0)
+        parsed = json.loads(out_json.read_text(encoding="utf-8"))
+        self.assertEqual(parsed["status"], "PASSED")
+        self.assertEqual(parsed["findingCount"], 0)
+        self.assertEqual(parsed["findings"], [])
+        prov = parsed["runtimeProvenance"]
+        self.assertEqual(prov["verifiedFindingCount"], 2)
+        self.assertEqual(
+            prov["verifiedFiles"],
+            [
+                "lib/arm64-v8a/libassemblies.arm64-v8a.blob.so",
+                "lib/arm64-v8a/libmonodroid.so",
+            ],
+        )
+
+    def test_33_android_runtime_provenance_fails_on_tampered_monodroid_so(self) -> None:
+        apk, monodroid_so, store_so = self._build_android_dotnet_apk("AndroidProvTamperBase.apk")
+        monodroid_sha = hashlib.sha256(monodroid_so).hexdigest()
+        store_sha = hashlib.sha256(store_so).hexdigest()
+        manifest_path, pin = self._write_provenance_manifest(
+            "dotnet_android_tamper.json",
+            self._make_android_manifest_doc(
+                {
+                    "lib/arm64-v8a/libmonodroid.so": {
+                        "sha256": monodroid_sha,
+                        "allowedRuleIds": ["LOCAL_WORKSPACE_PATH"],
+                        "allowedPrefixes": ["/Users/runner/work/1/s/android/src/"],
+                    },
+                    "lib/arm64-v8a/libassemblies.arm64-v8a.blob.so": {
+                        "sha256": store_sha,
+                        "allowedRuleIds": ["LOCAL_WORKSPACE_PATH"],
+                        "allowedPrefixes": ["/Users/runner/work/1/s/android/src/"],
+                    },
+                }
+            ),
+        )
+
+        # Flip 1 byte in libmonodroid.so ELF while keeping it structurally valid
+        tampered_monodroid = bytearray(monodroid_so)
+        tampered_monodroid[monodroid_so.index(b"host.cc")] ^= 0x01
+        tampered_apk = self._clean_apk(
+            "AndroidProvTampered.apk",
+            extra={
+                "lib/arm64-v8a/libmonodroid.so": bytes(tampered_monodroid),
+                "lib/arm64-v8a/libassemblies.arm64-v8a.blob.so": store_so,
+            },
+        )
+        report = auditor.audit_android_apk(tampered_apk, runtime_provenance=(manifest_path, pin))
+        self.assertEqual(report["status"], "FAILED")
+        rule_ids = {f["ruleId"] for f in report["findings"]}
+        self.assertIn("RUNTIME_PROVENANCE_DIGEST_MISMATCH", rule_ids)
+        self.assertIn("LOCAL_WORKSPACE_PATH", rule_ids)
+        self.assertEqual(
+            report["runtimeProvenance"]["verifiedFiles"],
+            ["lib/arm64-v8a/libassemblies.arm64-v8a.blob.so"],
+        )
+        self.assertEqual(report["runtimeProvenance"]["verifiedFindingCount"], 1)
+
+    def test_34_android_runtime_provenance_rejects_broad_or_non_runner_users_prefixes(self) -> None:
+        apk, monodroid_so, _store_so = self._build_android_dotnet_apk("AndroidProvBadPrefix.apk")
+        monodroid_sha = hashlib.sha256(monodroid_so).hexdigest()
+
+        rejected_prefixes = [
+            "/Users/runner/",
+            "/Users/runner/Desktop/",
+            "/Users/runner/work/",
+            "/Users/runner/work/1/",
+            "/Users/runner/work/1/s/",
+            "/Users/runner/work/1/s/android/",
+            "/Users/runner/work/1/s/android//",
+            "/Users/runner/work/1/s/android/.",
+            "/Users/runner/work/1/s/android/src/../../other/",
+            "/Users/alice/work/1/s/android/src/",
+            "/Users/admin/work/1/s/android/src/",
+            "/home/runner/work/1/s/android/src/",
+            "F:/NovaEngine/shells/android/",
+            "C:/Users/runner/work/1/s/android/src/",
+        ]
+        for idx, bad_prefix in enumerate(rejected_prefixes):
+            with self.subTest(bad_prefix=bad_prefix):
+                mpath, mpin = self._write_provenance_manifest(
+                    f"android_bad_prefix_{idx}.json",
+                    self._make_android_manifest_doc(
+                        {
+                            "lib/arm64-v8a/libmonodroid.so": {
+                                "sha256": monodroid_sha,
+                                "allowedRuleIds": ["LOCAL_WORKSPACE_PATH"],
+                                "allowedPrefixes": [bad_prefix],
+                            }
+                        }
+                    ),
+                )
+                with self.assertRaises(auditor.AuditInputError):
+                    auditor.audit_android_apk(apk, runtime_provenance=(mpath, mpin))
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(
+                        auditor.main(
+                            [
+                                "--target",
+                                "android",
+                                "--input",
+                                str(apk),
+                                "--runtime-provenance",
+                                str(mpath),
+                                mpin,
+                                "--quiet",
+                            ]
+                        ),
+                        2,
+                    )
+
+        # Even a valid hosted-CI runner prefix is rejected when it overlaps caller --extra-path
+        ok_mpath, ok_mpin = self._write_provenance_manifest(
+            "android_extra_overlap.json",
+            self._make_android_manifest_doc(
+                {
+                    "lib/arm64-v8a/libmonodroid.so": {
+                        "sha256": monodroid_sha,
+                        "allowedRuleIds": ["LOCAL_WORKSPACE_PATH"],
+                        "allowedPrefixes": ["/Users/runner/work/1/s/android/src/"],
+                    }
+                }
+            ),
+        )
+        with self.assertRaisesRegex(auditor.AuditInputError, "overlaps --extra-path"):
+            auditor.audit_android_apk(
+                apk,
+                extra_paths=["/Users/runner/work/1/s/android"],
+                runtime_provenance=(ok_mpath, ok_mpin),
+            )
+
+    def test_35_android_runtime_provenance_rejects_first_party_and_invalid_nested_keys(self) -> None:
+        apk, monodroid_so, _store_so = self._build_android_dotnet_apk("AndroidProvBadKeys.apk")
+        dummy_sha = hashlib.sha256(monodroid_so).hexdigest()
+
+        store = "lib/arm64-v8a/libassemblies.arm64-v8a.blob.so"
+        forbidden_keys = [
+            "lib/arm64-v8a/libnova_android_host.so",
+            "NovaAndroid.dll",
+            "NovaAndroid.r2r.dll",
+            f"{store}!NovaAndroid.dll",
+            f"{store}!NovaAndroid.r2r.dll",
+            f"{store}!Game.dll",
+            f"{store}!nova_runtime.dll",
+            f"{store}!libnova_android_host.dll",
+            f"{store}!mscordbi.dll",
+            f"{store}!mscordaccore.dll",
+            f"{store}!mscordaccore_arm64.dll",
+            f"{store}!Microsoft.DiaSymReader.Native.arm64.dll",
+            f"{store}!Mono.Android.Runtime.pdb",
+            f"{store}!sub/Mono.Android.Runtime.dll",
+            f"{store}!..Mono.Android.Runtime.dll",
+            f"{store}!.Mono.Android.Runtime.dll",
+            f"{store}!Mono.Android.Runtime.dll!pdb",
+            "lib/arm64-v8a/libmonodroid.so!Mono.Android.Runtime.dll",
+        ]
+        for idx, bad_key in enumerate(forbidden_keys):
+            with self.subTest(bad_key=bad_key):
+                mpath, mpin = self._write_provenance_manifest(
+                    f"android_bad_key_{idx}.json",
+                    self._make_android_manifest_doc(
+                        {
+                            bad_key: {
+                                "sha256": dummy_sha,
+                                "allowedRuleIds": ["LOCAL_WORKSPACE_PATH"],
+                                "allowedPrefixes": ["/Users/runner/work/1/s/android/src/"],
+                            }
+                        }
+                    ),
+                )
+                with self.assertRaises(auditor.AuditInputError):
+                    auditor.audit_android_apk(apk, runtime_provenance=(mpath, mpin))
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(
+                        auditor.main(
+                            [
+                                "--target",
+                                "android",
+                                "--input",
+                                str(apk),
+                                "--runtime-provenance",
+                                str(mpath),
+                                mpin,
+                                "--quiet",
+                            ]
+                        ),
+                        2,
+                    )
+
+    def test_36_nested_assembly_store_member_pdb_verified_via_helper_api(self) -> None:
+        store = "lib/arm64-v8a/libassemblies.arm64-v8a.blob.so"
+        member_key = f"{store}!Mono.Android.Runtime.dll"
+        member_sha = "1" * 64
+        store_sha = "2" * 64
+
+        mpath, mpin = self._write_provenance_manifest(
+            "android_nested_helper.json",
+            self._make_android_manifest_doc(
+                {
+                    store: {
+                        "sha256": store_sha,
+                        "allowedRuleIds": ["LOCAL_WORKSPACE_PATH"],
+                        "allowedPrefixes": ["/Users/runner/work/1/s/android/src/"],
+                    },
+                    member_key: {
+                        "sha256": member_sha,
+                        "allowedRuleIds": ["LOCAL_WORKSPACE_PATH"],
+                        "allowedPrefixes": ["/Users/runner/work/1/s/android/src/"],
+                    },
+                }
+            ),
+        )
+        provenance = auditor.load_runtime_provenance((mpath, mpin), expected_target="android")
+
+        findings = [
+            auditor.Finding(
+                ruleId="LOCAL_WORKSPACE_PATH",
+                category="local_path",
+                location=f"{member_key}!pdb",
+                match="/Users/runner/work/1/s/android/src/Mono.Android/obj/Mono.Android.Runtime.pdb",
+                detail="forbidden local POSIX home directory path",
+                encoding="pe-codeview",
+            ),
+            auditor.Finding(
+                ruleId="LOCAL_WORKSPACE_PATH",
+                category="local_path",
+                location=member_key,
+                match="/Users/runner/work/1/s/android/src/Mono.Android/Runtime.cs",
+                detail="forbidden local POSIX home directory path",
+                encoding="ascii",
+            ),
+        ]
+        remaining, prov_report = auditor.apply_runtime_provenance(
+            findings,
+            file_digests={member_key: member_sha},
+            provenance=provenance,
+        )
+        self.assertEqual(remaining, [])
+        self.assertEqual(prov_report["verifiedFiles"], [member_key])
+        self.assertEqual(prov_report["verifiedFindingCount"], 2)
+
+        # Ensure outer store provenance NEVER exempts an unpinned sibling (e.g. NovaAndroid.dll!pdb)
+        sibling_finding = auditor.Finding(
+            ruleId="LOCAL_WORKSPACE_PATH",
+            category="local_path",
+            location=f"{store}!NovaAndroid.dll!pdb",
+            match="/Users/runner/work/1/s/android/src/fake.pdb",
+            detail="forbidden local POSIX home directory path",
+            encoding="pe-codeview",
+        )
+        remaining_sib, _ = auditor.apply_runtime_provenance(
+            [sibling_finding],
+            file_digests={store: store_sha, member_key: member_sha},
+            provenance=provenance,
+        )
+        self.assertEqual(remaining_sib, [sibling_finding])
+
+        # Tampered nested assembly digest produces RUNTIME_PROVENANCE_DIGEST_MISMATCH
+        remaining_bad, prov_bad = auditor.apply_runtime_provenance(
+            findings,
+            file_digests={member_key: "f" * 64},
+            provenance=provenance,
+        )
+        self.assertEqual(prov_bad["verifiedFiles"], [])
+        self.assertEqual(prov_bad["verifiedFindingCount"], 0)
+        self.assertIn("RUNTIME_PROVENANCE_DIGEST_MISMATCH", {f.ruleId for f in remaining_bad})
+        self.assertIn("LOCAL_WORKSPACE_PATH", {f.ruleId for f in remaining_bad})
+
 
 if __name__ == "__main__":
     unittest.main()
