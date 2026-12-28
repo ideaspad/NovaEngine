@@ -1,9 +1,13 @@
 """Offline checks for the Web builder's SDK selection, trimming and link evidence."""
+import gzip
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 BUILDER = Path(__file__).resolve().parents[4] / "tools/project_builder"
 sys.path.insert(0, str(BUILDER))
@@ -11,6 +15,72 @@ try:
     from nova_builder import platform_web as web
 finally:
     sys.path.remove(str(BUILDER))
+
+
+def _find_node() -> Path | None:
+    found = shutil.which("node")
+    return Path(found) if found else None
+
+
+def _brotli_compress(node: Path, raw: bytes) -> bytes:
+    proc = subprocess.run(
+        [
+            str(node),
+            "-e",
+            "const zlib=require('zlib');"
+            "const chunks=[];"
+            "process.stdin.on('data',c=>chunks.push(c));"
+            "process.stdin.on('end',()=>process.stdout.write("
+            "zlib.brotliCompressSync(Buffer.concat(chunks))));",
+        ],
+        input=raw,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=30,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.decode("utf-8", errors="replace"))
+    return proc.stdout
+
+
+def _brotli_decompress(node: Path, compressed: bytes) -> bytes:
+    proc = subprocess.run(
+        [
+            str(node),
+            "-e",
+            "const zlib=require('zlib');"
+            "const chunks=[];"
+            "process.stdin.on('data',c=>chunks.push(c));"
+            "process.stdin.on('end',()=>process.stdout.write("
+            "zlib.brotliDecompressSync(Buffer.concat(chunks))));",
+        ],
+        input=compressed,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=30,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.decode("utf-8", errors="replace"))
+    return proc.stdout
+
+
+def _make_dotnet_js(*, runtime_hash: str | None = None, native_hash: str | None = None) -> bytes:
+    runtime_entry = {"name": "dotnet.runtime.5nc8i5dl74.js"}
+    if runtime_hash is not None:
+        runtime_entry["hash"] = runtime_hash
+    native_entry = {"name": "dotnet.native.3m1syc232s.js"}
+    if native_hash is not None:
+        native_entry["hash"] = native_hash
+    boot = {
+        "mainAssemblyName": "NovaBrowser",
+        "resources": {
+            "hash": "sha256-bundlehash",
+            "jsModuleNative": [native_entry],
+            "jsModuleRuntime": [runtime_entry],
+            "wasmNative": [{"name": "dotnet.native.q9q5kdmuoi.wasm", "hash": "sha256-wasmhash"}],
+        },
+    }
+    return f"export const cfg = /*json-start*/{json.dumps(boot)}/*json-end*/;\n".encode("utf-8")
 
 
 class WebBuild(unittest.TestCase):
@@ -120,6 +190,257 @@ class WebBuild(unittest.TestCase):
                 choose(identity, paths)
             restored = choose(manifest["buildId"], archives)
             self.assertEqual(set(restored), {p.relative_to(sdk).as_posix() for p in archives})
+
+    def test_strip_shipping_source_map_directives_rewrites_js_gz_and_br(self):
+        node = _find_node()
+        if node is None:
+            self.skipTest("node executable required for Brotli round-trip test")
+        app = self.work / "app"
+        fw = app / "_framework"
+        fw.mkdir(parents=True)
+        dotnet_js = _make_dotnet_js()
+        native_js = b"export function initNative() { return 1; }\n"
+        clean_runtime_js = b"export function runtimeReady() { return true; }\n"
+        dirty_runtime_js = clean_runtime_js + b"//# sourceMappingURL=dotnet.runtime.js.map\n"
+
+        (fw / "dotnet.js").write_bytes(dotnet_js)
+        (fw / "dotnet.native.3m1syc232s.js").write_bytes(native_js)
+        rt = fw / "dotnet.runtime.5nc8i5dl74.js"
+        rt.write_bytes(dirty_runtime_js)
+        (fw / "dotnet.runtime.5nc8i5dl74.js.gz").write_bytes(gzip.compress(dirty_runtime_js))
+        (fw / "dotnet.runtime.5nc8i5dl74.js.br").write_bytes(_brotli_compress(node, dirty_runtime_js))
+
+        stripped = web._strip_shipping_source_map_directives(fw, node)
+        self.assertEqual(stripped, ["dotnet.runtime.5nc8i5dl74.js"])
+        self.assertEqual(rt.read_bytes(), clean_runtime_js)
+        self.assertNotIn(b"sourceMappingURL", rt.read_bytes())
+
+        gz_bytes = (fw / "dotnet.runtime.5nc8i5dl74.js.gz").read_bytes()
+        self.assertEqual(gz_bytes[4:8], b"\x00\x00\x00\x00", "gzip mtime must be deterministic zero")
+        self.assertEqual(gzip.decompress(gz_bytes), clean_runtime_js)
+
+        br_bytes = (fw / "dotnet.runtime.5nc8i5dl74.js.br").read_bytes()
+        self.assertEqual(_brotli_decompress(node, br_bytes), clean_runtime_js)
+
+        self.assertEqual((fw / "dotnet.js").read_bytes(), dotnet_js)
+        self.assertEqual((fw / "dotnet.native.3m1syc232s.js").read_bytes(), native_js)
+        web._check_paths(app, [self.work], development=False)
+
+        # Also verify block-comment directive stripping
+        block_dirty = b"export const x = 1;\n/*# sourceMappingURL=dotnet.runtime.js.map */\n"
+        rt.write_bytes(block_dirty)
+        (fw / "dotnet.runtime.5nc8i5dl74.js.gz").write_bytes(gzip.compress(block_dirty))
+        (fw / "dotnet.runtime.5nc8i5dl74.js.br").write_bytes(_brotli_compress(node, block_dirty))
+        self.assertEqual(web._strip_shipping_source_map_directives(fw, node), ["dotnet.runtime.5nc8i5dl74.js"])
+        self.assertEqual(rt.read_bytes(), b"export const x = 1;\n")
+        self.assertEqual(gzip.decompress((fw / "dotnet.runtime.5nc8i5dl74.js.gz").read_bytes()), b"export const x = 1;\n")
+        self.assertEqual(
+            _brotli_decompress(node, (fw / "dotnet.runtime.5nc8i5dl74.js.br").read_bytes()),
+            b"export const x = 1;\n",
+        )
+
+    def test_strip_shipping_source_map_directives_fails_closed_on_map_files_and_shipping_check(self):
+        node = _find_node() or Path("node")
+        app = self.work / "app_maps"
+        fw = app / "_framework"
+        fw.mkdir(parents=True)
+        (fw / "dotnet.js").write_bytes(_make_dotnet_js())
+        clean = b"export const ok = true;\n"
+        dirty = clean + b"//# sourceMappingURL=dotnet.runtime.js.map\n"
+        (fw / "dotnet.runtime.5nc8i5dl74.js").write_bytes(dirty)
+        (fw / "dotnet.runtime.5nc8i5dl74.js.gz").write_bytes(gzip.compress(dirty))
+
+        for map_name in ("dotnet.runtime.js.map", "dotnet.runtime.js.map.gz", "dotnet.runtime.js.map.br"):
+            map_file = fw / map_name
+            map_file.write_bytes(b"{}")
+            with self.subTest(map_file=map_name):
+                with self.assertRaisesRegex(ValueError, "source map file"):
+                    web._strip_shipping_source_map_directives(fw, node)
+            map_file.unlink()
+
+        # Shipping _check_paths rejects unstripped sourceMappingURL in plain .js and .js.gz;
+        # development _check_paths permits them.
+        web._check_paths(app, [], development=True)
+        with self.assertRaisesRegex(ValueError, "sourceMappingURL"):
+            web._check_paths(app, [], development=False)
+        (fw / "dotnet.runtime.5nc8i5dl74.js").write_bytes(clean)
+        with self.assertRaisesRegex(ValueError, "sourceMappingURL"):
+            web._check_paths(app, [], development=False)
+        (fw / "dotnet.runtime.5nc8i5dl74.js.gz").write_bytes(gzip.compress(clean))
+        web._check_paths(app, [], development=False)
+
+        # Shipping _check_paths rejects any .map / .map.gz / .map.br even when JS files are clean.
+        for map_name in ("dotnet.runtime.js.map", "dotnet.runtime.js.map.gz", "dotnet.runtime.js.map.br"):
+            map_file = fw / map_name
+            map_file.write_bytes(b"{}")
+            with self.subTest(shipping_check_map_file=map_name):
+                with self.assertRaisesRegex(ValueError, "source map file"):
+                    web._check_paths(app, [], development=False)
+                web._check_paths(app, [], development=True)
+            map_file.unlink()
+        web._check_paths(app, [], development=False)
+
+    def test_strip_shipping_source_map_directives_fails_closed_on_hashed_runtime(self):
+        node = _find_node() or Path("node")
+        fw = self.work / "_framework_hashed"
+        fw.mkdir(parents=True)
+        dirty_rt = b"export function r() {}\n//# sourceMappingURL=dotnet.runtime.js.map\n"
+        rt_path = fw / "dotnet.runtime.5nc8i5dl74.js"
+        rt_path.write_bytes(dirty_rt)
+
+        # Case 1: jsModuleRuntime entry declares an integrity hash
+        (fw / "dotnet.js").write_bytes(_make_dotnet_js(runtime_hash="sha256-abc123"))
+        with self.assertRaisesRegex(ValueError, "integrity hash"):
+            web._strip_shipping_source_map_directives(fw, node)
+        self.assertEqual(rt_path.read_bytes(), dirty_rt, "file must remain untouched on fail-closed")
+
+        # Case 2: jsModuleNative declares an integrity hash and would be stripped
+        rt_path.write_bytes(b"export function r() {}\n")
+        dirty_native = b"export function n() {}\n//# sourceMappingURL=dotnet.native.js.map\n"
+        native_path = fw / "dotnet.native.3m1syc232s.js"
+        native_path.write_bytes(dirty_native)
+        (fw / "dotnet.js").write_bytes(_make_dotnet_js(native_hash="sha256-def456"))
+        with self.assertRaisesRegex(ValueError, "integrity hash"):
+            web._strip_shipping_source_map_directives(fw, node)
+        self.assertEqual(native_path.read_bytes(), dirty_native)
+
+        # Case 3: missing embedded boot config in dotnet.js
+        (fw / "dotnet.js").write_bytes(b"export const cfg = {};\n")
+        with self.assertRaisesRegex(ValueError, "boot config"):
+            web._strip_shipping_source_map_directives(fw, node)
+
+    def test_build_strips_only_shipping_managed_and_never_mutates_publish(self):
+        node = _find_node()
+        if node is None:
+            self.skipTest("node executable required for full managed build staging test")
+        em = self.work / "emscripten"
+        cache = self.work / "cache"
+        dotnet_dir = self.work / "dotnet"
+        feed = self.work / "feed"
+        source = self.work / "source"
+        sdk = self.work / "sdk"
+        for folder in (em, cache, dotnet_dir, feed, source / "web", sdk / "language/share/NovaLanguage"):
+            folder.mkdir(parents=True)
+        dotnet = dotnet_dir / "dotnet.exe"
+        dotnet.write_bytes(b"stub")
+        build_id = "a" * 64
+        lang_id = "b" * 64
+        manifest = {
+            "platform": "web",
+            "callConvention": "cdecl",
+            "abiVersion": 1,
+            "buildId": lang_id,
+            "functions": {"Api": {"postCompletion": ["u32", "const Request*", "u64"]}},
+        }
+        (sdk / "language/share/NovaLanguage/manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+        for rel, content in (
+            ("graphics/dev/lib/libnova_graphics.a", b"gdev"),
+            ("graphics/ship/lib/libnova_graphics.a", b"gship"),
+            ("language/lib/libnova_language.a", b"lang"),
+            ("ship/lib/libnova_halo.a", b"halo"),
+            ("world/lib/libnova_world.a", b"world"),
+            ("resources/lib/libnova_resources.a", b"res-dev"),
+            ("resources/lib/libnova_world_resources.a", b"wres-dev"),
+            ("resources/ship/lib/libnova_resources.a", b"res-ship"),
+            ("resources/ship/lib/libnova_world_resources.a", b"wres-ship"),
+            ("runtime/lib/libnova_runtime.a", b"rt"),
+        ):
+            p = sdk / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(content)
+
+        dirty_rt = b"export function runtimeReady() { return true; }\n//# sourceMappingURL=dotnet.runtime.js.map\n"
+        dirty_rt_gz = gzip.compress(dirty_rt)
+        dirty_rt_br = _brotli_compress(node, dirty_rt)
+        real_run = subprocess.run
+
+        for development in (True, False):
+            tag = "dev" if development else "ship"
+            work = self.work / f"work_{tag}"
+            out = self.work / f"out_{tag}"
+            work.mkdir()
+            out.mkdir()
+
+            def fake_run(argv, **kwargs):
+                if argv[0] == str(node) and len(argv) >= 2 and argv[1] == "-e":
+                    return real_run(argv, **kwargs)
+                if len(argv) >= 2 and argv[0] == "cmake" and argv[1] == "-G":
+                    bdir = Path(argv[argv.index("-B") + 1])
+                    bdir.mkdir(parents=True, exist_ok=True)
+                    profile = "dev" if development else "ship"
+                    res = "resources" if development else "resources/ship"
+                    pkgs = [
+                        lang_id,
+                        *(
+                            str(sdk / folder / "lib" / f"libnova_{name}.a")
+                            for name, folder in (
+                                ("graphics", "graphics/" + profile),
+                                ("language", "language"),
+                                ("halo", "ship"),
+                                ("world_resources", res),
+                                ("world", "world"),
+                                ("resources", res),
+                                ("runtime", "runtime"),
+                            )
+                        ),
+                    ]
+                    (bdir / "packages.txt").write_text("\n".join(pkgs), encoding="utf-8")
+                    site = bdir / "site"
+                    site.mkdir()
+                    for name in ("index.html", "main.js", "bootstrap.js"):
+                        (site / name).write_text("export const ok = true;\n", encoding="utf-8")
+                    app_dir = bdir / "app"
+                    header = app_dir / "obj/Release/net10.0/wasm/for-publish/wasm_m2n_invoke.g.h"
+                    header.parent.mkdir(parents=True)
+                    header.write_text('{"IIIII", wasm_invoke_iiiii},\n{"IIL", wasm_invoke_iil},\n', encoding="utf-8")
+                    linkmap = "".join(
+                        f" - a 10 libnova_{n}.a(o):(f)\n"
+                        for n in ("runtime", "language", "halo", "world", "resources", "world_resources", "graphics", "web_bridge")
+                    )
+                    linkmap += "".join(
+                        f" - a 10 {s}\n"
+                        for s in ("NovaWebStart", "NovaWebState", "NovaWebInput", "NovaWebTick", "NovaWebStop", "NovaLangBind", "mono_wasm_invoke")
+                    )
+                    (app_dir / "nova.map").write_text(linkmap, encoding="utf-8")
+                elif argv[0] == str(dotnet) and len(argv) >= 2 and argv[1] == "publish":
+                    pub = Path(argv[argv.index("-o") + 1])
+                    fw = pub / "wwwroot/_framework"
+                    fw.mkdir(parents=True, exist_ok=True)
+                    (fw / "dotnet.js").write_bytes(_make_dotnet_js())
+                    (fw / "dotnet.native.q9q5kdmuoi.wasm").write_bytes(b"\x00asm\x01\x00\x00\x00")
+                    (fw / "dotnet.runtime.5nc8i5dl74.js").write_bytes(dirty_rt)
+                    (fw / "dotnet.runtime.5nc8i5dl74.js.gz").write_bytes(dirty_rt_gz)
+                    (fw / "dotnet.runtime.5nc8i5dl74.js.br").write_bytes(dirty_rt_br)
+                return subprocess.CompletedProcess(argv, 0)
+
+            with self.subTest(development=development), mock.patch.object(web.subprocess, "run", side_effect=fake_run):
+                web.build(
+                    source=source,
+                    sdk=sdk,
+                    work=work,
+                    output=out,
+                    managed=True,
+                    development=development,
+                    build_id=build_id,
+                    options={"jobs": 1, "emscripten": em, "cache": cache, "build_node": node, "dotnet": dotnet, "feed": feed},
+                )
+
+            pub_rt = work / "publish/wwwroot/_framework/dotnet.runtime.5nc8i5dl74.js"
+            out_rt = out / "_framework/dotnet.runtime.5nc8i5dl74.js"
+            out_gz = out / "_framework/dotnet.runtime.5nc8i5dl74.js.gz"
+            out_br = out / "_framework/dotnet.runtime.5nc8i5dl74.js.br"
+            # publish/ must NEVER be mutated in either profile
+            self.assertEqual(pub_rt.read_bytes(), dirty_rt)
+            if development:
+                self.assertEqual(out_rt.read_bytes(), dirty_rt)
+                self.assertEqual(out_gz.read_bytes(), dirty_rt_gz)
+                self.assertEqual(out_br.read_bytes(), dirty_rt_br)
+            else:
+                expected = b"export function runtimeReady() { return true; }\n"
+                self.assertEqual(out_rt.read_bytes(), expected)
+                self.assertEqual(gzip.decompress(out_gz.read_bytes()), expected)
+                self.assertEqual(_brotli_decompress(node, out_br.read_bytes()), expected)
 
 
 if __name__ == "__main__":

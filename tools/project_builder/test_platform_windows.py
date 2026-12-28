@@ -4,9 +4,11 @@ from __future__ import annotations
 from hashlib import sha256
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from nova_builder import platform_windows as win
 
 
@@ -28,8 +30,15 @@ class WindowsBuildTest(unittest.TestCase):
         for name in names:
             folder = {"Graphics": "graphics/ship", "Halo": "ship"}.get(name, name.lower())
             cfg = self.sdk / folder / "lib/cmake" / ("Nova" + name)
-            cfg.mkdir(parents=True)
+            cfg.mkdir(parents=True, exist_ok=True)
             (cfg / f"Nova{name}Config.cmake").touch()
+            if name == "Resources":
+                (self.sdk / "resources/lib/nova_resources.lib").write_bytes(b"dev-resources")
+                ship_cfg = self.sdk / "resources/ship/lib/cmake/NovaResources"
+                ship_cfg.mkdir(parents=True, exist_ok=True)
+                (ship_cfg / "NovaResourcesConfig.cmake").touch()
+                (self.sdk / "resources/ship/lib/nova_resources.lib").write_bytes(b"ship-resources")
+                (self.sdk / "resources/ship/lib/nova_world_resources.lib").write_bytes(b"ship-bridge")
 
     def install_native(self):
         self.install("Runtime", "World", "Resources", "Graphics", "Halo", "Language")
@@ -60,7 +69,8 @@ class WindowsBuildTest(unittest.TestCase):
         self.install_native()
         _, libs = win._package_paths(self.sdk, False, False)
         for lib in libs:
-            lib.touch()
+            if not lib.exists():
+                lib.touch()
         path = self.sdk / "language/share/NovaLanguage/manifest.json"
         path.parent.mkdir(parents=True)
         build_id = self.args["build_id"]
@@ -139,6 +149,146 @@ class WindowsBuildTest(unittest.TestCase):
             win._runtime(root)
         (root / "ThirdPartyNotices.txt").touch()
         self.assertEqual(win._runtime(root), ("10.0.12", fxr.relative_to(root), framework.relative_to(root)))
+
+    def test_shipping_exclusion_policy_and_framework_filter(self):
+        excluded = (
+            "createdump.exe",
+            "CREATEDUMP.EXE",
+            "mscordbi.dll",
+            "mscordaccore.dll",
+            "mscordaccore_amd64_amd64_10.0.1426.52326.dll",
+            "Microsoft.DiaSymReader.Native.amd64.dll",
+            "microsoft.diasymreader.native.arm64.dll",
+            "clretwrc.dll",
+            "clrgcexp.dll",
+            "msquic.dll",
+            "System.IO.Compression.Native.dll",
+        )
+        kept = (
+            "hostpolicy.dll",
+            "coreclr.dll",
+            "clrjit.dll",
+            "clrgc.dll",
+            "mscorrc.dll",
+            "System.Private.CoreLib.dll",
+            "System.Runtime.dll",
+            "Microsoft.NETCore.App.deps.json",
+        )
+        for name in excluded:
+            with self.subTest(excluded=name):
+                self.assertTrue(win.is_shipping_excluded_runtime_file(name))
+        for name in kept:
+            with self.subTest(kept=name):
+                self.assertFalse(win.is_shipping_excluded_runtime_file(name))
+        sample = {name: "a" * 64 for name in (*excluded[:6], *kept[:4])}
+        self.assertEqual(win.expected_framework_files(sample, development=True), sample)
+        self.assertEqual(
+            win.expected_framework_files(sample, development=False),
+            {name: "a" * 64 for name in kept[:4]},
+        )
+
+    def _make_fake_dotnet(self, version: str = "10.0.14") -> Path:
+        root = self.root / "fake-dotnet"
+        dotnet = root / "dotnet.exe"
+        root.mkdir(parents=True, exist_ok=True)
+        dotnet.write_bytes(b"dotnet")
+        fxr = root / "host/fxr" / version / "hostfxr.dll"
+        fxr.parent.mkdir(parents=True, exist_ok=True)
+        fxr.write_bytes(b"hostfxr")
+        fw = root / "shared/Microsoft.NETCore.App" / version
+        fw.mkdir(parents=True, exist_ok=True)
+        for name in (
+            "hostpolicy.dll",
+            "coreclr.dll",
+            "clrjit.dll",
+            "clrgc.dll",
+            "mscorrc.dll",
+            "System.Private.CoreLib.dll",
+            "createdump.exe",
+            "mscordbi.dll",
+            "mscordaccore.dll",
+            "mscordaccore_amd64_amd64_10.0.1426.52326.dll",
+            "Microsoft.DiaSymReader.Native.amd64.dll",
+            "clretwrc.dll",
+            "clrgcexp.dll",
+            "msquic.dll",
+            "System.IO.Compression.Native.dll",
+        ):
+            (fw / name).write_bytes(name.encode("ascii"))
+        (root / "LICENSE.txt").write_bytes(b"license")
+        (root / "ThirdPartyNotices.txt").write_bytes(b"notices")
+        return dotnet
+
+    def _run_managed(self, dotnet: Path, development: bool, tag: str) -> Path:
+        work = self.root / f"work-{tag}"
+        native = work / "native"
+        output = self.root / f"out-{tag}"
+        native.mkdir(parents=True)
+        output.mkdir(parents=True)
+        env = {}
+
+        def fake_invoke(label, *args):
+            if label == "dotnet":
+                return "10.0.403\n"
+            self.assertEqual(label, "managed")
+            assemblies = work / "assemblies"
+            assemblies.mkdir(parents=True, exist_ok=True)
+            (assemblies / "Game.dll").write_bytes(b"game-dll")
+            (assemblies / "Game.deps.json").write_bytes(b"{}")
+            (assemblies / "Game.runtimeconfig.json").write_text(
+                json.dumps({
+                    "runtimeOptions": {
+                        "rollForward": "Disable",
+                        "framework": {"name": "Microsoft.NETCore.App", "version": "10.0.14"},
+                    }
+                }),
+                encoding="utf-8",
+            )
+            return ""
+
+        win._managed(
+            self.src, self.sdk, work, native, output, {"dotnet": dotnet}, env, fake_invoke, development
+        )
+        return output
+
+    def test_managed_shipping_excludes_debug_binaries_and_dev_preserves_them(self):
+        dotnet = self._make_fake_dotnet()
+        ship_out = self._run_managed(dotnet, development=False, tag="ship")
+        dev_out = self._run_managed(dotnet, development=True, tag="dev")
+
+        ship_fw = ship_out / "dotnet/shared/Microsoft.NETCore.App/10.0.14"
+        dev_fw = dev_out / "dotnet/shared/Microsoft.NETCore.App/10.0.14"
+        excluded = (
+            "createdump.exe",
+            "mscordbi.dll",
+            "mscordaccore.dll",
+            "mscordaccore_amd64_amd64_10.0.1426.52326.dll",
+            "Microsoft.DiaSymReader.Native.amd64.dll",
+            "clretwrc.dll",
+            "clrgcexp.dll",
+            "msquic.dll",
+            "System.IO.Compression.Native.dll",
+        )
+        required = (
+            "hostpolicy.dll",
+            "coreclr.dll",
+            "clrjit.dll",
+            "clrgc.dll",
+            "mscorrc.dll",
+            "System.Private.CoreLib.dll",
+        )
+        for name in required:
+            self.assertTrue((ship_fw / name).is_file(), f"shipping missing required {name}")
+            self.assertTrue((dev_fw / name).is_file(), f"dev missing required {name}")
+        for name in excluded:
+            self.assertFalse((ship_fw / name).exists(), f"shipping leaked excluded {name}")
+            self.assertTrue((dev_fw / name).is_file(), f"dev should preserve {name}")
+
+        # Fail-closed post-copy audit rejects any leaked excluded binary anywhere under dotnet/.
+        leaked = ship_out / "dotnet/createdump.exe"
+        leaked.write_bytes(b"leak")
+        with self.assertRaisesRegex(ValueError, "excluded debug/diagnostic binaries"):
+            win._verify_shipping_runtime_clean(ship_out / "dotnet")
 
 
 if __name__ == "__main__":

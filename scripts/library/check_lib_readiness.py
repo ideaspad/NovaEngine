@@ -1,16 +1,20 @@
 """Single-command SPEC-010 LIB readiness dashboard runner.
 
-Invokes all ten read-only SPEC-010 LIB auditors:
-  1. scripts/library/check_lib_stl.py                (ADR-0012 zero-STL scan)
-  2. scripts/library/check_lib_evidence.py           (SPEC-010 independent-review audit)
-  3. tests/library/audit/check_public_surface.py     (LBAUDIT-01 public header surface)
-  4. tests/library/audit/check_abi_parity.py         (LBAUDIT-01 C++/C#/Python ABI parity)
-  5. tests/library/audit/inventory_legacy_callers.py (LBAUDIT-02 legacy caller inventory)
-  6. tests/library/audit/check_cmake_exports.py      (LBAUDIT-01 CMake export & DAG audit)
-  7. tests/library/audit/check_symbol_visibility.py  (LBAUDIT-01 C ABI symbol visibility)
-  8. tests/library/audit/check_fault_coverage.py     (LBAUDIT-01 fault/status enum coverage)
-  9. tests/library/audit/check_deterministic_builds.py (LBAUDIT-01 deterministic & shipping hygiene)
- 10. tests/library/audit/check_doc_code_sync.py      (SPEC-010 doc-to-code sync audit)
+Invokes all fourteen read-only SPEC-010 LIB auditors:
+  1. scripts/library/check_lib_stl.py                      (ADR-0012 zero-STL scan)
+  2. scripts/library/check_lib_evidence.py                 (SPEC-010 independent-review audit)
+  3. tests/library/audit/check_public_surface.py           (LBAUDIT-01 public header surface)
+  4. tests/library/audit/check_abi_parity.py               (LBAUDIT-01 C++/C#/Python ABI parity)
+  5. tests/library/audit/inventory_legacy_callers.py       (LBAUDIT-02 legacy caller inventory)
+  6. tests/library/audit/check_cmake_exports.py            (LBAUDIT-01 CMake export & DAG audit)
+  7. tests/library/audit/check_symbol_visibility.py        (LBAUDIT-01 C ABI symbol visibility)
+  8. tests/library/audit/check_fault_coverage.py           (LBAUDIT-01 fault/status enum coverage)
+  9. tests/library/audit/check_deterministic_builds.py     (LBAUDIT-01 deterministic & shipping hygiene)
+ 10. tests/library/audit/check_doc_code_sync.py            (SPEC-010 doc-to-code sync audit)
+ 11. tests/library/audit/check_third_party_boundaries.py   (LBAUDIT-01 third-party boundary & license hygiene)
+ 12. tests/library/audit/check_include_hygiene.py          (LBAUDIT-01 include hygiene & MSVC /Zs self-containment)
+ 13. tests/library/audit/check_legacy_retirement_plan.py   (LBAUDIT-02 legacy retirement readiness & 13-case cross-check)
+ 14. tests/library/audit/check_release_bundle_manifest.py  (LBAUDIT-01 multi-platform release isolation gate)
 
 Emits deterministic text or --json output and honestly separates the automated
 engineering_gate from product_release_gate ("BLOCKED" whenever physical-device
@@ -255,6 +259,30 @@ AUDITOR_SPECS: tuple[AuditorSpec, ...] = (
         script_relpath="tests/library/audit/check_doc_code_sync.py",
         args_factory=lambda root: ("--repo-root", str(root), "--json"),
     ),
+    AuditorSpec(
+        id="third_party_boundaries",
+        title="LBAUDIT-01 Third-Party Boundaries & Licenses",
+        script_relpath="tests/library/audit/check_third_party_boundaries.py",
+        args_factory=lambda root: ("--repo-root", str(root), "--json"),
+    ),
+    AuditorSpec(
+        id="include_hygiene",
+        title="LBAUDIT-01 Include Hygiene & MSVC Self-Containment",
+        script_relpath="tests/library/audit/check_include_hygiene.py",
+        args_factory=lambda root: ("--repo-root", str(root), "--json"),
+    ),
+    AuditorSpec(
+        id="legacy_retirement_plan",
+        title="LBAUDIT-02 Legacy Retirement Plan Cross-Check",
+        script_relpath="tests/library/audit/check_legacy_retirement_plan.py",
+        args_factory=lambda root: ("--repo-root", str(root), "--json"),
+    ),
+    AuditorSpec(
+        id="release_bundle_manifest",
+        title="LBAUDIT-01 Release Bundle Manifest Gate",
+        script_relpath="tests/library/audit/check_release_bundle_manifest.py",
+        args_factory=lambda root: ("--repo-root", str(root), "--json"),
+    ),
 )
 
 RunnerFn = Callable[[AuditorSpec, Path, Sequence[str], int], SubprocessOutcome]
@@ -325,6 +353,36 @@ def _format_check_detail(check: CheckResult) -> str:
             f"docs={s.get('docs_scanned', 0)}, "
             f"links={s.get('relative_links_checked', 0)}, "
             f"cli_flags={s.get('cli_flags_checked', 0)}, "
+            f"findings={s.get('finding_count', 0)}"
+        )
+    if check.id == "third_party_boundaries":
+        return (
+            f"cmake={s.get('lib_cmake_files_scanned', 0)}, "
+            f"pub_hdrs={s.get('public_headers_scanned', 0)}, "
+            f"bridges={s.get('bridge_files_scanned', 0)}, "
+            f"digests={s.get('license_digests_checked', 0)}, "
+            f"findings={s.get('finding_count', 0)}"
+        )
+    if check.id == "include_hygiene":
+        return (
+            f"headers={s.get('total_headers', 0)}, "
+            f"msvc={s.get('compiled_passed', 0)}/{s.get('compiled_units', 0)} ({s.get('compile_mode', '-')}), "
+            f"findings={s.get('total_findings', 0)}"
+        )
+    if check.id == "legacy_retirement_plan":
+        return (
+            f"verdict={s.get('verdict', '-')}, "
+            f"retirement_ready={s.get('retirement_ready', False)}, "
+            f"baseline={s.get('acceptance_baseline_done', 0)}/{s.get('acceptance_total', 0)}, "
+            f"hw_blockers={s.get('hardware_blockers', 0)}, "
+            f"findings={s.get('integrity_findings', 0)}"
+        )
+    if check.id == "release_bundle_manifest":
+        return (
+            f"verdict={s.get('verdict', '-')}, "
+            f"lbaudit01_ready={s.get('lbaudit01_ready', False)}, "
+            f"preaudit={s.get('pre_audit_scripts_present', 0)}/{s.get('pre_audit_scripts_total', 0)}, "
+            f"blocked_platforms={len(s.get('blocked_platforms', ()))}, "
             f"findings={s.get('finding_count', 0)}"
         )
     return f"rc={check.returncode}"
@@ -623,6 +681,150 @@ def _evaluate_auditor(
             "report_sha256": payload.get("report_sha256", ""),
         }
         error = None if ok else f"doc_code_sync findings={finding_count}, rc={outcome.returncode}"
+    elif spec.id == "third_party_boundaries":
+        tsum = payload.get("summary", {}) if isinstance(payload.get("summary"), dict) else {}
+        finding_count = tsum.get("finding_count", -1)
+        findings = payload.get("findings", [])
+        ok = (
+            outcome.returncode == 0
+            and tsum.get("ok") is True
+            and type(finding_count) is int
+            and finding_count == 0
+            and isinstance(findings, list)
+            and len(findings) == 0
+        )
+        summary = {
+            "lib_cmake_files_scanned": tsum.get("lib_cmake_files_scanned", 0),
+            "cmake_scope_directives_checked": tsum.get("cmake_scope_directives_checked", 0),
+            "public_headers_scanned": tsum.get("public_headers_scanned", 0),
+            "bridge_files_scanned": tsum.get("bridge_files_scanned", 0),
+            "third_party_packages_scanned": tsum.get("third_party_packages_scanned", 0),
+            "notices_links_checked": tsum.get("notices_links_checked", 0),
+            "license_digests_checked": tsum.get("license_digests_checked", 0),
+            "finding_count": finding_count if type(finding_count) is int else -1,
+            "report_sha256": payload.get("report_sha256", ""),
+        }
+        error = None if ok else f"third_party_boundaries findings={finding_count}, rc={outcome.returncode}"
+    elif spec.id == "include_hygiene":
+        isum = payload.get("summary", {}) if isinstance(payload.get("summary"), dict) else {}
+        msvc = payload.get("msvc_check", {}) if isinstance(payload.get("msvc_check"), dict) else {}
+        total_findings = isum.get("total_findings", -1)
+        findings = payload.get("findings", [])
+        total_headers = isum.get("total_headers", 0)
+        compiled_units = isum.get("compiled_units", 0)
+        compiled_passed = isum.get("compiled_passed", 0)
+        compile_mode = msvc.get("mode", "")
+        ok = (
+            outcome.returncode == 0
+            and payload.get("passed") is True
+            and type(total_findings) is int
+            and total_findings == 0
+            and isinstance(findings, list)
+            and len(findings) == 0
+            and type(total_headers) is int
+            and total_headers > 0
+            and compile_mode == "msvc"
+            and type(compiled_units) is int
+            and type(compiled_passed) is int
+            and compiled_units > 0
+            and compiled_passed == compiled_units
+        )
+        summary = {
+            "total_headers": total_headers if type(total_headers) is int else 0,
+            "compile_mode": compile_mode if isinstance(compile_mode, str) else "",
+            "compiled_passed": compiled_passed if type(compiled_passed) is int else 0,
+            "compiled_units": compiled_units if type(compiled_units) is int else 0,
+            "total_findings": total_findings if type(total_findings) is int else -1,
+        }
+        error = None if ok else (
+            f"include_hygiene findings={total_findings}, mode={compile_mode!r}, "
+            f"msvc={compiled_passed}/{compiled_units}, rc={outcome.returncode}"
+        )
+    elif spec.id == "legacy_retirement_plan":
+        rsum = payload.get("summary", {}) if isinstance(payload.get("summary"), dict) else {}
+        integrity_finding_count = rsum.get("integrityFindingCount", -1)
+        integrity_findings = payload.get("integrityFindings", [])
+        lib_leak_count = rsum.get("libLeakCount", -1)
+        verdict = payload.get("verdict")
+        retirement_ready = payload.get("retirementReady")
+        ok = (
+            outcome.returncode == 0
+            and payload.get("auditPassed") is True
+            and type(retirement_ready) is bool
+            and verdict in ("READY_FOR_RETIREMENT", "BLOCKED_PRE_RETIREMENT")
+            and (verdict == "READY_FOR_RETIREMENT") == retirement_ready
+            and type(integrity_finding_count) is int
+            and integrity_finding_count == 0
+            and isinstance(integrity_findings, list)
+            and len(integrity_findings) == 0
+            and type(lib_leak_count) is int
+            and lib_leak_count == 0
+        )
+        summary = {
+            "verdict": verdict if isinstance(verdict, str) else "",
+            "retirement_ready": retirement_ready if type(retirement_ready) is bool else False,
+            "external_callers": rsum.get("externalCallerCount", 0),
+            "consumer_migration_callers": rsum.get("consumerMigrationCallerCount", 0),
+            "subpath_relocation_callers": rsum.get("subpathRelocationCallerCount", 0),
+            "acceptance_baseline_done": rsum.get("affectedAcceptanceBaselineDone", 0),
+            "acceptance_total": rsum.get("affectedAcceptanceCaseTotal", 0),
+            "hardware_blockers": rsum.get("hardwareBlockerCount", 0),
+            "lib_leak_count": lib_leak_count if type(lib_leak_count) is int else -1,
+            "integrity_findings": integrity_finding_count if type(integrity_finding_count) is int else -1,
+            "plan_sha256": payload.get("planSha256", ""),
+        }
+        error = None if ok else (
+            f"legacy_retirement_plan verdict={verdict!r}, auditPassed={payload.get('auditPassed')!r}, "
+            f"findings={integrity_finding_count}, lib_leaks={lib_leak_count}, rc={outcome.returncode}"
+        )
+    elif spec.id == "release_bundle_manifest":
+        verdict = payload.get("verdict")
+        lbaudit01_ready = payload.get("lbaudit01Ready")
+        finding_count = payload.get("findingCount", -1)
+        findings = payload.get("findings", [])
+        blocker_count = payload.get("blockerCount", -1)
+        failed_platforms = payload.get("failedPlatforms", [])
+        passed_platforms = payload.get("passedPlatforms", [])
+        blocked_platforms = payload.get("blockedPlatforms", [])
+        required_platforms = payload.get("requiredPlatforms", [])
+        pre_present = payload.get("preAuditScriptsPresent", 0)
+        pre_total = payload.get("preAuditScriptsTotal", 0)
+        ok = (
+            outcome.returncode == 0
+            and verdict in ("PASSED", "BLOCKED")
+            and type(lbaudit01_ready) is bool
+            and (verdict == "PASSED") == lbaudit01_ready
+            and type(finding_count) is int
+            and finding_count == 0
+            and isinstance(findings, list)
+            and len(findings) == 0
+            and isinstance(failed_platforms, list)
+            and len(failed_platforms) == 0
+            and isinstance(required_platforms, list)
+            and len(required_platforms) > 0
+            and type(blocker_count) is int
+            and blocker_count >= 0
+            and type(pre_present) is int
+            and type(pre_total) is int
+            and pre_total > 0
+            and pre_present == pre_total
+        )
+        summary = {
+            "mode": payload.get("mode", ""),
+            "verdict": verdict if isinstance(verdict, str) else "",
+            "lbaudit01_ready": lbaudit01_ready if type(lbaudit01_ready) is bool else False,
+            "pre_audit_scripts_present": pre_present if type(pre_present) is int else 0,
+            "pre_audit_scripts_total": pre_total if type(pre_total) is int else 0,
+            "passed_platforms": list(passed_platforms) if isinstance(passed_platforms, list) else [],
+            "blocked_platforms": list(blocked_platforms) if isinstance(blocked_platforms, list) else [],
+            "failed_platforms": list(failed_platforms) if isinstance(failed_platforms, list) else [],
+            "finding_count": finding_count if type(finding_count) is int else -1,
+            "blocker_count": blocker_count if type(blocker_count) is int else -1,
+        }
+        error = None if ok else (
+            f"release_bundle_manifest verdict={verdict!r}, findings={finding_count}, "
+            f"preaudit={pre_present}/{pre_total}, rc={outcome.returncode}"
+        )
     else:
         ok = outcome.returncode == 0
         summary = {}
@@ -662,7 +864,7 @@ def run_readiness_dashboard(
     timeout: int = DEFAULT_TIMEOUT_SECONDS,
     runner: RunnerFn | None = None,
 ) -> ReadinessReport:
-    """Execute all 10 SPEC-010 LIB auditors and aggregate readiness gates."""
+    """Execute all 14 SPEC-010 LIB auditors and aggregate readiness gates."""
     resolved_root = repo_root.resolve()
     exec_fn = _default_runner if runner is None else runner
 
@@ -744,6 +946,48 @@ def run_readiness_dashboard(
             f"(all_legacy_entries_ready_to_retire={all_legacy_ready}, "
             f"gate_blockers={len(legacy_gate_blockers)})"
         )
+    if "legacy_retirement_plan" not in payloads:
+        release_blocker_reasons.append("Legacy retirement plan report unavailable (fail-closed)")
+    else:
+        ret_payload = payloads["legacy_retirement_plan"]
+        ret_ready = ret_payload.get("retirementReady") is True
+        ret_verdict = ret_payload.get("verdict")
+        if not ret_ready or ret_verdict != "READY_FOR_RETIREMENT":
+            ret_sum = (
+                ret_payload.get("summary", {})
+                if isinstance(ret_payload.get("summary"), dict)
+                else {}
+            )
+            release_blocker_reasons.append(
+                "Legacy retirement plan not ready "
+                f"(verdict={ret_verdict}, "
+                f"unmigrated_callers={ret_sum.get('consumerMigrationCallerCount', '?')}, "
+                f"relocation_callers={ret_sum.get('subpathRelocationCallerCount', '?')}, "
+                f"hw_blockers={ret_sum.get('hardwareBlockerCount', '?')})"
+            )
+    if "release_bundle_manifest" not in payloads:
+        release_blocker_reasons.append("Release bundle manifest report unavailable (fail-closed)")
+    else:
+        bundle_payload = payloads["release_bundle_manifest"]
+        bundle_verdict = bundle_payload.get("verdict")
+        bundle_ready = bundle_payload.get("lbaudit01Ready") is True
+        bundle_blockers = bundle_payload.get("blockerCount", 0)
+        if (
+            not bundle_ready
+            or bundle_verdict != "PASSED"
+            or (type(bundle_blockers) is int and bundle_blockers > 0)
+        ):
+            blocked_plats = bundle_payload.get("blockedPlatforms", [])
+            plats_str = (
+                ", ".join(str(p) for p in blocked_plats)
+                if isinstance(blocked_plats, list) and blocked_plats
+                else "-"
+            )
+            release_blocker_reasons.append(
+                "Multi-platform release bundle gate not ready "
+                f"(verdict={bundle_verdict}, lbaudit01Ready={bundle_ready}, "
+                f"blockers={bundle_blockers}, blocked_platforms=[{plats_str}])"
+            )
 
     product_release_gate = "BLOCKED" if release_blocker_reasons else "READY_FOR_FINAL_REVIEW"
 
@@ -795,7 +1039,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         choices=("engineering", "release"),
         default="engineering",
         help=(
-            "Exit-code policy: 'engineering' exits 0 iff all 10 automated checks pass "
+            "Exit-code policy: 'engineering' exits 0 iff all 14 automated checks pass "
             "(default; still reports product_release_gate=BLOCKED); 'release' exits 2 "
             "when product_release_gate is BLOCKED."
         ),

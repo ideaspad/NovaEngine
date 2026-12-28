@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -25,10 +26,14 @@ import zipfile
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 _AUDIT_DIR = _REPO_ROOT / "tests/library/audit"
+_BUILDER_DIR = _REPO_ROOT / "tools/project_builder"
 if str(_AUDIT_DIR) not in sys.path:
     sys.path.insert(0, str(_AUDIT_DIR))
+if str(_BUILDER_DIR) not in sys.path:
+    sys.path.insert(0, str(_BUILDER_DIR))
 
 import check_shipping_isolation as csi
+from nova_builder import platform_web as web
 
 _FROZEN_B3_DIR = Path("F:/NovaRuns/SHIP27/desktop-w2-b3")
 _FROZEN_B3_MATRIX = _FROZEN_B3_DIR / "matrix.json"
@@ -382,6 +387,101 @@ class SyntheticWebShippingIsolationTests(unittest.TestCase):
 
             # Restored tree passes cleanly
             self.assertEqual(csi.audit_web_dir(app)["status"], "PASSED")
+
+    def test_platform_web_shipping_strip_eliminates_dotnet_runtime_source_map_findings(self):
+        node_str = shutil.which("node")
+        if not node_str:
+            self.skipTest("node executable required for Brotli round-trip verification")
+        node = Path(node_str)
+
+        def brotli_op(mode: str, payload: bytes) -> bytes:
+            fn = "brotliCompressSync" if mode == "compress" else "brotliDecompressSync"
+            proc = subprocess.run(
+                [
+                    str(node),
+                    "-e",
+                    f"const zlib=require('zlib');const chunks=[];"
+                    f"process.stdin.on('data',c=>chunks.push(c));"
+                    f"process.stdin.on('end',()=>process.stdout.write(zlib.{fn}(Buffer.concat(chunks))));",
+                ],
+                input=payload,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace"))
+            return proc.stdout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = _write_clean_web_package(root, managed=True)
+            fw = app / "_framework"
+            (fw / "dotnet.runtime.js").unlink()
+            (fw / "dotnet.runtime.js.gz").unlink()
+
+            boot_cfg = {
+                "mainAssemblyName": "NovaBrowser",
+                "resources": {
+                    "hash": "sha256-bundlehash",
+                    "jsModuleNative": [{"name": "dotnet.native.3m1syc232s.js"}],
+                    "jsModuleRuntime": [{"name": "dotnet.runtime.5nc8i5dl74.js"}],
+                    "wasmNative": [{"name": "dotnet.native.wasm", "hash": "sha256-wasmhash"}],
+                },
+            }
+            (fw / "dotnet.js").write_text(
+                f"export const boot = /*json-start*/{json.dumps(boot_cfg)}/*json-end*/;\n",
+                encoding="utf-8",
+            )
+            clean_rt = b"export function runtimeReady() { return true; }\n"
+            dirty_rt = clean_rt + b"//# sourceMappingURL=dotnet.runtime.js.map\n"
+            (fw / "dotnet.runtime.5nc8i5dl74.js").write_bytes(dirty_rt)
+            (fw / "dotnet.runtime.5nc8i5dl74.js.gz").write_bytes(gzip.compress(dirty_rt))
+            (fw / "dotnet.runtime.5nc8i5dl74.js.br").write_bytes(brotli_op("compress", dirty_rt))
+
+            # Before stripping: exact 2 findings on .js and .js.gz
+            before = csi.audit_web_dir(app)
+            self.assertEqual(before["status"], "FAILED")
+            self.assertEqual(before["findingCount"], 2)
+            self.assertEqual(
+                {(f["ruleId"], f["location"], f["match"]) for f in before["findings"]},
+                {
+                    ("DEV_SOURCE_MAP_REF", "_framework/dotnet.runtime.5nc8i5dl74.js", "//# sourceMappingURL="),
+                    ("DEV_SOURCE_MAP_REF", "_framework/dotnet.runtime.5nc8i5dl74.js.gz", "//# sourceMappingURL="),
+                },
+            )
+
+            # Fail closed if a .map file exists in shipping _framework/
+            map_file = fw / "dotnet.runtime.js.map"
+            map_file.write_text('{"version":3}\n', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "source map file"):
+                web._strip_shipping_source_map_directives(fw, node)
+            map_file.unlink()
+
+            # Fail closed if dotnet.js declares a hash on jsModuleRuntime
+            hashed_cfg = json.loads(json.dumps(boot_cfg))
+            hashed_cfg["resources"]["jsModuleRuntime"][0]["hash"] = "sha256-unexpected"
+            (fw / "dotnet.js").write_text(
+                f"export const boot = /*json-start*/{json.dumps(hashed_cfg)}/*json-end*/;\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "integrity hash"):
+                web._strip_shipping_source_map_directives(fw, node)
+            (fw / "dotnet.js").write_text(
+                f"export const boot = /*json-start*/{json.dumps(boot_cfg)}/*json-end*/;\n",
+                encoding="utf-8",
+            )
+
+            # Strip cleanly and verify plain, .gz, .br round-trip and 0 isolation findings
+            stripped = web._strip_shipping_source_map_directives(fw, node)
+            self.assertEqual(stripped, ["dotnet.runtime.5nc8i5dl74.js"])
+            self.assertEqual((fw / "dotnet.runtime.5nc8i5dl74.js").read_bytes(), clean_rt)
+            self.assertEqual(gzip.decompress((fw / "dotnet.runtime.5nc8i5dl74.js.gz").read_bytes()), clean_rt)
+            self.assertEqual(brotli_op("decompress", (fw / "dotnet.runtime.5nc8i5dl74.js.br").read_bytes()), clean_rt)
+
+            after = csi.audit_web_dir(app)
+            self.assertEqual(after["status"], "PASSED", after["findings"])
+            self.assertEqual(after["findingCount"], 0)
+            self.assertEqual(after["findings"], [])
 
 
 class FrozenB3LiveWebShippingIsolationTests(unittest.TestCase):

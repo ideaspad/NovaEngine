@@ -586,9 +586,12 @@ def build(*, kit_pin: str, project: Path, base: Path, base_pin: str, alternate: 
     if managed and target == "windows":
         runtime = result["runtime"]
         framework = staging / "dotnet/shared/Microsoft.NETCore.App" / tools["runtime"]
+        source_framework = _files(options["dotnet"].parent / "shared/Microsoft.NETCore.App" / tools["runtime"])
+        expected_framework = backend.expected_framework_files(source_framework, development=profile == "development")
         _check(runtime["version"] == tools["runtime"] and runtime["sdk"] == tools["dotnetSdk"]
                and _sha(staging / runtime["hostfxr"]) == tools["hostfxr"]
-               and hashlib.sha256(_canonical(_files(framework))).hexdigest() == tools["framework"],
+               and hashlib.sha256(_canonical(source_framework)).hexdigest() == tools["framework"]
+               and _files(framework) == expected_framework,
                "packaged CoreCLR differs from the selected toolchain")
     _kit(kit_pin)
     _match(_files(project), project_files, project)

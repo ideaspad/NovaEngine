@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import plistlib
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -938,6 +939,441 @@ class ShippingIsolationTest(unittest.TestCase):
             rc_err = auditor.main(["--input", str(self.root / "does_not_exist.apk"), "--quiet"])
         self.assertEqual(rc_err, 2)
         self.assertIn("missing artifact path", stderr_buf.getvalue())
+
+    # --- 25-32: Opt-in pinned third-party runtime provenance verification ---
+
+    def _build_windows_managed_app(
+        self,
+        name: str,
+        *,
+        coreclr_extra_rdata: bytes = b"D:\\a\\_work\\1\\s\\src\\runtime\\src\\coreclr\\vm\\eeconfig.cpp\x00",
+        coreclr_pdb: str | None = r"D:\a\_work\1\s\src\runtime\artifacts\obj\coreclr\coreclr.pdb",
+    ) -> tuple[Path, Path, str]:
+        app = self.root / name
+        (app / "p").mkdir(parents=True, exist_ok=True)
+        (app / "NovaGame.exe").write_bytes(
+            build_pe64(
+                exports=["NovaWinMain"],
+                imports={"KERNEL32.dll": ["ExitProcess"]},
+                extra_rdata=b"nova::graphics::Open\x00--play\x00",
+            )
+        )
+        (app / "p/delivery.json").write_bytes(make_delivery_json("shipping"))
+        (app / "p/catalog.json").write_text('{"assets":{}}', encoding="utf-8")
+
+        coreclr_rel = "dotnet/shared/Microsoft.NETCore.App/10.0.14/coreclr.dll"
+        coreclr_path = app / coreclr_rel
+        coreclr_path.parent.mkdir(parents=True, exist_ok=True)
+        coreclr_bytes = build_pe64(
+            exports=["coreclr_initialize", "coreclr_shutdown"],
+            imports={"KERNEL32.dll": ["GetProcAddress"]},
+            pdb_path=coreclr_pdb,
+            extra_rdata=coreclr_extra_rdata,
+        )
+        coreclr_path.write_bytes(coreclr_bytes)
+        return app, coreclr_path, hashlib.sha256(coreclr_bytes).hexdigest()
+
+    def _write_provenance_manifest(self, name: str, doc: dict[str, object]) -> tuple[Path, str]:
+        path = self.root / name
+        raw = (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        path.write_bytes(raw)
+        return path, hashlib.sha256(raw).hexdigest()
+
+    def _make_coreclr_manifest_doc(
+        self,
+        coreclr_sha: str,
+        *,
+        rel: str = "dotnet/shared/Microsoft.NETCore.App/10.0.14/coreclr.dll",
+        target: str = "windows",
+        allowed_rule_ids: list[str] | None = None,
+        allowed_prefixes: list[str] | None = None,
+        authenticode_subject: str | None = "CN=.NET, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
+    ) -> dict[str, object]:
+        entry: dict[str, object] = {
+            "sha256": coreclr_sha,
+            "allowedRuleIds": allowed_rule_ids if allowed_rule_ids is not None else ["LOCAL_WORKSPACE_PATH"],
+            "allowedPrefixes": allowed_prefixes if allowed_prefixes is not None else ["D:/a/_work/1/s/src/runtime/"],
+        }
+        if authenticode_subject is not None:
+            entry["authenticodeSubject"] = authenticode_subject
+        return {
+            "schema": auditor.RUNTIME_PROVENANCE_SCHEMA,
+            "target": target,
+            "runtimeName": "Microsoft.NETCore.App",
+            "runtimeVersion": "10.0.14",
+            "vendor": "Microsoft Corporation",
+            "files": {rel: entry},
+        }
+
+    def test_25_runtime_provenance_passes_pinned_windows_managed_and_default_still_fails(self) -> None:
+        app, _coreclr_path, coreclr_sha = self._build_windows_managed_app("win_managed_prov")
+        manifest_path, pin = self._write_provenance_manifest(
+            "dotnet_10_0_14_provenance.json",
+            self._make_coreclr_manifest_doc(coreclr_sha),
+        )
+
+        # Without --runtime-provenance: default strict isolation STILL returns FAILED (exit 1)
+        default_report = auditor.audit_windows_pe(app)
+        self.assertEqual(default_report["status"], "FAILED")
+        self.assertGreaterEqual(default_report["findingCount"], 2)
+        self.assertNotIn("runtimeProvenance", default_report)
+        self.assertEqual(auditor.main(["--target", "windows", "--input", str(app), "--quiet"]), 1)
+
+        # With --runtime-provenance: verified upstream findings are moved out -> PASSED (exit 0)
+        out_json = self.root / "reports/prov_pass.json"
+        rc = auditor.main(
+            [
+                "--target",
+                "windows",
+                "--input",
+                str(app),
+                "--runtime-provenance",
+                str(manifest_path),
+                pin,
+                "--out",
+                str(out_json),
+                "--quiet",
+            ]
+        )
+        self.assertEqual(rc, 0)
+        parsed = json.loads(out_json.read_text(encoding="utf-8"))
+        self.assertEqual(parsed["status"], "PASSED")
+        self.assertEqual(parsed["findingCount"], 0)
+        self.assertEqual(parsed["findings"], [])
+        prov = parsed["runtimeProvenance"]
+        self.assertEqual(prov["schema"], auditor.RUNTIME_PROVENANCE_SCHEMA)
+        self.assertEqual(prov["manifestSha256"], pin)
+        self.assertEqual(prov["runtimeName"], "Microsoft.NETCore.App")
+        self.assertEqual(prov["runtimeVersion"], "10.0.14")
+        self.assertEqual(prov["vendor"], "Microsoft Corporation")
+        self.assertEqual(prov["verifiedFiles"], ["dotnet/shared/Microsoft.NETCore.App/10.0.14/coreclr.dll"])
+        self.assertGreaterEqual(prov["verifiedFindingCount"], 2)
+        self.assertEqual(len(prov["verifiedFindings"]), prov["verifiedFindingCount"])
+        for vf in prov["verifiedFindings"]:
+            self.assertEqual(vf["ruleId"], "LOCAL_WORKSPACE_PATH")
+            self.assertEqual(vf["runtimeName"], "Microsoft.NETCore.App")
+            self.assertEqual(vf["runtimeVersion"], "10.0.14")
+            self.assertEqual(vf["vendor"], "Microsoft Corporation")
+            self.assertEqual(vf["fileSha256"], coreclr_sha)
+
+        # Also works via audit_target("auto", ...)
+        auto_rep = auditor.audit_target(app, "auto", runtime_provenance=(manifest_path, pin))
+        self.assertEqual(auto_rep["status"], "PASSED")
+        self.assertEqual(auto_rep["findingCount"], 0)
+
+    def test_26_runtime_provenance_rejects_bad_pin_duplicate_json_and_symlink_manifest(self) -> None:
+        app, _coreclr_path, coreclr_sha = self._build_windows_managed_app("win_prov_bad_manifest")
+        manifest_path, pin = self._write_provenance_manifest(
+            "valid_manifest.json",
+            self._make_coreclr_manifest_doc(coreclr_sha),
+        )
+
+        # Wrong SHA-256 pin -> AuditInputError & CLI exit 2
+        wrong_pin = "0" * 64
+        with self.assertRaisesRegex(auditor.AuditInputError, "SHA-256 mismatch"):
+            auditor.audit_windows_pe(app, runtime_provenance=(manifest_path, wrong_pin))
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stderr(stderr_buf):
+            rc = auditor.main(
+                [
+                    "--target",
+                    "windows",
+                    "--input",
+                    str(app),
+                    "--runtime-provenance",
+                    str(manifest_path),
+                    wrong_pin,
+                    "--quiet",
+                ]
+            )
+        self.assertEqual(rc, 2)
+        self.assertIn("SHA-256 mismatch", stderr_buf.getvalue())
+
+        # Non-hex / uppercase pin -> AuditInputError
+        with self.assertRaisesRegex(auditor.AuditInputError, "64 lowercase hex"):
+            auditor.audit_windows_pe(app, runtime_provenance=(manifest_path, pin.upper()))
+
+        # Duplicate JSON keys in manifest -> AuditInputError & CLI exit 2
+        dup_raw = (
+            '{"schema":"nova.library.runtime_provenance.v1","schema":"nova.library.runtime_provenance.v1",'
+            '"target":"windows","runtimeName":"r","runtimeVersion":"1","vendor":"v","files":{}}'
+        ).encode("utf-8")
+        dup_path = self.root / "dup_manifest.json"
+        dup_path.write_bytes(dup_raw)
+        dup_pin = hashlib.sha256(dup_raw).hexdigest()
+        with self.assertRaisesRegex(auditor.AuditInputError, "duplicate JSON key"):
+            auditor.audit_windows_pe(app, runtime_provenance=(dup_path, dup_pin))
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stderr(stderr_buf):
+            rc_dup = auditor.main(
+                [
+                    "--target",
+                    "windows",
+                    "--input",
+                    str(app),
+                    "--runtime-provenance",
+                    str(dup_path),
+                    dup_pin,
+                    "--quiet",
+                ]
+            )
+        self.assertEqual(rc_dup, 2)
+
+        # Symlink / reparse point manifest -> AuditInputError & CLI exit 2
+        link_path = self.root / "manifest_symlink.json"
+        try:
+            os.symlink(manifest_path, link_path)
+        except OSError:
+            if os.name == "nt":
+                # Fallback on non-elevated Windows: NTFS junction is also a reparse point rejected by _reject_symlink
+                target_dir = self.root / "junction_target"
+                target_dir.mkdir()
+                junction_path = self.root / "manifest_junction"
+                mk = subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", str(junction_path), str(target_dir)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if mk.returncode == 0:
+                    try:
+                        with self.assertRaisesRegex(auditor.AuditInputError, "symlink|reparse"):
+                            auditor.audit_windows_pe(app, runtime_provenance=(junction_path, pin))
+                        with contextlib.redirect_stderr(io.StringIO()):
+                            self.assertEqual(
+                                auditor.main(
+                                    [
+                                        "--target",
+                                        "windows",
+                                        "--input",
+                                        str(app),
+                                        "--runtime-provenance",
+                                        str(junction_path),
+                                        pin,
+                                        "--quiet",
+                                    ]
+                                ),
+                                2,
+                            )
+                    finally:
+                        subprocess.run(
+                            ["cmd", "/c", "rmdir", str(junction_path)],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+        else:
+            with self.assertRaisesRegex(auditor.AuditInputError, "symlink|reparse"):
+                auditor.audit_windows_pe(app, runtime_provenance=(link_path, pin))
+            self.assertEqual(
+                auditor.main(
+                    [
+                        "--target",
+                        "windows",
+                        "--input",
+                        str(app),
+                        "--runtime-provenance",
+                        str(link_path),
+                        pin,
+                        "--quiet",
+                    ]
+                ),
+                2,
+            )
+
+    def test_27_runtime_provenance_fails_on_tampered_dll_digest_mismatch(self) -> None:
+        app, coreclr_path, coreclr_sha = self._build_windows_managed_app("win_prov_tampered")
+        manifest_path, pin = self._write_provenance_manifest(
+            "tampered_manifest.json",
+            self._make_coreclr_manifest_doc(coreclr_sha),
+        )
+
+        # Mutate 1 byte of coreclr.dll (flip last padding byte so PE stays parseable)
+        raw = bytearray(coreclr_path.read_bytes())
+        raw[-1] ^= 0x01
+        coreclr_path.write_bytes(bytes(raw))
+
+        report = auditor.audit_windows_pe(app, runtime_provenance=(manifest_path, pin))
+        self.assertEqual(report["status"], "FAILED")
+        rule_ids = {f["ruleId"] for f in report["findings"]}
+        self.assertIn("RUNTIME_PROVENANCE_DIGEST_MISMATCH", rule_ids)
+        self.assertIn("LOCAL_WORKSPACE_PATH", rule_ids)
+        self.assertEqual(report["summaryByCategory"].get("runtime_provenance"), 1)
+        self.assertEqual(report["runtimeProvenance"]["verifiedFiles"], [])
+        self.assertEqual(report["runtimeProvenance"]["verifiedFindingCount"], 0)
+
+    def test_28_runtime_provenance_rejects_forbidden_debug_and_first_party_paths(self) -> None:
+        app, _coreclr_path, coreclr_sha = self._build_windows_managed_app("win_prov_forbidden_paths")
+        forbidden_paths = [
+            "dotnet/shared/Microsoft.NETCore.App/10.0.14/createdump.exe",
+            "dotnet/shared/Microsoft.NETCore.App/10.0.14/mscordbi.dll",
+            "dotnet/shared/Microsoft.NETCore.App/10.0.14/mscordaccore.dll",
+            "dotnet/shared/Microsoft.NETCore.App/10.0.14/mscordaccore_amd64_amd64_10.0.14.dll",
+            "dotnet/shared/Microsoft.NETCore.App/10.0.14/Microsoft.DiaSymReader.Native.amd64.dll",
+            "dotnet/shared/Microsoft.NETCore.App/10.0.14/coreclr.pdb",
+            "dotnet/shared/Microsoft.NETCore.App/10.0.14/coreclr.map",
+            "dotnet/shared/Microsoft.NETCore.App/10.0.14/coreclr.ilk",
+            "dotnet/shared/Microsoft.NETCore.App/10.0.14/coreclr.exp",
+            "dotnet/shared/Microsoft.NETCore.App/10.0.14/sources.json",
+            "NovaGame.exe",
+            "game.dll",
+            "libnova_core.so",
+            "nova_runtime.dll",
+            "nova_runtime.lib",
+            "nova.wasm",
+            "nova.js",
+            "p/delivery.json",
+            "q/startup.pack",
+            "assets/p/delivery.json",
+            "assets/q/catalog.json",
+            "../outside/coreclr.dll",
+            "dotnet\\shared\\coreclr.dll",
+            "/dotnet/coreclr.dll",
+            "C:/dotnet/coreclr.dll",
+        ]
+        for idx, bad_rel in enumerate(forbidden_paths):
+            with self.subTest(bad_rel=bad_rel):
+                mpath, mpin = self._write_provenance_manifest(
+                    f"forbidden_path_{idx}.json",
+                    self._make_coreclr_manifest_doc(coreclr_sha, rel=bad_rel),
+                )
+                with self.assertRaises(auditor.AuditInputError):
+                    auditor.audit_windows_pe(app, runtime_provenance=(mpath, mpin))
+
+    def test_29_runtime_provenance_rejects_forbidden_rule_ids_and_prefixes(self) -> None:
+        app, _coreclr_path, coreclr_sha = self._build_windows_managed_app("win_prov_forbidden_rules")
+
+        for idx, bad_rules in enumerate(
+            [
+                ["DEV_INSPECT_SYMBOL"],
+                ["NOVA_TRACE_SYMBOL"],
+                ["LOCAL_WORKSPACE_PATH", "DEV_INSPECT_SYMBOL"],
+                ["PRIVATE_HEADER_LEAK"],
+                [],
+            ]
+        ):
+            with self.subTest(bad_rules=bad_rules):
+                mpath, mpin = self._write_provenance_manifest(
+                    f"bad_rules_{idx}.json",
+                    self._make_coreclr_manifest_doc(coreclr_sha, allowed_rule_ids=bad_rules),
+                )
+                with self.assertRaisesRegex(auditor.AuditInputError, "allowedRuleIds"):
+                    auditor.audit_windows_pe(app, runtime_provenance=(mpath, mpin))
+
+        for idx, bad_prefixes in enumerate(
+            [
+                [],
+                ["D:/"],
+                ["C:/"],
+                ["D:/a/b/"],
+                ["F:/NovaEngine/"],
+                ["F:/NovaEngine/build/"],
+                ["C:/Users/"],
+                ["C:/Users/admin/"],
+                ["/Users/dev/work/"],
+                ["/home/builder/"],
+                ["D:/custom/ci/runner/sub/"],
+            ]
+        ):
+            with self.subTest(bad_prefixes=bad_prefixes):
+                mpath, mpin = self._write_provenance_manifest(
+                    f"bad_prefixes_{idx}.json",
+                    self._make_coreclr_manifest_doc(coreclr_sha, allowed_prefixes=bad_prefixes),
+                )
+                with self.assertRaises(auditor.AuditInputError):
+                    auditor.audit_windows_pe(
+                        app,
+                        extra_paths=["D:/custom/ci/runner"],
+                        runtime_provenance=(mpath, mpin),
+                    )
+
+    def test_30_runtime_provenance_keeps_unpinned_local_path_and_dev_inspect_in_pinned_dll(self) -> None:
+        app, _coreclr_path, coreclr_sha = self._build_windows_managed_app(
+            "win_prov_mixed_leak",
+            coreclr_extra_rdata=(
+                b"D:\\a\\_work\\1\\s\\src\\runtime\\src\\coreclr\\vm\\eeconfig.cpp\x00"
+                b"F:/NovaEngine/secret.cpp\x00"
+                b"novaInspect\x00"
+            ),
+        )
+        manifest_path, pin = self._write_provenance_manifest(
+            "mixed_leak_manifest.json",
+            self._make_coreclr_manifest_doc(coreclr_sha),
+        )
+
+        report = auditor.audit_windows_pe(app, runtime_provenance=(manifest_path, pin))
+        self.assertEqual(report["status"], "FAILED")
+        # Upstream runtime paths were verified...
+        self.assertGreaterEqual(report["runtimeProvenance"]["verifiedFindingCount"], 2)
+        # ...while F:/NovaEngine/secret.cpp and novaInspect STAYED in findings!
+        remaining_rules = {f["ruleId"] for f in report["findings"]}
+        remaining_matches = {f["match"] for f in report["findings"]}
+        self.assertIn("LOCAL_WORKSPACE_PATH", remaining_rules)
+        self.assertIn("DEV_INSPECT_SYMBOL", remaining_rules)
+        self.assertIn("F:/NovaEngine/secret.cpp", remaining_matches)
+        self.assertIn("novaInspect", remaining_matches)
+
+    def test_31_runtime_provenance_rejects_target_mismatch_and_invalid_optional_authenticode(self) -> None:
+        app, _coreclr_path, coreclr_sha = self._build_windows_managed_app("win_prov_target_mismatch")
+
+        # Manifest target == "web" used with --target windows -> AuditInputError (exit 2)
+        web_manifest, web_pin = self._write_provenance_manifest(
+            "web_target_manifest.json",
+            self._make_coreclr_manifest_doc(coreclr_sha, target="web", authenticode_subject=None),
+        )
+        with self.assertRaisesRegex(auditor.AuditInputError, "target mismatch"):
+            auditor.audit_windows_pe(app, runtime_provenance=(web_manifest, web_pin))
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(
+                auditor.main(
+                    [
+                        "--target",
+                        "windows",
+                        "--input",
+                        str(app),
+                        "--runtime-provenance",
+                        str(web_manifest),
+                        web_pin,
+                        "--quiet",
+                    ]
+                ),
+                2,
+            )
+
+        # Empty authenticodeSubject when key is present -> rejected
+        empty_auth_manifest, empty_auth_pin = self._write_provenance_manifest(
+            "empty_auth_manifest.json",
+            self._make_coreclr_manifest_doc(coreclr_sha, authenticode_subject="   "),
+        )
+        with self.assertRaisesRegex(auditor.AuditInputError, "authenticodeSubject"):
+            auditor.audit_windows_pe(app, runtime_provenance=(empty_auth_manifest, empty_auth_pin))
+
+        # Omitting authenticodeSubject on non-Windows target (e.g. Web) is valid and passes
+        web = self._clean_web_dir("web_prov_ok")
+        fw = web / "_framework"
+        fw.mkdir()
+        wasm_bytes = build_wasm(
+            exports=["mono_wasm_invoke"],
+            data_payload=b"\x00D:/a/_work/1/s/src/runtime/src/mono/wasm/runtime.c\x00",
+        )
+        (fw / "dotnet.native.wasm").write_bytes(wasm_bytes)
+        wasm_sha = hashlib.sha256(wasm_bytes).hexdigest()
+        # Without provenance -> FAILED
+        self.assertEqual(auditor.audit_web_dir(web)["status"], "FAILED")
+        # With pinned web manifest (no authenticodeSubject) -> PASSED
+        web_ok_manifest, web_ok_pin = self._write_provenance_manifest(
+            "web_ok_manifest.json",
+            self._make_coreclr_manifest_doc(
+                wasm_sha,
+                rel="_framework/dotnet.native.wasm",
+                target="web",
+                authenticode_subject=None,
+            ),
+        )
+        web_rep = auditor.audit_web_dir(web, runtime_provenance=(web_ok_manifest, web_ok_pin))
+        self.assertEqual(web_rep["status"], "PASSED")
+        self.assertEqual(web_rep["findingCount"], 0)
+        self.assertEqual(web_rep["runtimeProvenance"]["verifiedFindingCount"], 1)
 
 
 if __name__ == "__main__":

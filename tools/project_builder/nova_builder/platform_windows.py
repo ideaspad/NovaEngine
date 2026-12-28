@@ -23,6 +23,53 @@ internal static unsafe class NovaEntryContract
 }
 """
 _MANAGED_FILES = ("Game.dll", "Game.runtimeconfig.json", "Game.deps.json")
+_SHIPPING_EXCLUDED_EXACT = frozenset({
+    "createdump.exe",
+    "mscordbi.dll",
+    "mscordaccore.dll",
+    "clretwrc.dll",
+    "clrgcexp.dll",
+    "msquic.dll",
+    "system.io.compression.native.dll",
+})
+_SHIPPING_EXCLUDED_PREFIXES = (
+    "mscordaccore_",
+    "microsoft.diasymreader.native",
+)
+
+
+def is_shipping_excluded_runtime_file(name: str) -> bool:
+    """Return True if a Microsoft.NETCore.App file is excluded from shipping builds."""
+    leaf = Path(name).name.casefold()
+    if leaf in _SHIPPING_EXCLUDED_EXACT:
+        return True
+    return any(leaf.startswith(prefix) and leaf.endswith(".dll")
+               for prefix in _SHIPPING_EXCLUDED_PREFIXES)
+
+
+def expected_framework_files(source_files: dict[str, str], development: bool) -> dict[str, str]:
+    """Return the expected framework file digest map for development or shipping."""
+    if development:
+        return dict(source_files)
+    return {
+        rel: digest
+        for rel, digest in source_files.items()
+        if not is_shipping_excluded_runtime_file(rel)
+    }
+
+
+def _shipping_ignore(_directory: str, names: list[str]) -> set[str]:
+    return {name for name in names if is_shipping_excluded_runtime_file(name)}
+
+
+def _verify_shipping_runtime_clean(runtime_dir: Path) -> None:
+    forbidden = sorted(
+        path.relative_to(runtime_dir).as_posix()
+        for path in runtime_dir.rglob("*")
+        if path.is_file() and is_shipping_excluded_runtime_file(path.name)
+    )
+    _require(not forbidden,
+             f"shipping dotnet runtime contains excluded debug/diagnostic binaries: {forbidden}")
 
 
 def _require(ok, message):
@@ -127,7 +174,7 @@ def _game_identity(output, fxr):
     return "\n".join(lines) + "\n"
 
 
-def _managed(source, sdk, work, native, output, options, env, invoke):
+def _managed(source, sdk, work, native, output, options, env, invoke, development):
     dotnet = Path(options["dotnet"]).resolve(strict=True)
     _require(dotnet.is_file() and dotnet.name.lower() == "dotnet.exe", "expect the x64 dotnet.exe path")
     root = dotnet.parent
@@ -159,10 +206,13 @@ def _managed(source, sdk, work, native, output, options, env, invoke):
              and settings.get("framework") == {"name": "Microsoft.NETCore.App", "version": version},
              "the game must require the packaged .NET runtime version")
     runtime = output / "dotnet"
-    shutil.copytree(root / framework, runtime / framework)
+    shutil.copytree(root / framework, runtime / framework,
+                    ignore=None if development else _shipping_ignore)
     (runtime / fxr).parent.mkdir(parents=True)
     for path in (fxr, "LICENSE.txt", "ThirdPartyNotices.txt"):
         shutil.copyfile(root / path, runtime / path)
+    if not development:
+        _verify_shipping_runtime_clean(runtime)
     for name in _MANAGED_FILES:
         shutil.copyfile(assemblies / name, output / name)
     (native / "game_identity.hpp").write_text(_game_identity(output, fxr), "utf-8")
@@ -188,7 +238,8 @@ def build(*, source: Path, sdk: Path, work: Path, output: Path, managed: bool,
            f"-DNOVA_LIBRARY_BUILD_ID={build_id}", f"-DNOVA_LIBRARY_MANAGED={int(managed)}",
            f"-DNOVA_LIBRARY_DEVELOPMENT={int(development)}", *flags)
     language_id = _verify_packages(sdk, native, archives)
-    runtime = _managed(source, sdk, work, native, output, options, env, invoke) if managed else None
+    runtime = (_managed(source, sdk, work, native, output, options, env, invoke, development)
+               if managed else None)
     invoke("compile", "cmake", "--build", native, "--verbose", "--parallel", jobs)
     program = native / "NovaGame.exe"
     link_map = native / "NovaGame.map"

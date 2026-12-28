@@ -152,6 +152,11 @@ OUTSIDE_BATCH_CLASSIFICATION = {
         "device_or_external_blocked",
         "LBSHIP-05 mobile browser verifier needs frozen LBSHIP-03 matrix and physical Android Chrome + iOS Safari runs",
     ),
+    "tests/library/platform/windows/runtime_provenance/verify.py": (
+        "device_or_external_blocked",
+        "LBSHIP-01 Windows CoreCLR runtime provenance verifier needs an out-of-repo shipping app directory, "
+        "pinned manifest digest, and matching official .NET 10 runtime installation root",
+    ),
     "tests/library/resources/graphics/verify.py": (
         "device_or_external_blocked",
         "TASK-010-10 checks captured Windows and Web graphics runs against their original builds",

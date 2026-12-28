@@ -227,6 +227,105 @@ class PackageTest(unittest.TestCase):
                 platform.build(out=self.root / "untrusted", **options)
             self.assertEqual(compiler.call_count, 2)
 
+    def test_windows_managed_shipping_verifies_filtered_framework_against_full_toolchain_hash(self):
+        sdk, kit, project = (self.root / k for k in ("win-sdk", "win-kit", "win-game"))
+        metadata = sdk / "language/share/NovaLanguage/manifest.json"
+        metadata.parent.mkdir(parents=True)
+        write(metadata, dict(platform="windows", callConvention="cdecl", abiVersion=1, buildId="a" * 64))
+        (sdk / "sample.lib").write_bytes(b"library")
+        pin = write(self.root / "sdk.json", platform._files(sdk))
+        packed = platform.export(sdk=sdk, sdk_pin=pin, target="windows", out=kit)
+        project.mkdir()
+        for name in ("project.cpp", "project.h", "native.cpp", "Game.cs"):
+            (project / name).write_text("input", encoding="utf-8")
+
+        ship_p, ship_q = self.root / "sp", self.root / "sq"
+        sp_pin, sq_pin = cook(ship_p, b"A", "shipping"), cook(ship_q, b"B", "shipping")
+
+        dotnet_root = self.root / "dotnet-root"
+        dotnet_exe = dotnet_root / "dotnet.exe"
+        dotnet_root.mkdir()
+        dotnet_exe.write_bytes(b"dotnet")
+        fxr = dotnet_root / "host/fxr/10.0.14/hostfxr.dll"
+        fxr.parent.mkdir(parents=True)
+        fxr.write_bytes(b"hostfxr")
+        fw_src = dotnet_root / "shared/Microsoft.NETCore.App/10.0.14"
+        fw_src.mkdir(parents=True)
+        for name in ("hostpolicy.dll", "coreclr.dll", "clrjit.dll", "System.Private.CoreLib.dll",
+                     "createdump.exe", "mscordbi.dll"):
+            (fw_src / name).write_bytes(name.encode("ascii"))
+        (dotnet_root / "LICENSE.txt").write_bytes(b"license")
+        (dotnet_root / "ThirdPartyNotices.txt").write_bytes(b"notices")
+
+        full_fw_hash = hashlib.sha256(platform._canonical(platform._files(fw_src))).hexdigest()
+        fake_tools = {
+            "dotnetSdk": "10.0.403",
+            "runtime": "10.0.14",
+            "hostfxr": platform._sha(fxr),
+            "framework": full_fw_hash,
+        }
+
+        def make_compiler(*, leak_debug: bool):
+            def _compile(**args):
+                (args["work"] / "test.map").write_bytes(b"map")
+                out = args["output"]
+                for name in ("Game.dll", "Game.deps.json", "Game.runtimeconfig.json"):
+                    (out / name).write_bytes(name.encode("ascii"))
+                payload = (" ".join([args["build_id"], "a" * 64, sp_pin, sq_pin])).encode("ascii")
+                for name in ("Game.dll", "Game.deps.json", "Game.runtimeconfig.json"):
+                    payload += hashlib.sha256((out / name).read_bytes()).digest()
+                (out / "NovaGame.exe").write_bytes(payload)
+                dst_fxr = out / "dotnet/host/fxr/10.0.14/hostfxr.dll"
+                dst_fxr.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(fxr, dst_fxr)
+                dst_fw = out / "dotnet/shared/Microsoft.NETCore.App/10.0.14"
+                from nova_builder import platform_windows as win_backend
+                shutil.copytree(
+                    fw_src,
+                    dst_fw,
+                    ignore=None if (args["development"] or leak_debug) else win_backend._shipping_ignore,
+                )
+                return dict(
+                    entry="NovaGame.exe",
+                    backend="d3d12",
+                    map="test.map",
+                    runtime={
+                        "version": "10.0.14",
+                        "sdk": "10.0.403",
+                        "mode": "app-local-jit",
+                        "trimmed": False,
+                        "hostfxr": "dotnet/host/fxr/10.0.14/hostfxr.dll",
+                    },
+                    languageBuildId="a" * 64,
+                    archives={"sample.lib": digest(b"library")},
+                )
+            return _compile
+
+        base_opts = dict(
+            kit_pin=packed["kit"],
+            project=project,
+            language="managed",
+            profile="shipping",
+            jobs=1,
+            base=ship_p,
+            base_pin=sp_pin,
+            alternate=ship_q,
+            alternate_pin=sq_pin,
+            dotnet=dotnet_exe,
+        )
+        with patch.object(platform, "_HERE", kit), patch.object(platform, "_tools", return_value=fake_tools):
+            with patch("nova_builder.platform_windows.build", side_effect=make_compiler(leak_debug=False)):
+                ok_dir = self.root / "ship-ok"
+                result = platform.build(out=ok_dir, **base_opts)
+                self.assertEqual(result, platform.verify(package=ok_dir, pin=result["receipt"]))
+                receipt = json.loads((ok_dir / "receipt.json").read_bytes())
+                self.assertEqual(receipt["inputs"]["tools"]["framework"], full_fw_hash)
+                self.assertNotIn("dotnet/shared/Microsoft.NETCore.App/10.0.14/createdump.exe", receipt["files"])
+                self.assertNotIn("dotnet/shared/Microsoft.NETCore.App/10.0.14/mscordbi.dll", receipt["files"])
+            with patch("nova_builder.platform_windows.build", side_effect=make_compiler(leak_debug=True)):
+                with self.assertRaisesRegex(ValueError, "packaged CoreCLR differs"):
+                    platform.build(out=self.root / "ship-leak", **base_opts)
+
 
 if __name__ == "__main__":
     unittest.main()

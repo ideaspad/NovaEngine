@@ -28,6 +28,8 @@ def _make_clean_payloads(
     open_packages: list[dict[str, Any]] | None = None,
     all_legacy_ready: bool = False,
     legacy_blockers: list[str] | None = None,
+    retirement_ready: bool | None = None,
+    bundle_ready: bool | None = None,
 ) -> dict[str, dict[str, Any]]:
     if open_units is None:
         open_units = [
@@ -103,6 +105,10 @@ def _make_clean_payloads(
         ]
     if legacy_blockers is None:
         legacy_blockers = ["LBAUDIT-01:Planned", "LBPORT-02:Blocked", "LBSHIP-05:Planned"]
+    if retirement_ready is None:
+        retirement_ready = all_legacy_ready and not legacy_blockers
+    if bundle_ready is None:
+        bundle_ready = all_legacy_ready and not legacy_blockers
 
     return {
         "lib_stl": {
@@ -216,6 +222,68 @@ def _make_clean_payloads(
             },
             "findings": [],
         },
+        "third_party_boundaries": {
+            "report_sha256": "01234567" * 8,
+            "summary": {
+                "ok": True,
+                "lib_cmake_files_scanned": 24,
+                "cmake_scope_directives_checked": 68,
+                "public_headers_scanned": 23,
+                "bridge_files_scanned": 17,
+                "third_party_packages_scanned": 0,
+                "notices_links_checked": 42,
+                "license_digests_checked": 6,
+                "finding_count": 0,
+            },
+            "findings": [],
+        },
+        "include_hygiene": {
+            "passed": True,
+            "msvc_check": {
+                "mode": "msvc",
+                "total_units": 23,
+                "passed_units": 23,
+            },
+            "summary": {
+                "total_headers": 22,
+                "compiled_units": 23,
+                "compiled_passed": 23,
+                "total_findings": 0,
+            },
+            "findings": [],
+        },
+        "legacy_retirement_plan": {
+            "auditPassed": True,
+            "retirementReady": retirement_ready,
+            "verdict": "READY_FOR_RETIREMENT" if retirement_ready else "BLOCKED_PRE_RETIREMENT",
+            "planSha256": "89abcdef" * 8,
+            "summary": {
+                "externalCallerCount": 160,
+                "consumerMigrationCallerCount": 0 if retirement_ready else 60,
+                "subpathRelocationCallerCount": 0 if retirement_ready else 8,
+                "affectedAcceptanceBaselineDone": 13 if retirement_ready else 11,
+                "affectedAcceptanceCaseTotal": 13,
+                "hardwareBlockerCount": 0 if retirement_ready else 4,
+                "libLeakCount": 0,
+                "integrityFindingCount": 0,
+            },
+            "integrityFindings": [],
+        },
+        "release_bundle_manifest": {
+            "mode": "repo_readiness",
+            "verdict": "PASSED" if bundle_ready else "BLOCKED",
+            "lbaudit01Ready": bundle_ready,
+            "preAuditScriptsPresent": 4,
+            "preAuditScriptsTotal": 4,
+            "requiredPlatforms": ["windows", "web", "android", "ios"],
+            "passedPlatforms": ["windows", "web", "android", "ios"] if bundle_ready else [],
+            "blockedPlatforms": [] if bundle_ready else ["windows", "web", "android", "ios"],
+            "failedPlatforms": [],
+            "findingCount": 0,
+            "blockerCount": 0 if bundle_ready else 8,
+            "findings": [],
+            "blockers": [] if bundle_ready else [{"code": "RELEASE_BUNDLE_NOT_PINNED", "platform": "windows", "reason": "pending"}],
+        },
     }
 
 
@@ -273,6 +341,10 @@ class SyntheticReadinessTests(unittest.TestCase):
             ("fault_coverage", {"ok": False, "checked_files": [], "checks_passed": 7, "checks_total": 8, "summary": {}, "findings": [{"code": "gap"}]}, 1),
             ("deterministic_builds", {"status": "FAILED", "checkedFileCount": 26, "platforms": [], "findingCount": 1, "findings": [{"code": "path"}]}, 1),
             ("doc_code_sync", {"summary": {"ok": False, "finding_count": 2}, "findings": [{"code": "broken_link"}]}, 1),
+            ("third_party_boundaries", {"summary": {"ok": False, "finding_count": 1}, "findings": [{"code": "forbidden_fetch_content"}]}, 2),
+            ("include_hygiene", {"passed": False, "msvc_check": {"mode": "msvc", "total_units": 23, "passed_units": 22}, "summary": {"total_headers": 22, "compiled_units": 23, "compiled_passed": 22, "total_findings": 1}, "findings": [{"rule": "msvc_standalone_compile_failed"}]}, 1),
+            ("legacy_retirement_plan", {"auditPassed": False, "retirementReady": False, "verdict": "AUDIT_FAILED", "summary": {"libLeakCount": 1, "integrityFindingCount": 1}, "integrityFindings": [{"rule": "lib_surface_legacy_leak"}]}, 1),
+            ("release_bundle_manifest", {"mode": "repo_readiness", "verdict": "FAILED", "lbaudit01Ready": False, "preAuditScriptsPresent": 3, "preAuditScriptsTotal": 4, "requiredPlatforms": ["windows", "web", "android", "ios"], "passedPlatforms": [], "blockedPlatforms": [], "failedPlatforms": ["ios"], "findingCount": 1, "blockerCount": 0, "findings": [{"ruleId": "MISSING_PREAUDIT_SCRIPT"}]}, 1),
         ]
         self.assertEqual(len(failure_cases), len(readiness.AUDITOR_SPECS))
         for check_id, bad_payload, rc in failure_cases:
@@ -321,16 +393,53 @@ class SyntheticReadinessTests(unittest.TestCase):
             ("json_list", readiness.SubprocessOutcome(returncode=0, stdout="[]", stderr="")),
             ("timeout", readiness.SubprocessOutcome(returncode=124, stdout="", stderr="", error="auditor timed out after 1s")),
         ]
-        for label, bad_outcome in bad_outcomes:
-            with self.subTest(label=label):
+        for target_id in (
+            "lib_stl",
+            "third_party_boundaries",
+            "include_hygiene",
+            "legacy_retirement_plan",
+            "release_bundle_manifest",
+        ):
+            for label, bad_outcome in bad_outcomes:
+                with self.subTest(target_id=target_id, label=label):
+                    payloads = _make_clean_payloads()
+                    runner = _dict_runner(payloads, overrides={target_id: bad_outcome})
+                    report = readiness.run_readiness_dashboard(REPO_ROOT, runner=runner)
+                    self.assertEqual(report.engineering_gate, "FAIL")
+                    self.assertEqual(report.product_release_gate, "BLOCKED")
+                    chk = next(c for c in report.checks if c.id == target_id)
+                    self.assertFalse(chk.ok)
+                    self.assertIsNotNone(chk.error)
+
+    def test_new_auditors_fail_closed_on_missing_or_inconsistent_keys(self) -> None:
+        inconsistent_cases: list[tuple[str, dict[str, Any]]] = [
+            # third_party_boundaries missing summary.ok / findings mismatch
+            ("third_party_boundaries", {"summary": {"finding_count": 0}, "findings": []}),
+            # include_hygiene skipped MSVC or missing compiled units
+            ("include_hygiene", {"passed": True, "msvc_check": {"mode": "skipped"}, "summary": {"total_headers": 22, "compiled_units": 0, "compiled_passed": 0, "total_findings": 0}, "findings": []}),
+            # legacy_retirement_plan verdict contradicts retirementReady
+            ("legacy_retirement_plan", {"auditPassed": True, "retirementReady": True, "verdict": "BLOCKED_PRE_RETIREMENT", "summary": {"libLeakCount": 0, "integrityFindingCount": 0}, "integrityFindings": []}),
+            # release_bundle_manifest verdict contradicts lbaudit01Ready
+            ("release_bundle_manifest", {"mode": "repo_readiness", "verdict": "BLOCKED", "lbaudit01Ready": True, "preAuditScriptsPresent": 4, "preAuditScriptsTotal": 4, "requiredPlatforms": ["windows"], "failedPlatforms": [], "findingCount": 0, "blockerCount": 1, "findings": []}),
+        ]
+        for check_id, bad_payload in inconsistent_cases:
+            with self.subTest(check_id=check_id):
                 payloads = _make_clean_payloads()
-                runner = _dict_runner(payloads, overrides={"lib_stl": bad_outcome})
+                runner = _dict_runner(
+                    payloads,
+                    overrides={
+                        check_id: readiness.SubprocessOutcome(
+                            returncode=0,
+                            stdout=json.dumps(bad_payload),
+                            stderr="",
+                        )
+                    },
+                )
                 report = readiness.run_readiness_dashboard(REPO_ROOT, runner=runner)
                 self.assertEqual(report.engineering_gate, "FAIL")
                 self.assertEqual(report.product_release_gate, "BLOCKED")
-                stl = next(c for c in report.checks if c.id == "lib_stl")
-                self.assertFalse(stl.ok)
-                self.assertIsNotNone(stl.error)
+                by_id = {c.id: c for c in report.checks}
+                self.assertFalse(by_id[check_id].ok)
 
     def test_missing_auditor_scripts_fail_closed_without_writing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -338,7 +447,7 @@ class SyntheticReadinessTests(unittest.TestCase):
             report = readiness.run_readiness_dashboard(empty_root)
             self.assertEqual(report.engineering_gate, "FAIL")
             self.assertEqual(report.product_release_gate, "BLOCKED")
-            self.assertEqual(len(report.checks), 10)
+            self.assertEqual(len(report.checks), 14)
             for check in report.checks:
                 self.assertFalse(check.ok)
                 self.assertEqual(check.returncode, 127)
@@ -413,12 +522,42 @@ class SyntheticReadinessTests(unittest.TestCase):
         self.assertEqual(r2.engineering_gate, "PASS")
         self.assertEqual(r2.product_release_gate, "BLOCKED")
 
-        # 3. Only when every single gate & blocker clears does it advance.
+        # 3. Legacy retirement plan not ready alone keeps product_release_gate BLOCKED.
+        p_ret = _make_clean_payloads(
+            open_units=[],
+            open_packages=[],
+            all_legacy_ready=True,
+            legacy_blockers=[],
+            retirement_ready=False,
+            bundle_ready=True,
+        )
+        r_ret = readiness.run_readiness_dashboard(REPO_ROOT, runner=_dict_runner(p_ret))
+        self.assertEqual(r_ret.engineering_gate, "PASS")
+        self.assertEqual(r_ret.product_release_gate, "BLOCKED")
+        self.assertTrue(any("Legacy retirement plan not ready" in s for s in r_ret.release_blocker_reasons))
+
+        # 4. Multi-platform release bundle gate BLOCKED alone keeps product_release_gate BLOCKED.
+        p_bun = _make_clean_payloads(
+            open_units=[],
+            open_packages=[],
+            all_legacy_ready=True,
+            legacy_blockers=[],
+            retirement_ready=True,
+            bundle_ready=False,
+        )
+        r_bun = readiness.run_readiness_dashboard(REPO_ROOT, runner=_dict_runner(p_bun))
+        self.assertEqual(r_bun.engineering_gate, "PASS")
+        self.assertEqual(r_bun.product_release_gate, "BLOCKED")
+        self.assertTrue(any("Multi-platform release bundle gate not ready" in s for s in r_bun.release_blocker_reasons))
+
+        # 5. Only when every single gate & blocker clears does it advance.
         p3 = _make_clean_payloads(
             open_units=[],
             open_packages=[],
             all_legacy_ready=True,
             legacy_blockers=[],
+            retirement_ready=True,
+            bundle_ready=True,
         )
         r3 = readiness.run_readiness_dashboard(REPO_ROOT, runner=_dict_runner(p3))
         self.assertEqual(r3.engineering_gate, "PASS")
@@ -474,8 +613,8 @@ class LiveRepoReadinessTests(unittest.TestCase):
         self.assertEqual(payload["schema"], readiness.SCHEMA_VERSION)
         self.assertEqual(payload["engineering_gate"], "PASS")
         self.assertEqual(payload["product_release_gate"], "BLOCKED")
-        self.assertEqual(payload["checks_passed"], 10)
-        self.assertEqual(payload["checks_total"], 10)
+        self.assertEqual(payload["checks_passed"], 14)
+        self.assertEqual(payload["checks_total"], 14)
         self.assertEqual(
             [c["id"] for c in payload["checks"]],
             [
@@ -489,6 +628,10 @@ class LiveRepoReadinessTests(unittest.TestCase):
                 "fault_coverage",
                 "deterministic_builds",
                 "doc_code_sync",
+                "third_party_boundaries",
+                "include_hygiene",
+                "legacy_retirement_plan",
+                "release_bundle_manifest",
             ],
         )
         self.assertTrue(all(c["ok"] for c in payload["checks"]))
@@ -526,13 +669,17 @@ class LiveRepoReadinessTests(unittest.TestCase):
         )
         self.assertEqual(proc_txt.returncode, 0, proc_txt.stderr)
         for token in (
-            "Engineering Gate: PASS (10/10 checks passed)",
+            "Engineering Gate: PASS (14/14 checks passed)",
             "Product Release Gate: BLOCKED",
             "cmake_exports",
             "symbol_visibility",
             "fault_coverage",
             "deterministic_builds",
             "doc_code_sync",
+            "third_party_boundaries",
+            "include_hygiene",
+            "legacy_retirement_plan",
+            "release_bundle_manifest",
             "TASK-010-14",
             "LBAUDIT-01",
             "LBAUDIT-02",

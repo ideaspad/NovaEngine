@@ -44,6 +44,8 @@ from typing import Iterable
 import zipfile
 
 SCHEMA = "nova.library.shipping_isolation.v1"
+RUNTIME_PROVENANCE_SCHEMA = "nova.library.runtime_provenance.v1"
+_VALID_TARGETS = ("windows", "web", "android", "ios")
 
 # Hard caps to protect offline auditing against malformed/hostile archives.
 MAX_GZIP_BYTES = 128 * 1024 * 1024
@@ -72,6 +74,25 @@ class Finding:
 
     def to_dict(self) -> dict[str, str]:
         return asdict(self)
+
+
+@dataclass(frozen=True)
+class RuntimeProvenanceFile:
+    sha256: str
+    allowed_rule_ids: tuple[str, ...]
+    allowed_prefixes: tuple[str, ...]
+    authenticode_subject: str | None = None
+
+
+@dataclass(frozen=True)
+class RuntimeProvenanceManifest:
+    schema: str
+    manifest_sha256: str
+    target: str
+    runtime_name: str
+    runtime_version: str
+    vendor: str
+    files: dict[str, RuntimeProvenanceFile]
 
 
 # ---------------------------------------------------------------------------
@@ -189,6 +210,14 @@ _FORBIDDEN_DEV_FILENAMES = {"sources.json"}
 _FORBIDDEN_DEV_SUFFIXES = (".js.map", ".wasm.map", ".debug.wasm", ".pdb", ".ilk", ".exp")
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+_FORBIDDEN_PROVENANCE_DEBUG_NAMES = frozenset({"createdump.exe", "mscordbi.dll", "sources.json"})
+_FORBIDDEN_PROVENANCE_DEBUG_SUFFIXES = (".pdb", ".map", ".dsym", ".ilk", ".exp")
+_FORBIDDEN_PROVENANCE_FIRST_PARTY_NAMES = frozenset({"novagame.exe", "game.dll", "nova.wasm", "nova.js"})
+_FORBIDDEN_PROVENANCE_FIRST_PARTY_PREFIXES = ("p/", "q/", "assets/p/", "assets/q/")
+_FORBIDDEN_PROVENANCE_LOCAL_PREFIXES = ("f:/novaengine/", "c:/users/", "/users/", "/home/")
+_DRIVE_ROOT_RE = re.compile(r"^[A-Za-z]:/*$")
+_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 
 
 # ---------------------------------------------------------------------------
@@ -983,6 +1012,283 @@ def _parse_macho(data: bytes, location: str) -> dict[str, object]:
 
 
 # ---------------------------------------------------------------------------
+# Third-party runtime provenance verification (opt-in, cryptographically pinned)
+# ---------------------------------------------------------------------------
+
+
+def _validate_provenance_rel_path(rel: object) -> str:
+    if not isinstance(rel, str) or not rel:
+        raise AuditInputError("runtime provenance file path must be a non-empty string")
+    if "\x00" in rel or "\\" in rel or rel.startswith("/") or rel.endswith("/") or "//" in rel:
+        raise AuditInputError(f"unsafe runtime provenance file path: {rel!r}")
+    if _DRIVE_PREFIX_RE.match(rel):
+        raise AuditInputError(f"runtime provenance file path must not contain a drive letter: {rel!r}")
+    parts = PurePosixPath(rel).parts
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        raise AuditInputError(f"runtime provenance file path contains unsafe segment: {rel!r}")
+
+    rel_lower = rel.lower()
+    base_lower = PurePosixPath(rel).name.lower()
+
+    if (
+        base_lower in _FORBIDDEN_PROVENANCE_DEBUG_NAMES
+        or base_lower.startswith("mscordaccore")
+        or "diasymreader" in base_lower
+        or base_lower.endswith(_FORBIDDEN_PROVENANCE_DEBUG_SUFFIXES)
+        or any(part.lower().endswith(".dsym") for part in parts)
+    ):
+        raise AuditInputError(
+            f"runtime provenance manifest must not exempt debug/diagnostic artifact: {rel!r}"
+        )
+
+    is_ios_delivery_slot = (
+        len(parts) >= 4
+        and parts[0].lower() == "payload"
+        and parts[1].lower().endswith(".app")
+        and parts[2].lower() in ("p", "q")
+    )
+    if (
+        base_lower in _FORBIDDEN_PROVENANCE_FIRST_PARTY_NAMES
+        or base_lower.startswith("libnova_")
+        or (base_lower.startswith("nova_") and base_lower.endswith((".dll", ".lib")))
+        or rel_lower.startswith(_FORBIDDEN_PROVENANCE_FIRST_PARTY_PREFIXES)
+        or is_ios_delivery_slot
+    ):
+        raise AuditInputError(
+            f"runtime provenance manifest must not exempt first-party Nova/game artifact: {rel!r}"
+        )
+
+    return rel
+
+
+def _validate_provenance_prefix(rel: str, raw_prefix: object, extra_prefixes: tuple[str, ...]) -> str:
+    if not isinstance(raw_prefix, str):
+        raise AuditInputError(f"runtime provenance {rel!r}: allowedPrefixes entries must be strings")
+    norm = _normalize_slashes(raw_prefix.strip())
+    if len(norm) < 8 or _DRIVE_ROOT_RE.fullmatch(norm) or not norm.strip("/"):
+        raise AuditInputError(
+            f"runtime provenance {rel!r}: allowedPrefix must be at least 8 chars and not a root: {raw_prefix!r}"
+        )
+    if ".." in PurePosixPath(norm).parts:
+        raise AuditInputError(
+            f"runtime provenance {rel!r}: allowedPrefix must not contain '..': {raw_prefix!r}"
+        )
+
+    norm_lower = norm.casefold()
+    norm_dir = norm_lower.rstrip("/") + "/"
+    for forbidden in _FORBIDDEN_PROVENANCE_LOCAL_PREFIXES:
+        if (
+            norm_dir.startswith(forbidden)
+            or forbidden.startswith(norm_lower)
+            or (_DRIVE_PREFIX_RE.match(forbidden) and forbidden in norm_dir)
+        ):
+            raise AuditInputError(
+                f"runtime provenance {rel!r}: allowedPrefix {raw_prefix!r} overlaps forbidden local path {forbidden!r}"
+            )
+    for extra in extra_prefixes:
+        extra_dir = extra.rstrip("/") + "/"
+        if norm_dir.startswith(extra_dir) or extra_dir.startswith(norm_lower):
+            raise AuditInputError(
+                f"runtime provenance {rel!r}: allowedPrefix {raw_prefix!r} overlaps --extra-path {extra!r}"
+            )
+    return norm
+
+
+def _load_runtime_provenance(
+    spec: tuple[str | Path, str],
+    *,
+    expected_target: str,
+    extra_prefixes: tuple[str, ...],
+) -> RuntimeProvenanceManifest:
+    if isinstance(spec, (str, bytes, Path)) or len(spec) != 2:
+        raise AuditInputError("runtime_provenance must be a (manifest_path, sha256) pair")
+    manifest_raw, pin = spec
+    if not isinstance(pin, str) or not _HEX64_RE.match(pin):
+        raise AuditInputError(
+            f"runtime provenance SHA-256 pin must be 64 lowercase hex characters, got {pin!r}"
+        )
+
+    manifest_path = Path(manifest_raw)
+    if not manifest_path.exists():
+        raise AuditInputError(f"missing runtime provenance manifest: {manifest_path}")
+    _reject_symlink(manifest_path)
+    if not manifest_path.is_file():
+        raise AuditInputError(f"expected regular file for runtime provenance manifest: {manifest_path}")
+
+    raw = manifest_path.read_bytes()
+    actual_pin = _sha256_bytes(raw)
+    if actual_pin != pin:
+        raise AuditInputError(
+            f"runtime provenance manifest SHA-256 mismatch for {manifest_path}: expected {pin}, got {actual_pin}"
+        )
+
+    doc = _load_json_strict(raw, str(manifest_path))
+    if not isinstance(doc, dict):
+        raise AuditInputError(f"runtime provenance manifest must be a JSON object: {manifest_path}")
+
+    schema = doc.get("schema")
+    if schema != RUNTIME_PROVENANCE_SCHEMA:
+        raise AuditInputError(
+            f"unsupported runtime provenance schema {schema!r} (expected {RUNTIME_PROVENANCE_SCHEMA!r})"
+        )
+
+    doc_target = doc.get("target")
+    if not isinstance(doc_target, str) or doc_target not in _VALID_TARGETS:
+        raise AuditInputError(f"invalid runtime provenance target {doc_target!r}")
+    if doc_target != expected_target:
+        raise AuditInputError(
+            f"runtime provenance target mismatch: manifest declares {doc_target!r}, audited target is {expected_target!r}"
+        )
+
+    runtime_name = doc.get("runtimeName")
+    runtime_version = doc.get("runtimeVersion")
+    vendor = doc.get("vendor")
+    for field_name, field_val in (
+        ("runtimeName", runtime_name),
+        ("runtimeVersion", runtime_version),
+        ("vendor", vendor),
+    ):
+        if not isinstance(field_val, str) or not field_val.strip():
+            raise AuditInputError(f"runtime provenance manifest missing non-empty {field_name!r}")
+
+    raw_files = doc.get("files")
+    if not isinstance(raw_files, dict) or not raw_files:
+        raise AuditInputError("runtime provenance manifest 'files' must be a non-empty object")
+
+    parsed_files: dict[str, RuntimeProvenanceFile] = {}
+    seen_lower: set[str] = set()
+    for rel_key, entry in raw_files.items():
+        rel = _validate_provenance_rel_path(rel_key)
+        rel_lower = rel.lower()
+        if rel_lower in seen_lower:
+            raise AuditInputError(f"duplicate case-insensitive path {rel!r} in runtime provenance manifest")
+        seen_lower.add(rel_lower)
+
+        if not isinstance(entry, dict):
+            raise AuditInputError(f"runtime provenance entry for {rel!r} must be a JSON object")
+
+        file_sha = entry.get("sha256")
+        if not isinstance(file_sha, str) or not _HEX64_RE.match(file_sha):
+            raise AuditInputError(
+                f"runtime provenance {rel!r}: sha256 must be 64 lowercase hex characters"
+            )
+
+        allowed_rule_ids = entry.get("allowedRuleIds")
+        if (
+            not isinstance(allowed_rule_ids, list)
+            or len(allowed_rule_ids) != 1
+            or type(allowed_rule_ids[0]) is not str
+            or allowed_rule_ids[0] != "LOCAL_WORKSPACE_PATH"
+        ):
+            raise AuditInputError(
+                f"runtime provenance {rel!r}: allowedRuleIds must be strictly ['LOCAL_WORKSPACE_PATH']"
+            )
+
+        raw_prefixes = entry.get("allowedPrefixes")
+        if not isinstance(raw_prefixes, list) or not raw_prefixes:
+            raise AuditInputError(f"runtime provenance {rel!r}: allowedPrefixes must be a non-empty list")
+        validated_prefixes = tuple(
+            _validate_provenance_prefix(rel, p, extra_prefixes) for p in raw_prefixes
+        )
+
+        auth_subject: str | None = None
+        if "authenticodeSubject" in entry:
+            raw_subject = entry["authenticodeSubject"]
+            if not isinstance(raw_subject, str) or not raw_subject.strip():
+                raise AuditInputError(
+                    f"runtime provenance {rel!r}: authenticodeSubject must be a non-empty string when present"
+                )
+            auth_subject = raw_subject
+
+        parsed_files[rel] = RuntimeProvenanceFile(
+            sha256=file_sha,
+            allowed_rule_ids=("LOCAL_WORKSPACE_PATH",),
+            allowed_prefixes=validated_prefixes,
+            authenticode_subject=auth_subject,
+        )
+
+    return RuntimeProvenanceManifest(
+        schema=RUNTIME_PROVENANCE_SCHEMA,
+        manifest_sha256=pin,
+        target=doc_target,
+        runtime_name=str(runtime_name),
+        runtime_version=str(runtime_version),
+        vendor=str(vendor),
+        files=parsed_files,
+    )
+
+
+def _apply_runtime_provenance(
+    findings: list[Finding],
+    *,
+    file_digests: dict[str, str],
+    provenance: RuntimeProvenanceManifest,
+) -> tuple[list[Finding], dict[str, object]]:
+    verified_files: list[str] = []
+    verified_file_set: set[str] = set()
+    mismatch_findings: list[Finding] = []
+
+    for rel, entry in sorted(provenance.files.items()):
+        actual_sha = file_digests.get(rel)
+        if actual_sha is None:
+            continue
+        if actual_sha != entry.sha256:
+            mismatch_findings.append(
+                Finding(
+                    ruleId="RUNTIME_PROVENANCE_DIGEST_MISMATCH",
+                    category="runtime_provenance",
+                    location=rel,
+                    match=actual_sha,
+                    detail=(
+                        f"pinned third-party runtime binary SHA-256 mismatch for {rel}: "
+                        f"expected {entry.sha256}, got {actual_sha}"
+                    ),
+                    encoding="sha256",
+                )
+            )
+        else:
+            verified_files.append(rel)
+            verified_file_set.add(rel)
+
+    remaining: list[Finding] = []
+    verified_findings: list[dict[str, object]] = []
+
+    for finding in findings:
+        base_loc = finding.location.split("!", 1)[0]
+        if base_loc in verified_file_set and finding.ruleId == "LOCAL_WORKSPACE_PATH":
+            entry = provenance.files[base_loc]
+            norm_match = _normalize_slashes(finding.match).casefold()
+            if (
+                finding.detail != "forbidden caller-specified local workspace prefix"
+                and any(norm_match.startswith(prefix.casefold()) for prefix in entry.allowed_prefixes)
+            ):
+                record: dict[str, object] = finding.to_dict()
+                record["runtimeName"] = provenance.runtime_name
+                record["runtimeVersion"] = provenance.runtime_version
+                record["vendor"] = provenance.vendor
+                record["fileSha256"] = file_digests[base_loc]
+                if entry.authenticode_subject is not None:
+                    record["authenticodeSubject"] = entry.authenticode_subject
+                verified_findings.append(record)
+                continue
+        remaining.append(finding)
+
+    remaining.extend(mismatch_findings)
+
+    provenance_report: dict[str, object] = {
+        "schema": provenance.schema,
+        "manifestSha256": provenance.manifest_sha256,
+        "runtimeName": provenance.runtime_name,
+        "runtimeVersion": provenance.runtime_version,
+        "vendor": provenance.vendor,
+        "verifiedFiles": verified_files,
+        "verifiedFindingCount": len(verified_findings),
+        "verifiedFindings": verified_findings,
+    }
+    return remaining, provenance_report
+
+
+# ---------------------------------------------------------------------------
 # Report builder
 # ---------------------------------------------------------------------------
 
@@ -995,11 +1301,12 @@ def _build_report(
     checked_files: list[str],
     metadata: dict[str, object],
     findings: list[Finding],
+    runtime_provenance: dict[str, object] | None = None,
 ) -> dict[str, object]:
     by_category: dict[str, int] = {}
     for finding in findings:
         by_category[finding.category] = by_category.get(finding.category, 0) + 1
-    return {
+    report: dict[str, object] = {
         "schema": SCHEMA,
         "target": target,
         "path": str(path),
@@ -1011,6 +1318,9 @@ def _build_report(
         "summaryByCategory": dict(sorted(by_category.items())),
         "findings": [f.to_dict() for f in findings],
     }
+    if runtime_provenance is not None:
+        report["runtimeProvenance"] = runtime_provenance
+    return report
 
 
 def _scan_pe_bytes(data: bytes, location: str, collector: _FindingCollector) -> dict[str, object]:
@@ -1040,25 +1350,46 @@ def _scan_pe_bytes(data: bytes, location: str, collector: _FindingCollector) -> 
 # ---------------------------------------------------------------------------
 
 
-def audit_windows_pe(path: Path, *, extra_paths: Iterable[str] | None = None) -> dict[str, object]:
+def audit_windows_pe(
+    path: Path,
+    *,
+    extra_paths: Iterable[str] | None = None,
+    runtime_provenance: tuple[str | Path, str] | None = None,
+) -> dict[str, object]:
     """Audit a Windows PE (.exe) binary or Windows shipping deployment directory."""
     path = Path(path)
     if not path.exists():
         raise AuditInputError(f"missing Windows artifact: {path}")
     _reject_symlink(path)
-    collector = _FindingCollector(_normalize_extra_prefixes(extra_paths))
+    extra_prefixes = _normalize_extra_prefixes(extra_paths)
+    provenance = (
+        _load_runtime_provenance(runtime_provenance, expected_target="windows", extra_prefixes=extra_prefixes)
+        if runtime_provenance is not None
+        else None
+    )
+    collector = _FindingCollector(extra_prefixes)
 
     if path.is_file():
         data = path.read_bytes()
+        file_sha = _sha256_bytes(data)
         collector.check_filename(path.name)
         pe_meta = _scan_pe_bytes(data, path.name, collector)
+        findings = collector.findings
+        provenance_report: dict[str, object] | None = None
+        if provenance is not None:
+            findings, provenance_report = _apply_runtime_provenance(
+                findings,
+                file_digests={path.name: file_sha},
+                provenance=provenance,
+            )
         return _build_report(
             target="windows",
             path=path.resolve(),
-            digest=_sha256_bytes(data),
+            digest=file_sha,
             checked_files=[path.name],
             metadata={"pe": {path.name: pe_meta}},
-            findings=collector.findings,
+            findings=findings,
+            runtime_provenance=provenance_report,
         )
 
     entries = _walk_directory(path)
@@ -1067,12 +1398,15 @@ def audit_windows_pe(path: Path, *, extra_paths: Iterable[str] | None = None) ->
 
     pe_metas: dict[str, object] = {}
     checked: list[str] = []
+    file_digests: dict[str, str] = {}
     manifest_hasher = hashlib.sha256()
 
     for rel, file_path in entries:
         checked.append(rel)
         data = file_path.read_bytes()
-        manifest_hasher.update(f"{rel}:{_sha256_bytes(data)}\n".encode("utf-8"))
+        file_sha = _sha256_bytes(data)
+        file_digests[rel] = file_sha
+        manifest_hasher.update(f"{rel}:{file_sha}\n".encode("utf-8"))
         collector.check_filename(rel)
         suffix = file_path.suffix.lower()
         name_lower = file_path.name.lower()
@@ -1098,25 +1432,47 @@ def audit_windows_pe(path: Path, *, extra_paths: Iterable[str] | None = None) ->
     if not any(rel.lower().endswith(".exe") for rel in checked):
         raise AuditInputError(f"Windows deployment directory contains no .exe binary: {path}")
 
+    findings = collector.findings
+    provenance_report = None
+    if provenance is not None:
+        findings, provenance_report = _apply_runtime_provenance(
+            findings,
+            file_digests=file_digests,
+            provenance=provenance,
+        )
+
     return _build_report(
         target="windows",
         path=path.resolve(),
         digest=manifest_hasher.hexdigest(),
         checked_files=checked,
         metadata={"pe": pe_metas},
-        findings=collector.findings,
+        findings=findings,
+        runtime_provenance=provenance_report,
     )
 
 
-def audit_web_dir(path: Path, *, extra_paths: Iterable[str] | None = None) -> dict[str, object]:
+def audit_web_dir(
+    path: Path,
+    *,
+    extra_paths: Iterable[str] | None = None,
+    runtime_provenance: tuple[str | Path, str] | None = None,
+) -> dict[str, object]:
     """Audit a Web shipping deployment directory (.wasm / .js / .html / .json)."""
     path = Path(path)
     entries = _walk_directory(path)
     if not entries:
         raise AuditInputError(f"empty Web deployment directory: {path}")
 
-    collector = _FindingCollector(_normalize_extra_prefixes(extra_paths))
+    extra_prefixes = _normalize_extra_prefixes(extra_paths)
+    provenance = (
+        _load_runtime_provenance(runtime_provenance, expected_target="web", extra_prefixes=extra_prefixes)
+        if runtime_provenance is not None
+        else None
+    )
+    collector = _FindingCollector(extra_prefixes)
     checked: list[str] = []
+    file_digests: dict[str, str] = {}
     wasm_metas: dict[str, object] = {}
     manifest_hasher = hashlib.sha256()
 
@@ -1156,7 +1512,9 @@ def audit_web_dir(path: Path, *, extra_paths: Iterable[str] | None = None) -> di
     for rel, file_path in entries:
         checked.append(rel)
         raw = file_path.read_bytes()
-        manifest_hasher.update(f"{rel}:{_sha256_bytes(raw)}\n".encode("utf-8"))
+        file_sha = _sha256_bytes(raw)
+        file_digests[rel] = file_sha
+        manifest_hasher.update(f"{rel}:{file_sha}\n".encode("utf-8"))
         collector.check_filename(rel)
 
         name_lower = file_path.name.lower()
@@ -1199,17 +1557,32 @@ def audit_web_dir(path: Path, *, extra_paths: Iterable[str] | None = None) -> di
     if not has_web_payload:
         raise AuditInputError(f"Web deployment directory contains no .wasm/.js/.html files: {path}")
 
+    findings = collector.findings
+    provenance_report: dict[str, object] | None = None
+    if provenance is not None:
+        findings, provenance_report = _apply_runtime_provenance(
+            findings,
+            file_digests=file_digests,
+            provenance=provenance,
+        )
+
     return _build_report(
         target="web",
         path=path.resolve(),
         digest=manifest_hasher.hexdigest(),
         checked_files=checked,
         metadata={"wasm": wasm_metas},
-        findings=collector.findings,
+        findings=findings,
+        runtime_provenance=provenance_report,
     )
 
 
-def audit_android_apk(path: Path, *, extra_paths: Iterable[str] | None = None) -> dict[str, object]:
+def audit_android_apk(
+    path: Path,
+    *,
+    extra_paths: Iterable[str] | None = None,
+    runtime_provenance: tuple[str | Path, str] | None = None,
+) -> dict[str, object]:
     """Audit an Android shipping APK archive (.apk)."""
     path = Path(path)
     if not path.exists():
@@ -1218,7 +1591,13 @@ def audit_android_apk(path: Path, *, extra_paths: Iterable[str] | None = None) -
     if not path.is_file():
         raise AuditInputError(f"expected APK file: {path}")
 
-    collector = _FindingCollector(_normalize_extra_prefixes(extra_paths))
+    extra_prefixes = _normalize_extra_prefixes(extra_paths)
+    provenance = (
+        _load_runtime_provenance(runtime_provenance, expected_target="android", extra_prefixes=extra_prefixes)
+        if runtime_provenance is not None
+        else None
+    )
+    collector = _FindingCollector(extra_prefixes)
     apk_bytes = path.read_bytes()
 
     try:
@@ -1227,6 +1606,7 @@ def audit_android_apk(path: Path, *, extra_paths: Iterable[str] | None = None) -
         raise AuditInputError(f"{path}: invalid APK ZIP archive: {exc}") from exc
 
     checked: list[str] = []
+    file_digests: dict[str, str] = {}
     elf_metas: dict[str, object] = {}
 
     with zf:
@@ -1242,6 +1622,8 @@ def audit_android_apk(path: Path, *, extra_paths: Iterable[str] | None = None) -
             checked.append(name)
             collector.check_filename(name)
             data = zf.read(info)
+            if provenance is not None:
+                file_digests[name] = _sha256_bytes(data)
             posix = PurePosixPath(name)
             suffix = posix.suffix.lower()
             base_lower = posix.name.lower()
@@ -1271,17 +1653,32 @@ def audit_android_apk(path: Path, *, extra_paths: Iterable[str] | None = None) -
                 # Covers AndroidManifest.xml (binary AXML with UTF-16LE), classes.dex, packs, etc.
                 collector.scan_binary_strings(data, name)
 
+    findings = collector.findings
+    provenance_report: dict[str, object] | None = None
+    if provenance is not None:
+        findings, provenance_report = _apply_runtime_provenance(
+            findings,
+            file_digests=file_digests,
+            provenance=provenance,
+        )
+
     return _build_report(
         target="android",
         path=path.resolve(),
         digest=_sha256_bytes(apk_bytes),
         checked_files=checked,
         metadata={"elf": elf_metas, "entryCount": len(checked)},
-        findings=collector.findings,
+        findings=findings,
+        runtime_provenance=provenance_report,
     )
 
 
-def audit_ios_ipa(path: Path, *, extra_paths: Iterable[str] | None = None) -> dict[str, object]:
+def audit_ios_ipa(
+    path: Path,
+    *,
+    extra_paths: Iterable[str] | None = None,
+    runtime_provenance: tuple[str | Path, str] | None = None,
+) -> dict[str, object]:
     """Audit an iOS shipping IPA archive (.ipa)."""
     path = Path(path)
     if not path.exists():
@@ -1290,7 +1687,13 @@ def audit_ios_ipa(path: Path, *, extra_paths: Iterable[str] | None = None) -> di
     if not path.is_file():
         raise AuditInputError(f"expected IPA file: {path}")
 
-    collector = _FindingCollector(_normalize_extra_prefixes(extra_paths))
+    extra_prefixes = _normalize_extra_prefixes(extra_paths)
+    provenance = (
+        _load_runtime_provenance(runtime_provenance, expected_target="ios", extra_prefixes=extra_prefixes)
+        if runtime_provenance is not None
+        else None
+    )
+    collector = _FindingCollector(extra_prefixes)
     ipa_bytes = path.read_bytes()
 
     try:
@@ -1299,6 +1702,7 @@ def audit_ios_ipa(path: Path, *, extra_paths: Iterable[str] | None = None) -> di
         raise AuditInputError(f"{path}: invalid IPA ZIP archive: {exc}") from exc
 
     checked: list[str] = []
+    file_digests: dict[str, str] = {}
     macho_metas: dict[str, object] = {}
     bundle_meta: dict[str, object] = {}
 
@@ -1348,6 +1752,8 @@ def audit_ios_ipa(path: Path, *, extra_paths: Iterable[str] | None = None) -> di
             checked.append(name)
             collector.check_filename(name)
             data = zf.read(info)
+            if provenance is not None:
+                file_digests[name] = _sha256_bytes(data)
             posix = PurePosixPath(name)
             suffix = posix.suffix.lower()
             base_lower = posix.name.lower()
@@ -1403,13 +1809,23 @@ def audit_ios_ipa(path: Path, *, extra_paths: Iterable[str] | None = None) -> di
             else:
                 collector.scan_binary_strings(data, name)
 
+    findings = collector.findings
+    provenance_report: dict[str, object] | None = None
+    if provenance is not None:
+        findings, provenance_report = _apply_runtime_provenance(
+            findings,
+            file_digests=file_digests,
+            provenance=provenance,
+        )
+
     return _build_report(
         target="ios",
         path=path.resolve(),
         digest=_sha256_bytes(ipa_bytes),
         checked_files=checked,
         metadata={"bundle": bundle_meta, "macho": macho_metas, "entryCount": len(checked)},
-        findings=collector.findings,
+        findings=findings,
+        runtime_provenance=provenance_report,
     )
 
 
@@ -1449,6 +1865,7 @@ def audit_target(
     target: str = "auto",
     *,
     extra_paths: Iterable[str] | None = None,
+    runtime_provenance: tuple[str | Path, str] | None = None,
 ) -> dict[str, object]:
     resolved_target = detect_target(path) if target == "auto" else target
     dispatch = {
@@ -1459,7 +1876,11 @@ def audit_target(
     }
     if resolved_target not in dispatch:
         raise AuditInputError(f"unsupported target {resolved_target!r}")
-    return dispatch[resolved_target](path, extra_paths=extra_paths)
+    return dispatch[resolved_target](
+        path,
+        extra_paths=extra_paths,
+        runtime_provenance=runtime_provenance,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1478,11 +1899,24 @@ def main(argv: list[str] | None = None) -> int:
         default=[],
         help="additional local workspace path prefix to reject (repeatable)",
     )
+    parser.add_argument(
+        "--runtime-provenance",
+        nargs=2,
+        metavar=("MANIFEST", "SHA256"),
+        default=None,
+        help="opt-in SHA-256 pinned third-party runtime provenance manifest",
+    )
     parser.add_argument("--quiet", action="store_true", help="suppress stdout JSON report")
     args = parser.parse_args(argv)
 
+    provenance_arg = tuple(args.runtime_provenance) if args.runtime_provenance is not None else None
     try:
-        report = audit_target(args.input, args.target, extra_paths=args.extra_path)
+        report = audit_target(
+            args.input,
+            args.target,
+            extra_paths=args.extra_path,
+            runtime_provenance=provenance_arg,
+        )
     except AuditInputError as exc:
         print(f"shipping_isolation error: {exc}", file=sys.stderr)
         return 2

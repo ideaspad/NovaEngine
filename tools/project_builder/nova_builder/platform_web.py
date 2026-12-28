@@ -1,6 +1,7 @@
 """Build a WebGL2 host with either a native game or a trimmed .NET browser-wasm game."""
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import os
@@ -8,6 +9,22 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+
+_SOURCE_MAP_DIRECTIVE_RE = re.compile(r"(?://[#@]|/\*[#@])[ \t]*sourceMappingURL[ \t]*=")
+_LINE_SOURCE_MAP_RE = re.compile(r"^[ \t]*//[#@][ \t]*sourceMappingURL[ \t]*=[^\r\n]*(?:\r?\n|$)", re.MULTILINE)
+_BLOCK_LINE_SOURCE_MAP_RE = re.compile(
+    r"^[ \t]*/\*[#@][ \t]*sourceMappingURL[ \t]*=[^\r\n]*?\*/[ \t]*(?:\r?\n|$)", re.MULTILINE
+)
+_BLOCK_INLINE_SOURCE_MAP_RE = re.compile(r"[ \t]*/\*[#@][ \t]*sourceMappingURL[ \t]*=[^\r\n]*?\*/")
+_SHIPPING_TEXT_SUFFIXES = (".js", ".mjs", ".cjs", ".html", ".htm", ".json", ".css")
+_BROTLI_RECOMPRESS_SCRIPT = (
+    "const fs=require('fs'),zlib=require('zlib');"
+    "const raw=fs.readFileSync(process.argv[1]);"
+    "const br=zlib.brotliCompressSync(raw,{params:{[zlib.constants.BROTLI_PARAM_QUALITY]:11}});"
+    "fs.writeFileSync(process.argv[2],br);"
+    "const back=zlib.brotliDecompressSync(fs.readFileSync(process.argv[2]));"
+    "if(!back.equals(raw)||back.includes(Buffer.from('sourceMappingURL'))){process.exit(2);}"
+)
 
 
 def _environment(work: Path, options: dict) -> dict:
@@ -99,18 +116,137 @@ def _link(linkmap: Path, managed: bool) -> None:
             raise ValueError(f"missing Web entry {symbol} in {linkmap}")
 
 
-def _check_paths(output: Path, roots) -> None:
-    """Reject local filenames in generated code and manifests before publication."""
+def _strip_shipping_source_map_directives(framework: Path, build_node: Path) -> list[str]:
+    """Strip dangling sourceMappingURL directives from shipping _framework JS and compressed siblings."""
+    if not framework.is_dir():
+        raise ValueError(f"missing _framework directory: {framework}")
+    map_files = sorted(
+        p.relative_to(framework).as_posix()
+        for p in framework.rglob("*")
+        if p.is_file() and p.name.lower().endswith((".map", ".map.gz", ".map.br"))
+    )
+    if map_files:
+        raise ValueError(f"shipping _framework contains source map file(s): {map_files}")
+
+    loader = framework / "dotnet.js"
+    if not loader.is_file():
+        raise ValueError("missing _framework/dotnet.js")
+    loader_text = loader.read_text(encoding="utf-8")
+    blocks = re.findall(r"/\*json-start\*/(.*?)/\*json-end\*/", loader_text, re.DOTALL)
+    if len(blocks) != 1:
+        raise ValueError("missing or ambiguous boot config in _framework/dotnet.js")
+    try:
+        boot = json.loads(blocks[0])
+    except json.JSONDecodeError as error:
+        raise ValueError("invalid boot config JSON in _framework/dotnet.js") from error
+    if not isinstance(boot, dict) or not isinstance(boot.get("resources"), dict):
+        raise ValueError("invalid resources section in _framework/dotnet.js")
+    resources = boot["resources"]
+    js_runtime = resources.get("jsModuleRuntime")
+    if not isinstance(js_runtime, list) or not js_runtime or not all(isinstance(item, dict) for item in js_runtime):
+        raise ValueError("missing or invalid resources.jsModuleRuntime in _framework/dotnet.js")
+    for entry in js_runtime:
+        if "hash" in entry:
+            raise ValueError(f"integrity hash declared on jsModuleRuntime entry in dotnet.js: {entry.get('name')!r}")
+
+    hashed_resources: set[str] = set()
+    for items in resources.values():
+        if isinstance(items, list):
+            for item in items:
+                if isinstance(item, dict) and "hash" in item and isinstance(item.get("name"), str):
+                    hashed_resources.add(item["name"])
+
+    node_env = os.environ.copy()
+    node_env.pop("NODE_OPTIONS", None)
+    node_env.pop("NODE_PATH", None)
+
+    stripped_files: list[str] = []
+    for js_path in sorted(p for p in framework.rglob("*.js") if p.is_file()):
+        original_text = js_path.read_bytes().decode("utf-8")
+        if not _SOURCE_MAP_DIRECTIVE_RE.search(original_text):
+            continue
+        if js_path.name in hashed_resources:
+            raise ValueError(f"cannot strip {js_path.name}: integrity hash declared in _framework/dotnet.js")
+        stripped = _LINE_SOURCE_MAP_RE.sub("", original_text)
+        stripped = _BLOCK_LINE_SOURCE_MAP_RE.sub("", stripped)
+        stripped = _BLOCK_INLINE_SOURCE_MAP_RE.sub("", stripped)
+        if stripped == original_text or "sourceMappingURL" in stripped:
+            raise ValueError(f"failed to strip sourceMappingURL cleanly from {js_path.name}")
+        stripped_bytes = stripped.encode("utf-8")
+        js_path.write_bytes(stripped_bytes)
+        if b"sourceMappingURL" in js_path.read_bytes():
+            raise ValueError(f"residual sourceMappingURL in {js_path.name}")
+
+        gz_path = js_path.with_name(js_path.name + ".gz")
+        if gz_path.is_file():
+            gz_path.write_bytes(gzip.compress(stripped_bytes, compresslevel=9, mtime=0))
+            decompressed_gz = gzip.decompress(gz_path.read_bytes())
+            if decompressed_gz != stripped_bytes or b"sourceMappingURL" in decompressed_gz:
+                raise ValueError(f"gzip round-trip verification failed for {gz_path.name}")
+
+        br_path = js_path.with_name(js_path.name + ".br")
+        if br_path.is_file():
+            proc = subprocess.run(
+                [str(build_node), "-e", _BROTLI_RECOMPRESS_SCRIPT, str(js_path), str(br_path)],
+                env=node_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=120,
+            )
+            if proc.returncode != 0:
+                detail = proc.stderr.decode("utf-8", errors="replace").strip()
+                raise RuntimeError(f"brotli recompression failed for {br_path.name} ({proc.returncode}): {detail}")
+
+        stripped_files.append(js_path.relative_to(framework).as_posix())
+    return stripped_files
+
+
+def _check_shipping_source_maps(output: Path) -> None:
+    """Reject packaged .map files and sourceMappingURL directives in shipping web assets."""
+    for path in sorted(output.rglob("*")):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(output)
+        name_lower = path.name.lower()
+        suffix = path.suffix.lower()
+        if name_lower.endswith((".map", ".map.gz", ".map.br")):
+            raise ValueError(f"source map file in shipping output: {rel}")
+        if suffix in _SHIPPING_TEXT_SUFFIXES:
+            decoded = path.read_bytes().decode("utf-8", errors="replace")
+            if _SOURCE_MAP_DIRECTIVE_RE.search(decoded):
+                raise ValueError(f"sourceMappingURL directive in shipping output: {rel}")
+        elif suffix == ".gz":
+            inner_suffix = Path(name_lower[:-3]).suffix
+            if inner_suffix in _SHIPPING_TEXT_SUFFIXES:
+                try:
+                    decompressed = gzip.decompress(path.read_bytes()).decode("utf-8", errors="replace")
+                except OSError as error:
+                    raise ValueError(f"corrupt gzip file in shipping output: {rel}") from error
+                if _SOURCE_MAP_DIRECTIVE_RE.search(decompressed):
+                    raise ValueError(f"sourceMappingURL directive in shipping output: {rel}")
+
+
+def _check_paths(output: Path, roots, *, development: bool = True) -> None:
+    """Reject local filenames in generated code and manifests before publication.
+
+    In shipping builds (development=False), also reject packaged .map files
+    and sourceMappingURL directives in plain or gzipped web assets.
+    """
     prefixes = {root.as_posix().rstrip("/").casefold() + "/" for root in roots}
     prefixes.discard("/")
     # Scan the originals. The SDK also ships gzip and Brotli encodings of these files.
-    for path in output.rglob("*"):
-        if path.suffix.lower() not in (".wasm", ".js", ".html", ".json") or not path.is_file():
+    for path in sorted(output.rglob("*")):
+        if not path.is_file():
             continue
-        text = path.read_bytes().decode("utf-8", errors="replace").casefold()
-        text = text.replace("\\\\", "/").replace("\\/", "/").replace("\\", "/")
-        if re.search(r"(?<![a-z0-9])[a-z]:/(?!/)", text) or any(prefix in text for prefix in prefixes):
-            raise ValueError(f"local build path in {path.relative_to(output)}")
+        rel = path.relative_to(output)
+        suffix = path.suffix.lower()
+        if suffix in (".wasm", ".js", ".html", ".json"):
+            decoded = path.read_bytes().decode("utf-8", errors="replace")
+            text = decoded.casefold().replace("\\\\", "/").replace("\\/", "/").replace("\\", "/")
+            if re.search(r"(?<![a-z0-9])[a-z]:/(?!/)", text) or any(prefix in text for prefix in prefixes):
+                raise ValueError(f"local build path in {rel}")
+    if not development:
+        _check_shipping_source_maps(output)
 
 
 def build(*, source: Path, sdk: Path, work: Path, output: Path, managed: bool,
@@ -188,6 +324,8 @@ def build(*, source: Path, sdk: Path, work: Path, output: Path, managed: bool,
     result["map"] = linkmap.relative_to(work).as_posix()
     if managed:
         shutil.copytree(framework, output / "_framework")
+        if not development:
+            _strip_shipping_source_map_directives(output / "_framework", node)
     else:
         for name in ("nova.js", "nova.wasm"):
             shutil.copyfile(site / name, output / name)
@@ -197,4 +335,6 @@ def build(*, source: Path, sdk: Path, work: Path, output: Path, managed: bool,
     if managed:
         roots.extend([options["dotnet"].parent, options["feed"]])
     _check_paths(output, roots)
+    if not development:
+        _check_shipping_source_maps(output)
     return result
