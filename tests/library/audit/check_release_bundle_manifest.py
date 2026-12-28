@@ -61,6 +61,7 @@ SCHEMA_MANIFEST = "nova.library.audit.release_bundle_manifest.v1"
 SCHEMA_TARGET_REPORT = "nova.library.audit.target_release_report.v1"
 SCHEMA_REPORT = "nova.library.audit.release_bundle_report.v1"
 SCHEMA_SHIPPING_ISOLATION = "nova.library.shipping_isolation.v1"
+SCHEMA_RUNTIME_PROVENANCE = "nova.library.runtime_provenance.v1"
 
 REQUIRED_PLATFORMS: tuple[str, ...] = ("windows", "web", "android", "ios")
 
@@ -164,6 +165,36 @@ _FORBIDDEN_DEV_LAUNCH_MODES = frozenset(
     {"--trace", "--trace-read", "--trace-loss", "--update", "--update-read"}
 )
 _FORBIDDEN_ASSET_SUFFIXES = (".js.map", ".wasm.map", ".debug.wasm", ".pdb", ".dsym")
+
+_FORBIDDEN_PROVENANCE_DEBUG_NAMES = frozenset({"createdump.exe", "mscordbi.dll", "sources.json"})
+_FORBIDDEN_PROVENANCE_DEBUG_SUFFIXES = (".pdb", ".map", ".dsym", ".ilk", ".exp")
+_FORBIDDEN_PROVENANCE_FIRST_PARTY_NAMES = frozenset(
+    {
+        "novagame.exe",
+        "game.dll",
+        "nova.wasm",
+        "nova.js",
+        "novaandroid.dll",
+        "novaandroid.r2r.dll",
+        "libnova_android_host.so",
+    }
+)
+_FORBIDDEN_PROVENANCE_FIRST_PARTY_PREFIXES = ("p/", "q/", "assets/p/", "assets/q/")
+_PROVENANCE_SUBLOCATION_SUFFIXES = (
+    "!pdb",
+    "!export",
+    "!import",
+    "!import-dll",
+    "!DT_NEEDED",
+    "!symtab",
+    "!LC_LOAD_DYLIB",
+    "!LC_RPATH",
+    "!LC_SYMTAB",
+)
+_HOSTED_CI_POSIX_PREFIX_RE = re.compile(
+    r"^/users/runner/work/1/s/[a-z0-9._-]+/[a-z0-9._/-]+$"
+)
+_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 
 
 # ---------------------------------------------------------------------------
@@ -356,6 +387,361 @@ def _scan_strings_for_leaks(
                     item[:160],
                 )
             )
+
+
+def _strip_provenance_sublocation(location: str) -> str:
+    for suffix in _PROVENANCE_SUBLOCATION_SUFFIXES:
+        if location.endswith(suffix):
+            return location[: -len(suffix)]
+    custom_idx = location.rfind("!custom:")
+    if custom_idx != -1:
+        return location[:custom_idx]
+    return location
+
+
+def _check_provenance_binary_path(
+    raw_path: object,
+    *,
+    platform: str,
+    context: str,
+    findings: list[Finding],
+) -> str | None:
+    if not _is_str(raw_path) or not raw_path.strip():
+        findings.append(
+            Finding(
+                "RUNTIME_PROVENANCE_INVALID_PATH",
+                "leakage_check",
+                platform,
+                f"{context} path must be a non-empty string",
+            )
+        )
+        return None
+
+    base_loc = _strip_provenance_sublocation(raw_path)
+    if (
+        "\x00" in raw_path
+        or "\\" in raw_path
+        or raw_path.startswith("/")
+        or raw_path.endswith("/")
+        or "//" in raw_path
+        or _DRIVE_PREFIX_RE.match(raw_path) is not None
+    ):
+        findings.append(
+            Finding(
+                "RUNTIME_PROVENANCE_INVALID_PATH",
+                "leakage_check",
+                platform,
+                f"{context} contains unsafe runtime provenance path {raw_path!r}",
+                raw_path[:160],
+            )
+        )
+
+    segments_to_check: list[str]
+    if "!" in base_loc:
+        bang_parts = base_loc.split("!")
+        if len(bang_parts) != 2 or not bang_parts[0] or not bang_parts[1]:
+            findings.append(
+                Finding(
+                    "RUNTIME_PROVENANCE_INVALID_PATH",
+                    "leakage_check",
+                    platform,
+                    f"{context} contains malformed nested provenance path {raw_path!r}",
+                    raw_path[:160],
+                )
+            )
+        segments_to_check = [p for p in bang_parts if p]
+    else:
+        segments_to_check = [base_loc]
+
+    for seg in segments_to_check:
+        norm = _normalize_slashes(seg)
+        parts = [p for p in norm.split("/") if p]
+        if any(p in (".", "..") for p in parts):
+            findings.append(
+                Finding(
+                    "RUNTIME_PROVENANCE_INVALID_PATH",
+                    "leakage_check",
+                    platform,
+                    f"{context} contains path traversal segment in {raw_path!r}",
+                    raw_path[:160],
+                )
+            )
+        base_lower = parts[-1].lower() if parts else ""
+        norm_lower = norm.lower()
+
+        if (
+            base_lower in _FORBIDDEN_PROVENANCE_DEBUG_NAMES
+            or base_lower.startswith("mscordaccore")
+            or "diasymreader" in base_lower
+            or base_lower.endswith(_FORBIDDEN_PROVENANCE_DEBUG_SUFFIXES)
+            or any(p.lower().endswith(".dsym") for p in parts)
+        ):
+            findings.append(
+                Finding(
+                    "RUNTIME_PROVENANCE_FORBIDDEN_DEBUG_BINARY",
+                    "leakage_check",
+                    platform,
+                    f"{context} references forbidden debug/diagnostic binary {raw_path!r}",
+                    raw_path[:160],
+                )
+            )
+
+        is_ios_delivery_slot = (
+            len(parts) >= 4
+            and parts[0].lower() == "payload"
+            and parts[1].lower().endswith(".app")
+            and parts[2].lower() in ("p", "q")
+        )
+        if (
+            base_lower in _FORBIDDEN_PROVENANCE_FIRST_PARTY_NAMES
+            or base_lower.startswith("libnova_")
+            or (
+                base_lower.startswith("nova_")
+                and base_lower.endswith((".dll", ".lib", ".so", ".a", ".dylib", ".exe", ".wasm"))
+            )
+            or (base_lower.startswith("novabrowser.") and base_lower.endswith(".wasm"))
+            or norm_lower.startswith(_FORBIDDEN_PROVENANCE_FIRST_PARTY_PREFIXES)
+            or is_ios_delivery_slot
+        ):
+            findings.append(
+                Finding(
+                    "RUNTIME_PROVENANCE_FORBIDDEN_FIRST_PARTY_BINARY",
+                    "leakage_check",
+                    platform,
+                    f"{context} references forbidden first-party Nova/game binary {raw_path!r}",
+                    raw_path[:160],
+                )
+            )
+
+    return base_loc
+
+
+def _validate_runtime_provenance(
+    prov: Any,
+    *,
+    platform: str,
+    findings: list[Finding],
+) -> None:
+    if not isinstance(prov, dict):
+        findings.append(
+            Finding(
+                "INVALID_RUNTIME_PROVENANCE",
+                "leakage_check",
+                platform,
+                "shippingIsolationReport.runtimeProvenance must be a JSON object",
+            )
+        )
+        return
+
+    if prov.get("schema") != SCHEMA_RUNTIME_PROVENANCE:
+        findings.append(
+            Finding(
+                "RUNTIME_PROVENANCE_SCHEMA",
+                "leakage_check",
+                platform,
+                f"unexpected runtimeProvenance schema {prov.get('schema')!r} (expected {SCHEMA_RUNTIME_PROVENANCE!r})",
+            )
+        )
+
+    if not _is_digest(prov.get("manifestSha256")):
+        findings.append(
+            Finding(
+                "RUNTIME_PROVENANCE_INVALID_MANIFEST_SHA256",
+                "leakage_check",
+                platform,
+                "runtimeProvenance.manifestSha256 must be a valid 64-hex SHA-256 digest",
+            )
+        )
+
+    meta_values: dict[str, str | None] = {}
+    for field_name in ("runtimeName", "runtimeVersion", "vendor"):
+        val = prov.get(field_name)
+        if not _is_str(val) or not val.strip():
+            findings.append(
+                Finding(
+                    "RUNTIME_PROVENANCE_MISSING_METADATA",
+                    "leakage_check",
+                    platform,
+                    f"runtimeProvenance.{field_name} must be a non-empty string",
+                )
+            )
+            meta_values[field_name] = None
+        else:
+            meta_values[field_name] = val
+
+    verified_file_set: set[str] | None = None
+    if "verifiedFiles" in prov:
+        raw_vfiles = prov.get("verifiedFiles")
+        if not isinstance(raw_vfiles, list):
+            findings.append(
+                Finding(
+                    "RUNTIME_PROVENANCE_INVALID_VERIFIED_FILES",
+                    "leakage_check",
+                    platform,
+                    "runtimeProvenance.verifiedFiles must be a list",
+                )
+            )
+        else:
+            verified_file_set = set()
+            for idx, vf_path in enumerate(raw_vfiles):
+                base_loc = _check_provenance_binary_path(
+                    vf_path,
+                    platform=platform,
+                    context=f"runtimeProvenance.verifiedFiles[{idx}]",
+                    findings=findings,
+                )
+                if base_loc is not None:
+                    verified_file_set.add(base_loc)
+
+    vfindings = prov.get("verifiedFindings")
+    vcount = prov.get("verifiedFindingCount")
+    if not isinstance(vfindings, list):
+        findings.append(
+            Finding(
+                "RUNTIME_PROVENANCE_INVALID_FINDINGS",
+                "leakage_check",
+                platform,
+                "runtimeProvenance.verifiedFindings must be a list",
+            )
+        )
+        return
+
+    if not _is_int(vcount) or vcount != len(vfindings):
+        findings.append(
+            Finding(
+                "RUNTIME_PROVENANCE_COUNT_MISMATCH",
+                "leakage_check",
+                platform,
+                f"runtimeProvenance.verifiedFindingCount ({vcount!r}) != len(verifiedFindings) ({len(vfindings)})",
+            )
+        )
+
+    for idx, item in enumerate(vfindings):
+        ctx = f"runtimeProvenance.verifiedFindings[{idx}]"
+        if not isinstance(item, dict):
+            findings.append(
+                Finding(
+                    "RUNTIME_PROVENANCE_INVALID_FINDING_ENTRY",
+                    "leakage_check",
+                    platform,
+                    f"{ctx} must be an object",
+                )
+            )
+            continue
+
+        rule_id = item.get("ruleId")
+        if rule_id != "LOCAL_WORKSPACE_PATH":
+            findings.append(
+                Finding(
+                    "RUNTIME_PROVENANCE_FORBIDDEN_RULE",
+                    "leakage_check",
+                    platform,
+                    f"{ctx} has forbidden ruleId {rule_id!r} (only 'LOCAL_WORKSPACE_PATH' allowed)",
+                    str(rule_id),
+                )
+            )
+
+        if "category" in item and item.get("category") != "local_path":
+            findings.append(
+                Finding(
+                    "RUNTIME_PROVENANCE_FORBIDDEN_RULE",
+                    "leakage_check",
+                    platform,
+                    f"{ctx} has unexpected category {item.get('category')!r} (expected 'local_path')",
+                )
+            )
+
+        base_loc = _check_provenance_binary_path(
+            item.get("location"),
+            platform=platform,
+            context=ctx,
+            findings=findings,
+        )
+        if base_loc is not None and verified_file_set is not None and base_loc not in verified_file_set:
+            findings.append(
+                Finding(
+                    "RUNTIME_PROVENANCE_UNLISTED_FILE",
+                    "leakage_check",
+                    platform,
+                    f"{ctx} location {base_loc!r} is not listed in runtimeProvenance.verifiedFiles",
+                    base_loc[:160],
+                )
+            )
+
+        if "fileSha256" in item and not _is_digest(item.get("fileSha256")):
+            findings.append(
+                Finding(
+                    "RUNTIME_PROVENANCE_INVALID_FILE_SHA256",
+                    "leakage_check",
+                    platform,
+                    f"{ctx}.fileSha256 must be a valid 64-hex SHA-256 digest",
+                )
+            )
+
+        for field_name in ("runtimeName", "runtimeVersion", "vendor"):
+            if field_name in item and meta_values[field_name] is not None:
+                if item.get(field_name) != meta_values[field_name]:
+                    findings.append(
+                        Finding(
+                            "RUNTIME_PROVENANCE_METADATA_MISMATCH",
+                            "leakage_check",
+                            platform,
+                            f"{ctx}.{field_name} ({item.get(field_name)!r}) disagrees with parent runtimeProvenance.{field_name} ({meta_values[field_name]!r})",
+                        )
+                    )
+
+        if "match" in item:
+            match_val = item.get("match")
+            if not _is_str(match_val) or not match_val.strip():
+                findings.append(
+                    Finding(
+                        "RUNTIME_PROVENANCE_INVALID_MATCH",
+                        "leakage_check",
+                        platform,
+                        f"{ctx}.match must be a non-empty string",
+                    )
+                )
+            else:
+                norm_match = _normalize_slashes(match_val)
+                norm_lower = norm_match.casefold()
+                if m := _FORBIDDEN_SYMBOL_RE.search(match_val):
+                    findings.append(
+                        Finding(
+                            "RUNTIME_PROVENANCE_FORBIDDEN_MATCH",
+                            "leakage_check",
+                            platform,
+                            f"{ctx}.match contains forbidden dev/trace/inspect symbol {m.group(0)!r}",
+                            match_val[:160],
+                        )
+                    )
+                if m := _FORBIDDEN_HEADER_RE.search(norm_match):
+                    findings.append(
+                        Finding(
+                            "RUNTIME_PROVENANCE_FORBIDDEN_MATCH",
+                            "leakage_check",
+                            platform,
+                            f"{ctx}.match references private/dev header {m.group(0)!r}",
+                            match_val[:160],
+                        )
+                    )
+                if (
+                    "f:/novaengine" in norm_lower
+                    or "c:/users/" in norm_lower
+                    or norm_lower.startswith("/home/")
+                    or (
+                        norm_lower.startswith("/users/")
+                        and _HOSTED_CI_POSIX_PREFIX_RE.fullmatch(norm_lower.rstrip("/")) is None
+                    )
+                ):
+                    findings.append(
+                        Finding(
+                            "RUNTIME_PROVENANCE_FORBIDDEN_LOCAL_MATCH",
+                            "leakage_check",
+                            platform,
+                            f"{ctx}.match leaks disallowed developer/workspace path {match_val!r}",
+                            match_val[:160],
+                        )
+                    )
 
 
 def _validate_delivery_slot(
@@ -813,33 +1199,43 @@ def validate_target_report(
                     Finding(rule_id, "leakage_check", platform, f"shipping leakage detected: {flag_name}=true")
                 )
 
-        iso_ref = leak.get("shippingIsolationReport")
-        if iso_ref is not None:
+        iso_refs: list[tuple[str, Any]] = []
+        for ref_name in ("shippingIsolationReport", "isolationReport"):
+            if leak.get(ref_name) is not None:
+                iso_refs.append((ref_name, leak[ref_name]))
+
+        for ref_name, iso_ref in iso_refs:
             iso_doc: dict[str, Any] | None = None
             if isinstance(iso_ref, dict) and iso_ref.get("schema") == SCHEMA_SHIPPING_ISOLATION:
                 iso_doc = iso_ref
             elif isinstance(iso_ref, dict) and "path" in iso_ref and "sha256" in iso_ref and base_dir is not None:
-                iso_path = _resolve_child_path(base_dir, iso_ref["path"], f"{platform}.shippingIsolationReport")
-                iso_doc, _ = _load_json_file(iso_path, f"{platform}.shippingIsolationReport", pin=iso_ref["sha256"])
+                iso_path = _resolve_child_path(base_dir, iso_ref["path"], f"{platform}.{ref_name}")
+                iso_doc, _ = _load_json_file(iso_path, f"{platform}.{ref_name}", pin=iso_ref["sha256"])
             else:
                 findings.append(
                     Finding(
                         "INVALID_ISOLATION_REPORT_REF",
                         "leakage_check",
                         platform,
-                        "shippingIsolationReport must be a valid report object or {path, sha256} reference",
+                        f"{ref_name} must be a valid report object or {{path, sha256}} reference",
                     )
                 )
             if iso_doc is not None:
                 if iso_doc.get("schema") != SCHEMA_SHIPPING_ISOLATION:
                     findings.append(
-                        Finding("ISOLATION_REPORT_SCHEMA", "leakage_check", platform, "unexpected shippingIsolationReport schema")
+                        Finding("ISOLATION_REPORT_SCHEMA", "leakage_check", platform, f"unexpected {ref_name} schema")
                     )
                 if iso_doc.get("target") != platform:
                     findings.append(
-                        Finding("ISOLATION_REPORT_TARGET", "leakage_check", platform, "shippingIsolationReport target mismatch")
+                        Finding("ISOLATION_REPORT_TARGET", "leakage_check", platform, f"{ref_name} target mismatch")
                     )
-                if iso_doc.get("status") != "PASSED" or iso_doc.get("findingCount") != 0:
+                iso_findings = iso_doc.get("findings")
+                if (
+                    iso_doc.get("status") != "PASSED"
+                    or not _is_int(iso_doc.get("findingCount"))
+                    or iso_doc.get("findingCount") != 0
+                    or (iso_findings is not None and (not isinstance(iso_findings, list) or len(iso_findings) != 0))
+                ):
                     findings.append(
                         Finding(
                             "ISOLATION_REPORT_FAILED",
@@ -856,6 +1252,12 @@ def validate_target_report(
                             platform,
                             "attached check_shipping_isolation sha256 disagrees with entrypoints.artifactSha256",
                         )
+                    )
+                if "runtimeProvenance" in iso_doc:
+                    _validate_runtime_provenance(
+                        iso_doc["runtimeProvenance"],
+                        platform=platform,
+                        findings=findings,
                     )
 
     # ------------------------------------------------------------------

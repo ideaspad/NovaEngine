@@ -439,6 +439,222 @@ class ReleaseBundleManifestTest(unittest.TestCase):
         self.assertEqual(rc_err, 1)
         self.assertIn("cannot stat", stderr_buf.getvalue())
 
+    def _make_valid_runtime_provenance(self, platform: str = "windows") -> dict:
+        if platform == "android":
+            return {
+                "schema": agg.SCHEMA_RUNTIME_PROVENANCE,
+                "manifestSha256": _sha_hex("android-prov-manifest"),
+                "runtimeName": "Microsoft.Android.Runtime.CoreCLR.36",
+                "runtimeVersion": "36.1.2 / 10.0.14",
+                "vendor": "Microsoft Corporation",
+                "verifiedFiles": [
+                    "lib/arm64-v8a/libmonodroid.so",
+                    "lib/arm64-v8a/libassemblies.arm64-v8a.blob.so",
+                ],
+                "verifiedFindingCount": 2,
+                "verifiedFindings": [
+                    {
+                        "ruleId": "LOCAL_WORKSPACE_PATH",
+                        "category": "local_path",
+                        "location": "lib/arm64-v8a/libmonodroid.so",
+                        "match": "/Users/runner/work/1/s/android/src/native/clr/host/host.cc",
+                        "detail": "forbidden local POSIX home directory path",
+                        "encoding": "ascii",
+                        "fileSha256": _sha_hex("libmonodroid.so"),
+                        "runtimeName": "Microsoft.Android.Runtime.CoreCLR.36",
+                        "runtimeVersion": "36.1.2 / 10.0.14",
+                        "vendor": "Microsoft Corporation",
+                    },
+                    {
+                        "ruleId": "LOCAL_WORKSPACE_PATH",
+                        "category": "local_path",
+                        "location": "lib/arm64-v8a/libassemblies.arm64-v8a.blob.so",
+                        "match": "/Users/runner/work/1/s/android/src/Mono.Android/Foo.cs",
+                        "detail": "forbidden local POSIX home directory path",
+                        "encoding": "ascii",
+                        "fileSha256": _sha_hex("libassemblies.blob.so"),
+                        "runtimeName": "Microsoft.Android.Runtime.CoreCLR.36",
+                        "runtimeVersion": "36.1.2 / 10.0.14",
+                        "vendor": "Microsoft Corporation",
+                    },
+                ],
+            }
+        return {
+            "schema": agg.SCHEMA_RUNTIME_PROVENANCE,
+            "manifestSha256": _sha_hex("win-prov-manifest"),
+            "runtimeName": "Microsoft.NETCore.App",
+            "runtimeVersion": "10.0.14",
+            "vendor": "Microsoft Corporation",
+            "verifiedFiles": [
+                "dotnet/host/fxr/10.0.14/hostfxr.dll",
+                "dotnet/shared/Microsoft.NETCore.App/10.0.14/coreclr.dll",
+            ],
+            "verifiedFindingCount": 2,
+            "verifiedFindings": [
+                {
+                    "ruleId": "LOCAL_WORKSPACE_PATH",
+                    "category": "local_path",
+                    "location": "dotnet/host/fxr/10.0.14/hostfxr.dll!pdb",
+                    "match": "D:/a/_work/1/s/src/runtime/artifacts/obj/win-x64.Release/corehost/fxr/standalone/hostfxr.pdb",
+                    "detail": "forbidden local Windows build path",
+                    "encoding": "pe-codeview",
+                    "fileSha256": _sha_hex("hostfxr.dll"),
+                    "runtimeName": "Microsoft.NETCore.App",
+                    "runtimeVersion": "10.0.14",
+                    "vendor": "Microsoft Corporation",
+                    "authenticodeSubject": "CN=.NET, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
+                },
+                {
+                    "ruleId": "LOCAL_WORKSPACE_PATH",
+                    "category": "local_path",
+                    "location": "dotnet/shared/Microsoft.NETCore.App/10.0.14/coreclr.dll",
+                    "match": "D:/a/_work/1/s/src/runtime/src/coreclr/vm/ceemain.cpp",
+                    "detail": "forbidden local Windows build path",
+                    "encoding": "ascii",
+                    "fileSha256": _sha_hex("coreclr.dll"),
+                    "runtimeName": "Microsoft.NETCore.App",
+                    "runtimeVersion": "10.0.14",
+                    "vendor": "Microsoft Corporation",
+                    "authenticodeSubject": "CN=.NET, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
+                },
+            ],
+        }
+
+    # 17. Valid runtimeProvenance inside pinned external & inline shippingIsolationReport -> PASSED
+    def test_17_valid_runtime_provenance_passes_cross_verification(self) -> None:
+        targets_refs: dict = {}
+        for plat in agg.REQUIRED_PLATFORMS:
+            target_obj = _make_target_report(plat, include_isolation_report=False)
+            iso_obj: dict = {
+                "schema": agg.SCHEMA_SHIPPING_ISOLATION,
+                "target": plat,
+                "sha256": target_obj["entrypoints"]["artifactSha256"],
+                "status": "PASSED",
+                "findingCount": 0,
+                "findings": [],
+            }
+            if plat in ("windows", "android"):
+                iso_obj["runtimeProvenance"] = self._make_valid_runtime_provenance(plat)
+            _, iso_sha = self._write_json(f"iso/{plat}.json", iso_obj)
+            target_obj["leakageCheck"]["shippingIsolationReport"] = {
+                "path": f"iso/{plat}.json",
+                "sha256": iso_sha,
+            }
+            _, rep_sha = self._write_json(f"targets/{plat}.json", target_obj)
+            targets_refs[plat] = {"path": f"targets/{plat}.json", "sha256": rep_sha}
+
+        mpath, msha = self._write_json("prov_bundle.json", {"schema": agg.SCHEMA_MANIFEST, "targets": targets_refs})
+        report = agg.load_and_aggregate_manifest(mpath, pin=msha)
+        self.assertEqual(report["verdict"], "PASSED")
+        self.assertEqual(report["findingCount"], 0)
+        self.assertEqual(report["blockerCount"], 0)
+
+    # 18. Tampered verifiedFindingCount, schema, manifestSha256, and metadata -> FAILED
+    def test_18_rejects_tampered_runtime_provenance_count_and_metadata(self) -> None:
+        manifest = _make_full_manifest()
+        win_prov = self._make_valid_runtime_provenance("windows")
+        win_prov["verifiedFindingCount"] = 1  # actual len is 2
+        manifest["targets"]["windows"]["leakageCheck"]["shippingIsolationReport"]["runtimeProvenance"] = win_prov
+
+        and_prov = self._make_valid_runtime_provenance("android")
+        and_prov["schema"] = "nova.library.runtime_provenance.v0"
+        and_prov["manifestSha256"] = "not-a-sha256"
+        and_prov["vendor"] = "   "
+        and_prov["verifiedFindings"][0]["runtimeName"] = "Tampered.Runtime"
+        manifest["targets"]["android"]["leakageCheck"]["shippingIsolationReport"]["runtimeProvenance"] = and_prov
+
+        # Boolean count & null provenance must also fail closed
+        web_prov = self._make_valid_runtime_provenance("windows")
+        web_prov["verifiedFindingCount"] = True
+        web_prov["verifiedFindings"] = [web_prov["verifiedFindings"][0]]
+        manifest["targets"]["web"]["leakageCheck"]["shippingIsolationReport"]["runtimeProvenance"] = web_prov
+        manifest["targets"]["ios"]["leakageCheck"]["shippingIsolationReport"]["runtimeProvenance"] = None
+
+        report = agg.aggregate_release_bundle(manifest)
+        self.assertEqual(report["verdict"], "FAILED")
+        self.assertEqual(report["failedPlatforms"], ["windows", "web", "android", "ios"])
+        rule_ids = {f["ruleId"] for f in report["findings"]}
+        self.assertIn("RUNTIME_PROVENANCE_COUNT_MISMATCH", rule_ids)
+        self.assertIn("RUNTIME_PROVENANCE_SCHEMA", rule_ids)
+        self.assertIn("RUNTIME_PROVENANCE_INVALID_MANIFEST_SHA256", rule_ids)
+        self.assertIn("RUNTIME_PROVENANCE_MISSING_METADATA", rule_ids)
+        self.assertIn("RUNTIME_PROVENANCE_METADATA_MISMATCH", rule_ids)
+        self.assertIn("INVALID_RUNTIME_PROVENANCE", rule_ids)
+
+    # 19. Smuggled DEV_INSPECT_SYMBOL or other non-LOCAL_WORKSPACE_PATH rule -> FAILED
+    def test_19_rejects_non_local_path_rule_in_runtime_provenance(self) -> None:
+        manifest = _make_full_manifest()
+        win_prov = self._make_valid_runtime_provenance("windows")
+        win_prov["verifiedFindings"][0]["ruleId"] = "DEV_INSPECT_SYMBOL"
+        win_prov["verifiedFindings"][0]["category"] = "dev_inspect"
+        manifest["targets"]["windows"]["leakageCheck"]["shippingIsolationReport"]["runtimeProvenance"] = win_prov
+
+        and_prov = self._make_valid_runtime_provenance("android")
+        and_prov["verifiedFindings"][0]["ruleId"] = "NOVA_TRACE_SYMBOL"
+        manifest["targets"]["android"]["leakageCheck"]["shippingIsolationReport"]["runtimeProvenance"] = and_prov
+
+        report = agg.aggregate_release_bundle(manifest)
+        self.assertEqual(report["verdict"], "FAILED")
+        self.assertEqual(report["failedPlatforms"], ["windows", "android"])
+        win_rules = {f["ruleId"] for f in report["platforms"]["windows"]["findings"]}
+        and_rules = {f["ruleId"] for f in report["platforms"]["android"]["findings"]}
+        self.assertIn("RUNTIME_PROVENANCE_FORBIDDEN_RULE", win_rules)
+        self.assertIn("RUNTIME_PROVENANCE_FORBIDDEN_RULE", and_rules)
+
+    # 20. Smuggled forbidden debug binaries in runtimeProvenance -> FAILED
+    def test_20_rejects_forbidden_debug_binaries_in_runtime_provenance(self) -> None:
+        for debug_rel in (
+            "dotnet/shared/Microsoft.NETCore.App/10.0.14/createdump.exe",
+            "dotnet/shared/Microsoft.NETCore.App/10.0.14/mscordbi.dll",
+            "dotnet/shared/Microsoft.NETCore.App/10.0.14/mscordaccore_amd64_amd64_10.0.14.dll",
+            "dotnet/shared/Microsoft.NETCore.App/10.0.14/Microsoft.DiaSymReader.Native.amd64.dll",
+        ):
+            with self.subTest(debug_rel=debug_rel):
+                manifest = _make_full_manifest()
+                prov = self._make_valid_runtime_provenance("windows")
+                prov["verifiedFiles"].append(debug_rel)
+                prov["verifiedFindings"][0]["location"] = f"{debug_rel}!pdb"
+                manifest["targets"]["windows"]["leakageCheck"]["shippingIsolationReport"]["runtimeProvenance"] = prov
+                report = agg.aggregate_release_bundle(manifest)
+                self.assertEqual(report["verdict"], "FAILED")
+                win_rules = {f["ruleId"] for f in report["platforms"]["windows"]["findings"]}
+                self.assertIn("RUNTIME_PROVENANCE_FORBIDDEN_DEBUG_BINARY", win_rules)
+
+    # 21. Smuggled first-party Nova/game binaries & local developer match in runtimeProvenance -> FAILED
+    def test_21_rejects_first_party_binaries_and_local_workspace_match_in_provenance(self) -> None:
+        for fp_rel in (
+            "NovaGame.exe",
+            "Game.dll",
+            "NovaAndroid.dll",
+            "lib/arm64-v8a/libassemblies.arm64-v8a.blob.so!NovaAndroid.dll",
+            "lib/arm64-v8a/libnova_android_host.so",
+            "nova.wasm",
+        ):
+            with self.subTest(first_party=fp_rel):
+                manifest = _make_full_manifest()
+                prov = self._make_valid_runtime_provenance("windows")
+                prov["verifiedFiles"].append(fp_rel)
+                prov["verifiedFindings"][0]["location"] = fp_rel
+                manifest["targets"]["windows"]["leakageCheck"]["shippingIsolationReport"]["runtimeProvenance"] = prov
+                report = agg.aggregate_release_bundle(manifest)
+                self.assertEqual(report["verdict"], "FAILED")
+                win_rules = {f["ruleId"] for f in report["platforms"]["windows"]["findings"]}
+                self.assertIn("RUNTIME_PROVENANCE_FORBIDDEN_FIRST_PARTY_BINARY", win_rules)
+
+        # Disallowed local workspace path or unlisted file smuggled via isolationReport alias
+        manifest = _make_full_manifest()
+        prov = self._make_valid_runtime_provenance("windows")
+        prov["verifiedFindings"][0]["match"] = "F:/NovaEngine/engine/library/src/host.cpp"
+        prov["verifiedFindings"][1]["location"] = "dotnet/shared/Microsoft.NETCore.App/10.0.14/unlisted.dll"
+        iso_alias = manifest["targets"]["windows"]["leakageCheck"].pop("shippingIsolationReport")
+        iso_alias["runtimeProvenance"] = prov
+        manifest["targets"]["windows"]["leakageCheck"]["isolationReport"] = iso_alias
+        report = agg.aggregate_release_bundle(manifest)
+        self.assertEqual(report["verdict"], "FAILED")
+        win_rules = {f["ruleId"] for f in report["platforms"]["windows"]["findings"]}
+        self.assertIn("RUNTIME_PROVENANCE_FORBIDDEN_LOCAL_MATCH", win_rules)
+        self.assertIn("RUNTIME_PROVENANCE_UNLISTED_FILE", win_rules)
+
 
 if __name__ == "__main__":
     unittest.main()
