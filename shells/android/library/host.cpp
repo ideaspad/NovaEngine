@@ -32,7 +32,6 @@ constexpr const char* kBackendName = "gles3";
 struct AndroidHost {
     app::Application application{};
     ANativeWindow* window = nullptr;
-    void* entry = nullptr;
     uint64_t frame = 0;
     uint64_t generation = 1;
     bool started = false;
@@ -40,6 +39,7 @@ struct AndroidHost {
     Status stopError = Status::Ok;
     bool active = false;
     bool lost = false;
+    bool loggedTickFailure = false;
     bool read = true;
     uint8_t* pixels = nullptr;
     size_t capacity = 0;
@@ -57,8 +57,8 @@ void ResetHostState() noexcept {
     g_host.lost = false;
     g_host.frame = 0;
     g_host.generation = 1;
+    g_host.loggedTickFailure = false;
     g_host.read = true;
-    g_host.entry = nullptr;
     g_host.dirP[0] = '\0';
     g_host.dirQ[0] = '\0';
 }
@@ -100,60 +100,6 @@ Status BuildConfig(ANativeWindow* window, uint32_t width, uint32_t height, uint6
         return Status::Incompatible;
     }
 #endif
-    return Status::Ok;
-}
-
-Status RecreateApplication(ANativeWindow* nextWin, uint32_t width, uint32_t height, uint64_t generation) noexcept {
-#if NOVA_LIBRARY_MANAGED
-    if (!g_host.entry) {
-        ANativeWindow_release(nextWin);
-        return Status::Incompatible;
-    }
-#else
-    if (g_host.entry) {
-        ANativeWindow_release(nextWin);
-        return Status::Incompatible;
-    }
-#endif
-    const Status stopped = DrainStop(g_host.application);
-    if (stopped != Status::Ok) {
-        ANativeWindow_release(nextWin);
-        if (stopped != Status::Pending) {
-            ReleasePixelBuffer();
-            if (g_host.window && g_host.window != nextWin) {
-                ANativeWindow_release(g_host.window);
-                g_host.window = nullptr;
-            }
-            ResetHostState();
-        }
-        return stopped;
-    }
-    app::Config config{};
-    Status result = BuildConfig(nextWin, width, height, generation, g_host.entry, config);
-    if (result == Status::Ok) {
-        result = app::Open(g_host.application, config);
-    }
-    if (result == Status::Ok) {
-        result = SetSuspended(g_host.application.runtime, true);
-    }
-    if (result != Status::Ok) {
-        (void)DrainStop(g_host.application);
-        ReleasePixelBuffer();
-        ANativeWindow_release(nextWin);
-        if (g_host.window && g_host.window != nextWin) {
-            ANativeWindow_release(g_host.window);
-            g_host.window = nullptr;
-        }
-        ResetHostState();
-        return result;
-    }
-    if (g_host.window && g_host.window != nextWin) {
-        ANativeWindow_release(g_host.window);
-    }
-    g_host.window = nextWin;
-    g_host.frame = 0;
-    g_host.lost = false;
-    g_host.read = true;
     return Status::Ok;
 }
 
@@ -273,18 +219,76 @@ Status LogState(int flags) noexcept {
     return Status::Ok;
 }
 
+const char* TickStage(const app::Frame& frame, Status status) noexcept {
+    const auto& report = frame.report;
+    if (!report.closed) {
+        return "no-report";
+    }
+    if (!report.submitted) {
+        RuntimeFailures failures{};
+        const auto& last = failures.lastFrame;
+        if (QueryFailures(g_host.application.runtime, kFailureVersion, sizeof(failures), &failures) == Status::Ok &&
+            report.token.runtime == failures.token && last.frameId == report.token.frameId && last.status == status) {
+            switch (last.point) {
+                case FailurePoint::Delivery:
+                    return "delivery";
+                case FailurePoint::Game:
+                    return "game";
+                case FailurePoint::Submit:
+                    return "submit";
+                default:
+                    break;
+            }
+        }
+        return "runtime";
+    }
+    // Validate checks presentation before readback. An unfilled receipt has
+    // Unavailable defaults and does not prove that either operation ran.
+    const auto& receipt = frame.receipt;
+    if (receipt.frame == report.token && receipt.token.runtime == report.token.runtime && receipt.token.value) {
+        if (receipt.present == status) {
+            return "present";
+        }
+        if (receipt.present == Status::Ok && g_host.read && receipt.readback == status) {
+            return "readback";
+        }
+    }
+    return "post-submit";
+}
+
+Status TickFailure(Status status, const app::Frame& frame, const char* stage = nullptr) noexcept {
+    if (status == Status::Pending || status == Status::Cancelled || g_host.loggedTickFailure) {
+        return status;
+    }
+    g_host.loggedTickFailure = true;
+    const auto& report = frame.report;
+    const auto& gpu = frame.gpu;
+    const auto& receipt = frame.receipt;
+    // Independent of the strict application, surface and present event stream.
+    __android_log_print(
+        ANDROID_LOG_ERROR, kLogTag,
+        "NOVA_TICK_FAILURE backend=%s stage=%s status=%d hostFrame=%" PRIu64 " frame=%" PRIu64
+        " entered=%d closed=%d submitted=%d firstError=%d gpuState=%u gpuError=%d gpuSubmitted=%" PRIu64
+        " gpuPresented=%" PRIu64 " device=%" PRIu64 " submission=%" PRIu64 " token=%" PRIu64 " present=%d readback=%d",
+        kBackendName, stage ? stage : TickStage(frame, status), Result(status), g_host.frame, report.token.frameId,
+        report.entered, report.closed, report.submitted, Result(report.firstError), static_cast<unsigned>(gpu.state),
+        Result(gpu.lastError), gpu.submitted, gpu.presented, gpu.device, receipt.submission, receipt.token.value,
+        Result(receipt.present), Result(receipt.readback));
+    return status;
+}
+
 Status Present(const app::Frame& frame) noexcept {
     InputState input{};
     const Status queried = QueryInput(g_host.application.runtime, input);
     if (queried != Status::Ok) {
-        return queried;
+        return TickFailure(queried, frame, "host-input");
     }
     const g::Receipt& receipt = frame.receipt;
     if (receipt.readback != Status::Ok || receipt.width != g_host.application.surface.width ||
         receipt.height != g_host.application.surface.height || receipt.frame != frame.report.token ||
         receipt.token.device != frame.gpu.device ||
         receipt.targetGeneration != g_host.application.surface.generation) {
-        return Status::Stale;
+        return TickFailure(Status::Stale, frame, "host-pixels");
     }
     const size_t offset = (size_t{receipt.height / 2} * receipt.width + receipt.width / 2) * 4;
     const uint8_t* pixel = g_host.pixels + offset;
@@ -344,7 +348,6 @@ int NovaAndroidStart(void* entry, void* nativeWindow, const char* contentRoot, i
         return Result(reserved);
     }
     g_host.window = window;
-    g_host.entry = entry;
     g_host.frame = 0;
     g_host.generation = 1;
     g_host.started = true;
@@ -395,6 +398,9 @@ int NovaAndroidState(int flags, void* nativeWindow, int width, int height) noexc
         if (mem != Status::Ok) {
             return Result(mem);
         }
+        if (g_host.generation == UINT64_MAX) {
+            return Result(Status::Capacity);
+        }
         ANativeWindow* nextWin = static_cast<ANativeWindow*>(nativeWindow);
         if (nextWin != g_host.window) {
             ANativeWindow_acquire(nextWin);
@@ -403,30 +409,13 @@ int NovaAndroidState(int flags, void* nativeWindow, int width, int height) noexc
         target.window = nextWin;
         target.width = static_cast<uint32_t>(width);
         target.height = static_cast<uint32_t>(height);
-        target.generation = ++g_host.generation;
+        target.generation = g_host.generation + 1;
 
-        Status changed = Status::Ok;
-        bool reopened = false;
-        if (g_host.lost || windowChanged) {
-            changed = app::Recover(application, target);
-            if (changed == Status::Conflict) {
-                // Display is still Ready (driver did not report device loss).
-                // On the same ANativeWindow, Resize reconfigures the swapchain in-place;
-                // on a newly created ANativeWindow, cleanly recreate the Application.
-                if (!windowChanged) {
-                    changed = app::Resize(application, target);
-                    if (changed == Status::Unavailable) {
-                        g::Stats gpu{};
-                        if (g::Inspect(*application.display, gpu) == Status::Ok && gpu.state == g::State::Lost) {
-                            changed = app::Recover(application, target);
-                        }
-                    }
-                } else {
-                    reopened = true;
-                    changed = RecreateApplication(nextWin, target.width, target.height, target.generation);
-                }
-            }
-        } else {
+        // Replacing the Android surface is not an application restart. Keep
+        // the same Runtime, delivery mount, input serials and game session.
+        const bool replace = g_host.lost || windowChanged;
+        Status changed = replace ? app::Recover(application, target) : Status::Ok;
+        if (!replace || (changed == Status::Conflict && !windowChanged)) {
             changed = app::Resize(application, target);
             if (changed == Status::Unavailable) {
                 g::Stats gpu{};
@@ -435,14 +424,14 @@ int NovaAndroidState(int flags, void* nativeWindow, int width, int height) noexc
                 }
             }
         }
-
         if (changed != Status::Ok) {
-            if (!reopened && nextWin != g_host.window) {
+            if (windowChanged) {
                 ANativeWindow_release(nextWin);
             }
             return Result(changed);
         }
-        if (!reopened && nextWin != g_host.window) {
+        g_host.generation = target.generation;
+        if (windowChanged) {
             if (g_host.window) {
                 ANativeWindow_release(g_host.window);
             }
@@ -511,20 +500,34 @@ int NovaAndroidTick() noexcept {
     if (tick != Status::Ok) {
         g::Stats gpu{};
         if (g::Inspect(*application.display, gpu) == Status::Ok && gpu.state == g::State::Lost) {
-            (void)Suspend();
+            // A submit that lost the device can still have consumed a game
+            // frame. Match the real token before advancing, and never replay it.
+            if (frame.report.closed) {
+                if (!frame.report.entered || frame.report.token.runtime != application.runtime ||
+                    frame.report.token.frameId != g_host.frame + 1) {
+                    return Result(TickFailure(Status::Stale, frame, "lost-report"));
+                }
+                g_host.frame = frame.report.token.frameId;
+            }
             g_host.lost = true;
-            return Result(frame.report.closed ? Status::Cancelled : Status::Pending);
+            const Status paused = Suspend();
+            if (paused != Status::Ok) {
+                return Result(TickFailure(paused, frame, "suspend"));
+            }
+            // Both paths cancelled pointer capture. Tell the shell to drop
+            // the matching finger even if no frame was opened before loss.
+            return Result(Status::Cancelled);
         }
-        return Result(tick);
+        return Result(TickFailure(tick, frame));
     }
     if (!frame.report.entered || !frame.report.closed || !frame.report.submitted ||
         frame.report.token.frameId != g_host.frame + 1 || frame.receipt.present != Status::Ok) {
-        return Result(Status::Failed);
+        return Result(TickFailure(Status::Failed, frame, "host-report"));
     }
     g_host.frame = frame.report.token.frameId;
     const Status receipts = Receipts();
     if (receipts != Status::Ok) {
-        return Result(receipts);
+        return Result(TickFailure(receipts, frame, "input-receipts"));
     }
     g_host.read = frame.outfit != frame.desired && frame.change.phase != r::Phase::Rejected &&
                   frame.change.phase != r::Phase::Cancelled;

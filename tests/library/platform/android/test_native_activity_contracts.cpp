@@ -530,7 +530,7 @@ void CaseLifecycleAndResize(const char* tempDir) noexcept {
     NOVA_CHECK(nova::na_stubs::StateCount() == 0);
     NOVA_CHECK(nova::na_stubs::TickCount() == 0);
 
-    // Second window create succeeds -> started=true, SyncState(kActive), NovaAndroidTick called.
+    // Second window create succeeds. The first ready vsync drives the tick.
     nova::na_stubs::SetNextStartStatus(0);
     cb.onNativeWindowCreated(&act, &win);
     NOVA_CHECK(nova::na_stubs::StartCount() == 2);
@@ -538,6 +538,9 @@ void CaseLifecycleAndResize(const char* tempDir) noexcept {
     NOVA_CHECK(nova::na_stubs::LastStateFlags() == kActive);
     NOVA_CHECK(nova::na_stubs::LastStateWidth() == 1080);
     NOVA_CHECK(nova::na_stubs::LastStateHeight() == 2400);
+    NOVA_CHECK(nova::na_stubs::PendingFrames() == 1);
+    NOVA_CHECK(nova::na_stubs::TickCount() == 0);
+    nova::na_stubs::Vsync();
     NOVA_CHECK(nova::na_stubs::TickCount() == 1);
 
     // Orientation resize -> landscape 2400x1080.
@@ -547,6 +550,7 @@ void CaseLifecycleAndResize(const char* tempDir) noexcept {
     NOVA_CHECK(nova::na_stubs::LastStateFlags() == kActive);
     NOVA_CHECK(nova::na_stubs::LastStateWidth() == 2400);
     NOVA_CHECK(nova::na_stubs::LastStateHeight() == 1080);
+    nova::na_stubs::Vsync();
     NOVA_CHECK(nova::na_stubs::TickCount() == 2);
 
     // Pause -> Stop -> Destroy.
@@ -556,6 +560,128 @@ void CaseLifecycleAndResize(const char* tempDir) noexcept {
     NOVA_CHECK(nova::na_stubs::LastStateFlags() == (kFocus | kSized));
     cb.onDestroy(&act);
     NOVA_CHECK(act.instance == nullptr);
+}
+
+void CaseFramePump(const char* tempDir) noexcept {
+    namespace st = nova::na_stubs;
+    st::Reset();
+    ANativeActivityCallbacks cb{};
+    ANativeActivity act{};
+    AAssetManager assets{};
+    act.callbacks = &cb;
+    act.assetManager = &assets;
+    act.internalDataPath = tempDir;
+    ANativeWindow win{1080, 2400};
+    AInputQueue queue{};
+    ANativeActivity_onCreate(&act, nullptr, 0);
+    cb.onInputQueueCreated(&act, &queue);
+    cb.onStart(&act);
+    cb.onResume(&act);
+    cb.onNativeWindowCreated(&act, &win);
+    NOVA_CHECK(st::PendingFrames() == 0);
+    cb.onWindowFocusChanged(&act, 1);
+    cb.onResume(&act);
+    cb.onNativeWindowResized(&act, &win);
+    NOVA_CHECK(st::PendingFrames() == 1);
+    st::Vsync();
+    NOVA_CHECK(st::TickCount() == 1);
+
+    // A single tap can queue work which spans several later frames.
+    st::PushMotionEvent(queue, AMOTION_EVENT_ACTION_DOWN, 1, 100.0f, 200.0f);
+    st::PushMotionEvent(queue, AMOTION_EVENT_ACTION_UP, 1, 100.0f, 200.0f);
+    queue.callback(0, 0, queue.callbackData);
+    NOVA_CHECK(st::InputCount() == 2);
+    NOVA_CHECK(st::TickCount() == 1);
+    const uint32_t beforeIdle = st::StateCount();
+    for (uint32_t n = 0; n < 60; ++n) {
+        NOVA_CHECK(st::PendingFrames() == 1);
+        st::Vsync();
+        NOVA_CHECK(st::TickCount() == n + 2);
+    }
+    NOVA_CHECK(st::StateCount() == beforeIdle);
+
+    // A pending resize is retried once per frame before another tick.
+    st::SetNextStateStatus(1);
+    win.width = 2400;
+    win.height = 1080;
+    cb.onNativeWindowResized(&act, &win);
+    st::SetNextStateStatus(1);
+    st::Vsync();
+    NOVA_CHECK(st::StateCount() == beforeIdle + 2);
+    NOVA_CHECK(st::TickCount() == 61);
+    NOVA_CHECK(st::PendingFrames() == 1);
+    st::Vsync();
+    NOVA_CHECK(st::TickCount() == 62);
+    NOVA_CHECK(st::StateCount() == beforeIdle + 3);
+    NOVA_CHECK(st::LastStateWidth() == 2400);
+    NOVA_CHECK(st::LastStateHeight() == 1080);
+
+    // Pending keeps the active capture. A lost device cancels it inside
+    // the host, so an UP before the next state sync must stay in the shell.
+    st::PushMotionEvent(queue, AMOTION_EVENT_ACTION_DOWN, 2, 100.0f, 200.0f);
+    queue.callback(0, 0, queue.callbackData);
+    NOVA_CHECK(st::InputCount() == 3);
+    st::SetNextTickStatus(1);
+    st::Vsync();
+    NOVA_CHECK(st::TickCount() == 63);
+    st::PushMotionEvent(queue, AMOTION_EVENT_ACTION_UP, 2, 100.0f, 200.0f);
+    queue.callback(0, 0, queue.callbackData);
+    NOVA_CHECK(st::InputCount() == 4);
+    cb.onResume(&act);
+    st::PushMotionEvent(queue, AMOTION_EVENT_ACTION_DOWN, 3, 100.0f, 200.0f);
+    queue.callback(0, 0, queue.callbackData);
+    NOVA_CHECK(st::InputCount() == 5);
+    st::SetNextTickStatus(8);
+    st::Vsync();
+    NOVA_CHECK(st::TickCount() == 64);
+    NOVA_CHECK(st::StateCount() == beforeIdle + 4);
+    st::PushMotionEvent(queue, AMOTION_EVENT_ACTION_UP, 3, 100.0f, 200.0f);
+    queue.callback(0, 0, queue.callbackData);
+    NOVA_CHECK(st::InputCount() == 5);
+    st::Vsync();
+    NOVA_CHECK(st::TickCount() == 65);
+    NOVA_CHECK(st::StateCount() == beforeIdle + 5);
+    st::PushMotionEvent(queue, AMOTION_EVENT_ACTION_DOWN, 4, 100.0f, 200.0f);
+    st::PushMotionEvent(queue, AMOTION_EVENT_ACTION_UP, 4, 100.0f, 200.0f);
+    queue.callback(0, 0, queue.callbackData);
+    NOVA_CHECK(st::InputCount() == 7);
+
+    // The NDK may deliver a posted callback after a pause, focus loss, or surface change.
+    cb.onPause(&act);
+    st::Vsync();
+    NOVA_CHECK(st::TickCount() == 65 && st::PendingFrames() == 0);
+    cb.onResume(&act);
+    cb.onWindowFocusChanged(&act, 0);
+    st::Vsync();
+    NOVA_CHECK(st::TickCount() == 65 && st::PendingFrames() == 0);
+    cb.onWindowFocusChanged(&act, 1);
+    cb.onNativeWindowDestroyed(&act, &win);
+    cb.onNativeWindowCreated(&act, &win);
+    NOVA_CHECK(st::PendingFrames() == 2);
+    st::Vsync();
+    NOVA_CHECK(st::TickCount() == 66 && st::PendingFrames() == 1);
+
+    // The next Activity may reuse the same memory. Old callbacks cannot tick it.
+    cb.onDestroy(&act);
+    NOVA_CHECK(queue.callback == nullptr);
+    NOVA_CHECK(st::StopCount() == 1);
+    ANativeActivity_onCreate(&act, nullptr, 0);
+    cb.onResume(&act);
+    cb.onWindowFocusChanged(&act, 1);
+    cb.onNativeWindowCreated(&act, &win);
+    NOVA_CHECK(st::PendingFrames() == 2);
+    st::Vsync();
+    NOVA_CHECK(st::TickCount() == 67 && st::PendingFrames() == 1);
+    NOVA_CHECK(st::FinishCount() == 0);
+    st::SetNextTickStatus(9);
+    st::Vsync();
+    NOVA_CHECK(st::FinishCount() == 1);
+    NOVA_CHECK(HasLogContaining("NovaAndroidTick failed status=9"));
+    cb.onResume(&act);
+    st::Vsync();
+    NOVA_CHECK(st::TickCount() == 68 && st::PendingFrames() == 0);
+    cb.onDestroy(&act);
+    NOVA_CHECK(st::StopCount() == 2);
 }
 
 } // namespace
@@ -577,6 +703,8 @@ int main(int argc, char** argv) {
         CaseDestroyYieldAndFallback();
     } else if (strcmp(selected, "lifecycle") == 0) {
         CaseLifecycleAndResize(tempDir);
+    } else if (strcmp(selected, "frame_pump") == 0) {
+        CaseFramePump(tempDir);
     } else {
         fprintf(stderr, "Unknown NativeActivity contract test case: %s\n", selected);
         return 2;

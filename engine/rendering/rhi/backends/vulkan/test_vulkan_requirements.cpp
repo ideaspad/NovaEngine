@@ -166,6 +166,48 @@ constexpr bool CheckDeviceGates() {
     return !overflow.CanCreateDevice();
 }
 
+// The same measured capabilities must survive all three selections. Only an
+// explicit validation request may use modern rendering without present fences.
+constexpr bool CheckMaintenanceFallback(const Startup& automatic) {
+    if (!automatic.CanCreateDevice() || automatic.selected != 0u || automatic.candidatePath != ExecutionPath::Classic ||
+        automatic.enabledVersion != kVersion11 || automatic.enhanced || automatic.CandidateUsesModernRendering() ||
+        automatic.CandidateUsesPresentFences() || automatic.DeviceExtensionsToEnable() != Swapchain ||
+        automatic.DeviceFeaturesToEnable() != (Device11 | Swapchain)) {
+        return false;
+    }
+    const Adapter& input = automatic.adapters[0];
+    if (input.supportedPath != ExecutionPath::Modern || input.candidatePath != ExecutionPath::Classic ||
+        (input.restrictionReasons &
+         (RestrictionMissingPresentMaintenanceDevice | RestrictionMissingPresentMaintenanceInstance)) == 0u) {
+        return false;
+    }
+    constexpr PathRequest requests[] = {PathRequest::Auto, PathRequest::Modern};
+    for (PathRequest request : requests) {
+        auto state = Begin(automatic.loaderVersion, automatic.availableInstance | kValidation, true, request);
+        state.adapterCount = 1;
+        state.Record(input);
+        const auto& rec = state.adapters[0];
+        const bool experiment = request == PathRequest::Modern;
+        const auto path = experiment ? ExecutionPath::Modern : ExecutionPath::Classic;
+        if (!state.CanCreateDevice() || rec.supportedPath != ExecutionPath::Modern || rec.candidatePath != path ||
+            state.candidatePath != path || state.enhanced || state.CandidateUsesModernRendering() != experiment ||
+            state.CandidateUsesPresentFences() || state.enabledVersion != (experiment ? kVersion13 : kVersion11) ||
+            state.DeviceExtensionsToEnable() != Swapchain ||
+            state.DeviceFeaturesToEnable() != (experiment ? (Swapchain | kModernDevice) : (Swapchain | Device11)) ||
+            state.restrictionReasons != input.restrictionReasons || rec.available != input.available ||
+            rec.UnqueriedFeaturesMask() != input.UnqueriedFeaturesMask() ||
+            rec.FailedQueryFeaturesMask() != input.FailedQueryFeaturesMask() ||
+            rec.UnsupportedFeaturesMask() != input.UnsupportedFeaturesMask()) {
+            return false;
+        }
+        state.MarkReady();
+        if (state.finalPolicy != path || state.UsesModernRendering() != experiment || state.UsesPresentFences()) {
+            return false;
+        }
+    }
+    return true;
+}
+
 constexpr bool CheckThreeTierSelection() {
     constexpr uint32_t versions[] = {kVersion11, kVersion12, kVersion13, kVersion13 + 260u, kVersion14};
     for (uint32_t loader : versions) {
@@ -185,16 +227,17 @@ constexpr bool CheckThreeTierSelection() {
                     return false;
                 }
             }
-            // 2. Modern capabilities (DR + Sync2 + Timeline, no present fence): Modern when both >= 1.3, else Classic.
+            // 2. With rendering features alone, Auto still requires Classic on all versions.
             {
                 auto state = Begin(loader, kAllInstance);
                 state.adapterCount = 1;
                 state.Record(Candidate(driver, kModernOnlyDevice));
                 const bool is13 = loader >= kVersion13 && driver >= kVersion13;
-                const ExecutionPath expectedPath = is13 ? ExecutionPath::Modern : ExecutionPath::Classic;
-                if (!state.CanCreateDevice() || state.candidatePath != expectedPath || state.enhanced ||
-                    state.CandidateUsesModernRendering() != is13 || state.CandidateUsesPresentFences() ||
-                    state.enabledVersion != (is13 ? kVersion13 : kVersion11)) {
+                const ExecutionPath supported = is13 ? ExecutionPath::Modern : ExecutionPath::Classic;
+                if (!state.CanCreateDevice() || state.candidatePath != ExecutionPath::Classic || state.enhanced ||
+                    state.CandidateUsesModernRendering() || state.CandidateUsesPresentFences() ||
+                    state.enabledVersion != kVersion11 || state.adapters[0].supportedPath != supported ||
+                    (is13 && !CheckMaintenanceFallback(state))) {
                     return false;
                 }
             }
@@ -211,7 +254,8 @@ constexpr bool CheckThreeTierSelection() {
         }
     }
 
-    // Removing each single optional/enhanced bit selects Modern (if present-maintenance bit) or Classic (if 1.3/render bit).
+    // Removing any enhanced condition selects Classic in Auto. Only missing maintenance
+    // leaves enough capability to request the Modern validation experiment.
     for (uint32_t bit = 1; bit <= Timeline; bit <<= 1) {
         if ((bit & (kEnhancedInstance | kEnhancedDevice)) == 0) {
             continue;
@@ -220,17 +264,15 @@ constexpr bool CheckThreeTierSelection() {
         state.adapterCount = 1;
         state.Record(Candidate(bit == Device13 ? kVersion12 : kVersion13, kAllDevice & ~bit));
         const bool presentMaintOnly = (bit & (kPresentMaintenanceInstance | kPresentMaintenanceDevice)) != 0u;
-        const ExecutionPath expectedPath = presentMaintOnly ? ExecutionPath::Modern : ExecutionPath::Classic;
-        const uint32_t expectedVersion = presentMaintOnly ? kVersion13 : kVersion11;
-        if (!state.CanCreateDevice() || state.enhanced || state.candidatePath != expectedPath ||
-            state.enabledVersion != expectedVersion ||
+        const ExecutionPath supported = presentMaintOnly ? ExecutionPath::Modern : ExecutionPath::Classic;
+        if (!state.CanCreateDevice() || state.enhanced || state.candidatePath != ExecutionPath::Classic ||
+            state.enabledVersion != kVersion11 || state.adapters[0].supportedPath != supported ||
             state.adapters[0].MissingEnhanced() != (bit & kEnhancedDevice) ||
             state.adapters[0].MissingModern() != (bit & kModernDevice) ||
             state.adapters[0].MissingPresentMaintenance() != (bit & kPresentMaintenanceDevice)) {
             return false;
         }
-        if (presentMaintOnly && (state.DeviceExtensionsToEnable() != Swapchain ||
-                                 state.DeviceFeaturesToEnable() != (Swapchain | kModernDevice))) {
+        if (presentMaintOnly && !CheckMaintenanceFallback(state)) {
             return false;
         }
     }
@@ -258,7 +300,7 @@ constexpr bool CheckQueryStatesAndIsolation() {
     }
 
     // 2. Vulkan 1.3 adapter missing VK_EXT_swapchain_maintenance1:
-    //    Rendering features ARE queried and Supported; presentFences is Unqueried (NOT hardware defect!); selects Modern.
+    //    Rendering features are supported. The unavailable extension prevents the fence query.
     {
         auto state = Begin(kVersion13, kAllInstance);
         state.adapterCount = 1;
@@ -268,8 +310,7 @@ constexpr bool CheckQueryStatesAndIsolation() {
         // presentFences intentionally skipped -> Unqueried
         state.Record(a);
         const Adapter& rec = state.adapters[0];
-        if (!state.CanCreateDevice() || state.candidatePath != ExecutionPath::Modern ||
-            state.enabledVersion != kVersion13 || rec.presentFences != QueryState::Unqueried ||
+        if (!CheckMaintenanceFallback(state) || rec.presentFences != QueryState::Unqueried ||
             (rec.UnsupportedFeaturesMask() & PresentFences) != 0u ||
             (rec.UnsupportedFeaturesMask() & SwapchainMaintenance) == 0u ||
             (rec.UnqueriedFeaturesMask() & PresentFences) == 0u ||
@@ -282,7 +323,7 @@ constexpr bool CheckQueryStatesAndIsolation() {
     }
 
     // 3. Vulkan 1.3 adapter missing instance VK_EXT_surface_maintenance1:
-    //    Instance is still 1.3, rendering features queried & Supported, presentFences Unqueried -> Modern!
+    //    The instance remains 1.3 and rendering features are queried independently.
     {
         auto state = Begin(kVersion13, kInstance);
         state.adapterCount = 1;
@@ -291,16 +332,15 @@ constexpr bool CheckQueryStatesAndIsolation() {
         a.SetRenderFeatureStates(QueryState::Supported, QueryState::Supported, QueryState::Supported);
         state.Record(a);
         const Adapter& rec = state.adapters[0];
-        if (!state.CanCreateDevice() || state.instanceVersion != kVersion13 ||
-            state.candidatePath != ExecutionPath::Modern || rec.presentFences != QueryState::Unqueried ||
-            (rec.UnsupportedFeaturesMask() & PresentFences) != 0u ||
+        if (!CheckMaintenanceFallback(state) || state.instanceVersion != kVersion13 ||
+            rec.presentFences != QueryState::Unqueried || (rec.UnsupportedFeaturesMask() & PresentFences) != 0u ||
             (state.restrictionReasons & RestrictionMissingPresentMaintenanceInstance) == 0u) {
             return false;
         }
     }
 
     // 4. Vulkan 1.3 adapter with VK_EXT_swapchain_maintenance1 but swapchainMaintenance1 == VK_FALSE:
-    //    presentFences is explicitly Unsupported (not Unqueried!) -> Modern.
+    //    Explicitly unsupported fences differ from a skipped query.
     {
         auto state = Begin(kVersion13, kAllInstance);
         state.adapterCount = 1;
@@ -310,9 +350,23 @@ constexpr bool CheckQueryStatesAndIsolation() {
         a.SetPresentFenceState(QueryState::Unsupported);
         state.Record(a);
         const Adapter& rec = state.adapters[0];
-        if (!state.CanCreateDevice() || state.candidatePath != ExecutionPath::Modern ||
+        if (!CheckMaintenanceFallback(state) ||
+            state.restrictionReasons != RestrictionMissingPresentMaintenanceDevice ||
             rec.presentFences != QueryState::Unsupported || (rec.UnsupportedFeaturesMask() & PresentFences) == 0u ||
             (rec.UnqueriedFeaturesMask() & PresentFences) != 0u) {
+            return false;
+        }
+
+        // A failed fence query is neither unsupported nor unqueried. Do not lose the reason for fallback.
+        auto failed = Begin(kVersion13, kAllInstance);
+        failed.adapterCount = 1;
+        a.SetPresentFenceState(QueryState::QueryFailed);
+        failed.Record(a);
+        const auto& failedAdapter = failed.adapters[0];
+        if (!CheckMaintenanceFallback(failed) || failedAdapter.FailedQueryFeaturesMask() != PresentFences ||
+            failedAdapter.UnsupportedFeaturesMask() != 0u || failedAdapter.UnqueriedFeaturesMask() != 0u ||
+            failed.restrictionReasons != (RestrictionMissingPresentMaintenanceDevice | RestrictionAdapterQueryFailed |
+                                          RestrictionFeatureQueryUnavailable)) {
             return false;
         }
     }
@@ -453,20 +507,32 @@ constexpr bool CheckForcedValidationPath() {
 }
 
 constexpr bool CheckMultiGpuTieBreak() {
-    // 1. Classic then Modern -> Modern wins; subsequent Modern preserves earlier Modern.
+    // Rank the execution candidates after the Auto choice. A later Modern-capable
+    // device must not displace the first Classic candidate.
     {
-        auto state = Begin(kVersion13, kAllInstance);
-        state.adapterCount = 3;
-        state.Record(Candidate(kVersion13, kAllDevice & ~Timeline));
-        state.Record(Candidate(kVersion13, kAllDevice & ~PresentFences));
-        state.Record(Candidate(kVersion13, kModernOnlyDevice));
-        if (!state.CanCreateDevice() || state.enhanced || state.candidatePath != ExecutionPath::Modern ||
-            state.selected != 1u || state.eligible != 3u) {
+        auto automatic = Begin(kVersion13, kAllInstance);
+        auto experiment = Begin(kVersion13, kAllInstance, true, PathRequest::Modern);
+        automatic.adapterCount = experiment.adapterCount = 3;
+        constexpr uint32_t devices[] = {kAllDevice & ~Timeline, kAllDevice & ~PresentFences, kModernOnlyDevice};
+        for (uint32_t available : devices) {
+            automatic.Record(Candidate(kVersion13, available));
+            experiment.Record(Candidate(kVersion13, available));
+        }
+        if (!automatic.CanCreateDevice() || automatic.enhanced || automatic.candidatePath != ExecutionPath::Classic ||
+            automatic.selected != 0u || automatic.eligible != 3u ||
+            automatic.restrictionReasons != RestrictionMissingModernRenderFeatures ||
+            automatic.adapters[1].supportedPath != ExecutionPath::Modern ||
+            automatic.adapters[1].candidatePath != ExecutionPath::Classic) {
+            return false;
+        }
+        // An explicit Modern experiment skips the first adapter and takes the first compatible one.
+        if (!experiment.CanCreateDevice() || experiment.enhanced || experiment.candidatePath != ExecutionPath::Modern ||
+            experiment.selected != 1u || experiment.eligible != 2u || experiment.baseEligible != 3u) {
             return false;
         }
     }
 
-    // 2. Classic, Modern, Enhanced, Classic, Enhanced -> first Enhanced (index 2) wins.
+    // The first complete Enhanced adapter wins, even after two Classic candidates.
     {
         auto state = Begin(kVersion13, kAllInstance);
         state.adapterCount = 5;
@@ -493,38 +559,41 @@ constexpr bool CheckMultiGpuTieBreak() {
         }
     }
 
-    // 4. Adapter 0 is Modern (no present fence), Adapter 1 has present fence only -> picks 0 (Modern), never Enhanced.
-    {
-        auto state = Begin(kVersion13, kAllInstance);
+    // A device with render features and another with present fences cannot form an Enhanced adapter.
+    constexpr PathRequest requests[] = {PathRequest::Auto, PathRequest::Modern};
+    for (PathRequest request : requests) {
+        const bool experiment = request == PathRequest::Modern;
+        auto state = Begin(kVersion13, kAllInstance, experiment, request);
         state.adapterCount = 2;
         state.Record(Candidate(kVersion13, kModernOnlyDevice));
         state.Record(Candidate(kVersion13, kDevice | Device13 | SwapchainMaintenance | PresentFences));
-        if (!state.CanCreateDevice() || state.candidatePath != ExecutionPath::Modern || state.enhanced ||
-            state.selected != 0u) {
+        if (!state.CanCreateDevice() || state.enhanced || state.selected != 0u ||
+            state.adapters[0].supportedPath != ExecutionPath::Modern ||
+            state.candidatePath != (experiment ? ExecutionPath::Modern : ExecutionPath::Classic) ||
+            state.restrictionReasons != RestrictionMissingPresentMaintenanceDevice) {
             return false;
         }
     }
     return true;
 }
 
-constexpr bool CheckFailureReportingAndRebuildRecovery() {
-    // Gen 1: Candidate Modern reaches LogicalDevice, fails at Dispatch, then secondary failure at Allocator.
-    // Must preserve firstFailedStage == Dispatch, keep candidatePath == Modern, keep finalPolicy == Unready,
-    // and reject MarkReady().
+constexpr bool CheckFailedStartAndRecovery(bool experiment) {
+    // Gen 1: Dispatch fails first. Another error must not overwrite it or publish Ready.
+    const auto expected = experiment ? ExecutionPath::Modern : ExecutionPath::Classic;
     Startup state{};
-    state.requestedPath = PathRequest::Auto;
+    state.requestedPath = experiment ? PathRequest::Modern : PathRequest::Auto;
     state.ResetForRebuild();
     if (state.deviceGeneration != 1u || state.hasFailure || state.finalPolicy != ExecutionPath::Unready) {
         return false;
     }
     state.loaderVersion = kVersion13;
-    state.CheckInstance(kAllInstance, false);
+    state.CheckInstance(kAllInstance, experiment);
     state.enabledInstanceExtensions = state.InstanceExtensionsToEnable();
     state.stage = Stage::Adapters;
     state.adapterCount = 1;
     state.Record(Candidate(kVersion13, kModernOnlyDevice));
-    if (!state.CanCreateDevice() || state.candidatePath != ExecutionPath::Modern ||
-        state.finalPolicy != ExecutionPath::Unready || state.UsesModernRendering()) {
+    if (!state.CanCreateDevice() || state.candidatePath != expected || state.finalPolicy != ExecutionPath::Unready ||
+        state.UsesModernRendering()) {
         return false;
     }
     state.stage = Stage::LogicalDevice;
@@ -532,12 +601,12 @@ constexpr bool CheckFailureReportingAndRebuildRecovery() {
     state.FailAt(Stage::Dispatch);
     state.FailAt(Stage::Allocator); // Must NOT overwrite firstFailedStage!
     state.MarkReady();              // Must NOT publish Ready after failure!
-    if (!state.hasFailure || state.firstFailedStage != Stage::Dispatch || state.candidatePath != ExecutionPath::Modern ||
+    if (!state.hasFailure || state.firstFailedStage != Stage::Dispatch || state.candidatePath != expected ||
         state.finalPolicy != ExecutionPath::Unready || state.UsesModernRendering() || state.UsesPresentFences()) {
         return false;
     }
 
-    // Gen 2: Rebuild clears all failure/stale adapter state, increments generation, and succeeds on Modern.
+    // Gen 2: Clear prior failure and stale adapter data. Keep the request across device recreation.
     state.ResetForRebuild();
     if (state.deviceGeneration != 2u || state.hasFailure || state.examined != 0u || state.eligible != 0u ||
         state.selected != UINT32_MAX || state.candidatePath != ExecutionPath::Unready ||
@@ -546,22 +615,27 @@ constexpr bool CheckFailureReportingAndRebuildRecovery() {
         return false;
     }
     state.loaderVersion = kVersion13;
-    state.CheckInstance(kInstance, false); // No surface maintenance on instance -> still 1.3 Modern!
+    state.CheckInstance(kInstance | (experiment ? kValidation : 0u), experiment);
     state.enabledInstanceExtensions = state.InstanceExtensionsToEnable();
     state.stage = Stage::Adapters;
     state.adapterCount = 1;
     state.Record(Candidate(kVersion13, kModernOnlyDevice));
-    if (!state.CanCreateDevice() || state.candidatePath != ExecutionPath::Modern) {
+    if (!state.CanCreateDevice() || state.candidatePath != expected ||
+        state.adapters[0].supportedPath != ExecutionPath::Modern ||
+        (state.restrictionReasons & RestrictionMissingPresentMaintenanceInstance) == 0u) {
         return false;
     }
     state.enabledDeviceFeatures = state.DeviceFeaturesToEnable();
     state.MarkReady();
-    if (state.stage != Stage::Ready || state.hasFailure || state.finalPolicy != ExecutionPath::Modern ||
-        !state.UsesModernRendering() || state.UsesPresentFences()) {
+    if (state.stage != Stage::Ready || state.hasFailure || state.finalPolicy != expected ||
+        state.UsesModernRendering() != experiment || state.UsesPresentFences() ||
+        state.enabledVersion != (experiment ? kVersion13 : kVersion11) ||
+        state.enabledDeviceFeatures != (experiment ? (Swapchain | kModernDevice) : (Swapchain | Device11))) {
         return false;
     }
 
-    // Gen 3: Rebuild to Enhanced publishes both modern rendering and present fences.
+    // Gen 3: Return to Auto. A complete device now enables rendering and present fences.
+    state.requestedPath = PathRequest::Auto;
     state.ResetForRebuild();
     state.loaderVersion = kVersion13;
     state.CheckInstance(kAllInstance, false);
@@ -588,6 +662,10 @@ constexpr bool CheckFailureReportingAndRebuildRecovery() {
         return false;
     }
     return true;
+}
+
+constexpr bool CheckFailureReportingAndRebuildRecovery() {
+    return CheckFailedStartAndRecovery(false) && CheckFailedStartAndRecovery(true);
 }
 
 constexpr bool CheckUnknownDuplicatesAndVersionUnderflow() {

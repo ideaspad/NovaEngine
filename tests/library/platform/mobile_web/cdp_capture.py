@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import argparse
 import base64
+from collections import deque
+from contextlib import ExitStack
 import hashlib
 import http.client
 import json
@@ -23,6 +25,7 @@ import socket
 import struct
 import subprocess
 import sys
+import time
 from typing import Any, Iterable
 from urllib.parse import urlparse
 
@@ -53,8 +56,10 @@ _ANDROID_UA_VER_RE = re.compile(r"Android\s+([0-9]+(?:\.[0-9]+)*)", re.IGNORECAS
 # JavaScript expression evaluated via CDP Runtime.evaluate(returnByValue=True)
 # to gather physical device browser/WebGL2 telemetry and novaInspect visibility.
 TELEMETRY_EXPRESSION = r"""(() => {
-  const canvas = document.querySelector('#canvas') || document.createElement('canvas');
-  const gl = canvas ? canvas.getContext('webgl2') : null;
+  const canvas = document.getElementById('canvas');
+  if (!canvas || !canvas.isConnected) throw Error('missing application canvas');
+  const gl = canvas.getContext('webgl2');
+  if (!gl || gl.isContextLost()) throw Error('application WebGL2 context unavailable');
   const dbg = gl ? gl.getExtension('WEBGL_debug_renderer_info') : null;
   const unmaskedVendor = (gl && dbg) ? gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL) : null;
   const unmaskedRenderer = (gl && dbg) ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : null;
@@ -71,6 +76,33 @@ TELEMETRY_EXPRESSION = r"""(() => {
     novaInspectPresent: ('novaInspect' in globalThis) && (typeof globalThis.novaInspect === 'function'),
   };
 })()"""
+
+# The application keeps a 16:9 canvas even after a physical rotation.  Polls and
+# screenshots must not add extra samples to the two signed rotation observations.
+_LEGACY_POLL_EXPRESSION = r"""(() => {
+  const canvas = document.getElementById('canvas');
+  if (!canvas || !canvas.isConnected) throw Error('missing application canvas');
+  const rect = canvas.getBoundingClientRect();
+  return {
+    nowMs: performance.now(), innerWidth, innerHeight,
+    screenWidth: screen.width, screenHeight: screen.height,
+    angle: screen.orientation.angle, type: screen.orientation.type,
+    dpr: devicePixelRatio, x: rect.left, y: rect.top,
+    cssWidth: rect.width, cssHeight: rect.height,
+    width: canvas.width, height: canvas.height
+  };
+})()"""
+ROTATION_POLL_EXPRESSION = _LEGACY_POLL_EXPRESSION.replace("    screenWidth:", """    outerWidth, outerHeight, scrollX, scrollY,
+    visualViewport: {
+      width: visualViewport.width, height: visualViewport.height, scale: visualViewport.scale,
+      offsetLeft: visualViewport.offsetLeft, offsetTop: visualViewport.offsetTop,
+      pageLeft: visualViewport.pageLeft, pageTop: visualViewport.pageTop
+    },
+    bodyWidth: document.body.getBoundingClientRect().width,
+    bodyHeight: document.body.getBoundingClientRect().height,
+    background: getComputedStyle(document.body).backgroundColor,
+    screenWidth:""", 1)
+ROTATION_EXPRESSION = ROTATION_POLL_EXPRESSION.replace("return {", "return {__novaRotation: true,", 1)
 
 # JavaScript expression evaluated after the NOVA_WEB "stopped" event to confirm
 # development novaInspect returns null after runtime teardown.
@@ -242,6 +274,99 @@ def load_pinned_cdp_messages(path: Path, pin: str) -> list[dict[str, Any]]:
     raise CdpCaptureError(f"unsupported CDP log root type in {path}")
 
 
+def _same_json(a: Any, b: Any) -> bool:
+    # Python's == treats false and zero as identical, which is wrong for CDP.
+    return json.dumps(a, sort_keys=True, allow_nan=False) == json.dumps(b, sort_keys=True, allow_nan=False)
+
+
+def _geometry_result(command: dict, response: dict) -> dict:
+    params = command.get("params")
+    _require(command.get("method") == "Runtime.evaluate" and isinstance(params, dict)
+             and params.get("returnByValue") is True, "expected geometry observation adjacent to screenshot")
+    expr = params.get("expression")
+    # drive_chrome guards every evaluation with its page URL and time origin.
+    accepted = (ROTATION_POLL_EXPRESSION, _LEGACY_POLL_EXPRESSION)
+    guarded = (_is_str(expr) and expr.startswith("(window.top === window && location.href === ")
+               and any(expr.endswith(" ? (" + poll + ") : ({wrongPage:true})") for poll in accepted))
+    _require(guarded or expr in accepted, "unexpected screenshot geometry expression")
+    remote = response["result"].get("result")
+    _require(isinstance(remote, dict) and remote.get("type") == "object", "missing geometry result")
+    value = remote.get("value")
+    _require(isinstance(value, dict) and "__novaRotation" not in value
+             and _is_finite_number(value.get("nowMs")) and value["nowMs"] >= 0,
+             "invalid screenshot geometry observation")
+    return value
+
+
+def verify_screenshot_capture(
+    commands_path: Path, commands_pin: str, cdp_path: Path, cdp_pin: str, manifest: dict,
+) -> dict:
+    """Bind shot order, source PNG bytes and before/after observations to a pinned CDP run.
+
+    Pixel and presentation checks remain in check_screenshots.py. Only the
+    synchronous page client is accepted here, where each id has one reply.
+    """
+    commands = load_pinned_cdp_messages(commands_path, commands_pin)
+    incoming = load_pinned_cdp_messages(cdp_path, cdp_pin)
+    responses = [m for m in incoming if "id" in m]
+    _require(len(commands) == len(responses), "CDP command/response count differs")
+    shots = manifest.get("shots") if isinstance(manifest, dict) else None
+    _require(isinstance(shots, list) and shots, "missing screenshot records")
+    image_indices = []
+    for i, (cmd, reply) in enumerate(zip(commands, responses, strict=True)):
+        _require(_is_int(cmd.get("id")) and cmd["id"] == i + 1
+                 and _is_int(reply["id"]) and reply["id"] == cmd["id"],
+                 "CDP command and response ids must match in order")
+        _require(_is_str(cmd.get("method")) and cmd["method"] and "method" not in reply
+                 and "error" not in reply and isinstance(reply.get("result"), dict)
+                 and "exceptionDetails" not in reply["result"], f"failed CDP command {i + 1}")
+        if cmd["method"] == "Page.captureScreenshot":
+            image_indices.append(i)
+    _require(len(image_indices) == len(shots), "screenshot count differs from raw capture")
+    matched = []
+    for i, shot in zip(image_indices, shots, strict=True):
+        _require(isinstance(shot, dict) and _is_str(shot.get("name")) and shot["name"],
+                 "missing screenshot name")
+        _require(0 < i < len(commands) - 1, "missing adjacent geometry commands")
+        _require(_same_json(commands[i].get("params"), {
+            "format": "png", "fromSurface": True, "captureBeyondViewport": False,
+        }), "screenshot must be the original full compositor PNG")
+        before = _geometry_result(commands[i - 1], responses[i - 1])
+        after = _geometry_result(commands[i + 1], responses[i + 1])
+        _require(commands[i - 1]["params"]["expression"] == commands[i + 1]["params"]["expression"],
+                 "screenshot document binding changed")
+        _require(_same_json(shot.get("geometry"), before) and _same_json(shot.get("afterMs"), after["nowMs"]),
+                 "screenshot geometry or timing differs from CDP")
+        _require(after["nowMs"] >= before["nowMs"] and _same_json(after, {**before, "nowMs": after["nowMs"]}),
+                 "geometry changed during screenshot")
+        # Earlier captures lack these additional observations. Once either
+        # stream contains them, require and compare both complete CDP replies.
+        brackets = ((i - 2, "layoutBefore"), (i + 2, "layoutAfter"))
+        if (any(k in shot for k in ("layoutBefore", "layoutAfter", "afterGeometry"))
+                or any(0 <= j < len(commands) and commands[j]["method"] == "Page.getLayoutMetrics"
+                       for j, _ in brackets)):
+            _require(_same_json(shot.get("afterGeometry"), after), "afterGeometry differs from CDP")
+            for j, key in brackets:
+                _require(0 <= j < len(commands) and commands[j]["method"] == "Page.getLayoutMetrics"
+                         and commands[j].get("params", {}) == {}
+                         and responses[j]["result"] and _same_json(shot.get(key), responses[j]["result"]),
+                         f"{key} differs from Page.getLayoutMetrics")
+        encoded = responses[i]["result"].get("data")
+        _require(_is_str(encoded), "missing screenshot data")
+        try:
+            png = base64.b64decode(encoded, validate=True)
+        except ValueError as exc:
+            raise CdpCaptureError("invalid screenshot data") from exc
+        _require(len(png) >= 33 and png[:16] == b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR",
+                 "CDP screenshot has no PNG header")
+        width, height = struct.unpack_from(">II", png, 16)
+        _require(_same_json(shot.get("viewport"), {"width": width, "height": height})
+                 and shot.get("sha256") == pin_bytes(png), "screenshot dimensions or SHA-256 differ from CDP")
+        matched.append({"name": shot["name"], "commandId": i + 1, "sha256": shot["sha256"]})
+    return {"commands": len(commands), "responses": len(responses), "screenshots": len(matched),
+            "shots": matched, "commandsPin": commands_pin, "cdpPin": cdp_pin}
+
+
 def parse_nova_web_line(text: str) -> dict[str, Any] | None:
     """Parse one console text line for a structured NOVA_WEB JSON event.
 
@@ -351,6 +476,12 @@ class CdpEventCollector:
         return parsed
 
     def _ingest_telemetry_payload(self, payload: dict[str, Any]) -> None:
+        if "__novaRotation" in payload:
+            _require(payload["__novaRotation"] is True, "invalid rotation marker")
+            samples = self.observation.setdefault("rotation", [])
+            _require(len(samples) < 2, "more than two rotation observations")
+            samples.append(dict(payload))
+            return
         if payload.get("__novaPostStop") is True or "novaInspectAfterStop" in payload:
             if "novaInspectAfterStop" in payload:
                 self.observation["novaInspectAfterStop"] = payload["novaInspectAfterStop"]
@@ -547,7 +678,7 @@ def _derive_browser_version(
             )
             if _is_str(explicit) and explicit.strip():
                 _require(
-                    prod_major in explicit,
+                    re.fullmatch(r"(?:Chrome[ /])?" + re.escape(prod_ver), explicit.strip()) is not None,
                     f"explicit browserVersion ({explicit!r}) mismatches CDP product ({product!r})",
                 )
                 return explicit.strip()
@@ -616,6 +747,20 @@ def _build_environment(
     _require(_is_str(os_version) and bool(os_version.strip()), "missing osVersion")
 
     browser_version = _derive_browser_version(telemetry, browser_version_info, user_agent, target)
+    if target == "android-chrome" and "browserVersion" in http_device:
+        installed = http_device["browserVersion"]
+        _require(_is_str(installed) and re.fullmatch(r"[0-9]+(?:\.[0-9]+){3}", installed) is not None,
+                 "invalid installed Android Chrome version")
+        # Android's reduced UA can report e.g. Chrome/151.0.0.0 and Android 10
+        # on much newer systems. Match its major, and independently compare the
+        # precise CDP product with the version observed through the device.
+        ua_version = _CHROME_UA_VER_RE.search(user_agent)
+        _require(ua_version is not None and ua_version[1].split(".")[0] == installed.split(".")[0],
+                 "installed Android Chrome version differs from userAgent")
+        if "product" in browser_version_info:
+            _require(browser_version_info["product"] == "Chrome/" + installed,
+                     "installed Android Chrome version differs from CDP product")
+        browser_version = "Chrome " + installed
 
     env: dict[str, Any] = {
         "emulated": False,
@@ -660,10 +805,16 @@ def _build_observation(profile: str, collector_obs: dict[str, Any], telemetry: d
             "shipping session must not return non-null novaInspectAfterStop",
         )
 
-    return {
+    result = {
         "novaInspectPresent": merged["novaInspectPresent"],
         "novaInspectAfterStop": after_stop,
     }
+    if "rotation" in collector_obs:
+        samples = collector_obs["rotation"]
+        _require(isinstance(samples, list) and len(samples) == 2,
+                 "missing one of the two rotation observations")
+        result["rotation"] = list(samples)
+    return result
 
 
 def assemble_session(
@@ -675,6 +826,7 @@ def assemble_session(
     observation_override: dict[str, Any] | None = None,
     browser_target: str = "android-chrome",
     expected_package_key: str | None = None,
+    require_android_rotation: bool = False,
 ) -> dict[str, Any]:
     """Assemble and strictly validate a nova.platform.mobile_web.session.v1 object."""
     _require(not collector.errors, f"CDP capture recorded browser/runtime errors: {'; '.join(collector.errors)}")
@@ -713,7 +865,15 @@ def assemble_session(
     merged_obs = dict(collector.observation)
     if observation_override is not None:
         _require(isinstance(observation_override, dict), "observation_override must be an object")
+        _require("rotation" not in observation_override, "rotation must come from captured CDP observations")
         merged_obs.update(observation_override)
+
+    if require_android_rotation and browser_target == "android-chrome":
+        _require("rotation" in collector.observation, "missing recorded Android rotation observations")
+        _require(telemetry_override is None and observation_override is None,
+                 "controlled rotation capture cannot use telemetry or observation overrides")
+        _require("product" in collector.browser_version_info, "missing CDP browser version")
+        _require("browserVersion" in http_capture.get("device", {}), "missing installed Android Chrome version")
 
     environment = _build_environment(
         browser_target,
@@ -725,7 +885,8 @@ def assemble_session(
 
     # Cross-check HTTP responses and NOVA_WEB events against verify_mobile before returning.
     vm._verify_http_responses(http_capture["httpResponses"], build["files"], build["profile"])
-    vm._verify_events(collector.events, build, observation)
+    vm._verify_events(collector.events, build, observation,
+                      require_rotation=require_android_rotation and browser_target == "android-chrome")
 
     return {
         "schema": SESSION_SCHEMA,
@@ -833,7 +994,10 @@ def discover_cdp_page_target(
     ]
     if url_substring is not None:
         pages = [t for t in pages if _is_str(t.get("url")) and url_substring in t["url"]]
-    _require(len(pages) > 0, f"no matching CDP page target found on {host}:{port}")
+    _require(len(pages) == 1, f"need exactly one matching CDP page target on {host}:{port}")
+    endpoint = urlparse(pages[0]["webSocketDebuggerUrl"])
+    _require(endpoint.scheme == "ws" and endpoint.hostname == host and endpoint.port == port,
+             "page WebSocket does not match the selected CDP endpoint")
     return pages[0]
 
 
@@ -1009,13 +1173,33 @@ class _SimpleWebSocketClient:
 
 
 class CdpSessionClient:
-    """Synchronous pure-Python CDP JSON-RPC client over RFC 6455 WebSocket."""
+    """A single page connection with one collector shared by all commands and events.
 
-    def __init__(self, ws_url: str, *, timeout: float = 10.0, allow_remote: bool = False) -> None:
-        self._ws = _SimpleWebSocketClient(ws_url, timeout=timeout, allow_remote=allow_remote)
+    When recording a run, use fresh paths. Responses are appended before any
+    parsing so a failed run can be inspected without accepting it as a session.
+    Commands are kept separately and may be matched to responses by their id.
+    """
+
+    def __init__(
+        self, ws_url: str, *, timeout: float = 10.0, allow_remote: bool = False,
+        raw_path: Path | None = None, commands_path: Path | None = None,
+    ) -> None:
+        self.collector = CdpEventCollector()
         self._next_id = 0
-        self._pending_events: list[dict[str, Any]] = []
+        self._pending_events: deque[dict[str, Any]] = deque()
         self.raw_messages: list[dict[str, Any]] = []
+        if raw_path and commands_path:
+            _require(raw_path.resolve() != commands_path.resolve(), "use separate response and command logs")
+        with ExitStack() as resources:
+            for path in (raw_path, commands_path):
+                if path is not None:
+                    _require(not os.path.lexists(path), f"refusing to overwrite existing CDP log: {path}")
+                    path.parent.mkdir(parents=True, exist_ok=True)
+            self._raw = resources.enter_context(raw_path.open("xb", buffering=0)) if raw_path else None
+            self._commands = resources.enter_context(commands_path.open("xb", buffering=0)) if commands_path else None
+            self._ws = _SimpleWebSocketClient(ws_url, timeout=timeout, allow_remote=allow_remote)
+            resources.callback(self._ws.close)
+            self._resources = resources.pop_all()
 
     def __enter__(self) -> CdpSessionClient:
         return self
@@ -1024,16 +1208,39 @@ class CdpSessionClient:
         self.close()
 
     def close(self) -> None:
-        self._ws.close()
+        self._resources.close()
+
+    def start(self, *, timeout: float = 10.0) -> None:
+        """Subscribe on the reserved landing page, before navigating to the app."""
+        self.send_command("Runtime.enable", timeout=timeout)
+        self.send_command("Log.enable", timeout=timeout)
+        self.send_command("Browser.getVersion", timeout=timeout)
+
+    def observe_environment(self, *, timeout: float = 10.0) -> dict[str, Any]:
+        """Never create the application's WebGL context ahead of its renderer."""
+        _require(any(e["event"] == "present" for e in self.collector.events)
+                 and not self.collector.has_stopped(), "observe WebGL after first present and before stop")
+        return self.evaluate_json(TELEMETRY_EXPRESSION, timeout=timeout)
+
+    def observe_stopped(self, *, timeout: float = 10.0) -> dict[str, Any]:
+        _require(self.collector.has_stopped(), "post-stop inspection requires a stopped event")
+        return self.evaluate_json(POST_STOP_INSPECT_EXPRESSION, timeout=timeout)
 
     def _recv_json(self, timeout: float) -> dict[str, Any] | None:
         text = self._ws.recv_text(timeout=timeout)
         if text is None:
             return None
+        if self._raw is not None:
+            self._raw.write(text.encode("utf-8") + b"\n")
         msg = _loads_strict_json(text, "CDP WebSocket frame")
         _require(isinstance(msg, dict), "CDP WebSocket message must be a JSON object")
         self.raw_messages.append(msg)
+        self.collector.feed(msg)
         return msg
+
+    def pump(self, *, timeout: float = 0.25) -> dict[str, Any] | None:
+        """Read and collect a fresh message. Interleaved messages are already in collector."""
+        return self._recv_json(timeout)
 
     def send_command(
         self,
@@ -1048,12 +1255,20 @@ class CdpSessionClient:
         payload: dict[str, Any] = {"id": cmd_id, "method": method}
         if params is not None:
             payload["params"] = params
-        self._ws.send_text(json.dumps(payload, separators=(",", ":")))
+        text = json.dumps(payload, separators=(",", ":"), allow_nan=False)
+        self._ws.send_text(text)
+        if self._commands is not None:
+            self._commands.write(text.encode("utf-8") + b"\n")
 
+        deadline = time.monotonic() + timeout
+        missing = f"timed out waiting for CDP response to {method} (id={cmd_id})"
         while True:
-            msg = self._recv_json(timeout=timeout)
-            _require(msg is not None, f"timed out waiting for CDP response to {method} (id={cmd_id})")
-            if msg.get("id") == cmd_id:
+            remaining = deadline - time.monotonic()
+            _require(remaining > 0, missing)
+            msg = self._recv_json(timeout=remaining)
+            _require(msg is not None, missing)
+            if "id" in msg:
+                _require(_is_int(msg["id"]) and msg["id"] == cmd_id, "unexpected CDP response id")
                 if "error" in msg and msg["error"] is not None:
                     raise CdpCaptureError(f"CDP command {method} failed: {msg['error']}")
                 res = msg.get("result", {})
@@ -1064,7 +1279,7 @@ class CdpSessionClient:
     def recv_event(self, *, timeout: float = 1.0) -> dict[str, Any] | None:
         """Return the next buffered or live CDP event message, or None on timeout."""
         if self._pending_events:
-            return self._pending_events.pop(0)
+            return self._pending_events.popleft()
         return self._recv_json(timeout=timeout)
 
     def evaluate_json(self, expression: str, *, timeout: float = 10.0) -> dict[str, Any]:
@@ -1090,58 +1305,58 @@ def capture_live_cdp(
     command_timeout: float = 10.0,
     enable_console_domain: bool = False,
     allow_remote: bool = False,
+    raw_path: Path | None = None,
 ) -> tuple[CdpEventCollector, list[dict[str, Any]]]:
     """Attach to a live Chrome CDP page target and collect telemetry + NOVA_WEB events until stopped."""
-    import time
-
-    collector = CdpEventCollector()
     deadline = time.monotonic() + timeout_seconds
 
-    with CdpSessionClient(ws_url, timeout=command_timeout, allow_remote=allow_remote) as client:
-        client.send_command("Runtime.enable", timeout=command_timeout)
-        client.send_command("Log.enable", timeout=command_timeout)
+    with CdpSessionClient(ws_url, timeout=command_timeout, allow_remote=allow_remote, raw_path=raw_path) as client:
+        collector = client.collector
+        client.start(timeout=command_timeout)
         if enable_console_domain:
             client.send_command("Console.enable", timeout=command_timeout)
-
-        try:
-            ver = client.send_command("Browser.getVersion", timeout=command_timeout)
-            collector.feed({"id": 0, "result": ver})
-        except CdpCaptureError:
-            # Some target-level WebSockets do not expose Browser.getVersion;
-            # callers can also supply /json/version separately.
-            pass
-
-        telemetry_val = client.evaluate_json(TELEMETRY_EXPRESSION, timeout=command_timeout)
-        collector.feed({"id": 0, "result": {"result": {"type": "object", "value": telemetry_val}}})
-
+        observed = False
         while not collector.has_stopped() and not collector.errors:
+            if not observed and any(e["event"] == "present" for e in collector.events):
+                client.observe_environment(timeout=command_timeout)
+                observed = True
+                continue
             remaining = deadline - time.monotonic()
             _require(remaining > 0, f"timed out after {timeout_seconds}s waiting for NOVA_WEB stopped event")
-            ev = client.recv_event(timeout=min(0.5, remaining))
-            if ev is not None:
-                collector.feed(ev)
+            client.pump(timeout=min(0.5, remaining))
 
         if not collector.errors:
-            post_stop = client.evaluate_json(POST_STOP_INSPECT_EXPRESSION, timeout=command_timeout)
-            collector.feed({"id": 0, "result": {"result": {"type": "object", "value": post_stop}}})
+            _require(observed, "page stopped before WebGL telemetry could be measured")
+            client.observe_stopped(timeout=command_timeout)
 
         return collector, list(client.raw_messages)
 
 
 def _adb_forward_cdp(adb: Path, serial: str, local_port: int, adb_port: int | None = None) -> list[str]:
     _require(bool(serial) and not serial.startswith("emulator-"), f"emulator or empty serial rejected: {serial!r}")
+    _require(_is_int(local_port) and 1 <= local_port <= 65535, "invalid local CDP port")
     base = [str(adb)]
     if adb_port is not None:
         base += ["-P", str(adb_port)]
     cmd_prefix = base + ["-s", serial]
     proc = subprocess.run(
-        cmd_prefix + ["forward", f"tcp:{local_port}", "localabstract:chrome_devtools_remote"],
+        cmd_prefix + ["forward", "--no-rebind", f"tcp:{local_port}", "localabstract:chrome_devtools_remote"],
         capture_output=True,
         text=True,
         check=False,
     )
     _require(proc.returncode == 0, f"adb forward failed ({proc.returncode}): {proc.stderr.strip()}")
     return cmd_prefix
+
+
+def _release_cdp_forward(prefix: list[str], port: int) -> None:
+    listing = subprocess.run(prefix + ["forward", "--list"], capture_output=True, text=True, check=False)
+    expected = [prefix[-1], f"tcp:{port}", "localabstract:chrome_devtools_remote"]
+    _require(listing.returncode == 0 and [s.split() for s in listing.stdout.splitlines()].count(expected) == 1,
+             "could not confirm CDP forward ownership, leaving current mappings untouched")
+    removed = subprocess.run(prefix + ["forward", "--remove", f"tcp:{port}"],
+                             capture_output=True, text=True, check=False)
+    _require(removed.returncode == 0, "could not release CDP forward")
 
 
 def _write_ndjson_exclusive(path: Path, messages: list[dict[str, Any]]) -> str:
@@ -1197,6 +1412,7 @@ def _cmd_assemble(args: argparse.Namespace) -> int:
         telemetry_override=telemetry_override,
         browser_target=args.browser_target,
         expected_package_key=args.package_key,
+        require_android_rotation=args.require_android_rotation,
     )
     result = write_pinned_session(session, args.out, matrix_info, pin_out=args.pin_out)
     print(json.dumps(result, indent=2, sort_keys=True))
@@ -1220,19 +1436,14 @@ def _cmd_capture(args: argparse.Namespace) -> int:
         if args.adb is not None:
             _require(args.serial is not None, "--adb requires --serial")
             _require(args.cdp_port is not None, "--adb requires --cdp-port")
+            _require(args.ws_url is None and args.url_match and args.cdp_host == "127.0.0.1",
+                     "--adb requires a unique --url-match on the local forwarded endpoint")
             adb_prefix = _adb_forward_cdp(args.adb.resolve(), args.serial, args.cdp_port, args.adb_port)
             forwarded_port = args.cdp_port
 
         ws_url = args.ws_url
-        version_info: dict[str, Any] | None = None
         if ws_url is None:
             _require(args.cdp_port is not None, "specify either --ws-url or --cdp-port")
-            try:
-                ver = fetch_cdp_json(args.cdp_host, args.cdp_port, "/json/version")
-                if isinstance(ver, dict):
-                    version_info = ver
-            except CdpCaptureError:
-                version_info = None
             target = discover_cdp_page_target(
                 args.cdp_host,
                 args.cdp_port,
@@ -1244,22 +1455,15 @@ def _cmd_capture(args: argparse.Namespace) -> int:
             ws_url,
             timeout_seconds=args.timeout,
             enable_console_domain=args.enable_console,
+            raw_path=args.raw_cdp_out,
         )
-        if version_info is not None and not collector.browser_version_info:
-            collector.feed({"id": 0, "result": version_info})
-            raw_messages.insert(0, {"id": 0, "result": version_info})
     finally:
         if adb_prefix is not None and forwarded_port is not None:
-            subprocess.run(
-                adb_prefix + ["forward", "--remove", f"tcp:{forwarded_port}"],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            _release_cdp_forward(adb_prefix, forwarded_port)
 
     raw_pin = None
     if args.raw_cdp_out is not None:
-        raw_pin = _write_ndjson_exclusive(args.raw_cdp_out, raw_messages)
+        raw_pin = pin_file(args.raw_cdp_out)
 
     if assemble_requested:
         matrix_info = vm.load_frozen_web_matrix(args.matrix, args.matrix_pin)
@@ -1315,6 +1519,8 @@ def main(argv: list[str] | None = None) -> int:
     p_asm.add_argument("--telemetry-pin")
     p_asm.add_argument("--package-key")
     p_asm.add_argument("--browser-target", default="android-chrome")
+    p_asm.add_argument("--require-android-rotation", action="store_true",
+                       help="Require recorded before/after screen observations and installed Chrome version")
     p_asm.add_argument("--out", type=Path, required=True)
     p_asm.add_argument("--pin-out", type=Path)
 

@@ -3,9 +3,8 @@
 Audits probes/library_managed/android/{NovaAndroid.csproj,MainActivity.cs},
 probes/library_managed/shared/{Transport.cs,nova_transport.cpp},
 tests/library/managed/android/run_android.py, and SPEC-010 evidence tables
-completely offline — zero physical ADB calls, zero network, zero device-pass
-claims — and verifies LBPORT-04 remains honestly marked Blocked until physical
-ARM64 device execution and independent review complete.
+completely offline. The ledger checks require independent device evidence for
+LBPORT-04. The mock runs below cannot supply that evidence.
 """
 from __future__ import annotations
 
@@ -32,8 +31,6 @@ _PROBE_SHARED_DIR = _REPO_ROOT / "probes/library_managed/shared"
 _RUN_ANDROID_PY = _HERE / "run_android.py"
 _CHECK_STL_PY = _REPO_ROOT / "scripts/library/check_lib_stl.py"
 _CHECK_EVIDENCE_PY = _REPO_ROOT / "scripts/library/check_lib_evidence.py"
-_WORK_MD = _REPO_ROOT / "specs/010-library/work.md"
-_EVIDENCE_07_MD = _REPO_ROOT / "specs/010-library/evidence/TASK-010-07.md"
 
 
 def _load_module(mod_name: str, path: Path):
@@ -47,6 +44,7 @@ def _load_module(mod_name: str, path: Path):
 
 
 run_android = _load_module("_nova_lbport04_run_android", _RUN_ANDROID_PY)
+evidence = _load_module("_nova_lbport04_evidence", _CHECK_EVIDENCE_PY)
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -552,38 +550,83 @@ class RunAndroidVerifyMockAdbTests(unittest.TestCase):
         self.assertFalse(in_repo_dir.exists())
 
 
-class HonestBlockedStatusTests(unittest.TestCase):
-    """Verify LBPORT-04 remains honestly Blocked until physical ARM64 device execution & review."""
+class AndroidEvidenceTests(unittest.TestCase):
+    def _check_ledger(self, root: Path):
+        report = evidence.audit_lib_evidence(root)
+        self.assertTrue(report.ok, report.findings)
+        unit = {u.id: u for u in report.units}["LBPORT-04"]
+        review = report.reviews["evidence/TASK-010-07.md"][unit.id]
+        self.assertEqual(unit.environment, "Android-managed")
+        self.assertEqual(review.test_id, "TEST-010-07")
+        self.assertIn(unit.status, {"Blocked", "Active", "Review", "Done"})
+        done = unit.status == "Done"
+        self.assertEqual(unit.id in report.checked_done_items, done)
+        self.assertEqual(unit.id in {u.id for u in report.physical_device_units}, not done)
+        self.assertEqual(review.verdict, "通过" if done else "待复核")
+        if done:
+            self.assertRegex(review.artifact, r"\b[0-9a-fA-F]{8,64}\b", "missing APK digest")
+            self.assertNotRegex(review.artifact, r"(?i)\bweb\b", "Web artifact reused on Android")
+        return done
 
-    def test_work_md_and_evidence_keep_lbport04_blocked(self):
-        work_text = _WORK_MD.read_text(encoding="utf-8")
-        m_work = re.search(r"^\|\s*LBPORT-04\s*\|(.+)$", work_text, flags=re.MULTILINE)
-        self.assertIsNotNone(m_work, "LBPORT-04 row missing from specs/010-library/work.md")
-        cols = [c.strip() for c in m_work.group(1).split("|")[:-1]]
-        # Columns after sub-item: delivery, prereq, positive, negative, scale, env, status, owner, evidence
-        self.assertGreaterEqual(len(cols), 7)
-        self.assertEqual(cols[5], "Android-managed")
-        self.assertEqual(cols[6], "Blocked", f"LBPORT-04 must remain Blocked without physical device run, got {cols[6]!r}")
+    def test_android_probe_ledger(self):
+        done = self._check_ledger(_REPO_ROOT)
+        proc = subprocess.run(
+            [sys.executable, "-B", "-X", "utf8", str(_CHECK_EVIDENCE_PY), "--json"],
+            capture_output=True, text=True, encoding="utf-8", check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertEqual("LBPORT-04" in report["physical_device_unit_ids"], not done)
+        self.assertEqual("LBPORT-04" in report["checked_done_items"], done)
 
-        ev_text = _EVIDENCE_07_MD.read_text(encoding="utf-8")
-        m_ev = re.search(r"^\|\s*LBPORT-04\s*\|(.+)$", ev_text, flags=re.MULTILINE)
-        self.assertIsNotNone(m_ev, "LBPORT-04 row missing from specs/010-library/evidence/TASK-010-07.md")
-        ev_cols = [c.strip() for c in m_ev.group(1).split("|")[:-1]]
-        self.assertEqual(ev_cols[-1], "待复核", f"LBPORT-04 review must remain 待复核, got {ev_cols[-1]!r}")
-
-        if _CHECK_EVIDENCE_PY.is_file():
-            proc = subprocess.run(
-                [sys.executable, "-B", str(_CHECK_EVIDENCE_PY), "--json"],
-                capture_output=True, text=True, check=False,
+    def test_blocked_android_probe_requires_independent_device_review(self):
+        # Isolate the original pre-device state from later real sign-offs.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spec = root / "specs/010-library"
+            (spec / "evidence").mkdir(parents=True)
+            (spec / "tasks.md").write_text(
+                "| 任务 | 需求 | 直接前置 | 责任角色 | 候选写入范围 | 状态 | 负责人 | 证据 |\n"
+                "|---|---|---|---|---|---|---|---|\n"
+                "| TASK-010-07 | FR-010-07 | - | 托管 | tests/ | Active | lead | - |\n",
+                encoding="utf-8",
             )
-            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-            ev_report = json.loads(proc.stdout)
-            blocked_ids = {item["id"] for item in ev_report.get("open_blockers", []) if isinstance(item, dict) and "id" in item}
-            if not blocked_ids:
-                # Fallback check in JSON serialization regardless of schema nesting
-                self.assertIn("LBPORT-04", proc.stdout)
-            else:
-                self.assertIn("LBPORT-04", blocked_ids)
+
+            def check(status, fields):
+                (spec / "work.md").write_text(
+                    "| 子项 | 交付 | 附加前置 | 正常用例 | 反例 | 规模 | 环境 | 状态 | 负责人 | 证据 |\n"
+                    "|---|---|---|---|---|---|---|---|---|---|\n"
+                    f"| LBPORT-04 | Android | - | ok | err | 3 | Android-managed | {status} |"
+                    " lib26-android | [本包证据](evidence/TASK-010-07.md) |\n",
+                    encoding="utf-8",
+                )
+                (spec / "evidence/TASK-010-07.md").write_text(
+                    "| 复核对象 | 用例 | 源码基线 | 制品标识 | 运行号 | 独立复核人 | 结论 |\n"
+                    "|---|---|---|---|---|---|---|\n"
+                    f"| LBPORT-04 | TEST-010-07 | {fields} |\n",
+                    encoding="utf-8",
+                )
+                self._check_ledger(root)
+
+            pending = "- | - | - | - | 待复核"
+            signed = "fixture | APK abcdef0123456789 | arm64/run-2 | peer | 通过"
+            check("Blocked", pending)
+            check("Active", pending)
+            check("Review", pending)
+            check("Done", signed)
+            with self.assertRaisesRegex(AssertionError, "premature_passing_verdict"):
+                check("Blocked", signed)
+            with self.assertRaisesRegex(AssertionError, "missing_reviewer"):
+                check("Done", pending)
+            for field, invalid, reason in (
+                ("fixture", "-", "missing_baseline"),
+                ("APK", "Web", "Web artifact reused"),
+                ("abcdef0123456789", "unknown", "missing APK digest"),
+                ("arm64/run-2", "-", "missing_run_id"),
+                ("peer", "lib26-android", "self_review"),
+            ):
+                with self.subTest(field=field), self.assertRaisesRegex(AssertionError, reason):
+                    check("Done", signed.replace(field, invalid))
 
 
 if __name__ == "__main__":

@@ -22,6 +22,7 @@ if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
 import check_touch_rotation_lifecycle as trl
+from test_mobile_web import _fixed_canvas_events
 import verify_mobile as vm
 
 _REAL_MATRIX = Path("F:/NovaRuns/SHIP27/desktop-w2-b3/matrix.json")
@@ -283,6 +284,94 @@ def _make_valid_log(
 
 
 class TouchRotationLifecycleTests(unittest.TestCase):
+    def test_chrome_visible_then_focused_state_before_resume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, pin, builds = _make_synthetic_matrix(Path(tmp))
+            pkg = "web/development/managed"
+            record = _make_valid_log(pin, pkg, builds[pkg], "android-chrome")
+            events = record["events"]
+            i = next(j for j, row in enumerate(events)
+                     if row["event"] == "visibilitychange" and not row["hidden"]) + 1
+            events[i]["focused"] = True
+            visible = dict(events[i], flags=trl.FLAG_VISIBLE | trl.FLAG_SIZED,
+                           active=False, suspended=True, focused=False, nowMs=261.0)
+            focus = dict(event="focus", nowMs=262.00000004, frame=visible["frame"])
+            events[i:i] = [visible, focus]
+            # JS performance.now() and the host's six decimal places can
+            # describe the same instant with slightly different values.
+            self.assertEqual(trl.verify_capture_log_data(record)["lifecycle"]["pauseCyclesCompleted"], 1)
+            for label, mutate in (
+                ("missing focus", lambda rows: rows.pop(i + 1)),
+                ("missing active", lambda rows: rows.pop(i + 2)),
+                ("unfocused active", lambda rows: rows[i + 2].update(focused=False)),
+                ("input while suspended", lambda rows: rows.insert(i + 1, dict(focus, event="input"))),
+                ("present while suspended", lambda rows: rows.insert(i + 1, dict(rows[i + 3], nowMs=261.5, frame=8))),
+                ("early release of suspension", lambda rows: rows[i].update(suspended=False)),
+                ("contradictory focus", lambda rows: rows[i].update(focused=True)),
+                ("retained press", lambda rows: rows[i].update(pressed=1)),
+                ("time regression", lambda rows: rows[i + 1].update(nowMs=262.0001)),
+            ):
+                with self.subTest(label=label):
+                    bad = copy.deepcopy(record)
+                    mutate(bad["events"])
+                    with self.assertRaises(trl.TouchRotationLifecycleError):
+                        trl.verify_capture_log_data(bad)
+
+    def test_viewport_rotation_does_not_require_a_portrait_canvas(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mpath, mpin, builds = _make_synthetic_matrix(root)
+            info = vm.load_frozen_web_matrix(mpath, mpin)
+            pkg = "web/shipping/native"
+            base = _make_valid_log(mpin, pkg, builds[pkg], "android-chrome", schema=trl.SESSION_SCHEMA)
+            events, samples = _fixed_canvas_events(base["events"])
+            events.insert(0, dict(event="application", nowMs=10, frame=0, runtime=1, generation=1,
+                                  appBuildId=base["buildId"], abi=3, status=0))
+            rec = dict(base, events=events, observation={"rotation": samples})
+            path = root / "session.json"
+            pin = _write_json(path, rec)
+            verdict = trl.verify_capture_log_file(path, pin, matrix_info=info, require_android_rotation=True)
+            summary = verdict["lifecycle"]
+            self.assertEqual(summary["rotationSource"], "viewport")
+            self.assertEqual(summary["orientationsSeen"], ["landscape", "portrait"])
+            self.assertEqual(summary["orientationFlips"], 1)
+            self.assertEqual(summary["coordinateChecks"], 5)
+            self.assertEqual(summary["finalTargetGeneration"], 2)
+            self.assertEqual(summary["pauseCyclesCompleted"], 1)
+            manifest = root / "logs.json"
+            mp = _write_json(manifest, dict(schema=trl.MANIFEST_SCHEMA, logs=[dict(file=path.name, sha256=pin)]))
+            gate = trl.verify_lifecycle_manifest(manifest, mp, matrix_info=info,
+                                                  require_both_targets=True, require_android_rotation=True)
+            self.assertEqual(gate["verdict"], "BLOCKED")
+            self.assertEqual(gate["missingTargets"], ["ios-safari"])
+            with self.assertRaises(trl.TouchRotationLifecycleError):
+                trl.verify_capture_log_data(base, matrix_info=info, require_android_rotation=True)
+            with self.assertRaises(trl.TouchRotationLifecycleError):
+                trl.verify_capture_log_data(dict(base, events=events), matrix_info=info)
+
+            for label, mutate in (
+                ("wrong launch profile", lambda r: r["events"][1].update(profile="dev")),
+                ("receipt name on wire", lambda r: r["events"][1].update(profile="shipping")),
+                ("other application", lambda r: r["events"][0].update(appBuildId="0" * 64)),
+                ("wrong ABI", lambda r: r["events"][0].update(abi=1)),
+                ("missing application", lambda r: r["events"].pop(0)),
+                ("bad direction", lambda r: r["observation"]["rotation"][1].update(type="portrait-primary")),
+                ("before measured too late", lambda r: r["observation"]["rotation"][0].update(nowMs=155)),
+                ("no fresh display", lambda r: r["observation"]["rotation"][1].update(nowMs=155)),
+                ("stale post-rotation coordinates",
+                 lambda r: next(e for e in r["events"] if e["nowMs"] == 310).update(width=1080)),
+                ("context change", lambda r: [e.update(device=2) for e in r["events"]
+                                              if e["nowMs"] > 140 and "device" in e]),
+                ("no target advance", lambda r: [e.update(targetGeneration=1) for e in r["events"]
+                                                if e["nowMs"] > 140 and "targetGeneration" in e]),
+            ):
+                with self.subTest(label=label):
+                    bad = copy.deepcopy(rec)
+                    mutate(bad)
+                    with self.assertRaises(trl.TouchRotationLifecycleError):
+                        trl.verify_capture_log_data(bad, matrix_info=info)
+            self.assertEqual(trl.verify_capture_log_data(rec, matrix_info=info)["status"], "PASSED")
+
     def test_valid_android_chrome_and_ios_safari_logs_pass_bound_and_unbound(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

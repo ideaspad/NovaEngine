@@ -14,7 +14,7 @@
 | TASK-010-04 | FR-010-04 | TASK-010-03 | 类型系统 | engine/reflection/,tools/binding_generator/,tests/library/metadata/ | Done | lib26-lead | [本包证据](evidence/TASK-010-04.md) |
 | TASK-010-05 | FR-010-05 | TASK-010-02,TASK-010-04 | 场景集成 | engine/scene/,engine/bridges/scene/,tests/library/world/ | Done | lib26-lead | [本包证据](evidence/TASK-010-05.md) |
 | TASK-010-06 | FR-010-06 | TASK-010-02,TASK-010-04 | 语言运行时 | engine/scripting/,engine/modules/coreclr/,sdk/csharp/,tests/library/language/ | Done | lib26-lead | [本包证据](evidence/TASK-010-06.md) |
-| TASK-010-07 | FR-010-07 | TASK-010-01 | 平台验证 | tests/library/managed/,probes/library_managed/ | Active | lib26-lead | [本包证据](evidence/TASK-010-07.md) |
+| TASK-010-07 | FR-010-07 | TASK-010-01 | 平台验证 | tests/library/managed/,probes/library_managed/ | Active | lib27-coord | [本包证据](evidence/TASK-010-07.md) |
 | TASK-010-08 | FR-010-08 | TASK-010-01 | 资产工具 | tools/asset_baker/,tools/project_builder/nova_builder/assets/,tests/library/assets/ | Done | lib26-lead | [本包证据](evidence/TASK-010-08.md) |
 | TASK-010-09 | FR-010-09 | TASK-010-04,TASK-010-08 | 工具链 | tools/project_builder/,tools/asset_baker/,templates/library/,tests/library/build/,tests/library/.gitignore | Done | lib26-lead | [本包证据](evidence/TASK-010-09.md) |
 | TASK-010-10 | FR-010-10 | TASK-010-05,TASK-010-09 | 资源与显示 | engine/library/public/nova/frame.hpp,engine/library/src/runtime.cpp,engine/scene/library/,engine/asset/,engine/bridges/resources/,engine/rendering/,tests/library/resources/ | Done | lib26-lead | [本包证据](evidence/TASK-010-10.md) |

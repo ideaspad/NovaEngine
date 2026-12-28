@@ -52,8 +52,16 @@ def _tools(work, jobs):
 
 
 def _package_paths(sdk, managed, development):
+    resources = "resources" if development else "resources/ship"
+    if not development:
+        original = sdk / "resources/lib/nova_resources.lib"
+        stripped = sdk / resources / "lib/nova_resources.lib"
+        bridge = sdk / resources / "lib/nova_world_resources.lib"
+        _require(original.is_file() and stripped.is_file() and bridge.is_file(),
+                 "incomplete Windows shipping resources SDK")
+        _require(stripped.read_bytes() != original.read_bytes(), "shipping resources reuse the development archive")
     folders = {"Graphics": "graphics/dev" if development else "graphics/ship",
-               "World": "world", "Resources": "resources", "Runtime": "runtime",
+               "World": "world", "Resources": resources, "Runtime": "runtime",
                "Halo": "ship", "Language": "language"}
     if managed:
         folders["CoreClr"] = "coreclr"
@@ -63,7 +71,7 @@ def _package_paths(sdk, managed, development):
         _require((location / f"Nova{name}Config.cmake").is_file(), f"missing Nova{name} SDK")
         flags.append(f"-DNova{name}_DIR:PATH={location.as_posix()}")
     archives = [sdk / folder / "lib" / ("nova_" + name.lower() + ".lib") for name, folder in folders.items()]
-    archives.insert(1, sdk / "resources/lib/nova_world_resources.lib")
+    archives.insert(1, sdk / resources / "lib/nova_world_resources.lib")
     return flags, archives
 
 

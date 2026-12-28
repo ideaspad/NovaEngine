@@ -1,6 +1,7 @@
 """Synthetic PNG positive, negative, and tamper tests for LBSHIP-05 screenshot verification."""
 from __future__ import annotations
 
+import base64
 import copy
 import json
 import math
@@ -322,6 +323,352 @@ class PngDecoderTests(unittest.TestCase):
 
 
 class MobileScreenshotVerifierTests(unittest.TestCase):
+    def _viewport_shots(self, root: Path) -> dict:
+        shots = []
+        for direction, color, size, screen, rect, angle in (
+            ("portrait", "red", (160, 320), (160, 352), (0, 85, 160, 90), 0),
+            ("landscape", "green", (320, 145), (352, 160), (88, 4, 144, 81), 90),
+        ):
+            w, h = size
+            x, y, cw, ch = rect
+            geometry = {
+                "nowMs": len(shots) * 100 + 10, "innerWidth": w, "innerHeight": h,
+                "screenWidth": screen[0], "screenHeight": screen[1], "dpr": 1,
+                "type": direction + "-primary", "angle": angle,
+                "x": x, "y": y, "cssWidth": cw, "cssHeight": ch, "width": cw, "height": ch,
+            }
+            png = cs.encode_png_rgba(w, h, _make_canvas_rgba(w, h, color=color, rect=rect))
+            name = direction + ".png"
+            shots.append({
+                "name": direction, "file": name, "sha256": _write_png(root / name, png),
+                "expectedColor": color, "orientation": direction,
+                "viewport": {"width": w, "height": h}, "geometry": geometry,
+            })
+        return {"schema": "nova.platform.mobile_web.screenshots.v1", "shots": shots}
+
+    def test_measured_fixed_aspect_canvas_in_portrait_and_landscape(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            record = self._viewport_shots(root)
+            path = root / "screenshots.json"
+            result = cs.verify_screenshot_manifest(path, _write_json(path, record))
+            self.assertEqual(result["orientations"], ["landscape", "portrait"])
+            for raw, shot in zip(record["shots"], result["shots"], strict=True):
+                self.assertEqual(shot["geometry"], raw["geometry"])
+                self.assertGreater(shot["rect"]["width"], shot["rect"]["height"])
+                self.assertEqual((shot["centerPointsChecked"], shot["borderPointsChecked"]), (9, 16))
+
+            # The same horizontal sub-rect with no viewport evidence stays invalid.
+            first = record["shots"][0]
+            with self.assertRaisesRegex(cs.ScreenshotError, "portrait"):
+                cs.verify_screenshot(root / first["file"], first["sha256"], expected_color="red",
+                                     orientation="portrait", rect=result["shots"][0]["rect"])
+
+    def test_reject_false_geometry_and_reordered_screenshots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            original = self._viewport_shots(root)
+            path = root / "screenshots.json"
+            for field, value in (
+                ("x", False), ("x", -1), ("y", 231), ("x", 2), ("x", 10**400), ("y", float("nan")),
+                ("innerHeight", 310), ("width", 159), ("screenWidth", 370), ("type", "landscape-primary"),
+                ("dpr", True), ("cssHeight", 160), ("angle", 90), ("nowMs", 110),
+            ):
+                record = copy.deepcopy(original)
+                record["shots"][0]["geometry"][field] = value
+                with self.subTest(field=field, value=value), self.assertRaises(cs.ScreenshotError):
+                    cs.verify_screenshot_manifest(path, _write_json(path, record))
+            for change in (
+                {"geometry": None}, {"orientation": "landscape"}, {"expectedColor": "green"},
+                {"canvasSize": {"width": 160, "height": 91}},
+                {"rect": {"left": 0, "top": 86, "width": 160, "height": 90}},
+            ):
+                record = copy.deepcopy(original)
+                record["shots"][0].update(change)
+                with self.subTest(change=change), self.assertRaises(cs.ScreenshotError):
+                    cs.verify_screenshot_manifest(path, _write_json(path, record))
+            record = copy.deepcopy(original)
+            del record["shots"][0]["geometry"]
+            with self.assertRaises(cs.ScreenshotError):
+                cs.verify_screenshot_manifest(path, _write_json(path, record))
+            self.assertEqual(cs.verify_screenshot_manifest(path, _write_json(path, original))["verifiedCount"], 2)
+
+    def test_fractional_dpr_maps_css_pixels_to_unscaled_png(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            geometry = self._viewport_shots(root)["shots"][0]["geometry"]
+            geometry.update(dpr=1.5, width=240, height=135, y=86)
+            path = root / "scaled.png"
+            rgba = _make_canvas_rgba(240, 480, color="red", rect=(0, 129, 240, 135))
+            pin = _write_png(path, cs.encode_png_rgba(240, 480, rgba))
+            result = cs.verify_screenshot(path, pin, expected_color="red", orientation="portrait", geometry=geometry)
+            self.assertEqual(result["rect"], {"left": 0, "top": 129, "width": 240, "height": 135})
+            _set_pixel(rgba, 240, 120, 196, (0, 255, 0, 255))
+            pin = _write_png(path, cs.encode_png_rgba(240, 480, rgba))
+            with self.assertRaisesRegex(cs.ScreenshotError, "center swatch pixel"):
+                cs.verify_screenshot(path, pin, expected_color="red", orientation="portrait", geometry=geometry)
+
+    def _presentation_pair(self, root: Path) -> tuple[dict, dict, dict]:
+        identity = dict(browserTarget="android-chrome", packageKey="web/development/native",
+                        matrixPin="1" * 64, receiptPin="2" * 64, buildId="3" * 64)
+        manifest = {**self._viewport_shots(root), **identity}
+        events = []
+        for i, shot in enumerate(manifest["shots"]):
+            sample = shot["geometry"]
+            ref = dict(frame=i + 1, device=1, targetGeneration=i + 1, revision=("a", "b")[i] * 64)
+            shot.update(ref, presentIndex=len(events), afterMs=sample["nowMs"] + 2)
+            r, g, b, a = cs.expected_swatch_rgba(shot["expectedColor"])
+            events.append(dict(event="present", nowMs=sample["nowMs"] - 2, **ref,
+                               r=r, g=g, b=b, a=a, width=sample["width"], height=sample["height"]))
+            events.append(dict(event="sample", nowMs=sample["nowMs"] + 1))
+        events.append(dict(event="stopped", nowMs=120))
+        session = dict(schema="nova.platform.mobile_web.session.v1", events=events, **identity)
+        return manifest, session, identity
+
+    def test_screenshots_match_active_surface_and_simultaneous_rotation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest, session, _ = self._presentation_pair(root)
+            first, second = manifest["shots"]
+            rotations = [copy.deepcopy(shot["geometry"]) for shot in (first, second)]
+            session["observation"] = {"rotation": rotations}
+            events = session["events"]
+            events.insert(0, dict(event="startup", nowMs=1, width=160, height=90, dpr=1))
+            # Only the last resize before the next presentation is relevant.
+            events.insert(3, dict(event="resize", nowMs=80, width=320, height=180, dpr=2))
+            events.insert(4, dict(event="resize", nowMs=100, width=144, height=81, dpr=1))
+            first["presentIndex"], second["presentIndex"] = 1, 5
+            path, trace = root / "screenshots.json", root / "session.json"
+
+            def verify(source, shots=manifest):
+                return cs.verify_screenshot_manifest(path, _write_json(path, shots),
+                                                     session_path=trace, session_pin=_write_json(trace, source))
+
+            result = verify(session)
+            self.assertEqual(result["verifiedCount"], 2)
+            for key, value in (("screenHeight", 360), ("angle", 180), ("type", "portrait-secondary"),
+                               ("innerHeight", 319), ("cssWidth", 159.95), ("x", False), ("y", 85.5)):
+                changed = copy.deepcopy(session)
+                changed["observation"]["rotation"][0][key] = value
+                with self.subTest(field=key), self.assertRaisesRegex(cs.ScreenshotError, "rotation sample"):
+                    verify(changed)
+
+            # A different sample time does not attest to this screenshot's layout.
+            later = copy.deepcopy(session)
+            later["observation"]["rotation"][0].update(nowMs=11, screenHeight=360)
+            self.assertEqual(verify(later)["verifiedCount"], 2)
+            later["observation"]["rotation"][0]["nowMs"] = 10 + 1e-8
+            with self.assertRaisesRegex(cs.ScreenshotError, "rotation sample"):
+                verify(later)
+            later["observation"]["rotation"][0].update(screenHeight=352, y=85 + 1e-8)
+            self.assertEqual(verify(later)["verifiedCount"], 2)
+
+            # A pinned trailing measurement also belongs to the same capture.
+            images = copy.deepcopy(manifest)
+            images["shots"][0]["afterGeometry"] = dict(first["geometry"], nowMs=first["afterMs"])
+            later["observation"]["rotation"][0].update(nowMs=first["afterMs"], angle=180)
+            with self.assertRaisesRegex(cs.ScreenshotError, "rotation sample"):
+                verify(later, images)
+
+            del session["observation"]
+            for index, key, value in ((0, "dpr", 2), (4, "dpr", 2), (0, "dpr", True),
+                                      (4, "width", 145), (0, "height", 89)):
+                changed = copy.deepcopy(session)
+                changed["events"][index][key] = value
+                with self.subTest(surface=index, field=key), self.assertRaisesRegex(cs.ScreenshotError, "active surface"):
+                    verify(changed)
+            # Some earlier resizes only recorded backing dimensions.
+            del events[4]["dpr"]
+            self.assertEqual(verify(session)["verifiedCount"], 2)
+
+    def test_session_binding_rejects_stale_and_mismatched_presentations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest, session, identity = self._presentation_pair(root)
+            path, trace = root / "screenshots.json", root / "session.json"
+            pin, trace_pin = _write_json(path, manifest), _write_json(trace, session)
+
+            def verify(candidate, source):
+                return cs.verify_screenshot_manifest(path, _write_json(path, candidate),
+                                                     session_path=trace, session_pin=_write_json(trace, source))
+
+            result = verify(manifest, session)
+            self.assertEqual(result["sessionPin"], trace_pin)
+            self.assertEqual([shot["presentIndex"] for shot in result["shots"]], [0, 2])
+            for args in (dict(session_path=trace), dict(session_pin=trace_pin),
+                         dict(session_path=trace, session_pin="0" * 64)):
+                with self.assertRaises(cs.ScreenshotError):
+                    cs.verify_screenshot_manifest(path, pin, **args)
+            for field, value in (("presentIndex", False), ("presentIndex", 1), ("presentIndex", -1),
+                                 ("device", True), ("frame", 9), ("targetGeneration", 2),
+                                 ("revision", "c" * 64), ("afterMs", 6), ("afterMs", 300)):
+                changed = copy.deepcopy(manifest)
+                changed["shots"][0][field] = value
+                with self.subTest(field=field, value=value), self.assertRaises(cs.ScreenshotError):
+                    verify(changed, session)
+            for i, change in ((0, {"frame": True}), (0, {"r": 250}), (0, {"width": 150}),
+                              (0, {"nowMs": 10.5}), (1, {"event": "resize"}),
+                              (1, {"event": "present"}), (1, {"event": "webglcontextlost"})):
+                changed = copy.deepcopy(session)
+                changed["events"][i].update(change)
+                with self.subTest(change=change), self.assertRaises(cs.ScreenshotError):
+                    verify(manifest, changed)
+            for event in ("pointerdown", "pointerup", "pointercancel", "lostpointercapture",
+                          "input", "state", "blur", "focus", "unknown"):
+                changed = copy.deepcopy(session)
+                changed["events"][1]["event"] = event
+                with self.subTest(event=event), self.assertRaisesRegex(cs.ScreenshotError,
+                                                                       "presentation changed"):
+                    verify(manifest, changed)
+            # Both passive record types are valid through the end of the
+            # capture window. An input at the same timestamp is ambiguous.
+            passive = copy.deepcopy(session)
+            passive["events"][1].update(event="receipt", nowMs=manifest["shots"][0]["afterMs"])
+            verify(manifest, passive)
+            passive["events"][1]["event"] = "pointerup"
+            with self.assertRaisesRegex(cs.ScreenshotError, "presentation changed"):
+                verify(manifest, passive)
+            passive["events"][1]["nowMs"] += 1
+            verify(manifest, passive)
+            for key in identity:
+                with self.subTest(key=key), self.assertRaises(cs.ScreenshotError):
+                    verify(manifest, {**session, key: "7" * 64})
+            self.assertEqual(verify(manifest, session), result)
+            output = root / "result.json"
+            subprocess.run([sys.executable, "-B", _HERE / "check_screenshots.py", "verify-manifest",
+                            "--manifest", path, "--manifest-pin", pin, "--session", trace,
+                            "--session-pin", trace_pin, "--out", output], check=True, stdout=subprocess.DEVNULL)
+            self.assertEqual(json.loads(output.read_bytes()), result)
+
+    def test_replay_raw_capture_and_reject_wrong_command_pair(self):
+        import cdp_capture as cdp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = self._viewport_shots(root)
+            commands, responses = [], []
+
+            def emit(method, params, result):
+                identifier = len(commands) + 1
+                commands.append(dict(id=identifier, method=method, params=params))
+                responses.append(dict(id=identifier, result=result))
+
+            def measure(geometry):
+                emit("Runtime.evaluate", dict(expression=cdp.ROTATION_POLL_EXPRESSION, returnByValue=True),
+                     dict(result=dict(type="object", value=geometry)))
+
+            for shot in manifest["shots"]:
+                shot["afterMs"] = shot["geometry"]["nowMs"] + 2
+                measure(shot["geometry"])
+                data = base64.b64encode((root / shot["file"]).read_bytes()).decode("ascii")
+                emit("Page.captureScreenshot", dict(format="png", fromSurface=True, captureBeyondViewport=False),
+                     dict(data=data))
+                measure({**shot["geometry"], "nowMs": shot["afterMs"]})
+
+            def write_rows(path, rows):
+                data = "".join(json.dumps(row) + "\n" for row in rows).encode("utf-8")
+                path.write_bytes(data)
+                return cs.sha256_bytes(data)
+
+            path = root / "screenshots.json"
+            pin = _write_json(path, manifest)
+            sent, received = root / "commands.ndjson", root / "cdp.ndjson"
+            sent_pin, recv_pin = write_rows(sent, commands), write_rows(received, responses)
+            output = root / "checked.json"
+            subprocess.run([sys.executable, "-B", _HERE / "check_screenshots.py", "verify-manifest",
+                            "--manifest", path, "--manifest-pin", pin, "--commands", sent,
+                            "--commands-pin", sent_pin, "--cdp", received, "--cdp-pin", recv_pin,
+                            "--out", output], check=True, stdout=subprocess.DEVNULL)
+            trace = json.loads(output.read_bytes())["capture"]
+            self.assertEqual([v["commandId"] for v in trace["shots"]], [2, 5])
+            bindings = dict(commands_path=sent, commands_pin=sent_pin, cdp_path=received, cdp_pin=recv_pin)
+            for key in bindings:
+                with self.subTest(missing=key), self.assertRaises(cs.ScreenshotError):
+                    cs.verify_screenshot_manifest(path, pin, **{**bindings, key: None})
+            responses[1]["result"], responses[4]["result"] = responses[4]["result"], responses[1]["result"]
+            bindings["cdp_pin"] = write_rows(received, responses)
+            with self.assertRaisesRegex(cs.ScreenshotError, "CDP screenshot evidence"):
+                cs.verify_screenshot_manifest(path, pin, **bindings)
+
+    def test_compositor_larger_than_layout_requires_physical_cdp_bounds_and_edges(self):
+        import cdp_capture as cdp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # A horizontal canvas inset in a landscape viewport. The surface
+            # has extra body pixels below the fold and no extra canvas pixels.
+            shot = self._viewport_shots(root)["shots"][1]
+            shot["afterMs"] = shot["geometry"]["nowMs"] + 1
+            g = shot["geometry"]
+            visible = dict(width=320, height=145, scale=1, offsetLeft=0, offsetTop=0, pageLeft=0, pageTop=0)
+            g.update(visualViewport=visible, background="rgb(16, 19, 25)", scrollX=0, scrollY=0,
+                     outerWidth=352, outerHeight=160, bodyWidth=320, bodyHeight=145)
+            viewport = dict(pageX=0, pageY=0, clientWidth=320, clientHeight=145)
+            visual = dict(viewport, scale=1, zoom=1, offsetX=0, offsetY=0)
+            layout = dict(layoutViewport=viewport, visualViewport=visual,
+                          cssLayoutViewport=viewport.copy(), cssVisualViewport=visual.copy())
+
+            def check(*, size=(320, 156), geom=g, measurements=layout, damage=None,
+                      pinned=True, rect=(88, 4, 144, 81)):
+                w, h = size
+                pixels = _make_canvas_rgba(w, h, color="green", rect=rect, chrome_rgba=(16, 19, 25, 255))
+                if damage:
+                    _set_pixel(pixels, w, *damage, (255, 255, 255, 255))
+                png = cs.encode_png_rgba(w, h, pixels)
+                digest = _write_png(root / shot["file"], png)
+                after = {**geom, "nowMs": shot["afterMs"]}
+                entry = dict(shot, geometry=geom, viewport=dict(width=w, height=h), sha256=digest,
+                             afterGeometry=after, layoutBefore=measurements, layoutAfter=measurements)
+                path = root / "compositor.json"
+                pin = _write_json(path, dict(schema="nova.platform.mobile_web.screenshots.v1",
+                                             shots=[entry], requireBothColors=False, requireBothOrientations=False))
+                if not pinned:
+                    return cs.verify_screenshot_manifest(path, pin)
+                query = dict(method="Page.getLayoutMetrics", params={})
+                poll = dict(method="Runtime.evaluate",
+                            params=dict(expression=cdp.ROTATION_POLL_EXPRESSION, returnByValue=True))
+                capture = dict(method="Page.captureScreenshot",
+                               params=dict(format="png", fromSurface=True, captureBeyondViewport=False))
+                frames = [measurements, dict(result=dict(type="object", value=geom)),
+                          dict(data=base64.b64encode(png).decode("ascii")),
+                          dict(result=dict(type="object", value=after)), measurements]
+                sent, received = root / "commands.ndjson", root / "cdp.ndjson"
+                for file, records in (
+                    (sent, [query, poll, capture, poll, query]),
+                    (received, [dict(result=frame) for frame in frames]),
+                ):
+                    file.write_bytes(b"".join((json.dumps(dict(message, id=i)) + "\n").encode("utf8")
+                                              for i, message in enumerate(records, 1)))
+                return cs.verify_screenshot_manifest(
+                    path, pin, commands_path=sent, commands_pin=cs.sha256_bytes(sent.read_bytes()),
+                    cdp_path=received, cdp_pin=cs.sha256_bytes(received.read_bytes()),
+                )
+
+            valid = check()
+            self.assertEqual(valid["shots"][0]["visiblePixels"], [320, 145])
+            self.assertEqual(valid["shots"][0]["extraBackgroundRows"], 11)
+            self.assertEqual(check(size=(320, 145))["shots"][0]["extraBackgroundRows"], 0)
+            for change in (
+                dict(pinned=False), dict(size=(321, 156)), dict(size=(320, 144)), dict(size=(320, 164)),
+                dict(geom={**g, "scrollX": 2}), dict(geom={**g, "scrollY": False}),
+                dict(geom={**g, "visualViewport": {**visible, "scale": 2}}),
+                dict(geom={**g, "bodyWidth": 319}), dict(geom={**g, "bodyHeight": 144}),
+                dict(geom={**g, "outerHeight": 154}), dict(geom={**g, "background": "rgb(0, 0, 0)"}),
+                dict(measurements={**layout, "visualViewport": {**visual, "clientHeight": 156}}),
+                dict(measurements={**layout, "cssLayoutViewport": {**viewport, "clientWidth": 321}}),
+                dict(measurements={**layout, "cssVisualViewport": {**visual, "zoom": 1.2}}),
+                dict(rect=(88, 5, 144, 81)), dict(rect=(89, 4, 144, 81)),
+            ):
+                with self.subTest(change=change), self.assertRaises(cs.ScreenshotError):
+                    check(**change)
+            # Regenerate every pin and CDP response. These mutations must
+            # still fail at the exact edge or in the lower background rows.
+            for point in ((88, 20), (231, 20), (200, 4), (200, 84),
+                          (87, 20), (232, 20), (200, 3), (200, 85), (2, 145), (319, 155)):
+                with self.subTest(point=point), self.assertRaisesRegex(cs.ScreenshotError, "bounds|background"):
+                    check(damage=point)
+            self.assertEqual(check(), valid)
+
     def test_portrait_and_landscape_positive_cases(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

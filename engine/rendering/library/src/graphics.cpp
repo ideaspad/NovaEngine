@@ -512,17 +512,64 @@ Status Recover(Display& d, const Surface& surface) noexcept {
     }
     detail::Guard guard(d);
     detail::CheckLoss(d);
+#if defined(NOVA_BACKEND_GLES3) || defined(NOVA_BACKEND_VULKAN)
+    // Android can replace the native surface without losing the physical
+    // device. Only the suspended owner may retire this backend generation.
+    const bool replaced = surface.window && surface.window != d.surface.window;
+    if (replaced && (surface.canvas || surface.target != d.surface.target ||
+                     surface.generation <= d.surface.generation)) {
+        return Status::Stale;
+    }
+    if (d.stats.state != State::Lost) {
+        if (!replaced || (d.stats.state != State::Ready && d.stats.state != State::Stopping)) {
+            return Status::Conflict;
+        }
+        InputState input{};
+        const Status queried = QueryInput(d.runtime, input);
+        if (queried != Status::Ok || !input.suspended || input.focused) {
+            return queried == Status::Ok ? Status::Conflict : queried;
+        }
+        if (d.stats.device == UINT64_MAX) {
+            return Status::Capacity;
+        }
+    }
+#else
     if (d.stats.state != State::Lost) {
         return Status::Conflict;
     }
+#endif
     resources::MountInfo current{};
     const auto active = resources::Current(d.assets, current);
     if (active.status != Status::Ok) {
         return active.status;
     }
+#if defined(NOVA_BACKEND_GLES3) || defined(NOVA_BACKEND_VULKAN)
+    if (d.stats.state != State::Lost) {
+        if (d.stats.state == State::Ready) {
+            if (d.preparing.serial) {
+                d.invalidated = d.preparing;
+            }
+            // Cancel and drain only GPU work. Cleanup would destroy the
+            // display registered with the still-live resource service.
+            const Status cancelled = detail::Stop(&d, Stage::Cancel);
+            if (cancelled != Status::Ok) {
+                return cancelled;
+            }
+        }
+        // Full resource shutdown waits for Track readers that the live
+        // game must retain. Submission is disabled, so wait for the old
+        // queue's terminal marker, then abandon handles with the backend.
+        if (!d.backend.pollShutdown || !d.backend.pollShutdown(d.backend)) {
+            return Status::Pending;
+        }
+    }
+#endif
     detail::ReleaseBackend(d);
     const Status status = detail::Create(d, surface, current);
     if (status != Status::Ok) {
+#if defined(NOVA_BACKEND_GLES3) || defined(NOVA_BACKEND_VULKAN)
+        d.surface = d.owner.surface;
+#endif
         d.stats.state = State::Lost;
         d.stats.lastError = status;
     } else {

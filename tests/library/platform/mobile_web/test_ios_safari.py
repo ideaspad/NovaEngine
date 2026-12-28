@@ -1,8 +1,10 @@
 """Offline unit and negative tests for LBSHIP-05 physical iOS Safari harness."""
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -196,6 +198,166 @@ def _http_get(url: str, ua: str | None = _IPHONE_SAFARI_UA, method: str = "GET")
     except urllib.error.HTTPError as err:
         with err:
             return err.code, dict(err.headers.items()), err.read()
+
+
+class OfflineSafariAssemblyTests(unittest.TestCase):
+    def _inputs(self, root, pkg="web/shipping/native", *, browser_version=None):
+        from test_mobile_web import _fixed_canvas_events
+
+        matrix, matrix_pin, builds, _ = _make_matrix_and_unpacked(root, pkg)
+        info = vm.load_frozen_web_matrix(matrix, matrix_pin)
+        build = builds[pkg]
+        device = {"deviceId": "00008120-00AABBCCDD", "deviceModel": "iPhone 15", "osVersion": "iOS 18.2"}
+        if browser_version is not None:
+            device["browserVersion"] = browser_version
+        _, profile, language = pkg.split("/")
+        contents = _package_file_bytes(profile, language)
+        responses = [dict(path=p, status=200, bytes=len(contents[p]), sha256=h)
+                     for p, h in build["files"].items()]
+        meta = dict(server_closed=True, observed_user_agents=[_IPHONE_SAFARI_UA])
+        cap = ios_safari.build_http_capture(info, pkg, device, responses, **meta)
+        template = ios_safari.build_session_template(info, pkg, device, responses, **meta)
+        self.assertEqual(template["observation"]["rotation"], [])
+        events, rotation = _fixed_canvas_events(_make_valid_events(build))
+        template["environment"].update(maxTouchPoints=5, webglVendor="Apple Inc.", webglRenderer="Apple GPU")
+        template["observation"].update(novaInspectPresent=profile == "development", rotation=rotation)
+        args = ["assemble", "--matrix", str(matrix), "--matrix-pin", matrix_pin, "--package-key", pkg]
+        for name, obj in (("capture", cap), ("observations", template)):
+            path = root / (name + ".json")
+            args.extend(["--" + name, str(path), "--" + name + "-pin", _write_json(path, obj)])
+        console = root / "console export.log"
+        console.write_bytes(("[Log] Safari Web Inspector connected\n" + "".join(
+            f"[Log] NOVA_WEB {json.dumps(e)}\n" for e in events)).encode())
+        return info, args + ["--console", str(console), "--console-pin", _sha(console.read_bytes()),
+                             "--out", str(root / "assembled.json")]
+
+    def test_offline_assembly_fixed_canvas_preserves_pins_and_never_serves(self):
+        for key in vm.REQUIRED_PACKAGES:
+            with self.subTest(key=key), tempfile.TemporaryDirectory() as tmp:
+                info, args = self._inputs(Path(tmp), key)
+                out, stdout = Path(args[-1]), io.StringIO()
+                with mock.patch.object(ios_safari, "start_pinned_server", side_effect=AssertionError), \
+                        contextlib.redirect_stdout(stdout):
+                    self.assertEqual(ios_safari.main(args), 0)
+                receipt = json.loads(stdout.getvalue())
+                pin = _sha(out.read_bytes())
+                self.assertEqual(receipt["sessionPin"], pin)
+                for name in ("matrix", "capture", "observations", "console"):
+                    self.assertEqual(receipt[name + "Pin"], args[args.index("--" + name + "-pin") + 1])
+                self.assertEqual(vm.verify_session(info, out, pin)["packageKey"], key)
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(ios_safari.main(args), 1)
+                self.assertEqual(_sha(out.read_bytes()), pin)
+
+    def test_offline_assembly_respects_explicit_browser_version_from_capture(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            version = "Safari 18.2.1"
+            _, args = self._inputs(Path(tmp), browser_version=version)
+            self.assertEqual(ios_safari.main(args), 0)
+            self.assertEqual(json.loads(Path(args[-1]).read_bytes())["environment"]["browserVersion"], version)
+
+    def test_offline_assembly_binds_declared_desktop_zip_and_actual_lengths(self):
+        import zipfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            key = "web/shipping/native"
+            _, args = self._inputs(root, key)
+            matrix_path = Path(args[args.index("--matrix") + 1])
+            matrix = json.loads(matrix_path.read_bytes())
+            archive = root / "packages" / "web-shipping-native.zip"
+            archive.parent.mkdir(exist_ok=True)
+            members = _package_file_bytes("shipping", "native")
+            build = matrix["builds"][key]
+            receipt = next(p for p in root.rglob("receipt.json") if _sha(p.read_bytes()) == build["receipt"])
+            with zipfile.ZipFile(archive, "x") as z:
+                z.writestr("receipt.json", receipt.read_bytes())
+                for rel, data in members.items():
+                    z.writestr("app/" + rel, data)
+            matrix["archives"] = {key: {"file": archive.name, "size": archive.stat().st_size,
+                                         "sha256": _sha(archive.read_bytes())}}
+            pin = _write_json(matrix_path, matrix)
+            args[args.index("--matrix-pin") + 1] = pin
+            info = vm.load_frozen_web_matrix(matrix_path, pin)
+            good = {}
+            for kind in ("capture", "observations"):
+                path = Path(args[args.index("--" + kind) + 1])
+                good[kind] = json.loads(path.read_bytes())
+                good[kind]["matrixPin"] = pin
+
+            def assemble(bad_size=False):
+                for kind, doc in good.items():
+                    value = copy.deepcopy(doc)
+                    if bad_size:
+                        value["httpResponses"][0]["bytes"] += 1
+                    path = Path(args[args.index("--" + kind) + 1])
+                    args[args.index("--" + kind + "-pin") + 1] = _write_json(path, value)
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    return ios_safari.main(args)
+
+            self.assertEqual(assemble(bad_size=True), 1)
+            self.assertFalse(Path(args[-1]).exists())
+            self.assertEqual(assemble(), 0)
+            output = Path(args[-1])
+            digest = _sha(output.read_bytes())
+            self.assertEqual(vm.verify_session(info, output, digest)["packageKey"], key)
+            changed = json.loads(output.read_bytes())
+            changed["httpResponses"][0]["bytes"] += 1
+            altered = root / "altered.json"
+            with self.assertRaisesRegex(vm.MobileWebError, "HTTP byte count mismatch"):
+                vm.verify_session(info, altered, _write_json(altered, changed))
+            archive.write_bytes(archive.read_bytes() + b"changed")
+            with self.assertRaisesRegex(vm.MobileWebError, "archive mismatch"):
+                vm.verify_session(info, output, digest)
+
+    def test_offline_assembly_rejects_unbound_or_incomplete_observations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, args = self._inputs(root)
+
+            def rejected(case):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(ios_safari.main(case), 1)
+                self.assertFalse(Path(case[-1]).exists())
+
+            for name in ("matrix", "capture", "observations", "console"):
+                with self.subTest(mismatched_pin=name):
+                    case = args.copy()
+                    case[case.index("--" + name + "-pin") + 1] = "0" * 64
+                    rejected(case)
+            observed = root / "observations.json"
+            original = json.loads(observed.read_bytes())
+            for label, mutate in (
+                ("wrong build", lambda r: r.update(buildId="0" * 64)),
+                ("device", lambda r: r["environment"].update(deviceId="00008120-OTHER")),
+                ("agent", lambda r: r["environment"].update(userAgent=_IPAD_SAFARI_UA)),
+                ("substituted events", lambda r: r.update(events=[{"event": "startup"}])),
+                ("wrong HTTP", lambda r: r.update(httpResponses=[])),
+                ("HTTP float", lambda r: r["httpResponses"][0].update(status=200.0)),
+                ("browser version", lambda r: r["environment"].update(browserVersion="Safari 99")),
+                ("platform", lambda r: r["environment"].update(platform="iPad")),
+                ("missing post-stop", lambda r: r["observation"].pop("novaInspectAfterStop")),
+                ("shipping inspect", lambda r: r["observation"].update(novaInspectAfterStop=1)),
+                ("missing samples", lambda r: r["observation"].pop("rotation")),
+                ("same orientation", lambda r: r["observation"].update(
+                    rotation=[r["observation"]["rotation"][0]] * 2)),
+                ("synthetic control", lambda r: r.update(syntheticControlOnly=True)),
+            ):
+                with self.subTest(changed=label):
+                    obj, case = copy.deepcopy(original), args.copy()
+                    mutate(obj)
+                    path = root / "changed.json"
+                    case[case.index("--observations") + 1] = str(path)
+                    case[case.index("--observations-pin") + 1] = _write_json(path, obj)
+                    rejected(case)
+            console = Path(args[args.index("--console") + 1])
+            text = console.read_bytes()
+            for suffix in (b"NOVA_WEB {truncated", b"NOVA_WEB \xff"):
+                with self.subTest(malformed=suffix):
+                    case = args.copy()
+                    console.write_bytes(text + suffix)
+                    case[case.index("--console-pin") + 1] = _sha(console.read_bytes())
+                    rejected(case)
 
 
 class IosSafariHarnessTests(unittest.TestCase):

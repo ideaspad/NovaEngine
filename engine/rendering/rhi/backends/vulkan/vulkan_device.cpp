@@ -392,6 +392,7 @@ struct Chain {
     bool pending[kImages]{};
     bool presentedOk[kImages]{};
     bool retired = false;
+    bool transferSource = false;
     u32 count = 0;
     u32 importing = 0;
     VkExtent2D extent{};
@@ -530,6 +531,7 @@ struct VulkanDevice::Impl {
     SwapchainHandle swapchain{};
     SwapchainImage current{};
     u64 presentValue = 0;
+    bool currentRendered = false;
     bool paused = false;
     bool releasingChain = false;
     bool vsync = true;
@@ -814,10 +816,11 @@ struct VulkanDevice::Impl {
     Result<void> BuildPipeline(Object& o, const RenderPipelineDesc& desc, const RenderPipelineInfo& pipeline);
     Result<void> Barrier2(VkCommandBuffer cmd, const Barrier& barrier);
     Result<void> Use(VkCommandBuffer cmd, Object& o, ResourceState next);
-    Result<void> Record(VkCommandBuffer cmd, const CommandBuffer& commands);
+    Result<void> Record(VkCommandBuffer cmd, const CommandBuffer& commands, bool& renderedCurrent);
     Result<void> EncodePass(VkCommandBuffer cmd, const CommandBeginRenderPassPayload& pass, CommandStreamReader reader);
     Result<void> Begin(VkCommandBuffer& cmd);
-    Result<void> Send(VkCommandBuffer cmd, u64 value, bool finishing);
+    enum class PresentTicket { Advance, Preserve };
+    Result<void> Send(VkCommandBuffer cmd, u64 value, bool finishing, PresentTicket ticket = PresentTicket::Advance);
 };
 
 VulkanDevice::VulkanDevice(AllocatorContext a) noexcept : DeviceBase(a, {BackendType::Vulkan, DeviceTier::Tier0}, {}) {
@@ -977,6 +980,7 @@ void VulkanDevice::OnDeviceLostMarked(ErrorCode) noexcept {
         m_impl->retire.OnDeviceLost();
         m_impl->current = {};
         m_impl->presentValue = 0;
+        m_impl->currentRendered = false;
         m_impl->swapchain = {};
         m_impl->obsolete = true;
         m_impl->bufferSync = {};
@@ -1371,7 +1375,7 @@ Result<RenderPipelineHandle> VulkanDevice::CreateRenderPipeline(const RenderPipe
 
 #include "vulkan_render_pass.inc"
 
-Result<void> VulkanDevice::Impl::Record(VkCommandBuffer cmd, const CommandBuffer& commands) {
+Result<void> VulkanDevice::Impl::Record(VkCommandBuffer cmd, const CommandBuffer& commands, bool& renderedCurrent) {
     // In-stream barriers (CommandOp::Barriers) execute at their exact stream
     // position outside dynamic rendering; never replay the whole table up front.
     const Span<const Barrier> barriers = commands.Barriers();
@@ -1400,6 +1404,13 @@ Result<void> VulkanDevice::Impl::Record(VkCommandBuffer cmd, const CommandBuffer
                         error.position = index;
                     }
                     return Result<void>::Failure(error);
+                }
+                // An upload can consume the acquire wait without drawing this image.
+                // Only a successfully submitted pass can make this acquisition readable.
+                for (u32 i = 0; current.valid && i < a->colorCount; ++i) {
+                    if (a->colorAttachments[i].view == current.view) {
+                        renderedCurrent = true;
+                    }
                 }
                 inPass = true;
                 layout = VK_NULL_HANDLE;
@@ -1648,12 +1659,15 @@ Result<void> VulkanDevice::Impl::Begin(VkCommandBuffer& cmd) {
     }
     return Ok();
 }
-Result<void> VulkanDevice::Impl::Send(VkCommandBuffer cmd, u64 value, bool finishing) {
+Result<void> VulkanDevice::Impl::Send(VkCommandBuffer cmd, u64 value, bool finishing, PresentTicket ticket) {
     auto r = Status(vkEndCommandBuffer(cmd), "end commands");
     if (r.IsErr()) {
         return r;
     }
-    const PresentSubmitSync sync = PlanSubmitSync(SyncMode(), current.valid, presentValue, finishing, value);
+    // A private readback advances queue completion without replacing the caller's
+    // present ticket. The final transition must wait for the latest queue work.
+    const u64 prior = presentValue ? owner.m_lastSubmittedValue : 0;
+    const PresentSubmitSync sync = PlanSubmitSync(SyncMode(), current.valid, prior, finishing, value);
     if (!UsesTimelineSubmit()) {
         Frame& frame = frames[slot];
         auto submit = Info<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
@@ -1710,7 +1724,7 @@ Result<void> VulkanDevice::Impl::Send(VkCommandBuffer cmd, u64 value, bool finis
         retire.OnAcquireWaitSubmitted(value);
         retireAfter = retire.retireAfter;
     }
-    if (current.valid) {
+    if (current.valid && ticket == PresentTicket::Advance) {
         presentValue = value;
     }
     frames[slot].submitted = value;
@@ -1757,7 +1771,8 @@ Result<SubmissionToken> VulkanDevice::Submit(const CommandBuffer& commands) {
         return Result<SubmissionToken>::Failure(r.GetError());
     }
     const bool negative = p.omitDependency;
-    r = p.Record(cmd, commands);
+    bool renderedCurrent = false;
+    r = p.Record(cmd, commands, renderedCurrent);
     if (r.IsOk() && !negative) {
         r = p.Send(cmd, candidate.value, false);
     }
@@ -1774,6 +1789,9 @@ Result<SubmissionToken> VulkanDevice::Submit(const CommandBuffer& commands) {
             return Fail<SubmissionToken>("negative recording discarded");
         }
         return Result<SubmissionToken>::Failure(r.GetError());
+    }
+    if (renderedCurrent) {
+        p.currentRendered = true;
     }
     p.TrackSubmittedBuffers(commands, candidate.value);
     return Result<SubmissionToken>::Success(PublishSubmission(commands, candidate));
@@ -1852,9 +1870,31 @@ Result<void> VulkanDevice::Readback(TextureHandle source, Span<u8> bytes) {
     Impl& p = *m_impl;
     auto* src = p.Find(ResourceKind::Texture, source.value);
     if (!src || GetTextureDesc(source).IsErr() || !src->valid || src->desc.format != Format::RGBA8Unorm ||
-        !HasUsage(src->desc.usage, TextureUsage::CopySrc) || p.current.valid || !bytes.Data() ||
+        !HasUsage(src->desc.usage, TextureUsage::CopySrc) || p.current.valid != src->external || !bytes.Data() ||
         m_lastSubmittedValue == UINT64_MAX) {
         return Fail("invalid readback source");
+    }
+    if (src->external) {
+        const SwapchainImage& image = p.current;
+        if (image.epoch != m_epoch || image.texture != source || !p.chain.handle || p.chain.retired ||
+            image.imageIndex >= p.chain.count || p.chain.images[image.imageIndex] != src->image) {
+            return Fail("readback needs the acquired swapchain image");
+        }
+        if (!p.currentRendered || !p.presentValue || p.presentValue > m_lastSubmittedValue ||
+            src->state.layout != ResourceLayout::ColorAttachment ||
+            IsResourceContentsInvalidated(ResourceKind::Texture, source.value)) {
+            return Fail("readback needs valid submitted contents");
+        }
+        if (p.surfaceLost || p.surface.State() != SurfaceState::Active) {
+            return Fail("surface unavailable for readback", ErrorCode::SurfaceLost);
+        }
+        if (!p.chain.transferSource) {
+            return Fail("swapchain transfer source unavailable", ErrorCode::UnsupportedPlatform);
+        }
+        // Present still needs a private queue submission after this copy.
+        if (m_lastSubmittedValue == UINT64_MAX - 1) {
+            return Fail("no readback submit before present", ErrorCode::OutOfCapacity);
+        }
     }
     auto extent = src->desc.extent;
     if (extent.width == 0u || extent.height == 0u ||
@@ -1887,8 +1927,12 @@ Result<void> VulkanDevice::Readback(TextureHandle source, Span<u8> bytes) {
         dst->next = kTransferWrite;
         r = p.Use(cmd, *dst, {PipelineStage::Host, AccessFlags::MemoryRead, ResourceLayout::General});
     }
+    if (r.IsOk() && src->external) {
+        // Present remembers the logical state to restore on the next acquire.
+        r = p.Use(cmd, *src, src->state);
+    }
     if (r.IsOk()) {
-        r = p.Send(cmd, m_lastSubmittedValue + 1, false);
+        r = p.Send(cmd, m_lastSubmittedValue + 1, false, Impl::PresentTicket::Preserve);
     }
     if (r.IsOk()) {
         m_lastSubmittedToken = {++m_lastSubmittedValue, m_epoch};
@@ -1902,7 +1946,9 @@ Result<void> VulkanDevice::Readback(TextureHandle source, Span<u8> bytes) {
         vmaGetAllocationInfo(p.allocator, dst->allocation, &a);
         memcpy(bytes.Data(), a.pMappedData, static_cast<size_t>(size));
     }
-    auto released = DestroyBuffer(buffer.Value());
+    // A wait can time out with the copy still queued. Transfer ownership even
+    // under deferred-deletion pressure, as this private handle cannot escape.
+    auto released = RetireBuffer(buffer.Value());
     return r.IsErr() ? r : released;
 }
 

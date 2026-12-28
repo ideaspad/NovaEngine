@@ -125,9 +125,24 @@ OUTSIDE_BATCH_CLASSIFICATION = {
         "device_or_external_blocked",
         "LBSHIP-04 Android GLES3/host log verifier requires captured physical Android ARM64 NOVA_ANDROID streams",
     ),
+    "tests/library/platform/android/verify_vulkan_caps.py": (
+        "device_or_external_blocked",
+        "LBSHIP-04 Vulkan capability checks need the complete two-launch Android log with NOVA_VK_CAPS "
+        "and one recovery. The log alone cannot prove device identity or coverage of another Vulkan tier.",
+    ),
     "tests/library/platform/android/verify_vulkan_log.py": (
         "device_or_external_blocked",
         "LBSHIP-04 Android Vulkan/host log verifier requires captured physical Android ARM64 NOVA_VULKAN and NOVA_ANDROID streams",
+    ),
+    "tests/library/platform/android/repeat/verify_repeat.py": (
+        "device_or_external_blocked",
+        "LBSHIP-04 five-recovery replay needs a pinned package, report, log, collector and baseline digests, "
+        "device serial and recorded ADB port. One process cannot satisfy the two-launch device matrix.",
+    ),
+    "tests/library/platform/android/runtime_provenance/verify.py": (
+        "device_or_external_blocked",
+        "LBSHIP-04 Android arm64 runtime checks need pinned package and source receipts, a .NET 10 root "
+        "and package cache. Matching APK inputs cannot establish signing or device execution.",
     ),
     "tests/library/platform/ios/verify_ipa.py": (
         "device_or_external_blocked",

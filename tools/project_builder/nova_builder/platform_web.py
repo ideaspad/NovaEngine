@@ -66,11 +66,20 @@ def _dispatch(app: Path, manifest: dict) -> dict:
 
 def _packages(sdk: Path, directory: Path, manifest: dict, development: bool) -> dict:
     paths = (directory / "packages.txt").read_text(encoding="utf-8").splitlines()
+    resources = "resources" if development else "resources/ship"
+    if not development:
+        original = sdk / "resources/lib/libnova_resources.a"
+        stripped = sdk / resources / "lib/libnova_resources.a"
+        bridge = sdk / resources / "lib/libnova_world_resources.a"
+        if not (original.is_file() and stripped.is_file() and bridge.is_file()):
+            raise ValueError("incomplete Web shipping resources SDK")
+        if stripped.read_bytes() == original.read_bytes():
+            raise ValueError("shipping resources reuse the development archive")
     selected = [Path(name).resolve(strict=True) for name in paths[1:]]
     profile = "dev" if development else "ship"
     expected = [sdk / folder / "lib" / f"libnova_{name}.a" for name, folder in (
         ("graphics", "graphics/" + profile), ("language", "language"), ("halo", "ship"),
-        ("world_resources", "resources"), ("world", "world"), ("resources", "resources"), ("runtime", "runtime"))]
+        ("world_resources", resources), ("world", "world"), ("resources", resources), ("runtime", "runtime"))]
     if not paths or paths[0] != manifest["buildId"] or selected != expected:
         raise ValueError("link inputs outside the selected Web SDK")
     return {p.relative_to(sdk).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in selected}

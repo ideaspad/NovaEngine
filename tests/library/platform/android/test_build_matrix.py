@@ -1,6 +1,7 @@
 """Unit, negative/restore, mocked 8-cell execution, --compare-dir diff, and read-only NovaRuns tests for build_matrix.py."""
 from __future__ import annotations
 
+from copy import deepcopy
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -23,6 +24,7 @@ from nova_builder import platform as builder
 import build_matrix as bm
 import check_android_matrix as cam
 import test_android_matrix as tam
+import test_assembly_store as tas
 
 _REAL_TOOLCHAIN = Path("F:/NovaRuns/LBPORT-04-toolchain")
 _REAL_RUN_ROOT = Path("F:/NovaRuns/LBSHIP04-android")
@@ -259,7 +261,7 @@ class BuildMatrixUnitTests(unittest.TestCase):
             sdk_dir, sdk_pin = _make_prebuilt_sdk(root)
             kit_dir, kit_pin = tam._build_android_kit(root, tag="prebuilt-kit")
 
-            # Mode A: build_sdk (1 build_sdk + 1 export_kit + 8 build + 8 verify + 8 footprint + 4 isolation + 1 matrix = 31)
+            # Fresh SDK, kit, 8 builds, 8 verifications, 8 footprints, 4 raw audits, 2 stores, 1 matrix.
             out_a = root / "out_full"
             cfg_a = bm.prepare_config(
                 out=out_a, project=_PROJECT_DIR,
@@ -273,7 +275,18 @@ class BuildMatrixUnitTests(unittest.TestCase):
             self.assertEqual(plan_a["sdkMode"], "build_sdk")
             self.assertTrue(plan_a["fullMatrix"])
             self.assertEqual(len(plan_a["cells"]), 8)
-            self.assertEqual(len(plan_a["steps"]), 31)
+            self.assertEqual(len(plan_a["steps"]), 33)
+            raw = [s for s in plan_a["steps"] if s["stage"] == "check_shipping_isolation"]
+            stores = [s for s in plan_a["steps"] if s["stage"] == "check_assembly_store"]
+            self.assertEqual(len(raw), 4)
+            self.assertEqual([s["cell"] for s in stores], ["gles3/shipping/managed", "vulkan/shipping/managed"])
+            for s in stores:
+                slug = bm.cell_slug(tuple(s["cell"].split("/")))
+                self.assertEqual(s["argv"][1:], [
+                    "-B", str(_HERE / "check_assembly_store.py"), "--package", str(out_a / "apps" / slug),
+                    "--pin", f"<RECEIPT_PIN:{s['cell']}>",
+                ])
+                self.assertEqual(s["expectedOutputs"], [str(out_a / "reports" / f"assembly-store-{slug}.json")])
             self.assertEqual([s["stage"] for s in plan_a["steps"][:2]], ["build_sdk", "export_kit"])
             fp_steps = [s for s in plan_a["steps"] if s["stage"] == "check_managed_footprint"]
             self.assertEqual(len(fp_steps), 8)
@@ -286,7 +299,7 @@ class BuildMatrixUnitTests(unittest.TestCase):
             self.assertIn("--archive", plan_a["steps"][-1]["argv"])
             self.assertFalse(out_a.exists())
 
-            # Mode B: reuse_sdk (30 steps, no VMA needed)
+            # Mode B: reuse_sdk (32 steps, no VMA needed)
             out_b = root / "out_reuse_sdk"
             cfg_b = bm.prepare_config(
                 out=out_b, project=_PROJECT_DIR,
@@ -296,11 +309,11 @@ class BuildMatrixUnitTests(unittest.TestCase):
             )
             plan_b = bm.build_plan(cfg_b)
             self.assertEqual(plan_b["sdkMode"], "reuse_sdk")
-            self.assertEqual(len(plan_b["steps"]), 30)
+            self.assertEqual(len(plan_b["steps"]), 32)
             self.assertEqual(plan_b["steps"][0]["stage"], "export_kit")
             self.assertFalse(out_b.exists())
 
-            # Mode C: reuse_kit (29 steps, no VMA needed)
+            # Mode C: reuse_kit (31 steps, no VMA needed)
             out_c = root / "out_reuse_kit"
             cfg_c = bm.prepare_config(
                 out=out_c, project=_PROJECT_DIR,
@@ -310,7 +323,7 @@ class BuildMatrixUnitTests(unittest.TestCase):
             )
             plan_c = bm.build_plan(cfg_c)
             self.assertEqual(plan_c["sdkMode"], "reuse_kit")
-            self.assertEqual(len(plan_c["steps"]), 29)
+            self.assertEqual(len(plan_c["steps"]), 31)
             self.assertEqual(plan_c["steps"][0]["stage"], "build_app")
             self.assertFalse(out_c.exists())
 
@@ -329,6 +342,7 @@ class BuildMatrixUnitTests(unittest.TestCase):
             self.assertFalse(plan_p["fullMatrix"])
             # 2 build_app + 2 verify_apk + 2 check_managed_footprint + 1 check_shipping_isolation = 7 steps
             self.assertEqual(len(plan_p["steps"]), 7)
+            self.assertFalse(any(s["stage"] == "check_assembly_store" for s in plan_p["steps"]))
             self.assertFalse(any(s["stage"] == "check_android_matrix" for s in plan_p["steps"]))
 
             # CLI --dry-run determinism & --plan-out
@@ -457,6 +471,8 @@ class BuildMatrixExecutionTests(unittest.TestCase):
                           corrupt_footprint_pin: bool = False,
                           footprint_finding: bool = False,
                           isolation_finding: bool = False,
+                          store_payload: bytes | None = None,
+                          raw_extra: str | None = None,
                           corrupt_matrix_sha: bool = False):
         invocations: list[list[str]] = []
 
@@ -499,6 +515,17 @@ class BuildMatrixExecutionTests(unittest.TestCase):
                 profile = arg_after("--profile")
                 language = arg_after("--language")
                 pkg_dir.mkdir(parents=True)
+                if (profile, language) == ("shipping", "managed"):
+                    # Use an actual Android assembly store so both CLI scanners
+                    # see the same APK, including XALZ-only CodeView findings.
+                    tas.package(pkg_dir, store_payload or tas.store(), extra=raw_extra)
+                    receipt = json.loads((pkg_dir / "receipt.json").read_bytes())
+                    receipt["backend"] = backend
+                    receipt_bytes = _canonical_bytes(receipt)
+                    (pkg_dir / "receipt.json").write_bytes(receipt_bytes)
+                    return subprocess.CompletedProcess(argv, 0, json.dumps({
+                        "receipt": _sha(receipt_bytes), "buildId": receipt["buildId"], "entry": "NovaGame.apk",
+                    }), "")
                 (pkg_dir / "app").mkdir()
                 (pkg_dir / "app/NovaGame.apk").write_bytes(b"PK\x05\x06" + b"\x00" * 18)
                 build_id = _sha(f"{backend}-{profile}-{language}".encode())
@@ -526,7 +553,7 @@ class BuildMatrixExecutionTests(unittest.TestCase):
                     "status": "PASSED_OFFLINE_ONLY",
                     "deviceExecution": "not_run",
                     "receiptPin": pin,
-                    "apk": {"apkSha256": _sha(pin.encode())},
+                    "apk": {"apkSha256": _sha((Path(arg_after("--package")) / "app/NovaGame.apk").read_bytes())},
                 }), "")
 
             if script == "check_managed_footprint.py":
@@ -547,7 +574,7 @@ class BuildMatrixExecutionTests(unittest.TestCase):
                     "status": "PASSED_OFFLINE_ONLY",
                     "deviceExecution": "not_run",
                     "receiptPin": ("e" * 64) if corrupt_footprint_pin else pin,
-                    "apkSha256": _sha(pin.encode()),
+                    "apkSha256": _sha((Path(arg_after("--package")) / "app/NovaGame.apk").read_bytes()),
                     "totals": {
                         "apkFileBytes": 1_200_000 + diag_bytes,
                         "uncompressedBytes": 2_000_000 + diag_bytes,
@@ -578,13 +605,24 @@ class BuildMatrixExecutionTests(unittest.TestCase):
                 iso_out.parent.mkdir(parents=True, exist_ok=True)
                 if fail_stage == "check_shipping_isolation":
                     return subprocess.CompletedProcess(argv, 1, "", "simulated isolation error")
+                apk = Path(arg_after("--input"))
+                if apk.parent.parent.name.endswith("-managed") and not isolation_finding:
+                    return bm._default_runner(argv, cwd)
                 doc = {
                     "schema": "nova.library.shipping_isolation.v1",
+                    "target": "android", "sha256": _sha(apk.read_bytes()),
                     "status": "FAILED" if isolation_finding else "PASSED",
-                    "findings": [{"ruleId": "LOCAL_WORKSPACE_PATH"}] if isolation_finding else [],
+                    "findingCount": int(isolation_finding),
+                    "summaryByCategory": {"path": 1} if isolation_finding else {},
+                    "findings": [{"ruleId": "LOCAL_WORKSPACE_PATH", "category": "path"}] if isolation_finding else [],
                 }
                 iso_out.write_bytes(_canonical_bytes(doc))
                 return subprocess.CompletedProcess(argv, 0, "", "")
+
+            if script == "check_assembly_store.py":
+                if fail_stage == "check_assembly_store":
+                    return subprocess.CompletedProcess(argv, 2, "", "simulated store input error")
+                return bm._default_runner(argv, cwd)
 
             if script == "check_android_matrix.py":
                 if fail_stage == "check_android_matrix":
@@ -627,8 +665,8 @@ class BuildMatrixExecutionTests(unittest.TestCase):
             self.assertEqual(result["status"], "PASSED_OFFLINE_ONLY")
             self.assertEqual(result["deviceExecution"], "not_run")
             self.assertTrue(result["fullMatrix"])
-            self.assertEqual(result["stepsExecuted"], 31)
-            self.assertEqual(len(calls), 31)
+            self.assertEqual(result["stepsExecuted"], 33)
+            self.assertEqual(len(calls), 33)
             self.assertEqual(len(result["results"]), 8)
             self.assertEqual(result["matrixAudit"]["builds"], 8)
             self.assertEqual(result["matrixAudit"]["deviceExecution"], "not_run")
@@ -646,6 +684,15 @@ class BuildMatrixExecutionTests(unittest.TestCase):
                 fp_file = Path(fp["reportPath"])
                 self.assertTrue(fp_file.is_file())
                 self.assertEqual(_sha(fp_file.read_bytes()), fp["reportSha256"])
+                if ckey.endswith("/shipping/managed"):
+                    store = info["assemblyStore"]
+                    self.assertEqual(store["status"], "PASSED")
+                    self.assertEqual(store["findingCount"], 0)
+                    report = Path(store["reportPath"]).read_bytes()
+                    self.assertEqual(_sha(report), store["reportSha256"])
+                    self.assertEqual(json.loads(report)["receiptPin"], info["receiptPin"])
+                else:
+                    self.assertIsNone(info["assemblyStore"])
                 if "/shipping/" in ckey:
                     self.assertEqual(fp["coreClrDiagnosticsBytes"], 0)
                     self.assertEqual(info["shippingIsolation"]["status"], "PASSED")
@@ -657,6 +704,102 @@ class BuildMatrixExecutionTests(unittest.TestCase):
             summary_path = Path(result["summaryPath"])
             self.assertTrue(summary_path.is_file())
             self.assertEqual(_sha(summary_path.read_bytes()), result["summarySha256"])
+
+    def test_blocking_raw_and_expanded_findings_keep_both_reports_and_matrix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tc = _make_fake_toolchain(root)
+            croot, _ = _make_content_root(root)
+            kit_dir, kit_pin = tam._build_android_kit(root, tag="kit-checks")
+            for label, kwargs, counts in (
+                ("hidden", {"store_payload": tas.hidden_path()}, (0, 1)),
+                ("overlap", {"store_payload": tas.store(tas.pe(b"/Users/ci/work/example.pdb"))}, (1, 1)),
+                ("raw", {"raw_extra": "private.hpp"}, (1, 0)),
+            ):
+                with self.subTest(case=label):
+                    cfg = bm.prepare_config(
+                        out=root / label, project=_PROJECT_DIR,
+                        toolchain_root=tc["toolchain_root"], content_root=croot,
+                        kit_dir=kit_dir, kit_pin=kit_pin,
+                    )
+                    runner, calls = self._make_mock_runner(**kwargs)
+                    with self.assertRaises(bm.ShippingFindingsError) as failed:
+                        bm.execute_matrix_build(cfg, runner=runner)
+                    summary = failed.exception.summary
+                    self.assertEqual(summary["status"], "FAILED")
+                    self.assertEqual(summary["deviceExecution"], "not_run")
+                    self.assertEqual(len(calls), 31)
+                    self.assertEqual(summary["matrixAudit"]["status"], "PASSED_OFFLINE_ONLY")
+                    self.assertEqual(_sha(Path(summary["summaryPath"]).read_bytes()), summary["summarySha256"])
+                    self.assertEqual([Path(args[2]).name for args in calls].count("check_assembly_store.py"), 2)
+                    self.assertEqual([Path(args[2]).name for args in calls].count("check_shipping_isolation.py"), 4)
+                    self.assertEqual([Path(args[2]).name for args in calls].count("check_managed_footprint.py"), 8)
+                    for backend in ("gles3", "vulkan"):
+                        cell = summary["results"][f"{backend}/shipping/managed"]
+                        raw = cell["shippingIsolation"]
+                        expanded = cell["assemblyStore"]
+                        self.assertEqual((raw["findings"], expanded["findingCount"]), counts)
+                        self.assertNotIn("findingCount", cell)
+                        for item in (raw, expanded, cell["managedFootprint"]):
+                            self.assertEqual(_sha(Path(item["reportPath"]).read_bytes()), item["reportSha256"])
+                        doc = json.loads(Path(expanded["reportPath"]).read_bytes())
+                        self.assertEqual(doc["status"], "FAILED")
+                        self.assertEqual(doc["backend"], backend)
+                        if label == "hidden":
+                            self.assertEqual(doc["assemblyStore"]["findings"][0]["encoding"], "pe-codeview")
+
+    def test_store_protocol_rejects_inconsistent_or_missing_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pin = tas.package(root, tas.store())
+            clean = tas.check.audit_package(root, pin)
+            result = {
+                "receiptPin": pin, "apkVerify": {"apkSha256": clean["apkSha256"]},
+                "shippingIsolation": {"status": "PASSED", "findings": 0, "summaryByCategory": {}},
+            }
+            path = root / "store.json"
+            cell = "gles3/shipping/managed"
+            for key, value in (
+                ("schema", "invalid"), ("status", "FAILED"), ("deviceExecution", "passed"),
+                ("backend", "vulkan"), ("profile", "development"), ("language", "native"),
+                ("receiptPin", "1" * 64), ("apkSha256", "2" * 64),
+                ("shippingIsolation", None), ("shippingIsolation.status", "FAILED"),
+                ("shippingIsolation.findingCount", 1), ("shippingIsolation.summaryByCategory", {"path": 1}),
+                ("assemblyStore", None), ("assemblyStore.status", "FAILED"),
+                ("assemblyStore.findingCount", 1), ("assemblyStore.findingCount", False),
+                ("assemblyStore.findings", [{}]), ("assemblyStore.assemblies", {}),
+                ("assemblyStore.sha256", None), ("assemblyStore.member", "wrong"),
+                ("assemblyStore.version", 123), ("assemblyStore.expandedBytes", 0),
+            ):
+                with self.subTest(field=key, value=value):
+                    doc = deepcopy(clean)
+                    parent, sep, field = key.rpartition(".")
+                    (doc[parent] if sep else doc)[field] = value
+                    with self.assertRaises(bm.MatrixBuildError):
+                        bm._assembly_summary(doc, path, cell, result, 0)
+                    self.assertFalse(path.exists())
+            with self.assertRaises(bm.MatrixBuildError):
+                bm._assembly_summary(clean, path, cell, result, 1)
+            for text in ("", "invalid", "[]", '{"ok":true,"ok":false}', '{"count":NaN}'):
+                with self.subTest(stdout=text), self.assertRaises(bm.MatrixBuildError):
+                    bm._parse_stdout_json(subprocess.CompletedProcess([], 1, text, ""), "store")
+            self.assertFalse(path.exists())
+            self.assertEqual(bm._assembly_summary(clean, path, cell, result, 0)["status"], "PASSED")
+
+            raw_path = root / "isolation.json"
+            raw = bm.csi.audit_android_apk(root / "app/NovaGame.apk")
+            for key, value in (
+                ("target", "windows"), ("schema", "invalid"), ("sha256", "0" * 64),
+                ("findingCount", True), ("findings", None), ("summaryByCategory", {"path": 1}),
+            ):
+                with self.subTest(raw=key):
+                    raw_path.write_bytes(_canonical_bytes({**raw, key: value}))
+                    with self.assertRaises(bm.MatrixBuildError):
+                        bm._isolation_summary(raw_path, cell, clean["apkSha256"], 0)
+            raw_path.write_bytes(_canonical_bytes(raw))
+            with self.assertRaises(bm.MatrixBuildError):
+                bm._isolation_summary(raw_path, cell, clean["apkSha256"], 1)
+            self.assertEqual(bm._isolation_summary(raw_path, cell, clean["apkSha256"], 0)["status"], "PASSED")
 
     def test_mocked_partial_cells_execution(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -690,6 +833,7 @@ class BuildMatrixExecutionTests(unittest.TestCase):
             ("corrupt_footprint_pin", {"corrupt_footprint_pin": True}),
             ("fail_isolation_exit", {"fail_stage": "check_shipping_isolation"}),
             ("fail_isolation_findings", {"isolation_finding": True}),
+            ("fail_store_input", {"fail_stage": "check_assembly_store"}),
             ("corrupt_receipt_pin", {"corrupt_receipt_pin": True}),
             ("corrupt_matrix_sha", {"corrupt_matrix_sha": True}),
         ]
@@ -887,7 +1031,7 @@ class BuildMatrixLiveReadOnlyDryRunTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_root = Path(tmp)
 
-            # 1) Read-only dry-run reusing pinned kit-4 across all 8 cells (29 steps incl. 8 footprint)
+            # 1) Read-only dry-run reusing pinned kit-4 across all 8 cells (31 steps)
             out_kit4 = tmp_root / "dryrun_kit4"
             p_kit4 = subprocess.run([
                 sys.executable, "-B", str(script),
@@ -905,11 +1049,11 @@ class BuildMatrixLiveReadOnlyDryRunTests(unittest.TestCase):
             self.assertEqual(plan_kit4["deviceExecution"], "not_run")
             self.assertEqual(plan_kit4["sdkMode"], "reuse_kit")
             self.assertEqual(len(plan_kit4["cells"]), 8)
-            self.assertEqual(len(plan_kit4["steps"]), 29)
+            self.assertEqual(len(plan_kit4["steps"]), 31)
             self.assertEqual(plan_kit4["pins"]["kitPin"], kit4_pin)
             self.assertFalse(out_kit4.exists())
 
-            # 2) Read-only dry-run reusing pinned sdk-3 across all 8 cells (30 steps)
+            # 2) Read-only dry-run reusing pinned sdk-3 across all 8 cells (32 steps)
             out_sdk3 = tmp_root / "dryrun_sdk3"
             p_sdk3 = subprocess.run([
                 sys.executable, "-B", str(script),
@@ -924,7 +1068,7 @@ class BuildMatrixLiveReadOnlyDryRunTests(unittest.TestCase):
             plan_sdk3 = json.loads(p_sdk3.stdout)
             self.assertEqual(plan_sdk3["status"], "DRY_RUN_READY")
             self.assertEqual(plan_sdk3["sdkMode"], "reuse_sdk")
-            self.assertEqual(len(plan_sdk3["steps"]), 30)
+            self.assertEqual(len(plan_sdk3["steps"]), 32)
             self.assertEqual(plan_sdk3["pins"]["sdkPin"], sdk3_pin)
             self.assertFalse(out_sdk3.exists())
 

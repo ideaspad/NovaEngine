@@ -2,6 +2,7 @@
 
 #include "gles3_device.hpp"
 
+#include <android/log.h>
 #include <android/native_window.h>
 
 namespace nova::graphics::detail {
@@ -39,6 +40,7 @@ struct Gles3Host {
     rhi::SwapchainImage acquired{};
     Unique<rhi::gles3::Gles3Device> device{};
     bool shutdownDrained = false;
+    bool bindingFailed = false;
 };
 
 Status Failure(const Error& error) noexcept {
@@ -58,6 +60,40 @@ Status Failure(const Error& error) noexcept {
         default:
             return Status::Failed;
     }
+}
+
+// Android can report a new native-window size while the current EGLSurface
+// still has the preceding buffer geometry. Rebind only that surface, retaining
+// the context, device and resources. Never publish an unverified swapchain.
+Status MatchWindow(Gles3Host& host, const Surface& target, rhi::Extent2D chain) noexcept {
+    const auto& info = host.device->GetContextInfo();
+    if (host.device->IsLost() || info.contextLost) {
+        return Status::Unavailable;
+    }
+    const uint32_t width = info.surfaceWidth;
+    const uint32_t height = info.surfaceHeight;
+    if (width == target.width && height == target.height) {
+        return Status::Ok;
+    }
+    if (host.device->CompletedSubmissionValue() < host.device->LastSubmittedToken().value) {
+        return Status::Pending;
+    }
+    const auto rebound = host.device->ResumeSurface(target.window, target.width, target.height);
+    Status status = Status::Ok;
+    if (rebound.IsErr()) {
+        host.bindingFailed = true;
+        status = Failure(rebound.GetError());
+    } else if (host.device->IsLost() || info.contextLost) {
+        status = Status::Unavailable;
+    } else if (info.surfaceWidth != target.width || info.surfaceHeight != target.height) {
+        status = Status::Pending;
+    }
+    __android_log_print(
+        status == Status::Ok || status == Status::Pending ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, "NovaGraphics",
+        "NOVA_GLES_SURFACE requested=%ux%u live=%ux%u chain=%ux%u rebound=%ux%u status=%u", target.width, target.height,
+        width, height, chain.width, chain.height, rebound.IsOk() ? info.surfaceWidth : 0u,
+        rebound.IsOk() ? info.surfaceHeight : 0u, static_cast<unsigned>(status));
+    return status;
 }
 
 bool PollShutdown(Backend& backend) noexcept {
@@ -111,6 +147,10 @@ Status OpenBackend(Backend& backend, AllocatorContext allocator, const Surface& 
         return Failure(created.GetError());
     }
     host->device = std::move(created.Value());
+    const Status matched = MatchWindow(*host.Get(), target, {});
+    if (matched != Status::Ok) {
+        return matched;
+    }
     rhi::SwapchainDesc chainDesc{};
     chainDesc.label = "NovaGraphicsGLES3";
     chainDesc.surface = &host->surface;
@@ -151,7 +191,7 @@ Status ResizeTarget(Backend& backend, const Surface& target) noexcept {
         !target.window || target.window != host->surface.Window() || !target.width || !target.height) {
         return Status::Unavailable;
     }
-    if (host->acquired.valid) {
+    if (host->acquired.valid || host->bindingFailed) {
         return Status::Unavailable;
     }
     host->device->Poll();
@@ -162,6 +202,13 @@ Status ResizeTarget(Backend& backend, const Surface& target) noexcept {
     const auto surfaceResized = host->device->ResizeSurface(target.width, target.height);
     if (surfaceResized.IsErr()) {
         return Failure(surfaceResized.GetError());
+    }
+    const Status matched = MatchWindow(*host, target, previous);
+    if (matched != Status::Ok) {
+        // Keep the chain extent for a verified rollback. Prevent acquisition
+        // until the surface and chain agree, including while the GPU drains.
+        host->surface.UpdateExtent({});
+        return matched;
     }
     const auto chainResized = host->device->ReconfigureSwapchain(backend.chain, target.width, target.height);
     if (chainResized.IsErr()) {
@@ -174,7 +221,9 @@ Status ResizeTarget(Backend& backend, const Surface& target) noexcept {
                            info.surfaceHeight == previous.height;
             }
         }
-        if (!restored) {
+        if (restored) {
+            host->surface.UpdateExtent(previous);
+        } else {
             // Fail closed when the live EGL surface extent cannot be restored to match the old swapchain.
             host->extent = {0, 0};
             host->surface.UpdateExtent(host->extent);
@@ -188,7 +237,7 @@ Status ResizeTarget(Backend& backend, const Surface& target) noexcept {
 
 Status AcquireTarget(Backend& backend, rhi::SwapchainImage& image) noexcept {
     auto* host = static_cast<Gles3Host*>(backend.host);
-    if (!host || host->device->IsLost() || !host->extent.width || !host->extent.height) {
+    if (!host || host->device->IsLost() || !host->surface.Extent().width || !host->surface.Extent().height) {
         return Status::Unavailable;
     }
     host->device->Poll();

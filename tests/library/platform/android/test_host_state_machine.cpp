@@ -590,9 +590,9 @@ void CaseViewportBoundsAndSurfaceTransitions() noexcept {
     NOVA_CHECK(NovaAndroidState(kActive, &win2, 1080, 2400) == AsInt(nova::Status::Ok));
     NOVA_CHECK(nova::test_stubs::RecoverCount() == 3);
 
-    // Mid-tick GPU loss with unclosed frame report -> Status::Pending, suspends & marks lost.
+    // Losing the device before BeginFrame cancels the capture without consuming a frame.
     nova::test_stubs::SetNextTickLoss(false);
-    NOVA_CHECK(NovaAndroidTick() == AsInt(nova::Status::Pending));
+    NOVA_CHECK(NovaAndroidTick() == AsInt(nova::Status::Cancelled));
     NOVA_CHECK(NovaAndroidInput(kKindCapture, 1, 10, 10) == AsInt(nova::Status::Unavailable));
 
     // Bug (b) contract 1: Same-window recovery when Display stayed Ready (driver did not report
@@ -606,28 +606,42 @@ void CaseViewportBoundsAndSurfaceTransitions() noexcept {
     NOVA_CHECK(win2.refCount == 1);
     NOVA_CHECK(NovaAndroidTick() == AsInt(nova::Status::Ok));
 
-    // Bug (b) contract 2: Window recreation (win2 -> win3) after kLost when Display stayed Ready
-    // (app::Recover returns Status::Conflict) must cleanly recreate Application on win3 without
-    // returning Conflict, release win2, advance generation, reset frame counter, and tick cleanly.
+    // Changing an ANativeWindow must not restart the application. Keep the
+    // previous conflict/open-failure input and ensure no Open is attempted.
     NOVA_CHECK(NovaAndroidState(kLost | kCancel, nullptr, 0, 0) == AsInt(nova::Status::Ok));
-    const uint32_t stopsBeforeRecreate = nova::test_stubs::StopCount();
-    const uint64_t genBeforeRecreate = nova::test_stubs::LastSurfaceGeneration();
+    const uint32_t priorStops = nova::test_stubs::StopCount();
+    const auto priorRuntime = nova::test_stubs::CurrentRuntime();
+    const uint64_t priorGeneration = nova::test_stubs::LastSurfaceGeneration();
     nova::test_stubs::SetNextRecoverStatus(nova::Status::Conflict);
+    nova::test_stubs::SetNextOpenStatus(nova::Status::Failed);
+    NOVA_CHECK(NovaAndroidState(kActive, &win3, 720, 1280) == AsInt(nova::Status::Conflict));
+    NOVA_CHECK(win2.refCount == 1 && win3.refCount == 0);
+    NOVA_CHECK(nova::test_stubs::CurrentRuntime() == priorRuntime);
+    NOVA_CHECK(nova::test_stubs::StopCount() == priorStops);
+    NOVA_CHECK(nova::test_stubs::LastSurfaceGeneration() == priorGeneration);
+    NOVA_CHECK(NovaAndroidInput(kKindCapture, 1, 9, 8) == AsInt(nova::Status::Unavailable));
+
+    // A busy old GPU retains the old window until the quiescent retry.
+    nova::test_stubs::SetNextRecoverStatus(nova::Status::Pending);
+    NOVA_CHECK(NovaAndroidState(kActive, &win3, 720, 1280) == AsInt(nova::Status::Pending));
+    NOVA_CHECK(win2.refCount == 1 && win3.refCount == 0);
+    NOVA_CHECK(nova::test_stubs::LastSurfaceGeneration() == priorGeneration);
     NOVA_CHECK(NovaAndroidState(kActive, &win3, 720, 1280) == AsInt(nova::Status::Ok));
-    NOVA_CHECK(nova::test_stubs::StopCount() == stopsBeforeRecreate + 1);
-    NOVA_CHECK(nova::test_stubs::LastSurfaceGeneration() == genBeforeRecreate + 1);
-    NOVA_CHECK(win2.refCount == 0);
-    NOVA_CHECK(win3.refCount == 1);
-    // Viewport bounds reflect win3 (720x1280) and tick succeeds on recreated runtime (frame 1).
+    NOVA_CHECK(nova::test_stubs::StopCount() == priorStops);
+    NOVA_CHECK(nova::test_stubs::CurrentRuntime() == priorRuntime);
+    NOVA_CHECK(nova::test_stubs::LastSurfaceGeneration() == priorGeneration + 1);
+    NOVA_CHECK(win2.refCount == 0 && win3.refCount == 1);
     NOVA_CHECK(NovaAndroidInput(kKindCapture, 1, 720, 100) == AsInt(nova::Status::Invalid));
     NOVA_CHECK(NovaAndroidInput(kKindCapture, 1, 719, 1279) == AsInt(nova::Status::Ok));
     NOVA_CHECK(NovaAndroidTick() == AsInt(nova::Status::Ok));
+    NOVA_CHECK(HasLogContaining("\"frame\":4,\"width\":720,\"height\":1280,"));
+    NOVA_CHECK(NovaAndroidStop() == AsInt(nova::Status::Ok));
+    NOVA_CHECK(win3.refCount == 0);
 
-    // Bug (b) contract 3: Failed window recreation (app::Recover Conflict + app::Open failure)
-    // must drain stop, free pixels, release BOTH old & new windows, and reset host for clean restart.
-    nova::test_stubs::SetNextRecoverStatus(nova::Status::Conflict);
-    nova::test_stubs::SetNextOpenStatus(nova::Status::Failed);
-    NOVA_CHECK(NovaAndroidState(kActive, &win1, 640, 480) == AsInt(nova::Status::Failed));
+    NOVA_CHECK(!HasLogContaining("NOVA_TICK_FAILURE"));
+
+    // The armed Open error must still fire on an actual new application.
+    NOVA_CHECK(NovaAndroidStart(ValidEntryPtr(), &win1, "/data/nova", 640, 480) == AsInt(nova::Status::Failed));
     NOVA_CHECK(win1.refCount == 0);
     NOVA_CHECK(win2.refCount == 0);
     NOVA_CHECK(win3.refCount == 0);
@@ -639,6 +653,49 @@ void CaseViewportBoundsAndSurfaceTransitions() noexcept {
     NOVA_CHECK(win1.refCount == 0);
     NOVA_CHECK(win2.refCount == 0);
     NOVA_CHECK(win3.refCount == 0);
+}
+
+void CaseTickFailureDiagnostics() noexcept {
+    using nova::test_stubs::TickFault;
+    struct Scenario {
+        TickFault fault;
+        const char* stage;
+        const char* details;
+    };
+    constexpr Scenario cases[] = {
+        {TickFault::Before, "stage=no-report status=9", "hostFrame=0 frame=0 entered=0 closed=0"},
+        {TickFault::Game, "stage=game status=9", "submitted=0 firstError=9"},
+        {TickFault::Submit, "stage=submit status=9", "submitted=0 firstError=9"},
+        {TickFault::Present, "stage=present status=9", "token=1 present=9 readback=0"},
+        {TickFault::Readback, "stage=readback status=9", "token=1 present=0 readback=9"},
+        {TickFault::Pixels, "stage=host-pixels status=5", "hostFrame=1 frame=1"},
+        {TickFault::Both, "stage=present status=9", "token=1 present=9 readback=9"},
+        {TickFault::Report, "stage=host-report status=9", "submitted=0 firstError=0"},
+    };
+    for (const auto& scenario : cases) {
+        nova::test_stubs::Reset();
+        ANativeWindow win{64, 64, 0};
+        NOVA_CHECK(NovaAndroidStart(ValidEntryPtr(), &win, "/data/nova", 64, 64) == AsInt(nova::Status::Ok));
+        NOVA_CHECK(NovaAndroidState(kActive, &win, 64, 64) == AsInt(nova::Status::Ok));
+        nova::test_stubs::SetNextTickPending();
+        NOVA_CHECK(NovaAndroidTick() == AsInt(nova::Status::Pending));
+        NOVA_CHECK(!HasLogContaining("NOVA_TICK_FAILURE"));
+        nova::test_stubs::SetNextTickFault(scenario.fault);
+        const auto expected = scenario.fault == TickFault::Pixels ? nova::Status::Stale : nova::Status::Failed;
+        NOVA_CHECK(NovaAndroidTick() == AsInt(expected));
+        NOVA_CHECK(CountLogsContaining("NOVA_TICK_FAILURE ") == 1);
+        NOVA_CHECK(HasLogContaining(scenario.stage) && HasLogContaining(scenario.details));
+        NOVA_CHECK(!HasLogContaining("\"event\":\"present\""));
+        if (scenario.fault == TickFault::Readback) {
+            NOVA_CHECK(HasLogContaining("hostFrame=0 frame=1 entered=1 closed=1 submitted=1 firstError=0"));
+            NOVA_CHECK(HasLogContaining("gpuState=1 gpuError=0 gpuSubmitted=1 gpuPresented=1 device=1 submission=1"));
+            nova::test_stubs::SetNextTickFault(TickFault::Before);
+            NOVA_CHECK(NovaAndroidTick() == AsInt(nova::Status::Failed));
+            NOVA_CHECK(CountLogsContaining("NOVA_TICK_FAILURE ") == 1);
+        }
+        NOVA_CHECK(NovaAndroidStop() == AsInt(nova::Status::Ok));
+        NOVA_CHECK(win.refCount == 0);
+    }
 }
 
 // Case 4: Multi-pump Pending stop/release cleanup semantics and post-stop guards.
@@ -809,6 +866,10 @@ void CaseNativeActivityLifecycleAndInput(const char* tempDir) noexcept {
     NOVA_CHECK(win.refCount == 1);
     NOVA_CHECK(assetMgr.openedCount == 8); // 4 files in p/ + 4 files in q/
     callbacks.onWindowFocusChanged(&activity, 1);
+    NOVA_CHECK(nova::test_stubs::FrameCallbacks() == 1);
+    NOVA_CHECK(nova::test_stubs::RunFrameCallback());
+    NOVA_CHECK(nova::test_stubs::FrameCallbacks() == 1);
+    NOVA_CHECK(CountLogsContaining("\"event\":\"present\"") == 1);
 
     const nova::RuntimeToken rt = nova::test_stubs::CurrentRuntime();
     nova::InputState st{};
@@ -816,15 +877,20 @@ void CaseNativeActivityLifecycleAndInput(const char* tempDir) noexcept {
     NOVA_CHECK(st.focused && !st.suspended);
     const uint64_t genStart = st.generation;
 
-    // 1. Primary pointer DOWN (pid=7) -> Capture + Tick (handled=1).
+    // 1. Primary pointer DOWN (pid=7) queues a capture (handled=1).
     nova::test_stubs::PushMotionEvent(queue, AMOTION_EVENT_ACTION_DOWN, 7, 540.0f, 1200.0f);
     // 2. Secondary pointer DOWN while pointerDown -> ignored (handled=0).
     nova::test_stubs::PushMotionEvent(queue, AMOTION_EVENT_ACTION_DOWN, 9, 100.0f, 100.0f);
     // 3. Non-matching pointer POINTER_UP (pid=9 != 7) -> ignored (handled=0).
     nova::test_stubs::PushMotionEvent(queue, AMOTION_EVENT_ACTION_POINTER_UP, 9, 100.0f, 100.0f);
-    // 4. Matching pointer UP (pid=7) -> Uncapture + Tick (handled=1).
+    // 4. Matching pointer UP (pid=7) queues a release (handled=1).
     nova::test_stubs::PushMotionEvent(queue, AMOTION_EVENT_ACTION_UP, 7, 540.0f, 1200.0f);
     queue.callback(0, 0, queue.callbackData);
+
+    NOVA_CHECK(CountLogsContaining("\"event\":\"present\"") == 1);
+    NOVA_CHECK(nova::test_stubs::RunFrameCallback());
+    NOVA_CHECK(CountLogsContaining("\"event\":\"present\"") == 2);
+    NOVA_CHECK(CountLogsContaining("\"event\":\"receipt\"") == 2);
 
     NOVA_CHECK(queue.finishedCount == 4);
     NOVA_CHECK(queue.handledFlags[0] == 1);
@@ -856,17 +922,74 @@ void CaseNativeActivityLifecycleAndInput(const char* tempDir) noexcept {
     callbacks.onNativeWindowResized(&activity, &win);
     NOVA_CHECK(nova::test_stubs::ResizeCount() == 1);
 
-    // Pause -> Stop -> NativeWindowDestroyed -> InputQueueDestroyed -> Destroy (with Pending stop pumps!).
+    // A posted callback for the previous window must be ignored. A Pending
+    // restore is retried on the new window before any game frame is dispatched.
+    NOVA_CHECK(nova::test_stubs::RunFrameCallback());
+    NOVA_CHECK(CountLogsContaining("\"event\":\"present\"") == 3);
     callbacks.onPause(&activity);
     callbacks.onStop(&activity);
     callbacks.onNativeWindowDestroyed(&activity, &win);
+    ANativeWindow replacement{1080, 2400, 0};
+    callbacks.onStart(&activity);
+    callbacks.onResume(&activity);
+    nova::test_stubs::SetNextRecoverStatus(nova::Status::Pending);
+    callbacks.onNativeWindowCreated(&activity, &replacement);
+    NOVA_CHECK(nova::test_stubs::FrameCallbacks() == 2);
+    NOVA_CHECK(nova::test_stubs::RunFrameCallback());
+    NOVA_CHECK(CountLogsContaining("\"event\":\"present\"") == 3);
+    NOVA_CHECK(win.refCount == 1 && replacement.refCount == 0);
+    NOVA_CHECK(nova::test_stubs::RunFrameCallback());
+    NOVA_CHECK(nova::test_stubs::FrameCallbacks() == 1);
+    NOVA_CHECK(win.refCount == 0 && replacement.refCount == 1);
+    NOVA_CHECK(CountLogsContaining("\"event\":\"present\"") == 4);
+    NOVA_CHECK(nova::test_stubs::CurrentRuntime() == rt);
+
+    // A healthy Pending keeps the current gesture alive until its real UP.
+    queue.finishedCount = 0;
+    nova::test_stubs::PushMotionEvent(queue, AMOTION_EVENT_ACTION_DOWN, 5, 11.0f, 12.0f);
+    queue.callback(0, 0, queue.callbackData);
+    nova::test_stubs::SetNextTickPending();
+    NOVA_CHECK(nova::test_stubs::RunFrameCallback());
+    nova::test_stubs::PushMotionEvent(queue, AMOTION_EVENT_ACTION_UP, 5, 11.0f, 12.0f);
+    queue.callback(0, 0, queue.callbackData);
+    NOVA_CHECK(queue.finishedCount == 2 && queue.handledFlags[0] == 1 && queue.handledFlags[1] == 1);
+    NOVA_CHECK(nova::test_stubs::RunFrameCallback());
+    NOVA_CHECK(activity.finished == 0);
+
+    // GPU loss cancels capture whether the frame was consumed or never began.
+    // Send UP before retrying the state to expose attempts to release twice.
+    for (unsigned closed = 0; closed != 2; ++closed) {
+        queue.finishedCount = 0;
+        nova::test_stubs::PushMotionEvent(queue, AMOTION_EVENT_ACTION_DOWN, 7, 5.0f, 6.0f);
+        queue.callback(0, 0, queue.callbackData);
+        nova::test_stubs::SetNextTickLoss(closed != 0);
+        NOVA_CHECK(nova::test_stubs::RunFrameCallback());
+        NOVA_CHECK(nova::QueryInput(rt, st) == nova::Status::Ok && st.suspended && !st.captured);
+        nova::test_stubs::PushMotionEvent(queue, AMOTION_EVENT_ACTION_UP, 7, 5.0f, 6.0f);
+        queue.callback(0, 0, queue.callbackData);
+        NOVA_CHECK(queue.finishedCount == 2 && queue.handledFlags[0] == 1 && queue.handledFlags[1] == 0);
+        NOVA_CHECK(activity.finished == 0);
+        NOVA_CHECK(nova::test_stubs::RunFrameCallback());
+        NOVA_CHECK(nova::QueryInput(rt, st) == nova::Status::Ok && !st.suspended && st.focused);
+        NOVA_CHECK(nova::test_stubs::CurrentRuntime() == rt && activity.finished == 0);
+    }
+
+    // Pause -> Stop -> NativeWindowDestroyed -> InputQueueDestroyed -> Destroy (with Pending stop pumps!).
+    callbacks.onPause(&activity);
+    callbacks.onStop(&activity);
+    callbacks.onNativeWindowDestroyed(&activity, &replacement);
     callbacks.onInputQueueDestroyed(&activity, &queue);
     NOVA_CHECK(queue.callback == nullptr);
 
     nova::test_stubs::SetStopPendingCalls(3);
     callbacks.onDestroy(&activity);
     NOVA_CHECK(activity.instance == nullptr);
-    NOVA_CHECK(win.refCount == 0);
+    NOVA_CHECK(win.refCount == 0 && replacement.refCount == 0);
+    NOVA_CHECK(activity.finished == 0);
+    const uint32_t finalLogCount = nova::test_stubs::LogCount();
+    NOVA_CHECK(nova::test_stubs::RunFrameCallback());
+    NOVA_CHECK(nova::test_stubs::FrameCallbacks() == 0);
+    NOVA_CHECK(nova::test_stubs::LogCount() == finalLogCount);
     NOVA_CHECK(HasLogContaining("\"event\":\"release\""));
 }
 #endif
@@ -890,6 +1013,8 @@ int main(int argc, char** argv) {
         CasePointerCaptureCancelGenerations();
     } else if (strcmp(selected, "viewport_bounds") == 0) {
         CaseViewportBoundsAndSurfaceTransitions();
+    } else if (strcmp(selected, "tick_failure") == 0) {
+        CaseTickFailureDiagnostics();
     } else if (strcmp(selected, "stop_release_pending") == 0) {
         CaseStopReleaseCleanupPending();
     } else if (strcmp(selected, "stop_already_stopping") == 0) {

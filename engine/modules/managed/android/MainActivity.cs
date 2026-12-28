@@ -26,6 +26,33 @@ public sealed unsafe class MainActivity : Activity, ISurfaceHolderCallback, Chor
     private const int FlagCancel = 16;
     private const int KindCapture = 2;
     private const int KindUncapture = 3;
+    private const int Pending = 1;
+    private const int Cancelled = 8;
+
+    // The project bridge is linked into this APK's host. Register once per
+    // assembly, including when Android recreates the activity in the same VM.
+    static MainActivity()
+    {
+        NativeLibrary.SetDllImportResolver(typeof(Game).Assembly,
+            static (name, _, _) => name == "nova_web_bridge" ? GameBridge.Handle : 0);
+    }
+
+    private static class GameBridge
+    {
+        internal static readonly nint Handle;
+
+        static GameBridge()
+        {
+            nint host = NativeLibrary.Load(HostLib, typeof(Game).Assembly, null);
+            if (!NativeLibrary.TryGetExport(host, "NovaGameInput", out _) ||
+                !NativeLibrary.TryGetExport(host, "NovaGameDraw", out _))
+            {
+                NativeLibrary.Free(host);
+                throw new EntryPointNotFoundException("Incomplete Android game bridge");
+            }
+            Handle = host;
+        }
+    }
 
     [DllImport(HostLib, CallingConvention = CallingConvention.Cdecl)]
     private static extern int NovaAndroidStart(nint entry, nint nativeWindow,
@@ -57,6 +84,9 @@ public sealed unsafe class MainActivity : Activity, ISurfaceHolderCallback, Chor
     private bool _started;
     private bool _visible;
     private bool _focused;
+    private bool _framePosted;
+    private bool _finishing;
+    private bool _retryState;
     private bool _pointerDown;
     private int _pointerId = -1;
     private string _contentRoot = "";
@@ -80,13 +110,60 @@ public sealed unsafe class MainActivity : Activity, ISurfaceHolderCallback, Chor
         return root;
     }
 
+    private bool Active => _started && !_finishing && _focused && _visible && _window != 0 &&
+                           _width > 0 && _height > 0;
+
+    private void ResetPointer()
+    {
+        _pointerDown = false;
+        _pointerId = -1;
+    }
+
+    private void CancelFrame()
+    {
+        if (!_framePosted) return;
+        _framePosted = false;
+        Choreographer.Instance?.RemoveFrameCallback(this);
+    }
+
+    private void Fail(string operation, int status)
+    {
+        if (_finishing) return;
+        _finishing = true;
+        CancelFrame();
+        Log.Error("NovaAndroid", $"{operation} failed status={status}");
+        Finish();
+    }
+
+    private void Schedule()
+    {
+        if (!Active)
+        {
+            CancelFrame();
+            return;
+        }
+        if (_framePosted) return;
+        Choreographer? scheduler = Choreographer.Instance;
+        if (scheduler == null)
+        {
+            Fail("Choreographer", -1);
+            return;
+        }
+        _framePosted = true;
+        scheduler.PostFrameCallback(this);
+    }
+
     private void Sync(bool lost = false, bool cancel = false)
     {
-        if (!_started) return;
+        if (cancel || lost) ResetPointer();
+        if (!_started || _finishing) return;
         int flags = (_focused ? FlagFocus : 0) | (_visible ? FlagVisible : 0) |
                     (lost ? FlagLost : 0) | (_window != 0 && _width > 0 && _height > 0 ? FlagSized : 0) |
                     (cancel ? FlagCancel : 0);
-        NovaAndroidState(flags, _window, _width, _height);
+        int status = NovaAndroidState(flags, _window, _width, _height);
+        _retryState = status == Pending;
+        if (status != 0 && !_retryState) Fail("NovaAndroidState", status);
+        Schedule();
     }
 
     protected override void OnCreate(Bundle? savedInstanceState)
@@ -101,7 +178,7 @@ public sealed unsafe class MainActivity : Activity, ISurfaceHolderCallback, Chor
     public void SurfaceCreated(ISurfaceHolder holder)
     {
         Surface? surface = holder.Surface;
-        if (surface == null) return;
+        if (surface == null || _finishing) return;
         _window = ANativeWindow_fromSurface(Android.Runtime.JNIEnv.Handle, surface.Handle);
         Rect frame = holder.SurfaceFrame!;
         _width = Math.Max(1, frame.Width());
@@ -114,11 +191,11 @@ public sealed unsafe class MainActivity : Activity, ISurfaceHolderCallback, Chor
             else Log.Error("NovaAndroid", $"NovaAndroidStart failed status={status}");
         }
         Sync();
-        Choreographer.Instance?.PostFrameCallback(this);
     }
 
     public void SurfaceChanged(ISurfaceHolder holder, Format format, int width, int height)
     {
+        if (width != _width || height != _height) ResetPointer();
         _width = width;
         _height = height;
         Sync();
@@ -146,40 +223,41 @@ public sealed unsafe class MainActivity : Activity, ISurfaceHolderCallback, Chor
         base.OnResume();
         _visible = true;
         Sync();
-        Choreographer.Instance?.PostFrameCallback(this);
     }
 
     protected override void OnPause()
     {
         _visible = false;
-        _pointerDown = false;
-        Choreographer.Instance?.RemoveFrameCallback(this);
         Sync(cancel: true);
         base.OnPause();
     }
 
     public override bool OnTouchEvent(MotionEvent? e)
     {
-        if (!_started || e == null) return base.OnTouchEvent(e);
+        if (!Active || e == null) return base.OnTouchEvent(e);
         int index = e.ActionIndex;
         int pid = e.GetPointerId(index);
         int x = (int)e.GetX(index);
         int y = (int)e.GetY(index);
         switch (e.ActionMasked)
         {
-            case MotionEventActions.Down when !_pointerDown:
+            case MotionEventActions.Down when !_pointerDown && !_retryState &&
+                                               x >= 0 && y >= 0 && x < _width && y < _height:
+                int capture = NovaAndroidInput(KindCapture, 1, x, y);
+                if (capture != 0)
+                {
+                    Fail("NovaAndroidInput", capture);
+                    return false;
+                }
                 _pointerDown = true;
                 _pointerId = pid;
-                NovaAndroidInput(KindCapture, 1, x, y);
                 return true;
             case MotionEventActions.Up or MotionEventActions.PointerUp when _pointerDown && pid == _pointerId:
-                _pointerDown = false;
-                _pointerId = -1;
-                NovaAndroidInput(KindUncapture, 1, x, y);
+                ResetPointer();
+                int uncapture = NovaAndroidInput(KindUncapture, 1, x, y);
+                if (uncapture != 0) Fail("NovaAndroidInput", uncapture);
                 return true;
             case MotionEventActions.Cancel when _pointerDown:
-                _pointerDown = false;
-                _pointerId = -1;
                 Sync(cancel: true);
                 return true;
         }
@@ -188,15 +266,30 @@ public sealed unsafe class MainActivity : Activity, ISurfaceHolderCallback, Chor
 
     public void DoFrame(long frameTimeNanos)
     {
-        if (!_started || !_visible) return;
-        NovaAndroidTick();
-        Choreographer.Instance?.PostFrameCallback(this);
+        if (!_framePosted) return;
+        _framePosted = false;
+        if (!Active) return;
+        if (_retryState)
+        {
+            Sync();
+            if (_retryState || !Active) return;
+        }
+        int status = NovaAndroidTick();
+        if (status is Pending or Cancelled)
+        {
+            // A lost device cancels the host capture before the next state sync.
+            if (status == Cancelled) ResetPointer();
+            _retryState = true;
+        }
+        else if (status != 0) Fail("NovaAndroidTick", status);
+        Schedule();
     }
 
     protected override void OnDestroy()
     {
-        Choreographer.Instance?.RemoveFrameCallback(this);
-        while (NovaAndroidStop() == 1) { }
+        _finishing = true;
+        CancelFrame();
+        while (NovaAndroidStop() == 1) System.Threading.Thread.Yield();
         if (_window != 0)
         {
             ANativeWindow_release(_window);

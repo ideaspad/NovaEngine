@@ -32,6 +32,7 @@ CASES = (
     "pointer_reset",
     "destroy_yield",
     "lifecycle",
+    "frame_pump",
 )
 
 
@@ -71,6 +72,22 @@ def _discover_msvc_env(work: Path) -> tuple[str, dict[str, str]] | None:
     cl = shutil.which("cl.exe", path=env.get("PATH"))
     if not cl:
         return None
+    # Some standalone Build Tools installations find the compiler but omit the
+    # Windows SDK from vcvars. Use an installed desktop kit for this child only.
+    if not any((Path(d) / "time.h").is_file() for d in env.get("INCLUDE", "").split(";") if d):
+        import winreg
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows Kits\Installed Roots",
+            access=winreg.KEY_READ | winreg.KEY_WOW64_32KEY,
+        ) as key:
+            sdk = Path(winreg.QueryValueEx(key, "KitsRoot10")[0])
+        for version in sorted((sdk / "Include").glob("10.*"), reverse=True):
+            lib = sdk / "Lib" / version.name
+            if (version / "ucrt/time.h").is_file() and (lib / "um/x64/kernel32.lib").is_file():
+                env["INCLUDE"] += ";" + ";".join(str(version / d) for d in ("ucrt", "shared", "um"))
+                env["LIB"] += f";{lib / 'ucrt/x64'};{lib / 'um/x64'}"
+                env["PATH"] = str(sdk / "bin" / version.name / "x64") + ";" + env["PATH"]
+                break
     return cl, env
 
 
@@ -127,6 +144,11 @@ namespace nova::na_stubs {
 void Reset() noexcept;
 void SetVirtualMkdir(bool enabled) noexcept;
 void SetNextStartStatus(int status) noexcept;
+void SetNextTickStatus(int status) noexcept;
+void SetNextStateStatus(int status) noexcept;
+uint32_t PendingFrames() noexcept;
+uint32_t FinishCount() noexcept;
+void Vsync() noexcept;
 void SetStopSequence(uint32_t pendingCalls, int terminalStatus) noexcept;
 void SetSchedYieldReturn(int rc) noexcept;
 
@@ -187,6 +209,17 @@ int nanosleep(const struct timespec* req, struct timespec* rem) noexcept;
 #define ANDROID_LOG_ERROR 6
 
 int __android_log_print(int prio, const char* tag, const char* fmt, ...) noexcept;
+""",
+        encoding="utf-8",
+    )
+
+    (shim_dir / "android/choreographer.h").write_text(
+        """#pragma once
+#include <stdint.h>
+struct AChoreographer {};
+using AChoreographer_frameCallback64 = void (*)(int64_t, void*);
+AChoreographer* AChoreographer_getInstance();
+void AChoreographer_postFrameCallback64(AChoreographer*, AChoreographer_frameCallback64, void*);
 """,
         encoding="utf-8",
     )
@@ -355,6 +388,7 @@ inline float AMotionEvent_getY(const AInputEvent* event, size_t /*index*/) noexc
 #endif
 
 struct ANativeActivity;
+void ANativeActivity_finish(ANativeActivity*);
 
 struct ANativeActivityCallbacks {
     void (*onStart)(ANativeActivity*) = nullptr;
@@ -397,9 +431,11 @@ int nova_stub_mkdir(const char* path, int mode) noexcept;
         """#include "native_activity_stubs.hpp"
 
 #include <android/asset_manager.h>
+#include <android/choreographer.h>
 #include <android/input.h>
 #include <android/log.h>
 #include <android/looper.h>
+#include <android/native_activity.h>
 #include <sched.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -440,6 +476,17 @@ int g_lastInputX = 0;
 int g_lastInputY = 0;
 
 uint32_t g_tickCount = 0;
+int g_nextTickStatus = 0;
+int g_nextStateStatus = 0;
+uint32_t g_finishCount = 0;
+struct Posted {
+    AChoreographer_frameCallback64 callback;
+    void* data;
+};
+AChoreographer g_choreographer{};
+Posted g_callbacks[32]{};
+uint32_t g_pending = 0;
+int64_t g_vsync = 0;
 uint32_t g_stopCount = 0;
 uint32_t g_stopPendingRemaining = 0;
 int g_stopTerminalStatus = 0;
@@ -481,6 +528,20 @@ int __android_log_print(int /*prio*/, const char* /*tag*/, const char* fmt, ...)
 
 ALooper* ALooper_forThread() noexcept {
     return &g_looper;
+}
+
+AChoreographer* AChoreographer_getInstance() {
+    return &g_choreographer;
+}
+
+void AChoreographer_postFrameCallback64(AChoreographer*, AChoreographer_frameCallback64 callback, void* data) {
+    if (g_pending < 32) {
+        g_callbacks[g_pending++] = {callback, data};
+    }
+}
+
+void ANativeActivity_finish(ANativeActivity*) {
+    ++g_finishCount;
 }
 
 AAsset* AAssetManager_open(AAssetManager* mgr, const char* filename, int /*mode*/) noexcept {
@@ -546,7 +607,9 @@ int NovaAndroidState(int flags, void* nativeWindow, int width, int height) noexc
     g_lastStateWindow = nativeWindow;
     g_lastStateWidth = width;
     g_lastStateHeight = height;
-    return 0;
+    const int result = g_nextStateStatus;
+    g_nextStateStatus = 0;
+    return result;
 }
 
 int NovaAndroidInput(int kind, int code, int x, int y) noexcept {
@@ -560,7 +623,9 @@ int NovaAndroidInput(int kind, int code, int x, int y) noexcept {
 
 int NovaAndroidTick() noexcept {
     ++g_tickCount;
-    return 0;
+    const int result = g_nextTickStatus;
+    g_nextTickStatus = 0;
+    return result;
 }
 
 int NovaAndroidStop() noexcept {
@@ -597,6 +662,11 @@ void Reset() noexcept {
     g_lastInputX = 0;
     g_lastInputY = 0;
     g_tickCount = 0;
+    g_nextTickStatus = 0;
+    g_nextStateStatus = 0;
+    g_finishCount = 0;
+    g_pending = 0;
+    g_vsync = 0;
     g_stopCount = 0;
     g_stopPendingRemaining = 0;
     g_stopTerminalStatus = 0;
@@ -608,6 +678,22 @@ void Reset() noexcept {
 }
 
 void SetVirtualMkdir(bool enabled) noexcept { g_virtualMkdir = enabled; }
+void SetNextTickStatus(int status) noexcept { g_nextTickStatus = status; }
+void SetNextStateStatus(int status) noexcept { g_nextStateStatus = status; }
+uint32_t PendingFrames() noexcept { return g_pending; }
+uint32_t FinishCount() noexcept { return g_finishCount; }
+
+void Vsync() noexcept {
+    // New posts from inside a callback belong to the next frame.
+    Posted ready[32]{};
+    const uint32_t count = g_pending;
+    memcpy(ready, g_callbacks, count * sizeof(Posted));
+    g_pending = 0;
+    g_vsync += 16666667;
+    for (uint32_t i = 0; i < count; ++i) {
+        ready[i].callback(g_vsync, ready[i].data);
+    }
+}
 void SetNextStartStatus(int status) noexcept { g_nextStartStatus = status; }
 void SetStopSequence(uint32_t pendingCalls, int terminalStatus) noexcept {
     g_stopPendingRemaining = pendingCalls;
@@ -732,7 +818,7 @@ def run_all_contracts() -> dict:
             total_assertions += count
             results.append({"case": case_name, "assertions": count, "failures": 0})
 
-            if case_name in ("truncation", "pointer_reset", "lifecycle"):
+            if case_name in ("truncation", "pointer_reset", "lifecycle", "frame_pump"):
                 for slot in ("p", "q"):
                     for fname in ("delivery.json", "catalog.json", "startup.pack", "onDemand.pack"):
                         extracted = case_dir / "nova_content" / slot / fname

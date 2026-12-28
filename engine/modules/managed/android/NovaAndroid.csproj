@@ -29,6 +29,8 @@
   </ItemGroup>
   <!-- Strip CoreCLR diagnostic DAC/DBI libraries in Shipping builds; preserve in Development. -->
   <ItemGroup Condition="'$(NovaDevelopment)' != 'true'">
+    <!-- Map the staged project and its CodeView PDB path using the SDK deterministic roots. -->
+    <SourceRoot Include="$(MSBuildThisFileDirectory)" />
     <_ExcludedNativeLibraries Include="libmscordaccore" />
     <_ExcludedNativeLibraries Include="libmscordbi" />
   </ItemGroup>

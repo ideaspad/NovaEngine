@@ -17,10 +17,14 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
+
+if __package__:
+    from .run_native_activity_contracts import _discover_compiler
+else:
+    from run_native_activity_contracts import _discover_compiler
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
@@ -215,57 +219,6 @@ def audit_flag_constant_sync() -> dict:
     return extracted
 
 
-def _discover_msvc_env(work: Path) -> tuple[str, dict[str, str]] | None:
-    if os.name != "nt":
-        return None
-    pf86 = os.environ.get("ProgramFiles(x86)")
-    if not pf86:
-        return None
-    vswhere = Path(pf86) / "Microsoft Visual Studio/Installer/vswhere.exe"
-    if not vswhere.is_file():
-        return None
-    vs = subprocess.check_output(
-        [
-            str(vswhere), "-latest", "-products", "*", "-version", "[17,18)", "-utf8",
-            "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
-            "-property", "installationPath",
-        ],
-        encoding="utf-8",
-    ).strip()
-    if not vs:
-        return None
-    vcvars = Path(vs) / "VC/Auxiliary/Build/vcvars64.bat"
-    if not vcvars.is_file():
-        return None
-    env = os.environ.copy()
-    env["NOVA_VCVARS"] = str(vcvars)
-    env["VSLANG"] = "1033"
-    out = subprocess.check_output(
-        f'"{env["COMSPEC"]}" /d /u /c call "%NOVA_VCVARS%" >nul && set',
-        cwd=work, env=env, encoding="utf-16-le",
-    )
-    for line in out.splitlines():
-        name, _, value = line.partition("=")
-        if name.upper() in {"PATH", "INCLUDE", "LIB", "LIBPATH", "VCTOOLSVERSION", "WINDOWSSDKVERSION"}:
-            env[name.upper()] = value
-    cl = shutil.which("cl.exe", path=env.get("PATH"))
-    if not cl:
-        return None
-    return cl, env
-
-
-def _discover_compiler(work: Path) -> tuple[str, str, dict[str, str]]:
-    """Return (kind, executable, env) where kind is 'msvc' or 'posix'."""
-    msvc = _discover_msvc_env(work)
-    if msvc is not None:
-        return "msvc", msvc[0], msvc[1]
-    for candidate in ("clang++", "g++"):
-        exe = shutil.which(candidate)
-        if exe:
-            return "posix", exe, os.environ.copy()
-    raise RuntimeError("No supported C++20 host compiler found (VS 2022 cl.exe, clang++, or g++)")
-
-
 def _write_shims(shim_dir: Path) -> Path:
     """Write zero-STL deterministic Android NDK + nova::app stubs into shim_dir."""
     (shim_dir / "android").mkdir(parents=True, exist_ok=True)
@@ -284,6 +237,8 @@ namespace nova::test_stubs {
 
 void Reset() noexcept;
 uint32_t LogCount() noexcept;
+bool RunFrameCallback() noexcept;
+uint32_t FrameCallbacks() noexcept;
 const char* LogLine(uint32_t index) noexcept;
 
 nova::RuntimeToken CurrentRuntime() noexcept;
@@ -295,6 +250,9 @@ uint64_t LastSurfaceGeneration() noexcept;
 void SetNextOpenStatus(nova::Status status) noexcept;
 void SetNextRecoverStatus(nova::Status status) noexcept;
 void SetNextTickLoss(bool closedReport) noexcept;
+enum class TickFault { None, Before, Game, Submit, Present, Readback, Both, Report, Pixels };
+void SetNextTickFault(TickFault fault) noexcept;
+void SetNextTickPending() noexcept;
 void SetStopPendingCalls(uint32_t count) noexcept;
 
 void PushMotionEvent(AInputQueue& queue, int32_t action, int32_t pointerId, float x, float y) noexcept;
@@ -499,6 +457,18 @@ inline float AMotionEvent_getY(const AInputEvent* event, size_t /*index*/) noexc
         encoding="utf-8",
     )
 
+    (shim_dir / "android/choreographer.h").write_text(
+        """#pragma once
+
+#include <stdint.h>
+struct AChoreographer {};
+using AChoreographer_frameCallback64 = void (*)(int64_t, void*);
+AChoreographer* AChoreographer_getInstance() noexcept;
+void AChoreographer_postFrameCallback64(AChoreographer*, AChoreographer_frameCallback64, void*) noexcept;
+""",
+        encoding="utf-8",
+    )
+
     (shim_dir / "android/native_activity.h").write_text(
         """#pragma once
 
@@ -531,7 +501,12 @@ struct ANativeActivity {
     void* instance = nullptr;
     const char* internalDataPath = nullptr;
     AAssetManager* assetManager = nullptr;
+    uint32_t finished = 0;
 };
+
+inline void ANativeActivity_finish(ANativeActivity* activity) noexcept {
+    ++activity->finished;
+}
 """,
         encoding="utf-8",
     )
@@ -628,6 +603,8 @@ struct Stats {
     uint64_t presented = 0;
     uint32_t adapterVendor = 0;
     uint32_t adapterDevice = 0;
+    uint64_t submitted = 0;
+    Status lastError = Status::Ok;
 };
 [[nodiscard]] Status Inspect(Display&, Stats&) noexcept;
 } // namespace nova::graphics
@@ -726,6 +703,7 @@ inline constexpr Package kPackages[2] = {
 #include "application.hpp"
 
 #include <android/asset_manager.h>
+#include <android/choreographer.h>
 #include <android/input.h>
 #include <android/log.h>
 #include <android/looper.h>
@@ -752,22 +730,38 @@ uint32_t g_stopCount = 0;
 
 nova::Status g_nextOpenStatus = nova::Status::Ok;
 nova::Status g_nextRecoverStatus = nova::Status::Ok;
+using nova::test_stubs::TickFault;
+TickFault g_nextTickFault = TickFault::None;
+bool g_nextTickPending = false;
 bool g_nextTickLossArmed = false;
 bool g_nextTickLossClosed = false;
 uint32_t g_stopPendingCalls = 0;
 
 ALooper g_looper{};
+AChoreographer g_scheduler{};
+struct PostedFrame {
+    AChoreographer_frameCallback64 callback = nullptr;
+    void* data = nullptr;
+};
+constexpr uint32_t kFrameSlots = 16;
+PostedFrame g_posted[kFrameSlots]{};
+uint32_t g_head = 0;
+uint32_t g_queued = 0;
+int64_t g_timeNs = 0;
 
 const uint8_t kStubAssetPayload[] = "nova-android-stub-asset";
 
 void RouteGameEdge(void* /*ctx*/, const nova::InputEdge& /*edge*/) noexcept {}
 
-nova::Status StubGameCallback(void* /*ctx*/, const nova::FrameView& view) noexcept {
+nova::Status StubGameCallback(void* context, const nova::FrameView& view) noexcept {
+    if (*static_cast<TickFault*>(context) == TickFault::Game) {
+        return nova::Status::Failed;
+    }
     return nova::RouteInput(view.token, {nullptr, nullptr, RouteGameEdge});
 }
 
-nova::Status StubSubmitCallback(void* /*ctx*/, nova::FrameToken /*token*/) noexcept {
-    return nova::Status::Ok;
+nova::Status StubSubmitCallback(void* context, nova::FrameToken /*token*/) noexcept {
+    return *static_cast<TickFault*>(context) == TickFault::Submit ? nova::Status::Failed : nova::Status::Ok;
 }
 } // namespace
 
@@ -785,6 +779,18 @@ int __android_log_print(int /*prio*/, const char* /*tag*/, const char* fmt, ...)
         ++g_logCount;
     }
     return 0;
+}
+
+AChoreographer* AChoreographer_getInstance() noexcept {
+    return &g_scheduler;
+}
+
+void AChoreographer_postFrameCallback64(AChoreographer* scheduler, AChoreographer_frameCallback64 callback,
+                                        void* data) noexcept {
+    if (scheduler == &g_scheduler && callback && g_queued < kFrameSlots) {
+        g_posted[(g_head + g_queued) % kFrameSlots] = {callback, data};
+        ++g_queued;
+    }
 }
 
 ALooper* ALooper_forThread() noexcept {
@@ -860,10 +866,19 @@ Status Open(Application& app, const Config& config) noexcept {
 
 Status Tick(Application& app, uint64_t monotonicNs, graphics::Pixels pixels, Frame& out) noexcept {
     out = {};
-    if (g_nextTickLossArmed) {
+    TickFault fault = g_nextTickFault;
+    g_nextTickFault = TickFault::None;
+    out.gpu = g_gpu;
+    if (fault == TickFault::Before) {
+        return Status::Failed;
+    }
+    if (g_nextTickPending) {
+        g_nextTickPending = false;
+        return Status::Pending;
+    }
+    if (g_nextTickLossArmed && !g_nextTickLossClosed) {
         g_nextTickLossArmed = false;
         g_gpu.state = graphics::State::Lost;
-        out.report.closed = g_nextTickLossClosed;
         return Status::Unavailable;
     }
     FrameToken token{};
@@ -871,7 +886,7 @@ Status Tick(Application& app, uint64_t monotonicNs, graphics::Pixels pixels, Fra
     if (begun != Status::Ok) {
         return begun;
     }
-    const Status dispatched = DispatchFrame(app.runtime, token, {nullptr, StubGameCallback, StubSubmitCallback});
+    const Status dispatched = DispatchFrame(app.runtime, token, {&fault, StubGameCallback, StubSubmitCallback});
     const Status ended = EndFrame(app.runtime, token, out.report);
     if (dispatched != Status::Ok) {
         return dispatched;
@@ -879,7 +894,16 @@ Status Tick(Application& app, uint64_t monotonicNs, graphics::Pixels pixels, Fra
     if (ended != Status::Ok) {
         return ended;
     }
-    ++g_gpu.presented;
+    if (g_nextTickLossArmed) {
+        g_nextTickLossArmed = false;
+        g_gpu.state = graphics::State::Lost;
+        return Status::Unavailable;
+    }
+    const bool presentFailed = fault == TickFault::Present || fault == TickFault::Both;
+    if (!presentFailed) {
+        ++g_gpu.presented;
+    }
+    ++g_gpu.submitted;
     ++g_submission;
     out.gpu = g_gpu;
     out.receipt.frame = token;
@@ -890,7 +914,7 @@ Status Tick(Application& app, uint64_t monotonicNs, graphics::Pixels pixels, Fra
     out.receipt.token = {app.runtime, g_gpu.device, 1, g_submission};
     out.receipt.width = app.surface.width;
     out.receipt.height = app.surface.height;
-    out.receipt.present = Status::Ok;
+    out.receipt.present = presentFailed ? Status::Failed : Status::Ok;
     if (pixels.rgba && pixels.bytes >= uint64_t{app.surface.width} * app.surface.height * 4) {
         const size_t center = (size_t{app.surface.height / 2} * app.surface.width + app.surface.width / 2) * 4;
         pixels.rgba[center + 0] = 0x22;
@@ -900,6 +924,18 @@ Status Tick(Application& app, uint64_t monotonicNs, graphics::Pixels pixels, Fra
         out.receipt.readback = Status::Ok;
     } else {
         out.receipt.readback = Status::Unavailable;
+    }
+    if (fault == TickFault::Pixels) {
+        ++out.receipt.targetGeneration;
+    }
+    if (fault == TickFault::Report) {
+        out.report.submitted = false;
+    }
+    if (fault == TickFault::Readback || fault == TickFault::Both) {
+        out.receipt.readback = Status::Failed;
+    }
+    if (presentFailed || out.receipt.readback == Status::Failed) {
+        return Status::Failed;
     }
     out.elapsedNs = 16666667ull;
     out.game.managed = (NOVA_LIBRARY_MANAGED != 0);
@@ -915,6 +951,11 @@ Status Resize(Application& app, const graphics::Surface& surface) noexcept {
 
 Status Recover(Application& app, const graphics::Surface& surface) noexcept {
     ++g_recoverCount;
+    InputState input{};
+    if (QueryInput(app.runtime, input) != Status::Ok || !input.suspended || input.focused ||
+        surface.generation <= app.surface.generation || surface.target != app.surface.target) {
+        return Status::Stale;
+    }
     if (g_nextRecoverStatus != Status::Ok) {
         const Status err = g_nextRecoverStatus;
         g_nextRecoverStatus = Status::Ok;
@@ -958,6 +999,9 @@ Status Stop(Application& app) noexcept {
 namespace nova::test_stubs {
 void Reset() noexcept {
     g_logCount = 0;
+    g_queued = 0;
+    g_head = 0;
+    g_timeNs = 0;
     g_gpu = {};
     g_runtime = {};
     g_lastSurfaceGen = 0;
@@ -968,8 +1012,26 @@ void Reset() noexcept {
     g_nextOpenStatus = Status::Ok;
     g_nextRecoverStatus = Status::Ok;
     g_nextTickLossArmed = false;
+    g_nextTickPending = false;
+    g_nextTickFault = TickFault::None;
     g_nextTickLossClosed = false;
     g_stopPendingCalls = 0;
+}
+
+bool RunFrameCallback() noexcept {
+    if (!g_queued) {
+        return false;
+    }
+    const auto posted = g_posted[g_head];
+    g_head = (g_head + 1) % kFrameSlots;
+    --g_queued;
+    g_timeNs += 16666667;
+    posted.callback(g_timeNs, posted.data);
+    return true;
+}
+
+uint32_t FrameCallbacks() noexcept {
+    return g_queued;
 }
 
 uint32_t LogCount() noexcept {
@@ -1006,6 +1068,14 @@ void SetNextOpenStatus(Status status) noexcept {
 
 void SetNextRecoverStatus(Status status) noexcept {
     g_nextRecoverStatus = status;
+}
+
+void SetNextTickFault(TickFault fault) noexcept {
+    g_nextTickFault = fault;
+}
+
+void SetNextTickPending() noexcept {
+    g_nextTickPending = true;
 }
 
 void SetNextTickLoss(bool closedReport) noexcept {
@@ -1142,6 +1212,7 @@ def run_all_contracts() -> dict:
                 "bitmask_matrix",
                 "pointer_capture_cancel",
                 "viewport_bounds",
+                "tick_failure",
                 "stop_release_pending",
                 "stop_already_stopping",
                 "start_failure_cleanup",

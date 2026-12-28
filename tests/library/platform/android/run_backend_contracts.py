@@ -6,11 +6,12 @@ engine/rendering/library/CMakeLists.txt, and
 tests/library/platform/android/test_gles3_vulkan_backend_contracts.cpp for:
   1. ADR-0012 zero-STL compliance (+ synthetic negative detector self-tests)
   2. Strict compile/source isolation (zero silent Vulkan <-> GLES3 fallback)
-  3. Live C++20 MSVC/Clang/GCC compilation & execution across 4 isolated binaries:
+  3. Live C++20 MSVC/Clang/GCC compilation & execution across 5 isolated binaries:
      - standalone (pure contracts, zero external headers)
      - vulkan_requirements (real vulkan_requirements.hpp admission policy)
      - gles3_live (real gles3.cpp with zero Vulkan headers in include path)
      - vulkan_live (real vulkan.cpp + vulkan_requirements.hpp with zero GLES3 headers)
+     - vulkan_validation (same backend with validation explicitly enabled)
 """
 from __future__ import annotations
 
@@ -23,6 +24,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
+
+if __package__:
+    from .run_native_activity_contracts import _discover_compiler
+else:
+    from run_native_activity_contracts import _discover_compiler
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
@@ -196,56 +202,6 @@ def audit_backend_isolation() -> dict:
         "vulkanHasGles3Refs": False,
         "cmakeMutuallyExclusive": True,
     }
-
-
-def _discover_msvc_env(work: Path) -> tuple[str, dict[str, str]] | None:
-    if os.name != "nt":
-        return None
-    pf86 = os.environ.get("ProgramFiles(x86)")
-    if not pf86:
-        return None
-    vswhere = Path(pf86) / "Microsoft Visual Studio/Installer/vswhere.exe"
-    if not vswhere.is_file():
-        return None
-    vs = subprocess.check_output(
-        [
-            str(vswhere), "-latest", "-products", "*", "-version", "[17,18)", "-utf8",
-            "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
-            "-property", "installationPath",
-        ],
-        encoding="utf-8",
-    ).strip()
-    if not vs:
-        return None
-    vcvars = Path(vs) / "VC/Auxiliary/Build/vcvars64.bat"
-    if not vcvars.is_file():
-        return None
-    env = os.environ.copy()
-    env["NOVA_VCVARS"] = str(vcvars)
-    env["VSLANG"] = "1033"
-    out = subprocess.check_output(
-        f'"{env["COMSPEC"]}" /d /u /c call "%NOVA_VCVARS%" >nul && set',
-        cwd=work, env=env, encoding="utf-16-le",
-    )
-    for line in out.splitlines():
-        name, _, value = line.partition("=")
-        if name.upper() in {"PATH", "INCLUDE", "LIB", "LIBPATH", "VCTOOLSVERSION", "WINDOWSSDKVERSION"}:
-            env[name.upper()] = value
-    cl = shutil.which("cl.exe", path=env.get("PATH"))
-    if not cl:
-        return None
-    return cl, env
-
-
-def _discover_compiler(work: Path) -> tuple[str, str, dict[str, str]]:
-    msvc = _discover_msvc_env(work)
-    if msvc is not None:
-        return "msvc", msvc[0], msvc[1]
-    for candidate in ("clang++", "g++"):
-        exe = shutil.which(candidate)
-        if exe:
-            return "posix", exe, os.environ.copy()
-    raise RuntimeError("No supported C++20 host compiler found (VS 2022 cl.exe, clang++, or g++)")
 
 
 def _write_common_shims(shim_dir: Path) -> None:
@@ -552,6 +508,12 @@ void SetGlesCreateError(nova::ErrorCode code) noexcept;
 void SetGlesCreateSwapchainError(nova::ErrorCode code) noexcept;
 void SetGlesResizeSurfaceError(nova::ErrorCode code) noexcept;
 void SetGlesReconfigureError(nova::ErrorCode code) noexcept;
+void SetGlesReportedExtent(uint32_t width, uint32_t height, uint32_t queries) noexcept;
+void SetGlesResumeError(nova::ErrorCode code) noexcept;
+void SetGlesBusy(bool busy) noexcept;
+uint32_t GlesResumeCalls() noexcept;
+void* GlesResumeWindow() noexcept;
+const char* GlesSurfaceLog() noexcept;
 void SetGlesRollbackBehavior(GlesRollbackMode mode) noexcept;
 
 uint32_t GlesCreateSwapchainCalls() noexcept;
@@ -605,6 +567,7 @@ public:
 
     [[nodiscard]] Result<SwapchainHandle> CreateSwapchain(const SwapchainDesc& desc) noexcept;
     [[nodiscard]] Result<void> DestroySwapchain(SwapchainHandle chain) noexcept;
+    [[nodiscard]] Result<void> ResumeSurface(void* window, uint32_t width, uint32_t height) noexcept;
     [[nodiscard]] Result<void> ResizeSurface(uint32_t width, uint32_t height) noexcept;
     [[nodiscard]] Result<void> ReconfigureSwapchain(SwapchainHandle chain, uint32_t width, uint32_t height) noexcept;
     [[nodiscard]] Result<SwapchainImage> AcquireNextImage(SwapchainHandle chain) noexcept;
@@ -632,6 +595,9 @@ private:
         """#include "backend_contract_stubs.hpp"
 #include "gles3_device.hpp"
 
+#include <android/log.h>
+#include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 
 namespace {
@@ -648,6 +614,27 @@ uint32_t g_resizeSurfaceCalls = 0;
 uint32_t g_reconfigureCalls = 0;
 uint32_t g_surfaceW = 0;
 uint32_t g_surfaceH = 0;
+nova::rhi::Extent2D g_chain{};
+nova::rhi::Extent2D g_stale{};
+uint32_t g_staleQueries = 0;
+uint32_t g_resumeCalls = 0;
+void* g_resumeWindow = nullptr;
+nova::ErrorCode g_resumeErr = nova::ErrorCode::None;
+bool g_busy = false;
+char g_surfaceLog[256]{};
+
+void ReportExtent(nova::rhi::gles3::Gles3ContextInfo& info, uint32_t width, uint32_t height) noexcept {
+    if (g_staleQueries) {
+        --g_staleQueries;
+        width = g_stale.width;
+        height = g_stale.height;
+    }
+    info.surfaceWidth = width;
+    info.surfaceHeight = height;
+    g_surfaceW = width;
+    g_surfaceH = height;
+}
+
 const nova::rhi::ISurface* g_boundSurface = nullptr;
 
 void* StubAlloc(size_t bytes, size_t /*align*/) noexcept {
@@ -668,13 +655,18 @@ void StubFree(void* ptr, size_t /*bytes*/, size_t /*align*/) noexcept {
 }
 } // namespace
 
+int __android_log_print(int, const char*, const char* fmt, ...) noexcept {
+    va_list args;
+    va_start(args, fmt);
+    const int count = vsnprintf(g_surfaceLog, sizeof(g_surfaceLog), fmt, args);
+    va_end(args);
+    return count;
+}
+
 namespace nova::rhi::gles3 {
 
 Gles3Device::Gles3Device(uint32_t width, uint32_t height) noexcept {
-    m_info.surfaceWidth = width;
-    m_info.surfaceHeight = height;
-    g_surfaceW = width;
-    g_surfaceH = height;
+    ReportExtent(m_info, width, height);
 }
 
 Result<Unique<Gles3Device>> Gles3Device::Create(AllocatorContext alloc, const Gles3DeviceDesc& desc) noexcept {
@@ -692,7 +684,11 @@ Result<Unique<Gles3Device>> Gles3Device::Create(AllocatorContext alloc, const Gl
 
 bool Gles3Device::IsLost() const noexcept { return m_lost; }
 const Gles3ContextInfo& Gles3Device::GetContextInfo() const noexcept { return m_info; }
-void Gles3Device::Poll() noexcept { m_completed = m_submitted; }
+void Gles3Device::Poll() noexcept {
+    if (!g_busy) {
+        m_completed = m_submitted;
+    }
+}
 uint64_t Gles3Device::CompletedSubmissionValue() const noexcept { return m_completed; }
 SubmissionToken Gles3Device::LastSubmittedToken() const noexcept { return {m_submitted, m_epoch}; }
 uint32_t Gles3Device::GetEpoch() const noexcept { return m_epoch; }
@@ -704,6 +700,7 @@ Result<SwapchainHandle> Gles3Device::CreateSwapchain(const SwapchainDesc& desc) 
         g_createSwapchainErr = ErrorCode::None;
         return Error{err};
     }
+    g_chain = {desc.width, desc.height};
     m_surface = desc.surface;
     g_boundSurface = desc.surface;
     return SwapchainHandle{1u};
@@ -711,6 +708,22 @@ Result<SwapchainHandle> Gles3Device::CreateSwapchain(const SwapchainDesc& desc) 
 
 Result<void> Gles3Device::DestroySwapchain(SwapchainHandle /*chain*/) noexcept {
     g_boundSurface = nullptr;
+    return {};
+}
+
+Result<void> Gles3Device::ResumeSurface(void* window, uint32_t width, uint32_t height) noexcept {
+    ++g_resumeCalls;
+    g_resumeWindow = window;
+    if (g_resumeErr != ErrorCode::None) {
+        const ErrorCode err = g_resumeErr;
+        g_resumeErr = ErrorCode::None;
+        if (err == ErrorCode::DeviceLost) {
+            m_info.contextLost = true;
+            m_lost = true;
+        }
+        return Error{err};
+    }
+    ReportExtent(m_info, width, height);
     return {};
 }
 
@@ -734,15 +747,11 @@ Result<void> Gles3Device::ResizeSurface(uint32_t width, uint32_t height) noexcep
             return {};
         }
     }
-    m_info.surfaceWidth = width;
-    m_info.surfaceHeight = height;
-    g_surfaceW = width;
-    g_surfaceH = height;
+    ReportExtent(m_info, width, height);
     return {};
 }
 
-Result<void> Gles3Device::ReconfigureSwapchain(SwapchainHandle /*chain*/, uint32_t /*width*/,
-                                               uint32_t /*height*/) noexcept {
+Result<void> Gles3Device::ReconfigureSwapchain(SwapchainHandle /*chain*/, uint32_t width, uint32_t height) noexcept {
     ++g_reconfigureCalls;
     if (g_reconfigureErr != ErrorCode::None) {
         const ErrorCode err = g_reconfigureErr;
@@ -753,6 +762,7 @@ Result<void> Gles3Device::ReconfigureSwapchain(SwapchainHandle /*chain*/, uint32
         }
         return Error{err};
     }
+    g_chain = {width, height};
     return {};
 }
 
@@ -762,6 +772,10 @@ Result<SwapchainImage> Gles3Device::AcquireNextImage(SwapchainHandle /*chain*/) 
 
 Result<void> Gles3Device::Present(SwapchainHandle /*chain*/, const SwapchainImage& /*image*/,
                                   SubmissionToken token) noexcept {
+    // Mirror the live texture-vs-EGL extent guard in Gles3Device::Present.
+    if (g_chain.width != m_info.surfaceWidth || g_chain.height != m_info.surfaceHeight) {
+        return Error{ErrorCode::SurfaceLost};
+    }
     m_submitted = token.value;
     return {};
 }
@@ -787,6 +801,13 @@ void Reset() noexcept {
     g_reconfigureCalls = 0;
     g_surfaceW = 0;
     g_surfaceH = 0;
+    g_staleQueries = 0;
+    g_resumeCalls = 0;
+    g_resumeWindow = nullptr;
+    g_resumeErr = ErrorCode::None;
+    g_busy = false;
+    g_surfaceLog[0] = 0;
+    g_chain = {};
     g_boundSurface = nullptr;
 }
 
@@ -797,6 +818,15 @@ void SetGlesCreateSwapchainError(ErrorCode code) noexcept { g_createSwapchainErr
 void SetGlesResizeSurfaceError(ErrorCode code) noexcept { g_resizeSurfaceErr = code; }
 void SetGlesReconfigureError(ErrorCode code) noexcept { g_reconfigureErr = code; }
 void SetGlesRollbackBehavior(GlesRollbackMode mode) noexcept { g_rollbackMode = mode; }
+void SetGlesReportedExtent(uint32_t width, uint32_t height, uint32_t queries) noexcept {
+    g_stale = {width, height};
+    g_staleQueries = queries;
+}
+void SetGlesResumeError(ErrorCode code) noexcept { g_resumeErr = code; }
+void SetGlesBusy(bool busy) noexcept { g_busy = busy; }
+uint32_t GlesResumeCalls() noexcept { return g_resumeCalls; }
+void* GlesResumeWindow() noexcept { return g_resumeWindow; }
+const char* GlesSurfaceLog() noexcept { return g_surfaceLog; }
 uint32_t GlesCreateSwapchainCalls() noexcept { return g_createSwapchainCalls; }
 uint32_t GlesResizeSurfaceCalls() noexcept { return g_resizeSurfaceCalls; }
 uint32_t GlesReconfigureCalls() noexcept { return g_reconfigureCalls; }
@@ -833,9 +863,10 @@ uint32_t LogCount() noexcept;
 const char* LogLine(uint32_t index) noexcept;
 uint32_t LogCountAtSwapchainCreate() noexcept;
 
-void SetVulkanOpenResult(nova::ErrorCode err, uint32_t loaderApi, uint32_t enabledApi,
-                         nova::rhi::vulkan::ExecutionPath policy, nova::rhi::vulkan::Stage stage,
-                         uint32_t vendorId, uint32_t deviceId) noexcept;
+bool VulkanLogChannel(uint32_t index, bool success) noexcept;
+void SetVulkanProbe(uint32_t loaderApi, uint32_t instanceAvailable, const nova::rhi::vulkan::Adapter& adapter,
+                    uint32_t imageCount, uint32_t surfaceTransform,
+                    nova::rhi::vulkan::PathRequest request = nova::rhi::vulkan::PathRequest::Auto) noexcept;
 void SetVulkanCreateSwapchainError(nova::ErrorCode code) noexcept;
 void SetVulkanReconfigureError(nova::ErrorCode code) noexcept;
 
@@ -858,6 +889,8 @@ namespace nova::rhi {
 
 struct VulkanDiagnostics {
     vulkan::Startup startup{};
+    uint32_t imageCount = 0;
+    uint32_t surfaceTransform = 0;
 };
 
 class VulkanDevice final : public IDevice {
@@ -882,6 +915,7 @@ public:
     [[nodiscard]] Result<void> Readback(TextureHandle source, Span<uint8_t> bytes) noexcept;
 
 private:
+    VulkanDiagnostics* m_diagnostics = nullptr;
     bool m_lost = false;
     uint32_t m_epoch = 1;
     uint64_t m_submitted = 0;
@@ -902,23 +936,24 @@ private:
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 namespace {
 constexpr uint32_t kMaxLogs = 64;
 constexpr uint32_t kMaxLogLine = 1024;
 
 char g_logs[kMaxLogs][kMaxLogLine]{};
+int g_graphicsPriority[kMaxLogs]{};
 uint32_t g_logCount = 0;
 uint32_t g_logCountAtSwapchain = UINT32_MAX;
 uint32_t g_liveAllocs = 0;
 
-nova::ErrorCode g_openErr = nova::ErrorCode::None;
-uint32_t g_loaderApi = nova::rhi::vulkan::kVersion11;
-uint32_t g_enabledApi = nova::rhi::vulkan::kVersion11;
-nova::rhi::vulkan::ExecutionPath g_policy = nova::rhi::vulkan::ExecutionPath::Classic;
-nova::rhi::vulkan::Stage g_stage = nova::rhi::vulkan::Stage::Ready;
-uint32_t g_vendorId = 0x13b5u;
-uint32_t g_deviceId = 0x9090u;
+uint32_t g_loaderApi = 0;
+uint32_t g_instanceAvailable = 0;
+nova::rhi::vulkan::Adapter g_adapter{};
+nova::rhi::vulkan::PathRequest g_request = nova::rhi::vulkan::PathRequest::Auto;
+uint32_t g_imageCount = 0;
+uint32_t g_transform = 0;
 
 nova::ErrorCode g_createSwapchainErr = nova::ErrorCode::None;
 nova::ErrorCode g_reconfigureErr = nova::ErrorCode::None;
@@ -943,8 +978,9 @@ void StubFree(void* ptr, size_t /*bytes*/, size_t /*align*/) noexcept {
 }
 } // namespace
 
-int __android_log_print(int /*prio*/, const char* /*tag*/, const char* fmt, ...) noexcept {
+int __android_log_print(int priority, const char* tag, const char* fmt, ...) noexcept {
     if (g_logCount < kMaxLogs && fmt) {
+        g_graphicsPriority[g_logCount] = tag && strcmp(tag, "NovaGraphics") == 0 ? priority : 0;
         va_list ap;
         va_start(ap, fmt);
         vsnprintf(g_logs[g_logCount], kMaxLogLine, fmt, ap);
@@ -960,25 +996,29 @@ namespace nova::rhi {
 VulkanDevice::VulkanDevice(AllocatorContext /*alloc*/) noexcept {}
 
 Result<void> VulkanDevice::Open(void* /*window*/, ISurface& /*surface*/, VulkanDiagnostics& diagnostics,
-                                bool /*validation*/) noexcept {
+                                bool validation) noexcept {
+    diagnostics = {};
     auto& s = diagnostics.startup;
-    s = {};
     s.loaderVersion = g_loaderApi;
-    s.instanceVersion = g_enabledApi;
-    s.enabledVersion = g_enabledApi;
-    s.finalPolicy = g_policy;
-    s.stage = g_stage;
-    if (g_openErr == ErrorCode::None) {
-        s.examined = 1u;
-        s.selected = 0u;
-        s.adapters[0].apiVersion = g_enabledApi;
-        s.adapters[0].vendorId = g_vendorId;
-        s.adapters[0].deviceId = g_deviceId;
-        s.adapters[0].driverVersion = 0x01020304u;
-        return {};
+    s.requestedPath = g_request;
+    s.CheckInstance(g_instanceAvailable, validation);
+    if (s.hasFailure) {
+        return Error{ErrorCode::UnsupportedPlatform};
     }
-    s.hasFailure = true;
-    return Error{g_openErr};
+    s.enabledInstanceExtensions = s.InstanceExtensionsToEnable();
+    s.stage = vulkan::Stage::Adapters;
+    s.adapterCount = 2;
+    // Keep adapter zero ineligible so indexing it instead of the selected GPU is observable.
+    s.Record({});
+    s.Record(g_adapter);
+    if (!s.CanCreateDevice()) {
+        s.FailAt(vulkan::Stage::Adapters);
+        return Error{ErrorCode::UnsupportedPlatform};
+    }
+    s.enabledDeviceFeatures = s.DeviceFeaturesToEnable();
+    s.MarkReady();
+    m_diagnostics = &diagnostics;
+    return {};
 }
 
 bool VulkanDevice::IsLost() const noexcept { return m_lost; }
@@ -995,6 +1035,12 @@ Result<SwapchainHandle> VulkanDevice::CreateSwapchain(const SwapchainDesc& desc)
         g_createSwapchainErr = ErrorCode::None;
         return Error{err};
     }
+    // The actual WSI image count can differ from the requested minimum.
+    if (!m_diagnostics) {
+        return Error{ErrorCode::InvalidState};
+    }
+    m_diagnostics->imageCount = g_imageCount;
+    m_diagnostics->surfaceTransform = g_transform;
     g_boundSurface = desc.surface;
     return SwapchainHandle{1u};
 }
@@ -1036,13 +1082,12 @@ void Reset() noexcept {
     g_logCount = 0;
     g_logCountAtSwapchain = UINT32_MAX;
     g_liveAllocs = 0;
-    g_openErr = ErrorCode::None;
-    g_loaderApi = rhi::vulkan::kVersion11;
-    g_enabledApi = rhi::vulkan::kVersion11;
-    g_policy = rhi::vulkan::ExecutionPath::Classic;
-    g_stage = rhi::vulkan::Stage::Ready;
-    g_vendorId = 0x13b5u;
-    g_deviceId = 0x9090u;
+    g_loaderApi = 0;
+    g_instanceAvailable = 0;
+    g_adapter = {};
+    g_request = rhi::vulkan::PathRequest::Auto;
+    g_imageCount = 0;
+    g_transform = 0;
     g_createSwapchainErr = ErrorCode::None;
     g_reconfigureErr = ErrorCode::None;
     g_createSwapchainCalls = 0;
@@ -1055,16 +1100,18 @@ uint32_t LogCount() noexcept { return g_logCount; }
 const char* LogLine(uint32_t index) noexcept { return index < g_logCount ? g_logs[index] : nullptr; }
 uint32_t LogCountAtSwapchainCreate() noexcept { return g_logCountAtSwapchain; }
 
-void SetVulkanOpenResult(ErrorCode err, uint32_t loaderApi, uint32_t enabledApi,
-                         rhi::vulkan::ExecutionPath policy, rhi::vulkan::Stage stage,
-                         uint32_t vendorId, uint32_t deviceId) noexcept {
-    g_openErr = err;
+bool VulkanLogChannel(uint32_t index, bool success) noexcept {
+    return index < g_logCount && g_graphicsPriority[index] == (success ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR);
+}
+
+void SetVulkanProbe(uint32_t loaderApi, uint32_t instanceAvailable, const rhi::vulkan::Adapter& adapter,
+                    uint32_t imageCount, uint32_t surfaceTransform, rhi::vulkan::PathRequest request) noexcept {
+    g_request = request;
     g_loaderApi = loaderApi;
-    g_enabledApi = enabledApi;
-    g_policy = policy;
-    g_stage = stage;
-    g_vendorId = vendorId;
-    g_deviceId = deviceId;
+    g_instanceAvailable = instanceAvailable;
+    g_adapter = adapter;
+    g_imageCount = imageCount;
+    g_transform = surfaceTransform;
 }
 
 void SetVulkanCreateSwapchainError(ErrorCode code) noexcept { g_createSwapchainErr = code; }
@@ -1215,6 +1262,20 @@ def run_all_backend_contracts() -> dict:
             total_assertions += r["assertions"]
             vk_res.append(r)
         results["vulkan_live"] = vk_res
+
+        # 5. Let the adapter supply the actual validation flag in a separate binary.
+        validation_exe = work / f"vulkan_validation{exe_suffix}"
+        _compile(
+            kind, compiler, env,
+            sources=[TEST_SOURCE, vk_copy, vk_stubs_cpp],
+            includes=[vk_shims, VULKAN_REQ_DIR],
+            defines=["NOVA_BACKEND_CONTRACT_VULKAN=1", "NOVA_GRAPHICS_TESTS=1"],
+            out_exe=validation_exe,
+            obj_dir=work / "obj-vulkan-validation",
+        )
+        validation = _run_suite(validation_exe, "vulkan_validation")
+        total_assertions += validation["assertions"]
+        results["vulkan_validation"] = [validation]
 
         return {
             "status": "PASSED",

@@ -214,6 +214,7 @@ def _build_v05_content_pair(root: Path, profile: str, *, q_salt: bytes = b"q-v05
 
 def _build_android_kit(root: Path, *, tag: str = "kit",
                        alias_vulkan_to_gles3: bool = False,
+                       split_resources: bool = False,
                        salt: bytes = b"kit-1") -> tuple[Path, str]:
     kit_dir = root / tag
     sdk_dir = kit_dir / "sdk"
@@ -237,6 +238,11 @@ def _build_android_kit(root: Path, *, tag: str = "kit",
         "resources/lib/libnova_resources.a",
         "resources/lib/libnova_world_resources.a",
     )
+    if split_resources:
+        common += (
+            "resources/ship/lib/libnova_resources.a",
+            "resources/ship/lib/libnova_world_resources.a",
+        )
     for rel in common:
         p = sdk_dir / rel
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -255,7 +261,11 @@ def _build_android_kit(root: Path, *, tag: str = "kit",
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(origin, dst)
 
-    files = builder._files(kit_dir)
+    return kit_dir, _pin_android_kit(kit_dir, lang_build_id)
+
+
+def _pin_android_kit(kit_dir: Path, lang_build_id: str) -> str:
+    files = builder._files(kit_dir, exclude="kit.json")
     sdk_files = {k[4:]: v for k, v in files.items() if k.startswith("sdk/")}
     sdk_pin = _sha(_canonical_bytes(sdk_files))
     kit_obj = {
@@ -267,7 +277,7 @@ def _build_android_kit(root: Path, *, tag: str = "kit",
     }
     kit_bytes = _canonical_bytes(kit_obj)
     (kit_dir / "kit.json").write_bytes(kit_bytes)
-    return kit_dir, _sha(kit_bytes)
+    return _sha(kit_bytes)
 
 
 def _default_tools(backend: str, language: str, *, salt: str = "t1") -> dict[str, str]:
@@ -581,6 +591,84 @@ class AndroidMatrixUnitTests(unittest.TestCase):
 
 
 class AndroidMatrixIntegrationAndNegativeTests(unittest.TestCase):
+    def test_split_resources_match_the_selected_profile_and_kit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            kit_dir, kit_pin = _build_android_kit(root, split_resources=True)
+            kit = cam.kit_input(kit_dir, kit_pin)
+            installed = kit["files"]
+            overrides = {}
+            for backend, profile, language in cam.REQUIRED_VARIANTS:
+                tier = "dev" if profile == "development" else "ship"
+                resource_dir = "resources" if profile == "development" else "resources/ship"
+                paths = (
+                    "runtime/lib/libnova_runtime.a",
+                    "ship/lib/libnova_halo.a",
+                    "language/lib/libnova_language.a",
+                    "world/lib/libnova_world.a",
+                    f"graphics/{backend}/{tier}/lib/libnova_graphics.a",
+                    f"{resource_dir}/lib/libnova_resources.a",
+                    f"{resource_dir}/lib/libnova_world_resources.a",
+                )
+                archives = {path: installed["sdk/" + path] for path in paths}
+                overrides[backend, profile, language] = {"archives_override": archives}
+
+                # Both pairs are genuine kit files. Picking either role from
+                # the other profile must fail even with its matching digest.
+                other_dir = "resources/ship" if profile == "development" else "resources"
+                wrong_pair = dict(archives)
+                for path in paths[-2:]:
+                    other = other_dir + "/lib/" + Path(path).name
+                    other_hash = installed["sdk/" + other]
+                    with self.subTest(backend=backend, profile=profile, language=language, archive=path):
+                        mixed = dict(archives)
+                        del mixed[path]
+                        mixed[other] = other_hash
+                        with self.assertRaisesRegex(cam.AndroidMatrixError, "wrong Android archive set"):
+                            cam.check_libraries(backend, profile, language, mixed, installed)
+                        with self.assertRaisesRegex(cam.AndroidMatrixError, "differs"):
+                            cam.check_libraries(backend, profile, language, archives | {path: other_hash}, installed)
+                    del wrong_pair[path]
+                    wrong_pair[other] = other_hash
+                with self.assertRaisesRegex(cam.AndroidMatrixError, "wrong Android archive set"):
+                    cam.check_libraries(backend, profile, language, wrong_pair, installed)
+
+            _, _, packages = _build_full_matrix(root, kit_dir=kit_dir, kit_pin=kit_pin, overrides=overrides)
+            result = cam.audit_android_matrix(kit_dir, kit_pin, packages, _PROJECT_DIR)
+            self.assertEqual(result["matrix"]["verified"], 8)
+            self.assertEqual(result["deviceExecution"], "not_run")
+
+    def test_incomplete_shipping_resource_install_never_falls_back(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kit_dir, kit_pin = _build_android_kit(Path(tmp), split_resources=True)
+            build_id = cam.kit_input(kit_dir, kit_pin)["languageBuildId"]
+            for role in ("resources", "world_resources"):
+                with self.subTest(missing=role):
+                    rel = f"sdk/resources/ship/lib/libnova_{role}.a"
+                    archive = kit_dir / rel
+                    saved = archive.read_bytes()
+                    archive.unlink()
+                    partial = _pin_android_kit(kit_dir, build_id)
+                    with self.assertRaisesRegex(cam.AndroidMatrixError, "incomplete Android shipping resources"):
+                        cam.kit_input(kit_dir, partial)
+                    archive.write_bytes(saved)
+                    self.assertEqual(_pin_android_kit(kit_dir, build_id), kit_pin)
+                    cam.kit_input(kit_dir, kit_pin)
+
+    def test_only_the_world_bridge_may_match_across_resource_profiles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kit_dir, kit_pin = _build_android_kit(Path(tmp), split_resources=True)
+            build_id = cam.kit_input(kit_dir, kit_pin)["languageBuildId"]
+            for role in ("world_resources", "resources"):
+                name = f"lib/libnova_{role}.a"
+                shutil.copyfile(kit_dir / "sdk/resources" / name, kit_dir / "sdk/resources/ship" / name)
+                pin = _pin_android_kit(kit_dir, build_id)
+                if role == "world_resources":
+                    cam.kit_input(kit_dir, pin)
+                else:
+                    with self.assertRaisesRegex(cam.AndroidMatrixError, "aliases development"):
+                        cam.kit_input(kit_dir, pin)
+
     def test_full_8_configuration_matrix_passes_and_cli_is_deterministic(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

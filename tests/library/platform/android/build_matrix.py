@@ -10,12 +10,17 @@ Drives:
   4. tests/library/platform/android/verify_apk.py              (once per selected cell)
   5. tests/library/platform/android/check_managed_footprint.py (once per selected cell)
   6. tests/library/audit/check_shipping_isolation.py           (once per shipping cell)
-  7. tests/library/platform/android/check_android_matrix.py    (when all 8 cells are selected)
+  7. tests/library/platform/android/check_assembly_store.py    (once per managed shipping cell)
+  8. tests/library/platform/android/check_android_matrix.py    (when all 8 cells are selected)
+
+Isolation findings fail the build after collecting the remaining offline reports.
+The final build/signature matrix is independent of the shipping checks.
 
 Also supports deterministic read-only `--compare-dir BASELINE CANDIDATE` diff
 reporting across two Android matrix runs (e.g. `sdk-3` vs `sdk-4`), comparing
-APK sizes, CoreCLR diagnostic footprint, footprint findings, and shipping
-isolation findings. Never executes APKs on device (`deviceExecution: "not_run"`).
+APK sizes, CoreCLR diagnostic footprint, footprint findings, and raw APK
+isolation findings. The diff is diagnostic only and does not run the
+assembly-store gate. Never executes APKs on device (`deviceExecution: "not_run"`).
 """
 from __future__ import annotations
 
@@ -43,6 +48,7 @@ for _path in (_BUILDER_ROOT, _HERE, _AUDIT_ROOT):
 
 from nova_builder import platform as builder
 import check_android_matrix as cam
+import check_assembly_store as cas
 import check_managed_footprint as cmf
 import check_shipping_isolation as csi
 
@@ -63,10 +69,19 @@ _VERIFY_APK_SCRIPT = _HERE / "verify_apk.py"
 _CHECK_FOOTPRINT_SCRIPT = _HERE / "check_managed_footprint.py"
 _CHECK_MATRIX_SCRIPT = _HERE / "check_android_matrix.py"
 _CHECK_ISOLATION_SCRIPT = _ROOT / "tests/library/audit/check_shipping_isolation.py"
+_CHECK_STORE_SCRIPT = _HERE / "check_assembly_store.py"
 
 
 class MatrixBuildError(ValueError):
     """Raised when Android matrix build planning, pin checks, comparison, or execution fails."""
+
+
+class ShippingFindingsError(MatrixBuildError):
+    """A completed offline run produced valid reports with blocking findings."""
+
+    def __init__(self, summary: dict):
+        self.summary = summary
+        super().__init__(f"shipping checks failed, see {summary['summaryPath']}")
 
 
 def _require(ok: bool, message: str) -> None:
@@ -116,20 +131,29 @@ def _load_json_strict(path: Path, label: str, *, expected_pin: str | None = None
         _require_hex64(expected_pin, label)
         _require(actual == expected_pin, f"{label} SHA-256 mismatch at {path}: expected {expected_pin}, got {actual}")
 
+    return _json_object(raw, str(path)), actual
+
+
+def _json_object(raw: str | bytes, label: str) -> dict:
     def unique_pairs(pairs):
         obj = {}
         for k, v in pairs:
             if k in obj:
-                raise MatrixBuildError(f"duplicate JSON key {k!r} in {path}")
+                raise MatrixBuildError(f"duplicate JSON key {k!r} in {label}")
             obj[k] = v
         return obj
 
+    def reject_constant(value):
+        raise MatrixBuildError(f"invalid JSON number {value!r} in {label}")
+
     try:
-        doc = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_pairs)
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8")
+        doc = json.loads(raw, object_pairs_hook=unique_pairs, parse_constant=reject_constant)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise MatrixBuildError(f"invalid JSON in {path}: {exc}") from exc
-    _require(isinstance(doc, dict), f"expected JSON object in {path}")
-    return doc, actual
+        raise MatrixBuildError(f"invalid JSON in {label}: {exc}") from exc
+    _require(isinstance(doc, dict), f"expected JSON object in {label}")
+    return doc
 
 
 def _find_tool(root: Path, *candidates: str, label: str) -> Path:
@@ -726,6 +750,16 @@ def build_plan(config: MatrixBuildConfig) -> dict:
                 ],
                 "expectedOutputs": [str(iso_out)],
             })
+            if language == "managed":
+                steps.append({
+                    "id": f"assembly-store-{slug}",
+                    "stage": "check_assembly_store",
+                    "cell": ckey,
+                    "script": _CHECK_STORE_SCRIPT.relative_to(_ROOT).as_posix(),
+                    "argv": [py, "-B", str(_CHECK_STORE_SCRIPT),
+                             "--package", str(pkg_dir), "--pin", pin_token],
+                    "expectedOutputs": [str(reports_dir / f"assembly-store-{slug}.json")],
+                })
 
         app_args_for_matrix += ["--app", str(pkg_dir), pin_token]
 
@@ -800,12 +834,7 @@ def _default_runner(argv: list[str], cwd: Path) -> subprocess.CompletedProcess[s
 def _parse_stdout_json(proc: subprocess.CompletedProcess[str], step_id: str) -> dict:
     raw = proc.stdout.strip()
     _require(bool(raw), f"step {step_id} produced empty stdout")
-    try:
-        doc = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise MatrixBuildError(f"step {step_id} produced invalid JSON stdout: {exc}") from exc
-    _require(isinstance(doc, dict), f"step {step_id} JSON stdout must be an object")
-    return doc
+    return _json_object(raw, f"step {step_id} stdout")
 
 
 def _substitute_tokens(argv: list[str], replacements: dict[str, str]) -> list[str]:
@@ -852,13 +881,89 @@ def _extract_footprint_summary(doc: dict) -> dict:
     }
 
 
+def _shipping_findings(doc: dict, label: str) -> list[dict]:
+    findings = doc.get("findings")
+    _require(isinstance(findings, list) and all(
+        isinstance(f, dict) and isinstance(f.get("ruleId"), str) and f["ruleId"]
+        and isinstance(f.get("category"), str) and f["category"] for f in findings
+    ), f"{label} invalid findings")
+    _require(type(doc.get("findingCount")) is int and doc["findingCount"] == len(findings)
+             and doc.get("status") == ("FAILED" if findings else "PASSED"),
+             f"{label} inconsistent findings")
+    return findings
+
+
+def _isolation_summary(path: Path, cell: str, apk_sha: str, code: int) -> dict:
+    doc, digest = _load_json_strict(path, f"isolation report for {cell}")
+    _require(doc.get("schema") == csi.SCHEMA and doc.get("target") == "android"
+             and doc.get("sha256") == apk_sha, f"{cell} isolation report identity mismatch")
+    findings = _shipping_findings(doc, f"{cell} isolation")
+    categories = dict(Counter(f["category"] for f in findings))
+    _require(code == int(bool(findings))
+             and builder._canonical(doc.get("summaryByCategory")) == builder._canonical(categories),
+             f"{cell} inconsistent isolation report or exit code")
+    return {
+        "status": doc["status"], "findings": len(findings),
+        "findingRules": sorted(f["ruleId"] for f in findings),
+        "summaryByCategory": categories, "reportPath": str(path), "reportSha256": digest,
+    }
+
+
+def _assembly_summary(doc: dict, path: Path, cell: str, result: dict, code: int) -> dict:
+    _require(doc.get("schema") == "nova.platform.android.assembly_store.v1"
+             and doc.get("deviceExecution") == "not_run"
+             and (doc.get("backend"), doc.get("profile"), doc.get("language")) == tuple(cell.split("/"))
+             and doc.get("receiptPin") == result["receiptPin"]
+             and doc.get("apkSha256") == result["apkVerify"]["apkSha256"],
+             f"{cell} assembly store report identity mismatch")
+    # The store scanner also checks the original APK. Require agreement with the
+    # standalone audit and keep its count separate from the expanded DLLs.
+    raw = result["shippingIsolation"]
+    expected = {"schema": csi.SCHEMA, "status": raw["status"], "findingCount": raw["findings"],
+                "summaryByCategory": raw["summaryByCategory"]}
+    _require(builder._canonical(doc.get("shippingIsolation")) == builder._canonical(expected),
+             f"{cell} assembly store disagrees with shipping isolation")
+    store = doc.get("assemblyStore")
+    _require(isinstance(store, dict) and store.get("member") == cas.STORE
+             and store.get("version") == cas.VERSION, f"{cell} invalid assembly store")
+    _require_hex64(store.get("sha256"), f"{cell} assembly store")
+    assemblies = store.get("assemblies")
+    _require(isinstance(assemblies, dict) and {"NovaAndroid.dll", "NovaAndroid.r2r.dll",
+             "Mono.Android.Runtime.dll", "System.Private.CoreLib.dll"} <= assemblies.keys(),
+             f"{cell} incomplete assembly store")
+    for name, item in assemblies.items():
+        _require(isinstance(item, dict) and type(item.get("bytes")) is int and item["bytes"] > 0,
+                 f"{cell} invalid assembly {name}")
+        _require_hex64(item.get("sha256"), f"{cell} assembly {name}")
+    _require(type(store.get("expandedBytes")) is int
+             and store["expandedBytes"] == sum(item["bytes"] for item in assemblies.values()),
+             f"{cell} inconsistent assembly size")
+    findings = _shipping_findings(store, f"{cell} assembly store")
+    failed = raw["status"] == "FAILED" or bool(findings)
+    _require(doc.get("status") == ("FAILED" if failed else "PASSED_OFFLINE_ONLY")
+             and code == int(failed), f"{cell} inconsistent assembly store report or exit code")
+    encoded = builder._canonical(doc) + b"\n"
+    with path.open("xb") as stream:
+        stream.write(encoded)
+    return {
+        "status": store["status"], "findingCount": len(findings),
+        "findingRules": sorted(f["ruleId"] for f in findings),
+        "assemblyCount": len(assemblies), "expandedBytes": store["expandedBytes"],
+        "reportPath": str(path), "reportSha256": _sha_bytes(encoded),
+    }
+
+
 def execute_matrix_build(
     config: MatrixBuildConfig,
     *,
     runner: Callable[[list[str], Path], subprocess.CompletedProcess[str]] = _default_runner,
     verify_disk_outputs: bool = True,
 ) -> dict:
-    """Execute the full Android matrix build, verify, footprint, and isolation pipeline."""
+    """Run offline checks. Shipping findings raise after the summary is saved.
+
+    The isolation CLI reports only via its output file. That file is required
+    even when an injected runner disables additional disk verification.
+    """
     plan = build_plan(config)
     config.out.mkdir(parents=True, exist_ok=False)
     (config.out / "apps").mkdir()
@@ -880,7 +985,11 @@ def execute_matrix_build(
         cell = step["cell"]
         argv = _substitute_tokens(step["argv"], replacements)
         proc = runner(argv, _ROOT)
-        if proc.returncode != 0:
+        # Exit 1 is a blocking finding only if a matching, well-formed report
+        # proves it. Any input, subprocess or protocol error still stops here.
+        if proc.returncode != 0 and not (proc.returncode == 1 and stage in (
+            "check_shipping_isolation", "check_assembly_store"
+        )):
             detail = (proc.stderr or proc.stdout or "").strip()
             raise MatrixBuildError(f"step {step_id} failed with exit code {proc.returncode}: {detail}")
 
@@ -922,6 +1031,7 @@ def execute_matrix_build(
                 "apkVerify": None,
                 "managedFootprint": None,
                 "shippingIsolation": None,
+                "assemblyStore": None,
             }
             record["receiptPin"] = receipt_pin
             record["buildId"] = build_id
@@ -937,7 +1047,7 @@ def execute_matrix_build(
             cell_results[cell]["apkVerify"] = {
                 "status": out_doc["status"],
                 "deviceExecution": out_doc["deviceExecution"],
-                "apkSha256": out_doc.get("apk", {}).get("apkSha256"),
+                "apkSha256": _require_hex64(out_doc.get("apk", {}).get("apkSha256"), f"{cell} APK"),
             }
             record["status"] = out_doc["status"]
 
@@ -967,26 +1077,17 @@ def execute_matrix_build(
             record["coreClrDiagnosticsBytes"] = fp_summary["coreClrDiagnosticsBytes"]
 
         elif stage == "check_shipping_isolation":
-            iso_path = Path(step["expectedOutputs"][0])
-            if verify_disk_outputs:
-                iso_doc, iso_sha = _load_json_strict(iso_path, f"isolation report for {cell}")
-                findings = iso_doc.get("findings", [])
-                _require(iso_doc.get("status") == "PASSED" and not findings,
-                         f"{cell} shipping isolation failed: {findings}")
-                cell_results[cell]["shippingIsolation"] = {
-                    "status": iso_doc["status"],
-                    "findings": len(findings),
-                    "findingRules": sorted(str(f.get("ruleId", "")) for f in findings),
-                    "reportPath": str(iso_path),
-                    "reportSha256": iso_sha,
-                }
-            else:
-                cell_results[cell]["shippingIsolation"] = {
-                    "status": "PASSED",
-                    "findings": 0,
-                    "findingRules": [],
-                }
-            record["status"] = "PASSED"
+            # --quiet uses the report file as the sole result channel.
+            info = cell_results[cell]
+            info["shippingIsolation"] = _isolation_summary(
+                Path(step["expectedOutputs"][0]), cell, info["apkVerify"]["apkSha256"], proc.returncode)
+            record["status"] = info["shippingIsolation"]["status"]
+
+        elif stage == "check_assembly_store":
+            out_doc = _parse_stdout_json(proc, step_id)
+            cell_results[cell]["assemblyStore"] = _assembly_summary(
+                out_doc, Path(step["expectedOutputs"][0]), cell, cell_results[cell], proc.returncode)
+            record["status"] = out_doc["status"]
 
         elif stage == "check_android_matrix":
             out_doc = _parse_stdout_json(proc, step_id)
@@ -1012,10 +1113,11 @@ def execute_matrix_build(
         step_logs.append(record)
 
     full_matrix = len(config.cells) == len(ALL_CELLS)
+    failed = any(step["returncode"] for step in step_logs)
     summary = {
         "schema": SCHEMA,
         "mode": "execute",
-        "status": "PASSED_OFFLINE_ONLY" if full_matrix else "PASSED_PARTIAL_OFFLINE_ONLY",
+        "status": "FAILED" if failed else ("PASSED_OFFLINE_ONLY" if full_matrix else "PASSED_PARTIAL_OFFLINE_ONLY"),
         "deviceExecution": "not_run",
         "target": "android",
         "sdkMode": config.sdk_mode,
@@ -1034,6 +1136,8 @@ def execute_matrix_build(
         stream.write(encoded)
     summary["summaryPath"] = str(summary_path)
     summary["summarySha256"] = _sha_bytes(encoded)
+    if failed:
+        raise ShippingFindingsError(summary)
     return summary
 
 
@@ -1495,6 +1599,10 @@ def main(argv: list[str] | None = None) -> int:
         result = execute_matrix_build(config)
         sys.stdout.write((builder._canonical(result) + b"\n").decode("utf-8"))
         return 0
+    except ShippingFindingsError as exc:
+        sys.stdout.write((builder._canonical(exc.summary) + b"\n").decode("utf-8"))
+        print(f"Android matrix build failed: {exc}", file=sys.stderr)
+        return 1
     except (MatrixBuildError, cam.AndroidMatrixError, cmf.ManagedFootprintError,
             csi.AuditInputError, OSError, ValueError, KeyError, TypeError) as exc:
         print(f"Android matrix build failed: {exc}", file=sys.stderr)

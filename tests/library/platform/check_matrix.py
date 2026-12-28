@@ -45,11 +45,12 @@ def assets(folder):
 
 
 def check_libraries(target, profile, language, libraries, installed):
-    """Require the exact link roles, including one matching Graphics implementation."""
+    """Require one profile for Graphics, Resources and WorldResources."""
     graphics = "graphics/dev" if profile == "development" else "graphics/ship"
+    resources = "resources" if profile == "development" else "resources/ship"
     roles = [
         ("runtime", "runtime"), ("ship", "halo"), ("language", "language"),
-        ("world", "world"), ("resources", "resources"), ("resources", "world_resources"),
+        ("world", "world"), (resources, "resources"), (resources, "world_resources"),
         (graphics, "graphics"),
     ]
     if target == "windows" and language == "managed":
@@ -57,7 +58,13 @@ def check_libraries(target, profile, language, libraries, installed):
     pattern = "nova_{}.lib" if target == "windows" else "libnova_{}.a"
     names = {directory + "/lib/" + pattern.format(role) for directory, role in roles}
     require(libraries.keys() == names, "wrong archive set")
-    require(all(installed["sdk/" + name] == digest for name, digest in libraries.items()),
+    if profile == "shipping":
+        core = pattern.format("resources")
+        original = installed.get("sdk/resources/lib/" + core)
+        require(original and original != libraries["resources/ship/lib/" + core],
+                "missing development resources or identical shipping archive")
+    require(all("sdk/" + name in installed and installed["sdk/" + name] == digest
+                for name, digest in libraries.items()),
             "library differs from installed SDK")
 
 

@@ -1,6 +1,7 @@
 // Pure C++ NativeActivity entry point for no-VM Android packages (LBSHIP-04).
 // Extracts p/ and q/ from APK assets into internalDataPath and drives NovaAndroid*.
 #include <android/asset_manager.h>
+#include <android/choreographer.h>
 #include <android/input.h>
 #include <android/log.h>
 #include <android/looper.h>
@@ -36,6 +37,8 @@ constexpr int kSized = 8;
 constexpr int kCancel = 16;
 constexpr int kCapture = 2;
 constexpr int kUncapture = 3;
+constexpr int kPending = 1;
+constexpr int kCancelled = 8;
 
 struct NativeShell {
     ANativeActivity* activity = nullptr;
@@ -45,12 +48,22 @@ struct NativeShell {
     bool focused = false;
     bool visible = false;
     bool started = false;
+    bool finishing = false;
+    bool retryState = false;
     bool pointerDown = false;
     int32_t pointerId = -1;
     int width = 0;
     int height = 0;
     char contentRoot[512]{};
 };
+
+// This singleTask host runs on the Activity looper. A posted NDK frame cannot be removed.
+// Pass a non-repeating ticket to the looper, never a pointer to a possibly destroyed Activity.
+struct FrameSlot {
+    NativeShell* owner = nullptr;
+    uintptr_t ticket = 0;
+};
+thread_local FrameSlot g_frame{};
 
 bool MakeDir(const char* path) noexcept {
     return mkdir(path, 0700) == 0 || errno == EEXIST;
@@ -156,13 +169,86 @@ bool ExtractContent(ANativeActivity* activity, char (&root)[512]) noexcept {
     return true;
 }
 
+bool Active(const NativeShell& shell) noexcept {
+    return shell.started && !shell.finishing && shell.visible && shell.focused && shell.window &&
+           shell.width > 0 && shell.height > 0;
+}
+
+void CancelFrame(NativeShell& shell) noexcept {
+    if (g_frame.owner == &shell) {
+        g_frame.owner = nullptr;
+    }
+}
+
+void Fail(NativeShell& shell, const char* operation, int status) noexcept {
+    if (!shell.finishing) {
+        shell.finishing = true;
+        CancelFrame(shell);
+        __android_log_print(ANDROID_LOG_ERROR, kTag, "%s failed status=%d", operation, status);
+        ANativeActivity_finish(shell.activity);
+    }
+}
+
+void OnFrame(int64_t frameTimeNanos, void* data);
+
+void Schedule(NativeShell& shell) noexcept {
+    if (!Active(shell)) {
+        CancelFrame(shell);
+        return;
+    }
+    if (g_frame.owner == &shell) {
+        return;
+    }
+    AChoreographer* choreographer = AChoreographer_getInstance();
+    if (!choreographer || g_frame.owner || g_frame.ticket == UINTPTR_MAX) {
+        Fail(shell, "AChoreographer", -1);
+        return;
+    }
+    g_frame.owner = &shell;
+    ++g_frame.ticket;
+    AChoreographer_postFrameCallback64(choreographer, OnFrame, reinterpret_cast<void*>(g_frame.ticket));
+}
+
 void SyncState(NativeShell& shell, bool lost = false, bool cancel = false) noexcept {
-    if (!shell.started) {
+    if (!shell.started || shell.finishing) {
         return;
     }
     const int flags = (shell.focused ? kFocus : 0) | (shell.visible ? kVisible : 0) | (lost ? kLost : 0) |
                       (shell.window && shell.width > 0 && shell.height > 0 ? kSized : 0) | (cancel ? kCancel : 0);
-    (void)NovaAndroidState(flags, shell.window, shell.width, shell.height);
+    const int status = NovaAndroidState(flags, shell.window, shell.width, shell.height);
+    shell.retryState = status == kPending;
+    if (status != 0 && !shell.retryState) {
+        Fail(shell, "NovaAndroidState", status);
+    }
+    Schedule(shell);
+}
+
+void OnFrame(int64_t /*frameTimeNanos*/, void* data) {
+    if (!g_frame.owner || reinterpret_cast<uintptr_t>(data) != g_frame.ticket) {
+        return;
+    }
+    NativeShell& shell = *g_frame.owner;
+    g_frame.owner = nullptr;
+    if (!Active(shell)) {
+        return;
+    }
+    if (shell.retryState) {
+        SyncState(shell);
+        if (shell.retryState || !Active(shell)) {
+            return;
+        }
+    }
+    const int status = NovaAndroidTick();
+    if (status == kPending || status == kCancelled) {
+        // A lost device cancels the host capture before the next state sync.
+        if (status == kCancelled) {
+            ResetPointer(shell);
+        }
+        shell.retryState = true;
+    } else if (status != 0) {
+        Fail(shell, "NovaAndroidTick", status);
+    }
+    Schedule(shell);
 }
 
 int OnInputEvent(int /*fd*/, int /*events*/, void* data) {
@@ -176,24 +262,30 @@ int OnInputEvent(int /*fd*/, int /*events*/, void* data) {
             continue;
         }
         int handled = 0;
-        if (shell->started && AInputEvent_getType(event) == AINPUT_EVENT_TYPE_MOTION) {
+        if (Active(*shell) && AInputEvent_getType(event) == AINPUT_EVENT_TYPE_MOTION) {
             const int32_t action = AMotionEvent_getAction(event);
             const int32_t masked = action & AMOTION_EVENT_ACTION_MASK;
             const int32_t index = (action & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT;
             const int32_t pid = AMotionEvent_getPointerId(event, index);
             const int x = static_cast<int>(AMotionEvent_getX(event, index));
             const int y = static_cast<int>(AMotionEvent_getY(event, index));
-            if (masked == AMOTION_EVENT_ACTION_DOWN && !shell->pointerDown) {
-                shell->pointerDown = true;
-                shell->pointerId = pid;
-                (void)NovaAndroidInput(kCapture, 1, x, y);
-                (void)NovaAndroidTick();
-                handled = 1;
+            if (masked == AMOTION_EVENT_ACTION_DOWN && !shell->pointerDown && !shell->retryState &&
+                x >= 0 && y >= 0 && x < shell->width && y < shell->height) {
+                const int status = NovaAndroidInput(kCapture, 1, x, y);
+                if (status == 0) {
+                    shell->pointerDown = true;
+                    shell->pointerId = pid;
+                    handled = 1;
+                } else {
+                    Fail(*shell, "NovaAndroidInput", status);
+                }
             } else if ((masked == AMOTION_EVENT_ACTION_UP || masked == AMOTION_EVENT_ACTION_POINTER_UP) &&
                        shell->pointerDown && pid == shell->pointerId) {
                 ResetPointer(*shell);
-                (void)NovaAndroidInput(kUncapture, 1, x, y);
-                (void)NovaAndroidTick();
+                const int status = NovaAndroidInput(kUncapture, 1, x, y);
+                if (status != 0) {
+                    Fail(*shell, "NovaAndroidInput", status);
+                }
                 handled = 1;
             } else if (masked == AMOTION_EVENT_ACTION_CANCEL && shell->pointerDown) {
                 ResetPointer(*shell);
@@ -222,9 +314,6 @@ void OnResume(ANativeActivity* activity) {
     }
     shell->visible = true;
     SyncState(*shell);
-    if (shell->started) {
-        (void)NovaAndroidTick();
-    }
 }
 
 void OnPause(ANativeActivity* activity) {
@@ -256,9 +345,6 @@ void OnWindowFocusChanged(ANativeActivity* activity, int hasFocus) {
         ResetPointer(*shell);
     }
     SyncState(*shell, false, !shell->focused);
-    if (shell->started && shell->focused && shell->visible) {
-        (void)NovaAndroidTick();
-    }
 }
 
 void OnNativeWindowCreated(ANativeActivity* activity, ANativeWindow* window) {
@@ -270,15 +356,18 @@ void OnNativeWindowCreated(ANativeActivity* activity, ANativeWindow* window) {
     shell->width = ANativeWindow_getWidth(window);
     shell->height = ANativeWindow_getHeight(window);
     if (!shell->started) {
-        if (ExtractContent(activity, shell->contentRoot) &&
-            NovaAndroidStart(nullptr, window, shell->contentRoot, shell->width, shell->height) == 0) {
-            shell->started = true;
+        if (!ExtractContent(activity, shell->contentRoot)) {
+            __android_log_print(ANDROID_LOG_ERROR, kTag, "failed extracting asset");
+            return;
         }
+        const int status = NovaAndroidStart(nullptr, window, shell->contentRoot, shell->width, shell->height);
+        if (status != 0) {
+            __android_log_print(ANDROID_LOG_ERROR, kTag, "NovaAndroidStart failed status=%d", status);
+            return;
+        }
+        shell->started = true;
     }
     SyncState(*shell);
-    if (shell->started) {
-        (void)NovaAndroidTick();
-    }
 }
 
 void OnNativeWindowResized(ANativeActivity* activity, ANativeWindow* window) {
@@ -286,13 +375,15 @@ void OnNativeWindowResized(ANativeActivity* activity, ANativeWindow* window) {
     if (!shell || !window) {
         return;
     }
-    shell->window = window;
-    shell->width = ANativeWindow_getWidth(window);
-    shell->height = ANativeWindow_getHeight(window);
-    SyncState(*shell);
-    if (shell->started) {
-        (void)NovaAndroidTick();
+    const int width = ANativeWindow_getWidth(window);
+    const int height = ANativeWindow_getHeight(window);
+    if (shell->window != window || width != shell->width || height != shell->height) {
+        ResetPointer(*shell);
     }
+    shell->window = window;
+    shell->width = width;
+    shell->height = height;
+    SyncState(*shell);
 }
 
 void OnNativeWindowDestroyed(ANativeActivity* activity, ANativeWindow* /*window*/) {
@@ -336,6 +427,12 @@ void OnDestroy(ANativeActivity* activity) {
     NativeShell* shell = ShellFrom(activity);
     if (!shell) {
         return;
+    }
+    shell->finishing = true;
+    CancelFrame(*shell);
+    if (shell->queue) {
+        AInputQueue_detachLooper(shell->queue);
+        shell->queue = nullptr;
     }
     while (NovaAndroidStop() == 1) {
         YieldStop();

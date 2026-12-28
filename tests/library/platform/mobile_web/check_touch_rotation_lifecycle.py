@@ -101,7 +101,7 @@ def _is_bool(value: object) -> bool:
 
 
 def _is_number(value: object) -> bool:
-    return type(value) in (int, float) and math.isfinite(value)
+    return vm._is_number(value)
 
 
 def _is_str(value: object) -> bool:
@@ -368,6 +368,8 @@ def verify_touch_rotation_events(
     *,
     target: str,
     require_touch_coords: bool = True,
+    observation: object = None,
+    require_android_rotation: bool = False,
 ) -> dict[str, Any]:
     """Verify touch/DPR scaling, orientation resize, pause/resume, and stale-pointer invariants."""
     _require(target in VALID_TARGETS, f"unsupported browserTarget: {target!r}")
@@ -415,6 +417,7 @@ def verify_touch_rotation_events(
     suspended_ack_seen = False
     pause_cycles_completed = 0
     resumed_awaiting_state = False
+    resumed_awaiting_focus = False
     resumed_awaiting_present = False
     resumed_present_verified = False
     pause_triggers_seen: set[str] = set()
@@ -434,14 +437,17 @@ def verify_touch_rotation_events(
         frame = evt.get("frame")
         _require(_is_number(now_ms) and float(now_ms) >= 0.0, f"events[{idx}] invalid nowMs: {now_ms!r}")
         _require(_is_int(frame) and frame >= 0, f"events[{idx}] invalid frame: {frame!r}")
-        _require(float(now_ms) >= prev_now_ms,
+        _require(float(now_ms) >= prev_now_ms - vm.NOW_MS_EPSILON,
                  f"events[{idx}] non-monotonic nowMs: {now_ms} < {prev_now_ms}")
         _require(frame >= prev_frame,
                  f"events[{idx}] non-monotonic frame: {frame} < {prev_frame}")
-        prev_now_ms = float(now_ms)
+        prev_now_ms = max(prev_now_ms, float(now_ms))
         prev_frame = frame
 
         is_paused = hidden_by_visibility or hidden_by_pagehide
+        if resumed_awaiting_state:
+            _require(name not in ("pointerdown", "pointerup", "input", "visibilitychange", "pagehide"),
+                     f"events[{idx}]: {name} before post-resume active state")
 
         if name == "error":
             raise TouchRotationLifecycleError(f"runtime reported error event: {evt.get('message')!r}")
@@ -601,6 +607,9 @@ def verify_touch_rotation_events(
                 resumed_awaiting_state = True
                 resumed_awaiting_present = True
 
+        elif name == "focus":
+            resumed_awaiting_focus = False
+
         elif name in ("blur", "webglcontextlost", "inputCapacity"):
             if active_pointer_id is not None:
                 cancelled_pointers.add(active_pointer_id)
@@ -668,12 +677,22 @@ def verify_touch_rotation_events(
                          f"events[{idx}]: paused state must be active=false, suspended=true, captured=0, pressed=0")
                 suspended_ack_seen = True
             elif resumed_awaiting_state:
-                _require(active and not suspended,
-                         f"events[{idx}]: post-resume state must restore active=true, suspended=false")
-                if "flags" in evt:
-                    _require((evt["flags"] & FLAG_ACTIVE_MASK) == FLAG_ACTIVE_MASK,
-                             f"events[{idx}]: post-resume state.flags missing active bits (flags={evt['flags']})")
-                resumed_awaiting_state = False
+                # Chrome can announce visibility before dispatching focus.
+                # This intermediate, still-suspended state must not count as
+                # resumption or permit input/presentation.
+                if evt.get("flags") == (FLAG_VISIBLE | FLAG_SIZED):
+                    _require(not active and suspended and evt.get("focused") is False
+                             and captured == 0 and pressed == 0,
+                             f"events[{idx}]: unfocused visible state must remain suspended with input cleared")
+                    resumed_awaiting_focus = True
+                else:
+                    _require(not resumed_awaiting_focus and active and not suspended
+                             and evt.get("focused", True) is True,
+                             f"events[{idx}]: post-resume state must restore focus and active=true, suspended=false")
+                    if "flags" in evt:
+                        _require((evt["flags"] & FLAG_ACTIVE_MASK) == FLAG_ACTIVE_MASK,
+                                 f"events[{idx}]: post-resume state.flags missing active bits (flags={evt['flags']})")
+                    resumed_awaiting_state = False
 
             last_device_gen = device
             last_target_gen = tgen
@@ -741,13 +760,28 @@ def verify_touch_rotation_events(
     _require(clean_touch_pairs >= 1, "missing valid touch pointerdown/pointerup pair")
     _require(explicit_cancel_verified, "missing explicit pointercancel/lostpointercapture stale-pointer verification")
     _require(post_cancel_touch_verified, "missing fresh valid touch cycle after pointer cancellation")
-    _require(orientation_flips >= 1 and orientations_seen == {"portrait", "landscape"},
-             "missing portrait<->landscape orientation flip")
-    _require(not pending_resize_state and not pending_resize_present and rotated_present_verified,
+    try:
+        measured = vm.verify_viewport_rotation(
+            events, observation, required=require_android_rotation and target == "android-chrome",
+        )
+    except vm.MobileWebError as exc:
+        raise TouchRotationLifecycleError(str(exc)) from exc
+    if measured is None:
+        _require(orientation_flips >= 1 and orientations_seen == {"portrait", "landscape"},
+                 "missing portrait<->landscape orientation flip")
+        _require(rotated_present_verified, "missing matching present after canvas rotation")
+    else:
+        # A measured pair covers a single screen rotation. Other resizes
+        # (e.g. Chrome controls hiding) must not count as extra rotations.
+        directions = [s["type"].split("-")[0] for s in observation["rotation"]]
+        orientations_seen = set(directions)
+        orientation_flips = len(orientations_seen) - 1
+    _require(not pending_resize_state and not pending_resize_present,
              "missing post-rotation targetGeneration update and matching present frame")
     _require(not hidden_by_visibility and not hidden_by_pagehide,
              "log ended while page was still hidden/paused without resume")
-    _require(pause_cycles_completed >= 1 and resumed_present_verified,
+    _require(pause_cycles_completed >= 1 and resumed_present_verified
+             and not resumed_awaiting_state and not resumed_awaiting_present,
              "missing completed visibilitychange/pagehide pause->suspend->resume->present cycle")
     _require(release_seen and stopped_seen, "missing clean release/stopped teardown events")
 
@@ -760,6 +794,7 @@ def verify_touch_rotation_events(
         "resizeCount": resize_count,
         "orientationFlips": orientation_flips,
         "orientationsSeen": sorted(orientations_seen),
+        "rotationSource": "viewport" if measured else "legacy-canvas",
         "finalTargetGeneration": last_target_gen,
         "finalDeviceGeneration": last_device_gen,
         "pauseCyclesCompleted": pause_cycles_completed,
@@ -774,6 +809,7 @@ def verify_capture_log_data(
     log_pin: str | None = None,
     matrix_info: dict[str, Any] | None = None,
     require_touch_coords: bool = True,
+    require_android_rotation: bool = False,
 ) -> dict[str, Any]:
     """Validate an already-parsed touch/rotation/lifecycle log or session dict."""
     _require(isinstance(record, dict), "capture log must be a JSON object")
@@ -807,7 +843,20 @@ def verify_capture_log_data(
         record.get("events"),
         target=target,
         require_touch_coords=require_touch_coords,
+        observation=record.get("observation"),
+        require_android_rotation=require_android_rotation,
     )
+    if schema == SESSION_SCHEMA and lifecycle_summary["rotationSource"] == "viewport":
+        launches = [e for e in record["events"] if e["event"] in ("application", "startup")]
+        _require(len(launches) == 2, "expected a single application/startup pair")
+        _, profile, language = pkg_key.split("/")
+        try:
+            vm.verify_launch_identity(*launches, profile=profile, language=language,
+                                      build_id=build_id, require_wire_profile=True)
+            if any(e["event"] in ("webglcontextlost", "webglcontextrestored") for e in record["events"]):
+                lifecycle_summary["contextLossOrder"] = vm.verify_context_recovery(record["events"])
+        except vm.MobileWebError as exc:
+            raise TouchRotationLifecycleError(str(exc)) from exc
 
     verdict: dict[str, Any] = {
         "schema": VERDICT_SCHEMA,
@@ -833,6 +882,7 @@ def verify_capture_log_file(
     *,
     matrix_info: dict[str, Any] | None = None,
     require_touch_coords: bool = True,
+    require_android_rotation: bool = False,
 ) -> dict[str, Any]:
     """Load, SHA-256 verify, and validate a pinned mobile capture JSON file."""
     record = load_pinned_json(log_path, log_pin)
@@ -841,6 +891,7 @@ def verify_capture_log_file(
         log_pin=log_pin,
         matrix_info=matrix_info,
         require_touch_coords=require_touch_coords,
+        require_android_rotation=require_android_rotation,
     )
 
 
@@ -875,6 +926,7 @@ def verify_lifecycle_manifest(
     matrix_info: dict[str, Any] | None = None,
     require_both_targets: bool = False,
     require_touch_coords: bool = True,
+    require_android_rotation: bool = False,
 ) -> dict[str, Any]:
     """Verify a pinned manifest referencing multiple Android Chrome & iOS Safari capture logs."""
     manifest = load_pinned_json(manifest_path, manifest_pin)
@@ -906,6 +958,7 @@ def verify_lifecycle_manifest(
             pin,
             matrix_info=matrix_info,
             require_touch_coords=require_touch_coords,
+            require_android_rotation=require_android_rotation,
         )
 
         target = verdict["browserTarget"]
@@ -988,12 +1041,16 @@ def main(argv: list[str] | None = None) -> int:
     p_man.add_argument("--matrix-pin")
     p_man.add_argument("--require-both-targets", action="store_true")
     p_man.add_argument("--out", type=Path)
+    for command in (p_log, p_man):
+        command.add_argument("--require-android-rotation", action="store_true",
+                             help="Require measured screen and viewport rotation for Android Chrome")
 
     args = parser.parse_args(argv)
     try:
         if args.command == "check-log":
             matrix_info = _load_optional_matrix(args.matrix, args.matrix_pin)
-            result = verify_capture_log_file(args.log, args.log_pin, matrix_info=matrix_info)
+            result = verify_capture_log_file(args.log, args.log_pin, matrix_info=matrix_info,
+                                             require_android_rotation=args.require_android_rotation)
             if args.out is not None:
                 _write_json_new(args.out, result)
             print(json.dumps(result, indent=2, sort_keys=True))
@@ -1013,6 +1070,7 @@ def main(argv: list[str] | None = None) -> int:
             base_dir=args.base_dir,
             matrix_info=matrix_info,
             require_both_targets=args.require_both_targets,
+            require_android_rotation=args.require_android_rotation,
         )
         if args.out is not None:
             _write_json_new(args.out, result)

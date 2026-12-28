@@ -289,6 +289,29 @@ class LegacyCallerInventoryUnitTests(unittest.TestCase):
                 "cross_legacy",
             )
 
+    def test_probe_signoff_does_not_retire_android_or_mobile_web(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _build_synthetic_repo(root, {
+                "LBPORT-02": "Done", "LBPORT-04": "Done",
+                "LBSHIP-04": "Blocked", "LBSHIP-05": "Active",
+            })
+            _write(root, "tests/web_host/fixture.cpp", '#include "runtime_app.hpp"\n')
+            _write(root, "tests/library/platform/web/check.py", "# desktop\n")
+            _write(root, "tests/library/platform/mobile_web/check.py", "# mobile\n")
+            report = inv.scan_repository(root)
+            callers = {row["path"]: row for row in report["callers"]}
+            android = callers["shells/android/game/CMakeLists.txt"]
+            web = callers["tests/web_host/fixture.cpp"]
+            self.assertEqual(android["blocking_spec010_items"], ["LBSHIP-04:Blocked"])
+            self.assertEqual(web["blocking_spec010_items"], ["LBSHIP-05:Active"])
+            self.assertNotIn("LBPORT-04 is Blocked", android["rationale"])
+            self.assertNotIn("LBSHIP-05 Planned", web["rationale"])
+            for caller in (android, web):
+                self.assertEqual(caller["replacement_paths_missing"], [])
+                self.assertEqual(caller["replacement_status"], "replacement_in_progress")
+            self.assertFalse(report["summary"]["all_legacy_entries_ready_to_retire"])
+
     def test_determinism_across_independent_directories_and_no_workspace_path_leak(self) -> None:
         with tempfile.TemporaryDirectory() as td1, tempfile.TemporaryDirectory() as td2:
             r1, r2 = Path(td1), Path(td2)
@@ -502,9 +525,18 @@ class LegacyCallerInventoryRealRepoTests(unittest.TestCase):
             self.by_path["shells/windows_dx12/CMakeLists.txt"]["replacement_status"],
             "replaced_ready_to_retire",
         )
+        android = self.by_path["shells/android/game/CMakeLists.txt"]
+        statuses, source = inv.load_spec010_work_statuses(self.repo_root)
+        self.assertEqual(source, "specs/010-library/work.md")
+        open_items = [
+            f"{item}:{statuses[item]}" for item in ("LBPORT-04", "LBSHIP-04")
+            if statuses[item] != "Done"
+        ]
+        self.assertEqual(android["blocking_spec010_items"], open_items)
+        self.assertEqual(android["replacement_paths_missing"], [])
         self.assertEqual(
-            self.by_path["shells/android/game/CMakeLists.txt"]["replacement_status"],
-            "replacement_in_progress",
+            android["replacement_status"],
+            "replacement_in_progress" if open_items else "replaced_ready_to_retire",
         )
         ios_paths_exist = any(
             (self.repo_root / p.rstrip("/")).exists()

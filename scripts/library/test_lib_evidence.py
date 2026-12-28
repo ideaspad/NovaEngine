@@ -22,6 +22,30 @@ if str(SCRIPT_DIR) not in sys.path:
 import check_lib_evidence as auditor  # noqa: E402
 
 
+# The two mobile probes and their consumers can advance independently. Use
+# the ledger itself as a reference, outside the evidence parser under test.
+_DEVICE_DEPS = {
+    "LBPORT-02": ("Web-managed", ()),
+    "LBPORT-03": ("iOS-managed", ()),
+    "LBPORT-04": ("Android-managed", ()),
+    "LBSHIP-02": ("iOS-devices", ("LBPORT-03",)),
+    "LBSHIP-04": ("Android-devices", ("LBPORT-04",)),
+    "LBSHIP-05": ("Web-devices", ("LBPORT-02", "LBSHIP-03")),
+}
+
+
+def _ledger_states() -> dict[str, str]:
+    states = {}
+    for file, prefix, width in (("tasks.md", "TASK-010-", 8), ("work.md", "LB", 10)):
+        for line in (REPO_ROOT / "specs/010-library" / file).read_text(encoding="utf-8").splitlines():
+            if not line.lstrip().startswith("|"):
+                continue
+            cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+            if len(cells) == width and cells[0].startswith(prefix):
+                states[cells[0]] = cells[-3]
+    return states
+
+
 def _snapshot_tree(root: Path) -> dict[str, str]:
     snapshot: dict[str, str] = {}
     for path in sorted(root.rglob("*")):
@@ -135,7 +159,9 @@ class LiveRepoEvidenceAuditTests(unittest.TestCase):
         self.assertEqual(len(report.packages), 14)
         self.assertEqual(len(report.units), 39)
         self.assertEqual(len(report.reviews), 13)
-        self.assertEqual(len(report.checked_done_items), 42)
+        states = _ledger_states()
+        self.assertEqual({item.id: item.status for item in (*report.packages, *report.units)}, states)
+        self.assertEqual(report.checked_done_items, tuple(key for key, state in states.items() if state == "Done"))
 
         # Every Done item must have distinct reviewer, non-empty fields, and passing verdict.
         pkg_by_id = {p.id: p for p in report.packages}
@@ -162,71 +188,46 @@ class LiveRepoEvidenceAuditTests(unittest.TestCase):
             [p.id for p in report.open_packages],
             ["TASK-010-07", "TASK-010-13", "TASK-010-14"],
         )
+        states = _ledger_states()
+        expected_blockers = tuple(name for name in _DEVICE_DEPS if states[name] != "Done")
         self.assertEqual(
             [u.id for u in report.open_units],
-            [
-                "LBPORT-02",
-                "LBPORT-03",
-                "LBPORT-04",
-                "LBSHIP-02",
-                "LBSHIP-04",
-                "LBSHIP-05",
-                "LBAUDIT-01",
-                "LBAUDIT-02",
-            ],
+            [*expected_blockers, "LBAUDIT-01", "LBAUDIT-02"],
         )
-        self.assertEqual(
-            [u.id for u in report.physical_device_units],
-            [
-                "LBPORT-02",
-                "LBPORT-03",
-                "LBPORT-04",
-                "LBSHIP-02",
-                "LBSHIP-04",
-                "LBSHIP-05",
-            ],
-        )
+        self.assertEqual(tuple(u.id for u in report.physical_device_units), expected_blockers)
         self.assertEqual(
             [u.id for u in report.downstream_gated_units],
             ["LBAUDIT-01", "LBAUDIT-02"],
         )
 
+        units = {u.id: u for u in report.units}
         by_id = {u.id: u for u in report.open_units}
-        self.assertEqual(by_id["LBPORT-02"].status, "Blocked")
-        self.assertEqual(by_id["LBPORT-02"].environment, "Web-managed")
-        self.assertEqual(by_id["LBPORT-02"].review_verdict, "待复核")
-
+        # Android evidence cannot sign off iOS or a combined Chrome/Safari run.
         self.assertEqual(by_id["LBPORT-03"].status, "Planned")
-        self.assertEqual(by_id["LBPORT-03"].environment, "iOS-managed")
-        self.assertEqual(by_id["LBPORT-03"].review_verdict, "待复核")
-
-        self.assertEqual(by_id["LBPORT-04"].status, "Blocked")
-        self.assertEqual(by_id["LBPORT-04"].environment, "Android-managed")
-        self.assertEqual(by_id["LBPORT-04"].review_verdict, "待复核")
-
         self.assertEqual(by_id["LBSHIP-02"].status, "Planned")
-        self.assertEqual(by_id["LBSHIP-02"].environment, "iOS-devices")
-        self.assertEqual(by_id["LBSHIP-02"].open_prereqs, ("LBPORT-03",))
-        self.assertEqual(by_id["LBSHIP-02"].review_verdict, "待实机")
+        self.assertIn("LBSHIP-05", by_id)
+        for probe in ("LBPORT-02", "LBPORT-04"):
+            self.assertIn(states[probe], {"Blocked", "Active", "Review", "Done"})
+        for name, (environment, deps) in _DEVICE_DEPS.items():
+            with self.subTest(item=name):
+                self.assertEqual(units[name].environment, environment)
+                self.assertEqual(units[name].extra_deps, deps)
+                if states[name] == "Done":
+                    self.assertIn(name, report.checked_done_items)
+                    self.assertTrue(all(states[dep] == "Done" for dep in deps))
+                    continue
+                unit = by_id[name]
+                pending = "待复核" if name.startswith("LBPORT") else "待实机"
+                self.assertEqual(unit.status, states[name])
+                self.assertEqual(unit.environment, environment)
+                self.assertEqual(unit.open_prereqs, tuple(dep for dep in deps if states[dep] != "Done"))
+                if unit.open_prereqs:
+                    self.assertEqual(unit.status, "Planned")
+                if unit.status == "Blocked":
+                    self.assertIn(unit.review_verdict, (pending, "阻塞", "失败"))
+                else:
+                    self.assertEqual(unit.review_verdict, pending)
 
-        self.assertEqual(by_id["LBSHIP-04"].status, "Planned")
-        self.assertEqual(by_id["LBSHIP-04"].environment, "Android-devices")
-        self.assertEqual(by_id["LBSHIP-04"].open_prereqs, ("LBPORT-04",))
-        self.assertEqual(by_id["LBSHIP-04"].review_verdict, "待实机")
-
-        self.assertEqual(by_id["LBSHIP-05"].status, "Planned")
-        self.assertEqual(by_id["LBSHIP-05"].environment, "Web-devices")
-        self.assertEqual(by_id["LBSHIP-05"].open_prereqs, ("LBPORT-02",))
-        self.assertEqual(by_id["LBSHIP-05"].review_verdict, "待实机")
-
-        expected_blockers = (
-            "LBPORT-02",
-            "LBPORT-03",
-            "LBPORT-04",
-            "LBSHIP-02",
-            "LBSHIP-04",
-            "LBSHIP-05",
-        )
         self.assertEqual(by_id["LBAUDIT-01"].status, "Planned")
         self.assertEqual(by_id["LBAUDIT-01"].transitive_device_blockers, expected_blockers)
         self.assertIsNone(by_id["LBAUDIT-01"].review_verdict)
@@ -247,20 +248,12 @@ class LiveRepoEvidenceAuditTests(unittest.TestCase):
         self.assertEqual(proc_json.returncode, 0, proc_json.stderr)
         payload = json.loads(proc_json.stdout)
         self.assertTrue(payload["ok"])
-        self.assertEqual(payload["counts"]["done_items_verified"], 42)
-        self.assertEqual(
-            payload["open_unit_ids"],
-            [
-                "LBPORT-02",
-                "LBPORT-03",
-                "LBPORT-04",
-                "LBSHIP-02",
-                "LBSHIP-04",
-                "LBSHIP-05",
-                "LBAUDIT-01",
-                "LBAUDIT-02",
-            ],
-        )
+        states = _ledger_states()
+        done = [key for key, state in states.items() if state == "Done"]
+        pending = [key for key in _DEVICE_DEPS if states[key] != "Done"]
+        self.assertEqual(payload["counts"]["done_items_verified"], len(done))
+        self.assertEqual(payload["checked_done_items"], done)
+        self.assertEqual(payload["open_unit_ids"], [*pending, "LBAUDIT-01", "LBAUDIT-02"])
 
         proc_text = subprocess.run(
             [sys.executable, "-B", str(SCRIPT_DIR / "check_lib_evidence.py")],
@@ -272,17 +265,9 @@ class LiveRepoEvidenceAuditTests(unittest.TestCase):
         )
         self.assertEqual(proc_text.returncode, 0, proc_text.stderr)
         self.assertIn("[OK] SPEC-010 Evidence Consistency Audit", proc_text.stdout)
-        for token in (
-            "LBPORT-02",
-            "LBPORT-03",
-            "LBPORT-04",
-            "LBSHIP-02",
-            "LBSHIP-04",
-            "LBSHIP-05",
-            "LBAUDIT-01",
-            "LBAUDIT-02",
-        ):
-            self.assertIn(token, proc_text.stdout)
+        self.assertIn(f"Verified Done items: {len(done)} |", proc_text.stdout)
+        rows = [line.split()[1] for line in proc_text.stdout.splitlines() if line.startswith("  - LB")]
+        self.assertEqual(rows, [*pending, "LBAUDIT-01", "LBAUDIT-02"])
 
 
 class SyntheticEvidenceAuditTests(unittest.TestCase):
@@ -315,6 +300,47 @@ class SyntheticEvidenceAuditTests(unittest.TestCase):
                 [u.id for u in report.downstream_gated_units],
                 ["LBAUDIT-01", "LBAUDIT-02"],
             )
+
+    def test_mobile_probe_signoff_only_clears_its_own_prerequisite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spec = _write_fixture(root)
+            work = spec / "work.md"
+            ev = spec / "evidence/TASK-010-07.md"
+
+            initial = auditor.audit_lib_evidence(root)
+            self.assertTrue(initial.ok, initial.findings)
+            before = {u.id: u for u in initial.open_units}
+            self.assertEqual(before["LBPORT-02"].status, "Blocked")
+            self.assertEqual(before["LBPORT-02"].review_verdict, "待复核")
+            self.assertEqual(before["LBSHIP-05"].open_prereqs, ("LBPORT-02",))
+            self.assertEqual(before["LBAUDIT-02"].transitive_device_blockers, ("LBPORT-02", "LBSHIP-05"))
+
+            work.write_text(
+                work.read_text(encoding="utf-8").replace("Web-managed | Blocked", "Web-managed | Done"),
+                encoding="utf-8",
+            )
+            unsigned = auditor.audit_lib_evidence(root)
+            self.assertFalse(unsigned.ok)
+            self.assertIn(("LBPORT-02", "non_passing_verdict"), {(f.item_id, f.code) for f in unsigned.findings})
+
+            ev.write_text(
+                ev.read_text(encoding="utf-8").replace(
+                    "| LBPORT-02 | TEST-010-07 | - | - | - | - | 待复核 |",
+                    "| LBPORT-02 | TEST-010-07 | a6dc7f8 | probe-02 | run-07-2 | peer-07 | 通过 |",
+                ),
+                encoding="utf-8",
+            )
+            signed = auditor.audit_lib_evidence(root)
+            self.assertTrue(signed.ok, signed.findings)
+            self.assertEqual(len(signed.checked_done_items), 5)
+            self.assertIn("LBPORT-02", signed.checked_done_items)
+            self.assertEqual([u.id for u in signed.physical_device_units], ["LBSHIP-05"])
+            after = {u.id: u for u in signed.open_units}
+            self.assertEqual(after["LBSHIP-05"].open_prereqs, ())
+            self.assertEqual(after["LBSHIP-05"].review_verdict, "待实机")
+            for item in ("LBAUDIT-01", "LBAUDIT-02"):
+                self.assertEqual(after[item].transitive_device_blockers, ("LBSHIP-05",))
 
     def test_rejects_self_review_exact_casefold_and_composite(self):
         for reviewer in ("dev-base", "DEV-BASE", "dev-base / peer-02", "peer-02, dev-base"):

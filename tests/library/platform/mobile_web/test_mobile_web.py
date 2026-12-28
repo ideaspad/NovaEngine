@@ -185,7 +185,231 @@ def _make_valid_session(matrix_pin: str, pkg_key: str, build: dict, target: str)
     }
 
 
+def _fixed_canvas_events(events: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Synthetic counterpart of the 16:9 site, with fractional CSS and real DPR rounding."""
+    pair = [
+        dict(nowMs=130.0, innerWidth=360, innerHeight=724, screenWidth=360, screenHeight=800,
+             type="portrait-primary", angle=0, dpr=3, cssWidth=360, cssHeight=202.5, width=1080, height=608),
+        dict(nowMs=170.0, innerWidth=800, innerHeight=316, screenWidth=800, screenHeight=360,
+             type="landscape-primary", angle=90, dpr=3, cssWidth=448, cssHeight=252, width=1344, height=756),
+    ]
+    for sample in pair:
+        sample["__novaRotation"] = True
+    result = copy.deepcopy(events)
+    sample = pair[0]
+    context_lost = None
+    generation = 1
+    for event in result:
+        name = event["event"]
+        if name in ("resize", "pointercancel", "lostpointercapture", "webglcontextlost") or (
+            name == "visibilitychange" and event["hidden"]
+        ):
+            generation += 1
+        if name == "application":
+            event.update(runtime=1, generation=1)
+        if name == "startup":
+            event["profile"] = {"development": "dev", "shipping": "ship"}[event["profile"]]
+        if name in ("webglcontextlost", "webglcontextrestored"):
+            context_lost = name == "webglcontextlost"
+        if name == "state" and context_lost is not None:
+            event.update(flags=15 if context_lost else 11, focused=not context_lost,
+                         gpuState=2 if context_lost else 1)
+        if name in ("state", "present"):
+            event.setdefault("generation", generation)
+        if name == "resize":
+            sample = pair[1]
+        if name in ("startup", "resize", "state", "present", "pointerdown", "pointerup"):
+            event.update(width=sample["width"], height=sample["height"])
+        if name in ("startup", "resize"):
+            event.update(dpr=sample["dpr"])
+        if name in ("pointerdown", "pointerup") or "cssWidth" in event:
+            event.update(cssWidth=sample["cssWidth"], cssHeight=sample["cssHeight"])
+        if name in ("pointerdown", "pointerup"):
+            left = (sample["innerWidth"] - sample["cssWidth"]) / 2
+            top = (sample["innerHeight"] - sample["cssHeight"] - 64) / 2
+            event.update(left=left, top=top, clientX=left + sample["cssWidth"] / 2,
+                         clientY=top + sample["cssHeight"] / 2, x=sample["width"] // 2, y=sample["height"] // 2)
+    return result, pair
+
+
 class MobileWebVerificationTests(unittest.TestCase):
+    def test_context_loss_dom_or_state_first_with_one_frame_and_fresh_contact(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, mpin, builds = _make_synthetic_matrix(Path(tmp))
+            pkg = "web/development/native"
+            build = builds[pkg]
+            base = _make_valid_session(mpin, pkg, build, "android-chrome")
+            events, samples = _fixed_canvas_events(base["events"])
+            obs = dict(base["observation"], rotation=samples)
+            i = next(i for i, e in enumerate(events) if e["event"] == "webglcontextlost")
+            for order in ("dom-first", "state-first"):
+                if order == "state-first":
+                    # RAF observes isContextLost before the async DOM notification.
+                    events[i], events[i + 1] = events[i + 1], events[i]
+                    events[i + 1]["nowMs"] = 272.3
+                valid = vm._verify_events(events, build, obs, require_rotation=True)
+                self.assertEqual(valid["contextLossOrder"], order)
+                state_idx = i if order == "state-first" else i + 1
+                for label, index, fields in (
+                    ("wrong device", state_idx, dict(device=2)),
+                    ("wrong surface", state_idx, dict(targetGeneration=3)),
+                    ("not suspended", state_idx, dict(suspended=False)),
+                    ("false loss", state_idx, dict(gpuState=1)),
+                    ("stale input", state_idx, dict(pressed=1)),
+                    ("wrong frame", i, dict(frame=9)),
+                    ("later restore", i + 2, dict(frame=11)),
+                    ("reused device", i + 3, dict(device=1)),
+                    ("unfocused", i + 3, dict(focused=False)),
+                    ("rebound on different device", i + 4, dict(device=3)),
+                    ("wrong restored dimensions", i + 4, dict(height=607)),
+                    ("stray pointerup", i + 6, dict(pointerId=42)),
+                    ("unrelated post-touch device", i + 7, dict(device=87)),
+                    ("unrelated post-touch target", i + 7, dict(targetGeneration=78)),
+                    ("stale post-touch generation", i + 7, dict(generation=2)),
+                    ("no generation revocation", state_idx, dict(generation=4)),
+                ):
+                    with self.subTest(order=order, label=label):
+                        altered = copy.deepcopy(events)
+                        altered[index].update(fields)
+                        with self.assertRaises(vm.MobileWebError):
+                            vm._verify_events(altered, build, obs, require_rotation=True)
+                for index in range(i, i + 7):
+                    with self.subTest(order=order, removed=index):
+                        with self.assertRaises(vm.MobileWebError):
+                            vm._verify_events(events[:index] + events[index + 1:], build, obs, require_rotation=True)
+                for name in ("sample", "present", "focus", "webglcontextlost", "input"):
+                    with self.subTest(order=order, inserted=name):
+                        altered = copy.deepcopy(events)
+                        altered.insert(i + 1, dict(events[i], event=name))
+                        with self.assertRaises(vm.MobileWebError):
+                            vm._verify_events(altered, build, obs, require_rotation=True)
+
+    def test_measured_launch_matches_profile_language_abi_and_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, mpin, builds = _make_synthetic_matrix(Path(tmp))
+            for pkg, build in builds.items():
+                base = _make_valid_session(mpin, pkg, build, "android-chrome")
+                events, pair = _fixed_canvas_events(base["events"])
+                obs = dict(base["observation"], rotation=pair)
+                other = next(v for v in builds.values()
+                             if v["profile"] == build["profile"] and v["language"] != build["language"])
+                wrong_label, wrong_abi = ("ship", 3) if build["profile"] == "development" else ("dev", 1)
+                for index, fields in (
+                    (0, dict(appBuildId=other["buildId"])),
+                    (0, dict(abi=wrong_abi)),
+                    (0, dict(abi=True)),
+                    (0, dict(status=False)),
+                    (0, dict(runtime=0)),
+                    (0, dict(generation=True)),
+                    (1, dict(language=other["language"])),
+                    (1, dict(profile=build["profile"])),
+                    (1, dict(profile=wrong_label)),
+                    (1, dict(profile=events[1]["profile"].upper())),
+                    (1, dict(profile=events[1]["profile"] + " ")),
+                    (1, dict(frame=1)),
+                ):
+                    with self.subTest(pkg=pkg, mutation=fields):
+                        changed = copy.deepcopy(events)
+                        changed[index].update(fields)
+                        with self.assertRaises(vm.MobileWebError):
+                            vm._verify_events(changed, build, obs, require_rotation=True)
+                snapshot = copy.deepcopy(events)
+                self.assertEqual(vm._verify_events(events, build, obs, require_rotation=True)["rotationSource"],
+                                 "viewport")
+                self.assertEqual(events, snapshot)
+
+    def test_fixed_aspect_canvas_rotation_uses_pinned_telemetry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mpath, mpin, builds = _make_synthetic_matrix(root)
+            info = vm.load_frozen_web_matrix(mpath, mpin)
+            specs = []
+            for pkg, build in builds.items():
+                session = _make_valid_session(mpin, pkg, build, "android-chrome")
+                session["events"], session["observation"]["rotation"] = _fixed_canvas_events(session["events"])
+                path = root / (pkg.replace("/", "-") + ".json")
+                pin = _write_json(path, session)
+                verdict = vm.verify_session(info, path, pin, require_android_rotation=True)
+                self.assertEqual(verdict["events"]["rotationSource"], "viewport")
+                self.assertEqual(verdict["events"]["rotatedDimensions"], [1344, 756])
+                specs.append((path, pin))
+            gate = vm.verify_gate(mpath, mpin, specs, require_android_rotation=True)
+            self.assertEqual(gate["verifiedCount"], 4)
+            self.assertEqual(gate["verdict"], "BLOCKED")
+            self.assertEqual(set(gate["missing"]), {"ios-safari"})
+
+            for target in vm.REQUIRED_TARGETS:
+                rec = _make_valid_session(mpin, pkg, build, target)
+                path = root / f"legacy-{target}.json"
+                pin = _write_json(path, rec)
+                self.assertEqual(vm.verify_session(info, path, pin)["events"]["rotationSource"], "legacy-canvas")
+                if target == "android-chrome":
+                    with self.assertRaises(vm.MobileWebError):
+                        vm.verify_gate(mpath, mpin, [(path, pin)], require_android_rotation=True)
+                else:
+                    self.assertEqual(vm.verify_session(info, path, pin, require_android_rotation=True)["status"], "PASSED")
+
+    def test_rotation_rejects_bad_measurements_and_stale_present(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, mpin, builds = _make_synthetic_matrix(Path(tmp))
+            pkg = "web/shipping/native"
+            build = builds[pkg]
+            legacy = _make_valid_session(mpin, pkg, build, "android-chrome")
+            events, pair = _fixed_canvas_events(legacy["events"])
+            obs = dict(legacy["observation"], rotation=pair)
+            for label, fields in (
+                ("same direction", dict(type="portrait-primary")),
+                ("static angle", dict(angle=0)),
+                ("half turn", dict(angle=180)),
+                ("wrong inner orientation", dict(innerWidth=316, innerHeight=800)),
+                ("unchanged physical display", dict(screenWidth=360, screenHeight=800)),
+                ("bad CSS aspect", dict(cssHeight=251, height=753)),
+                ("CSS stretches beyond layout", dict(cssWidth=640, cssHeight=360, width=1920, height=1080)),
+                ("bad DPR", dict(dpr=2.5)),
+                ("stale buffer", dict(width=1080, height=608)),
+                ("bad marker", dict(__novaRotation=1)),
+                ("bad time", dict(nowMs=float("inf"))),
+                ("bool width", dict(innerWidth=True)),
+                ("non-integer angle", dict(angle=90.0)),
+                ("pre-present measurement", dict(nowMs=159)),
+                ("late replay", dict(nowMs=500)),
+            ):
+                with self.subTest(label=label):
+                    bad = copy.deepcopy(obs)
+                    bad["rotation"][1].update(fields)
+                    with self.assertRaises(vm.MobileWebError):
+                        vm._verify_events(events, build, bad)
+            # No fallback to the old canvas-only path for a malformed capture.
+            legacy["events"][1]["profile"] = events[1]["profile"]
+            legacy["events"][0].update(runtime=1, generation=1)
+            for samples in (None, [], pair[:1], pair * 2, pair[::-1], [pair[0], pair[0]], pair):
+                with self.assertRaises(vm.MobileWebError):
+                    vm._verify_events(legacy["events"], build, dict(obs, rotation=samples))
+            with self.assertRaises(vm.MobileWebError):
+                vm._verify_events(events, build, legacy["observation"])
+
+            index = next(i for i, event in enumerate(events) if event["event"] == "resize")
+            for label, offset, fields in (
+                ("missing resize", 0, dict(event="sample")),
+                ("bad resize extent", 0, dict(width=1080)),
+                ("pre-rotation event", 0, dict(nowMs=125)),
+                ("missing state", 1, dict(event="sample")),
+                ("stale capture", 1, dict(captured=1)),
+                ("bool as zero", 1, dict(pressed=False)),
+                ("stale state", 1, dict(targetGeneration=1)),
+                ("hidden state", 1, dict(active=False)),
+                ("missing presented frame", 2, dict(event="sample")),
+                ("wrong frame size", 2, dict(height=608)),
+                ("wrong target", 2, dict(targetGeneration=3)),
+                ("device mismatch", 2, dict(device=2)),
+            ):
+                with self.subTest(label=label):
+                    bad = copy.deepcopy(events)
+                    bad[index + offset].update(fields)
+                    with self.assertRaises(vm.MobileWebError):
+                        vm._verify_events(bad, build, obs)
+            self.assertEqual(vm._verify_events(events, build, obs)["rotationSource"], "viewport")
+
     def test_full_gate_passes_only_with_both_targets_and_all_four_packages(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -209,6 +433,50 @@ class MobileWebVerificationTests(unittest.TestCase):
             self.assertEqual(full["verdict"], "PASSED")
             self.assertEqual(full["verifiedCount"], 8)
             self.assertEqual(full["missing"], {})
+
+    def test_physical_safari_session_rechecks_identity_and_runtime_downloads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path, pin, builds = _make_synthetic_matrix(root)
+            matrix = vm.load_frozen_web_matrix(path, pin)
+            case = root / "session.json"
+
+            def verify(record):
+                return vm.verify_session(matrix, case, _write_json(case, record))
+
+            for key in vm.REQUIRED_PACKAGES:
+                original = _make_valid_session(pin, key, builds[key], "ios-safari")
+                self.assertEqual(verify(original)["status"], "PASSED")
+                for name, edit in (
+                    ("synthetic", lambda r: r.update(syntheticControlOnly=True)),
+                    ("wrong marker type", lambda r: r.update(syntheticControlOnly=0)),
+                    ("no device", lambda r: r["environment"].pop("deviceId")),
+                    ("simulator", lambda r: r["environment"].update(deviceId="simulator001")),
+                    ("wrong browser", lambda r: r["environment"].update(browserVersion="Chrome 18.2")),
+                    ("wrong OS", lambda r: r["environment"].update(osVersion="Android 14")),
+                    ("wrong platform", lambda r: r["environment"].update(platform="Android")),
+                    ("wrong WebKit", lambda r: r["environment"].update(userAgent="iPhone Safari/601.1")),
+                    ("wrong model", lambda r: r["environment"].update(deviceModel="iPad Pro")),
+                    ("wrong user agent", lambda r: r["environment"].update(
+                        userAgent=r["environment"]["userAgent"].replace("iPhone", "iPad"))),
+                    ("no first frame", lambda r: next(e for e in r["events"] if e["event"] == "present").update(frame=0)),
+                    ("cache only", lambda r: r["httpResponses"][0].update(status=304, bytes=0, sha256=None)),
+                    ("empty body", lambda r: r["httpResponses"][0].update(bytes=0)),
+                    ("size conflict", lambda r: r["httpResponses"].append(dict(r["httpResponses"][0], bytes=2))),
+                ):
+                    with self.subTest(package=key, mutation=name):
+                        changed = copy.deepcopy(original)
+                        edit(changed)
+                        with self.assertRaises(vm.MobileWebError):
+                            verify(changed)
+                for rel in builds[key]["files"]:
+                    if rel.endswith((".wasm", ".js")):
+                        with self.subTest(package=key, missing=rel):
+                            changed = copy.deepcopy(original)
+                            changed["httpResponses"] = [r for r in changed["httpResponses"] if r["path"] != rel]
+                            with self.assertRaises(vm.MobileWebError):
+                                verify(changed)
+                self.assertEqual(verify(original)["status"], "PASSED")
 
     def test_negative_mutations_and_restore(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -22,6 +22,16 @@ import inventory_legacy_callers as inventory_mod
 
 REAL_REPO_ROOT = planner.default_repo_root()
 
+# Retain the original six open device gates in the fixture as the live table advances.
+INITIAL_HARDWARE = {
+    "LBPORT-02": "Blocked",
+    "LBPORT-03": "Planned",
+    "LBPORT-04": "Blocked",
+    "LBSHIP-02": "Planned",
+    "LBSHIP-04": "Planned",
+    "LBSHIP-05": "Planned",
+}
+
 
 def _seal_inventory(payload: dict) -> dict:
     copy = {k: v for k, v in payload.items() if k != "checklist_sha256"}
@@ -38,6 +48,7 @@ class LegacyRetirementPlanUnitTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
         self._seed_spec_files_from_real_repo()
+        self._set_statuses("work", INITIAL_HARDWARE)
         self._seed_minimal_repo_tree()
 
     def _seed_spec_files_from_real_repo(self) -> None:
@@ -120,6 +131,19 @@ class LegacyRetirementPlanUnitTests(unittest.TestCase):
         self.assertIn(old, text)
         self._write(rel, text.replace(old, new, 1))
 
+    def _set_statuses(self, table: str, updates: dict[str, str]) -> None:
+        rel = f"specs/010-library/{table}.md"
+        rows = self._read(rel).splitlines()
+        remaining = dict(updates)
+        for index, line in enumerate(rows):
+            parts = line.split("|")
+            if line.startswith("|") and parts[1].strip() in remaining:
+                # Both tables end in status, owner and evidence.
+                parts[-4] = f" {remaining.pop(parts[1].strip())} "
+                rows[index] = "|".join(parts)
+        self.assertFalse(remaining, f"Missing rows in {rel}")
+        self._write(rel, "\n".join(rows) + "\n")
+
     def _finding_rules(self, report: dict) -> set[str]:
         return {f["rule"] for f in report["integrityFindings"]}
 
@@ -143,6 +167,27 @@ class LegacyRetirementPlanUnitTests(unittest.TestCase):
         for entry in report["legacyEntryPoints"]:
             self.assertFalse(entry["canRetireNow"])
 
+    def test_mobile_probe_progress_preserves_independent_hardware_gates(self) -> None:
+        self._set_statuses("work", {
+            "LBPORT-02": "Done", "LBPORT-04": "Done",
+            "LBSHIP-04": "Blocked", "LBSHIP-05": "Active",
+        })
+        report = planner.analyze_retirement_readiness(self.root)
+        self.assertTrue(report["auditPassed"], report["integrityFindings"])
+        self.assertFalse(report["retirementReady"])
+        self.assertEqual(report["verdict"], "BLOCKED_PRE_RETIREMENT")
+        expected = [
+            "LBPORT-03:Planned (iOS-managed)",
+            "LBSHIP-02:Planned (iOS-devices)",
+            "LBSHIP-04:Blocked (Android-devices)",
+            "LBSHIP-05:Active (Web-devices)",
+        ]
+        self.assertEqual(report["blockers"]["hardwareGates"], expected)
+        self.assertEqual(report["summary"]["hardwareBlockerCount"], len(expected))
+        cases = {case["testId"]: case for case in report["affectedAcceptanceCases"]}
+        self.assertEqual(cases["TEST-010-07"]["hardwareBlockers"], expected[:1])
+        self.assertEqual(cases["TEST-010-13"]["hardwareBlockers"], expected[1:])
+
     def test_determinism_across_repeated_runs_and_precomputed_inventory_json(self) -> None:
         r1 = planner.analyze_retirement_readiness(self.root)
         r2 = planner.analyze_retirement_readiness(self.root)
@@ -165,22 +210,8 @@ class LegacyRetirementPlanUnitTests(unittest.TestCase):
         (self.root / "tests/runtime/legacy_check.cpp").unlink()
 
         # Close TASK-010-07, TASK-010-13, and hardware/LBAUDIT-01 items in fixture copy.
-        self._replace("specs/010-library/tasks.md", "| Active | lib26-lead |", "| Done | lib26-lead |")
-        self._replace("specs/010-library/tasks.md", "| Active | lib27-coord |", "| Done | lib27-coord |")
-        work_text = self._read("specs/010-library/work.md")
-        for item in ("LBPORT-02", "LBPORT-03", "LBPORT-04", "LBSHIP-02", "LBSHIP-04", "LBSHIP-05", "LBAUDIT-01"):
-            work_text = work_text.replace(f"| {item} |", f"| {item} |")
-        lines = []
-        for line in work_text.splitlines():
-            if any(line.startswith(f"| {item} |") for item in (
-                "LBPORT-02", "LBPORT-03", "LBPORT-04",
-                "LBSHIP-02", "LBSHIP-04", "LBSHIP-05", "LBAUDIT-01",
-            )):
-                parts = line.split("|")
-                parts[8] = " Done "
-                line = "|".join(parts)
-            lines.append(line)
-        self._write("specs/010-library/work.md", "\n".join(lines) + "\n")
+        self._set_statuses("tasks", {"TASK-010-07": "Done", "TASK-010-13": "Done"})
+        self._set_statuses("work", dict.fromkeys((*INITIAL_HARDWARE, "LBAUDIT-01"), "Done"))
 
         report = planner.analyze_retirement_readiness(self.root)
         self.assertTrue(report["auditPassed"], report["integrityFindings"])
@@ -242,7 +273,7 @@ class LegacyRetirementPlanUnitTests(unittest.TestCase):
         # Remove TASK-010-01 evidence file while TASK-010-01 is Done.
         (self.root / "specs/010-library/evidence/TASK-010-01.md").unlink()
         # Mark TASK-010-07 Done while LBPORT-02/03/04 are still open.
-        self._replace("specs/010-library/tasks.md", "| Active | lib26-lead |", "| Done | lib26-lead |")
+        self._set_statuses("tasks", {"TASK-010-07": "Done"})
 
         report = planner.analyze_retirement_readiness(self.root)
         self.assertFalse(report["auditPassed"])
@@ -338,7 +369,21 @@ class LiveRepoLegacyRetirementPlanTests(unittest.TestCase):
         self.assertEqual(report["summary"]["affectedAcceptanceBaselineDone"], 11)
         self.assertEqual(report["summary"]["affectedAcceptanceHardwareBlocked"], 2)
         self.assertEqual(report["summary"]["affectedAcceptancePostRetirementVerified"], 0)
-        self.assertEqual(len(report["blockers"]["hardwareGates"]), 6)
+        # Compare the actual rows independently of the planner's hardware gate parser.
+        work = (REAL_REPO_ROOT / "specs/010-library/work.md").read_text(encoding="utf-8")
+        hardware = {}
+        for line in work.splitlines():
+            cells = [cell.strip() for cell in line.strip("|").split("|")]
+            if len(cells) == 10 and cells[0] in INITIAL_HARDWARE:
+                self.assertNotIn(cells[0], hardware)
+                hardware[cells[0]] = (cells[7], cells[6])
+        self.assertEqual(hardware.keys(), INITIAL_HARDWARE.keys())
+        expected = sorted(
+            f"{item}:{status} ({env})" for item, (status, env) in hardware.items()
+            if status != "Done"
+        )
+        self.assertEqual(report["blockers"]["hardwareGates"], expected)
+        self.assertEqual(report["summary"]["hardwareBlockerCount"], len(expected))
         self.assertGreater(report["summary"]["externalCallerCount"], 100)
         self.assertGreater(report["summary"]["subpathRelocationCallerCount"], 0)
         self.assertEqual(len(report["legacyEntryPoints"]), 4)

@@ -8,6 +8,13 @@ strictly to one frozen LBSHIP-03 desktop matrix.json pin, integrating
 verify_mobile.py (session + gate verification) and check_screenshots.py
 (portrait/landscape 25-point red/green pixel verification).
 
+Every paired screenshot set must match the same cell's independently pinned
+session events, including the displayed frames and capture windows.
+Explicit synthetic screenshot controls are for offline checks only.
+For a Chrome capture, pass --session, --screenshots and --capture for the
+same run, each pinned independently. The capture binds the full CDP exchange
+and driver actions to both the session and its screenshot manifest.
+
 Honestly emits verdict="BLOCKED" (exit 2) whenever physical mobile runs or
 pinned screenshot sets are absent or incomplete, verdict="PASSED" (exit 0)
 only when all 8 cells pass both session and screenshot verification, and
@@ -18,10 +25,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 from typing import Any
 
 _HERE = Path(__file__).resolve().parent
@@ -225,21 +234,215 @@ def _cell_key(target: str, package_key: str) -> str:
     return f"{target}:{package_key}"
 
 
+def _verify_actions(actions: list[dict], commands: list[dict], replies: list[dict],
+                    events: list[dict], shots: list[dict]) -> None:
+    """Bind the Chrome driver's interactions to the already paired CDP stream."""
+    import cdp_capture as cdp
+
+    # Driver v1 has seven screenshots, four taps (including cancel and quit)
+    # and a single navigation. Other screenshot formats use the legacy path.
+    expected = (
+        "navigation first composited touchStart touchEnd touch composited "
+        "touchStart touchCancel cancel composited rotate rotatedSurface rotated composited "
+        "background foreground resumed composited loseContext lossConfirmed restoreContext "
+        "restored composited touchStart touchEnd recoveredTouch composited touchStart touchEnd stopped"
+    ).split()
+    _require([a.get("action") for a in actions] == expected, "Chrome driver action order mismatch")
+    for key in ("eventCount", "monotonicNs"):
+        numbers = [a.get(key) for a in actions]
+        _require(all(type(n) is int and n >= 0 for n in numbers) and numbers == sorted(numbers),
+                 f"invalid Chrome driver {key} sequence")
+    _require(actions[-1]["eventCount"] == len(events) and actions[-1]["frame"] == events[-1]["frame"],
+             "driver did not finish at session stop")
+    _require(cdp._same_json([a["shot"] for a in actions if a["action"] == "composited"], shots),
+             "composited actions differ from the screenshot manifest")
+
+    # The same page may have reloaded at the same URL between observations.
+    nav = [c for c in commands if c["method"] == "Page.navigate"]
+    _require(len(nav) == 1, "one game navigation required")
+    owner = "window.top === window && location.href === " + json.dumps(nav[0]["params"]["url"])
+    epoch = actions[0].get("timeOrigin")
+    _require(type(epoch) in (float, int) and math.isfinite(epoch) and epoch > 0, "invalid time origin")
+    query = "(" + owner + ") ? (({epoch:performance.timeOrigin})) : ({wrongPage:true})"
+    origins = [i for i, c in enumerate(commands) if c["method"] == "Runtime.evaluate"
+               and c["params"].get("expression") == query]
+    _require(len(origins) == 1 and origins[0] >= nav[0]["id"]
+             and cdp._same_json(replies[origins[0]]["result"]["result"]["value"], {"epoch": epoch}),
+             "time origin does not match the navigation response")
+    prefix = "(" + owner + " && performance.timeOrigin === " + json.dumps(epoch) + ") ? ("
+
+    def guarded(i: int) -> str:
+        _require(origins[0] < i < len(commands) and commands[i]["method"] == "Runtime.evaluate",
+                 "missing Chrome page check")
+        expr = commands[i]["params"]["expression"]
+        _require(_is_str(expr) and expr.startswith(prefix) and expr.endswith(") : ({wrongPage:true})"),
+                 "Chrome page URL or time origin changed")
+        return expr
+
+    # Use command order as well as touch IDs. The fourth touch is the quit
+    # button and must not be counted as another game input.
+    indices = [i for i, c in enumerate(commands)
+               if c["method"] == "Page.captureScreenshot" or c["method"].startswith("Input.")]
+    steps = [(a, b["eventCount"]) for a, b in zip(actions, actions[1:])
+             if a["action"] in ("composited", "touchStart", "touchEnd", "touchCancel")]
+    _require(len(indices) == len(steps) == 15, "missing or additional Chrome interactions")
+    pointer_id = None
+    touch_id = 0
+    for i, (a, end) in zip(indices, steps, strict=True):
+        cmd, kind = commands[i], a["action"]
+        check = guarded(i - 1)
+        if kind == "composited":
+            _require(cmd["method"] == "Page.captureScreenshot" and guarded(i + 1) == check,
+                     "screenshot and touch order mismatch")
+            continue
+        value = replies[i - 1]["result"]["result"]["value"]
+        points = []
+        if kind == "touchStart":
+            touch_id += 1
+            point = a["point"]
+            element = "canvas" if touch_id <= 3 else "quit"
+            _require(isinstance(point, dict) and set(point) == {"x", "y"}
+                     and all(type(v) is int and v >= 0 for v in point.values())
+                     and f"document.getElementById('{element}')" in check
+                     and cdp._same_json(value, dict(point, hit=True)), "wrong touch hit test")
+            points.append(dict(point, id=touch_id))
+        else:
+            _require(a["point"] is None and value.get("visible") is True, "missing touch focus check")
+        _require(type(a["touchId"]) is int and a["touchId"] == touch_id
+                 and cmd["method"] == "Input.dispatchTouchEvent"
+                 and cdp._same_json(cmd["params"], {"type": kind, "touchPoints": points})
+                 and replies[i]["result"] == {}, "dispatch does not match driver touch")
+        edges = [e for e in events[a["eventCount"]:end]
+                 if e["event"] in ("pointerdown", "pointerup", "pointercancel", "quit")]
+        if touch_id == 4:
+            _require(not edges if kind == "touchStart" else
+                     len(edges) == 1 and edges[0]["event"] == "quit" and edges[0]["reason"] == "button",
+                     "quit touch mismatch")
+        else:
+            event = {"touchStart": "pointerdown", "touchEnd": "pointerup", "touchCancel": "pointercancel"}[kind]
+            _require(len(edges) == 1 and edges[0]["event"] == event, "driver touch has no matching game input")
+            _require(type(edges[0].get("pointerId")) is int, "invalid pointer identity")
+            if kind == "touchStart":
+                pointer_id = edges[0]["pointerId"]
+                _require(cdp._same_json(point, {"x": edges[0]["clientX"], "y": edges[0]["clientY"]}),
+                         "game touch coordinates differ from CDP")
+            else:
+                _require(edges[0]["pointerId"] == pointer_id, "game released a different pointer")
+
+
+def _validate_driver(base: Path, files: dict, verdict: dict, session: dict) -> None:
+    import cdp_capture as cdp
+
+    def records(name: str) -> list[dict]:
+        return cdp.load_pinned_cdp_messages(base / name, files[name])
+
+    manifest = "drive/screenshots.json"
+    shots = _load_pinned_strict_json(base / manifest, files[manifest], "screenshot manifest")["shots"]
+    driver = _load_pinned_strict_json(base / "driver.json", files["driver.json"], "Chrome driver")
+    count = driver.get("events")
+    _require(type(count) is int and count == len(session["events"]), "Chrome driver event count mismatch")
+    for name, key in (("commands.ndjson", "commandsPin"), ("cdp.ndjson", "cdpPin")):
+        _require(verdict["capture"][key] == files[name], f"replay did not use captured {name}")
+    _verify_actions(records("drive/actions.jsonl"), records("commands.ndjson"),
+                    [x for x in records("cdp.ndjson") if "id" in x], session["events"], shots)
+
+
+def _replay_capture(
+    matrix_path: Path,
+    info: dict,
+    capture_path: Path,
+    capture_pin: str,
+    sessions: dict,
+    manifests: dict[str, Path],
+) -> dict:
+    """Reassemble one physical Chrome session. Never trust a previous review directory."""
+    import run_chrome_session as chrome
+
+    meta = _load_pinned_strict_json(capture_path, capture_pin, "Chrome capture")
+    package = meta.get("packageKey")
+    _require(meta.get("schema") == "nova.platform.mobile_web.chrome_capture.v1", "wrong Chrome capture schema")
+    _require(_is_str(package) and package in info["builds"], "unknown Chrome capture package")
+    cell = ("android-chrome", package)
+    _require(cell in sessions, f"capture requires its matching --session for {package}")
+    session = sessions[cell]
+    _require(all(meta.get(k) == session[k] for k in ("matrixPin", "buildId", "receiptPin")),
+             "capture and session refer to different builds")
+    files = meta.get("files")
+    _require(isinstance(files, dict), "missing Chrome capture files")
+    manifest = "drive/screenshots.json"
+    mpin = files.get(manifest)
+    _require(_is_digest(mpin) and mpin in manifests, f"capture requires matching --screenshots for {package}")
+    base = capture_path.parent
+    for name, digest in files.items():
+        _require(_is_digest(digest), f"invalid capture file pin: {name}")
+        _resolve_safe_relative_file(base, name, "Chrome capture file")
+    _check_plain_input(manifests[mpin], "screenshot manifest")
+    _require((base / manifest).resolve() == manifests[mpin].resolve(),
+             "capture must use its own screenshot manifest and images")
+    # Keep the independent session pin. A valid session from a second run of
+    # precisely this build must not be paired with the first run's images.
+    with tempfile.TemporaryDirectory(prefix="nova-web-matrix-") as scratch:
+        review = Path(scratch) / "review"
+        result = chrome.review(matrix_path, info["matrixPin"], capture_path, capture_pin, review)
+        _require(result["sessionPin"] == session["sessionPin"], "capture did not reproduce the supplied session")
+        _require(result["scope"] == "android-chrome" and result["result"] == "PASSED"
+                 and result["capturePin"] == capture_pin and result["packageKey"] == package,
+                 "capture replay returned the wrong identity or result")
+        verdict = _loads_strict_json((review / "screens.json").read_bytes(), "replayed screenshot verdict")
+        _require(verdict.get("sessionPin") == session["sessionPin"] and verdict["manifestPin"] == mpin,
+                 "screenshot replay did not bind the supplied session and manifest")
+        _validate_driver(base, files, verdict, _load_pinned_strict_json(
+            review / "session.json", session["sessionPin"], "replayed session",
+        ))
+    verdict["capturePin"] = capture_pin
+    return verdict
+
+
+
+def _reject_synthetic_screenshot(item: dict, label: str) -> None:
+    marker = item.get("syntheticControlOnly", False)
+    _require(type(marker) is bool, f"{label}.syntheticControlOnly must be a boolean")
+    _require(not marker, f"{label}.syntheticControlOnly=true cannot be used for mobile acceptance")
+
+
 def _verify_bound_screenshot_manifest(
     matrix_info: dict[str, Any],
     manifest_path: Path,
     manifest_pin: str,
+    session_inputs: dict[tuple[str, str], tuple[Path, str]],
+    replay: dict | None = None,
 ) -> tuple[str, str, dict[str, Any]]:
-    _check_plain_input(manifest_path, "screenshot manifest")
-    _require(_is_digest(manifest_pin), f"invalid screenshot manifest pin: {manifest_pin!r}")
+    # Select the verified session by identity, never by input order. A
+    # standalone manifest still contributes to the missing-evidence report.
+    manifest = _load_pinned_strict_json(manifest_path, manifest_pin, "screenshot manifest")
+    _reject_synthetic_screenshot(manifest, "screenshot manifest")
+    shots = manifest.get("shots")
+    if isinstance(shots, list):
+        for index, shot in enumerate(shots):
+            if isinstance(shot, dict):
+                _reject_synthetic_screenshot(shot, f"shots[{index}]")
+    target, pkg_key = manifest.get("browserTarget"), manifest.get("packageKey")
+    _require(_is_str(target) and _is_str(pkg_key), "missing screenshot target or package")
+    session_path, session_pin = session_inputs.get((target, pkg_key), (None, None))
+    if "sessionPin" in manifest:
+        _require(_is_digest(manifest["sessionPin"]) and
+                 (session_pin is None or manifest["sessionPin"] == session_pin),
+                 f"screenshot sessionPin mismatch for {target} / {pkg_key}")
 
-    try:
-        verdict = cs.verify_screenshot_manifest(manifest_path, manifest_pin)
-    except cs.ScreenshotError as exc:
-        raise MobileMatrixError(f"screenshot manifest verification failed ({manifest_path}): {exc}") from exc
+    if replay is not None:
+        verdict = replay
+    else:
+        try:
+            verdict = cs.verify_screenshot_manifest(
+                manifest_path, manifest_pin, session_path=session_path, session_pin=session_pin,
+            )
+        except cs.ScreenshotError as exc:
+            raise MobileMatrixError(f"screenshot manifest verification failed ({manifest_path}): {exc}") from exc
 
-    target = verdict.get("browserTarget")
-    pkg_key = verdict.get("packageKey")
+    _require(verdict.get("browserTarget") == target and verdict.get("packageKey") == pkg_key,
+             "screenshot verdict disagrees with the pinned manifest")
+    _require(verdict.get("sessionPin") == session_pin,
+             f"screenshot verdict not bound to the supplied session for {target} / {pkg_key}")
     _require(
         target in REQUIRED_TARGETS,
         f"screenshot manifest ({manifest_path}) must bind a valid browserTarget in {REQUIRED_TARGETS}, got {target!r}",
@@ -279,6 +482,8 @@ def evaluate_mobile_matrix(
     matrix_pin: str,
     session_specs: list[tuple[Path, str]] | None = None,
     screenshot_specs: list[tuple[Path, str]] | None = None,
+    *,
+    capture_specs: list[tuple[Path, str]] | None = None,
 ) -> dict[str, Any]:
     """Evaluate the 8-cell LBSHIP-05 mobile browser matrix against a frozen LBSHIP-03 matrix.json."""
     _require(_is_digest(matrix_pin), f"invalid matrix pin: {matrix_pin!r}")
@@ -298,9 +503,26 @@ def evaluate_mobile_matrix(
         raise MobileMatrixError(str(exc)) from exc
 
     sessions_by_cell: dict[tuple[str, str], dict[str, Any]] = {}
+    session_paths = {pin: path for path, pin in session_specs}
+    session_inputs: dict[tuple[str, str], tuple[Path, str]] = {}
     for verdict in gate_result["sessions"]:
         cell = (verdict["browserTarget"], verdict["packageKey"])
         sessions_by_cell[cell] = verdict
+        pin = verdict["sessionPin"]
+        session_inputs[cell] = (session_paths[pin], pin)
+
+    replays = {}
+    manifests = {}
+    for path, pin in screenshot_specs:
+        _require(_is_digest(pin), f"invalid screenshot manifest pin: {pin!r}")
+        manifests[pin] = path
+    for path, pin in capture_specs or ():
+        try:
+            replay = _replay_capture(matrix_path, matrix_info, path, pin, sessions_by_cell, manifests)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError, OverflowError) as exc:
+            raise MobileMatrixError(f"Chrome capture verification failed ({path}): {exc}") from exc
+        _require(replay["manifestPin"] not in replays, "duplicate capture for the same manifest")
+        replays[replay["manifestPin"]] = replay
 
     screenshots_by_cell: dict[tuple[str, str], dict[str, Any]] = {}
     seen_manifest_pins: set[str] = set()
@@ -308,7 +530,9 @@ def evaluate_mobile_matrix(
     for mpath, mpin in screenshot_specs:
         _require(mpin not in seen_manifest_pins, f"duplicate screenshot manifest pin supplied: {mpin}")
         seen_manifest_pins.add(mpin)
-        target, pkg_key, shot_verdict = _verify_bound_screenshot_manifest(matrix_info, mpath, mpin)
+        target, pkg_key, shot_verdict = _verify_bound_screenshot_manifest(
+            matrix_info, mpath, mpin, session_inputs, replays.get(mpin),
+        )
         cell = (target, pkg_key)
         _require(
             cell not in screenshots_by_cell,
@@ -381,6 +605,11 @@ def evaluate_mobile_matrix(
                 "colors": shot["colors"],
                 "shotPins": {item["name"]: item["sha256"] for item in shot["shots"]},
             }
+
+            if "capturePin" in shot:
+                screenshot_summary["capturePin"] = shot["capturePin"]
+                screenshot_summary["commandsPin"] = shot["capture"]["commandsPin"]
+                screenshot_summary["cdpPin"] = shot["capture"]["cdpPin"]
 
         cells[cell_id] = {
             "browserTarget": target,
@@ -471,6 +700,10 @@ def main(argv: list[str] | None = None) -> int:
         metavar="PATH=SHA256",
         help="Pinned mobile screenshot manifest JSON (nova.platform.mobile_web.screenshots.v1)",
     )
+    parser.add_argument(
+        "--capture", action="append", default=[], metavar="PATH=SHA256",
+        help="Replay a Chrome capture.json with its matching --session and --screenshots",
+    )
     parser.add_argument("--inputs", type=Path, help="Optional pinned matrix_inputs.v1 JSON bundle")
     parser.add_argument("--inputs-pin", help="Expected SHA-256 of --inputs JSON bundle")
     parser.add_argument("--out", type=Path, help="Optional exclusive output path for canonical JSON report")
@@ -479,6 +712,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         session_specs = [parse_pinned_spec(item, "--session") for item in args.session]
         screenshot_specs = [parse_pinned_spec(item, "--screenshots") for item in args.screenshots]
+        capture_specs = [parse_pinned_spec(item, "--capture") for item in args.capture]
         if args.inputs is not None:
             _require(args.inputs_pin is not None, "--inputs requires --inputs-pin")
             bundle_sessions, bundle_shots = load_pinned_matrix_inputs(
@@ -496,6 +730,7 @@ def main(argv: list[str] | None = None) -> int:
             args.matrix_pin,
             session_specs=session_specs,
             screenshot_specs=screenshot_specs,
+            capture_specs=capture_specs,
         )
         if args.out is not None:
             write_report_exclusive(args.out, report)

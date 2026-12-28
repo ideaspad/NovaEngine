@@ -85,6 +85,31 @@ void LogVulkanNegotiation(const rhi::VulkanDiagnostics& diagnostics, bool ready)
                         selected ? selected->driverVersion : 0u);
 }
 
+void LogVulkanCapabilities(const rhi::VulkanDiagnostics& diagnostics, const rhi::vulkan::Adapter& selected,
+                           const rhi::SwapchainDesc& chain) noexcept {
+    const auto& startup = diagnostics.startup;
+    constexpr auto deviceExtensions = rhi::vulkan::Swapchain | rhi::vulkan::SwapchainMaintenance;
+    // MakeChain accepts the exact format and extent, requires nonlinear sRGB and
+    // uses FIFO for vsync. The image count and current transform come from WSI.
+    const char* format = chain.format == rhi::Format::RGBA8Unorm ? "RGBA8Unorm" : "unknown";
+    const char* colorSpace = (selected.available & rhi::vulkan::SurfaceColor) ? "SRGB_NONLINEAR" : "unknown";
+    __android_log_print(
+        ANDROID_LOG_INFO, "NovaGraphics",
+        "NOVA_VK_CAPS {\"schema\":1,\"policy\":\"%s\",\"vendor\":\"0x%x\",\"device\":\"0x%x\",\"driver\":\"0x%x\","
+        "\"queueFamily\":%u,\"queueQuery\":%u,\"surfaceQuery\":%u,\"width\":%u,\"height\":%u,"
+        "\"imageCount\":%u,\"surfaceTransform\":%u,\"format\":\"%s\",\"colorSpace\":\"%s\",\"presentMode\":\"%s\","
+        "\"instanceAvailable\":\"0x%x\",\"deviceAvailable\":\"0x%x\",\"instanceExtensions\":\"0x%x\","
+        "\"deviceExtensions\":\"0x%x\",\"enabledFeatures\":\"0x%x\",\"unqueriedFeatures\":\"0x%x\","
+        "\"failedFeatures\":\"0x%x\",\"restrictions\":\"0x%x\"}",
+        rhi::vulkan::PathName(startup.finalPolicy), selected.vendorId, selected.deviceId, selected.driverVersion,
+        selected.family, static_cast<unsigned>(selected.queueQuery), static_cast<unsigned>(selected.surfaceQuery),
+        chain.width, chain.height, diagnostics.imageCount, diagnostics.surfaceTransform, format, colorSpace,
+        chain.vsync ? "FIFO" : "unknown", startup.availableInstance, selected.available,
+        startup.enabledInstanceExtensions, startup.enabledDeviceFeatures & deviceExtensions,
+        startup.enabledDeviceFeatures, selected.UnqueriedFeaturesMask(), selected.FailedQueryFeaturesMask(),
+        selected.restrictionReasons);
+}
+
 bool PollShutdown(Backend& backend) noexcept {
     auto* host = static_cast<VulkanHost*>(backend.host);
     if (!host || !host->device) {
@@ -154,6 +179,9 @@ Status OpenBackend(Backend& backend, AllocatorContext allocator, const Surface& 
     const auto* selected = (startup.selected < startup.examined && startup.selected < startup.kMaxAdapters)
                                ? &startup.adapters[startup.selected]
                                : nullptr;
+    if (selected) {
+        LogVulkanCapabilities(host->log, *selected, chainDesc);
+    }
     backend.chain = chain.Value();
     backend.gpu = host->device.Get();
     backend.pollShutdown = PollShutdown;

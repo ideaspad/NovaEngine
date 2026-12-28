@@ -4,7 +4,6 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-import math
 import os
 from pathlib import Path
 import stat
@@ -21,6 +20,7 @@ if str(_HERE) not in sys.path:
 import check_mobile_matrix as cmm
 import check_screenshots as cs
 import verify_mobile as vm
+from test_screenshots import _make_canvas_rgba
 
 _REAL_MATRIX = cmm.DEFAULT_FROZEN_B3_MATRIX
 _REAL_MATRIX_PIN = cmm.DEFAULT_FROZEN_B3_PIN
@@ -37,23 +37,19 @@ def _write_json(path: Path, obj: dict) -> str:
     return _sha(raw)
 
 
-def _make_canvas_png(width: int, height: int, *, color: str, alpha: int = 255) -> bytes:
-    buf = bytearray(width * height * 4)
-    buf[3::4] = b"\xff" * (width * height)
-    sr, sg, sb, sa = cs.expected_swatch_rgba(color, alpha)
-    side = min(width, height) / 2.0
-    x0 = math.floor(width / 2.0 - side / 2.0)
-    x1 = math.ceil(width / 2.0 + side / 2.0)
-    y0 = math.floor(height / 2.0 - side / 2.0)
-    y1 = math.ceil(height / 2.0 + side / 2.0)
-    for y in range(max(0, y0), min(height, y1)):
-        for x in range(max(0, x0), min(width, x1)):
-            off = 4 * (y * width + x)
-            buf[off] = sr
-            buf[off + 1] = sg
-            buf[off + 2] = sb
-            buf[off + 3] = sa
-    return cs.encode_png_rgba(width, height, bytes(buf))
+def _measured_rotation(target: str) -> list[dict]:
+    # Small viewports keep PNG tests cheap. The 16:9 canvas stays horizontal
+    # in portrait, and the two targets produce distinct image bytes.
+    w, h = (160, 320) if target == "android-chrome" else (176, 352)
+    cw, ch = w - 16, (w - 16) * 9 // 16
+    return [
+        dict(nowMs=44.0, innerWidth=w, innerHeight=h, screenWidth=w, screenHeight=h,
+             type="portrait-primary", angle=0, dpr=1, x=0, y=24, cssWidth=w, cssHeight=w * 9 // 16,
+             width=w, height=w * 9 // 16),
+        dict(nowMs=164.0, innerWidth=h, innerHeight=ch + 64, screenWidth=h, screenHeight=w,
+             type="landscape-primary", angle=90, dpr=1, x=(h - cw) // 2, y=4,
+             cssWidth=cw, cssHeight=ch, width=cw, height=ch),
+    ]
 
 
 def _make_synthetic_matrix(root: Path) -> tuple[Path, str, dict]:
@@ -159,33 +155,35 @@ def _make_valid_session(matrix_pin: str, pkg_key: str, build: dict, target: str)
         for rel, digest in sorted(build["files"].items())
     ]
 
+    rotation = _measured_rotation(target)
+    initial, rotated = [{"width": sample["width"], "height": sample["height"]} for sample in rotation]
     events = [
-        {"event": "application", "nowMs": 10.0, "frame": 0, "appBuildId": build["buildId"], "abi": abi, "status": 0},
-        {"event": "startup", "nowMs": 20.0, "frame": 0, "language": lang, "profile": profile, "width": 360, "height": 640, "dpr": 3.0},
-        {"event": "state", "nowMs": 25.0, "frame": 0, "active": True, "suspended": False, "captured": 0, "pressed": 0, "device": 1, "targetGeneration": 1, "width": 360, "height": 640},
-        {"event": "present", "nowMs": 40.0, "frame": 1, "build": c_build, "revision": p_rev, "r": 255, "g": 0, "b": 0, "a": 255, "managed": managed, "device": 1, "targetGeneration": 1, "width": 360, "height": 640},
+        {"event": "application", "nowMs": 10.0, "frame": 0, "appBuildId": build["buildId"], "abi": abi, "status": 0, "runtime": 1, "generation": 1},
+        {"event": "startup", "nowMs": 20.0, "frame": 0, "language": lang, "profile": "dev" if profile == "development" else "ship", **initial, "dpr": 1},
+        {"event": "state", "nowMs": 25.0, "frame": 0, "active": True, "suspended": False, "captured": 0, "pressed": 0, "device": 1, "targetGeneration": 1, **initial},
+        {"event": "present", "nowMs": 40.0, "frame": 1, "build": c_build, "revision": p_rev, "r": 255, "g": 0, "b": 0, "a": 255, "managed": managed, "device": 1, "targetGeneration": 1, **initial},
         {"event": "pointerdown", "nowMs": 60.0, "frame": 2, "pointerType": "touch", "pointerId": 1},
         {"event": "pointerup", "nowMs": 80.0, "frame": 3, "pointerType": "touch", "pointerId": 1},
-        {"event": "present", "nowMs": 95.0, "frame": 4, "build": c_build, "revision": q_rev, "r": 0, "g": 255, "b": 0, "a": 255, "managed": managed, "device": 1, "targetGeneration": 1, "width": 360, "height": 640},
+        {"event": "present", "nowMs": 95.0, "frame": 4, "build": c_build, "revision": q_rev, "r": 0, "g": 255, "b": 0, "a": 255, "managed": managed, "device": 1, "targetGeneration": 1, **initial},
         {"event": "pointerdown", "nowMs": 110.0, "frame": 5, "pointerType": "touch", "pointerId": 2},
         {"event": "pointercancel", "nowMs": 115.0, "frame": 5, "pointerId": 2},
-        {"event": "state", "nowMs": 118.0, "frame": 5, "active": True, "suspended": False, "captured": 0, "pressed": 0, "device": 1, "targetGeneration": 1, "width": 360, "height": 640},
-        {"event": "resize", "nowMs": 140.0, "frame": 6, "width": 640, "height": 360, "dpr": 3.0},
-        {"event": "state", "nowMs": 145.0, "frame": 6, "active": True, "suspended": False, "captured": 0, "pressed": 0, "device": 1, "targetGeneration": 2, "width": 640, "height": 360},
-        {"event": "present", "nowMs": 160.0, "frame": 7, "build": c_build, "revision": q_rev, "r": 0, "g": 255, "b": 0, "a": 255, "managed": managed, "device": 1, "targetGeneration": 2, "width": 640, "height": 360},
+        {"event": "state", "nowMs": 118.0, "frame": 5, "active": True, "suspended": False, "captured": 0, "pressed": 0, "device": 1, "targetGeneration": 1, **initial},
+        {"event": "resize", "nowMs": 140.0, "frame": 6, **rotated, "dpr": 1},
+        {"event": "state", "nowMs": 145.0, "frame": 6, "active": True, "suspended": False, "captured": 0, "pressed": 0, "device": 1, "targetGeneration": 2, **rotated},
+        {"event": "present", "nowMs": 160.0, "frame": 7, "build": c_build, "revision": q_rev, "r": 0, "g": 255, "b": 0, "a": 255, "managed": managed, "device": 1, "targetGeneration": 2, **rotated},
         {"event": "visibilitychange", "nowMs": 180.0, "frame": 8, "hidden": True},
-        {"event": "state", "nowMs": 182.0, "frame": 8, "active": False, "suspended": True, "captured": 0, "pressed": 0, "device": 1, "targetGeneration": 2, "width": 640, "height": 360},
+        {"event": "state", "nowMs": 182.0, "frame": 8, "active": False, "suspended": True, "captured": 0, "pressed": 0, "device": 1, "targetGeneration": 2, **rotated},
         {"event": "visibilitychange", "nowMs": 220.0, "frame": 8, "hidden": False},
-        {"event": "state", "nowMs": 222.0, "frame": 8, "active": True, "suspended": False, "captured": 0, "pressed": 0, "device": 1, "targetGeneration": 2, "width": 640, "height": 360},
-        {"event": "present", "nowMs": 240.0, "frame": 9, "build": c_build, "revision": q_rev, "r": 0, "g": 255, "b": 0, "a": 255, "managed": managed, "device": 1, "targetGeneration": 2, "width": 640, "height": 360},
+        {"event": "state", "nowMs": 222.0, "frame": 8, "active": True, "suspended": False, "captured": 0, "pressed": 0, "device": 1, "targetGeneration": 2, **rotated},
+        {"event": "present", "nowMs": 240.0, "frame": 9, "build": c_build, "revision": q_rev, "r": 0, "g": 255, "b": 0, "a": 255, "managed": managed, "device": 1, "targetGeneration": 2, "generation": 4, **rotated},
         {"event": "webglcontextlost", "nowMs": 260.0, "frame": 10},
-        {"event": "state", "nowMs": 262.0, "frame": 10, "active": False, "suspended": True, "captured": 0, "pressed": 0, "device": 1, "targetGeneration": 2, "width": 640, "height": 360},
+        {"event": "state", "nowMs": 262.0, "frame": 10, "active": False, "suspended": True, "captured": 0, "pressed": 0, "device": 1, "targetGeneration": 2, "flags": 15, "focused": False, "gpuState": 2, "generation": 5, **rotated},
         {"event": "webglcontextrestored", "nowMs": 300.0, "frame": 10},
-        {"event": "state", "nowMs": 305.0, "frame": 10, "active": True, "suspended": False, "captured": 0, "pressed": 0, "device": 2, "targetGeneration": 2, "width": 640, "height": 360},
-        {"event": "present", "nowMs": 320.0, "frame": 11, "build": c_build, "revision": q_rev, "r": 0, "g": 255, "b": 0, "a": 255, "managed": managed, "device": 2, "targetGeneration": 2, "width": 640, "height": 360},
+        {"event": "state", "nowMs": 305.0, "frame": 10, "active": True, "suspended": False, "captured": 0, "pressed": 0, "device": 2, "targetGeneration": 2, "flags": 11, "focused": True, "gpuState": 1, "generation": 5, **rotated},
+        {"event": "present", "nowMs": 320.0, "frame": 11, "build": c_build, "revision": q_rev, "r": 0, "g": 255, "b": 0, "a": 255, "managed": managed, "device": 2, "targetGeneration": 2, "generation": 5, **rotated},
         {"event": "pointerdown", "nowMs": 340.0, "frame": 12, "pointerType": "touch", "pointerId": 3},
         {"event": "pointerup", "nowMs": 355.0, "frame": 13, "pointerType": "touch", "pointerId": 3},
-        {"event": "present", "nowMs": 370.0, "frame": 14, "build": c_build, "revision": p_rev, "r": 255, "g": 0, "b": 0, "a": 255, "managed": managed, "device": 2, "targetGeneration": 2, "width": 640, "height": 360},
+        {"event": "present", "nowMs": 370.0, "frame": 14, "build": c_build, "revision": p_rev, "r": 255, "g": 0, "b": 0, "a": 255, "managed": managed, "device": 2, "targetGeneration": 2, "generation": 5, **rotated},
         {"event": "quit", "nowMs": 400.0, "frame": 14, "reason": "button"},
         {"event": "release", "nowMs": 410.0, "frame": 14, "status": 0, "runtime": 0, "display": False, "state": False, "sourceReferences": 0},
         {"event": "stopped", "nowMs": 415.0, "frame": 14, "ok": True, "status": 0},
@@ -203,6 +201,7 @@ def _make_valid_session(matrix_pin: str, pkg_key: str, build: dict, target: str)
         "httpResponses": http,
         "events": events,
         "observation": {
+            "rotation": rotation,
             "novaInspectPresent": profile == "development",
             "novaInspectAfterStop": None,
         },
@@ -217,22 +216,26 @@ def _make_screenshot_bundle(
     target: str,
 ) -> tuple[Path, str, dict]:
     cell_dir.mkdir(parents=True, exist_ok=True)
-    # Use distinct realistic device dimensions per OS target so PNG digests never collide across OSes.
-    if target == "android-chrome":
-        p_w, p_h = 36, 64
-        l_w, l_h = 64, 36
-    else:
-        p_w, p_h = 40, 72
-        l_w, l_h = 72, 40
-
-    portrait_red_bytes = _make_canvas_png(p_w, p_h, color="red")
-    landscape_green_bytes = _make_canvas_png(l_w, l_h, color="green")
-
-    p_file = cell_dir / "portrait_red.png"
-    l_file = cell_dir / "landscape_green.png"
-    p_file.write_bytes(portrait_red_bytes)
-    l_file.write_bytes(landscape_green_bytes)
-
+    shots = []
+    portrait, landscape = _measured_rotation(target)
+    for geometry, color, key, index, frame, generation in (
+        (portrait, "red", "p", 3, 1, 1),
+        (landscape, "green", "q", 12, 7, 2),
+    ):
+        orientation = geometry["type"].split("-")[0]
+        name = f"{orientation}_{color}"
+        w, h = geometry["innerWidth"], geometry["innerHeight"]
+        rect = tuple(geometry[k] for k in ("x", "y", "width", "height"))
+        pixels = _make_canvas_rgba(w, h, color=color, rect=rect)
+        png = cs.encode_png_rgba(w, h, pixels)
+        (cell_dir / f"{name}.png").write_bytes(png)
+        shots.append({
+            "name": name, "file": f"{name}.png", "sha256": _sha(png),
+            "expectedColor": color, "orientation": orientation,
+            "viewport": {"width": w, "height": h}, "geometry": geometry,
+            "presentIndex": index, "frame": frame, "device": 1, "targetGeneration": generation,
+            "revision": build["content"][key]["contentRevision"], "afterMs": geometry["nowMs"] + 2,
+        })
     manifest = {
         "schema": "nova.platform.mobile_web.screenshots.v1",
         "browserTarget": target,
@@ -242,26 +245,7 @@ def _make_screenshot_bundle(
         "buildId": build["buildId"],
         "requireBothOrientations": True,
         "requireBothColors": True,
-        "shots": [
-            {
-                "name": "portrait_red",
-                "file": "portrait_red.png",
-                "sha256": _sha(portrait_red_bytes),
-                "expectedColor": "red",
-                "orientation": "portrait",
-                "viewport": {"width": p_w, "height": p_h},
-                "rect": {"left": 0, "top": 0, "width": p_w, "height": p_h},
-            },
-            {
-                "name": "landscape_green",
-                "file": "landscape_green.png",
-                "sha256": _sha(landscape_green_bytes),
-                "expectedColor": "green",
-                "orientation": "landscape",
-                "viewport": {"width": l_w, "height": l_h},
-                "rect": {"left": 0, "top": 0, "width": l_w, "height": l_h},
-            },
-        ],
+        "shots": shots,
     }
     manifest_path = cell_dir / "screenshots.json"
     manifest_pin = _write_json(manifest_path, manifest)
@@ -300,6 +284,161 @@ def _build_full_8cell_fixture(root: Path) -> dict:
         "screenshots": screenshots,
         "by_cell": by_cell,
     }
+
+
+def _driver_fixture() -> tuple[list[dict], ...]:
+    """Model the driver's synchronous commands without a browser or device."""
+    url = "http://127.0.0.1:8765/index.html#" + "0" * 32
+    owner = "window.top === window && location.href === " + json.dumps(url)
+    commands, replies, actions, events, shots = [], [], [], [], []
+
+    def issue(method, params, result=None):
+        seq = len(commands) + 1
+        commands.append(dict(id=seq, method=method, params=params))
+        replies.append(dict(id=seq, result=result or {}))
+
+    def mark(action, **fields):
+        actions.append(dict(action=action, eventCount=len(events), monotonicNs=len(actions), **fields))
+
+    def evaluate(expression, value):
+        issue("Runtime.evaluate", dict(expression=f"({owner}) ? ({expression}) : ({{wrongPage:true}})"),
+              {"result": {"type": "object", "value": value}})
+
+    def shot(stage):
+        item = {"name": stage, "frame": len(shots)}
+        shots.append(item)
+        mark(stage)
+        evaluate("geometry", {})
+        issue("Page.captureScreenshot", {})
+        evaluate("geometry", {})
+        mark("composited", shot=item)
+
+    def tap(index, cancel=False):
+        element = "quit" if index == 4 else "canvas"
+        point = {"x": 15, "y": 20}
+        mark("touchStart", point=point, touchId=index)
+        evaluate(f"document.getElementById('{element}')", dict(point, hit=True))
+        issue("Input.dispatchTouchEvent", dict(type="touchStart", touchPoints=[dict(point, id=index)]))
+        if index < 4:
+            events.append(dict(event="pointerdown", pointerId=index + 1, clientX=15, clientY=20))
+        end = "touchCancel" if cancel else "touchEnd"
+        mark(end, point=None, touchId=index)
+        evaluate("isVisible", {"visible": True})
+        issue("Input.dispatchTouchEvent", dict(type=end, touchPoints=[]))
+        if index < 4:
+            events.append(dict(event="pointercancel" if cancel else "pointerup", pointerId=index + 1))
+        else:
+            events.append(dict(event="quit", reason="button"))
+
+    issue("Page.navigate", dict(url=url))
+    evaluate("({epoch:performance.timeOrigin})", {"epoch": 150})
+    owner += " && performance.timeOrigin === 150"
+    mark("navigation", timeOrigin=150)
+    shot("first")
+    tap(1)
+    shot("touch")
+    tap(2, cancel=True)
+    shot("cancel")
+    mark("rotate")
+    mark("rotatedSurface")
+    shot("rotated")
+    mark("background")
+    mark("foreground")
+    shot("resumed")
+    mark("loseContext")
+    mark("lossConfirmed")
+    mark("restoreContext")
+    shot("restored")
+    tap(3)
+    shot("recoveredTouch")
+    tap(4)
+    events.append(dict(event="stopped", frame=20))
+    mark("stopped", frame=20)
+    return actions, commands, replies, events, shots
+
+
+class ChromeMatrixTests(unittest.TestCase):
+    def test_driver_input_page_and_screenshot_binding(self):
+        original = _driver_fixture()
+        cmm._verify_actions(*original)
+        for label in ("epoch", "reloaded", "touchId", "target", "coordinate", "dispatch", "reply", "order",
+                      "clock", "gap", "button", "edge", "release", "frame", "omit", "extra"):
+            with self.subTest(label=label), self.assertRaises(cmm.MobileMatrixError):
+                actions, commands, replies, events, shots = copy.deepcopy(original)
+                start = next(i for i, c in enumerate(commands) if c["method"] == "Input.dispatchTouchEvent")
+                if label == "epoch":
+                    actions[0]["timeOrigin"] += 1
+                if label == "reloaded":
+                    check = commands[start - 1]["params"]
+                    check["expression"] = check["expression"].replace("=== 150", "=== 151")
+                if label == "touchId":
+                    actions[3]["touchId"] = True
+                if label == "target":
+                    check = commands[start - 1]["params"]
+                    check["expression"] = check["expression"].replace("canvas", "quit")
+                if label == "coordinate":
+                    events[0]["clientX"] += 1
+                if label == "dispatch":
+                    commands[start]["params"]["touchPoints"][0]["y"] += 1
+                if label == "reply":
+                    replies[start]["result"] = {"failed": True}
+                if label == "order":
+                    actions[3], actions[4] = actions[4], actions[3]
+                if label == "clock":
+                    actions[4]["monotonicNs"] = 0
+                if label == "gap":
+                    actions[3]["eventCount"] = 1
+                if label == "button":
+                    events[-2]["reason"] = "background"
+                if label == "edge":
+                    events[3]["event"] = "pointerup"
+                if label == "release":
+                    events[1]["pointerId"] += 1
+                if label == "frame":
+                    shots[-1] = dict(shots[-1], frame=1)
+                if label == "omit":
+                    commands.pop()
+                if label == "extra":
+                    commands.append(commands[start])
+                cmm._verify_actions(actions, commands, replies, events, shots)
+        cmm._verify_actions(*original)
+
+    def test_capture_requires_original_manifest_and_independent_session(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            matrix, pin, builds = _make_synthetic_matrix(root)
+            package = "web/development/native"
+            build = builds[package]
+            session = _make_valid_session(pin, package, build, "android-chrome")
+            spath = root / "session.json"
+            ses = (spath, _write_json(spath, session))
+            path, digest, _ = _make_screenshot_bundle(root / "drive", pin, package, build, "android-chrome")
+            other = root / "copy.json"
+            other.write_bytes(path.read_bytes())
+            cap = {k: session[k] for k in ("packageKey", "matrixPin", "receiptPin", "buildId")}
+            cap.update(schema="nova.platform.mobile_web.chrome_capture.v1", files={"drive/screenshots.json": digest})
+            capture = root / "capture.json"
+            item = (capture, _write_json(capture, cap))
+            for label, sessions, screenshots, error in (
+                ("missing session", [], [(path, digest)], "--session"),
+                ("missing manifest", [ses], [], "--screenshots"),
+                ("duplicate bytes elsewhere", [ses], [(other, digest)], "own screenshot manifest"),
+                ("missing raw logs", [ses], [(path, digest)], "Incomplete capture"),
+            ):
+                with self.subTest(label=label), self.assertRaisesRegex(cmm.MobileMatrixError, error):
+                    cmm.evaluate_mobile_matrix(matrix, pin, sessions, screenshots, capture_specs=[item])
+
+            with mock.patch("run_chrome_session.review", return_value={"sessionPin": "a" * 64}):
+                with self.assertRaisesRegex(cmm.MobileMatrixError, "reproduce the supplied session"):
+                    cmm.evaluate_mobile_matrix(matrix, pin, [ses], [(path, digest)], capture_specs=[item])
+
+            args = ["--matrix", str(matrix), "--matrix-pin", pin, "--session", f"{spath}={ses[1]}",
+                    "--screenshots", f"{path}={digest}", "--capture", f"{capture}={item[1]}"]
+            with mock.patch("sys.stderr") as stderr:
+                self.assertEqual(cmm.main(args), 1)
+                self.assertIn("Incomplete capture", str(stderr.write.call_args_list))
+            self.assertEqual(cmm.evaluate_mobile_matrix(matrix, pin, [ses], [(path, digest)])["passedCells"], 1)
+
 
 
 class MobileMatrixAggregatorTests(unittest.TestCase):
@@ -397,6 +536,106 @@ class MobileMatrixAggregatorTests(unittest.TestCase):
             self.assertEqual(orphan["physicalExecution"], "not_run")
             self.assertEqual(orphan["blockedCells"], 1)
             self.assertEqual(orphan["notRunCells"], 7)
+
+    def test_pair_screenshots_with_their_own_presentations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fx = _build_full_8cell_fixture(root)
+            matrix = (fx["matrix_path"], fx["matrix_pin"])
+            # The order of sessions and screenshots is independent.
+            rows = cmm.evaluate_mobile_matrix(*matrix, fx["sessions"][::-1], fx["screenshots"])
+            self.assertEqual(rows["passedCells"], 8)
+
+            for target in cmm.REQUIRED_TARGETS:
+                item = fx["by_cell"][(target, "web/shipping/managed")]
+                source = item["shot_obj"]
+                path = item["shot_path"].with_name("probe.json")
+                session = (item["session_path"], item["session_pin"])
+                for field, value in (
+                    ("frame", 9999), ("revision", "a" * 64), ("device", 2),
+                    ("targetGeneration", 2), ("presentIndex", 2), ("afterMs", 61),
+                ):
+                    with self.subTest(target=target, field=field):
+                        altered = copy.deepcopy(source)
+                        altered["shots"][0][field] = value
+                        spec = (path, _write_json(path, altered))
+                        # PNG pixels and the independent pin still match.
+                        self.assertEqual(cs.verify_screenshot_manifest(*spec)["status"], "PASSED")
+                        with self.assertRaises(cmm.MobileMatrixError):
+                            cmm.evaluate_mobile_matrix(*matrix, [session], [spec])
+
+                shots = [(item["shot_path"], item["shot_pin"])]
+                # Another valid session of the same game displays the first
+                # frame after this screenshot's measurement.
+                other = copy.deepcopy(item["session_obj"])
+                other["events"][3]["nowMs"] = 45.0
+                other["observation"]["rotation"][0]["nowMs"] = 47.0
+                alternative = path.with_name("other-session.json")
+                spec = (alternative, _write_json(alternative, other))
+                self.assertEqual(cmm.evaluate_mobile_matrix(*matrix, [spec])["verifiedSessionCount"], 1)
+                with self.assertRaisesRegex(cmm.MobileMatrixError, "outside presentation interval"):
+                    cmm.evaluate_mobile_matrix(*matrix, [spec], shots)
+                self.assertEqual(cmm.evaluate_mobile_matrix(*matrix, [session], shots)["passedCells"], 1)
+
+                # An explicit session pin must agree even when another session
+                # has the same presentations. It cannot replace a session file.
+                pinned = (path, _write_json(path, dict(source, sessionPin=session[1])))
+                self.assertEqual(cmm.evaluate_mobile_matrix(*matrix, [session], [pinned])["passedCells"], 1)
+                other = copy.deepcopy(item["session_obj"])
+                other["environment"]["deviceId"] += "-another"
+                spec = (alternative, _write_json(alternative, other))
+                self.assertEqual(cmm.evaluate_mobile_matrix(*matrix, [spec])["verifiedSessionCount"], 1)
+                with self.assertRaisesRegex(cmm.MobileMatrixError, "sessionPin mismatch"):
+                    cmm.evaluate_mobile_matrix(*matrix, [spec], [pinned])
+                for invalid in (None, False, "", ["a" * 64]):
+                    with self.subTest(target=target, invalid=invalid):
+                        bad = path.with_name("bad-pin.json")
+                        wrong = (bad, _write_json(bad, dict(source, sessionPin=invalid)))
+                        with self.assertRaisesRegex(cmm.MobileMatrixError, "sessionPin mismatch"):
+                            cmm.evaluate_mobile_matrix(*matrix, [session], [wrong])
+
+                different = fx["by_cell"][(target, "web/development/native")]
+                orphan = cmm.evaluate_mobile_matrix(
+                    *matrix, [(different["session_path"], different["session_pin"])], [pinned],
+                )
+                self.assertEqual(orphan["passedCells"], 0)
+                self.assertEqual(orphan["blockedCells"], 2)
+                self.assertEqual(orphan["missing"][target]["web/shipping/managed"], ["session"])
+                self.assertEqual(orphan["missing"][target]["web/development/native"], ["screenshots"])
+
+    def test_synthetic_screenshot_markers_are_rejected_by_the_matrix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = _build_full_8cell_fixture(Path(tmp))
+            matrix = (fx["matrix_path"], fx["matrix_pin"])
+            item = fx["by_cell"][("ios-safari", "web/development/managed")]
+            session = (item["session_path"], item["session_pin"])
+            path = item["shot_path"].with_name("control.json")
+
+            def pinned(data):
+                return path, _write_json(path, data)
+
+            original = item["shot_obj"]
+            ordinary = cmm.evaluate_mobile_matrix(*matrix, [session], [pinned(original)])
+            self.assertEqual(ordinary["passedCells"], 1)
+            for level in ("manifest", "shot"):
+                candidate = copy.deepcopy(original)
+                record = candidate if level == "manifest" else candidate["shots"][1]
+                record["syntheticControlOnly"] = False
+                self.assertEqual(cmm.evaluate_mobile_matrix(*matrix, [session], [pinned(candidate)])["passedCells"], 1)
+                for marker in (True, None, 0, 1, "false", [], {}):
+                    with self.subTest(level=level, marker=marker):
+                        record["syntheticControlOnly"] = marker
+                        spec = pinned(candidate)
+                        # The same bytes and presentation remain usable in offline pixel tests.
+                        result = cs.verify_screenshot_manifest(
+                            *spec, session_path=session[0], session_pin=session[1],
+                        )
+                        self.assertEqual(result["status"], "PASSED")
+                        reason = "syntheticControlOnly=true" if marker is True else "syntheticControlOnly must be a boolean"
+                        with self.assertRaisesRegex(cmm.MobileMatrixError, reason):
+                            cmm.evaluate_mobile_matrix(*matrix, [session], [spec])
+                        with self.assertRaisesRegex(cmm.MobileMatrixError, reason):
+                            cmm.evaluate_mobile_matrix(*matrix, [], [spec])
 
     def test_pinned_inputs_bundle_and_cli_exit_codes(self):
         script = _HERE / "check_mobile_matrix.py"

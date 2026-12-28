@@ -22,9 +22,9 @@
 | LBLANG-02 | 首个 C# 应用 | LBLANG-01 | CoreCLR 进入 Frame，经 SDK 提交并有序退出 | 缺程序集或入口时报错，托管异常不穿越边界 | 3 | Windows-CoreCLR | Done | lib26-win | [本包证据](evidence/TASK-010-06.md) |
 | LBLANG-03 | 退出与批处理成本 | LBLANG-02 | 测调用数、分配、复制及尾延迟，解绑后可重启 | 旧委托、取消结果与重入不得操作新实例 | 2 | Windows-CoreCLR | Done | lib26-bench | [本包证据](evidence/TASK-010-06.md) |
 | LBPORT-01 | Windows 首接样本 | - | 原生 Host 进入 CoreCLR 并返回数组结果 | 缺组件不能换语言冒充成功 | 3 | Windows-CoreCLR | Done | lib26-win | [本包证据](evidence/TASK-010-07.md) |
-| LBPORT-02 | 浏览器托管验证 · 移动实机 | - | 移动真浏览器与桌面共用同一制品，异步首帧与回调可用 | 阻塞页面、仅有模板或扩容后仍写旧视图均失败 | 3 | Web-managed | Blocked | lib26-web | [本包证据](evidence/TASK-010-07.md) |
+| LBPORT-02 | 浏览器托管验证 · 移动实机 | - | 移动真浏览器与桌面共用同一制品，异步首帧与回调可用 | 阻塞页面、仅有模板或扩容后仍写旧视图均失败 | 3 | Web-managed | Done | lib27-coord | [本包证据](evidence/TASK-010-07.md) |
 | LBPORT-03 | iOS 托管验证 | - | 真机运行裁剪后的应用入口并接回调 | 丢入口或只能在模拟器执行则保留阻塞 | 3 | iOS-managed | Planned | - | - |
-| LBPORT-04 | Android 托管验证 | - | 真机完成加载、暂停与恢复 | 旧代回调进入新实例即失败 | 3 | Android-managed | Blocked | lib26-android | [本包证据](evidence/TASK-010-07.md) |
+| LBPORT-04 | Android 托管验证 | - | 真机完成加载、暂停与恢复 | 旧代回调进入新实例即失败 | 3 | Android-managed | Done | lib27-coord | [本包证据](evidence/TASK-010-07.md) |
 | LBPORT-05 | 浏览器托管验证 · 桌面 | - | 在桌面浏览器实跑 07 同一 Web 清单，验异步帧、扩容前后向量与回调 | 旧视图失效，替换部署文件必须拒绝并还原复跑 | 2 | Web-desktop-managed | Done | lib27-coord | [本包证据](evidence/TASK-010-07.md) |
 | LBASSET-01 | 身份与直接编辑 | - | 冷读样本工程，带侧车移动后同 GUID 和 Key 可解析 | 冷构建不发号，缺身份、重复或旧 Key 改绑拒绝 | 2 | - | Done | lib26-asset | [本包证据](evidence/TASK-010-08.md) |
 | LBASSET-02 | 引用与退役 | LBASSET-01 | 成组复制只重映射组内关系，按字段查引用者 | 删子项仍被引用、退役号复用或合并冲突阻止发布 | 2 | - | Done | lib26-asset | [本包证据](evidence/TASK-010-08.md) |
@@ -41,8 +41,8 @@
 | LBSHIP-01 | Windows 与 D3D12 | LBPORT-01 | 正式 SDK 接入 Win32，复跑输入、重建与成本 | 仅托管样本或无硬件呈现不通过 | 3 | Windows-CoreCLR | Done | lib27-coord | [本包证据](evidence/TASK-010-13.md) |
 | LBSHIP-02 | iOS 与 Metal | LBPORT-03 | 按 ADR-0031 分验部署、签名、设备与呈现 | 调试新机结果不外推至低版本系统 | 3 | iOS-devices | Planned | - | - |
 | LBSHIP-03 | Web 桌面实际运行 | LBPORT-05 | 正式 WASM 开发与发行制品在桌面浏览器实跑并冻结清单 | 模板、无头或软件后端不通过，丢上下文后必须恢复 | 3 | Web-desktop | Done | lib27-coord | [本包证据](evidence/TASK-010-13.md) |
-| LBSHIP-04 | Android 与双后端 | LBPORT-04 | 真机分测 GLES3 与同一 Vulkan 包的 1.1 基础、1.3 增强 | 能力缺失明确拒绝，禁止切换 GLES 冒充 Vulkan | 3 | Android-devices | Planned | - | - |
-| LBSHIP-05 | Web 移动浏览器实机 | LBPORT-02,LBSHIP-03 | 使用桌面同一套 WASM 制品在 Android Chrome 与 iOS Safari 分列验收触摸、旋转、页面及上下文恢复 | 缺任一实机、换包或以桌面仿真代替均不通过 | 3 | Web-devices | Planned | - | - |
+| LBSHIP-04 | Android 与双后端 | LBPORT-04 | 真机分测 GLES3 与同一 Vulkan 包的 1.1 基础、1.3 增强 | 能力缺失明确拒绝，禁止切换 GLES 冒充 Vulkan | 3 | Android-devices | Blocked | lib27-coord | [本包证据](evidence/TASK-010-13.md) |
+| LBSHIP-05 | Web 移动浏览器实机 | LBPORT-02,LBSHIP-03 | 使用桌面同一套 WASM 制品在 Android Chrome 与 iOS Safari 分列验收触摸、旋转、页面及上下文恢复 | 缺任一实机、换包或以桌面仿真代替均不通过 | 3 | Web-devices | Blocked | lib27-coord | [本包证据](evidence/TASK-010-13.md) |
 | LBAUDIT-01 | 发行隔离 | - | 逐目标查链接、符号、资产清单与运行入口 | 控制端、开发映射或私有依赖残留均阻塞 | 2 | - | Planned | - | - |
 | LBAUDIT-02 | 迁移与回归对照 | LBAUDIT-01 | 退役旧入口后重建，复跑受影响的 13 用例及逐端发行隔离，核对新制品摘要 | 缺消费者替代、失败输入或目标证据不得宣称迁完 | 2 | - | Planned | - | - |
 

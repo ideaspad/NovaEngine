@@ -646,6 +646,13 @@ Result<void> VulkanDevice::Impl::MakeChain(Chain& c, Format format, u32 desired,
     ci.imageExtent = c.extent;
     ci.imageArrayLayers = 1;
     ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    // DeviceBase describes CopySrc on every imported texture. The actual WSI
+    // image also needs transfer support from both the surface and its format.
+    c.transferSource = format == Format::RGBA8Unorm && (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) &&
+                       (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT);
+    if (c.transferSource) {
+        ci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    }
 #if defined(__ANDROID__)
     // The renderer draws in SurfaceView coordinates. Android handles
     // rotation because the projection, viewport and scissor are unrotated.
@@ -657,7 +664,8 @@ Result<void> VulkanDevice::Impl::MakeChain(Chain& c, Format format, u32 desired,
     ci.preTransform = caps.currentTransform;
 #endif
     log.surfaceTransform = caps.currentTransform;
-    ci.clipped = VK_TRUE;
+    // Readback covers the entire image, including pixels obscured by other windows.
+    ci.clipped = c.transferSource ? VK_FALSE : VK_TRUE;
     ci.compositeAlpha =
         VkCompositeAlphaFlagBitsKHR(caps.supportedCompositeAlpha & (~caps.supportedCompositeAlpha + 1u));
     // A replacement attempt retires oldSwapchain even when creation fails.
@@ -942,6 +950,7 @@ Result<SwapchainImage> VulkanDevice::AcquireWithTimeout(SwapchainHandle h, u64 t
     s->acquired = true;
     s->acquiredIndex = i;
     p.current = {s->textures.Data()[i], s->views.Data()[i], i, m_epoch, true};
+    p.currentRendered = false;
     return Result<SwapchainImage>::Success(p.current);
 }
 Result<void> VulkanDevice::Present(SwapchainHandle h, const SwapchainImage& image, SubmissionToken token) {
@@ -1000,6 +1009,7 @@ Result<void> VulkanDevice::Present(SwapchainHandle h, const SwapchainImage& imag
         p.obsolete = true;
         p.current = {};
         p.presentValue = 0;
+        p.currentRendered = false;
         return r;
     }
     target->beforePresent = logical;
@@ -1021,6 +1031,7 @@ Result<void> VulkanDevice::Present(SwapchainHandle h, const SwapchainImage& imag
     VkResult result = vkQueuePresentKHR(p.queue, &pi);
     p.current = {};
     p.presentValue = 0;
+    p.currentRendered = false;
 #if defined(__ANDROID__)
     constexpr bool kIsAndroidPresent = true;
 #else

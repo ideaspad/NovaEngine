@@ -431,7 +431,7 @@ class _MockCdpServer:
             if self.bad_accept:
                 return
 
-            events_sent = False
+            emitted = 0
             while not self._stop.is_set():
                 try:
                     opcode, payload = _ws_read_client_frame(conn, buf)
@@ -479,13 +479,17 @@ class _MockCdpServer:
 
                 conn.sendall(_ws_pack_server_frame(0x1, json.dumps({"id": req_id, "result": res}).encode("utf-8")))
 
-                # After initial telemetry evaluate, stream all NOVA_WEB console events.
-                if method == "Runtime.evaluate" and "__novaPostStop" not in params.get("expression", "") and not events_sent:
-                    events_sent = True
-                    if self.test_fragmentation_and_ping:
+                # The app creates its WebGL context before an observer can read it.
+                # Stream through the first present, then continue through shutdown.
+                if (method == "Browser.getVersion" and emitted == 0) or (
+                        method == "Runtime.evaluate" and emitted == 4 and not self.inject_exception):
+                    if self.test_fragmentation_and_ping and emitted == 0:
                         conn.sendall(_ws_pack_server_frame(0x9, b"ping-check"))
                     events = _make_valid_events(self.pkg_key, self.build)
-                    for idx, evt in enumerate(events):
+                    end = 4 if not emitted else len(events)
+                    for idx in range(emitted, end):
+                        evt = events[idx]
+                        emitted += 1
                         msg_dict = {
                             "method": "Runtime.consoleAPICalled",
                             "params": {
@@ -927,6 +931,262 @@ class TestNegativeAndRestore(unittest.TestCase):
                     cc.write_pinned_session(session, real_dangling, matrix_info)
                 with self.assertRaises(cc.CdpCaptureError):
                     cc._write_ndjson_exclusive(real_dangling, [{"method": "Log.enable"}])
+
+
+class TestControlledCapture(unittest.TestCase):
+    @staticmethod
+    def result(value: dict, command: int = 1) -> dict:
+        return {"id": command, "result": {"result": {"type": "object", "value": value}}}
+
+    def test_rotation_results_survive_replay_without_polling_samples(self):
+        before = {"__novaRotation": True, "nowMs": 125.0, "innerWidth": 360,
+                  "innerHeight": 720, "screenWidth": 360, "screenHeight": 800,
+                  "angle": 0, "type": "portrait-primary", "dpr": 3,
+                  "cssWidth": 320, "cssHeight": 180, "width": 960, "height": 540}
+        after = {**before, "nowMs": 165.0, "innerWidth": 800, "innerHeight": 340,
+                 "screenWidth": 800, "screenHeight": 360, "angle": 90, "type": "landscape-primary",
+                 "cssWidth": 480, "cssHeight": 270, "width": 1440, "height": 810}
+        poll = dict(after)
+        del poll["__novaRotation"]
+        self.assertNotIn("__novaRotation", cc.ROTATION_POLL_EXPRESSION)
+        self.assertIn("__novaRotation", cc.ROTATION_EXPRESSION)
+        trace = [self.result(v, i) for i, v in enumerate((before, poll, poll, after), start=1)]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "rotation.ndjson"
+            collector = cc.CdpEventCollector()
+            collector.feed_all(cc.load_pinned_cdp_messages(path, _write_ndjson(path, trace)))
+            obs = cc._build_observation("shipping", collector.observation, {"novaInspectPresent": False})
+            self.assertEqual(obs["rotation"], [before, after])
+            with self.assertRaises(cc.CdpCaptureError):
+                collector.feed(self.result(after, 5))
+        for wrong in (1, "yes", False, None):
+            with self.subTest(wrong=wrong), self.assertRaises(cc.CdpCaptureError):
+                cc.CdpEventCollector().feed(self.result({**before, "__novaRotation": wrong}))
+
+    def test_fixed_canvas_rotation_assembly_and_rejections(self):
+        from test_mobile_web import _fixed_canvas_events
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            matrix_path, pin, builds = _make_synthetic_matrix(root)
+            info = vm.load_frozen_web_matrix(matrix_path, pin)
+            for pkg, build in builds.items():
+                with self.subTest(pkg=pkg):
+                    http = _make_http_capture(pin, pkg, build)
+                    http["device"]["browserVersion"] = "151.0.7922.71"
+                    events, rotation = _fixed_canvas_events(_make_valid_events(pkg, build))
+                    trace = _make_cdp_trace(pkg, build)
+                    rows = trace[:3]
+                    for evt in events:
+                        if evt["event"] == "resize":
+                            rows.append(self.result(rotation[0], 3))
+                        if evt["event"] == "visibilitychange" and evt["hidden"]:
+                            rows.append(self.result(rotation[1], 4))
+                        rows.append({"method": "Runtime.consoleAPICalled", "params": {
+                            "type": "info", "args": [{"value": "NOVA_WEB " + json.dumps(evt)}]}})
+                    rows.append({**trace[-1], "id": 5})
+                    path = root / (pkg.replace("/", "-") + ".ndjson")
+                    observed = cc.CdpEventCollector()
+                    observed.feed_all(cc.load_pinned_cdp_messages(path, _write_ndjson(path, rows)))
+                    session = cc.assemble_session(info, http, observed, require_android_rotation=True)
+                    self.assertEqual(session["observation"]["rotation"], rotation)
+                    self.assertEqual(session["events"], events)
+                    rec = cc.write_pinned_session(session, path.with_suffix(".json"), info)
+                    self.assertEqual(rec["verdict"]["events"]["rotationSource"], "viewport")
+                    self.assertEqual(rec["verdict"]["events"]["rotatedDimensions"], [1344, 756])
+                    with self.assertRaises(cc.CdpCaptureError):
+                        cc.assemble_session(info, http, observed, observation_override={"rotation": rotation})
+                    with self.assertRaises(cc.CdpCaptureError):
+                        cc.assemble_session(info, http, observed, telemetry_override={}, require_android_rotation=True)
+                    for samples in (rotation[:1], rotation[::-1], rotation[:1] * 2):
+                        observed.observation["rotation"] = samples
+                        with self.assertRaises(vm.MobileWebError):
+                            cc.assemble_session(info, http, observed, require_android_rotation=True)
+                    legacy = cc.CdpEventCollector()
+                    legacy.feed_all(trace)
+                    with self.assertRaisesRegex(cc.CdpCaptureError, "missing recorded Android rotation"):
+                        cc.assemble_session(info, http, legacy, require_android_rotation=True)
+
+    def test_selected_page_and_forward_are_unique_and_retained_on_change(self):
+        from unittest.mock import patch
+
+        tab = {"type": "page", "url": "http://127.0.0.1:1000/index.html#probe",
+               "webSocketDebuggerUrl": "ws://127.0.0.1:9001/devtools/page/ONE"}
+        with patch.object(cc, "fetch_cdp_json") as fetch:
+            fetch.return_value = [tab, dict(tab)]
+            with self.assertRaises(cc.CdpCaptureError):
+                cc.discover_cdp_page_target("127.0.0.1", 9001, url_substring="#probe")
+            fetch.return_value = [dict(tab, webSocketDebuggerUrl="ws://127.0.0.1:9002/devtools/page/ONE")]
+            with self.assertRaises(cc.CdpCaptureError):
+                cc.discover_cdp_page_target("127.0.0.1", 9001, url_substring="#probe")
+            fetch.return_value = [tab]
+            self.assertEqual(cc.discover_cdp_page_target("127.0.0.1", 9001, url_substring="#probe"), tab)
+        with patch.object(cc.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+            prefix = cc._adb_forward_cdp(Path("mock"), "test-only", 9001, 5099)
+            self.assertIn("--no-rebind", run.call_args.args[0])
+            run.return_value.stdout = "other tcp:9001 localabstract:chrome_devtools_remote\n"
+            with self.assertRaises(cc.CdpCaptureError):
+                cc._release_cdp_forward(prefix, 9001)
+            self.assertNotIn("--remove", run.call_args.args[0])
+            run.return_value.stdout = "test-only tcp:9001 localabstract:chrome_devtools_remote\n"
+            cc._release_cdp_forward(prefix, 9001)
+            self.assertEqual(run.call_args.args[0], prefix + ["forward", "--remove", "tcp:9001"])
+
+    def test_capture_screenshot_bytes_and_observations_bound_to_paired_commands(self):
+        png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk"
+                              "+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+        geometry = {"nowMs": 151, "width": 1, "height": 1, "x": 0, "y": 0}
+        params = {"returnByValue": True, "awaitPromise": False, "expression": (
+            '(window.top === window && location.href === "http://127.0.0.1:9/" && performance.timeOrigin === 8)'
+            ' ? (' + cc.ROTATION_POLL_EXPRESSION + ') : ({wrongPage:true})')}
+        requests = [{"id": 1, "method": "Runtime.evaluate", "params": params},
+                    {"id": 2, "method": "Page.captureScreenshot",
+                     "params": {"format": "png", "fromSurface": True, "captureBeyondViewport": False}},
+                    {"id": 3, "method": "Runtime.evaluate", "params": dict(params)}]
+        responses = [self.result(geometry), {"method": "Runtime.executionContextCreated", "params": {}},
+                     {"id": 2, "result": {"data": base64.b64encode(png).decode("ascii")}},
+                     self.result({**geometry, "nowMs": 155}, 3)]
+        manifest = {"shots": [{"name": "test", "geometry": geometry, "afterMs": 155,
+                               "sha256": _sha(png), "viewport": {"width": 1, "height": 1}}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            cmds, cdp = Path(tmp) / "commands.ndjson", Path(tmp) / "cdp.ndjson"
+
+            def check(q, r, m):
+                return cc.verify_screenshot_capture(cmds, _write_ndjson(cmds, q),
+                                                    cdp, _write_ndjson(cdp, r), m)
+
+            baseline = check(requests, responses, manifest)
+            self.assertEqual(baseline["responses"], 3)
+            self.assertEqual(baseline["screenshots"], 1)
+            self.assertEqual(baseline["shots"][0]["commandId"], 2)
+            for mutate in (
+                lambda q, r, m: q[0].update(id=True),
+                lambda q, r, m: r[2].update(id=1),
+                lambda q, r, m: r.pop(),
+                lambda q, r, m: q[0]["params"].update(expression="({nowMs:151})"),
+                lambda q, r, m: q[1]["params"].update(captureBeyondViewport=0),
+                lambda q, r, m: q[1]["params"].update(fromSurface=False),
+                lambda q, r, m: q[1]["params"].update(clip={"x": 2}),
+                lambda q, r, m: r[2]["result"].update(data="??"),
+                lambda q, r, m: r[2]["result"].update(data=base64.b64encode(png + b"x").decode()),
+                lambda q, r, m: r[3]["result"]["result"]["value"].update(y=10),
+                lambda q, r, m: m["shots"][0].update(afterMs=156),
+                lambda q, r, m: m["shots"][0]["geometry"].update(x=False),
+                lambda q, r, m: m["shots"][0]["viewport"].update(width=True),
+                lambda q, r, m: m["shots"].append(m["shots"][0]),
+            ):
+                q, r, m = copy.deepcopy(requests), copy.deepcopy(responses), copy.deepcopy(manifest)
+                mutate(q, r, m)
+                with self.assertRaises(cc.CdpCaptureError):
+                    check(q, r, m)
+            self.assertEqual(check(requests, responses, manifest), baseline)
+            old_requests = copy.deepcopy(requests)
+            for i in (0, 2):
+                expr = old_requests[i]["params"]["expression"]
+                old_requests[i]["params"]["expression"] = expr.replace(
+                    cc.ROTATION_POLL_EXPRESSION, cc._LEGACY_POLL_EXPRESSION)
+            self.assertNotIn("visualViewport", cc._LEGACY_POLL_EXPRESSION)
+            self.assertIn("visualViewport.pageTop", cc.ROTATION_POLL_EXPRESSION)
+            self.assertEqual(check(old_requests, responses, manifest)["shots"], baseline["shots"])
+
+            # New phone captures bracket both geometry observations with exact
+            # Page.getLayoutMetrics results, preserving compositor dimensions.
+            layout = {"cssLayoutViewport": {"clientWidth": 1, "clientHeight": 1},
+                      "cssVisualViewport": {"scale": 1, "clientWidth": 1, "clientHeight": 1}}
+            metrics = {"method": "Page.getLayoutMetrics", "params": {}}
+            q = [dict(metrics, id=1)] + [dict(item, id=item["id"] + 1) for item in requests] + [dict(metrics, id=5)]
+            r = [{"id": 1, "result": layout}]
+            r += [dict(row, id=row["id"] + 1) if "id" in row else row for row in responses]
+            r.append({"id": 5, "result": dict(layout)})
+            recorded = copy.deepcopy(manifest)
+            recorded["shots"][0].update(layoutBefore=copy.deepcopy(layout), layoutAfter=copy.deepcopy(layout),
+                                        afterGeometry={**geometry, "nowMs": 155})
+            self.assertEqual(check(q, r, recorded)["shots"][0]["commandId"], 3)
+            with self.assertRaises(cc.CdpCaptureError):
+                check(q, r, manifest)
+            for name in ("layoutBefore", "layoutAfter", "afterGeometry"):
+                changed = copy.deepcopy(recorded)
+                changed["shots"][0][name]["extra"] = 0
+                with self.assertRaises(cc.CdpCaptureError):
+                    check(q, r, changed)
+            bad = copy.deepcopy(q)
+            bad[0]["method"] = "Page.enable"
+            with self.assertRaises(cc.CdpCaptureError):
+                check(bad, r, recorded)
+            self.assertEqual(check(q, r, recorded)["shots"][0]["commandId"], 3)
+
+    def test_failures_preserve_all_raw_messages_and_sent_commands(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(cc, "_SimpleWebSocketClient") as factory:
+            root = Path(tmp)
+            raw, commands = root / "cdp.ndjson", root / "commands.ndjson"
+            wire = factory.return_value
+            rows = [
+                '{"method":"Runtime.consoleAPICalled","params":{"type":"info","args":[{"value":"NOVA_WEB {\\"event\\":\\"present\\",\\"nowMs\\":1,\\"frame\\":1}"}]}}',
+                '{"id":1, "result":{}}',
+                '{"id":2,"result":{"data":"AAAA"}}',
+                '{"id":3,"error":{"message":"test error"}}',
+            ]
+            wire.recv_text.side_effect = rows
+            with self.assertRaisesRegex(cc.CdpCaptureError, "test error"):
+                with cc.CdpSessionClient("ws://localhost:1", raw_path=raw, commands_path=commands) as client:
+                    client.send_command("Runtime.enable")
+                    self.assertEqual(len(client.collector.events), 1)
+                    self.assertEqual(client.recv_event()["method"], "Runtime.consoleAPICalled")
+                    self.assertEqual(len(client.collector.events), 1)
+                    client.send_command("Page.captureScreenshot", {"format": "png"})
+                    client.send_command("Page.navigate", {"url": "http://127.0.0.1:1/"})
+            self.assertEqual(raw.read_bytes(), ("\n".join(rows) + "\n").encode())
+            self.assertEqual(commands.read_text("utf8").splitlines(),
+                             [call.args[0] for call in wire.send_text.call_args_list])
+            playback = cc.CdpEventCollector()
+            playback.feed_all(cc.load_pinned_cdp_messages(raw, cc.pin_file(raw)))
+            self.assertEqual(playback.events, client.collector.events)
+            self.assertEqual(playback.errors, client.collector.errors)
+            self.assertTrue(playback.errors)
+            with self.assertRaises(cc.CdpCaptureError):
+                cc.CdpSessionClient("ws://localhost:1", raw_path=raw)
+            factory.assert_called_once()
+            wire.close.assert_called_once()
+
+    def test_environment_waits_for_present_and_preserves_reduced_ua(self):
+        from unittest.mock import patch
+
+        with patch.object(cc, "_SimpleWebSocketClient") as factory:
+            tel = _make_android_telemetry("development")
+            tel["userAgent"] = tel["userAgent"].replace("14; 22041216C", "10; K").replace("151.0.7922.71", "151.0.0.0")
+            wire = factory.return_value
+            first = {"event": "present", "frame": 1, "nowMs": 4}
+            line = {"method": "Runtime.consoleAPICalled", "params": {
+                "type": "info", "args": [{"value": "NOVA_WEB " + json.dumps(first)}]}}
+            rows = [{"id": 1, "result": {}}, {"id": 2, "result": {}},
+                    {"id": 3, "result": {"product": "Chrome/151.0.7922.71",
+                                         "protocolVersion": "1.3", "userAgent": tel["userAgent"]}},
+                    line, self.result(tel, 4)]
+            wire.recv_text.side_effect = [json.dumps(row) for row in rows]
+            with cc.CdpSessionClient("ws://localhost:1") as client:
+                client.start()
+                with self.assertRaises(cc.CdpCaptureError):
+                    client.observe_environment()
+                self.assertEqual(wire.send_text.call_count, 3)
+                client.pump(timeout=1.0)
+                self.assertEqual(client.observe_environment(), tel)
+                with self.assertRaises(cc.CdpCaptureError):
+                    client.observe_stopped()
+                self.assertEqual(wire.send_text.call_count, 4)
+                self.assertEqual(client.collector.events, [first])
+                device = {"deviceId": "physical", "deviceModel": "22041216C",
+                          "osVersion": "Android 14", "browserVersion": "151.0.7922.71"}
+                env = cc._build_environment("android-chrome", device, client.collector.telemetry,
+                                            client.collector.browser_version_info)
+                self.assertEqual(env["osVersion"], "Android 14")
+                self.assertEqual(env["browserVersion"], "Chrome 151.0.7922.71")
+                self.assertEqual(env["userAgent"], tel["userAgent"])
+                with self.assertRaises(cc.CdpCaptureError):
+                    cc._build_environment("android-chrome", {**device, "browserVersion": "1151.0.7922.71"},
+                                          client.collector.telemetry, client.collector.browser_version_info)
 
 
 class TestLiveMockCdpWebSocket(unittest.TestCase):

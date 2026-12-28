@@ -3,9 +3,8 @@
 Audits the real repository managed-Web surface (`engine/modules/managed/web/`,
 `shells/web/library/host.cpp`, `tests/library/language/web/`,
 `tests/library/managed/web/`, `tests/library/managed/desktop/`, and SPEC-010
-evidence tables) completely offline — zero browser launches, zero network,
-zero physical-device claims — and verifies that `LBPORT-02` remains honestly
-marked `Blocked` pending physical mobile browser verification.
+evidence tables) completely offline. LBPORT-02 requires an independent mobile
+run of the desktop artifact. Desktop replay cannot certify the mobile run.
 """
 from __future__ import annotations
 
@@ -13,7 +12,7 @@ import copy
 import hashlib
 import importlib.util
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import sys
 import tempfile
@@ -26,8 +25,7 @@ _MANAGED_WEB_DIR = _REPO_ROOT / "engine/modules/managed/web"
 _PROBE_WEB_DIR = _REPO_ROOT / "probes/library_managed/web"
 _WEB_HOST_CPP = _REPO_ROOT / "shells/web/library/host.cpp"
 _ABI_JSON = _REPO_ROOT / "sdk/csharp/abi.json"
-_WORK_MD = _REPO_ROOT / "specs/010-library/work.md"
-_EVIDENCE_07_MD = _REPO_ROOT / "specs/010-library/evidence/TASK-010-07.md"
+_CHECK_EVIDENCE_PY = _REPO_ROOT / "scripts/library/check_lib_evidence.py"
 
 
 def _load_module(mod_name: str, path: Path):
@@ -45,6 +43,7 @@ signatures = _load_module("_nova_lang_web_signatures", _HERE / "signatures.py")
 lang_web_verify = _load_module("_nova_lang_web_verify", _HERE / "verify.py")
 managed_run_web = _load_module("_nova_managed_web_run_web", _REPO_ROOT / "tests/library/managed/web/run_web.py")
 check_desktop = _load_module("_nova_managed_desktop_check", _REPO_ROOT / "tests/library/managed/desktop/check_desktop.py")
+evidence = _load_module("_nova_lbport02_evidence", _CHECK_EVIDENCE_PY)
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -486,31 +485,92 @@ class Lbport02HeapGrowthAndHonestStatusTests(unittest.TestCase):
             rec_pin_restored = _write_json(run_dir / "receipt.json", receipt_obj)
             self.assertEqual(check_desktop.replay(dep, man_pin, run_dir / "receipt.json", rec_pin_restored)["desktop"], True)
 
-    def test_lbport02_honest_blocked_status_in_spec_and_evidence(self):
-        """Verify LBPORT-02 stays honestly Blocked (never falsely Done/passed) in SPEC-010 ledgers."""
-        work_text = _WORK_MD.read_text(encoding="utf-8")
-        ev_text = _EVIDENCE_07_MD.read_text(encoding="utf-8")
+    def _check_web_ledger(self, root: Path):
+        report = evidence.audit_lib_evidence(root)
+        self.assertTrue(report.ok, report.findings)
+        units = {u.id: u for u in report.units}
+        rows = report.reviews["evidence/TASK-010-07.md"]
+        mobile, desktop = rows["LBPORT-02"], rows["LBPORT-05"]
+        self.assertEqual(units["LBPORT-05"].status, "Done")
+        self.assertEqual(desktop.verdict, "通过")
+        self.assertEqual(units["LBPORT-02"].environment, "Web-managed")
+        self.assertEqual(mobile.test_id, "TEST-010-07")
+        self.assertIn(units["LBPORT-02"].status, {"Blocked", "Active", "Review", "Done"})
+        done = units["LBPORT-02"].status == "Done"
+        self.assertEqual("LBPORT-02" in report.checked_done_items, done)
+        self.assertEqual("LBPORT-02" in {u.id for u in report.physical_device_units}, not done)
+        self.assertEqual(mobile.verdict, "通过" if done else "待复核")
+        if done:
+            self.assertNotEqual(PureWindowsPath(mobile.run_id), PureWindowsPath(desktop.run_id),
+                                "desktop run reused on mobile")
 
-        def parse_table_row(text: str, key: str) -> list[str]:
-            for line in text.splitlines():
-                stripped = line.strip()
-                if stripped.startswith(f"| {key} |"):
-                    return [cell.strip() for cell in stripped.strip("|").split("|")]
-            self.fail(f"missing markdown table row for {key}")
+            # The ledger stores abbreviated SHA-256 values. Compare their common prefix.
+            def manifest(row):
+                match = re.search(r"\b[0-9a-fA-F]{8,64}\b", row.artifact)
+                self.assertIsNotNone(match, "missing Web manifest digest")
+                return match[0].lower()
 
-        # work.md: LBPORT-02 must be Blocked; LBPORT-05 (desktop split) is Done
-        lbport02_row = parse_table_row(work_text, "LBPORT-02")
-        self.assertEqual(lbport02_row[7], "Blocked", f"LBPORT-02 must remain Blocked, got: {lbport02_row}")
-        lbport05_row = parse_table_row(work_text, "LBPORT-05")
-        self.assertEqual(lbport05_row[7], "Done", f"LBPORT-05 desktop split expected Done, got: {lbport05_row}")
+            mobile_pin, desktop_pin = manifest(mobile), manifest(desktop)
+            self.assertTrue(mobile_pin.startswith(desktop_pin) or desktop_pin.startswith(mobile_pin),
+                            "different Web manifests")
+        parent_done = "TASK-010-07" in report.checked_done_items
+        self.assertEqual(rows["TASK-010-07"].verdict, "通过" if parent_done else "待复核")
 
-        # evidence/TASK-010-07.md: LBPORT-02 and parent TASK-010-07 must remain 待复核 (not 通过)
-        ev_02 = parse_table_row(ev_text, "LBPORT-02")
-        self.assertEqual(ev_02[-1], "待复核", f"TASK-010-07.md LBPORT-02 must not claim pass: {ev_02}")
-        ev_parent = parse_table_row(ev_text, "TASK-010-07")
-        self.assertEqual(ev_parent[-1], "待复核", f"TASK-010-07.md parent row must not claim pass: {ev_parent}")
-        ev_05 = parse_table_row(ev_text, "LBPORT-05")
-        self.assertEqual(ev_05[-1], "通过")
+    def test_lbport02_mobile_and_desktop_ledger(self):
+        self._check_web_ledger(_REPO_ROOT)
+
+    def test_desktop_signoff_cannot_substitute_for_mobile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spec = root / "specs/010-library"
+            (spec / "evidence").mkdir(parents=True)
+            (spec / "tasks.md").write_text(
+                "| 任务 | 需求 | 直接前置 | 责任角色 | 候选写入范围 | 状态 | 负责人 | 证据 |\n"
+                "|---|---|---|---|---|---|---|---|\n"
+                "| TASK-010-07 | FR-010-07 | - | 托管 | tests/ | Active | lead | - |\n",
+                encoding="utf-8",
+            )
+
+            def check(status, fields):
+                link = "[本包证据](evidence/TASK-010-07.md)"
+                (spec / "work.md").write_text(
+                    "| 子项 | 交付 | 附加前置 | 正常用例 | 反例 | 规模 | 环境 | 状态 | 负责人 | 证据 |\n"
+                    "|---|---|---|---|---|---|---|---|---|---|\n"
+                    f"| LBPORT-02 | Web 移动 | - | ok | err | 3 | Web-managed | {status} | lib26-web | {link} |\n"
+                    f"| LBPORT-05 | Web 桌面 | - | ok | err | 2 | Web-desktop-managed | Done | lead | {link} |\n",
+                    encoding="utf-8",
+                )
+                (spec / "evidence/TASK-010-07.md").write_text(
+                    "| 复核对象 | 用例 | 源码基线 | 制品标识 | 运行号 | 独立复核人 | 结论 |\n"
+                    "|---|---|---|---|---|---|---|\n"
+                    f"| LBPORT-02 | TEST-010-07 | {fields} |\n"
+                    "| LBPORT-05 | TEST-010-07 | fixture | Web 0123456789abcdef | desktop/run-1 | peer | 通过 |\n"
+                    "| TASK-010-07 | TEST-010-07 | - | - | - | - | 待复核 |\n",
+                    encoding="utf-8",
+                )
+                self._check_web_ledger(root)
+
+            pending = "- | - | - | - | 待复核"
+            signed = "fixture | Web 0123456789abcdef | mobile/run-2 | peer | 通过"
+            check("Blocked", pending)
+            check("Active", pending)
+            check("Review", pending)
+            check("Done", signed)
+            check("Done", signed.replace("0123456789abcdef", "0123456789ABCDEF" * 4))
+            with self.assertRaisesRegex(AssertionError, "premature_passing_verdict"):
+                check("Blocked", signed)
+            with self.assertRaisesRegex(AssertionError, "missing_reviewer"):
+                check("Done", pending)
+            for field, invalid, reason in (
+                ("mobile/run-2", "-", "missing_run_id"),
+                ("mobile/run-2", "desktop/run-1", "desktop run reused"),
+                ("mobile/run-2", r"Desktop\run-1", "desktop run reused"),
+                ("peer", "lib26-web", "self_review"),
+                ("0123456789abcdef", "unknown", "missing Web manifest digest"),
+                ("0123456789abcdef", "0123456789abcdee", "different Web manifests"),
+            ):
+                with self.subTest(field=field, invalid=invalid), self.assertRaisesRegex(AssertionError, reason):
+                    check("Done", signed.replace(field, invalid))
 
 
 if __name__ == "__main__":

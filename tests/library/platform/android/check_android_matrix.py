@@ -41,6 +41,7 @@ REQUIRED_VARIANTS = tuple(
     for language in LANGUAGES
 )
 COMMON_NATIVE_TOOL_KEYS = ("cmake", "ninja", "ndkToolchain", "aapt2")
+_RESOURCE_ROLES = ("resources", "world_resources")
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
 _GLES_LIBS = ("libGLESv3.so", "libGLESv2.so", "libGLESv1_CM.so", "libEGL.so")
@@ -88,6 +89,22 @@ def _unique_json_loads(raw: bytes, label: str) -> dict:
     return obj
 
 
+def _shipping_resources(files: dict) -> str:
+    """Only kits predating the separate shipping install may reuse both base archives."""
+    if not any(path.startswith("sdk/resources/ship/") for path in files):
+        return "resources"
+    for role in _RESOURCE_ROLES:
+        path = f"sdk/resources/ship/lib/libnova_{role}.a"
+        require(path in files, f"incomplete Android shipping resources: missing {path}")
+    # Only nova_resources compiles out the development source-map reader.
+    # The separate world bridge may be byte-identical across both installs.
+    require(
+        files["sdk/resources/ship/lib/libnova_resources.a"] != files.get("sdk/resources/lib/libnova_resources.a"),
+        "Android kit aliases development and stripped shipping resources",
+    )
+    return "resources/ship"
+
+
 def kit_input(folder: Path, pin: str, *, check_templates: bool = True) -> dict:
     """Pin and validate a single Android platform kit.json and its SDK/template tree."""
     require(_HEX64.fullmatch(pin) is not None, f"invalid kit pin: {pin!r}")
@@ -115,6 +132,7 @@ def kit_input(folder: Path, pin: str, *, check_templates: bool = True) -> dict:
     )
     for rel in common_archives:
         require(rel in files, f"Android kit missing required SDK archive {rel}")
+    _shipping_resources(files)
 
     gfx = {}
     for backend in BACKENDS:
@@ -174,20 +192,21 @@ def check_libraries(backend: str, profile: str, language: str, libraries: dict, 
     require(isinstance(libraries, dict), "receipt archives must be a JSON object")
 
     tier = "dev" if profile == "development" else "ship"
+    shipping_resources = _shipping_resources(installed)
+    resources = "resources" if profile == "development" else shipping_resources
     roles = (
         ("runtime", "runtime"),
         ("ship", "halo"),
         ("language", "language"),
         ("world", "world"),
-        ("resources", "resources"),
-        ("resources", "world_resources"),
+        *((resources, role) for role in _RESOURCE_ROLES),
         (f"graphics/{backend}/{tier}", "graphics"),
     )
     expected = {f"{directory}/lib/libnova_{role}.a" for directory, role in roles}
     require(libraries.keys() == expected, f"wrong Android archive set for {backend}/{profile}/{language}: {sorted(libraries.keys())}")
     for name, digest in libraries.items():
         require(
-            installed.get("sdk/" + name) == digest,
+            isinstance(digest, str) and installed.get("sdk/" + name) == digest,
             f"Android library differs from pinned kit SDK: {name}",
         )
 

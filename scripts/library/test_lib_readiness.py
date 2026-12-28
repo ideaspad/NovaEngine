@@ -352,6 +352,32 @@ class SyntheticReadinessTests(unittest.TestCase):
             self.assertEqual(parsed["engineering_gate"], "FAIL")
             self.assertEqual(parsed["product_release_gate"], "BLOCKED")
 
+    def test_single_outstanding_delivery_still_blocks_after_probe_signoff(self) -> None:
+        for item, environment in (("LBSHIP-04", "Android-devices"), ("LBSHIP-05", "Web-devices")):
+            with self.subTest(item=item):
+                payloads = _make_clean_payloads(
+                    open_units=[{
+                        "id": item,
+                        "parent": "TASK-010-13",
+                        "status": "Blocked",
+                        "owner": "fixture",
+                        "environment": environment,
+                        "category": "physical-device",
+                        "open_prereqs": [],
+                        "transitive_device_blockers": [],
+                        "review_verdict": "待实机",
+                    }],
+                    open_packages=[],
+                    all_legacy_ready=True,
+                    legacy_blockers=[],
+                )
+                result = readiness.run_readiness_dashboard(REPO_ROOT, runner=_dict_runner(payloads))
+                self.assertEqual(result.engineering_gate, "PASS")
+                self.assertEqual(result.product_release_gate, "BLOCKED")
+                self.assertEqual(result.physical_device_blocker_ids, (item,))
+                self.assertEqual(len(result.release_blocker_reasons), 1)
+                self.assertIn(item, result.release_blocker_reasons[0])
+
     def test_release_gate_honesty_conditions(self) -> None:
         # 1. Open TASK-010-14 alone keeps product_release_gate BLOCKED.
         p1 = _make_clean_payloads(
@@ -466,16 +492,22 @@ class LiveRepoReadinessTests(unittest.TestCase):
             ],
         )
         self.assertTrue(all(c["ok"] for c in payload["checks"]))
+        # Derive pending hardware rows independently from the two sign-off tables.
+        # The aggregator reads work.md through the evidence checker.
+        reviews = {}
+        for number in ("07", "13"):
+            md = REPO_ROOT / f"specs/010-library/evidence/TASK-010-{number}.md"
+            for line in md.read_text(encoding="utf-8").splitlines():
+                cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+                if len(cells) == 7 and cells[1] == f"TEST-010-{number}":
+                    reviews[cells[0]] = cells[-1]
+        devices = ("LBPORT-02", "LBPORT-03", "LBPORT-04", "LBSHIP-02", "LBSHIP-04", "LBSHIP-05")
+        pending = [item for item in devices if reviews[item] != "通过"]
+        self.assertTrue({"LBPORT-03", "LBSHIP-02", "LBSHIP-05"} <= set(pending))
+        self.assertEqual(payload["physical_device_blocker_ids"], pending)
         self.assertEqual(
-            payload["physical_device_blocker_ids"],
-            [
-                "LBPORT-02",
-                "LBPORT-03",
-                "LBPORT-04",
-                "LBSHIP-02",
-                "LBSHIP-04",
-                "LBSHIP-05",
-            ],
+            [(u["id"], u["review_verdict"]) for u in payload["physical_device_blockers"]],
+            [(item, reviews[item]) for item in pending],
         )
         self.assertEqual(payload["downstream_audit_blocker_ids"], ["LBAUDIT-01", "LBAUDIT-02"])
         self.assertEqual(
@@ -501,17 +533,13 @@ class LiveRepoReadinessTests(unittest.TestCase):
             "fault_coverage",
             "deterministic_builds",
             "doc_code_sync",
-            "LBPORT-02",
-            "LBPORT-03",
-            "LBPORT-04",
-            "LBSHIP-02",
-            "LBSHIP-04",
-            "LBSHIP-05",
             "TASK-010-14",
             "LBAUDIT-01",
             "LBAUDIT-02",
         ):
             self.assertIn(token, proc_txt.stdout)
+        section = proc_txt.stdout.split("Physical-Device Blockers:", 1)[1].split("\n\n", 1)[0]
+        self.assertEqual([line.split()[1] for line in section.splitlines() if line.strip()], pending)
 
 
 if __name__ == "__main__":

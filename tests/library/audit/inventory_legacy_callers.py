@@ -572,8 +572,8 @@ def _classify_domain_and_mapping(
             "force_status": "historical_baseline_retain" if is_doc else None,
             "retirement_action": "retain_historical_evidence" if is_doc else "wait_for_spec010_prerequisites",
             "rationale": (
-                "Desktop Web (LBSHIP-03) is Done; full legacy Web shell retirement waits "
-                "for mobile browser physical-device sign-off (LBPORT-02, LBSHIP-05)."
+                "Web shell retirement requires both desktop (LBPORT-05, LBSHIP-03) and "
+                "mobile browser sign-off (LBPORT-02, LBSHIP-05)."
             ),
         }
 
@@ -590,8 +590,8 @@ def _classify_domain_and_mapping(
             "force_status": "historical_baseline_retain" if is_doc else None,
             "retirement_action": "retain_historical_evidence" if is_doc else "wait_for_spec010_prerequisites",
             "rationale": (
-                "Android LIB shell and templates exist on disk, but LBPORT-04 is Blocked "
-                "and LBSHIP-04 awaits physical Android GLES3/Vulkan verification."
+                "Android shell retirement requires the managed probe (LBPORT-04) and "
+                "on-device GLES3, Vulkan 1.1 baseline and Vulkan 1.3 enhanced tests (LBSHIP-04)."
             ),
         }
 
@@ -607,8 +607,8 @@ def _classify_domain_and_mapping(
             "force_status": "historical_baseline_retain" if is_doc else None,
             "retirement_action": "retain_historical_evidence" if is_doc else "wait_for_spec010_prerequisites",
             "rationale": (
-                "iOS SPEC-010 managed and Metal library shell (LBPORT-03, LBSHIP-02) "
-                "are still Planned with no shells/ios/library/ or templates/library/ios/ yet."
+                "iOS shell retirement requires the managed probe (LBPORT-03) and "
+                "physical Metal verification (LBSHIP-02)."
             ),
         }
 
@@ -636,8 +636,8 @@ def _classify_domain_and_mapping(
             "force_status": None,
             "retirement_action": "wait_for_spec010_prerequisites",
             "rationale": (
-                "Legacy templates/web/ is replaced by templates/library/web/ for desktop "
-                "Web (LBSHIP-03 Done); full retirement waits on mobile Web (LBPORT-02/LBSHIP-05)."
+                "Replacing templates/web/ with templates/library/web/ requires desktop "
+                "Web (LBSHIP-03) and mobile Web (LBPORT-02, LBSHIP-05) sign-off."
             ),
         }
 
@@ -714,8 +714,8 @@ def _classify_domain_and_mapping(
                 "force_status": None,
                 "retirement_action": "wait_for_spec010_prerequisites",
                 "rationale": (
-                    "Legacy native_package / daScript Nano builder is superseded by per-platform "
-                    "LIB builders; full removal waits on Android (LBSHIP-04) and iOS (LBSHIP-02)."
+                    "Retiring the native_package / daScript Nano builder requires sign-off "
+                    "on Windows (LBSHIP-01), Android (LBSHIP-04) and iOS (LBSHIP-02)."
                 ),
             }
         if base_name in ("sdk_pack.py", "test_sdk_pack.py"):
@@ -954,8 +954,8 @@ def _classify_domain_and_mapping(
             "force_status": None,
             "retirement_action": "wait_for_spec010_prerequisites",
             "rationale": (
-                "Legacy Runtime2D Web host/budget suite is replaced by tests/library/platform/web/ "
-                "(LBSHIP-03 Done) and mobile_web/ (LBSHIP-05 Planned)."
+                "Web host and budget tests require desktop sign-off (LBSHIP-03), the "
+                "mobile probe (LBPORT-02) and both Android Chrome and iOS Safari (LBSHIP-05)."
             ),
         }
 
@@ -988,7 +988,7 @@ def _classify_domain_and_mapping(
             "force_status": None,
             "retirement_action": "wait_for_spec010_prerequisites",
             "rationale": (
-                "Legacy Android game test waits for LBPORT-04 and LBSHIP-04 physical device sign-off."
+                "Retiring the legacy Android game test requires LBPORT-04 and LBSHIP-04 device sign-off."
             ),
         }
 

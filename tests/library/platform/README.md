@@ -12,12 +12,26 @@
 | 路径 | 安装内容 |
 | --- | --- |
 | `runtime`、`ship`、`language` | Runtime、Halo、Language 和对应生成绑定 |
-| `world`、`resources` | World、Resources 及 WorldResources |
+| `world` | World |
+| `resources`、`resources/ship` | 开发、发行两套 Resources 及 WorldResources |
 | `graphics/dev`、`graphics/ship` | 所选平台的两套 Graphics 安装 |
 | `coreclr` | Windows 的 CoreClr 适配器 |
 
 3. 使用 [09 的工程样例](../../../specs/010-library/contracts/project-sample.md) 构建 A、B 各一份。给每个目标和档位重新选择目录。两份必须有一致的目标、档位、ABI、内容构建计划和兼容摘要，目录版本须不同。分别提供发布时冻结的 `delivery.json` 摘要。开发目录还必须带有匹配的 `sources.json`，发行目录不得携带该文件。
 4. 各次任务使用不同仓外目录，程序返回非零时保留现场。检查 SDK、源码、工具和编译环境的来源后再启动构建。摘要用来确认与之前冻结的输入一致。不要从待验证目录现场重算一个新摘要当作批准依据。
+
+## Windows 和 Web 的资源库分档
+
+本轮变动只涉及桌面 SDK 的安装布局、选库和核验。旧布局在编译发行应用时仍可能链接到能读取开发映射的资源库。新版把两档安装到同一 SDK 的不同前缀，两个语言入口采用相同选择。运行时 API、ABI 和部署清单格式保持不变。更换构建器或 SDK 后会产生新的工具包摘要和应用标识。
+
+| 使用档位 | 从 SDK 根计算的安装前缀 | NovaResources 配置 | 两个链接目标 |
+| --- | --- | --- | --- |
+| 开发 | `resources/` | `NOVA_RESOURCES_SHIPPING_STRIP=OFF` | `Nova::Resources`、`Nova::WorldResources` |
+| 发行 | `resources/ship/` | `NOVA_RESOURCES_SHIPPING_STRIP=ON` | `Nova::Resources`、`Nova::WorldResources` |
+
+迁移时，使用同一源码、编译器、Runtime 与 World，在两个独立构建目录配置 `engine/asset/library`。两次均开启 `NOVA_RESOURCES_WORLD`、关闭 `NOVA_WORLD_UPDATES`，按上表设置裁剪选项并安装。裁剪属性由 `Nova::Resources` 导出。两个目标都应从档位所选前缀解析，桥接库本身的字节可以相同。重新生成并独立冻结整个 SDK 的 `sdk.json`，重新导出工具包，重建应用并逐端运行。
+
+新版构建入口要求发行库独立安装。缺失、混档或把开发版核心库复制到发行前缀均应报错。保留旧工具包、报告及应用的原始摘要。复核旧归档可以使用下文的只读检查，也可以用与原包配套的 `verify`。历史实机记录继续绑定原应用，不能迁移到重新编译的制品。
 
 ## 导出、移位与编译
 
@@ -63,3 +77,17 @@ python -B tests/library/platform/check_matrix.py --project $game --out $report -
 可在同一命令追加 `--archive $zipDirectory`，输出到新目录。按目标、档位和语言各写一份 ZIP，仅含 `receipt.json` 和对应的 `app/`。报告的 `archives` 逐件记录文件名、字节数和 SHA-256。先用签收时保留的报告摘要核对报告和压缩档，再到独立空目录解压。将解压目录和报告内该组的 `receipt` 传给同一目标工具包的 `verify`。部署时仍只使用 `app/`。引用桌面 Web 包继续做移动浏览器验收时应一并核对站点实际返回的文件。
 
 本样例中 `p/` 和 `q/` 分别是 V05 的 A、B 两份已烘焙内容，运行中切换共享目录。任务 12 的单预览实例局部覆盖使用另一套用例与证据。托管项目还有两组单独的诊断构建，分别改变透明度、触发异常并验证恢复。它们不进入标准四包统计。
+
+## 在另一台机器核对交付包
+
+将本次 `check_matrix.py --archive` 输出的报告和 ZIP 目录一起交付。复核人从签收记录取得 `$reportPin`，使用 Python 3.11 或更新版本执行下面的命令。只需 [check_deployment.py](check_deployment.py) 和 Python 标准库。工具只读文件，不解压到磁盘，也不启动应用。
+
+```powershell
+python -I -B tests/library/platform/check_deployment.py --matrix $report --pin $reportPin --packages $zipDirectory
+```
+
+默认要求 Windows 和 Web 各四份标准包。单端构建的报告需显式追加 `--target windows` 或 `--target web`。该选项声明报告的完整范围，不能用于跳过双端报告中缺失的包。若 ZIP 存在报告旁的 `packages/` 目录，可省略 `--packages`。
+
+核对范围包括报告摘要、目标与档位、压缩档的文件名和字节、应用回执、工程与构建标识，以及每个部署文件的摘要。成功输出中 `files` 只计 `app/` 下的文件，`bytes` 是全部 ZIP 的字节总数。拒绝时退出码非零。交付物与清单相符时仍为 `execution=not_run`。构建来源检查、应用实跑、移动浏览器同版复验仍要分别完成。
+
+可在仓库根用 `python -B tests/library/platform/test_deployment.py -v` 运行独立测试。

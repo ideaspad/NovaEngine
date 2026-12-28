@@ -6,6 +6,7 @@ Simulators, Chrome/Firefox/Edge/Opera on iOS, desktop browsers, unpinned or
 swapped site bytes, and shipping sources.json leaks. Emits both
 `nova.platform.mobile_web.http_capture.v1` and a `nova.platform.mobile_web.session.v1`
 template with `serverClosed=true` only after the local HTTP server is shut down.
+Run `assemble --help` for offline replay of the completed Safari records.
 """
 from __future__ import annotations
 
@@ -42,6 +43,10 @@ from verify_mobile import (  # noqa: E402
     _verify_events,
     _verify_http_responses,
     load_frozen_web_matrix,
+    verify_safari_downloads,
+    validate_ios_safari_user_agent,
+    validate_ios_browser_version,
+    validate_ios_device_info,
 )
 
 BROWSER_TARGET = "ios-safari"
@@ -56,83 +61,6 @@ _MIME = {
     ".json": "application/json; charset=utf-8",
     ".webmanifest": "application/manifest+json; charset=utf-8",
 }
-
-_DESKTOP_OR_BOT_UA_TOKENS = (
-    "headlesschrome",
-    "windows nt",
-    "win64",
-    "wow64",
-    "macintosh",
-    "x11;",
-    "cros ",
-    "android",
-    "simulator",
-    "iphonesimulator",
-    "ipadsimulator",
-    "headless",
-    "webdriver",
-    "playwright",
-    "curl/",
-    "python-urllib",
-    "python-requests",
-)
-
-_NON_SAFARI_IOS_UA_TOKENS = (
-    "crios/",
-    "fxios/",
-    "edgios/",
-    "opios/",
-    "chrome/",
-    "firefox/",
-    "edg/",
-    "duckduckgo/",
-    "yabrowser/",
-    "gsa/",
-    "brave/",
-)
-
-_NON_SAFARI_BROWSER_VERSION_TOKENS = (
-    "chrome",
-    "crios",
-    "firefox",
-    "fxios",
-    "edge",
-    "edgios",
-    "opera",
-    "opios",
-    "simulator",
-    "emulator",
-    "headless",
-)
-
-_SIMULATOR_OR_NON_IOS_TOKENS = (
-    "simulator",
-    "emulator",
-    "virtual",
-    "x86_64",
-    "i386",
-    "macbook",
-    "imac",
-    "mac mini",
-    "mac studio",
-    "mac pro",
-    "android",
-    "windows",
-    "linux",
-)
-
-_EXTRA_SOFTWARE_OR_SIM_RENDERERS = (
-    "apple software",
-    "paravirtual",
-    "simulator",
-    "emulator",
-    "swiftshader",
-    "llvmpipe",
-    "softpipe",
-    "mesa offscreen",
-    "microsoft basic render",
-    "software rasterizer",
-)
 
 _SAFARI_VERSION_RE = re.compile(r"\bVersion/([0-9]+(?:\.[0-9]+)*)\b", re.IGNORECASE)
 _NOVA_WEB_LINE_RE = re.compile(r"\bNOVA_WEB\s+(\{.*\})\s*$")
@@ -160,22 +88,6 @@ def _loads_strict_json(raw: bytes | str, label: str) -> Any:
         raise MobileWebError(f"invalid JSON in {label}: {exc}") from exc
 
 
-def validate_ios_safari_user_agent(ua: object) -> str:
-    """Validate that a User-Agent string belongs to physical iPhone/iPad Safari."""
-    _require(_is_str(ua) and len(ua.strip()) >= 12, "missing or invalid iOS Safari userAgent")
-    cleaned = ua.strip()
-    ua_low = cleaned.casefold()
-    for bad in _DESKTOP_OR_BOT_UA_TOKENS:
-        _require(bad not in ua_low, f"desktop, simulator, or non-iOS userAgent rejected: {bad}")
-    for bad in _NON_SAFARI_IOS_UA_TOKENS:
-        _require(bad not in ua_low, f"non-Safari iOS browser userAgent rejected: {bad}")
-    _require("iphone" in ua_low or "ipad" in ua_low,
-             f"ios-safari requires iPhone or iPad userAgent, got: {cleaned!r}")
-    _require("applewebkit/" in ua_low and "version/" in ua_low and "safari/" in ua_low,
-             f"ios-safari requires genuine Safari WebKit userAgent, got: {cleaned!r}")
-    return cleaned
-
-
 def extract_safari_version_from_ua(ua: str) -> str:
     """Extract a normalized 'Safari <version>' string from a validated iOS Safari UA."""
     validate_ios_safari_user_agent(ua)
@@ -184,125 +96,18 @@ def extract_safari_version_from_ua(ua: str) -> str:
     return f"Safari {match.group(1)}"
 
 
-def validate_ios_browser_version(browser_version: object) -> str:
-    """Validate browserVersion identifies Safari and not Chrome/Firefox/Edge/Simulator."""
-    _require(_is_str(browser_version) and browser_version.strip(), "missing browserVersion")
-    cleaned = browser_version.strip()
-    low = cleaned.casefold()
-    for bad in _NON_SAFARI_BROWSER_VERSION_TOKENS:
-        _require(bad not in low, f"non-Safari or simulated browserVersion rejected: {cleaned!r}")
-    _require("safari" in low, f"ios-safari requires Safari browserVersion, got: {cleaned!r}")
-    return cleaned
-
-
-def validate_ios_device_info(device: object) -> dict[str, Any]:
-    """Validate physical iPhone/iPad hardware metadata and reject Simulator/non-iOS devices."""
-    _require(isinstance(device, dict), "device info must be an object")
-    if "isSimulator" in device:
-        _require(_is_bool(device["isSimulator"]) and device["isSimulator"] is False,
-                 "iOS Simulator rejected (isSimulator != false)")
-    if "emulated" in device:
-        _require(_is_bool(device["emulated"]) and device["emulated"] is False,
-                 "emulated device rejected (emulated != false)")
-    if "reality" in device:
-        reality = device["reality"]
-        _require(_is_str(reality) and reality.casefold() == "physical",
-                 f"non-physical device rejected (reality={reality!r})")
-
-    device_id = device.get("deviceId")
-    _require(_is_str(device_id) and device_id.strip(), "missing physical iOS deviceId/UDID")
-    device_id = device_id.strip()
-    id_low = device_id.casefold()
-    _require(not any(tok in id_low for tok in ("simulator", "emulator", "virtual"))
-             and not id_low.startswith(("sim-", "emulator-")),
-             f"simulator or emulator deviceId rejected: {device_id!r}")
-
-    model = device.get("deviceModel")
-    _require(_is_str(model) and model.strip(), "missing physical iOS deviceModel")
-    model = model.strip()
-    model_low = model.casefold()
-    for bad in _SIMULATOR_OR_NON_IOS_TOKENS:
-        _require(bad not in model_low, f"simulator or non-iOS deviceModel rejected: {model!r}")
-    _require("iphone" in model_low or "ipad" in model_low,
-             f"ios-safari requires physical iPhone/iPad deviceModel, got: {model!r}")
-
-    os_ver = device.get("osVersion")
-    _require(_is_str(os_ver) and os_ver.strip(), "missing iOS/iPadOS osVersion")
-    os_ver = os_ver.strip()
-    os_low = os_ver.casefold()
-    for bad in ("simulator", "emulator", "macos", "mac os", "android", "windows", "linux"):
-        _require(bad not in os_low, f"non-physical or non-iOS osVersion rejected: {os_ver!r}")
-    _require(os_low.startswith("ios ") or os_low.startswith("ipados "),
-             f"osVersion must start with 'iOS ' or 'iPadOS ', got: {os_ver!r}")
-
-    result: dict[str, Any] = {
-        "deviceId": device_id,
-        "deviceModel": model,
-        "osVersion": os_ver,
-    }
-
-    if "abi" in device and device["abi"] is not None:
-        abi = device["abi"]
-        _require(_is_str(abi) and abi.strip(), "invalid abi")
-        abi = abi.strip()
-        abi_low = abi.casefold()
-        _require(abi_low.startswith("arm64") and "sim" not in abi_low,
-                 f"physical iOS device requires arm64 ABI, got: {abi!r}")
-        result["abi"] = abi
-
-    if "hardwarePlatform" in device and device["hardwarePlatform"] is not None:
-        hp = device["hardwarePlatform"]
-        _require(_is_str(hp) and hp.strip(), "invalid hardwarePlatform")
-        hp = hp.strip()
-        _require("simulator" not in hp.casefold() and "x86" not in hp.casefold(),
-                 f"simulator hardwarePlatform rejected: {hp!r}")
-        result["hardwarePlatform"] = hp
-
-    if "productType" in device and device["productType"] is not None:
-        pt = device["productType"]
-        _require(_is_str(pt) and pt.strip(), "invalid productType")
-        pt = pt.strip()
-        pt_low = pt.casefold()
-        _require((pt_low.startswith("iphone") or pt_low.startswith("ipad"))
-                 and "simulator" not in pt_low,
-                 f"invalid physical iOS productType: {pt!r}")
-        result["productType"] = pt
-
-    if "browserVersion" in device and device["browserVersion"] is not None:
-        result["browserVersion"] = validate_ios_browser_version(device["browserVersion"])
-
-    return result
-
-
 def validate_ios_safari_environment(env: object) -> dict[str, Any]:
     """Validate a complete `session.environment` record for physical iOS Safari."""
     _require(isinstance(env, dict), "session.environment must be an object")
     _verify_device_environment(BROWSER_TARGET, env)
-    validate_ios_safari_user_agent(env.get("userAgent"))
-    validate_ios_browser_version(env.get("browserVersion"))
-    validate_ios_device_info({
-        "deviceId": env.get("deviceId"),
-        "deviceModel": env.get("deviceModel"),
-        "osVersion": env.get("osVersion"),
-        "browserVersion": env.get("browserVersion"),
-        "emulated": env.get("emulated"),
-    })
-    plat = env.get("platform")
-    _require(_is_str(plat) and plat.strip() in ("iPhone", "iPad"),
-             f"ios-safari requires navigator.platform 'iPhone' or 'iPad', got: {plat!r}")
-    ren = env.get("webglRenderer")
-    _require(_is_str(ren) and ren.strip(), "missing webglRenderer")
-    ren_low = ren.casefold()
-    for bad in _EXTRA_SOFTWARE_OR_SIM_RENDERERS:
-        _require(bad not in ren_low, f"simulator or software WebGL renderer rejected: {ren!r}")
     return {
         "deviceId": env["deviceId"].strip(),
         "deviceModel": env["deviceModel"].strip(),
         "osVersion": env["osVersion"].strip(),
         "browserVersion": env["browserVersion"].strip(),
-        "platform": plat.strip(),
+        "platform": env["platform"].strip(),
         "webglVendor": env["webglVendor"].strip(),
-        "webglRenderer": ren.strip(),
+        "webglRenderer": env["webglRenderer"].strip(),
         "maxTouchPoints": env["maxTouchPoints"],
     }
 
@@ -777,7 +582,7 @@ def _validate_captured_http_responses(
             "sha256": digest,
         })
     if require_complete:
-        _verify_http_responses(validated, expected_files, profile)
+        _verify_http_responses(validated, expected_files, profile, no_store=True)
     return validated
 
 
@@ -890,6 +695,7 @@ def build_session_template(
         "observation": {
             "novaInspectPresent": None,
             "novaInspectAfterStop": None,
+            "rotation": [],
         },
     }
 
@@ -959,6 +765,7 @@ def assemble_ios_safari_session(
     validated_responses = _validate_captured_http_responses(
         http_capture.get("httpResponses"), build["files"], build["profile"], require_complete=True,
     )
+    verify_safari_downloads(matrix_info, pkg_key, validated_responses)
     _verify_events(events, build, observation)
 
     return {
@@ -979,8 +786,9 @@ def assemble_ios_safari_session(
 def _write_json_new(path: Path, payload: dict[str, Any]) -> str:
     _require(not os.path.lexists(path), f"refusing to overwrite existing output: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
-    raw = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    path.write_bytes(raw)
+    raw = (json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
+    with path.open("xb") as stream:
+        stream.write(raw)
     return _sha256_bytes(raw)
 
 
@@ -1014,7 +822,82 @@ def _resolve_device_from_args(args: argparse.Namespace) -> dict[str, Any]:
     return validate_ios_device_info(raw_device)
 
 
+def _assemble_cli(argv: list[str]) -> int:
+    """Combine independently pinned inputs from one completed Safari run, without starting a server."""
+    from check_touch_rotation_lifecycle import verify_capture_log_data
+
+    parser = argparse.ArgumentParser(
+        prog="run_ios_safari.py assemble",
+        description="Replay the HTTP capture, completed observation template and raw Safari console export.",
+    )
+    for name in ("matrix", "capture", "observations", "console"):
+        parser.add_argument("--" + name, type=Path, required=True)
+        parser.add_argument("--" + name + "-pin", required=True, help="Independent SHA-256 of the input file")
+    parser.add_argument("--package-key", required=True)
+    parser.add_argument("--out", type=Path, required=True, help="New session.v1 file")
+    args = parser.parse_args(argv)
+    try:
+        _require(not os.path.lexists(args.out), f"refusing to overwrite existing output: {args.out}")
+        info = load_frozen_web_matrix(args.matrix, args.matrix_pin)
+        capture = load_pinned_http_capture(args.capture, args.capture_pin)
+        observed = _load_pinned_json(args.observations, args.observations_pin)
+        _require(observed.get("schema") == SESSION_SCHEMA and observed.get("events") == [],
+                 "use the completed template with events left empty for the pinned console log")
+        _require(capture.get("browserTarget") == BROWSER_TARGET and capture.get("packageKey") == args.package_key,
+                 "Safari capture is for a different target or package")
+        _require(observed.get("serverClosed") is True, "template does not record server shutdown")
+        for key in ("matrixPin", "browserTarget", "packageKey", "receiptPin", "buildId"):
+            _require(observed.get(key) == capture.get(key), f"template {key} mismatch with HTTP capture")
+        _require(capture.get("syntheticControlOnly", False) is False and
+                 observed.get("syntheticControlOnly", False) is False,
+                 "synthetic controls cannot supply a physical Safari session")
+        env, observation = observed.get("environment"), observed.get("observation")
+        _require(isinstance(env, dict) and isinstance(observation, dict) and "rotation" in observation,
+                 "complete environment and observation.rotation before assembly")
+        _require("novaInspectAfterStop" in observation and observation["novaInspectAfterStop"] is None,
+                 "missing or inconsistent post-stop observation")
+        uas = capture.get("observedUserAgents")
+        _require(isinstance(uas, list) and uas and all(ua == env.get("userAgent") for ua in uas),
+                 "Safari user agent does not match the HTTP capture")
+        # Re-create immutable fields with the same defaults and explicit browser version
+        # used by the server. Validate observations separately as 200.0 == 200 in Python.
+        expected = build_session_template(
+            info, args.package_key, capture.get("device"), capture.get("httpResponses"),
+            server_closed=True, observed_user_agents=uas,
+        )
+        for key, value in expected["environment"].items():
+            if key not in ("maxTouchPoints", "webglVendor", "webglRenderer"):
+                _require(key in env and env[key] == value, f"template environment.{key} mismatch")
+        build = info["builds"][args.package_key]
+        _validate_captured_http_responses(observed.get("httpResponses"), build["files"], build["profile"],
+                                          require_complete=True)
+        _require(observed["httpResponses"] == expected["httpResponses"], "template httpResponses mismatch")
+        _check_plain(args.console)
+        _require(args.console.is_file() and _is_digest(args.console_pin), "invalid console file or pin")
+        raw = args.console.read_bytes()
+        _require(_sha256_bytes(raw) == args.console_pin, "console digest mismatch")
+        text = raw.decode("utf-8")
+        events = parse_nova_web_console_lines(text)
+        _require(len(events) == sum(bool(re.search(r"\bNOVA_WEB\b", line)) for line in text.splitlines()),
+                 "malformed NOVA_WEB entry in console log")
+        session = assemble_ios_safari_session(info, capture, env, events, observation)
+        verify_capture_log_data(session, matrix_info=info)
+        session_pin = _write_json_new(args.out, session)
+    except (OSError, ValueError, TypeError, KeyError, RecursionError, OverflowError) as exc:
+        print(f"Safari session assembly failed: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps({
+        "written": str(args.out), "packageKey": args.package_key, "matrixPin": args.matrix_pin,
+        "capturePin": args.capture_pin, "observationsPin": args.observations_pin,
+        "consolePin": args.console_pin, "sessionPin": session_pin,
+    }, sort_keys=True))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
+    args_in = sys.argv[1:] if argv is None else argv
+    if args_in[:1] == ["assemble"]:
+        return _assemble_cli(args_in[1:])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--matrix", type=Path, required=True)
     parser.add_argument("--matrix-pin", required=True)
@@ -1085,7 +968,8 @@ def main(argv: list[str] | None = None) -> int:
             "instruction": (
                 "Open URL in physical iOS Safari (not Simulator, Chrome, or Firefox), "
                 "execute touch, touchcancel, rotation, hide/resume, WebGL2 context loss/recovery, "
-                "post-recovery touch, and quit, capture Safari Web Inspector NOVA_WEB logs, then press Enter."
+                "post-recovery touch, and quit. Save the NOVA_WEB console export and two viewport samples "
+                "before and after rotation. Press Enter, then use assemble with a completed template."
             ),
         }, indent=2, sort_keys=True), flush=True)
         input()

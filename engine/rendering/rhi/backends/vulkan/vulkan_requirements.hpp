@@ -697,7 +697,9 @@ struct Startup {
             }
 
             if (requestedPath == PathRequest::Auto) {
-                adapter.candidatePath = adapter.supportedPath;
+                // ADR-0028 / RFC-0015: auto selects the same two paths in production and validation.
+                // Keep Modern as a capability, available only to an explicit validation request.
+                adapter.candidatePath = enhancedComplete ? ExecutionPath::Enhanced : ExecutionPath::Classic;
             } else if (!IsKnownPathRequest(requestedPath)) {
                 adapter.candidatePath = ExecutionPath::Unready;
                 adapter.restrictionReasons |= RestrictionForcedPathUnsupported;
@@ -715,8 +717,7 @@ struct Startup {
             }
 
             if (adapter.candidatePath != ExecutionPath::Unready) {
-                // Candidate priority: enhanced > modern > classic.
-                // Keep enumeration order within a tier without borrowing features across adapters.
+                // Rank the chosen path, not raw capability. Keep enumeration order within a tier.
                 if (eligible == 0 || PathRank(adapter.candidatePath) > PathRank(candidatePath)) {
                     selected = examined;
                     candidatePath = adapter.candidatePath;
