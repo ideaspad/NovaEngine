@@ -29,7 +29,7 @@ POINTS = [client(x, y) for y in (311, 26) for x in (449, 480, 511)]
 
 def references():
     """Choose opaque texels using quad.hlsl nearest sampling at pixel centers."""
-    art = ROOT / "samples/library/StarfallArt/p"
+    art = ROOT / "games/Starfall/Assets/p"
     panel = (192, 78, 576, 224)
     button = (360, 330, 240, 72)
     boxes = {name.lower(): panel for name in PANEL}

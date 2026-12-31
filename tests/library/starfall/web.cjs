@@ -33,7 +33,7 @@ function outputFolder(out, app) {
 // Independent visual oracle. Compare the compositor screenshot against source
 // pixels, never against a game callback or a previous run's screenshots.
 function reference(PNG, name, [x, y, w, h], hashes) {
-    const bytes = fs.readFileSync(path.join(root, 'samples/library/StarfallArt/p', name + '.png'));
+    const bytes = fs.readFileSync(path.join(root, 'games/Starfall/Assets/p', name + '.png'));
     hashes[name] = sha(bytes);
     const art = PNG.sync.read(bytes);
     const samples = [];

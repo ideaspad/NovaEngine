@@ -34,7 +34,7 @@ def main():
     subprocess.run([sys.executable, "-B", SDK / "generate.py", "--no-halo", "--platform", "windows",
                     "--build-id", fixture, "--out", out], cwd=out, env=env, check=True, timeout=30)
     for path in (HERE / "PortTests.cs", HERE / "Lifecycle.cs", HERE / "PortTests.csproj",
-                 ROOT / "samples/library/Starport/Game.cs",
+                 ROOT / "games/Starport/Game.cs",
                  SDK / "Nova.Game.cs", SDK / "Nova.UI.cs", SDK / "Nova.Vfx.cs"):
         dest = out / path.name
         shutil.copyfile(path, dest)

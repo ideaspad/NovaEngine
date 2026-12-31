@@ -54,7 +54,7 @@ def sequence(folder):
 
 @cache
 def art(slot):
-    return decode_png((ROOT / f"samples/library/StarportArt/p/{slot:02}.png").read_bytes())
+    return decode_png((ROOT / f"games/Starport/Assets/p/{slot:02}.png").read_bytes())
 
 
 def close(a, b):

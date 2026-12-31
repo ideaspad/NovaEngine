@@ -22,7 +22,7 @@ def main():
     if any(p.exists() or p.is_relative_to(ROOT) for p in (out, art, content)):
         parser.error("Choose a fresh external prefix for source, art and content")
     for theme in ("p", "q"):
-        shutil.copytree(SAMPLES / "StarfallArt" / theme, art / theme)
+        shutil.copytree(ROOT / "games/Starfall/Assets" / theme, art / theme)
         for slot in ("title", "start", "resume", "retry", "won", "lost"):
             shutil.copyfile(SAMPLES / "RelayArt" / (slot + ".png"), art / theme / (slot + ".png"))
     subprocess.run([sys.executable, "-B", str(SAMPLES / "cook_starfall.py"), "--out", str(content),

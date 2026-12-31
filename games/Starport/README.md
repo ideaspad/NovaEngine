@@ -6,7 +6,7 @@
 
 ## 从现有 PNG 构建
 
-在项目根目录使用仓外全新目录。平台 SDK 使用无 Halo 配置，按 [Android 指南](../../../ci/library/android/README.md)配置工具链与独立签名。
+[Assets](Assets/) 中的两套 PNG 随仓库提供。运行和构建不需要旧 APK。在项目根目录使用仓外全新目录。平台 SDK 使用无 Halo 配置，按 [Android 指南](../../ci/library/android/README.md)配置工具链与独立签名。
 
 ```powershell
 $run = Join-Path $env:TEMP ("Starport-" + [guid]::NewGuid().ToString('N'))
@@ -27,4 +27,4 @@ python -I -B -S tests/library/starport/extract.py --apk $apk --out "$run/origina
 python -B samples/library/starport_art.py --art "$run/original/art" --verify
 ```
 
-[提取工具](../../../tests/library/starport/extract.py)只处理公开内容格式。[美术构建脚本](../starport_art.py)在构建时合成标题和按钮，所有字形来自游戏内的 alphabet。未在运行时加载外部字体。
+[提取工具](../../tests/library/starport/extract.py)只处理公开内容格式。[美术构建脚本](../../samples/library/starport_art.py)在构建时合成标题和按钮，所有字形来自游戏内的 alphabet。未在运行时加载外部字体。

@@ -19,4 +19,4 @@ TEXTURES = (
 )
 
 if __name__ == "__main__":
-    main(Theme("starfall", TEXTURES, 0x5FA1100000000001, "5fa1100000000100"), HERE / "StarfallArt", __doc__)
+    main(Theme("starfall", TEXTURES, 0x5FA1100000000001, "5fa1100000000100"), HERE.parents[1] / "games/Starfall/Assets", __doc__)

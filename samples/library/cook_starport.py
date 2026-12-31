@@ -14,4 +14,4 @@ from cook_themes import Theme, main
 
 if __name__ == "__main__":
     names = tuple(f"{index:02d}" for index in range(16))
-    main(Theme("starport", names, 0x57A2700000000001, "57a2700000000100"), HERE / "StarportArt", __doc__)
+    main(Theme("starport", names, 0x57A2700000000001, "57a2700000000100"), HERE.parents[1] / "games/Starport/Assets", __doc__)

@@ -125,7 +125,7 @@ def bake(art):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--art", type=Path, required=True)
-    parser.add_argument("--out", type=Path, default=HERE / "StarportArt")
+    parser.add_argument("--out", type=Path, default=HERE.parents[1] / "games/Starport/Assets")
     parser.add_argument("--verify", action="store_true")
     args = parser.parse_args()
     themes = bake(args.art)

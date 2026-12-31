@@ -14,6 +14,8 @@ NovaEngine 面向可长期维护、跨平台交付的商业二维游戏。目标
 
 **工具对照结果。** [正式试验](specs/011-refactor/evidence/TASK-011-14.md#正式一次对照的结果)两组各通过 0/60，暂停切换默认工具。[公开双卡练习](tests/refactor/acceptance/placement/README.md)把实例选择、项目授权、预览和写后重读分开。运行[离线复验](specs/011-refactor/plan.md#离线重验公开候选)可以核对原答，即使不调用模型也能检查错误目标和过期批准。
 
+**随仓测试游戏**　[游戏目录与检查命令](games/README.md) · [《星潮》横屏飞行射击](games/Starfall/README.md) · [《星港》竖屏火箭与双语交互](games/Starport/README.md)。两款游戏的 C# 源码和 PNG 素材随 Git 一起维护。
+
 **原有 LIB 研发与交付**　先看[总纲与架构图](docs/architecture.md)、[已定边界](docs/adr/0033-engine-library.md)，再按 [SPEC-010 开发交接](specs/010-library/plan.md)选择[可执行子项](specs/010-library/work.md)。用 `python -B scripts/board.py --phase LIB` 查前置，按[协作规程](docs/engineering/COLLABORATION.md)登记后写入。设计与平台可行性分开验收。
 
 **第一次接手**　看板只筛前置。若仍从首项开始，读 [LBBASE-01 仓外消费者](specs/010-library/contracts/first-consumer.md)，再照[领任务和交证示例](specs/010-library/contracts/dispatch.md)检查实际写权和证据。以下历史批次的调度顺序、旧 VM 和固定步测试仅用于复核对应版本。

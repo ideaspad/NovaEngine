@@ -6,7 +6,7 @@
     <Nullable>enable</Nullable>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <EnableDefaultItems>false</EnableDefaultItems>
-    <Sample>../../../../samples/library/Starfall</Sample>
+    <Sample>../../../../games/Starfall</Sample>
     <SdkSources>../../../../sdk/csharp</SdkSources>
   </PropertyGroup>
   <ItemGroup>

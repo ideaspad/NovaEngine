@@ -34,7 +34,7 @@ def main():
     subprocess.run([sys.executable, "-B", SDK / "generate.py", "--no-halo", "--platform", "windows",
                     "--build-id", fixture, "--out", out], cwd=out, env=env, check=True, timeout=30)
     for path in [HERE / "Program.cs", SDK / "Nova.Game.cs", SDK / "Nova.UI.cs", SDK / "Nova.Vfx.cs",
-                 *(ROOT / "samples/library/Starfall").glob("*.cs")]:
+                 *(ROOT / "games/Starfall").glob("*.cs")]:
         shutil.copyfile(path, out / path.name)
     (out / "NuGet.Config").write_text(
         "<configuration><packageSources><clear/></packageSources></configuration>", encoding="utf-8")

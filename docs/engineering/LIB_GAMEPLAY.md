@@ -1,6 +1,6 @@
 # 从 Starfall 做第一个 C# 游戏
 
-这篇指南带你在 Windows 上编译并运行横屏游戏 [Starfall 星潮](../../samples/library/Starfall/Game.cs)，再把它改成一个点击换道、触发星光的小游戏。两次构建共用同一套 SDK 和图片。游戏逻辑写在 C#，平台工具负责构建原生窗口、D3D12 和随包的 CoreCLR。
+这篇指南带你在 Windows 上编译并运行横屏游戏 [Starfall 星潮](../../games/Starfall/Game.cs)，再把它改成一个点击换道、触发星光的小游戏。两次构建共用同一套 SDK 和图片。游戏逻辑写在 C#，平台工具负责构建原生窗口、D3D12 和随包的 CoreCLR。
 
 **怎么玩**　点 LAUNCH，飞船默认在左航道。点击屏幕左右半边切换航道，飞船自动射击。第一颗水晶在左，之后每波换边。避开陨石和无人机，初始有一面护盾和三条命。坚持 25 秒并收集八颗水晶中的至少六颗就能获胜。右上角可以暂停，结算后点 PLAY AGAIN 重玩。
 
@@ -30,7 +30,7 @@ $sdk = "$run/windows/sdk"
 
 ## 2. 把图片和源码准备好
 
-[内容脚本](../../samples/library/cook_starfall.py) 把 `samples/library/StarfallArt/` 中的两套 PNG 转为 Windows 发行档可加载的资源。[组装脚本](../../tests/library/starfall/assemble.py) 把游戏、SDK 和纹理表复制到仓外。后续直接编辑 `$game` 中的副本。
+[内容脚本](../../samples/library/cook_starfall.py) 把 `games/Starfall/Assets/` 中的两套 PNG 转为 Windows 发行档可加载的资源。[组装脚本](../../tests/library/starfall/assemble.py) 把游戏、SDK 和纹理表复制到仓外。后续直接编辑 `$game` 中的副本。
 
 ```powershell
 $content = "$run/content"
@@ -124,9 +124,9 @@ internal sealed class TapShip : Game2D
 
 ### 让对象跨帧移动
 
-[飞船绘制](../../samples/library/Starfall/Flight.cs) 将规则层的中心坐标转换成屏幕左上角和宽高。[GameObject2D](../../sdk/csharp/Nova.Game.cs) 的 `ObjectId` 标识对象，`Tag` 标记绘制命令，`Texture` 选择图片。对象身份在构造时固定，标记和图片可在后续帧改变。保持同一个非零 ID，每帧提交一次，换图和调整绘制顺序都能保留 [World 中的实体](../../templates/library/shared/world_objects.hpp)。
+[飞船绘制](../../games/Starfall/Flight.cs) 将规则层的中心坐标转换成屏幕左上角和宽高。[GameObject2D](../../sdk/csharp/Nova.Game.cs) 的 `ObjectId` 标识对象，`Tag` 标记绘制命令，`Texture` 选择图片。对象身份在构造时固定，标记和图片可在后续帧改变。保持同一个非零 ID，每帧提交一次，换图和调整绘制顺序都能保留 [World 中的实体](../../templates/library/shared/world_objects.hpp)。
 
-设置 `Visible = false` 或漏画一帧，提交时会移除对应的 World 实体。C# 字段仍在，下次绘制会重新创建实体。要像 Starfall 一样暂停，继续画原来的对象，仅暂停推进[模拟](../../samples/library/Starfall/Simulation.cs)。光晕、阴影和背景可以直接调用 `frame.Draw`，默认的 `objectId = 0` 只绘制本帧。一个对象的多个装饰层不要重复使用同一个非零 ID。
+设置 `Visible = false` 或漏画一帧，提交时会移除对应的 World 实体。C# 字段仍在，下次绘制会重新创建实体。要像 Starfall 一样暂停，继续画原来的对象，仅暂停推进[模拟](../../games/Starfall/Simulation.cs)。光晕、阴影和背景可以直接调用 `frame.Draw`，默认的 `objectId = 0` 只绘制本帧。一个对象的多个装饰层不要重复使用同一个非零 ID。
 
 ### 选图与换主题
 
@@ -136,7 +136,7 @@ internal sealed class TapShip : Game2D
 
 ### 让按钮先处理点击
 
-[Hud.Action](../../samples/library/Starfall/Hud.cs) 按绘制顺序将按钮交给 [UiContext.Update](../../sdk/csharp/Nova.UI.cs)。先调用一次，再让玩法跳过 `Consumed(i)` 为真的输入。保持按钮 ID 非零且唯一。按下与松开落在同一最上层按钮时，`Clicked(id)` 才会触发。禁用按钮仍会挡住下层输入。控件外观由游戏绘制。Starfall 使用 960 × 540 设计坐标，命中和绘制共用同一个 `Viewport` 缩放和偏移。
+[Hud.Action](../../games/Starfall/Hud.cs) 按绘制顺序将按钮交给 [UiContext.Update](../../sdk/csharp/Nova.UI.cs)。先调用一次，再让玩法跳过 `Consumed(i)` 为真的输入。保持按钮 ID 非零且唯一。按下与松开落在同一最上层按钮时，`Clicked(id)` 才会触发。禁用按钮仍会挡住下层输入。控件外观由游戏绘制。Starfall 使用 960 × 540 设计坐标，命中和绘制共用同一个 `Viewport` 缩放和偏移。
 
 ### 控制粒子数和绘制开销
 

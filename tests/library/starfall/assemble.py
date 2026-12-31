@@ -15,7 +15,7 @@ def main():
     out = args.out.resolve()
     if out.is_relative_to(ROOT) or out.exists():
         parser.error("Choose a fresh external directory")
-    game = ROOT / "samples/library/Starfall"
+    game = ROOT / "games/Starfall"
     files = {name: game / name for name in ("Game.cs", "Flight.cs", "Simulation.cs", "Hud.cs")}
     for name in ("Nova.Game.cs", "Nova.UI.cs", "Nova.Vfx.cs"):
         files[name] = args.language / name

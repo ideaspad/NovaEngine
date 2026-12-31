@@ -14,12 +14,12 @@
 
 | 工程 | 运行证据 | 结论 |
 | --- | --- | --- |
-| [Starfall](../samples/library/Starfall/README.md) | Windows，D3D12，RTX 3060 Ti，.NET 10.0.405 | 解压后重新启动，1559 帧，32 条输入边沿，峰值 64 条。启动、暂停冻结、继续、失败、重试、胜利、重玩均有像素与回执验证。 |
+| [Starfall](../games/Starfall/README.md) | Windows，D3D12，RTX 3060 Ti，.NET 10.0.405 | 解压后重新启动，1559 帧，32 条输入边沿，峰值 64 条。启动、暂停冻结、继续、失败、重试、胜利、重玩均有像素与回执验证。 |
 | Starfall | Chrome 159，WebGL，ANGLE 硬件 D3D11 | 首跑自动玩家错过换道时间窗，保留该失败。原包和同一断言复跑通过，包括上下文丢失与恢复。首次超时根因未定。 |
 | Starfall | Android arm64 开发档，GLES3 与 Vulkan | 两机均完成胜败闭环。见下表。 |
 | R01 双块样例 | 同一 Windows SDK 和 7 个静态库 | 旧玩法及两份内容保留。34 帧验证两次点击、切换资源、恢复。 |
 | [Orbit](../samples/library/Relay/README.md) | Windows，D3D12 | 1516 帧，17 次点击，34 条输入边沿，23 次观察。Relay 两次配对到 50 分，Gate 四次计分到 40 分，均覆盖超时与返回菜单。 |
-| [STARPORT](../samples/library/Starport/README.md) | 用户指定的原手机项目 | 自有原包中 9 张图、21 个字形切片，共 70,233 像素。两档资源重烘焙与原 catalog 和 startup.pack 逐字节一致。原始游戏源码未找到，C# 交互按原机行为重写，使用新动作曲线与粒子参数。 |
+| [STARPORT](../games/Starport/README.md) | 用户指定的原手机项目 | 自有原包中 9 张图、21 个字形切片，共 70,233 像素。两档资源重烘焙与原 catalog 和 startup.pack 逐字节一致。原始游戏源码未找到，C# 交互按原机行为重写，使用新动作曲线与粒子参数。 |
 
 ### Android 实测
 
