@@ -2,6 +2,31 @@
 
 **第一次接手**　先看当前 [工作包](tasks.md) 和 [子项](work.md)。在全新 LIB 基线上，从 [LBBASE-01 仓外消费者](contracts/first-consumer.md)开始，按[登记示例](contracts/dispatch.md)取得精确写权。已有进展时以实时看板和交接证据为准。原有 [CORE 复核](../../reports/core/CORE-FINAL-AUDIT.md)和[平台状态](../../docs/engineering/PRODUCTION_READINESS.md)不证明这套架构已运行。
 
+## 当前交接（2026-12-30 北京时间）
+
+本次基线为 `22c2d9210b00ccef98041f6439591b8ba08c12de` 加共享工作区变更。先看[托管探针](evidence/TASK-010-07.md)和[平台交付](evidence/TASK-010-13.md)末尾的本次记录。中文路径的配置、增量编译与 SDK 搬迁见[原生消费者](evidence/TASK-010-01.md)、[构建回归](evidence/TASK-010-09.md)及[已有工程迁移](contracts/sdk.md)。早期盘符、摘要和设备记录只对应各自批次。
+
+**主机已复验，发布仍受阻。** CMake 3.31.6 普通模式与 4.5.2 中文仓库优化模式各完成 42 步、1,686 个不同的 Python 测试，含库测试 1,401 个。工程检查 14/14 通过。发行模式返回 2。桌面运行、Android 构建、iOS 主机验证和重建历史输入分别留证，不相互代验。
+
+**从本次材料继续。** 本机仓外目录为 `E:/NovaRecheck30`。主机交接包 `SPEC-010-host.zip` 和对应的 `.zip.json` 保存当前源码快照、制品与回放输入。接收时先从交接方独立取得 ZIP 摘要，核对后完整解压到新目录。用 Windows、Python 3.11+ 和 Node 运行下列命令。回放输出写在包外，不启动浏览器或设备。重新执行测试按[主机回归说明](../../ci/library/README.md)准备环境和历史输入。
+
+```powershell
+python -B -X utf8 "$bundle/replay.py" --desktop
+if ($LASTEXITCODE) { throw '交接材料复验失败' }
+python -B -X utf8 "$history/replay.py" --repo .
+if ($LASTEXITCODE) { throw '重建的历史输入复验失败' }
+```
+
+`$bundle` 与 `$history` 分别为主机包和 `SPEC-010-history.zip` 的解压根，第二条命令从匹配的项目根执行。历史包 SHA-256 为 `b6ac21aca1b41b6363e2dbda573251487c6308406b5586be3f0dd0276dddd52e`，覆盖 9 条 Web 和 5 条 Android 回归。未取得原冻结盘，保留 `originalFrozenBytesVerified=false`。
+
+本机 PowerShell 7 可用 `& 'E:/NovaRecheck30/Use-NovaHost.ps1' -VerifyInputs` 加载现有 .NET 10、编译工具、历史材料和已移出临时目录的 Android SDK、JDK。追加 `-CMake331` 选择 CMake 3.31.6。脚本只设置当前进程，仍依赖本机已有的工具目录。需要复查 APK 签名与原始运行时包时，在主机回放命令后追加 `--android-tools "$env:ANDROID_NDK_HOME" "$env:ANDROID_HOME" "$env:JAVA_HOME" --android-packs 'E:/NovaOff29/and/offline'`。
+
+**下一次有设备时按以下顺序交证。**
+
+1. [LBPORT-03](../../tests/library/managed/ios/README.md) 在 Mac 上用同批源码构建、裁剪并签名 NativeAOT 探针，在 iPhone 和 iPad 验证入口、数组回调、暂停恢复与释放。独立复核通过后再按 [LBSHIP-02](../../ci/library/ios/README.md) 运行正式四包和 Metal 场景。
+2. [LBSHIP-04](../../ci/library/android/README.md) 使用本批 8 个 APK，分别验 GLES3、Vulkan 1.1 和同一 Vulkan 包的 1.3 增强档。[LBSHIP-05](../../ci/library/mobile_web/README.md) 复用本批桌面 Web 的 4 个归档，按 Android Chrome、iOS Safari 分开采集会话和截图。两端均可独立推进。新批次目前分别为 0/12、0/8，勿沿用其他摘要下的运行次数。
+3. 按[分端交接约束](contracts/dispatch.md)，07 和 13 都关闭后才启动 14 的 LBAUDIT-01 和 LBAUDIT-02。保留旧生产入口、独立签收及退役后的实机复跑要求。看板状态未提前上调。
+
 ## 接手时先做什么
 
 1. 按 [仓库入口](../../AGENTS.md)核对当前交接、任务、未提交差异和预约。读 [ADR-0033](../../docs/adr/0033-engine-library.md)、[总纲 §3–5](../../docs/architecture.md)、[公共契约](contracts/README.md)和自己的详设。接口变化先列调用方及影响，沿用已有编号。
