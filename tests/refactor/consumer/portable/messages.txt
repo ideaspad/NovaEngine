@@ -1,0 +1,10 @@
+Input  双击 Play.cmd 试玩。离线录制请用 Play.cmd --out "全新输出目录"。
+Missing  游戏文件不完整。请把压缩包完整解到新目录，并保留 app 和 project 两个子目录。
+Damaged  离线包的运行时不完整。请把离线压缩包完整解到新目录，保留 runtime 文件夹。
+Target  输出目录已经存在。请选择新目录，原有文件未修改。
+Runtime  没有找到 Windows x64 的 .NET 10 运行时。只需 Microsoft.NETCore.App 10.0.x，无需 SDK。
+Runtime  如已安装，请在当前命令行将 STARLIGHT_DOTNET10 指向包含 dotnet.exe 的运行时目录。
+Launch  启动失败。请检查上面的文件名和字段，确认修改后的 JSON 格式正确。
+Launch  请使用 Windows x64、.NET 10 运行时及支持 D3D12 的显卡。
+Launch  如需恢复原始工程，请把压缩包解到新目录，保留自己的修改。
+Wait  按任意键关闭此窗口。

@@ -2,7 +2,19 @@
 
 NovaEngine 面向可长期维护、跨平台交付的商业二维游戏。目标是可嵌入的 C++ 引擎库，C# 首接 CoreCLR，Native 与 Web 同级。游戏控制业务和推进策略，开发者与外部 Agent 共用 SDK、开放工程与本地开发工具。
 
-**开始下一轮开发**　先看[总纲与架构图](docs/architecture.md)、[已定边界](docs/adr/0033-engine-library.md)，再按 [SPEC-010 开发交接](specs/010-library/plan.md)选择[可执行子项](specs/010-library/work.md)。用 `python -B scripts/board.py --phase LIB` 查前置，按[协作规程](docs/engineering/COLLABORATION.md)登记后写入。设计与平台可行性分开验收。
+**先玩一次。** [星辉商店体验包](tests/refactor/consumer/lab/README.md)把离线试玩、可改的 C# 工程、七组 JSON 和画面检查器放在一起。将 ZIP 解压到新目录，打开 `StarlightLab`，双击 `StarlightShop/Play.cmd`。试玩无需安装 SDK。完整步骤见[随包说明](tests/refactor/consumer/lab/Start.txt)。
+
+**只改右卡。** 在[试玩副本](tests/refactor/consumer/portable/README.md)里，给右侧卡片加一条 [JSON 覆盖](specs/011-refactor/data-model.md)，保存后按 F5。右剑与按钮上的宝石会一起变淡，左侧保持原样。无需重新构建内容包。试着把要求改成“宝石不许变”，用[两种验收目标](tests/refactor/consumer/lab/README.md#先约定范围再验收)检查同一对录制。
+
+**再改模板、按钮与星光。** 在支持 F6 的开发版中按[四类 JSON 练习](tests/refactor/consumer/portable/README.md)改共享剑、右按钮文字与宽度、发射数。F6 重读整个试玩工程，成功才重开一局，失败仍可继续领取。F5 只更新场景里的右卡覆盖，保留领取进度。详见[逐帧对照](tests/refactor/consumer/reopen/README.md)。
+
+**试一条 C# 规则。** 取得[独立开发工程](tests/refactor/consumer/sourcekit/README.md)后，在解压目录用 .NET 10 SDK 执行 `dotnet run -c Release`。按[入门](tests/refactor/consumer/sourcekit/GUIDE.md)改两行，让玩家先领左卡才能领右卡。只重编游戏，不用构建引擎。
+
+**游戏框架与 Agent 重构。** [SPEC-011 实施计划](specs/011-refactor/plan.md)连接 [C++ 直绘](engine/library/direct/public/nova/direct.hpp)、[可选 C# 场景框架](sdk/scene/Nova.Scene.cs)和[开发工具对照](tests/refactor/acceptance/trials/README.md)。[目标架构](docs/architecture/agent-native.md)说明职责，[执行子项](specs/011-refactor/work.md)记录验收状态。运行 `python -B scripts/board.py --phase REF` 查看前置。[各端更新验证](specs/011-refactor/evidence/TASK-011-13.md)尚有缺口，原默认模板与发行入口保留。
+
+**工具对照结果。** [正式试验](specs/011-refactor/evidence/TASK-011-14.md#正式一次对照的结果)两组各通过 0/60，暂停切换默认工具。[公开双卡练习](tests/refactor/acceptance/placement/README.md)把实例选择、项目授权、预览和写后重读分开。运行[离线复验](specs/011-refactor/plan.md#离线重验公开候选)可以核对原答，即使不调用模型也能检查错误目标和过期批准。
+
+**原有 LIB 研发与交付**　先看[总纲与架构图](docs/architecture.md)、[已定边界](docs/adr/0033-engine-library.md)，再按 [SPEC-010 开发交接](specs/010-library/plan.md)选择[可执行子项](specs/010-library/work.md)。用 `python -B scripts/board.py --phase LIB` 查前置，按[协作规程](docs/engineering/COLLABORATION.md)登记后写入。设计与平台可行性分开验收。
 
 **第一次接手**　看板只筛前置。若仍从首项开始，读 [LBBASE-01 仓外消费者](specs/010-library/contracts/first-consumer.md)，再照[领任务和交证示例](specs/010-library/contracts/dispatch.md)检查实际写权和证据。以下历史批次的调度顺序、旧 VM 和固定步测试仅用于复核对应版本。
 

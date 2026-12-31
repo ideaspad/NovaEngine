@@ -1,0 +1,34 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RuntimeFrameworkVersion>$(NovaRuntimeVersion)</RuntimeFrameworkVersion>
+    <RollForward>Disable</RollForward>
+    <GenerateRuntimeConfigurationFiles Condition="'$(AssemblyName)' == 'Managed'">true</GenerateRuntimeConfigurationFiles>
+    <DefineConstants Condition="'$(Variant)' == 'components'">$(DefineConstants);USE_SCENE</DefineConstants>
+    <DefineConstants Condition="'$(Variant)' == 'mixed'">$(DefineConstants);USE_SCENE;MIXED</DefineConstants>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(AssemblyName)' == 'Nova.Language'">
+    <Compile Include="$(NovaLanguageDir)/Nova.Language.cs" />
+    <Compile Include="$(NovaLanguageDir)/Nova.Language.g.cs" />
+    <Compile Include="$(NovaLanguageDir)/Nova.Game.cs" />
+    <Compile Include="$(NovaLanguageDir)/Nova.Spatial.cs" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(AssemblyName)' != 'Nova.Language'">
+    <Reference Include="Nova.Language" HintPath="$(PackagesDir)/language/Nova.Language.dll" Private="true" />
+  </ItemGroup>
+  <Import Project="$(NovaSceneDir)/Nova.Scene.props" Condition="'$(AssemblyName)' == 'Nova.Scene'" />
+
+  <ItemGroup Condition="'$(AssemblyName)' == 'Managed'">
+    <Compile Include="Entry.cs" />
+    <Compile Include="Game.cs" />
+    <Compile Include="Actors.cs" Condition="'$(Variant)' != 'batch'" />
+    <Reference Include="Nova.Scene" HintPath="$(PackagesDir)/scene/Nova.Scene.dll"
+               Private="true" Condition="'$(Variant)' != 'batch'" />
+    <Compile Include="$(NegativeCase)" Condition="'$(NegativeCase)' != ''" />
+  </ItemGroup>
+</Project>

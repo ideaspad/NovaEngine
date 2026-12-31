@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>Host</AssemblyName>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <UseAppHost>false</UseAppHost>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="UpdateSession.cs;VerifiedPackage.cs;ActivationStore.cs;GameSession.cs" />
+    <Compile Include="HostCheck.cs" Condition="'$(IosReference)' == ''" />
+    <Compile Include="Program.cs" Condition="'$(IosReference)' != ''" />
+    <!-- A compile-only UIKit check against a real reference pack, never loaded on desktop. -->
+    <Reference Include="Microsoft.iOS" HintPath="$(IosReference)" Private="false"
+               Condition="'$(IosReference)' != ''" />
+    <ProjectReference Include="../Binding/Binding.csproj" />
+    <EmbeddedResource Include="publisher.spki" LogicalName="publisher.spki" />
+  </ItemGroup>
+</Project>

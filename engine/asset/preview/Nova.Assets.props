@@ -1,0 +1,28 @@
+<Project>
+  <!-- Import only in the reader library. Its project references the game's
+       compiled Catalog. Build that separately from Nova.Declarations.cs,
+       the project's declared types and the matching Nova.Types.g.cs. -->
+  <PropertyGroup>
+    <_NovaPackPattern>(^|[;,\s])NOVA_PACK_ONLY([;,\s]|$)</_NovaPackPattern>
+    <NovaPackOnly Condition="'$(NovaPackOnly)' == ''">$([System.Text.RegularExpressions.Regex]::IsMatch('$(DefineConstants)', '$(_NovaPackPattern)'))</NovaPackOnly>
+    <DefineConstants Condition="'$(NovaPackOnly)' == 'true'">$(DefineConstants);NOVA_PACK_ONLY</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="$(MSBuildThisFileDirectory)SourceStore.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)SourceIdentity.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)FieldCatalog.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)AssetReader.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)AssetGraph.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)PreviewLoader.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)PackReader.cs" Condition="'$(NovaPackOnly)' == 'true'" />
+  </ItemGroup>
+  <!-- A global DefineConstants can prevent the project from adding the symbol.
+       Never ship PackReader alongside the source filesystem adapter. -->
+  <Target Name="CheckNovaAssetsProfile" BeforeTargets="CoreCompile">
+    <PropertyGroup>
+      <_NovaPackSymbol>$([System.Text.RegularExpressions.Regex]::IsMatch('$(DefineConstants)', '$(_NovaPackPattern)'))</_NovaPackSymbol>
+    </PropertyGroup>
+    <Error Condition="'$(NovaPackOnly)' != '$(_NovaPackSymbol)'"
+           Text="NovaPackOnly must be true or false and agree with the NOVA_PACK_ONLY compilation symbol." />
+  </Target>
+</Project>

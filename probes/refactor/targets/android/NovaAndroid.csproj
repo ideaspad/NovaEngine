@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-android</TargetFramework>
+    <RuntimeIdentifier>android-arm64</RuntimeIdentifier>
+    <SupportedOSPlatformVersion>29.0</SupportedOSPlatformVersion>
+    <OutputType>Exe</OutputType>
+    <UseMonoRuntime>false</UseMonoRuntime>
+    <AndroidPackageFormats>apk</AndroidPackageFormats>
+    <AndroidManifest>AndroidManifest.xml</AndroidManifest>
+    <AndroidNeedsInternetPermission>false</AndroidNeedsInternetPermission>
+    <EmbedAssembliesIntoApk>true</EmbedAssembliesIntoApk>
+    <PublishTrimmed>true</PublishTrimmed>
+    <TrimMode>partial</TrimMode>
+    <JsonSerializerIsReflectionEnabledByDefault>true</JsonSerializerIsReflectionEnabledByDefault>
+    <RunAOTCompilation>false</RunAOTCompilation>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="MainActivity.cs" />
+    <AndroidAsset Include="payload/**" Link="fixed/%(RecursiveDir)%(Filename)%(Extension)" />
+    <!-- Host and the binding are separate, signed APK assets. Keep their BCL dependencies. -->
+    <TrimmerRootAssembly RootMode="All"
+      Include="System.Private.CoreLib;System.Runtime;System.Runtime.Loader;System.Security.Cryptography;System.Text.Json;System.Reflection.Metadata;System.Collections.Immutable;System.Collections;System.Linq;System.Memory;System.Runtime.InteropServices;System.Text.Encoding.Extensions;System.Threading;System.Threading.Thread" />
+  </ItemGroup>
+</Project>

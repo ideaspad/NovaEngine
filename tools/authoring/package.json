@@ -1,0 +1,12 @@
+{
+  "name": "@nova/authoring-probe",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Build-only TSX authoring experiment for NovaEngine RFC-0022",
+  "scripts": {
+    "test": "node --test test.mjs"
+  },
+  "devDependencies": {
+    "typescript": "5.9.3"
+  }
+}

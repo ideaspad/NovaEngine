@@ -1,0 +1,31 @@
+{
+  "task": "RFBASE-02",
+  "tap": [720, 270],
+  "elapsedMs": 501,
+  "cases": [
+    {
+      "id": "disabled",
+      "enabled": false,
+      "receipt": null,
+      "expect": {"click": 0, "requests": 0, "request": null, "result": "disabled", "reason": null, "left": 0, "right": 0, "bursts": 0, "stars": 0}
+    },
+    {
+      "id": "pending",
+      "enabled": true,
+      "receipt": null,
+      "expect": {"click": 17, "requests": 1, "request": "17:1", "result": "pending", "reason": null, "left": 0, "right": 0, "bursts": 0, "stars": 0}
+    },
+    {
+      "id": "denied",
+      "enabled": true,
+      "receipt": {"request": "17:1", "granted": false, "reason": "quota-exhausted"},
+      "expect": {"click": 17, "requests": 1, "request": "17:1", "result": "denied", "reason": "quota-exhausted", "left": 0, "right": 0, "bursts": 0, "stars": 0}
+    },
+    {
+      "id": "granted",
+      "enabled": true,
+      "receipt": {"request": "17:1", "granted": true, "reason": null},
+      "expect": {"click": 17, "requests": 1, "request": "17:1", "result": "granted", "reason": null, "left": 0, "right": 1, "bursts": 1, "stars": 12}
+    }
+  ]
+}

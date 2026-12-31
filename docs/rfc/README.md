@@ -1,5 +1,9 @@
 # 方案提议与评审
 
+[RFC-0022 从游戏内容的可验证修改出发重构 NovaEngine](0022-agent-native.md) 的工程边界与资产入口由 [ADR-0035](../adr/0035-agent-native.md)、[ADR-0036](../adr/0036-data-assets.md) 采纳，格式由 [ADR-0037](../adr/0037-structured-assets.md) 细化。保留[实验与反例](../architecture/agent-validation.md)。
+
+[RFC-0021 面向游戏团队的 C# API 与场景开发体验](0021-csharp-game-api.md) 的场景与业务更新边界由 [ADR-0034](../adr/0034-csharp-game-api.md) 采纳。实现及验收见 [SPEC-011](../../specs/011-refactor/plan.md)。
+
 [RFC-0020 库式引擎与游戏开发工作流](0020-engine-library.md) 的职责与范围由 [ADR-0033](../adr/0033-engine-library.md) 采纳。实现细节和四端路径进入 [SPEC-010](../../specs/010-library/spec.md) 验证。
 
 [RFC-0018 Metal 设备能力、基础绘制与可选增强](0018-metal-capabilities.md) 评审中。[ADR-0031](../adr/0031-ios-metal-baseline.md) 的构建与部署下限已定，按 [N03 任务表](../../specs/metal-plan.md)交接。

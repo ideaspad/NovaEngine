@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <!-- Isolated test package. run-as is used only for the signed candidate and receipts. -->
+  <application android:allowBackup="false" android:debuggable="true"
+               android:label="Nova RFPORT-02" android:usesCleartextTraffic="false" />
+</manifest>

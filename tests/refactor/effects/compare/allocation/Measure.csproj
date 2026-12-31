@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <UseAppHost>false</UseAppHost>
+    <DebugType>none</DebugType>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Measure.cs;$(Sample)/Players.cs;$(Sample)/Workload.cs" />
+    <Reference Include="$(Plain)/Game.Types.dll;$(Plain)/Nova.Assets.dll;$(Plain)/Nova.Ui.dll;$(Plain)/Nova.Effects.dll;$(Plain)/Nova.Composition.dll" Private="true" />
+  </ItemGroup>
+</Project>

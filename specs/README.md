@@ -1,6 +1,8 @@
 # 交付规格索引
 
-**下一轮开发**　从 [SPEC-010 交接](010-library/plan.md)进入 LIB 独立阶段。首项按[消费者验收](010-library/contracts/first-consumer.md)和[登记示例](010-library/contracts/dispatch.md)执行。新需求和旧基线的差异见[迁移对照](010-library/research.md)。下列 CORE、专项和早期规格按原编号追溯。
+**目标架构重构**　先读 [SPEC-011 计划](011-refactor/plan.md) 和[任务表](011-refactor/tasks.md)。执行 `python -B scripts/board.py --phase REF`，从普通工程、声明、原生直绘、冷启动四项准备工作起步。
+
+**已有 LIB 工作**　从 [SPEC-010 交接](010-library/plan.md)进入 LIB 独立阶段。首项按[消费者验收](010-library/contracts/first-consumer.md)和[登记示例](010-library/contracts/dispatch.md)执行。新需求和旧基线的差异见[迁移对照](010-library/research.md)。下列 CORE、专项和早期规格按原编号追溯。
 
 **核心研发子项 · 2026-12-24**　[核心研发派工台账](core-work.md) · [逐项验收](../docs/engineering/CORE_ACCEPTANCE.md)。本批沿用 TASK-009-08 至 11 的原需求和验收编号，按 CORE 编号配对交付与用例。
 
@@ -23,6 +25,7 @@ M0–M5 表示交付里程碑。每个里程碑按涉及的能力选用 SPEC-009
 | 阶段 | 规格 | 设计输入 | 执行 |
 | --- | --- | --- | --- |
 | LIB | [SPEC-010 库式 Runtime](010-library/spec.md) | [复核](010-library/research.md) · [交接](010-library/plan.md) · [模型](010-library/data-model.md) · [契约](010-library/contracts/README.md) | [任务](010-library/tasks.md) · [子项](010-library/work.md) |
+| REF | [SPEC-011 游戏框架与 Agent](011-refactor/spec.md) | [基线](011-refactor/research.md) · [计划](011-refactor/plan.md) · [模型](011-refactor/data-model.md) · [契约](011-refactor/contracts/README.md) | [任务](011-refactor/tasks.md) · [子项](011-refactor/work.md) |
 | M0 | [SPEC-001 选型探针与 Web 同壳组合](001-m0/spec.md) | [调研](001-m0/research.md) · [计划](001-m0/plan.md) · [模型](001-m0/data-model.md) · [契约](001-m0/contracts/README.md) | [任务](001-m0/tasks.md) |
 | M1 | [SPEC-002 无头模拟、脚本与生命周期](002-m1/spec.md) | [调研](002-m1/research.md) · [计划](002-m1/plan.md) · [模型](002-m1/data-model.md) · [契约](002-m1/contracts/README.md) | [任务](002-m1/tasks.md) |
 | M2 | [SPEC-003 RHI 与二维渲染](003-m2/spec.md) | [调研](003-m2/research.md) · [计划](003-m2/plan.md) · [模型](003-m2/data-model.md) · [契约](003-m2/contracts/README.md) | [任务](003-m2/tasks.md) |

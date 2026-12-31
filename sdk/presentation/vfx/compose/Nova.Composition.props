@@ -1,0 +1,7 @@
+<Project>
+  <!-- The consumer selects the managed dependencies and deploys the native libraries. -->
+  <ItemGroup>
+    <Compile Include="$(MSBuildThisFileDirectory)Nova.Composition.cs" Link="Nova/Composition/Nova.Composition.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)Nova.Glyphs.cs" Link="Nova/Composition/Nova.Glyphs.cs" />
+  </ItemGroup>
+</Project>

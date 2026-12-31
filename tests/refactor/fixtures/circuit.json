@@ -1,0 +1,16 @@
+{
+  "task": "RFBASE-01",
+  "game": "Circuit",
+  "level": 1,
+  "start": "new-process",
+  "sourceSha256": {
+    "Controls.cs": "8ee51ffdb244c093fcfbb60175f2ca5e12f1fd9d843fbc48e33c3fe3ea34c513",
+    "Game.cs": "afd768ace7b1bf2cd1b8372bd9e4b2f96081e1b2a8ecbf5c2438bd774b84fb82",
+    "Puzzle.cs": "01873ccf0a0dc00b82493686be146446c8b3d27e36adc16499498edd593e4682",
+    "textures.json": "5a2c1e532fa8d38262994aefa062200957b1631f6353797adf22ba2300576269"
+  },
+  "keyPairs": ["Right", "Right", "Z"],
+  "initial": {"player": [2, 3], "box": [4, 3], "socket": [6, 3], "steps": 0, "matched": 0, "won": false},
+  "afterSecondPress": {"player": [4, 3], "box": [5, 3], "steps": 2, "matched": 0, "won": false},
+  "afterUndo": {"player": [3, 3], "box": [4, 3], "steps": 1, "matched": 0, "won": false}
+}

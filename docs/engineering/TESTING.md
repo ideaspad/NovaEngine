@@ -1,5 +1,7 @@
 # 验证指南与 Testing & CI
 
+**REF 验证入口**　[重构计划](../../specs/011-refactor/plan.md) · [普通工程与局部改动](../../specs/011-refactor/contracts/agent.md) · [免构建预览](../../specs/011-refactor/contracts/preview.md) · [交互与合成](../../specs/011-refactor/contracts/presentation.md) · [冷启动](../../specs/011-refactor/contracts/updates.md)。`python -B scripts/board.py --phase REF` 检查排期。验收记录按 [TASK-011 工作包](../../specs/011-refactor/tasks.md) 独立存放。
+
 **LIB 验证入口**　[公共契约与首批测试向量](../../specs/010-library/contracts/README.md) · [E10–E14](../roadmap.md) · [分端矩阵](../architecture/target/platforms.md)。保留旧固定步、回放、daScript 与 Nano 的输入和历史记录，迁移时另验应用帧、C# 与同代技术恢复。新路径不得以旧解释器通过或生成 Web 模板代验。
 
 **首次接手**　按[首个消费者](../../specs/010-library/contracts/first-consumer.md)从独立构建入口验证库和安装包，两条负例分别破坏版本前缀与实例寿命。新目标、命令和布局随实现验证后加入本页。当前的根 CTest、Runtime2D 进程内回归和旧终审均不包含该消费者。按[子项](../../specs/010-library/work.md)的正常与反例提交同包证据。

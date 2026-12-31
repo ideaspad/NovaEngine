@@ -1,0 +1,6 @@
+<Project>
+  <ItemGroup>
+    <Compile Include="$(MSBuildThisFileDirectory)Nova.Scene.cs" Link="Nova/Scene/Nova.Scene.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)Nova.Transform.cs" Link="Nova/Scene/Nova.Transform.cs" />
+  </ItemGroup>
+</Project>

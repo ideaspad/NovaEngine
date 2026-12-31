@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <!-- Independent builds only see the installed public binary. -->
+    <Reference Include="Binding" HintPath="$(Installed)/Binding.dll" Private="false" />
+    <ProjectReference Include="../Eligibility/Eligibility.csproj" Condition="Exists('B.cs')" />
+  </ItemGroup>
+</Project>

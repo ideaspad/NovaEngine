@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- run.py stages the exact RFBOOT sources, test public key and generated iOS SDK. -->
+  <PropertyGroup>
+    <TargetFramework>net11.0-ios</TargetFramework>
+    <RuntimeIdentifier>ios-arm64</RuntimeIdentifier>
+    <SupportedOSPlatformVersion>15.0</SupportedOSPlatformVersion>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>Host</AssemblyName>
+    <ApplicationId Condition="'$(ApplicationId)' == ''">org.novaengine.rfport03</ApplicationId>
+    <ApplicationTitle>Nova Update Probe</ApplicationTitle>
+    <AppBundleManifest>Info.plist</AppBundleManifest>
+    <PublishAot>false</PublishAot>
+    <PublishReadyToRun>true</PublishReadyToRun>
+    <PublishReadyToRunComposite>true</PublishReadyToRunComposite>
+    <DynamicCodeSupport>true</DynamicCodeSupport>
+    <!-- The probe must preserve the binding and reflection paths used by future IL. -->
+    <TrimMode>copy</TrimMode>
+    <JsonSerializerIsReflectionEnabledByDefault>true</JsonSerializerIsReflectionEnabledByDefault>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Program.cs;UpdateSession.cs;VerifiedPackage.cs;ActivationStore.cs;GameSession.cs" />
+    <ProjectReference Include="../Binding/Binding.csproj" />
+    <EmbeddedResource Include="publisher.spki" LogicalName="publisher.spki" />
+  </ItemGroup>
+</Project>

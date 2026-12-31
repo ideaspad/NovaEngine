@@ -1,0 +1,26 @@
+cmake_minimum_required(VERSION 3.23)
+project(NovaCompose LANGUAGES CXX)
+
+option(NOVA_FX_TIMED "Use the isolated test-only D3D12 timestamp archive" OFF)
+string(REPLACE "/EHsc" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
+set(CMAKE_CXX_STANDARD_LIBRARIES "kernel32.lib")
+
+# Both profiles consume identical host, file and window code. The test target
+# builds clock.cpp privately. No engine internals are visible here.
+add_library(NovaCompose SHARED host.cpp io.cpp hidden_window.cpp)
+if(NOVA_FX_TIMED)
+    find_package(NovaResources 1.0.0 EXACT CONFIG REQUIRED COMPONENTS Resources)
+    if(NOT EXISTS "${NOVA_TIMED_ARCHIVE}" OR NOT EXISTS "${NOVA_DIRECT_INCLUDE}/nova/direct.hpp")
+        message(FATAL_ERROR "Missing the timed archive or installed Direct interface")
+    endif()
+    target_include_directories(NovaCompose PRIVATE "${NOVA_DIRECT_INCLUDE}")
+    target_link_libraries(NovaCompose PRIVATE "${NOVA_TIMED_ARCHIVE}" Nova::Resources d3d12 dxgi user32)
+else()
+    find_package(NovaDirect 1.0.0 EXACT CONFIG REQUIRED)
+    target_link_libraries(NovaCompose PRIVATE Nova::Direct user32)
+endif()
+set_target_properties(NovaCompose PROPERTIES CXX_EXTENSIONS OFF UNITY_BUILD OFF DISABLE_PRECOMPILE_HEADERS ON)
+target_compile_features(NovaCompose PRIVATE cxx_std_20)
+target_compile_definitions(NovaCompose PRIVATE NOVA_COMPOSE_BUILD=1 NOVA_FX_TIMED=$<BOOL:${NOVA_FX_TIMED}> _HAS_EXCEPTIONS=0)
+target_compile_options(NovaCompose PRIVATE /W4 /WX /GR- /EHs-c- /permissive- /utf-8 /Zc:__cplusplus /fp:precise)
+target_link_options(NovaCompose PRIVATE /MAP:NovaCompose.map /INCREMENTAL:NO)

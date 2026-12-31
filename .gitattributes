@@ -1,0 +1,11 @@
+# REF records compare source bytes and fixture digests across fresh checkouts.
+/tests/refactor/** text=auto eol=lf
+/probes/refactor/** text=auto eol=lf
+/sdk/csharp/Nova.Game.cs text eol=lf
+/sdk/scene/** text=auto eol=lf
+/sdk/presentation/** text=auto eol=lf
+
+# Preserve the Windows files used by the recorded samples.
+/tests/refactor/consumer/lab/Start.txt text eol=crlf
+/tests/refactor/consumer/portable/Play.cmd text eol=crlf
+/tests/refactor/consumer/portable/*.txt text eol=crlf

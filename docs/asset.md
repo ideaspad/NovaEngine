@@ -1,5 +1,7 @@
 # 资产管线与资源管理系统规范（Asset & Resource System）
 
+> **REF 源数据入口**　[结构化源格式](adr/0037-structured-assets.md) 采用可读字段、稳定身份和显式引用。[开发预览](../specs/011-refactor/contracts/preview.md) 直接读普通数据，按需构建内存索引。下文离线烘焙与打包流程保留用于原链路、发行或确需处理的素材。
+
 > **[ADR-0033](adr/0033-engine-library.md) 后续开发**　[源身份与烘焙](architecture/target/assets.md)定义目标契约。工程输入允许直接编辑。位置、内容摘要和 GUID 分开判断。运行时版本发布、旧租约与设备失效按[资源加载](architecture/target/delivery.md)执行。
 
 > [方案评审稿](./design-review.md) · **所属总纲**：[architecture.md](./architecture.md) · **平台 VFS**：[platform.md](./platform.md) · **底层 RHI**：[rhi.md](./rhi.md) · **当前交接**：[HANDOFF.md](./HANDOFF.md) · **工程欠项**：[TECH_DEBT.md](./engineering/TECH_DEBT.md)<br>

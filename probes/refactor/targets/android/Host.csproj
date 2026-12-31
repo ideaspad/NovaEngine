@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Generated SDK, verifier and recovery sources are staged by build.py. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <UseAppHost>false</UseAppHost>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Binding/Binding.csproj" />
+    <EmbeddedResource Include="publisher.spki" LogicalName="publisher.spki" />
+  </ItemGroup>
+</Project>

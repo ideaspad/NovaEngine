@@ -1,0 +1,33 @@
+@PACKAGE_INIT@
+unset(NovaDirect_NOT_FOUND_MESSAGE)
+if(NOT (WIN32 AND CMAKE_SYSTEM_NAME STREQUAL "Windows" AND MSVC AND
+        MSVC_CXX_ARCHITECTURE_ID STREQUAL "x64") OR
+   (DEFINED NOVA_SHIPPING AND NOT NOVA_SHIPPING))
+    set(NovaDirect_FOUND FALSE)
+    set(NovaDirect_NOT_FOUND_MESSAGE "NovaDirect requires Windows x64, MSVC and the shipping profile")
+    return()
+endif()
+check_required_components(NovaDirect)
+if(DEFINED NovaDirect_FOUND AND NOT NovaDirect_FOUND)
+    return()
+endif()
+if(TARGET Nova::Direct)
+    get_target_property(_nova_direct_origin Nova::Direct NOVA_DIRECT_ORIGIN)
+    if(NOT _nova_direct_origin STREQUAL CMAKE_CURRENT_LIST_DIR)
+        set(NovaDirect_FOUND FALSE)
+        set(NovaDirect_NOT_FOUND_MESSAGE "Nova::Direct already imported from a different installation")
+        return()
+    endif()
+endif()
+
+include(CMakeFindDependencyMacro)
+find_dependency(NovaResources 1.0.0 EXACT CONFIG COMPONENTS Resources)
+get_target_property(_nova_direct_strip Nova::Resources NOVA_RESOURCES_SHIPPING_STRIP)
+if(NOT _nova_direct_strip OR NOT NovaResources_TEXTURE_PORT_VERSION STREQUAL "1" OR
+   EXISTS "${NovaResources_DIR}/NovaWorldResourcesTargets.cmake")
+    set(NovaDirect_FOUND FALSE)
+    set(NovaDirect_NOT_FOUND_MESSAGE "NovaDirect requires core-only, stripped NovaResources with texture port 1")
+    return()
+endif()
+include("${CMAKE_CURRENT_LIST_DIR}/NovaDirectTargets.cmake")
+set_property(TARGET Nova::Direct PROPERTY NOVA_DIRECT_ORIGIN "${CMAKE_CURRENT_LIST_DIR}")

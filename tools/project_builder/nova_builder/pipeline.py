@@ -3857,6 +3857,7 @@ def _check_dascript_syntax_and_entry(script_rel: str, text: str) -> list[dict[st
                 i += 1
                 col += 1
             if not closed:
+                literal_kind = "string" if quote == '"' else "character"
                 diags.append(_make_diagnostic(
                     severity="error",
                     category="script",
@@ -3864,7 +3865,7 @@ def _check_dascript_syntax_and_entry(script_rel: str, text: str) -> list[dict[st
                     file=script_rel,
                     line=start_line,
                     column=start_col,
-                    message=f"Unterminated {('string' if quote == '\"' else 'character')} literal",
+                    message=f"Unterminated {literal_kind} literal",
                     hint=f"Close the literal with {quote} before the end of the line.",
                 ))
             continue

@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <GenerateRuntimeConfigurationFiles>true</GenerateRuntimeConfigurationFiles>
+    <RuntimeFrameworkVersion>$(NovaRuntimeVersion)</RuntimeFrameworkVersion>
+    <RollForward>Disable</RollForward>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Managed.cs" />
+    <Compile Include="$(NovaLanguageDir)/Nova.Language.cs" />
+    <Compile Include="$(NovaLanguageDir)/Nova.Language.g.cs" />
+    <Compile Include="$(NovaLanguageDir)/Nova.Game.cs" />
+  </ItemGroup>
+</Project>

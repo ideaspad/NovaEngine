@@ -2,6 +2,10 @@
 
 [工作包入口](../TASKS.md) · [功能覆盖表](../../specs/coverage.md) · [实现方案补充](IMPLEMENTATION.md) · [协作规程](COLLABORATION.md) · [测试](TESTING.md)
 
+## REF 重构任务入口
+
+在项目根执行 `python -B scripts/board.py --phase REF`。按[计划](../../specs/011-refactor/plan.md)和[附加前置](../../specs/011-refactor/work.md)领取，13 包按[分端子范围](../../specs/011-refactor/work.md#分端写入范围)拆分，完整交付要等原 LIB 14 签收。REF 和 LIB 各自检查独立复核，两个阶段都要先查实际预约。
+
 ## LIB 任务入口
 
 在 NovaEngine 根运行 `python -B scripts/board.py --phase LIB`，按[交接说明](../../specs/010-library/plan.md)接续首个可准备项。看板读取任务表，**不会读取本地预约、工作区差异或物理设备状态**。另查 `python -B scripts/agent_claims.py list --legacy` 和[手工登记与共用文件](../../specs/010-library/contracts/dispatch.md#先排除手工登记的重叠)，按[登记示例](../../specs/010-library/contracts/dispatch.md)逐件确认和预约。
@@ -50,7 +54,7 @@ TD-014 至 TD-023 的 G、WP、N 编号和[原复测入口](TESTING.md#正式游
 
 复查原阶段时从[25 领域交付总表](PRODUCTION_READINESS.md)查当时的缺口，再查[工作包](../TASKS.md)及所属子项。在同一任务中写清功能、正式消费者、正常行为、反例、恢复和适用预算，任务负责人一次交接。跨领域的共用验收项沿用原 ID，多个消费者引用同一记录并说明各自覆盖范围。包负责人协调集成，子项负责人维护执行明细。
 
-以下命令读取统一排期工具。LIB、M0–M5、IA–IE 与 IG 分列，筛选项只影响任务列表。
+以下命令读取统一排期工具。REF、LIB、M0–M5、IA–IE 与 IG 分列，筛选项只影响任务列表。
 
 ```sh
 python -B scripts/board.py
@@ -62,7 +66,7 @@ python -B scripts/board.py --phase LIB --html ../nova-board.html
 
 看板每次从本地文件重建，任何校验错误均停止导出。HTML 是离线快照，调度前重新生成。查看某一行可展开正常与反例、上游状态、模块章节、范围、工作包场景和证据。图按所选任务的直接依赖绘制，选择上游可继续回溯。默认统计正式子项，另列工作包，避免重复计算。
 
-看板单列 [LIB 库式引擎](../../specs/010-library/plan.md) 与两组历史计数。M0–M5 描述交付里程碑，IA–IE、IG 对应[各阶段共用的验收任务](../../specs/009-industrial/work.md)。两者都按真实前置与写入范围调度，独立工作可以并行。不要把它们分别上报成两份产品交付进度，也不要把两组 Done 相加计算完成率。
+看板单列 [REF 框架重构](../../specs/011-refactor/plan.md)、[LIB 库式引擎](../../specs/010-library/plan.md) 与两组历史计数。M0–M5 描述交付里程碑，IA–IE、IG 对应[各阶段共用的验收任务](../../specs/009-industrial/work.md)。两者都按真实前置与写入范围调度，独立工作可以并行。不要把它们分别上报成两份产品交付进度，也不要把两组 Done 相加计算完成率。
 
 [领域表](PRODUCTION_READINESS.md)提供另外三项全局指标。看板校验 01–16 和 18–26，允许保留 17 作为历史行。当前规划只保留 25 个领域，17 自研动画移出。方案与历史统计的映射见[迁移规划](../../specs/retired-0020.md)。L3 起须有正式接入，登记“就绪”须至少 L4、主项 Done 及复核证据，“已验证”须 L5。脚本检查结构和状态一致性，证据内容由独立复核人确认。筛选阶段不会改变领域总数，生产列不能替代逐目标批准。
 

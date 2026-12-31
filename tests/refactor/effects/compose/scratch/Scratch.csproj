@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <UseAppHost>false</UseAppHost>
+    <DebugType>none</DebugType>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Program.cs" />
+    <Reference Include="refs/Game.Types.dll" />
+    <Reference Include="refs/Nova.Assets.dll" />
+    <Reference Include="refs/Nova.Ui.dll" />
+    <Reference Include="refs/Nova.Effects.dll" />
+    <Reference Include="refs/Nova.Composition.dll" />
+  </ItemGroup>
+</Project>

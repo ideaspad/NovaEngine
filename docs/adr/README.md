@@ -2,6 +2,14 @@
 
 [ADR-0033 库式引擎、应用所有权与 AI 开发边界](0033-engine-library.md) 为后续研发依据。A02 已取代，A03–A05、A09 仅保留适用部分。领域 19–22 的名称、驱动和事务范围按[总纲](../architecture.md)读取。
 
+[ADR-0034 C# 场景框架与业务逻辑更新边界](0034-csharp-game-api.md) 已接受。默认提供可选 C# 框架，独立更新业务实现，重启生效。见[接口行为](../rfc/0021-csharp-game-api.md)。
+
+[ADR-0035 面向 Agent 的工程、运行与验证边界](0035-agent-native.md) 已接受。明确外部工具权限、观察依据、表现契约和分端验证。见[目标架构](../architecture/agent-native.md)。
+
+[ADR-0036 四类内容沿用序列化数据资产](0036-data-assets.md) 已接受。只确定资产编写方式，保留 [ADR-0033](0033-engine-library.md) 的游戏代码与程序化创建入口。
+
+[ADR-0037 结构化资产的 JSON 源格式、层级与稳定寻址](0037-structured-assets.md) 已接受。见[实例覆盖示例](../../specs/011-refactor/data-model.md)。以上增量均由 [SPEC-011](../../specs/011-refactor/plan.md) 排期。
+
 [ADR-0022 内置工程和专项回归方案（已撤销）](0022-showcase-regression.md)
 
 [A01–A10 原始定义](../architecture.md) · [D1、D2、D5 技术评审](../design-review.md) · [提案](../rfc/README.md) · [新增模板](TEMPLATE.md)

@@ -1,0 +1,11 @@
+<Project>
+  <PropertyGroup>
+    <NovaDir Condition="'$(NovaDir)' == ''">$(MSBuildProjectDirectory)/sdk</NovaDir>
+    <RestoreConfigFile>$(MSBuildProjectDirectory)/NuGet.Config</RestoreConfigFile>
+    <NuGetAudit>false</NuGetAudit>
+    <RunWorkingDirectory>$(MSBuildProjectDirectory)</RunWorkingDirectory>
+    <!-- The CLI builds its launch command from StartArguments. The Project
+         profile supplies the same arguments to IDE launchers. -->
+    <StartArguments Condition="'$(BuildingInsideVisualStudio)' != 'true'">--play --input project</StartArguments>
+  </PropertyGroup>
+</Project>

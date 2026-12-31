@@ -1,0 +1,16 @@
+<Project>
+  <!-- Import in a separate library referencing the installed Nova.Language,
+       Nova.Assets, Nova.Scene and the project's compiled Game.Types.dll. -->
+  <PropertyGroup>
+    <_NovaScenePackOnly>$([System.Text.RegularExpressions.Regex]::IsMatch('$(DefineConstants)', '(^|[;,\s])NOVA_PACK_ONLY([;,\s]|$)'))</_NovaScenePackOnly>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="$(MSBuildThisFileDirectory)Nova.SceneAssets.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)Nova.Preview.cs"
+             Condition="'$(NovaPackOnly)' != 'true' and '$(_NovaScenePackOnly)' != 'true'" />
+  </ItemGroup>
+  <Target Name="CheckNovaSceneProfile" BeforeTargets="CoreCompile">
+    <Error Condition="'$(NovaPackOnly)' != '' and '$(NovaPackOnly)' != 'true' and '$(NovaPackOnly)' != 'false'"
+           Text="NovaPackOnly must be true or false." />
+  </Target>
+</Project>

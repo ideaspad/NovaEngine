@@ -1,0 +1,75 @@
+﻿星辉商店    从领取第一份奖励开始
+──────────────────────────
+
+完整解压到新目录，保留原压缩包。打开 StarlightLab，双击 StarlightShop\Play.cmd。
+试玩可离线运行。需要 Windows x64、支持 D3D12 的显卡和微软雅黑 UI 字体。
+不用安装 SDK 或 Python。点右卡的宝石领取奖励，看看星光，再按 R 重置。
+
+一、把右卡改成“星尘”
+
+保持游戏开着。以下只替换副本中 StarlightShop\project\assets 里的同名文件。
+每次等文件复制完再回游戏按键。请保留文件夹里的其他文件。
+
+1. 把 StarlightAssets\05-vfx 里的四个 JSON 一起复制进去，按 F6。
+   左剑透明度为 0.75，右剑为 0.5。右按钮变成“星尘”，宽度从 80 增至 120。
+   点按钮右侧加宽的部分。领取成功时，星光从原来的 12 粒变成 6 粒。
+2. 只复制 StarlightAssets\06-keep-progress\scene.json，按 F5。
+   右剑和宝石进一步变淡，右卡仍已领取，左卡不变。
+3. 把 StarlightAssets\00-original 里的四个 JSON 一起复制回来，按 F6。
+   两剑恢复原亮度，右按钮又写着“右卡”，领取进度回到 0/2。
+
+F5 只更新右卡的场景透明度，保留进度。F6 重读整个工程，成功后清空进度。
+读取失败可以继续原局。R 只重置本局，不读文件。Esc 退出。
+
+二、改两行 C#，让玩家先领左卡（可选）
+
+准备 .NET SDK 10 x64，打开 StarlightCode\README.md，按说明操作。
+在 StarlightCode 目录打开终端，用下面的命令运行。关闭游戏再改代码，用同一命令重新编译运行。
+
+    dotnet run -c Release
+
+StarlightCode 和 StarlightShop 各有自己的 project\assets。
+改一边不会影响另一边。改 C# 后请在 StarlightCode 中验证新规则。
+
+三、看画面是否只改到了约定的地方（可选）
+
+需要 Python 3.11 或更高版本。回到 StarlightLab，在 Review.py 所在目录打开 PowerShell。
+检查前先选好允许的范围。让助手代查时也先告诉它要求。其他地方都应保持原样。
+    sword-and-gem    右剑和辉光、按钮宝石这两个区域都要变。
+    sword            只许右剑和辉光变化，宝石也必须保持原样。
+
+随包示例 Samples\A 和 Samples\B 把右卡透明度从 1 调到 0.5。
+分别试两种要求，每条命令后输入 $LASTEXITCODE 查看退出码。
+
+    python -I -B Review.py --example --scope sword-and-gem
+    python -I -B Review.py --example --scope sword
+
+第一条返回 0，符合约定。右剑和辉光变化 5,397 个像素，宝石变化 384 个像素。
+第二条返回 1，因为宝石的 384 个像素超出了只改剑的范围。
+返回 2 表示参数或录制材料有误，请先检查。示例只说明这两份录制的结果。
+
+四、自己录一组修改前后画面
+
+另取全新解压的副本，在它的 StarlightLab 目录新开 PowerShell。
+确认 A、B 两个目录都不存在，不要预先创建。两次录制都用同一个窗口执行命令。
+游戏会在隐藏窗口自动操作。等命令结束，确认 $LASTEXITCODE 为 0 再取摘要。
+若录制失败，保留现场，另用新副本重试。不要覆盖旧录制或 Samples。
+
+1. 保持原样，录下 A 并记下摘要。
+
+    .\StarlightShop\Play.cmd --out .\A
+    $a = (Get-FileHash -LiteralPath .\A\play.json -Algorithm SHA256).Hash.ToLowerInvariant()
+
+2. 只把 StarlightAssets\01-scene\scene.json 复制到 StarlightShop\project\assets，
+   替换同名文件，右卡透明度从 1 改到 0.5。再录 B 并记下摘要。
+
+    .\StarlightShop\Play.cmd --out .\B
+    $b = (Get-FileHash -LiteralPath .\B\play.json -Algorithm SHA256).Hash.ToLowerInvariant()
+
+3. 输入 $a 和 $b 分别查看并另存两串摘要。下面按右剑和宝石一起变化的约定检查。
+
+    python -I -B Review.py --before .\A $a --after .\B $b --scope sword-and-gem
+    $LASTEXITCODE
+
+预期返回 0。这个检查只判断本练习的两份录制是否符合选定范围。
+确认后可从 StarlightAssets\00-original 复制回原版 scene.json，保留 A、B 和摘要供日后核对。

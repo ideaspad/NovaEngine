@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <UseAppHost>false</UseAppHost>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <OutputType Condition="'$(AssemblyName)' == 'Reader'">Exe</OutputType>
+    <DefineConstants Condition="'$(AssemblyName)' == 'Reader' and '$(NovaPackOnly)' == 'true'">$(DefineConstants);NOVA_PACK_ONLY</DefineConstants>
+  </PropertyGroup>
+
+  <!-- Each game supplies its own catalog and declared components. -->
+  <ItemGroup Condition="'$(AssemblyName)' == 'Game.Types'">
+    <Compile Include="$(NovaAssetsDir)/Nova.Declarations.cs" />
+    <Compile Include="Nova.Types.g.cs" />
+    <Compile Include="Health.cs" />
+    <Compile Include="Sprite.cs" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(NovaTypesDll)' != ''">
+    <Reference Include="$(NovaTypesDll)" Private="true" />
+  </ItemGroup>
+  <Import Project="$(NovaAssetsDir)/Nova.Assets.props" Condition="'$(AssemblyName)' == 'Nova.Assets'" />
+
+  <ItemGroup Condition="'$(AssemblyName)' == 'Reader'">
+    <Reference Include="$(NovaAssetsDll)" Private="true" />
+    <Compile Include="Program.cs" />
+  </ItemGroup>
+</Project>

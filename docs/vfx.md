@@ -1,5 +1,7 @@
 # 统一特效系统规范
 
+**SPEC-011 重构范围**　本文保留既有粒子能力、P 系列实施记录与发布优化路径。新工程直接读取声明发射器及其依赖的 JSON 数据，普通参数预览无需预先烘焙。新入口和 TEST-011-09 见[表现契约](../specs/011-refactor/contracts/presentation.md)，现有烘焙和装载证据不覆盖开发直读。
+
 [ADR-0029](adr/0029-presentation.md) 确定自研方向。[ADR-0030](adr/0030-pre-release-iteration.md) 允许一次替换输入、绑定、烘焙格式、执行接口和测试工程。§1–4 是 [RFC-0016](rfc/0016-presentation.md) 的目标设计，§5 区分当前源码和历史实测。由 [P00–P25](../specs/presentation-work.md) 管理工作状态，[粒子实施拆解](../specs/vfx-plan.md)给出改动位置和依赖。
 
 ## 1. 模拟、输出与时间

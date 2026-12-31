@@ -10,6 +10,9 @@
 #if !defined(NOVA_GRAPHICS_TESTS) || (defined(NOVA_SHIPPING) && NOVA_SHIPPING)
 #error Local removal requires the isolated graphics recovery test.
 #endif
+#endif
+
+#if defined(NOVA_D3D12_LOCAL_RECOVERY_TEST) || defined(NOVA_DIRECT_PREVIEW_OCCLUSION)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -222,6 +225,12 @@ Status PresentTarget(Backend& backend, const rhi::SwapchainImage& image, rhi::Su
             error.code != ErrorCode::InvalidHandle) {
             host->acquired = {};
         }
+#if defined(NOVA_DIRECT_PREVIEW_OCCLUSION)
+        // DXGI consumed this image. Only explicit occlusion allows a fresh attempt.
+        if (error.code == ErrorCode::SurfaceLost && error.position == static_cast<uint32_t>(DXGI_STATUS_OCCLUDED)) {
+            return Status::Pending;
+        }
+#endif
         return Failure(error);
     }
     host->acquired = {};

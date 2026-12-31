@@ -1,0 +1,57 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework Condition="'$(AssemblyName)' == 'ExportDeclarations'">net11.0</TargetFramework>
+    <OutputType Condition="'$(AssemblyName)' == 'ExportDeclarations' or '$(AssemblyName)' == 'Rooms'">Exe</OutputType>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <AllowUnsafeBlocks Condition="'$(AssemblyName)' == 'Nova.Language'">true</AllowUnsafeBlocks>
+    <UseAppHost>false</UseAppHost>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+
+  <!-- Offline tooling uses the same installed attributes as the project. -->
+  <ItemGroup Condition="'$(AssemblyName)' == 'ExportDeclarations'">
+    <Compile Include="$(ExporterDir)/ExportDeclarations.cs" />
+    <Compile Include="$(NovaAssetsDir)/Nova.Declarations.cs" />
+    <Reference Include="Microsoft.CodeAnalysis" HintPath="$(MSBuildToolsPath)/Roslyn/bincore/Microsoft.CodeAnalysis.dll" />
+    <Reference Include="Microsoft.CodeAnalysis.CSharp" HintPath="$(MSBuildToolsPath)/Roslyn/bincore/Microsoft.CodeAnalysis.CSharp.dll" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(AssemblyName)' == 'Nova.Language'">
+    <Compile Include="$(NovaLanguageDir)/Nova.Language.cs" />
+    <Compile Include="$(NovaLanguageDir)/Nova.Language.g.cs" />
+    <Compile Include="$(NovaLanguageDir)/Nova.Game.cs" />
+    <Compile Include="$(NovaLanguageDir)/Nova.Spatial.cs" />
+  </ItemGroup>
+  <Import Project="$(NovaSceneDir)/Nova.Scene.props" Condition="'$(AssemblyName)' == 'Nova.Scene'" />
+  <Import Project="$(NovaAssetsDir)/Nova.Assets.props" Condition="'$(AssemblyName)' == 'Nova.Assets'" />
+  <Import Project="$(NovaSceneAssetsDir)/Nova.SceneAssets.props" Condition="'$(AssemblyName)' == 'Nova.SceneAssets'" />
+  <ItemGroup Condition="'$(AssemblyName)' == 'Game.Types'">
+    <Compile Include="$(NovaAssetsDir)/Nova.Declarations.cs" />
+    <Compile Include="$(TypesDir)/Nova.Types.g.cs" />
+    <Compile Include="Devices.cs" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(AssemblyName)' == 'Rooms'">
+    <Compile Include="Program.cs" />
+    <Compile Include="Bindings.cs" />
+    <Compile Include="Failures.cs" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(AssemblyName)' == 'Nova.Scene' or '$(AssemblyName)' == 'Game.Types'
+                        or '$(AssemblyName)' == 'Nova.SceneAssets' or '$(AssemblyName)' == 'Rooms'">
+    <Reference Include="Nova.Language" HintPath="$(Libraries)/Nova.Language/Nova.Language.dll" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(AssemblyName)' == 'Game.Types' or '$(AssemblyName)' == 'Nova.SceneAssets' or '$(AssemblyName)' == 'Rooms'">
+    <Reference Include="Nova.Scene" HintPath="$(Libraries)/Nova.Scene/Nova.Scene.dll" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(AssemblyName)' == 'Nova.Assets' or '$(AssemblyName)' == 'Nova.SceneAssets' or '$(AssemblyName)' == 'Rooms'">
+    <Reference Include="Game.Types" HintPath="$(Libraries)/Game.Types/Game.Types.dll" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(AssemblyName)' == 'Nova.SceneAssets' or '$(AssemblyName)' == 'Rooms'">
+    <Reference Include="Nova.Assets" HintPath="$(Libraries)/Nova.Assets/Nova.Assets.dll" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(AssemblyName)' == 'Rooms'">
+    <Reference Include="Nova.SceneAssets" HintPath="$(Libraries)/Nova.SceneAssets/Nova.SceneAssets.dll" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,47 @@
+"""Offline inventory and Windows host replay. Run after separately verifying the ZIP digest."""
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parent
+
+
+def verify():
+    inventory = json.loads((ROOT / "manifest.json").read_bytes())
+    expected = inventory["files"]
+    if inventory["task"] != "RFPORT-03-PREP" or len(expected) != 34:
+        raise ValueError("wrong inventory")
+    # Compare actual relative names, including case, to the sealed source layout.
+    actual = {}
+    for path in ROOT.rglob("*"):
+        if path.is_symlink() or path.resolve() != path:
+            raise ValueError("linked entry " + str(path))
+        if not path.is_file() or path.name == ".DS_Store":
+            continue
+        key = path.relative_to(ROOT).as_posix()
+        if key != "manifest.json":
+            actual[key] = hashlib.sha256(path.read_bytes()).hexdigest()
+    changed = sorted(k for k in expected.keys() | actual.keys() if expected.get(k) != actual.get(k))
+    if changed:
+        raise ValueError("restore the original files or use a fresh directory: " + ", ".join(changed))
+    command = [
+        sys.executable, "-I", "-B", "-X", "utf8", "tests/refactor/targets/ios/check_receipts.py",
+        "--family", "host",
+        "--plan", "example/expected.json", "@PLAN@",
+        "--trace", "example/receipts.jsonl", "@TRACE@",
+    ]
+    record = json.loads(subprocess.check_output(command, cwd=ROOT))
+    wanted = {"status": "matched_offline_only", "family": "host", "starts": 5, "events": 14,
+              "deviceExecution": "not_run", "distributionApproved": False}
+    if json.dumps(record, sort_keys=True) != json.dumps(wanted, sort_keys=True):
+        raise ValueError("unexpected host record")
+    print(json.dumps({"verifiedFiles": len(actual), "example": record}, indent=2))
+
+
+if __name__ == "__main__":
+    try:
+        verify()
+    except (ValueError, OSError, KeyError, TypeError, subprocess.CalledProcessError) as error:
+        sys.exit("Check failed: " + str(error))

@@ -48,6 +48,43 @@ inline constexpr double kFloat32ExactIntLimit = 16777216.0;                 // 2
 
 [[nodiscard]] bool IsFiniteDouble(double value) noexcept { return isfinite(value) != 0; }
 
+struct ParticleAgeStep {
+    float age;
+    bool expired;
+#if defined(NOVA_EFFECTS_BUILD) && NOVA_EFFECTS_BUILD
+    float wholeSeconds = 0.0f;
+    float remainderUs = 0.0f;
+#endif
+};
+
+// Preflight, death events and swap-removal must agree on exactly which slots die.
+[[nodiscard]] ParticleAgeStep NextParticleAge(const ParticleBufferSoA& buffer, uint32_t row, float dt) noexcept {
+    const float lifetime = buffer.lifetimes[row];
+#if defined(NOVA_EFFECTS_BUILD) && NOVA_EFFECTS_BUILD
+    if (buffer.HasAttr(Attr_Custom0)) {
+        // Only the private Effects target reserves Custom0 for integer time.
+        // Each component is below 2^24. The maximum 1 s input step needs at
+        // most one carry and recovers its original microseconds by rounding.
+        const Vec4 clock = buffer.custom0[row];
+        float seconds = clock.x;
+        float micros = clock.y + roundf(dt * 1000000.0f);
+        if (micros >= 1000000.0f) {
+            micros -= 1000000.0f;
+            seconds += 1.0f;
+        }
+        const bool expired = seconds > clock.z || (seconds == clock.z && micros >= clock.w);
+        float age = static_cast<float>(static_cast<double>(seconds) + static_cast<double>(micros) / 1000000.0);
+        if (!expired && age >= lifetime) {
+            // Keep a surviving particle on the live side of the float curve endpoint.
+            age = nextafterf(lifetime, 0.0f);
+        }
+        return {age, expired, seconds, micros};
+    }
+#endif
+    const float age = buffer.ages[row] + dt;
+    return {age, age >= lifetime};
+}
+
 [[nodiscard]] Vec2 TransformLocalPoint2D(Vec2 local, Vec3 worldPos, float worldRot, Vec2 worldScale) noexcept {
     const float sx = local.x * worldScale.x;
     const float sy = local.y * worldScale.y;
@@ -1778,12 +1815,12 @@ Result<void> VfxSystem::ValidateStepPreconditions(uint32_t remainingSteps, float
             uint32_t dyingCount = 0u;
             if (buf.HasAttr(Attr_Age) && buf.HasAttr(Attr_Lifetime)) {
                 for (uint32_t p = 0u; p < buf.aliveCount; ++p) {
-                    const float nextAge = buf.ages.Data()[p] + dt;
-                    if (!IsFiniteFloat(nextAge)) {
+                    const ParticleAgeStep next = NextParticleAge(buf, p, dt);
+                    if (!IsFiniteFloat(next.age)) {
                         return Result<void>::Failure(
                             MakeSystemError(ErrorCode::Overflow, "VFX.System", "particle age overflow", p));
                     }
-                    if (nextAge >= buf.lifetimes.Data()[p]) {
+                    if (next.expired) {
                         ++dyingCount;
                     }
                 }
@@ -1882,7 +1919,7 @@ void VfxSystem::StageDeathEventsForStep(float dt) noexcept {
             }
             // Scan in ascending start-of-step particle index BEFORE swap-remove mutates indices.
             for (uint32_t p = 0u; p < buf.aliveCount; ++p) {
-                if (buf.ages.Data()[p] + dt < buf.lifetimes.Data()[p]) {
+                if (!NextParticleAge(buf, p, dt).expired) {
                     continue;
                 }
                 if (slot.cascadeDepth >= effectiveMaxDepth) {
@@ -2030,9 +2067,15 @@ void VfxSystem::StepEmitterCpu(EffectInstanceSlot& slot, EmitterRuntime& runtime
     if (buf.HasAttr(Attr_Age) && buf.HasAttr(Attr_Lifetime)) {
         uint32_t i = 0u;
         while (i < buf.aliveCount) {
-            const float nextAge = buf.ages.Data()[i] + dt;
-            buf.ages.Data()[i] = nextAge;
-            if (nextAge >= buf.lifetimes.Data()[i]) {
+            const ParticleAgeStep next = NextParticleAge(buf, i, dt);
+            buf.ages[i] = next.age;
+#if defined(NOVA_EFFECTS_BUILD) && NOVA_EFFECTS_BUILD
+            if (buf.HasAttr(Attr_Custom0)) {
+                buf.custom0[i].x = next.wholeSeconds;
+                buf.custom0[i].y = next.remainderUs;
+            }
+#endif
+            if (next.expired) {
                 if (!runtime.burstStyles.IsEmpty()) runtime.burstStyles[i] = runtime.burstStyles[buf.aliveCount - 1u];
                 (void)buf.SwapRemove(i);
                 continue;

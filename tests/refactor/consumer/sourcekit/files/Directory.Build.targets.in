@@ -1,0 +1,23 @@
+<Project>
+  <!-- Counter.csproj references the managed assemblies. Copy only the five
+       native libraries beside Counter.dll. Read project/ in place at runtime. -->
+  <ItemGroup>
+    <NovaNative Include="sdk/NovaCounter.dll; sdk/NovaDirectPreview.dll; sdk/NovaEffects.dll;
+                         sdk/NovaGlyphs.dll; sdk/NovaUiBinding.dll" />
+    <None Include="@(NovaNative)" TargetPath="%(Filename)%(Extension)" CopyToOutputDirectory="IfDifferent" />
+  </ItemGroup>
+
+  <Target Name="CheckCounterDevelopmentKit" BeforeTargets="PrepareForBuild">
+    <Error Code="NOVA001"
+           Condition="('$(NovaPackOnly)' != '' And '$(NovaPackOnly)' != 'false') Or $(DefineConstants.Contains('NOVA_PACK_ONLY'))"
+           Text="This sample uses the editable project. Remove NovaPackOnly and NOVA_PACK_ONLY." />
+    <Error Code="NOVA002" Condition="'$(NovaDir)' != '$(MSBuildProjectDirectory)/sdk'"
+           Text="Use the supplied sdk folder next to Counter.csproj. Remove the NovaDir override." />
+    <ItemGroup>
+      <NovaDependency Include="@(NovaNative)" />
+      <NovaDependency Include="@(Reference)" Condition="'%(Reference.Extension)' == '.dll'" />
+    </ItemGroup>
+    <Error Code="NOVA003" Condition="!Exists('%(NovaDependency.FullPath)')"
+           Text="Missing development dependency: %(NovaDependency.Filename)%(NovaDependency.Extension). Restore the supplied sdk folder." />
+  </Target>
+</Project>

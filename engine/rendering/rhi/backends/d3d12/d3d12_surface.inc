@@ -101,8 +101,13 @@ Result<void> D3D12Device::Present(SwapchainHandle h, const SwapchainImage& image
     {
         hr = p.chain->Present(p.vsync ? 1 : 0, 0);
     }
-    if (hr == DXGI_STATUS_OCCLUDED)
+    if (hr == DXGI_STATUS_OCCLUDED) {
+#if defined(NOVA_DIRECT_PREVIEW_OCCLUSION)
+        return Fail("window occluded", ErrorCode::SurfaceLost, static_cast<u32>(hr));
+#else
         return Fail("window occluded", ErrorCode::SurfaceLost);
+#endif
+    }
     if (FAILED(hr)) {
         p.obsolete = true;
         return p.Status(hr, "Present");

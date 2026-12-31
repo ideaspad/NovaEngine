@@ -1,5 +1,7 @@
 # 01 复合特效的源数据、编译与装载
 
+**SPEC-011 适用边界**　下文的 schema 2、编译和目录约束属于 P12 路径。新工程按[结构化数据模型](../../../specs/011-refactor/data-model.md)标识发射器，按[表现契约](../../../specs/011-refactor/contracts/presentation.md)在开发加载时解析依赖、准备模拟并直接预览。沿用四节点和失败样本，独立核对发布优化前后的行为。
+
 [特效执行契约](vfx.md) · [资源目录](asset-catalog.md) · [时间与事件](time-events.md) · [工作包](../../../specs/presentation-work.md) · [V00、V01、V17](../../engineering/PRESENTATION_ACCEPTANCE.md)
 
 以下为 P12 提案。当前引擎不能直接播放示例。P00、P01 冻结字段和边界，P07、P09 接入目录与依赖，P12 交编译器和运行计划，P23、P24 接正式工程。

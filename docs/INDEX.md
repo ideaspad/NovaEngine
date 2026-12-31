@@ -1,12 +1,20 @@
 # NovaEngine 文档地图
 
+**游戏框架与 Agent 重构**　[实施与复跑](../specs/011-refactor/plan.md) · [星辉商店体验包](../tests/refactor/consumer/lab/README.md) · [双卡游戏](../tests/refactor/consumer/README.md) · [独立 C# 开发工程](../tests/refactor/consumer/sourcekit/README.md) · [目标架构](architecture/agent-native.md) · [JSON 源资产与双卡示例](../specs/011-refactor/data-model.md) · [契约索引](../specs/011-refactor/contracts/README.md) · [审查反例](architecture/agent-review.md) · [实测记录](architecture/agent-validation.md) · [研发任务](../specs/011-refactor/tasks.md)
+
 **下一代架构和研发交接**　[负责人决定](adr/0033-engine-library.md) · [复核反例与备选](rfc/0020-engine-library.md) · [总纲、架构图和十篇详细设计](architecture.md) · [迁移对照](../specs/010-library/research.md)
 
 | 要做的事 | 首先阅读 | 验证出口 |
 | --- | --- | --- |
+| 试一次从改值到验收 | [解压与上手](../tests/refactor/consumer/lab/Start.txt) · [检查自己录的画面](../tests/refactor/consumer/lab/README.md#用新录制验收) | [同一次改动的两种结果](../specs/011-refactor/evidence/TASK-011-14.md#从同一份练习检查两种意图) |
+| 改一个游戏实例 | [试玩、F5 局部更新与 F6 重开](../tests/refactor/consumer/portable/README.md) · [覆盖的来源与更新](../specs/011-refactor/evidence/TASK-011-11.md#已有覆盖与非整数输入的追加验证) | [画面范围](../tests/refactor/consumer/portable/SCOPE.md) · [独立工具对照](../specs/011-refactor/evidence/TASK-011-14.md#正式一次对照的结果) |
+| 窗口恢复后点击无效或多发了一份奖励 | [输入、等待与退出](../tests/refactor/consumer/wake/README.md) | [复现晚到点击](../specs/011-refactor/evidence/TASK-011-14.md#恢复时旧画面上的整次点击) · [核对实际画面](../specs/011-refactor/plan.md#窗口恢复与晚到点击) |
+| 验证玩家业务更新 | [重启时选择规则](../specs/011-refactor/contracts/updates.md) | [各端实测与缺口](../specs/011-refactor/evidence/TASK-011-13.md) · [离线复验](../specs/011-refactor/plan.md#离线重验业务更新) |
 | 认领开发任务 | [实施顺序与首项](../specs/010-library/plan.md)及[工作包](../specs/010-library/tasks.md) | [LIB 子项](../specs/010-library/work.md)与[范围](../specs/coverage.md) |
 | 第一次实际接手 | [外部消费者与最小复验](../specs/010-library/contracts/first-consumer.md) | [领任务、受阻和独立交证](../specs/010-library/contracts/dispatch.md) |
 | 定接口或接消费者 | [最低公共契约](../specs/010-library/contracts/README.md)及[数据与身份](../specs/010-library/data-model.md) | [需求与测试](../specs/010-library/spec.md)及[实验矩阵](roadmap.md) |
+| 开发 C# 游戏 | [接口、场景与业务更新](rfc/0021-csharp-game-api.md) · [ADR-0034](adr/0034-csharp-game-api.md) | [接口用例](rfc/0021-csharp-game-api.md#验收与反例) · [更新契约](../specs/011-refactor/contracts/updates.md) |
+| 实施 REF | [需求与验收](../specs/011-refactor/spec.md) · [Agent 与工程决策](adr/0035-agent-native.md) · [数据资产](adr/0036-data-assets.md) · [格式决定](adr/0037-structured-assets.md) | [执行子项](../specs/011-refactor/work.md) · [与现状的差距](../specs/011-refactor/research.md) |
 
 **核心引擎研发 · 2026-12-24**　[核心研发派工台账](../specs/core-work.md) · [逐项验收](engineering/CORE_ACCEPTANCE.md)。回查 CORE-01 至 CORE-50 的依赖和证据。旧交接与各领域历史等级保留。
 
@@ -49,7 +57,7 @@
 | 基础库迁什么、第三方如何接入 | [Godot Core 迁移](foundation.md) · [内存](memory.md) · [任务调度](job-system.md) · [第三方边界](third-party.md) | 自有基础类型和依赖桥分开核对，实验范围见[迁移记录](../probes/foundation/evidence.md) |
 | 数据、兼容与调用 | [数据模型](architecture/DATA_MODEL.md) · [API](architecture/API.md) | 接口提供方和消费者共同审查，具体字段以链接的模块章节为准 |
 | 各模块何时做、依赖什么 | [LIB 依赖](../specs/010-library/plan.md#按依赖推进) · [原实施安排与 D4](../specs/implementation.md) · [分阶段计划](../specs/README.md) | 跨阶段安排集中维护，各阶段 plan.md 细化执行与依赖 |
-| 当前进度与缺口 | [LIB 任务状态](../specs/010-library/work.md) · [既有 25 领域交付总表](engineering/PRODUCTION_READINESS.md) · [任务登记](TASKS.md) | 各领域只维护一行结论，具体负责人、状态和证据来源保留在原任务行 |
+| 当前进度与缺口 | [REF 任务状态](../specs/011-refactor/work.md) · [LIB 任务状态](../specs/010-library/work.md) · [既有 25 领域交付总表](engineering/PRODUCTION_READINESS.md) · [任务登记](TASKS.md) | 各领域只维护一行结论，具体负责人、状态和证据来源保留在原任务行 |
 | 怎样并行开发 | [分工与冲突处理](engineering/COLLABORATION.md) · [工程约定](engineering/CONVENTIONS.md) · [交接模板](templates/HANDOFF.md) | 集成负责人分配写入权，任务负责人交还证据 |
 | 怎样编写和评审 C++ | [C++ 编码规范](engineering/CPP_STYLE.md) | 模块负责人按改动核对命名、所有权、错误、跨端边界及回归用例 |
 | 质量、安全和债务 | [Testing & CI 工业级体系](engineering/TESTING.md) · [本地验证指南](../ci/README.md) · [ADR-0023](adr/0023-drop-remote-ci-repro.md) · [证据模板](templates/EVIDENCE.md) · [安全](engineering/SECURITY.md) · [技术债](engineering/TECH_DEBT.md) · [完成标准](engineering/DEFINITION_OF_DONE.md) | 测试与独立复核人检查，未决风险保留关闭条件 |

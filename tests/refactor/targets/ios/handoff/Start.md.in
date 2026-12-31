@@ -1,0 +1,41 @@
+# NovaEngine · iOS 业务更新验证源码
+
+把同一个游戏宿主保留下来，更换业务规则，重启后确认新规则生效。如果新规则首次启动尚未确认就中断，下一次应恢复原规则。这是 RFPORT-03 的独立验证工程，尚未取得苹果设备或分发验收。
+
+## 先用 Python 看一次完整记录
+
+用交付方独立提供的 SHA-256 核对 ZIP，再完整解压到新目录。从 `NovaIosProbe` 目录运行。Windows 用 `python`，macOS 用 `python3`，最低版本 3.11。
+
+```sh
+python3 -I -B Check.py
+python3 -B -m unittest discover -s tests/refactor/targets/ios -p "test_transfer.py" -v
+```
+
+第一条检查清单内 34 份文件并调用项目原版回执检查器。除清单自身和 Finder 的 .DS_Store 外，多件、少件和内容变更都会终止。清单只用于核对内容，不能代替独立取得的 ZIP 摘要。第二条仅执行 11 个交接检查用例，无需 .NET。将解压目录保留给源码与示例，所有输出另选目录。
+
+`example` 是一次真实的 Windows x64 主机验证，使用 .NET @RUNTIME@。5 个进程留下 14 条回执。先启 A，试用 Trial，确认前强制中断，再启回到 A，随后两次启动均使用 B。A 接受 10 分，B 要求至少 12 分。对同一输入可直接观察业务差异。检查输出应包含 `matched_offline_only`、`deviceExecution=not_run` 和 `distributionApproved=false`。它不证明设备行为、物理断网或渠道许可。
+
+## 在 Windows 重建
+
+使用 x64 .NET SDK 11。验证批次为 11.0.101。选择一个尚不存在的仓外输出目录。在 PowerShell 中执行以下命令，实际输出位于当前目录的同级目录。
+
+```powershell
+$env:NOVA_RFPORT03_OUT = [IO.Path]::GetFullPath((Join-Path (Get-Location) '../NovaIosHostRun'))
+python -B -X utf8 -m unittest discover -s tests/refactor/targets/ios -p "test_*.py" -v
+```
+
+全套 15 项中有 4 项共用新构建和真实进程。运行器生成一次性测试签发材料，重新构建后请保留自己这一批的摘要。示例的计划不能交叉使用。可选的 UIKit 引用编译需要自行提供已验证的 Microsoft.iOS.dll，按[项目说明](tests/refactor/targets/ios/README.md)设置。它不生成苹果设备程序。
+
+## 在 Mac 准备独立工程
+
+按[受控 Mac 交接](tests/refactor/targets/ios/README.md#受控-mac-交接)准备 Apple Silicon、macOS 26.6 以上、Xcode 27 以上、配套 iPhoneOS SDK、.NET 11 iOS 工作负载和离线包。按本机实际安装设置 `IOS_RUNTIME`，格式为 11.0.x。把 `OUT` 设为新的绝对路径，位于解压目录外。
+
+```sh
+python3 -B tests/refactor/targets/ios/run.py --mac --runtime "$IOS_RUNTIME" --out "$OUT"
+```
+
+请保留两份 run.py 及原目录层级。脚本准备绑定、临时公钥和构建属性，然后发布工程。该入口使用 CoreCLR 与解释执行方案，不依赖把业务规则重新编入 NativeAOT 整包。默认产物未签名，脚本不连接或安装设备。受控签名、交接复核与两台设备各五次启动分别见[准备及真机步骤](tests/refactor/targets/ios/README.md)和[候选目录交接](tests/refactor/targets/ios/TRANSFER.md)。没有本批授权签名记录时不能用 `--mode mac` 核对可交接制品。
+
+## 包内边界
+
+收录 25 份构建输入、3 份测试与校验脚本、2 份原项目说明，另有主机示例计划和回执、入口及清单。没有 SDK 二进制、设备制品、签名证书、私钥、旧候选 DLL 或全仓库。重建后使用本批生成的 Candidates。说明中指向完整项目 docs 和 specs 的链接只在原仓库内可用，旧机器路径仅指当次记录。源码与两份项目说明保留原字节。

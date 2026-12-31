@@ -2,9 +2,11 @@
 
 按 [ADR-0030](adr/0030-pre-release-iteration.md)，首次正式发布前允许破坏式迭代。变更契约时同步更改生产端、消费者和测试，从源重建整套交付物。无需读取、迁移或回退前代制品。同代热换、失败恢复、平台分档及其验收继续执行。
 
-**后续研发入口**　[ADR-0033](adr/0033-engine-library.md) 定义职责和产品范围。[SPEC-010](../specs/010-library/spec.md) 把目标拆成可验证场景，[实施交接](../specs/010-library/plan.md) 给出先后顺序和第一项工作。本页和 §3 的详细设计描述目标。已有代码、旧实验、平台完成度分别查[迁移对照](../specs/010-library/research.md)和[交付总表](engineering/PRODUCTION_READINESS.md)。
+**研发入口**　[库式引擎基线](adr/0033-engine-library.md)与 [LIB 交接](../specs/010-library/plan.md) 保留原有范围。游戏团队与 Agent 的新工作从 [SPEC-011](../specs/011-refactor/plan.md) 进入。下文为目标架构。[现有能力对照](../specs/011-refactor/research.md)和[正式交付状态](engineering/PRODUCTION_READINESS.md)分别记录当前实现与平台验收。
 
 NovaEngine 是用于长期开发、跨平台交付商业二维游戏的 C++ 引擎库。游戏选择能力、决定何时更新、持有业务数据。引擎处理资源、对象、输入与绘制等共性工作。外部 Agent 与开发者使用同一份工程、公开 API 和证据。没有统一编辑器也能完成编写、运行、定位、改动和验证。
+
+**资源与开发工具**　[ADR-0036](adr/0036-data-assets.md) 确定普通数据资产修改后免构建预览，[ADR-0037](adr/0037-structured-assets.md) 规定严格 JSON、有序树和稳定定位。按 [ADR-0035](adr/0035-agent-native.md) 让人和外部 Agent 通过同一套声明、来源查询和独立结果验证完成[局部修改](architecture/agent-native.md)。
 
 ## 1. 引擎定位与六项设计原则
 
@@ -32,20 +34,20 @@ NovaEngine 是用于长期开发、跨平台交付商业二维游戏的 C++ 引�
 | **A01** | C++20 核心同时编译为 Native 与 Emscripten WASM，纯本地零云端依赖 | [platform.md](./platform.md) |
 | **A02** | [ADR-0033](adr/0033-engine-library.md) 取代原语言候选。C# 先接 CoreCLR，原生程序可不带语言运行时 | [语言接入](architecture/target/language.md) |
 | **A03** | 精简 Runtime Core，资源、输入、渲染服务按需组合，构建期决定可用模块 | [装配](architecture/target/modules.md) |
-| **A04** | World 隔离、轻量实体和原生组件。允许同帧直接提交批次 | [场景](architecture/target/scene.md) |
+| **A04** | C# 场景与原生 World 可各自选用。每份状态有唯一维护者，批次可直接提交 | [场景](architecture/target/scene.md) |
 | **A05** | 公开类型显式声明，绑定与批量接口共用语义。业务对象模型由游戏决定 | [公开元数据](architecture/target/metadata.md) |
-| **A06** | 统一 `Graphics2D`（UI 与 2D 同源）+ `Viewport/Canvas` + 纯 C++ `RmlUi`（去 FreeType） | [renderer-2d.md](./renderer-2d.md) · [ui.md](./ui.md) |
+| **A06** | UI 与 2D 共用 Graphics2D。保留 RmlUi 适配基线，按[表现契约](../specs/011-refactor/contracts/presentation.md)比较替代方案 | [renderer-2d.md](./renderer-2d.md) · [ui.md](./ui.md) |
 | **A07** | 参照 Unity SRP / URP 独立实现有序图和相机调度。Nova 保序合批，图执行器控制物理通道，VFX 模拟与输出分离 | [绘制阶段](./renderer-2d.md) · [集成交接](architecture/RUNTIME_INTEGRATION.md) · [特效](./vfx.md) |
 | **A08** | 保留 Nova RHI，参照 Filament 整理驱动和材质链路。Slang 统一离线编译，RenderCore 管完整管线，设备管后端对象和退役 | [RHI](./rhi.md) · [离线包](packaging.md) · [原生适配](rfc/0014-native-graphics.md) |
 | **A09** | 工程与 API 查询、开发会话操作和画面溯源。外部 Agent 使用同一套工具 | [开发会话](architecture/target/devtools.md) |
-| **A10** | [SPEC-010 行为验收](../specs/010-library/spec.md) 与 E10–E14。P0 与原 E 系列保留历史对照，安全和性能继续复核 | [roadmap.md](./roadmap.md) |
+| **A10** | [LIB](../specs/010-library/spec.md) 和 [REF](../specs/011-refactor/spec.md) 分别验收，沿用 E10–E14。P0 与原 E 系列保留历史对照，安全和性能继续复核 | [roadmap.md](./roadmap.md) |
 
 ---
 
 ### 2.1 目标环境与能力边界
 
 - **产品验收**按 [ADR-0024](adr/0024-four-platform-delivery.md) 覆盖 **Windows、Android、iOS、Web（WASM + WebGL2）** 四个正式交付与开发验证目标（其中 Web 使用同一份制品在桌面与移动真机浏览器分别验证；Windows、Android、iOS 按各自运行壳与正式导出制品分别验证）。对齐测试场景后核对公开行为与各端实际输出，任一平台的结果均不得替代其他平台的触控、字体、图形后端与实际呈现验收；平台契约见 [platform.md](platform.md)，同版复核按[验收矩阵](engineering/RENDERING_ACCEPTANCE.md)执行。
-- **语言和平台**共用公开行为用例，C++ 和 C# 分列。各目标验证真实执行、输入、资源、首帧与生命周期。语言动态更新只在项目选择该方案时另验。旧实验保留条件与结果，见[验证矩阵](roadmap.md)。
+- **语言和平台**共用公开行为用例，C++ 和 C# 分列。各目标验证真实执行、输入、资源、首帧与生命周期。四端分别验证同一宿主只更换业务模块，完整重启后生效。按[冷启动契约](../specs/011-refactor/contracts/updates.md)分列技术可行性和渠道条件。旧实验保留条件与结果，见[验证矩阵](roadmap.md)。
 - **失败与恢复分别验收**。热更失败能保持原状态、坏包拒载能保留旧内容、设备丢失能重建都是正确性要求。恢复成功只能证明恢复机制有效，不能把原操作记作成功。不同硬件档采用不同算法时记录精度、功能和输出差异。
 
 ## 3. 引擎、游戏与工具链
@@ -57,12 +59,18 @@ flowchart TB
   A["开发者与外部 Agent"] --> P["开放工程 · 游戏代码与源资源"]
   A --> T["CLI / 独立专业工具"]
   T --> P
-  P --> B["Builder · 类型生成、编译、烘焙"]
+  P -->|"编译代码与发行内容"| B["Builder · 编译、校验与按需优化"]
+  P -->|"普通资产直接重载"| FQ["开发宿主 · 读取文件"]
+  FQ --> Q["共用数据定义、校验、解析、实例化"]
+  D -->|"包中内容"| Q
+  Q --> G
   B --> D["目标代码与 SDK / 目录与内容包"]
   D --> H["平台 Host / 嵌入宿主"]
   H -->|"帧机会与生命周期"| R["Runtime Core"]
   H -->|"调用应用入口"| G["Game Application · 游戏状态与更新顺序"]
-  G --> L["C++ API / C# SDK 与适配器"]
+  G --> CS["可选 C# 场景框架"]
+  CS --> L["C++ API / C# SDK 与适配器"]
+  G -->|"直接调用"| L
   L --> R
   L --> W["可选 World · Entity · Component"]
   L -->|"直接与批量"| M["专业模块 · 2D / UI / 表现"]
@@ -89,6 +97,14 @@ flowchart TB
 | Agent 怎样确认和定位 | [开发会话](architecture/target/devtools.md) | 输入、截帧和来源查询指向同一实例 |
 | 哪些结果能证明可交付 | [平台矩阵](architecture/target/platforms.md) | Native 和 Web 分列制品、实机与成本 |
 
+**场景与业务更新**　[ADR-0034](adr/0034-csharp-game-api.md) 确定引擎交付可选的 C# 场景框架，首期只更新已知契约内的业务实现。默认行为与销毁时序见 [RFC-0021](rfc/0021-csharp-game-api.md)，接口拼写随 SDK 验证。
+
+| 设计问题 | 由谁负责 | 不可破坏的行为 |
+| --- | --- | --- |
+| 什么决定对象是否存活 | 选用 C# 框架时由托管场景持有身份、组件、Transform 和卸载归属。原生消费者可直接使用原生 World | 漏画一帧不销毁业务对象。只提交画批时不强制生成 Entity |
+| 何处描述对象 | 资产保存定义及放置覆盖，Scene 实例管理装入归属，Prefab 复用创建逻辑 | 换父不改变归属。两次放置保留独立的组件与内部引用 |
+| 如何让人和工具共用同一数据 | 显式声明派生 Schema、可查目录与绑定。字段显示名、可读序列化名和稳定号分别处理 | 身份不依赖下标。只改右侧实例时不得写入模板 |
+| 谁判断一次交互是否成功 | 引擎记录命中、来源与可见贡献，游戏提供独立业务结果 | 画面不能证明已经领奖。发行物剔除开发通道 |
 
 ## 4. 子系统职责与技术契约
 
@@ -103,7 +119,7 @@ flowchart TB
 | [图形 RHI](./rhi.md) | 命令流、资源生存期、上传与同步。Tier 0–3 描述硬件能力，统一离线 Shader 接口。 |
 | [绘制阶段](./renderer-2d.md) | 有序 Pass 逐项声明资源读写，由 RHI 统一生成屏障。 |
 | [二维渲染](./renderer-2d.md) | Graphics2D 使用 48 B 实例和 20 B 网格顶点，按绘制组保序合批。 |
-| [界面系统](./ui.md) | RmlUi 通过绘制、字形、数据与事件接口接入引擎，复用 Graphics2D。 |
+| [界面系统](./ui.md) | 引擎定义布局、输入和可观察结果，保留 RmlUi 作为首个对照适配器。 |
 | [特效系统](./vfx.md) | SoA 粒子模拟与绘制输出解耦。多视口共享同一份模拟结果。 |
 | [输入动作系统](./input.md) | 原始输入按上下文映射为动作与轴，按应用路由交给 UI 或游戏。 |
 | [相机与屏幕适配](./camera.md) | 视口、缩放、安全区与坐标变换。命中、投影和绘制共享同一相机样本。 |

@@ -1,0 +1,8 @@
+{
+  "profiles": {
+    "Counter": {
+      "commandName": "Project",
+      "commandLineArgs": "--play --input project"
+    }
+  }
+}

@@ -1,0 +1,42 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <PlatformTarget>x64</PlatformTarget>
+    <UseAppHost>false</UseAppHost>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <DebugType>none</DebugType>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <DefineConstants Condition="'$(NovaPackOnly)' == 'true'">$(DefineConstants);NOVA_PACK_ONLY</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Program.cs" />
+    <Compile Include="Cards.cs" />
+    <Compile Include="Shop.cs" />
+    <Compile Include="Panel.cs" />
+    <Compile Include="Paint.cs" />
+    <Compile Include="Display.cs" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(NovaPackOnly)' != 'true'">
+    <Compile Include="PngSource.cs" />
+    <Compile Include="Play.cs" />
+    <Compile Include="Reopen.cs" />
+    <Compile Include="ReopenExercise.cs" />
+    <Compile Include="Showcase.cs" />
+    <Compile Include="Interaction.cs" />
+    <Compile Include="InteractionFrame.cs" />
+    <Compile Include="SecondView.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <Reference Include="$(NovaDir)/Game.Types.dll" Private="true" />
+    <Reference Include="$(NovaDir)/Nova.Language.dll" Private="true" />
+    <Reference Include="$(NovaDir)/Nova.Scene.dll" Private="true" />
+    <Reference Include="$(NovaDir)/Nova.SceneAssets.dll" Private="true" />
+    <Reference Include="$(NovaDir)/Nova.Assets.dll" Private="true" />
+    <Reference Include="$(NovaDir)/Nova.Ui.dll" Private="true" />
+    <Reference Include="$(NovaDir)/Nova.Effects.dll" Private="true" />
+    <Reference Include="$(NovaDir)/Nova.Composition.dll" Private="true" />
+  </ItemGroup>
+</Project>

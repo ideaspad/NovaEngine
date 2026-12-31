@@ -1,0 +1,7 @@
+<Project>
+  <!-- Import with Nova.Ui.props in the same assembly. Requires the
+       native bridge built with NOVA_UI_CONTROLS for control operations. -->
+  <ItemGroup>
+    <Compile Include="$(MSBuildThisFileDirectory)Nova.Ui.Controls.cs" Link="Nova/Ui/Nova.Ui.Controls.cs" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,10 @@
+<Project>
+  <!-- Import this in the optional UI service assembly. The application supplies
+       its compiled Nova.Assets reference and the matching native bridge. -->
+  <PropertyGroup>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="$(MSBuildThisFileDirectory)Nova.Ui.cs" Link="Nova/Ui/Nova.Ui.cs" />
+  </ItemGroup>
+</Project>

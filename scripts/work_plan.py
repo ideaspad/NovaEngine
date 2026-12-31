@@ -7,7 +7,12 @@ from pathlib import PurePosixPath
 MILESTONES = tuple(f"M{i}" for i in range(6))
 INDUSTRIAL = tuple("I" + letter for letter in "ABCDEG")
 LIBRARY = ("LIB",)
-PHASES = MILESTONES + INDUSTRIAL + LIBRARY
+REFACTOR = ("REF",)
+PHASES = MILESTONES + INDUSTRIAL + LIBRARY + REFACTOR
+REVIEWED_PHASES = {
+    "LIB": ("TASK-010-", "specs/010-library/"),
+    "REF": ("TASK-011-", "specs/011-refactor/"),
+}
 RESERVED = {"Active", "Blocked", "Review"}
 STATES = RESERVED | {"Planned", "Ready", "Done"}
 SECTIONS = re.compile(r"^##+ (\d+(?:\.\d+)*)[. ]", re.M)
@@ -185,29 +190,31 @@ def _parallel_scopes(docs, name, rows, groups, check_scopes, errors):
     return paths_by_unit
 
 
-def _check_library_evidence(docs, rows, packages, units, errors):
-    """A historical report alone cannot release a library dependency."""
+def _check_reviewed_evidence(docs, rows, packages, units, phases, errors):
+    """Require a current, independent review in the owning specification."""
     tables = {}
     for key, item in (*packages.items(), *units.items()):
         parent = item.get("parent", key)
-        if not parent.startswith("TASK-010-") or item["status"] != "Done":
+        phase = phases.get(parent)
+        if phase not in REVIEWED_PHASES or item["status"] != "Done":
             continue
         report = f"evidence/{parent}.md"
         links = re.findall(r"\[[^]]+\]\(([^)#]+)(?:#[^)]*)?\)", item["proof"])
         if report not in links:
-            errors.append(f"{item['source']}: {key} needs a current LIB report {report}")
+            errors.append(f"{item['source']}: {key} needs a current {phase} report {report}")
             continue
         if report not in tables:
             tables[report] = {}
-            for loc, row in rows(docs, "specs/010-library/" + report, "复核对象", 7, errors):
+            folder = REVIEWED_PHASES[phase][1]
+            for loc, row in rows(docs, folder + report, "复核对象", 7, errors):
                 if row[0] in tables[report]:
-                    errors.append(f"{loc}: duplicate LIB review for {row[0]}")
+                    errors.append(f"{loc}: duplicate {phase} review for {row[0]}")
                 tables[report][row[0]] = row
         record = tables[report].get(key)
         if (not record or record[1] != item.get("test") or record[-1] != "通过"
                 or any(value in {"-", "待补", "未测", "待复核"} for value in record[2:6])
                 or record[5] == item["owner"]):
-            errors.append(f"{item['source']}: missing or invalid independent LIB review for {key}")
+            errors.append(f"{item['source']}: missing or invalid independent {phase} review for {key}")
 
 
 def _check_platform_handoffs(packages, units, deps, errors):
@@ -249,6 +256,9 @@ def build(docs, rows, check_scopes, errors):
     })
     for prefix in folders:
         spec_num = prefix.split("/")[1].split("-")[0]
+        for task_prefix, folder in REVIEWED_PHASES.values():
+            if f"TASK-{spec_num}-" == task_prefix and prefix != folder:
+                errors.append(f"{prefix}: expected specification folder {folder}")
         fr_pat = re.compile(rf"FR-{re.escape(spec_num)}-\d{{2}}")
         task_pat = re.compile(rf"TASK-{re.escape(spec_num)}-\d{{2}}")
         for loc, fields in rows(docs, prefix+"spec.md", "需求项", 8, errors):
@@ -326,9 +336,12 @@ def build(docs, rows, check_scopes, errors):
             if key in parallel:
                 g = dict(g, paths=parallel.pop(key))
             phase, parent = g["phase"], g["parent"]
-            if phase in LIBRARY or parent.startswith("TASK-010-") or prefix == "specs/010-library/":
-                valid = (phase in LIBRARY and parent.startswith("TASK-010-")
-                         and prefix == "specs/010-library/")
+            if phase in REVIEWED_PHASES:
+                task_prefix, folder = REVIEWED_PHASES[phase]
+                valid = parent.startswith(task_prefix) and prefix == folder
+            elif any(parent.startswith(task_prefix) or prefix == folder
+                     for task_prefix, folder in REVIEWED_PHASES.values()):
+                valid = False
             elif phase in INDUSTRIAL:
                 valid = name == "specs/009-industrial/work.md" and parent.startswith("TASK-009-")
             else:
@@ -353,8 +366,8 @@ def build(docs, rows, check_scopes, errors):
             if status in {"Review", "Blocked", "Done"} and not re.search(r"\[[^]]+\]\([^)]+\)", proof):
                 errors.append(f"{loc}: missing evidence {key}")
             if status in RESERVED and not inherited:
-                if phase in LIBRARY and status == "Active" and p["status"] in {"Blocked", "Review"}:
-                    errors.append(f"{loc}: active LIB unit {key} under paused parent {parent}")
+                if phase in REVIEWED_PHASES and status == "Active" and p["status"] in {"Blocked", "Review"}:
+                    errors.append(f"{loc}: active {phase} unit {key} under paused parent {parent}")
                 if p["status"] not in RESERVED:
                     errors.append(f"{loc}: parent not reserved {parent}")
                 scopes.append((key, status, g["paths"], loc))
@@ -373,7 +386,7 @@ def build(docs, rows, check_scopes, errors):
             errors.append(f"{name}: parallel scope without execution unit {key}")
     check_scopes(scopes, errors)
     _check_platform_handoffs(packages, units, deps, errors)
-    _check_library_evidence(docs, rows, packages, units, errors)
+    _check_reviewed_evidence(docs, rows, packages, units, phases, errors)
     for parent in sorted(packages):
         if not children[parent]:
             errors.append(f"{parent}: missing execution units")

@@ -1,4 +1,7 @@
 #include "graphics_internal.hpp"
+#if defined(NOVA_GRAPHICS_DIRECT)
+#include "direct_internal.hpp"
+#endif
 #if defined(NOVA_GRAPHICS_TRACE)
 #include <nova/graphics_trace.hpp>
 #endif
@@ -217,8 +220,15 @@ Status Stop(void* context, Stage stage) noexcept {
         return Status::Invalid;
     }
     ReleaseBackend(d);
-    d.owner.display = nullptr;
+    auto& owner = d.owner;
+    owner.display = nullptr;
     delete &d;
+#if defined(NOVA_GRAPHICS_DIRECT)
+    // Only OpenDirect can have attached this port in the standalone producer.
+    auto& frontend = static_cast<direct::Display&>(owner);
+    frontend.owner.display = nullptr;
+    delete &frontend;
+#endif
     return Status::Ok;
 }
 
@@ -312,7 +322,12 @@ struct Submission {
 } // namespace
 } // namespace detail
 
-Status Open(resources::Store& store, Config& config) noexcept {
+#if defined(NOVA_GRAPHICS_DIRECT)
+Status detail::OpenDirect(resources::Store& store, direct::Display& config) noexcept
+#else
+Status Open(resources::Store& store, Config& config) noexcept
+#endif
+{
     resources::MountInfo current{};
     const auto result = resources::Current(store, current);
     if (result.status != Status::Ok) {
@@ -428,8 +443,12 @@ Status Inspect(Display& d, Stats& out) noexcept {
     return Status::Ok;
 }
 
-static Status Submit(detail::Submission& submission, world::Store& worlds, FrameToken frame,
-                     const world::DrawRequest& request) noexcept {
+// The installed direct target submits an already expanded frame. The ordinary
+// target resolves scene spans through World. Both paths share the same device,
+// resource and submission checks and the same synchronous packet consumer.
+template <typename Request, typename Dispatch>
+static Status SubmitChecked(detail::Submission& submission, FrameToken frame, const Request& request,
+                            Dispatch dispatch) noexcept {
     Display& d = submission.display;
     RuntimeInfo info{};
     const Status checked = detail::Access(d, info);
@@ -462,11 +481,22 @@ static Status Submit(detail::Submission& submission, world::Store& worlds, Frame
     if (d.rebuilding) {
         return Status::Pending;
     }
-    const auto result = world::SubmitDraws(worlds, frame, request, &submission, detail::Submission::Receive);
-    if (submission.accepted == Status::Pending) {
-        return Status::Pending;
-    }
-    return result.outcome.status;
+    const Status result = dispatch();
+    return submission.accepted == Status::Pending ? Status::Pending : result;
+}
+
+#if defined(NOVA_GRAPHICS_DIRECT)
+Status detail::SubmitDirect(Display& d, const world::DrawFrame& request, const Output& output, Receipt& out) noexcept {
+    Submission submission{d, output, out};
+    return SubmitChecked(submission, request.frame, request,
+                         [&submission, &request]() noexcept { return Submission::Receive(&submission, request); });
+}
+#else
+static Status Submit(detail::Submission& submission, world::Store& worlds, FrameToken frame,
+                     const world::DrawRequest& request) noexcept {
+    return SubmitChecked(submission, frame, request, [&submission, &worlds, frame, &request]() noexcept {
+        return world::SubmitDraws(worlds, frame, request, &submission, detail::Submission::Receive).outcome.status;
+    });
 }
 
 Status Draw(Display& d, world::Store& worlds, FrameToken frame, const world::DrawRequest& request, const Output& output,
@@ -485,6 +515,7 @@ Status DrawObserved(Display& d, world::Store& worlds, FrameToken frame, const wo
     submission.observer = observer;
     return Submit(submission, worlds, frame, request);
 }
+#endif
 #endif
 
 Status Completed(Display& d, Token token, bool& out) noexcept {

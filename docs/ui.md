@@ -1,5 +1,7 @@
 # 用户界面系统规范（RmlUi Integration）
 
+**SPEC-011 重构范围**　本文保留 RmlUi 接入与旧用例。新工程的 UI 源采用有序 JSON 控件树，标准控件和交互由引擎定义。现有适配器先接受同一套命中、输入法、合成和来源测试。新入口、替换条件及 TEST-011-08 见[表现契约](../specs/011-refactor/contracts/presentation.md)。RML 与 RCSS 不作为新资产的第二份可编辑源。
+
 [ADR-0029](adr/0029-presentation.md) 已明确沿用 RmlUi。新增 [Spine、粒子、动态绘图与离屏结果接入](architecture/presentation/rmlui.md)复用本文的文档、布局和事件生命周期，见[验收 V16](engineering/PRESENTATION_ACCEPTANCE.md)。
 
 > [方案评审稿](./design-review.md) · **所属总纲**：[architecture.md](./architecture.md) · **二维渲染出口**：[renderer-2d.md](./renderer-2d.md) · **跨端字体 PAL**：[platform.md](./platform.md) · **反射数据源**：[scripting.md](./scripting.md)<br>

@@ -1,6 +1,6 @@
 # 统一交付任务索引
 
-**下一轮研发**　从 [SPEC-010 交接](../specs/010-library/plan.md)进入 [LIB 任务](../specs/010-library/work.md)。先读 [ADR-0033](adr/0033-engine-library.md) 与[总纲](architecture.md)。执行 `python -B scripts/board.py --phase LIB` 后按[登记与交证](../specs/010-library/contracts/dispatch.md)核实[工作包](../specs/010-library/tasks.md)、候选范围、前置、预约和独立复核。
+**重构实施**　按 [SPEC-011 重构计划](../specs/011-refactor/plan.md) 执行 `python -B scripts/board.py --phase REF`，从[任务表](../specs/011-refactor/tasks.md)和[子项](../specs/011-refactor/work.md)确认前置。既有 [LIB 交接](../specs/010-library/plan.md) 继续使用 `--phase LIB`，原平台与发行验收分别交证。两阶段共用[写入登记](engineering/COLLABORATION.md)。
 
 ## 既有任务和证据
 
@@ -49,6 +49,7 @@
 | 阶段 | 项数 | 工作包与状态来源 | 执行顺序 |
 | --- | --- | --- | --- |
 | [LIB 库式引擎](../specs/010-library/plan.md) | 14 | [TASK-010-01 至 14](../specs/010-library/tasks.md) | 先做 LBBASE-01，按[执行子项](../specs/010-library/work.md)分别验证原生、托管、内容、开发会话和实机 |
+| [REF 研发体验与引擎重构](../specs/011-refactor/plan.md) | 15 | [TASK-011-01 至 15](../specs/011-refactor/tasks.md) | 先准备普通工程、声明、直接绘制和业务启动验证，再按[附加前置](../specs/011-refactor/work.md)汇合 |
 | [M0 选型验证](../specs/001-m0/plan.md) | 10 | [TASK-001-00 至 09](../specs/001-m0/tasks.md) | 复核空壳和基础库，核对现行 Web 目标与 Shader，合并脚本与 UI 后同壳复测 |
 | [M1 无头核心](../specs/002-m1/plan.md) | 4 | [TASK-002-01 至 03、05](../specs/002-m1/tasks.md) | 装配 → 世界与本地回放 → 脚本 → 故障回归 |
 | [M2 二维渲染](../specs/003-m2/plan.md) | 3 | [TASK-003-01 至 03](../specs/003-m2/tasks.md) | 命令状态 → 两个真实后端与二维画序 |

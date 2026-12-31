@@ -1,5 +1,7 @@
 # 功能覆盖与写入分工
 
+**REF 重构范围**　[15 个工作包](011-refactor/tasks.md)对应[45 个子项](011-refactor/work.md)。REF 采用独立计数，保留 LIB 所有在途预约。按[领域契约](011-refactor/contracts/README.md)确认接口与串行交接。
+
 **LIB 实施范围**　表末 LB 组对应 [SPEC-010](010-library/tasks.md)。按所属包号查[详设索引](010-library/tasks.md)。07、13 按[分端写入范围](010-library/work.md#分端写入范围)分开登记。候选范围不代替逐路径预约。M0–M5 与 SPEC-009 保留原分母，新阶段单独计数。
 
 **核心研发写入范围 · 2026-12-24**　[核心研发派工台账](core-work.md) · [逐项验收](../docs/engineering/CORE_ACCEPTANCE.md)。CORE-01 至 CORE-50 关联下方原 C 组。源码定位供拆分任务，实际写权按协作规程逐文件登记。跨组共享文件由集成负责人串行交接。
@@ -150,3 +152,18 @@
 | LBTRACE | LIB | TASK-010-12 | 截帧与来源 | [architecture](../docs/architecture.md) §3,4.1,5.1 | engine/bridges/trace/,engine/bridges/dev_session/,engine/ai_probe/,engine/rendering/,engine/scene/library/,engine/asset/library/,engine/bridges/resources/,cmake/library/NovaRuntimeConfig.cmake.in,engine/extension/package/NovaModulesConfig.cmake.in,engine/reflection/package/NovaMetadataConfig.cmake.in,tools/qa_cli/,tools/project_builder/nova_builder/dev_watch.py,tests/library/trace/,tests/library/resources/run_isolated.py,tests/library/resources/graphics/build_web.py,tests/final-review/verify.py,tests/final-review/test_final_review.py | 2 |
 | LBSHIP | LIB | TASK-010-13 | 四端交付复核 | [architecture](../docs/architecture.md) §3,4.1,5.1 | shells/windows_dx12/,shells/android/,shells/ios/,shells/web/,templates/library/,engine/modules/managed/,engine/modules/coreclr/,engine/scripting/,sdk/csharp/,tools/project_builder/,tests/library/platform/,ci/library/,tests/final-review/verify.py,tests/final-review/test_final_review.py | 5 |
 | LBAUDIT | LIB | TASK-010-14 | 隔离和旧路径退出 | [architecture](../docs/architecture.md) §3,4.1,5.1 | CMakeLists.txt,cmake/,engine/kernel/,engine/modules/dascript/,engine/runtime_2d/,engine/scripting/,engine/extension/,tools/binding_generator/,tools/project_builder/,templates/library/,templates/web/,templates/native/,shells/,ci/,tests/library/audit/,tests/final-review/,tests/runtime/,tests/dascript_aot/,tests/reload_dascript/,tests/web_host/,tests/export/,scripts/library/,scripts/test_ctest_discovery.py | 2 |
+| RFBASE | REF | TASK-011-01 | 普通工程对照 | [architecture](../docs/architecture.md) §3,4.1,5.1 | tests/refactor/baseline/,tests/refactor/fixtures/ | 2 |
+| RFTYPE | REF | TASK-011-02 | 声明与可写字段 | [architecture](../docs/architecture.md) §3,4.1,5.1 | engine/reflection/,tools/binding_generator/,tests/refactor/types/ | 3 |
+| RFDATA | REF | TASK-011-03 | 结构化源资产 | [architecture](../docs/architecture.md) §3,4.1,5.1 | tools/asset_baker/,tests/refactor/data/ | 3 |
+| RFLOAD | REF | TASK-011-04 | 文件预览与包加载 | [architecture](../docs/architecture.md) §3,4.1,5.1 | engine/asset/,engine/bridges/resources/,tools/asset_baker/,tests/refactor/load/ | 3 |
+| RFCORE | REF | TASK-011-05 | 直接绘制与原生世界解耦 | [architecture](../docs/architecture.md) §3,4.1,5.1 | engine/library/,engine/bridges/scene/,engine/scene/library/,tests/refactor/native/,engine/rendering/library/src/graphics.cpp | 3 |
+| RFSDK | REF | TASK-011-06 | 可选 C# 组件框架 | [architecture](../docs/architecture.md) §3,4.1,5.1 | sdk/scene/,tests/refactor/scene/ | 3 |
+| RFSCENE | REF | TASK-011-07 | 场景、模板与异步归属 | [architecture](../docs/architecture.md) §3,4.1,5.1 | sdk/scene/,tests/refactor/instances/ | 3 |
+| RFUI | REF | TASK-011-08 | 控件、布局与动作 | [architecture](../docs/architecture.md) §3,4.1,5.1 | engine/ui/,sdk/presentation/ui/,tests/refactor/ui/ | 3 |
+| RFFX | REF | TASK-011-09 | 特效计划和界面合成 | [architecture](../docs/architecture.md) §3,4.1,5.1 | engine/vfx/,engine/rendering/,sdk/presentation/vfx/,tests/refactor/effects/ | 3 |
+| RFOBS | REF | TASK-011-10 | 普通工程可观测性 | [architecture](../docs/architecture.md) §3,4.1,5.1 | engine/bridges/dev_session/,engine/bridges/trace/,tools/qa_cli/,tests/refactor/session/ | 3 |
+| RFEDIT | REF | TASK-011-11 | 可验证的局部改写 | [architecture](../docs/architecture.md) §3,4.1,5.1 | tools/qa_cli/,tools/asset_baker/,tests/refactor/edits/ | 3 |
+| RFBOOT | REF | TASK-011-12 | 冷启动选择与恢复 | [architecture](../docs/architecture.md) §3,4.1,5.1 | probes/refactor/startup/,tests/refactor/startup/ | 2 |
+| RFPORT | REF | TASK-011-13 | 各端业务装载验证 | [architecture](../docs/architecture.md) §3,4.1,5.1 | probes/refactor/targets/,tests/refactor/targets/,probes/refactor/startup/Host/VerifiedPackage.cs | 5 |
+| RFFLOW | REF | TASK-011-14 | 双卡端到端与盲测 | [architecture](../docs/architecture.md) §3,4.1,5.1 | tests/refactor/consumer/,tests/refactor/acceptance/,engine/library/direct_preview/ | 3 |
+| RFCUT | REF | TASK-011-15 | 默认模板迁移与发行复核 | [architecture](../docs/architecture.md) §3,4.1,5.1 | templates/library/,sdk/csharp/,engine/modules/managed/,engine/modules/coreclr/,engine/scripting/,tools/project_builder/,shells/,cmake/library/,ci/library/,samples/library/,tests/refactor/release/ | 3 |

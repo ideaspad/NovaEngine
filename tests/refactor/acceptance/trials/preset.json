@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "seed": 20261230,
+  "timeout_s": 210,
+  "steps": 16,
+  "context": 12288,
+  "max_tokens": 512,
+  "reply_bytes": 2400,
+  "image_bytes": 2097152,
+  "temperature": 0.4,
+  "top_p": 0.95,
+  "top_k": 20,
+  "port": 48783,
+  "model": "Qwen3VL-4B-Instruct-Q4_K_M.gguf",
+  "projector": "mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf",
+  "server": "vk/build01/bin/llama-server.exe",
+  "model_sha256": "66358cb18bb6b3b1b6675aa412c7a88ef01d228f481184d13668e5201c730a0a",
+  "projector_sha256": "30ba2c7dd3127a4561b6cba9d13d0f711c91bdb38742e2f56d73c8cb596bd06d",
+  "server_sha256": "5e6dae3be6248d1411466db3dfc07ec988660f8b76303e56ab492bb7eb23e4fe"
+}

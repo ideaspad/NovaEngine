@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <UseAppHost>false</UseAppHost>
+    <OutputType Condition="'$(AssemblyName)' != 'Nova.Ui'">Exe</OutputType>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="Nova.Assets" HintPath="$(NovaUiDir)/Nova.Assets.dll" Private="true" />
+    <Reference Include="Game.Types" HintPath="$(NovaUiDir)/Game.Types.dll" Private="true" />
+  </ItemGroup>
+  <Import Project="$(NovaShare)/NovaUi/Nova.Ui.props" Condition="'$(AssemblyName)' == 'Nova.Ui'" />
+  <Import Project="$(NovaShare)/NovaUiControls/Nova.Ui.Controls.props" Condition="'$(AssemblyName)' == 'Nova.Ui'" />
+  <ItemGroup Condition="'$(AssemblyName)' != 'Nova.Ui'">
+    <Compile Include="Program.cs" />
+    <Reference Include="Nova.Ui" HintPath="$(NovaUiDir)/Nova.Ui.dll" Private="true" />
+    <None Include="$(NovaUiNative)" Link="NovaUiBinding.dll" CopyToOutputDirectory="Always" />
+  </ItemGroup>
+</Project>

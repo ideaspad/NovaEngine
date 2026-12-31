@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.novaengine.rfport04.shell"
+    android:versionCode="1"
+    android:versionName="1">
+    <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="36" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <application
+        android:allowBackup="false"
+        android:debuggable="false"
+        android:testOnly="true"
+        android:usesCleartextTraffic="true"
+        android:label="Nova WebView test"
+        android:theme="@android:style/Theme.Material.Light.NoActionBar">
+        <!-- DUMP is required of the initiating shell. This app does not request it. -->
+        <activity android:name="org.novaengine.rfport04.MainActivity"
+            android:permission="android.permission.DUMP"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:exported="true" />
+    </application>
+</manifest>

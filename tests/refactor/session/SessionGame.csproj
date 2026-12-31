@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <UseAppHost>false</UseAppHost>
+    <DefineConstants>NOVA_DEV_SESSION</DefineConstants>
+    <DefineConstants Condition="'$(WithoutBusiness)' == 'true'">$(DefineConstants);NO_BUSINESS</DefineConstants>
+    <DefineConstants Condition="'$(FailOnce)' == 'true'">$(DefineConstants);FAIL_OBSERVATION_ONCE</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="ManagedSession.cs;ManagedFrame.cs;CircuitSession.cs;Game.cs;Controls.cs;Puzzle.cs" />
+    <Compile Include="Nova.Game.cs;Nova.UI.cs;Nova.Spatial.cs;Nova.Vfx.cs;Nova.Language.cs;Nova.Language.g.cs" />
+  </ItemGroup>
+</Project>

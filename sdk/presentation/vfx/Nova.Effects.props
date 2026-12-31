@@ -1,0 +1,6 @@
+<Project>
+  <!-- The consumer selects its installed Nova.Assets assembly and native NovaEffects library. -->
+  <ItemGroup>
+    <Compile Include="$(MSBuildThisFileDirectory)Nova.Effects.cs" Link="Nova/Effects/Nova.Effects.cs" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,16 @@
+{
+  "task": "RFBASE-02",
+  "game": "Circuit",
+  "level": 1,
+  "start": "new-process",
+  "patch": {
+    "path": "Puzzle.cs",
+    "before": "# @ $ . #",
+    "after": "# @ $.  #",
+    "sha256": "838c3655d55e4e47d1f0c549a2705e188eb378da87d32dc9e6079aa595131bad"
+  },
+  "keyPairs": ["Right", "Right", "Z"],
+  "initial": {"player": [2, 3], "box": [4, 3], "socket": [5, 3], "steps": 0, "matched": 0, "won": false},
+  "afterSecondPress": {"player": [4, 3], "box": [5, 3], "steps": 2, "matched": 1, "won": true},
+  "afterUndo": {"player": [3, 3], "box": [4, 3], "steps": 1, "matched": 0, "won": false}
+}
