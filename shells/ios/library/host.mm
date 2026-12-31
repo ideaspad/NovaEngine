@@ -33,6 +33,10 @@
 #error "shells/ios/library/host.mm requires Apple iOS/iPadOS SDK (Xcode 27+, iOS 15.0+ arm64)"
 #endif
 
+#if TARGET_OS_SIMULATOR
+#error "The iOS Metal host requires physical iPhoneOS arm64"
+#endif
+
 #if defined(__IPHONE_OS_VERSION_MIN_REQUIRED) && __IPHONE_OS_VERSION_MIN_REQUIRED < 150000
 #error "ADR-0031 requires iOS/iPadOS 15.0 minimum deployment target"
 #endif
@@ -63,24 +67,6 @@ namespace ios = nova::ios_lib;
 constexpr size_t kPathCapacity = 1024;
 constexpr size_t kLogCapacity = 2048;
 
-template <typename T>
-concept HasIosTargetLower = requires { T::Ios; };
-
-template <typename T>
-concept HasIosTargetUpper = requires { T::IOS; };
-
-// Fail closed with Target::None until engine/asset/library/public/nova/resources.hpp
-// adds Target::Ios; never spoof Android/Web/Windows content targets.
-constexpr r::Target SelectIosTarget() noexcept {
-    if constexpr (HasIosTargetLower<r::Target>) {
-        return r::Target::Ios;
-    } else if constexpr (HasIosTargetUpper<r::Target>) {
-        return r::Target::IOS;
-    } else {
-        return r::Target::None;
-    }
-}
-
 struct IosHost {
     app::Application application{};
     void* layer = nullptr; // Retained CAMetalLayer* reference (owned until Stop completes).
@@ -93,6 +79,8 @@ struct IosHost {
     bool lost = false;
     bool interrupted = false;
     bool read = true;
+    bool loggedMetal = false;
+    bool captureQueued = false;
     uint8_t* pixels = nullptr;
     size_t capacity = 0;
     char dirP[kPathCapacity]{};
@@ -280,6 +268,7 @@ Status Receipts() noexcept {
 Status Suspend() noexcept {
     g_host.active = false;
     g_host.read = true;
+    g_host.captureQueued = false;
     // Suspending revokes focus, cancels undelivered edges, bumps input generation,
     // and resets elapsed time baseline on the first resumed frame.
     const Status status = SetSuspended(g_host.application.runtime, true);
@@ -326,6 +315,48 @@ Status LogState(int flags) noexcept {
     return Status::Ok;
 }
 
+// Report the same families as the RHI admission check. Only a validated
+// first readback confirms that the offline MSL 2.4 quad pipeline worked.
+unsigned AppleFamily(id<MTLDevice> device) noexcept {
+    if (@available(iOS 17.0, *)) {
+        if ([device supportsFamily:MTLGPUFamilyApple9]) return 9;
+    }
+    if ([device supportsFamily:MTLGPUFamilyApple8]) return 8;
+    if ([device supportsFamily:MTLGPUFamilyApple7]) return 7;
+    if ([device supportsFamily:MTLGPUFamilyApple6]) return 6;
+    if ([device supportsFamily:MTLGPUFamilyApple5]) return 5;
+    if ([device supportsFamily:MTLGPUFamilyApple4]) return 4;
+    if ([device supportsFamily:MTLGPUFamilyApple3]) return 3;
+    return 0;
+}
+
+Status LogMetal() noexcept {
+    CAMetalLayer* layer = ValidateMetalLayer(g_host.layer);
+    id<MTLDevice> device = layer.device;
+    const unsigned family = AppleFamily(device);
+    const char* name = device.name.UTF8String;
+    if (!family || !name || !*name) {
+        return Status::Unsupported;
+    }
+    char escaped[512]{};
+    size_t used = 0;
+    for (; *name; ++name) {
+        if (static_cast<unsigned char>(*name) < 0x20 || used + 2 >= sizeof(escaped)) {
+            return Status::Invalid;
+        }
+        if (*name == '"' || *name == '\\') {
+            escaped[used++] = '\\';
+        }
+        escaped[used++] = *name;
+    }
+    const NSOperatingSystemVersion OS = [NSProcessInfo processInfo].operatingSystemVersion;
+    LogLine("NOVA_METAL {\"ready\":%s,\"backend\":\"metal\",\"simulator\":%s,\"gpuFamily\":\"Apple%u\","
+            "\"mslVersion\":\"2.4\",\"osVersion\":\"%ld.%ld.%ld\",\"deviceName\":\"%s\",\"readbackSupported\":%s}",
+            Boolean(true), Boolean(false), family, static_cast<long>(OS.majorVersion),
+            static_cast<long>(OS.minorVersion), static_cast<long>(OS.patchVersion), escaped, Boolean(true));
+    return Status::Ok;
+}
+
 Status Present(const app::Frame& frame) noexcept {
     InputState input{};
     const Status queried = QueryInput(g_host.application.runtime, input);
@@ -342,6 +373,13 @@ Status Present(const app::Frame& frame) noexcept {
     const size_t offset = (static_cast<size_t>(receipt.height / 2u) * receipt.width + receipt.width / 2u) * 4u;
     if (!g_host.pixels || offset + 4u > g_host.capacity) {
         return Status::Capacity;
+    }
+    if (!g_host.loggedMetal) {
+        const Status capability = LogMetal();
+        if (capability != Status::Ok) {
+            return capability;
+        }
+        g_host.loggedMetal = true;
     }
     const uint8_t* pixel = g_host.pixels + offset;
     char build[65]{};
@@ -439,7 +477,7 @@ int NovaIosStart(void* entry, void* metalLayer, const char* contentRoot, int wid
         }
 
         app::Config config{};
-        config.target = SelectIosTarget();
+        config.target = r::Target::Ios;
         config.profile = NOVA_LIBRARY_DEVELOPMENT ? r::Profile::Development : r::Profile::Shipping;
         config.abi = app::kAbi;
 
@@ -482,6 +520,8 @@ int NovaIosStart(void* entry, void* metalLayer, const char* contentRoot, int wid
         g_host.lost = false;
         g_host.interrupted = false;
         g_host.read = true;
+        g_host.loggedMetal = false;
+        g_host.captureQueued = false;
         g_host.started = true;
 
         const Status opened = app::Open(g_host.application, config);
@@ -611,6 +651,14 @@ int NovaIosInput(int kind, int code, int x, int y) noexcept {
         return Result(Status::Invalid);
     }
     const InputKind type = static_cast<InputKind>(kind);
+    // A loss before entering a frame also returns Pending, like an upload
+    // warm-up. Never forward an old UIKit touch-end into the new generation.
+    if (kind == NOVA_IOS_INPUT_UNCAPTURE && !g_host.captureQueued) {
+        return Result(Status::Stale);
+    }
+    if (kind == NOVA_IOS_INPUT_CAPTURE && g_host.captureQueued) {
+        return Result(Status::Conflict);
+    }
     const RuntimeToken runtime = g_host.application.runtime;
     InputState input{};
     const Status queried = QueryInput(runtime, input);
@@ -618,8 +666,18 @@ int NovaIosInput(int kind, int code, int x, int y) noexcept {
         return Result(queried);
     }
     uint64_t serial = 0;
-    const Status queued = QueueInput(runtime, {input.generation, type, static_cast<uint32_t>(code), false}, serial);
+    InputEdge edge{input.generation, type, static_cast<uint32_t>(code), false};
+    const bool touch = kind == NOVA_IOS_INPUT_CAPTURE || kind == NOVA_IOS_INPUT_UNCAPTURE;
+    if (touch) {
+        edge.x = x;
+        edge.y = y;
+        edge.hasPosition = true;
+    }
+    const Status queued = QueueInput(runtime, edge, serial);
     if (queued == Status::Ok) {
+        if (touch) {
+            g_host.captureQueued = kind == NOVA_IOS_INPUT_CAPTURE;
+        }
         g_host.read = true;
         LogLine("NOVA_IOS {\"event\":\"input\",\"frame\":%" PRIu64 ",\"serial\":%" PRIu64
                 ",\"kind\":%d,\"code\":%d,\"x\":%d,\"y\":%d,\"generation\":%" PRIu64 "}",

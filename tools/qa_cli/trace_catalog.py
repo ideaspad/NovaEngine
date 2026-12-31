@@ -191,7 +191,7 @@ def load(root: Path, *, target: str) -> dict:
     """Return an independent read-only JSON snapshot. Reject invalid input with ValueError."""
     _require(isinstance(root, Path) and ".." not in root.parts and not root.drive.startswith("\\\\"),
              "invalid delivery directory")
-    _require(target in ("windows", "web"), "invalid target")
+    _require(target in ("windows", "web", "android", "ios"), "invalid target")
     try:
         root = root.absolute()
         for parent in (*reversed(root.parents), root):

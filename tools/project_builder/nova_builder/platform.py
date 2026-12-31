@@ -1,4 +1,4 @@
-"""Build a target-specific game from a relocated SDK, project and two cooked revisions."""
+"""Build a target-specific game from a relocated SDK, project and one or two cooked revisions."""
 from __future__ import annotations
 
 import argparse
@@ -15,9 +15,9 @@ import subprocess
 import sys
 
 _HERE = Path(__file__).resolve().parents[1]
-_PROJECT = {"project.h", "project.cpp", "native.cpp", "Game.cs"}
+_PROJECT_ENTRIES = {"native": "native.cpp", "managed": "Game.cs"}
 _COMMON = ("templates/library/shared", "shared",
-           "application.cpp application.hpp project.hpp internal.hpp content.cpp frame.cpp")
+           "application.cpp application.hpp project.hpp internal.hpp world_objects.hpp content.cpp frame.cpp")
 _SOURCES = {
     "windows": (
         ("shells/windows_dx12/library", "windows", "main.cpp window.cpp window.hpp"),
@@ -36,7 +36,7 @@ _SOURCES = {
     ),
     "ios": (
         ("shells/ios/library", "ios", "host.hpp host.mm"),
-        ("templates/library/ios", "ios", "CMakeLists.txt Info.plist.in"),
+        ("templates/library/ios", "ios", "CMakeLists.txt Info.plist.in native_main.mm"),
         ("engine/modules/managed/ios", "managed", "NovaIos.csproj AppDelegate.cs"),
     ),
 }
@@ -131,6 +131,38 @@ def _files(directory: Path, *, exclude: str | None = None) -> dict:
     return result
 
 
+def _check_project(files, language):
+    required = {"project.h", "project.cpp", _PROJECT_ENTRIES[language]}
+    _check(required <= files.keys(), f"expected project files {sorted(required)}")
+    # Keep MSBuild item specs and CMake lists literal across host operating systems.
+    _check(len({k.casefold() for k in files}) == len(files), "ambiguous project files")
+    for name, pin in files.items():
+        _check(name.endswith((".cpp", ".cs", ".h", ".hpp")) and _digest(pin)
+               and all(re.fullmatch(r"[\w.+ -]+", part) and not part.endswith((" ", "."))
+                       for part in name.split("/")), f"invalid project source {name!r}")
+
+
+def _stage_managed_project(project: Path, destination: Path):
+    """Keep the entry at the host root and isolate other files from the host and SDK."""
+    shutil.copyfile(project / "Game.cs", destination / "Game.cs")
+    for path in project.rglob("*.cs"):
+        name = path.relative_to(project)
+        if name.as_posix() != "Game.cs":
+            staged = destination / "project" / name
+            staged.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, staged)
+
+
+def _stage_managed_sdk(sdk: Path, destination: Path):
+    """Stage published C# sources. MSBuild selects the optional gameplay helpers."""
+    root = sdk / "language/share/NovaLanguage"
+    for name in ("Nova.Language.cs", "Nova.Language.g.cs"):
+        shutil.copyfile(root / name, destination / name)
+    for name in ("Nova.UI.cs", "Nova.Vfx.cs", "Nova.Spatial.cs"):
+        if (root / name).is_file():
+            shutil.copyfile(root / name, destination / name)
+
+
 def _match(actual, expected, folder):
     if actual != expected:
         bad = sorted(k for k in actual.keys() | expected.keys() if actual.get(k) != expected.get(k))
@@ -146,6 +178,8 @@ def _fresh(output: Path, *inputs: Path) -> Path:
 
 
 def _templates(target):
+    if target in ("windows", "web", "android"):
+        yield "nova_builder/cmake_work.py", _HERE / "nova_builder/cmake_work.py"
     for origin, folder, files in (_COMMON, *_SOURCES[target]):
         for name in files.split():
             yield f"src/{folder}/{name}", _HERE.parents[1] / origin / name
@@ -154,11 +188,26 @@ def _templates(target):
         yield name, _HERE / name
 
 
+def _has_halo(manifest):
+    """Only a full API declaration can opt out of the original Halo archive."""
+    if "functions" not in manifest:
+        return True
+    functions = manifest["functions"]
+    api = functions.get("Api") if isinstance(functions, dict) else None
+    _check(isinstance(api, dict) and api, "missing language API")
+    enabled = "haloVersion" in manifest
+    _check(any(key.startswith("halo") for key in api) == enabled, "inconsistent Halo declarations")
+    return enabled
+
+
 def _language(sdk, target, files):
     name = "language/share/NovaLanguage/manifest.json"
     meta = _read(sdk / name, files[name])
     _check(meta["platform"] == target and meta["callConvention"] == "cdecl"
            and meta["abiVersion"] == 1 and _digest(meta["buildId"]), "wrong language SDK")
+    if "functions" in meta:
+        archive = "ship/lib/nova_halo.lib" if target == "windows" else "ship/lib/libnova_halo.a"
+        _check(_has_halo(meta) == (archive in files), "Halo archive does not match language SDK")
     return meta["buildId"]
 
 
@@ -192,6 +241,29 @@ def _kit(pin):
     return kit
 
 
+def _check_pack_graph(catalog, folder):
+    graph, assets = catalog.get("graph"), catalog.get("assets")
+    error = f"inconsistent catalog pack graph at {folder}"
+    _check(isinstance(graph, dict) and isinstance(assets, dict), error)
+    # An empty legacy index may provide only root groups. A partition must
+    # retain both lists even when no on-demand file is needed.
+    if not assets and graph == {"groups": {}} and "onDemand" in catalog["packs"]:
+        return
+    groups = ("startup", "onDemand")
+    if "groups" in graph or "order" in graph or "dependencies" in graph:
+        roots = graph.get("groups")
+        _check(isinstance(roots, dict) and set(roots) == set(groups)
+               and all(isinstance(roots[key], list) for key in groups), error)
+    seen = set()
+    for group in groups:
+        _check(isinstance(graph.get(group), list), error)
+        for guid in graph[group]:
+            _check(isinstance(guid, str) and guid not in seen and isinstance(assets.get(guid), dict)
+                   and assets[guid].get("pack") == group, error)
+            seen.add(guid)
+    _check(len(seen) == len(assets) and bool(graph["onDemand"]) == ("onDemand" in catalog["packs"]), error)
+
+
 def _content(folder: Path, pin: str, target: str, profile: str) -> dict:
     delivery = _read(folder / "delivery.json", pin)
     _check(delivery["schema"] == "nova.library.delivery.v1" and delivery["linked"] is False
@@ -207,8 +279,10 @@ def _content(folder: Path, pin: str, target: str, profile: str) -> dict:
     catalog = _read(folder / "catalog.json", revision)
     _check(catalog["schema"] == "nova.library.catalog" and catalog["version"] == 1
            and catalog["target"] == target and catalog["compatibility"] == delivery["compatibility"]
-           and delivery["packs"] == catalog["packs"] and set(delivery["packs"]) == {"startup", "onDemand"},
+           and isinstance(delivery["packs"], dict) and delivery["packs"] == catalog["packs"]
+           and set(delivery["packs"]) in ({"startup"}, {"startup", "onDemand"}),
            f"incompatible catalog or pack set at {folder}")
+    _check_pack_graph(catalog, folder)
     expected = {"delivery.json": pin, "catalog.json": revision}
     for group, pack in delivery["packs"].items():
         name = group + ".pack"
@@ -234,7 +308,10 @@ def _content(folder: Path, pin: str, target: str, profile: str) -> dict:
 
 
 def _pair(base, base_pin, alternate, alternate_pin, target, profile):
+    _check((alternate is None) == (alternate_pin is None), "provide --alternate and --alternate-pin together")
     p = _content(base, base_pin, target, profile)
+    if alternate is None:
+        return {"p": p}
     q = _content(alternate, alternate_pin, target, profile)
     _check(p["buildId"] == q["buildId"] and p["compatibility"] == q["compatibility"]
            and p["contentRevision"] != q["contentRevision"], "expected two distinct compatible content revisions")
@@ -242,6 +319,7 @@ def _pair(base, base_pin, alternate, alternate_pin, target, profile):
 
 
 def _header(contents, abi):
+    # Keep both host slots. Omit an absent revision so C++ value-initializes its pointers.
     rows = [f'    {{"{name}", "{item["compatibility"]}",\n     "{item["delivery"]}"}},'
             for name, item in contents.items()]
     return "\n".join(['#pragma once', '#include "application.hpp"', "", "namespace nova::app {",
@@ -270,6 +348,7 @@ def _tools(target, managed, options):
         host = options["dotnet"]
         probe = options["probe"]
         env = dict(os.environ, DOTNET_ROOT=str(host.parent), DOTNET_CLI_HOME=str(probe),
+                   DOTNET_ADD_GLOBAL_TOOLS_TO_PATH="0", DOTNET_GENERATE_ASPNET_CERTIFICATE="false",
                    DOTNET_NOLOGO="1", DOTNET_CLI_TELEMETRY_OPTOUT="1",
                    DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE="true")
         version = subprocess.run([host, "--version"], cwd=probe, env=env, stdout=subprocess.PIPE)
@@ -334,6 +413,47 @@ def _tools(target, managed, options):
     return files
 
 
+def _archive_names(archive):
+    """Do not let the ZIP reader choose between two versions of the same app file."""
+    names = set()
+    folded = set()
+    for entry in archive.infolist():
+        name = entry.filename
+        path = name.removesuffix("/")
+        _check(name == entry.orig_filename and "\\" not in path
+               and all(part not in ("", ".", "..") for part in path.split("/")),
+               f"invalid package member {name!r}")
+        key = path.casefold()
+        _check(key not in folded, f"duplicate package member {name!r}")
+        folded.add(key)
+        names.add(name)
+    return names
+
+
+def _archive_content(archive, names, receipt, prefix, kind):
+    """Match embedded runtime files to the already verified, unpacked content slots."""
+    expected = set()
+    for slot in receipt["content"]:
+        files = ["delivery.json", "catalog.json", "startup.pack"]
+        if f"{slot}/onDemand.pack" in receipt["files"]:
+            files.append("onDemand.pack")
+        for name in files:
+            rel = f"{slot}/{name}"
+            member = prefix + rel
+            expected.add(member)
+            _check(member in names, f"missing {member} in {kind}")
+            with archive.open(member) as stream:
+                _check(hashlib.file_digest(stream, "sha256").hexdigest() == receipt["files"][rel],
+                       f"{kind} asset mismatch for {member}")
+        # Development source maps may be kept outside the runtime archive.
+        if receipt["profile"] == "development":
+            expected.add(f"{prefix}{slot}/sources.json")
+    roots = tuple((prefix + slot + "/").casefold() for slot in ("p", "q"))
+    for member in names:
+        if member.casefold().startswith(roots) and not member.endswith("/"):
+            _check(member in expected, f"unexpected {kind} asset {member}")
+
+
 def _linked_image(app: Path, receipt: dict):
     """Catch a stale link or mixed publish tree before freezing its file list."""
     target = receipt["target"]
@@ -344,25 +464,30 @@ def _linked_image(app: Path, receipt: dict):
         apk = app / "NovaGame.apk"
         _check(apk.is_file(), "missing NovaGame.apk")
         with zipfile.ZipFile(apk, "r") as zf:
-            names = set(zf.namelist())
-            _check("lib/arm64-v8a/libnova_android_host.so" in names, "missing arm64 host shared library in APK")
-            payload = zf.read("lib/arm64-v8a/libnova_android_host.so")
+            names = _archive_names(zf)
+            host = "lib/arm64-v8a/libnova_android_host.so"
+            _check(host in names, "missing arm64 host shared library in APK")
+            payload = zf.read(host)
             identifiers = [receipt["buildId"], *(entry["delivery"] for entry in receipt["content"].values())]
             _check(all(key.encode("ascii") in payload for key in identifiers),
                    "Android host library does not match application or content identity")
-            for slot in ("p", "q"):
-                for fname in ("delivery.json", "catalog.json", "startup.pack", "onDemand.pack"):
-                    asset_name = f"assets/{slot}/{fname}"
-                    _check(asset_name in names, f"missing {asset_name} in APK")
-                    _check(hashlib.sha256(zf.read(asset_name)).hexdigest() == receipt["files"][f"{slot}/{fname}"],
-                           f"APK asset mismatch for {asset_name}")
+            # The APK path alone does not identify the architecture of its host.
+            _check(len(payload) >= 64 and payload[:6] == b"\x7fELF\x02\x01"
+                   and payload[18:20] == b"\xb7\x00",
+                   "Android host must be a 64-bit little-endian AArch64 ELF")
+            members = {n.lower() for n in names if not n.endswith("/")}
+            _check(all(n.startswith("lib/arm64-v8a/") for n in members if n.startswith("lib/")),
+                   "Android APK must contain only arm64-v8a libraries")
             if receipt["profile"] == "shipping":
-                _check(not any(n.endswith("sources.json") for n in names), "shipping APK contains sources.json")
+                _check(not any(n.endswith("sources.json") for n in members), "shipping APK contains sources.json")
+            _archive_content(zf, names, receipt, "assets/", "APK")
             if managed:
                 _check("lib/arm64-v8a/libcoreclr.so" in names, "managed Android APK missing libcoreclr.so")
+                _check(not any("libmonosgen" in n or "libmonovm" in n for n in members),
+                       "managed Android APK must not mix Mono and CoreCLR")
             else:
-                _check("lib/arm64-v8a/libcoreclr.so" not in names and not any(n.endswith(".dll") for n in names),
-                       "native Android APK must not embed CoreCLR or managed assemblies")
+                _check(not any(n != host and n.endswith((".so", ".dll", ".dex")) for n in members),
+                       "native Android APK must not embed CoreCLR or managed assemblies (native no-VM)")
         return
     if target == "ios":
         import zipfile
@@ -370,13 +495,14 @@ def _linked_image(app: Path, receipt: dict):
         ipa = app / "NovaGame.ipa"
         _check(ipa.is_file(), "missing NovaGame.ipa")
         with zipfile.ZipFile(ipa, "r") as zf:
-            names = set(zf.namelist())
+            names = _archive_names(zf)
             plist_entry = "Payload/NovaGame.app/Info.plist"
             exe_entry = "Payload/NovaGame.app/NovaGame"
             _check(plist_entry in names, "missing Payload/NovaGame.app/Info.plist in IPA")
             _check(exe_entry in names, "missing Payload/NovaGame.app/NovaGame in IPA")
             plist_bytes = zf.read(plist_entry)
-            platform_ios.check_info_plist(plist_bytes, expected_build_id=receipt["buildId"])
+            platform_ios.check_info_plist(plist_bytes, expected_build_id=receipt["buildId"],
+                                          expected_language=receipt["language"], expected_profile=receipt["profile"])
             payload = zf.read(exe_entry)
             platform_ios.inspect_macho_binary(
                 payload,
@@ -386,12 +512,7 @@ def _linked_image(app: Path, receipt: dict):
             identifiers = [receipt["buildId"], *(entry["delivery"] for entry in receipt["content"].values())]
             _check(all(key.encode("ascii") in payload for key in identifiers),
                    "iOS host executable does not match application or content identity")
-            for slot in ("p", "q"):
-                for fname in ("delivery.json", "catalog.json", "startup.pack", "onDemand.pack"):
-                    asset_name = f"Payload/NovaGame.app/{slot}/{fname}"
-                    _check(asset_name in names, f"missing {asset_name} in IPA")
-                    _check(hashlib.sha256(zf.read(asset_name)).hexdigest() == receipt["files"][f"{slot}/{fname}"],
-                           f"IPA asset mismatch for {asset_name}")
+            _archive_content(zf, names, receipt, "Payload/NovaGame.app/", "IPA")
             for entry in sorted(names):
                 if entry.endswith("/"):
                     continue
@@ -413,24 +534,7 @@ def _linked_image(app: Path, receipt: dict):
                            f"shipping IPA contains forbidden development symbol {sym}")
                 platform_ios._scan_text_for_local_paths(payload, exe_entry)
                 platform_ios._scan_text_for_local_paths(plist_bytes, plist_entry)
-            if managed:
-                managed_markers = (
-                    b"Desktop.Game.Enter", b"Nova.IosHost", b"NovaMetalView",
-                    b"NovaIos", b"System.Private.CoreLib", b"Microsoft.iOS", b"Nova.Language",
-                )
-                has_marker = any(m in payload for m in managed_markers)
-                has_aot = any(n.lower().endswith((".dll", ".aotdata")) for n in names)
-                _check(has_marker or has_aot, "managed iOS IPA missing managed runtime or entry evidence")
-            else:
-                _check(
-                    not any(
-                        n.lower().endswith((".dll", ".aotdata"))
-                        or "coreclr" in n.lower()
-                        or "monosgen" in n.lower()
-                        for n in names
-                    ),
-                    "native iOS IPA must not embed managed assemblies or VM runtimes",
-                )
+            platform_ios.check_language_evidence(payload, names, managed=managed)
         return
     if windows:
         binary = app / "NovaGame.exe"
@@ -469,14 +573,28 @@ def _deployment(app: Path, receipt: dict):
     _check(receipt["schema"] == "nova.platform.app.v1" and receipt["linked"] is True
            and receipt["entry"] == expected_entry and valid_backend, "wrong application or entry")
     inputs = receipt["inputs"]
-    _check(receipt["buildId"] == hashlib.sha256(_canonical(inputs)).hexdigest()
+    if target == "android" and ("applicationId" in inputs or "applicationId" in receipt):
+        from . import platform_android
+        _check(isinstance(inputs.get("applicationId"), str)
+               and platform_android.application_id(language, inputs["applicationId"]) == receipt.get("applicationId"),
+               "Android application ID mismatch")
+    _check(type(inputs["abi"]) is int
+           and (target not in ("android", "ios") or inputs["tools"]["backend"] == receipt["backend"])
+           and receipt["buildId"] == hashlib.sha256(_canonical(inputs)).hexdigest()
            and (inputs["target"], inputs["profile"], inputs["language"], inputs["abi"]) ==
            (target, profile, language, _ABI[profile]) and inputs["content"] == receipt["content"]
            and _digest(receipt["sdkBuildId"]) and receipt["sdkBuildId"] == receipt["languageBuildId"]
            and inputs["languageBuildId"] == receipt["languageBuildId"], "application identity mismatch")
+    recorded = {key.removeprefix("project/"): value for key, value in inputs["sources"].items()
+                if key.startswith("project/")}
+    _match(recorded, inputs["project"], "project sources")
     _match(_files(app), receipt["files"], app)
     content = receipt["content"]
-    actual = _pair(app / "p", content["p"]["delivery"], app / "q", content["q"]["delivery"], target, profile)
+    _check(isinstance(content, dict) and set(content) in ({"p"}, {"p", "q"}), "invalid content slots")
+    _check((app / "q").exists() == ("q" in content), "alternate slot mismatch")
+    alternate = app / "q" if "q" in content else None
+    alternate_pin = content["q"]["delivery"] if "q" in content else None
+    actual = _pair(app / "p", content["p"]["delivery"], alternate, alternate_pin, target, profile)
     _check(actual == content, "content mismatch")
     paths = {name for name in receipt["files"] if not name.startswith(("p/", "q/"))}
     required = {receipt["entry"]}
@@ -508,8 +626,8 @@ def verify(*, package: Path, pin: str) -> dict:
     return dict(receipt=pin, buildId=receipt["buildId"], files=len(receipt["files"]), entry=receipt["entry"])
 
 
-def build(*, kit_pin: str, project: Path, base: Path, base_pin: str, alternate: Path,
-          alternate_pin: str, language: str, profile: str, out: Path, jobs: int, **paths) -> dict:
+def build(*, kit_pin: str, project: Path, base: Path, base_pin: str, alternate: Path | None = None,
+          alternate_pin: str | None = None, language: str, profile: str, out: Path, jobs: int, **paths) -> dict:
     kit = _kit(kit_pin)
     target = kit["target"]
     managed = language == "managed"
@@ -522,7 +640,12 @@ def build(*, kit_pin: str, project: Path, base: Path, base_pin: str, alternate: 
     elif target == "android":
         required += ["ndk", "android_sdk", "java"]
     options = {"jobs": jobs}
+    _check(target == "android" or paths.get("application_id") is None, "--application-id requires Android")
+    _check(target in ("ios", "android") or paths.get("backend") is None,
+           f"--backend is not configurable for {target}")
     if target == "android":
+        from . import platform_android
+        options["application_id"] = platform_android.application_id(language, paths.get("application_id"))
         backend_name = paths.get("backend") or "gles3"
         _check(backend_name in _ANDROID_BACKENDS, f"unsupported Android backend {backend_name}")
         options["backend"] = backend_name
@@ -547,9 +670,12 @@ def build(*, kit_pin: str, project: Path, base: Path, base_pin: str, alternate: 
         from . import platform_ios
         platform_ios.require_macos_host()
     project_files = _files(project)
-    _check(project_files.keys() == _PROJECT, f"expected project files {sorted(_PROJECT)}")
+    _check_project(project_files, language)
     content = _pair(base, base_pin, alternate, alternate_pin, target, profile)
-    dest = _fresh(out, _HERE, project, base, alternate, *(options[name] for name in required))
+    slots = {"p": base}
+    if alternate is not None:
+        slots["q"] = alternate
+    dest = _fresh(out, _HERE, project, *slots.values(), *(options[name] for name in required))
     if managed:
         options["probe"] = dest / "tool-check"
         options["probe"].mkdir()
@@ -558,9 +684,10 @@ def build(*, kit_pin: str, project: Path, base: Path, base_pin: str, alternate: 
     work.mkdir()
     shutil.copytree(_HERE / "src", source)
     shutil.copytree(project, source / "project")
-    shutil.copytree(base, staging / "p")
-    shutil.copytree(alternate, staging / "q")
-    _check(_pair(staging / "p", base_pin, staging / "q", alternate_pin, target, profile) == content,
+    for slot, folder in slots.items():
+        shutil.copytree(folder, staging / slot)
+    staged_alt = staging / "q" if alternate is not None else None
+    _check(_pair(staging / "p", base_pin, staged_alt, alternate_pin, target, profile) == content,
            "content changed during copy")
     abi = _ABI[profile]
     header = _header(content, abi).encode("ascii")
@@ -573,6 +700,8 @@ def build(*, kit_pin: str, project: Path, base: Path, base_pin: str, alternate: 
     inputs = dict(target=target, language=language, profile=profile, abi=abi, kit=kit_pin,
                   languageBuildId=kit["languageBuildId"], sdkSha256=kit["sdkSha256"], tools=tools,
                   project=project_files, sources=expected, content=content)
+    if target == "android":
+        inputs["applicationId"] = options["application_id"]
     build_id = hashlib.sha256(_canonical(inputs)).hexdigest()
     backend = importlib.import_module(f".platform_{target}", __package__)
     result = backend.build(source=source, sdk=_HERE / "sdk", work=work, output=staging, managed=managed,
@@ -601,6 +730,8 @@ def build(*, kit_pin: str, project: Path, base: Path, base_pin: str, alternate: 
     receipt = dict(schema="nova.platform.app.v1", target=target, language=language, profile=profile, linked=True,
                    buildId=build_id, sdkBuildId=kit["languageBuildId"], content=content, inputs=inputs,
                    files=_files(staging), mapSha256=_sha(link_map), **result)
+    if target == "android":
+        receipt["applicationId"] = inputs["applicationId"]
     _deployment(staging, receipt)
     pin = _activate(dest, receipt)
     return dict(receipt=pin, buildId=build_id, files=len(receipt["files"]), entry=receipt["entry"])
@@ -617,9 +748,10 @@ def main(argv=None):
     app = commands.add_parser("build", help="run the installed tool in a fresh output directory", allow_abbrev=False)
     app.add_argument("--kit-pin", required=True, help="SHA-256 of the installed kit.json")
     app.add_argument("--project", required=True, type=Path)
-    for name in ("base", "alternate"):
-        app.add_argument("--" + name, type=Path, required=True)
-        app.add_argument("--" + name + "-pin", required=True, help="SHA-256 of delivery.json")
+    app.add_argument("--base", type=Path, required=True)
+    app.add_argument("--base-pin", required=True, help="SHA-256 of base delivery.json")
+    app.add_argument("--alternate", type=Path, help="optional second revision, requires --alternate-pin")
+    app.add_argument("--alternate-pin", help="SHA-256 of alternate delivery.json, requires --alternate")
     app.add_argument("--profile", required=True, choices=_ABI)
     app.add_argument("--language", required=True, choices=_LANGUAGES)
     app.add_argument("--jobs", type=int, default=2)
@@ -628,7 +760,8 @@ def main(argv=None):
         app.add_argument("--" + tool, type=Path)
     for ios_opt in ("bundle-id", "app-version", "build-number", "signing-identity"):
         app.add_argument("--" + ios_opt)
-    app.add_argument("--backend", choices=_ANDROID_BACKENDS, default=None)
+    app.add_argument("--backend", choices=_ANDROID_BACKENDS + _IOS_BACKENDS, default=None)
+    app.add_argument("--application-id", help="Android application ID, e.g. com.example.game")
     app.add_argument("--out", type=Path, required=True)
     check = commands.add_parser("verify", help="verify an application against a saved receipt", allow_abbrev=False)
     check.add_argument("--package", type=Path, required=True)

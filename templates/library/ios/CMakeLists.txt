@@ -76,6 +76,10 @@ endif()
 # Resolve installed iOS SDK prefixes explicitly without host search paths.
 set(NovaRuntime_DIR "${NOVA_LIBRARY_SDK}/runtime/lib/cmake/NovaRuntime")
 set(NovaHalo_DIR "${NOVA_LIBRARY_SDK}/ship/lib/cmake/NovaHalo")
+# Do not resolve a missing sample dependency from the build host.
+if(NOT EXISTS "${NovaHalo_DIR}/NovaHaloConfig.cmake")
+    set(CMAKE_DISABLE_FIND_PACKAGE_NovaHalo ON)
+endif()
 set(NovaLanguage_DIR "${NOVA_LIBRARY_SDK}/language/lib/cmake/NovaLanguage")
 set(NovaWorld_DIR "${NOVA_LIBRARY_SDK}/world/lib/cmake/NovaWorld")
 set(resources_prefix "${NOVA_LIBRARY_SDK}/resources")
@@ -100,12 +104,16 @@ if(NOT EXISTS "${NovaGraphics_DIR}/NovaGraphicsConfig.cmake" AND
    EXISTS "${NOVA_LIBRARY_SDK}/graphics/${NOVA_PROFILE}/lib/cmake/NovaGraphics/NovaGraphicsConfig.cmake")
     set(NovaGraphics_DIR "${NOVA_LIBRARY_SDK}/graphics/${NOVA_PROFILE}/lib/cmake/NovaGraphics")
 endif()
-foreach(package IN ITEMS NovaRuntime NovaHalo NovaLanguage NovaWorld NovaResources NovaGraphics)
+foreach(package IN ITEMS NovaRuntime NovaLanguage NovaWorld NovaResources NovaGraphics)
     if(NOT EXISTS "${${package}_DIR}/${package}Config.cmake")
         message(FATAL_ERROR "Missing ${${package}_DIR}/${package}Config.cmake")
     endif()
 endforeach()
 find_package(NovaLanguage 1.0.0 EXACT CONFIG REQUIRED NO_DEFAULT_PATH)
+# Pre-profile SDKs always depended on the sample package.
+if(NOT DEFINED NovaLanguage_HAS_HALO)
+    set(NovaLanguage_HAS_HALO ON)
+endif()
 find_package(NovaGraphics 1.0.0 EXACT CONFIG REQUIRED NO_DEFAULT_PATH)
 get_property(has_strip TARGET Nova::Resources PROPERTY NOVA_RESOURCES_SHIPPING_STRIP SET)
 if(has_strip OR EXISTS "${NOVA_LIBRARY_SDK}/resources/ship" OR IS_SYMLINK "${NOVA_LIBRARY_SDK}/resources/ship")
@@ -121,6 +129,9 @@ endif()
 
 set(packages "${NovaLanguage_BUILD_ID}\n")
 foreach(name IN ITEMS Graphics Language Halo WorldResources World Resources Runtime)
+    if(name STREQUAL "Halo" AND NOT NovaLanguage_HAS_HALO)
+        continue()
+    endif()
     string(APPEND packages "$<TARGET_FILE:Nova::${name}>\n")
 endforeach()
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/packages.txt" CONTENT "${packages}")
@@ -129,11 +140,16 @@ configure_file("${CMAKE_CURRENT_SOURCE_DIR}/Info.plist.in" "${CMAKE_CURRENT_BINA
 
 # App Store static-only policy: both native no-VM and managed builds produce a static
 # host library (libnova_ios_host.a) linked statically with the SDK archives and zero .dylibs.
-set(common host.mm ../project/project.cpp ../shared/application.cpp ../shared/content.cpp ../shared/frame.cpp)
+# The entry is selected separately. All other translation units share the project bridge.
+file(GLOB_RECURSE project_cpp RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" "../project/*.cpp")
+list(REMOVE_ITEM project_cpp "../project/native.cpp")
+set(common host.mm ${project_cpp} ../shared/application.cpp ../shared/content.cpp ../shared/frame.cpp)
 if(NOVA_LIBRARY_MANAGED)
     add_library(nova_ios_host STATIC ${common})
 else()
-    add_library(nova_ios_host STATIC ${common} ../project/native.cpp)
+    # Only the no-VM executable owns UIApplicationMain. NativeAOT provides its own main.
+    add_library(nova_ios_host STATIC ${common} native_main.mm ../project/native.cpp)
+    target_link_libraries(nova_ios_host PUBLIC "-framework AVFAudio")
 endif()
 
 set_target_properties(nova_ios_host PROPERTIES
@@ -188,4 +204,4 @@ if(NOVA_SHIPPING)
 endif()
 target_link_options(nova_ios_host INTERFACE
     -ObjC
-    -Wl,-map,${CMAKE_CURRENT_BINARY_DIR}/nova_ios_host.map)
+    "SHELL:-Xlinker -map -Xlinker \"${CMAKE_CURRENT_BINARY_DIR}/nova_ios_host.map\"")

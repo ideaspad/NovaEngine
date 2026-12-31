@@ -1,5 +1,13 @@
 cmake_minimum_required(VERSION 3.22)
+# Windows CMake before 4.3 can abort while making an already found tool
+# absolute in a non-ASCII working directory. The second language repeats
+# the linker lookup even with both compilers set. Limit this to discovery.
+cmake_policy(PUSH)
+if(CMAKE_HOST_WIN32 AND CMAKE_GENERATOR MATCHES "^Ninja" AND CMAKE_VERSION VERSION_LESS 4.3)
+    cmake_policy(SET CMP0125 OLD)
+endif()
 project(NovaEngine VERSION 0.1.0 LANGUAGES C CXX)
+cmake_policy(POP)
 
 set(NOVA_NATIVE_PACKAGE_DIR "" CACHE PATH "Directory of the generated native game package")
 if(NOVA_NATIVE_PACKAGE_DIR)

@@ -389,6 +389,7 @@ class SyntheticReadinessTests(unittest.TestCase):
         bad_outcomes = [
             ("empty", readiness.SubprocessOutcome(returncode=0, stdout="", stderr="")),
             ("malformed_json", readiness.SubprocessOutcome(returncode=0, stdout="{bad", stderr="traceback")),
+            ("duplicate_key", readiness.SubprocessOutcome(0, '{"ok":false,"ok":true,"violation_count":0}', "")),
             ("non_finite_nan", readiness.SubprocessOutcome(returncode=0, stdout='{"ok": true, "violation_count": NaN}', stderr="")),
             ("json_list", readiness.SubprocessOutcome(returncode=0, stdout="[]", stderr="")),
             ("timeout", readiness.SubprocessOutcome(returncode=124, stdout="", stderr="", error="auditor timed out after 1s")),
@@ -484,8 +485,10 @@ class SyntheticReadinessTests(unittest.TestCase):
                 self.assertEqual(result.engineering_gate, "PASS")
                 self.assertEqual(result.product_release_gate, "BLOCKED")
                 self.assertEqual(result.physical_device_blocker_ids, (item,))
-                self.assertEqual(len(result.release_blocker_reasons), 1)
+                self.assertEqual(len(result.release_blocker_reasons), 3)
                 self.assertIn(item, result.release_blocker_reasons[0])
+                self.assertIn("--reruns-pin", result.release_blocker_reasons[1])
+                self.assertIn("--manifest-pin", result.release_blocker_reasons[2])
 
     def test_release_gate_honesty_conditions(self) -> None:
         # 1. Open TASK-010-14 alone keeps product_release_gate BLOCKED.
@@ -550,7 +553,7 @@ class SyntheticReadinessTests(unittest.TestCase):
         self.assertEqual(r_bun.product_release_gate, "BLOCKED")
         self.assertTrue(any("Multi-platform release bundle gate not ready" in s for s in r_bun.release_blocker_reasons))
 
-        # 5. Only when every single gate & blocker clears does it advance.
+        # 5. Even unanimous repository readiness cannot prove a release.
         p3 = _make_clean_payloads(
             open_units=[],
             open_packages=[],
@@ -561,8 +564,64 @@ class SyntheticReadinessTests(unittest.TestCase):
         )
         r3 = readiness.run_readiness_dashboard(REPO_ROOT, runner=_dict_runner(p3))
         self.assertEqual(r3.engineering_gate, "PASS")
-        self.assertEqual(r3.product_release_gate, "READY_FOR_FINAL_REVIEW")
-        self.assertEqual(r3.release_blocker_reasons, ())
+        self.assertEqual(r3.product_release_gate, "BLOCKED")
+        self.assertFalse(r3.release_evidence["bundle_verified"])
+
+    def test_release_requires_both_independent_auditors_and_matching_pins(self):
+        payloads = _make_clean_payloads(
+            open_units=[], open_packages=[], all_legacy_ready=True, legacy_blockers=[],
+            retirement_ready=True, bundle_ready=False,
+        )
+        manifest = Path("release.json").absolute()
+        payloads["release_bundle_manifest"]["blockerCount"] = 1
+        reruns = Path("reruns.json").absolute()
+        inputs = dict(manifest=manifest, manifest_pin="a" * 64, reruns=reruns, reruns_pin="b" * 64)
+        preflight = payloads["legacy_retirement_plan"]
+        preflight["inventoryChecklistSha256"] = "c" * 64
+        verified = dict(preflight, postRetirementVerified=True, manifestSha256=inputs["manifest_pin"],
+                        rerunsSha256=inputs["reruns_pin"],
+                        summary=dict(preflight["summary"], affectedAcceptancePostRetirementVerified=13),
+                        affectedAcceptanceCases=[
+                            dict(testId=f"TEST-010-{i:02d}", postRetirementRerunStatus="verified_post_retirement")
+                            for i in range(1, 14)])
+        targets = ["windows", "web", "android", "ios"]
+        mobile = dict(verdict="PASSED", physicalExecution="complete", passedCells=8, totalCells=8,
+                      requiredTargets=["android-chrome", "ios-safari"], missing={})
+        bundle = dict(mode="bundle", manifestSha256=inputs["manifest_pin"], lbaudit01Ready=True,
+                      platforms={"web": {"mobileWeb": mobile}},
+                      verdict="PASSED", requiredPlatforms=targets, passedPlatforms=targets,
+                      failedPlatforms=[], blockedPlatforms=[], missingVariants=[], findings=[],
+                      blockers=[], findingCount=0, blockerCount=0)
+
+        def run(bundle_report=bundle, plan=verified, rc=0, params=inputs):
+            def runner(spec, root, args, timeout):
+                if "--manifest" in args:
+                    self.assertEqual(spec.id, "release_bundle_manifest")
+                    self.assertEqual(args, ("--manifest", str(manifest), "--manifest-pin", "a"*64, "--json"))
+                    return readiness.SubprocessOutcome(rc, json.dumps(bundle_report), "")
+                if "--reruns" in args:
+                    self.assertEqual(spec.id, "legacy_retirement_plan")
+                    self.assertEqual(args[-6:], ("--reruns", str(reruns), "--reruns-pin", "b"*64,
+                                                "--manifest-pin", "a"*64))
+                    return readiness.SubprocessOutcome(0, json.dumps(plan), "")
+                return _dict_runner(payloads)(spec, root, args, timeout)
+            return readiness.run_readiness_dashboard(REPO_ROOT, runner=runner, **params)
+
+        ready = run()
+        self.assertEqual(ready.product_release_gate, "READY_FOR_FINAL_REVIEW")
+        self.assertEqual(ready.release_blocker_reasons, ())
+        for report in (run(rc=2), run(bundle_report=dict(bundle, mode="repo_readiness")),
+                       run(bundle_report=dict(bundle, platforms={})),
+                       run(bundle_report=dict(bundle, platforms={"web": {"mobileWeb": dict(mobile, passedCells=7)}})),
+                       run(bundle_report=dict(bundle, passedPlatforms=targets[:-1])),
+                       run(bundle_report=dict(bundle, manifestSha256="d"*64)),
+                       run(plan=preflight), run(plan=dict(verified, inventoryChecklistSha256="d"*64)),
+                       run(plan=dict(verified, rerunsSha256="d"*64)),
+                       run(plan=dict(verified, manifestSha256="d"*64)),
+                       run(plan=dict(verified, affectedAcceptanceCases=verified["affectedAcceptanceCases"][:-1])),
+                       run(params=dict(inputs, manifest_pin=None)), run(params=dict(inputs, reruns=None))):
+            self.assertEqual(report.engineering_gate, "PASS")
+            self.assertEqual(report.product_release_gate, "BLOCKED")
 
 
 class LiveRepoReadinessTests(unittest.TestCase):

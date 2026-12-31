@@ -25,19 +25,20 @@ def _parse(installed):
     init.add_argument("destination", type=Path)
     init.add_argument("--variant", choices=("content", "host"), default="content")
     build = commands.add_parser("build", help="export content without linking an application")
-    link = commands.add_parser("link", help="compile a RuntimeCore-only custom Host")
+    link = commands.add_parser("link", help="compile the custom Host entry and application.sources")
     for command in (build, link):
         command.add_argument("root", type=Path)
         command.add_argument("--out", type=Path, required=True)
         command.add_argument("--target", required=True)
         command.add_argument("--profile", default="development", help="development or shipping")
-        command.add_argument("--abi", type=int, default=1, help="project ABI version")
+        command.add_argument("--abi", type=int, help="project ABI (development 1, shipping 3)")
     build.add_argument("--tools", type=Path, required=not installed)
     build.add_argument("--cache", type=Path, help="separate import cache (default: <out>/.imports)")
     link.add_argument("--work", type=Path, required=True, help="new directory for configure and build logs")
     link.add_argument("--cmake", default="cmake")
     link.add_argument("--ninja", default="ninja")
     link.add_argument("--toolchain", type=Path, help="Emscripten.cmake (required for web)")
+    link.add_argument("--resources", type=Path, help="trusted installed NovaResources prefix for this profile")
     host = commands.add_parser("inspect-host", help="verify a detached application receipt and its binaries")
     host.add_argument("directory", type=Path)
     host.add_argument("--target")
@@ -51,7 +52,10 @@ def _parse(installed):
     verify.add_argument("--compatibility")
     verify.add_argument("--sha256", help="digest of the delivery.json from the build receipt")
     verify.add_argument("--startup-only", action="store_true")
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.stage in ("build", "link") and args.abi is None:
+        args.abi = 3 if args.profile == "shipping" else 1
+    return args
 
 
 def _execute(args, sdk):
@@ -68,7 +72,7 @@ def _execute(args, sdk):
             from nova_builder.library_export import link_host
             return link_host(sdk, args.root, args.out, args.work, target=args.target,
                              profile=args.profile, abi=args.abi, cmake=args.cmake, ninja=args.ninja,
-                             toolchain=args.toolchain)
+                             toolchain=args.toolchain, resources=args.resources)
         if args.stage == "build":
             if args.tools is not None:
                 raise CookError("sdk_tools_override", field="tools")

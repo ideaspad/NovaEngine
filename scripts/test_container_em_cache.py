@@ -136,13 +136,13 @@ class ContainerEmCacheTests(unittest.TestCase):
                     "EM_CONFIG": str(frozen_cfg),
                     "EM_FROZEN_CACHE": "1",
                 }
-                resolved, out = self.resolve_env(probe, False, env_override=env, out_name=f"frozen_{probe}")
+                resolved, out = self.resolve_env(probe, False, env_override=env, out_name=f"冻结 缓存_{probe}")
                 self.assertNotIn("EM_FROZEN_CACHE", resolved)
                 self.assertEqual(resolved["PYTHONDONTWRITEBYTECODE"], "1")
                 self.assertEqual(frozen_cfg.read_text(encoding="utf-8"), original_cfg)
                 rewritten = Path(resolved["EM_CONFIG"])
                 self.assertTrue(rewritten.is_relative_to(out))
-                rewritten_text = rewritten.read_text(encoding="ascii")
+                rewritten_text = rewritten.read_text(encoding="utf-8")
                 self.assertNotIn("FROZEN_CACHE", rewritten_text)
                 self.assertIn(f"CACHE = r'{out / 'em_cache'}'", rewritten_text)
 

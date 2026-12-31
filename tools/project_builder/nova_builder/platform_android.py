@@ -15,6 +15,9 @@ import subprocess
 import sys
 import zipfile
 
+from .cmake_work import cmake_tool_root, cmake_work
+
+_DEFAULT_ID = {"native": "org.novaengine.library.nativeapp", "managed": "org.novaengine.library"}
 _GLES3_USES_FEATURE = '<uses-feature android:glEsVersion="0x00030000" android:required="true" />'
 _VULKAN_USES_FEATURE = (
     '<uses-feature android:name="android.hardware.vulkan.version" '
@@ -25,6 +28,15 @@ _VULKAN_USES_FEATURE = (
 def _require(ok: bool, message: str) -> None:
     if not ok:
         raise ValueError(message)
+
+
+def application_id(language: str, value: str | None = None) -> str:
+    if value is None:
+        return _DEFAULT_ID[language]
+    _require(isinstance(value, str) and len(value) <= 223
+             and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+", value),
+             "invalid Android application ID")
+    return value
 
 
 def _find_tool(root: Path, *candidates: str) -> Path:
@@ -82,6 +94,8 @@ def _resources_prefix(sdk: Path, development: bool) -> Path:
 
 
 def _packages(sdk: Path, build_dir: Path, manifest: dict, backend: str, development: bool) -> dict:
+    from .platform import _has_halo
+
     paths = (build_dir / "packages.txt").read_text(encoding="utf-8").splitlines()
     selected = [Path(name).resolve(strict=True) for name in paths[1:]]
     profile = "dev" if development else "ship"
@@ -89,12 +103,13 @@ def _packages(sdk: Path, build_dir: Path, manifest: dict, backend: str, developm
     expected = [
         (sdk / f"graphics/{backend}/{profile}/lib/libnova_graphics.a").resolve(),
         (sdk / "language/lib/libnova_language.a").resolve(),
-        (sdk / "ship/lib/libnova_halo.a").resolve(),
         (resources_dir / "lib/libnova_world_resources.a").resolve(),
         (sdk / "world/lib/libnova_world.a").resolve(),
         (resources_dir / "lib/libnova_resources.a").resolve(),
         (sdk / "runtime/lib/libnova_runtime.a").resolve(),
     ]
+    if _has_halo(manifest):
+        expected.insert(2, (sdk / "ship/lib/libnova_halo.a").resolve())
     _require(bool(paths) and paths[0] == manifest["buildId"] and selected == expected,
              "link inputs outside the selected Android SDK")
     sdk_resolved = sdk.resolve()
@@ -132,8 +147,22 @@ def _ensure_debug_keystore(work: Path, java_home: Path, env: dict) -> Path:
     return ks
 
 
+def _stage_assets(output: Path, assets: Path) -> None:
+    # Copy only the verified runtime payload. Do not include development source maps.
+    for slot in ("p", "q"):
+        src = output / slot
+        if slot == "q" and not src.exists():
+            continue
+        dst = assets / slot
+        dst.mkdir(parents=True)
+        for name in ("delivery.json", "catalog.json", "startup.pack", "onDemand.pack"):
+            if name == "onDemand.pack" and not (src / name).exists():
+                continue
+            shutil.copyfile(src / name, dst / name)
+
+
 def _package_native_apk(source: Path, work: Path, output: Path, so_path: Path, backend: str,
-                        android_sdk: Path, java_home: Path, env: dict) -> Path:
+                        android_sdk: Path, java_home: Path, env: dict, *, app_id: str | None = None) -> Path:
     bt = _build_tools(android_sdk)
     jar = _platform_jar(android_sdk)
     aapt2 = _find_tool(bt, "aapt2.exe", "aapt2")
@@ -141,6 +170,10 @@ def _package_native_apk(source: Path, work: Path, output: Path, so_path: Path, b
     apksigner = _find_tool(bt, "apksigner.bat", "apksigner")
 
     manifest_text = (source / "android/AndroidManifest.xml").read_text(encoding="utf-8")
+    if app_id is not None:
+        original = f'package="{_DEFAULT_ID["native"]}"'
+        _require(manifest_text.count(original) == 1, "unexpected package in AndroidManifest.xml")
+        manifest_text = manifest_text.replace(original, f'package="{application_id("native", app_id)}"')
     _require(
         manifest_text.count(_GLES3_USES_FEATURE) == 1,
         "expected exactly one GLES3 <uses-feature> in AndroidManifest.xml",
@@ -160,20 +193,17 @@ def _package_native_apk(source: Path, work: Path, output: Path, so_path: Path, b
     manifest.write_text(manifest_text, encoding="utf-8", newline="\n")
 
     assets = pkg_dir / "assets"
-    for slot in ("p", "q"):
-        dst = assets / slot
-        dst.mkdir(parents=True)
-        for name in ("delivery.json", "catalog.json", "startup.pack", "onDemand.pack"):
-            shutil.copyfile(output / slot / name, dst / name)
+    _stage_assets(output, assets)
 
     unaligned = pkg_dir / "unaligned.apk"
     _invoke(work, env, "aapt2-link", [
         str(aapt2), "link",
         "--manifest", str(manifest),
         "-I", str(jar),
-        "-A", str(assets),
+        # Windows aapt2 fails to enumerate a Unicode absolute -A directory.
+        "-A", assets.name,
         "-o", str(unaligned),
-    ])
+    ], cwd=pkg_dir)
 
     with zipfile.ZipFile(unaligned, "a", compression=zipfile.ZIP_STORED) as zf:
         zf.write(so_path, "lib/arm64-v8a/libnova_android_host.so")
@@ -196,18 +226,19 @@ def _package_native_apk(source: Path, work: Path, output: Path, so_path: Path, b
     return final_apk
 
 
-def _managed_manifest(backend: str) -> str:
+def _managed_manifest(backend: str, app_id: str | None = None) -> str:
     _require(backend in ("gles3", "vulkan"), f"unsupported Android backend: {backend}")
+    package = application_id("managed", app_id)
     feature = _VULKAN_USES_FEATURE if backend == "vulkan" else _GLES3_USES_FEATURE
     return "\n".join([
         '<?xml version="1.0" encoding="utf-8"?>',
         '<manifest xmlns:android="http://schemas.android.com/apk/res/android"',
-        '    package="org.novaengine.library"',
+        f'    package="{package}"',
         '    android:versionCode="1"',
         '    android:versionName="1.0.0">',
         '  <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="36" />',
         f'  {feature}',
-        '  <application android:label="org.novaengine.library" android:allowBackup="false" />',
+        f'  <application android:label="{package}" android:allowBackup="false" />',
         '</manifest>',
         '',
     ])
@@ -224,12 +255,13 @@ def _package_managed_apk(source: Path, sdk: Path, work: Path, output: Path, so_p
     (proj_dir / "sdk").mkdir(parents=True)
     shutil.copyfile(source / "managed/NovaAndroid.csproj", proj_dir / "NovaAndroid.csproj")
     shutil.copyfile(source / "managed/MainActivity.cs", proj_dir / "MainActivity.cs")
-    shutil.copyfile(source / "project/Game.cs", proj_dir / "Game.cs")
-    for cs in ("Nova.Language.cs", "Nova.Language.g.cs"):
-        shutil.copyfile(sdk / "language/share/NovaLanguage" / cs, proj_dir / "sdk" / cs)
+    from .platform import _stage_managed_project, _stage_managed_sdk
+    _stage_managed_project(source / "project", proj_dir)
+    _stage_managed_sdk(sdk, proj_dir / "sdk")
 
     manifest_path = proj_dir / "AndroidManifest.xml"
-    manifest_text = _managed_manifest(resolved_backend)
+    package = application_id("managed", options.get("application_id"))
+    manifest_text = _managed_manifest(resolved_backend, package)
     if resolved_backend == "vulkan":
         _require(_VULKAN_USES_FEATURE in manifest_text and _GLES3_USES_FEATURE not in manifest_text,
                  "managed Vulkan AndroidManifest.xml missing Vulkan <uses-feature>")
@@ -239,11 +271,7 @@ def _package_managed_apk(source: Path, sdk: Path, work: Path, output: Path, so_p
     manifest_path.write_text(manifest_text, encoding="utf-8", newline="\n")
 
     content_stage = work / "managed-assets"
-    for slot in ("p", "q"):
-        dst = content_stage / slot
-        dst.mkdir(parents=True)
-        for name in ("delivery.json", "catalog.json", "startup.pack", "onDemand.pack"):
-            shutil.copyfile(output / slot / name, dst / name)
+    _stage_assets(output, content_stage)
 
     publish_dir = work / "managed-publish"
     publish_dir.mkdir()
@@ -259,8 +287,7 @@ def _package_managed_apk(source: Path, sdk: Path, work: Path, output: Path, so_p
         JAVA_TOOL_OPTIONS=f'-Duser.home="{work / "home"}"',
         PATH=os.pathsep.join([str(dotnet.parent), str(java_home / "bin"), env.get("PATH", "")]),
     )
-    cmd = [
-        str(dotnet), "build", str(proj_dir / "NovaAndroid.csproj"),
+    build_args = [
         "-c", "Release",
         "-t:SignAndroidPackage",
         "--disable-build-servers",
@@ -270,6 +297,7 @@ def _package_managed_apk(source: Path, sdk: Path, work: Path, output: Path, so_p
         f"-p:NovaHostLibrary={so_path}",
         f"-p:NovaContentDir={content_stage}",
         f"-p:NovaBackend={resolved_backend}",
+        f"-p:ApplicationId={package}",
         f"-p:NovaDevelopment={'true' if development else 'false'}",
         "-p:AndroidManifest=AndroidManifest.xml",
         f"-p:_ApkDebugKeyStore={work / 'debug.keystore'}",
@@ -278,10 +306,24 @@ def _package_managed_apk(source: Path, sdk: Path, work: Path, output: Path, so_p
     ]
     if options.get("nuget_cache"):
         managed_env["NUGET_PACKAGES"] = str(options["nuget_cache"])
-    _invoke(work, managed_env, "dotnet-publish", cmd, cwd=proj_dir)
+    # The Windows .NET Android targets pass absolute paths below the project
+    # directory to aapt2 (APT2265). Only stage the small, generated project.
+    # The SDK, native library, assets, published APK and logs stay in place.
+    with cmake_work(work) as scratch:
+        build_project = scratch / proj_dir.name
+        if scratch != work:
+            shutil.copytree(proj_dir, build_project)
+        cmd = [str(dotnet), "build", str(build_project / "NovaAndroid.csproj"), *build_args]
+        _invoke(work, managed_env, "dotnet-publish", cmd, cwd=build_project)
+        apks = sorted(publish_dir.rglob("*-Signed.apk")) or sorted(publish_dir.rglob("*.apk"))
+        _require(bool(apks), f"dotnet publish produced no APK in {publish_dir}")
+        _require(len(apks) == 1, f"ambiguous APK outputs in {publish_dir}")
+        if scratch != work:
+            # Preserve the real restore, linker and R2R outputs for offline
+            # provenance checks, with the same layout as the in-place build.
+            _require((build_project / "obj").is_dir(), "dotnet build produced no intermediate outputs")
+            shutil.copytree(build_project / "obj", proj_dir / "obj")
 
-    apks = sorted(publish_dir.rglob("*-Signed.apk")) or sorted(publish_dir.rglob("*.apk"))
-    _require(bool(apks), f"dotnet publish produced no APK in {publish_dir}")
     final_apk = output / "NovaGame.apk"
     shutil.copyfile(apks[0], final_apk)
     bt = _build_tools(android_sdk)
@@ -293,6 +335,7 @@ def _package_managed_apk(source: Path, sdk: Path, work: Path, output: Path, so_p
 def build(*, source: Path, sdk: Path, work: Path, output: Path, managed: bool,
           development: bool, build_id: str, options: dict) -> dict:
     _require(type(managed) is bool and type(development) is bool, "invalid Android build flags")
+    package = application_id("managed" if managed else "native", options.get("application_id"))
     _require(isinstance(build_id, str) and re.fullmatch("[0-9a-f]{64}", build_id) is not None, "invalid buildId")
     backend = options.get("backend", "gles3")
     _require(backend in ("gles3", "vulkan"), f"unsupported Android backend: {backend}")
@@ -329,7 +372,6 @@ def build(*, source: Path, sdk: Path, work: Path, output: Path, managed: bool,
         "cmake", "-G", "Ninja",
         "-S", str(source / "android"),
         "-B", str(build_dir),
-        f"-DCMAKE_TOOLCHAIN_FILE={toolchain}",
         "-DANDROID_ABI=arm64-v8a",
         "-DANDROID_PLATFORM=android-29",
         "-DCMAKE_BUILD_TYPE=Release",
@@ -341,10 +383,16 @@ def build(*, source: Path, sdk: Path, work: Path, output: Path, managed: bool,
     ]
     if resources_dir != sdk / "resources":
         cmake_cmd.append(f"-DNovaResources_DIR={(resources_dir / 'lib/cmake/NovaResources').as_posix()}")
-    _invoke(work, env, "cmake-configure", cmake_cmd)
-    _invoke(work, env, "cmake-build", [
-        "cmake", "--build", str(build_dir), "--parallel", str(options["jobs"]),
-    ])
+    if not managed:
+        cmake_cmd.append(f"-DNOVA_ANDROID_CONTENT_DIR={output.resolve()}")
+    with cmake_work(work) as cwd, cmake_tool_root(work, ndk) as tools:
+        cmake_cmd.append(f"-DCMAKE_TOOLCHAIN_FILE={tools / toolchain.relative_to(ndk)}")
+        if tools != ndk:
+            cmake_cmd.append(f'-DCMAKE_CXX_FLAGS:STRING="-ffile-prefix-map={tools.as_posix()}=./ndk"')
+        _invoke(work, env, "cmake-configure", cmake_cmd, cwd=cwd)
+        _invoke(work, env, "cmake-build", [
+            "cmake", "--build", str(build_dir), "--parallel", str(options["jobs"]),
+        ], cwd=cwd)
 
     so_path = build_dir / "libnova_android_host.so"
     _require(so_path.is_file(), f"missing compiled {so_path}")
@@ -356,13 +404,19 @@ def build(*, source: Path, sdk: Path, work: Path, output: Path, managed: bool,
     elf_info = _check_elf(readelf, nm, so_path, backend, work, env)
 
     if managed:
-        _package_managed_apk(source, sdk, work, output, so_path, options, env,
-                             backend=backend, development=development)
+        apk = _package_managed_apk(source, sdk, work, output, so_path, options, env,
+                                   backend=backend, development=development)
     else:
-        _package_native_apk(source, work, output, so_path, backend, android_sdk, java_home, env)
+        apk = _package_native_apk(source, work, output, so_path, backend, android_sdk, java_home, env, app_id=package)
+
+    # Check the compiled manifest after any manifest merger or build property overrides.
+    aapt = _find_tool(_build_tools(android_sdk), "aapt2.exe", "aapt2")
+    badging = _invoke(work, env, "aapt2-badging", [str(aapt), "dump", "badging", str(apk)])
+    _require(re.findall(r"^package: name='([^']+)'", badging, re.M) == [package], "APK manifest package mismatch")
 
     return {
         "entry": "NovaGame.apk",
+        "signingMode": "debug",
         "backend": backend,
         "languageBuildId": manifest["buildId"],
         "archives": archives,

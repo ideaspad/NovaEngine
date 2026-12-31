@@ -9,7 +9,13 @@ const press = 0, release = 1, capture = 2, uncapture = 3;
 let host, gl, failure, request;
 let width = 0, height = 0, flags = -1, frame = 0;
 let started = false, closing = false, cached = false, unavailable = false, lostAtStop = false;
-let held = false, pointer = null, retry = false;
+let pointer = null, retry = false;
+// Stable physical key codes shared by the installed Web and Windows hosts.
+const keyCodes = ["Space", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "KeyZ", "KeyR", "Enter",
+                  "KeyW", "KeyA", "KeyS", "KeyD"];
+const held = new Set();
+const startupFiles = ["delivery.json", "catalog.json", "startup.pack"];
+const requestedPacks = new Set();
 
 function report(event, details) {
     console.info("NOVA_WEB " + JSON.stringify({event, nowMs: performance.now(), frame, ...details}));
@@ -39,7 +45,7 @@ function owned() {
 }
 
 function releaseInput() {
-    held = false;
+    held.clear();
     const id = pointer;
     pointer = null;
     if (id !== null && canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
@@ -103,18 +109,21 @@ function input(kind, code, x, y) {
 }
 
 function keyboard(e) {
+    if (e.target !== canvas || document.activeElement !== canvas || !document.hasFocus()) return;
+    const down = e.type === "keydown";
+    if (down && (e.isComposing || e.altKey || e.ctrlKey || e.metaKey)) return;
     if (e.code === "Escape" && e.type === "keydown") {
         stop("escape");
         return;
     }
-    if (e.code !== "Space") return;
-    if (e.type === "keydown" && (e.target === quit || e.altKey || e.ctrlKey || e.metaKey)) return;
-    if (e.type === "keyup" && !held) return;
+    const code = keyCodes.indexOf(e.code);
+    if (code < 0 || !sync() || (!down && !held.has(code))) return;
     e.preventDefault();
-    if (e.repeat || !sync() || (e.type === "keydown") === held) return;
-    held = !held;
+    if (down && (e.repeat || held.has(code))) return;
+    if (down) held.add(code);
+    else held.delete(code);
     report(e.type, {code: e.code});
-    input(held ? press : release, 0, 0, 0);
+    input(down ? press : release, code, 0, 0);
 }
 
 function point(e) {
@@ -148,6 +157,10 @@ function cancelPointer(e) {
 function events() {
     listen(window, "keydown", keyboard);
     listen(window, "keyup", keyboard);
+    listen(canvas, "blur", () => {
+        // Tab can move focus to a page control without blurring the window.
+        if (document.hasFocus()) sync(true);
+    });
     listen(canvas, "pointerdown", point);
     listen(canvas, "pointerup", point);
     listen(canvas, "pointercancel", cancelPointer);
@@ -217,7 +230,7 @@ function finish(result) {
     }
     const ok = result === 0 && !failure;
     status.textContent = ok ? "已退出" : "运行失败";
-    report("stopped", {ok, status: result});
+    report("stopped", {ok, status: result, requestedPacks: [...requestedPacks]});
 }
 
 function drain() {
@@ -252,6 +265,56 @@ function stop(reason) {
     drain();
 }
 
+async function download(module, path, retrying = false) {
+    const options = {signal: listeners.signal};
+    if (retrying) options.cache = "reload";
+    const response = await fetch(new URL(path, import.meta.url), options);
+    if (!response.ok) throw Error(path + " HTTP " + response.status);
+    const bytes = await response.arrayBuffer();
+    if (!closing) module.FS.writeFile("/" + path, new Uint8Array(bytes));
+}
+
+// The resource reader is synchronous. Only the host with a current Missing
+// receipt polls here, between frames. Never re-enter Wasm from a completion.
+function contentLoader(module) {
+    const groups = new Map();
+    async function fill(group) {
+        try {
+            while (!closing && group.paths.length) {
+                await download(module, group.paths[0], group.delay > 0);
+                group.paths.shift();
+            }
+        } catch (error) {
+            if (closing) return;
+            group.delay = Math.min(30000, group.delay * 2 || 500);
+            group.retryAt = performance.now() + group.delay;
+            report("contentUnavailable", {path: group.paths[0], message: String(error), retryMs: group.delay});
+        } finally {
+            group.pending = false;
+        }
+    }
+    return (slot, demand) => {
+        // Never start network requests or retry timers for undeclared content.
+        if (closing || (slot !== 0 && slot !== 1) || slot >= module.demandBySlot.length ||
+            (demand && module.demandBySlot[slot] !== "1")) return 0;
+        const dir = slot === 0 ? "p/" : "q/";
+        const key = dir + (demand ? "onDemand.pack" : "startup.pack");
+        let group = groups.get(key);
+        if (!group) {
+            if (demand) requestedPacks.add(key);
+            const paths = demand ? [key] : startupFiles.map(file => dir + file);
+            group = {paths, pending: false, delay: 0, retryAt: 0};
+            groups.set(key, group);
+        }
+        if (!group.paths.length) return 1;
+        if (!group.pending && performance.now() >= group.retryAt) {
+            group.pending = true;
+            void fill(group);
+        }
+        return 0;
+    };
+}
+
 async function start() {
     listen(quit, "click", () => stop("button"));
     listen(window, "pagehide", e => {
@@ -266,17 +329,16 @@ async function start() {
 
     const module = await load(canvas);
     if (closing) return;
-    for (const directory of ["p", "q"]) {
-        module.FS.mkdir("/" + directory);
-        for (const file of ["delivery.json", "catalog.json", "startup.pack", "onDemand.pack"]) {
-            const path = directory + "/" + file;
-            const response = await fetch(new URL(path, import.meta.url), {signal: listeners.signal});
-            if (!response.ok) throw Error(path + " HTTP " + response.status);
-            const bytes = await response.arrayBuffer();
-            if (closing) return;
-            module.FS.writeFile("/" + path, new Uint8Array(bytes));
-        }
+    if (typeof module.demandBySlot !== "string" || !/^[01]{1,2}$/.test(module.demandBySlot)) {
+        throw Error("invalid Web content slots");
     }
+    module.FS.mkdir("/p");
+    if (module.demandBySlot.length === 2) module.FS.mkdir("/q");
+    for (const file of startupFiles) {
+        await download(module, "p/" + file);
+        if (closing) return;
+    }
+    module.FS.novaLoadContent = contentLoader(module);
     resize(...dimensions());
     host = module;
     started = true;
@@ -285,8 +347,10 @@ async function start() {
     // The graphics backend must choose context attributes before JS can inspect it.
     gl = canvas.getContext("webgl2");
     if (!(gl instanceof WebGL2RenderingContext)) throw Error("WebGL2 unavailable");
-    report("startup", {language: host.language, profile: host.profile, width, height, dpr: window.devicePixelRatio});
+    report("startup", {language: host.language, profile: host.profile, width, height, dpr: window.devicePixelRatio,
+        content: "on-request"});
     events();
+    if (!document.activeElement || document.activeElement === document.body) canvas.focus({preventScroll:true});
     sync();
     request = requestAnimationFrame(run);
 }

@@ -22,6 +22,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import zipfile
 
 
@@ -39,6 +40,7 @@ DEFAULT_BUILD_NUMBER = "1"
 DEFAULT_EXECUTABLE = "NovaGame"
 
 MACHO_MAGIC_64 = 0xFEEDFACF
+MACHO_MH_EXECUTE = 2
 MACHO_FAT_MAGICS = frozenset({0xCAFEBABE, 0xBEBAFECA, 0xCAFEBABF, 0xBFBAFECA})
 MACHO_CPU_TYPE_ARM64 = 0x0100000C
 MACHO_LC_LOAD_DYLIB = 0x0C
@@ -102,7 +104,8 @@ FORBIDDEN_SHIPPING_SYMBOLS = (
     "Nova::Trace",
     "NOVA_GRAPHICS_TRACE",
 )
-_CONTENT_FILES = ("delivery.json", "catalog.json", "startup.pack", "onDemand.pack")
+_STARTUP_FILES = ("delivery.json", "catalog.json", "startup.pack")
+_CONTENT_FILES = (*_STARTUP_FILES, "onDemand.pack")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _VERSION_RE = re.compile(r"[1-9]\d{0,4}(?:\.(?:0|[1-9]\d{0,2})){1,2}", re.ASCII)
 _XCODE_VER_RE = re.compile(
@@ -198,13 +201,17 @@ def require_macos_host(*, host_platform: str | None = None, host_arch: str | Non
     return {"platform": plat, "arch": arch}
 
 
-def _invoke(work: Path, env: dict, label: str, command: list[str], cwd: Path | None = None) -> str:
+def _invoke(work: Path, env: dict, label: str, command: list[str], cwd: Path | None = None,
+            *, private: bool = False) -> str:
     log = work / f"{label}.log"
     with log.open("xb") as out:
-        proc = subprocess.run(command, cwd=cwd or work, env=env, stdout=out, stderr=subprocess.STDOUT)
+        proc = subprocess.run(command, cwd=cwd or work, env=env, stdout=subprocess.DEVNULL if private else out,
+                              stderr=subprocess.STDOUT)
+        if private:
+            out.write(f"{label} exited {proc.returncode} (private signing details omitted)\n".encode())
     with (work / "commands.jsonl").open("a", encoding="utf-8") as stream:
         stream.write(json.dumps({
-            "argv": command,
+            "argv": [command[0], "<private>"] if private else command,
             "cwd": str(cwd or work),
             "log": log.name,
             "returncode": proc.returncode,
@@ -324,7 +331,7 @@ def inspect_macho_binary(
         magic_be not in MACHO_FAT_MAGICS,
         "fat/universal Mach-O binary is forbidden; expected single-slice arm64",
     )
-    magic, cputype, _cpusubtype, _filetype, ncmds, sizeofcmds, _flags, _reserved = struct.unpack_from("<8I", raw, 0)
+    magic, cputype, _cpusubtype, filetype, ncmds, sizeofcmds, _flags, _reserved = struct.unpack_from("<8I", raw, 0)
     _require(
         magic == MACHO_MAGIC_64,
         f"expected 64-bit little-endian Mach-O (0xFEEDFACF), got 0x{magic:08x}",
@@ -333,6 +340,7 @@ def inspect_macho_binary(
         cputype == MACHO_CPU_TYPE_ARM64,
         f"expected arm64 Mach-O (0x0100000C), got 0x{cputype:08x}",
     )
+    _require(filetype == MACHO_MH_EXECUTE, "Mach-O main image must be MH_EXECUTE")
     _require(32 + sizeofcmds <= len(raw), "Mach-O load commands exceed file size")
 
     offset = 32
@@ -351,10 +359,12 @@ def inspect_macho_binary(
         if cmd == MACHO_LC_BUILD_VERSION:
             _require(cmdsize >= 24, "truncated LC_BUILD_VERSION load command")
             _require(build_cmd is None, "duplicate LC_BUILD_VERSION load command")
-            platform_id, minos, sdk_ver, _ntools = struct.unpack_from("<4I", raw, offset + 8)
+            platform_id, minos, sdk_ver, ntools = struct.unpack_from("<4I", raw, offset + 8)
+            _require(cmdsize == 24 + 8 * ntools, "LC_BUILD_VERSION tool count does not match command size")
             build_cmd = (platform_id, minos, sdk_ver)
         elif cmd == MACHO_LC_VERSION_MIN_IPHONEOS:
-            _require(cmdsize >= 16, "truncated LC_VERSION_MIN_IPHONEOS load command")
+            _require(cmdsize == 16, "invalid LC_VERSION_MIN_IPHONEOS load command")
+            _require(legacy_min_ios is None, "duplicate LC_VERSION_MIN_IPHONEOS load command")
             legacy_min_ios = struct.unpack_from("<2I", raw, offset + 8)
         elif cmd in MACHO_DYLIB_LOAD_COMMANDS:
             _require(cmdsize >= 24, "truncated LC_*_DYLIB load command")
@@ -372,6 +382,7 @@ def inspect_macho_binary(
 
         offset = cmd_end
 
+    _require(offset == end, "Mach-O ncmds does not cover sizeofcmds")
     _require(
         build_cmd is not None,
         "Mach-O missing LC_BUILD_VERSION (legacy LC_VERSION_MIN_IPHONEOS-only binary rejected)",
@@ -442,6 +453,8 @@ def check_info_plist(
     *,
     expected_build_id: str | None = None,
     expected_executable: str = DEFAULT_EXECUTABLE,
+    expected_language: str | None = None,
+    expected_profile: str | None = None,
 ) -> dict:
     """Validate Info.plist keys against ADR-0031 (iOS 15.0+, arm64, Metal)."""
     if isinstance(plist_or_bytes, dict):
@@ -470,6 +483,9 @@ def check_info_plist(
     )
     if expected_build_id is not None and "NovaBuildId" in info:
         _require(info["NovaBuildId"] == expected_build_id, "Info.plist NovaBuildId mismatch")
+    for field, expected in (("NovaLanguage", expected_language), ("NovaProfile", expected_profile)):
+        if expected is not None and field in info:
+            _require(info[field] == expected, f"Info.plist {field} mismatch")
     if "NovaGpuBackend" in info:
         _require(
             str(info["NovaGpuBackend"]).lower() == "metal",
@@ -571,6 +587,22 @@ def check_shipping_isolation(
     }
 
 
+def check_language_evidence(payload: bytes, names: set[str], *, managed: bool) -> None:
+    # Native and managed hosts both export NovaIosStart and use the NovaIos
+    # diagnostic prefix. Only AppDelegate.cs registers NovaMetalView.
+    markers = (b"Desktop.Game.Enter", b"Nova.IosHost", b"NovaMetalView",
+               b"System.Private.CoreLib", b"Microsoft.iOS", b"Nova.Language")
+    linked = any(marker in payload for marker in markers)
+    metadata = any(name.lower().endswith((".dll", ".aotdata")) for name in names)
+    if managed:
+        _require(linked or metadata, "managed iOS IPA missing managed runtime or entry evidence")
+    else:
+        runtime = any(token in payload for token in (b"libcoreclr", b"libmonosgen", b"NovaIos.dll"))
+        _require(not (linked or metadata or runtime)
+                 and not any("coreclr" in name.lower() or "monosgen" in name.lower() for name in names),
+                 "native iOS IPA must not embed managed assemblies or VM runtimes")
+
+
 def check_ipa_archive(
     ipa_path: Path,
     *,
@@ -582,11 +614,13 @@ def check_ipa_archive(
     executable_name: str = DEFAULT_EXECUTABLE,
 ) -> dict:
     """Verify a packaged NovaGame.ipa archive in pure Python."""
+    from .platform import _archive_names
+
     ipa_path = Path(ipa_path)
     _require(ipa_path.is_file(), f"missing IPA archive at {ipa_path}")
     prefix = "Payload/NovaGame.app/"
     with zipfile.ZipFile(ipa_path, "r") as zf:
-        names = set(zf.namelist())
+        names = _archive_names(zf)
         plist_entry = f"{prefix}Info.plist"
         exe_entry = f"{prefix}{executable_name}"
         _require(plist_entry in names, f"IPA missing {plist_entry}")
@@ -596,8 +630,11 @@ def check_ipa_archive(
             zf.read(plist_entry),
             expected_build_id=build_id,
             expected_executable=executable_name,
+            expected_language="managed" if managed else "native",
+            expected_profile="development" if development else "shipping",
         )
         exe_bytes = zf.read(exe_entry)
+        check_language_evidence(exe_bytes, names, managed=managed)
         macho_info = inspect_macho_binary(
             exe_bytes,
             expected_min_ios=IOS_MIN_VERSION_PACKED,
@@ -608,13 +645,14 @@ def check_ipa_archive(
             f"IPA executable {exe_entry} missing application buildId",
         )
 
-        for slot in ("p", "q"):
+        layout = _content_layout(content_dir)
+        for slot, files in layout.items():
             delivery_sha = _sha_file(content_dir / slot / "delivery.json")
             _require(
                 delivery_sha.encode("ascii") in exe_bytes,
                 f"IPA executable {exe_entry} missing {slot} delivery digest",
             )
-            for fname in _CONTENT_FILES:
+            for fname in files:
                 asset_entry = f"{prefix}{slot}/{fname}"
                 _require(asset_entry in names, f"IPA missing bundled content {asset_entry}")
                 actual_sha = _sha_bytes(zf.read(asset_entry))
@@ -623,10 +661,13 @@ def check_ipa_archive(
                     actual_sha == expected_sha,
                     f"IPA content digest mismatch for {asset_entry}",
                 )
-
+        expected = {f"{prefix}{slot}/{name}" for slot, files in layout.items() for name in files}
+        roots = tuple(f"{prefix}{slot}/".casefold() for slot in ("p", "q"))
         for entry in sorted(names):
             if entry.endswith("/"):
                 continue
+            if entry.casefold().startswith(roots):
+                _require(entry in expected, f"unexpected IPA content {entry}")
             rel = entry[len(prefix):] if entry.startswith(prefix) else entry
             rel_lower = rel.lower()
             _require(
@@ -635,13 +676,6 @@ def check_ipa_archive(
                 and not any(rel_lower.endswith(sfx) for sfx in FORBIDDEN_BUNDLE_SUFFIXES),
                 f"IPA violates App Store static-only policy with {entry!r}",
             )
-            if not managed:
-                _require(
-                    not rel_lower.endswith(".dll")
-                    and "coreclr" not in rel_lower
-                    and "monosgen" not in rel_lower,
-                    f"native no-VM IPA must not contain CLR/Mono artifact: {entry!r}",
-                )
             if not development:
                 _require(
                     not rel_lower.endswith("/sources.json") and rel_lower != "sources.json",
@@ -690,6 +724,7 @@ def resolve_resources_root(sdk: Path, *, development: bool) -> Path:
 
 
 def _packages(sdk: Path, build_dir: Path, manifest: dict, development: bool) -> dict[str, str]:
+    from .platform import _has_halo
     paths = (build_dir / "packages.txt").read_text(encoding="utf-8").splitlines()
     selected = [Path(name).resolve(strict=True) for name in paths[1:]]
     profile = "dev" if development else "ship"
@@ -700,7 +735,7 @@ def _packages(sdk: Path, build_dir: Path, manifest: dict, development: bool) -> 
     expected = [
         gfx_archive,
         sdk / "language/lib/libnova_language.a",
-        sdk / "ship/lib/libnova_halo.a",
+        *([sdk / "ship/lib/libnova_halo.a"] if _has_halo(manifest) else []),
         res_root / "lib/libnova_world_resources.a",
         sdk / "world/lib/libnova_world.a",
         res_root / "lib/libnova_resources.a",
@@ -719,11 +754,15 @@ def _check_host_symbols(
     target_path: Path,
     *,
     is_executable: bool,
+    managed: bool,
     development: bool,
     work: Path,
     env: dict,
 ) -> dict:
     syms = _invoke(work, env, f"macho-nm-{target_path.stem}", [str(nm), "-g", "--defined-only", str(target_path)])
+    # NativeAOT supplies its own entry point. The native archive must supply exactly one.
+    mains = re.findall(r"^\s*(?:[0-9A-Fa-f]+\s+)?T\s+_main\s*$", syms, re.MULTILINE)
+    _require(len(mains) == (0 if managed else 1), f"unexpected iOS main count in {target_path.name}")
     for sym in REQUIRED_IOS_SYMBOLS:
         _require(
             re.search(rf"(?:^|[\s_]){sym}\b", syms, re.MULTILINE) is not None,
@@ -753,6 +792,30 @@ def _check_host_symbols(
     return {"definedSymbolsChecked": list(REQUIRED_IOS_SYMBOLS), "otoolDylibs": sorted(set(otool_dylibs))}
 
 
+def _scene_manifest() -> dict:
+    # Both native and NativeAOT register this name, in mutually exclusive executables.
+    return {
+        "UIApplicationSupportsMultipleScenes": False,
+        "UISceneConfigurations": {
+            "UIWindowSceneSessionRoleApplication": [{
+                "UISceneConfigurationName": "Nova",
+                "UISceneDelegateClassName": "NovaSceneDelegate",
+            }],
+        },
+    }
+
+
+def _check_scene_manifest(info: dict) -> None:
+    scene = info.get("UIApplicationSceneManifest")
+    _require(isinstance(scene, dict) and scene.get("UIApplicationSupportsMultipleScenes") is False,
+             "expected a single iOS scene")
+    roles = scene.get("UISceneConfigurations")
+    configs = roles.get("UIWindowSceneSessionRoleApplication") if isinstance(roles, dict) else None
+    _require(isinstance(configs, list) and len(configs) == 1 and isinstance(configs[0], dict)
+             and configs[0].get("UISceneDelegateClassName") == "NovaSceneDelegate",
+             "expected NovaSceneDelegate for the iOS application scene")
+
+
 def _render_info_plist(
     source: Path,
     build_dir: Path,
@@ -764,11 +827,15 @@ def _render_info_plist(
     development: bool,
     managed: bool,
 ) -> bytes:
-    configured = build_dir / "Info.plist"
-    if configured.is_file():
-        raw = configured.read_bytes()
+    def application_plist(info: dict) -> bytes:
+        info["UIApplicationSceneManifest"] = _scene_manifest()
+        raw = plistlib.dumps(info, fmt=plistlib.FMT_XML, sort_keys=True)
         check_info_plist(raw, expected_build_id=build_id, expected_executable=DEFAULT_EXECUTABLE)
         return raw
+
+    configured = build_dir / "Info.plist"
+    if configured.is_file():
+        return application_plist(plistlib.loads(configured.read_bytes()))
 
     template = source / "ios/Info.plist.in"
     if template.is_file():
@@ -791,9 +858,7 @@ def _render_info_plist(
         }
         for key, value in replacements.items():
             text = text.replace(key, value)
-        raw = text.encode("utf-8")
-        check_info_plist(raw, expected_build_id=build_id, expected_executable=DEFAULT_EXECUTABLE)
-        return raw
+        return application_plist(plistlib.loads(text.encode("utf-8")))
 
     plist_obj = {
         "CFBundleDevelopmentRegion": "en",
@@ -815,16 +880,28 @@ def _render_info_plist(
         "NovaMinIOSBaseline": IOS_MIN_VERSION_STR,
         "NovaMinXcodeBaseline": "27.0",
     }
-    raw = plistlib.dumps(plist_obj, fmt=plistlib.FMT_XML, sort_keys=True)
-    check_info_plist(raw, expected_build_id=build_id, expected_executable=DEFAULT_EXECUTABLE)
-    return raw
+    return application_plist(plist_obj)
+
+
+def _content_layout(output: Path) -> dict[str, tuple[str, ...]]:
+    """The driver has validated the delivery and catalog. Omit development source maps."""
+    layout = {}
+    for slot in ("p", "q"):
+        directory = output / slot
+        if slot == "q" and not directory.exists():
+            continue
+        names = _CONTENT_FILES if (directory / "onDemand.pack").exists() else _STARTUP_FILES
+        for name in names:
+            _require((directory / name).is_file(), f"missing iOS content {slot}/{name}")
+        layout[slot] = names
+    return layout
 
 
 def _stage_content(output: Path, dst_root: Path) -> None:
-    for slot in ("p", "q"):
+    for slot, files in _content_layout(output).items():
         dst = dst_root / slot
         dst.mkdir(parents=True, exist_ok=True)
-        for name in _CONTENT_FILES:
+        for name in files:
             shutil.copyfile(output / slot / name, dst / name)
 
 
@@ -841,8 +918,29 @@ def _zip_ipa(app_dir: Path, ipa_path: Path) -> None:
             zf.writestr(info, path.read_bytes())
 
 
-def _maybe_codesign(app_dir: Path, toolchain: dict, options: dict, work: Path, env: dict) -> bool:
+def _read_entitlements(path: Path, *, development: bool) -> bytes:
+    # The external file need not be present in the IPA. Enforce the same
+    # restrictions as the independent verifier before invoking codesign.
+    raw = path.read_bytes()
+    try:
+        entitlements = plistlib.loads(raw)
+    except Exception:
+        raise ValueError("invalid signing entitlements plist") from None
+    _require(isinstance(entitlements, dict), "signing entitlements must be a dictionary")
+    for key in ("com.apple.security.cs.allow-jit", "com.apple.security.cs.allow-unsigned-executable-memory",
+                "com.apple.security.cs.disable-library-validation", "dynamic-codesigning"):
+        _require(entitlements.get(key, False) is False, f"forbidden iOS entitlement {key}")
+    debug = entitlements.get("get-task-allow", False)
+    _require(type(debug) is bool and (development or not debug), "invalid get-task-allow for iOS profile")
+    return raw
+
+
+def _maybe_codesign(app_dir: Path, toolchain: dict, options: dict, work: Path, env: dict, *, development: bool) -> bool:
     identity = options.get("signing_identity")
+    entitlements = options.get("entitlements")
+    if entitlements is not None:
+        _require(bool(identity), "iOS entitlements require a signing identity")
+        raw = _read_entitlements(Path(entitlements), development=development)
     profile = options.get("provisioning_profile")
     if profile is not None:
         prof_path = Path(profile).resolve(strict=True)
@@ -851,12 +949,17 @@ def _maybe_codesign(app_dir: Path, toolchain: dict, options: dict, work: Path, e
         return False
     codesign = toolchain["tools"]["codesign"]
     cmd = [str(codesign), "--force", "--sign", str(identity), "--timestamp=none"]
-    entitlements = options.get("entitlements")
-    if entitlements is not None:
-        cmd.extend(["--entitlements", str(Path(entitlements).resolve(strict=True))])
-    cmd.append(str(app_dir))
-    _invoke(work, env, "codesign-app", cmd)
-    _invoke(work, env, "codesign-verify", [str(codesign), "--verify", "--deep", "--strict", str(app_dir)])
+    if entitlements is None:
+        _invoke(work, env, "codesign-app", [*cmd, str(app_dir)], private=True)
+    else:
+        # Pass exactly the validated bytes, outside the app, and retain no
+        # private signing inputs in the build logs or output tree.
+        with tempfile.TemporaryDirectory(prefix="nova-sign-", dir=work) as temp:
+            checked = Path(temp) / "entitlements.plist"
+            checked.write_bytes(raw)
+            _invoke(work, env, "codesign-app", [*cmd, "--entitlements", str(checked), str(app_dir)], private=True)
+    _invoke(work, env, "codesign-verify", [str(codesign), "--verify", "--deep", "--strict", str(app_dir)],
+            private=True)
     return True
 
 
@@ -885,13 +988,15 @@ def _link_native_executable(
         f"-target", TARGET_TRIPLE,
         "-fobjc-arc",
         "-Wl,-dead_strip",
-        f"-Wl,-map,{out_map}",
+        "-Xlinker", "-map", "-Xlinker", str(out_map),
         "-Wl,-force_load", str(host_archive),
         *[str(a) for a in sdk_archives],
         "-framework", "Metal",
         "-framework", "UIKit",
         "-framework", "Foundation",
         "-framework", "QuartzCore",
+        "-framework", "CoreGraphics",
+        "-framework", "AVFAudio",
         "-o", str(out_exe),
     ]
     _invoke(work, env, "link-native-ios", cmd, cwd=build_dir)
@@ -945,11 +1050,45 @@ def _package_native_ipa(
         forbidden_roots=forbidden_roots,
         link_map=link_map,
     )
-    signed = _maybe_codesign(app_dir, toolchain, options, work, env)
+    signed = _maybe_codesign(app_dir, toolchain, options, work, env, development=development)
     final_ipa = output / f"{DEFAULT_EXECUTABLE}.ipa"
     _zip_ipa(app_dir, final_ipa)
     isolation["codesigned"] = signed
     return final_ipa, isolation
+
+
+def _managed_publish_command(dotnet: Path, project: Path, merged: Path, content: Path, link_map: Path,
+                             bundle_id: str, build_id: str, development: bool) -> list[str]:
+    # Keep the outer work path out of MSBuild's comma/semicolon-delimited -p: values.
+    # All inputs except the tool and project are siblings in this private build tree.
+    def relative(path: Path) -> str:
+        return Path(os.path.relpath(path, project.parent)).as_posix()
+
+    _require(re.fullmatch(r"[A-Za-z0-9.-]+", bundle_id), "invalid iOS bundle identifier")
+    return [
+        str(dotnet), "publish", str(project), "-c", "Release", "-r", "ios-arm64", "--disable-build-servers",
+        f"-p:ApplicationId={bundle_id}",
+        f"-p:NovaHostLibrary={relative(merged)}",
+        f"-p:NovaContentDir={relative(content)}",
+        f"-p:NovaBuildId={build_id}",
+        f"-p:NovaDevelopment={'true' if development else 'false'}",
+        f"-p:OutputPath={relative(link_map.parent)}/",
+        f"-p:NovaLinkMap={relative(link_map)}",
+        # Sign the final staged .app exactly once using the caller's explicit options.
+        "-p:EnableCodeSigning=false", "-p:BuildIpa=false", "-p:RestoreIgnoreFailedSources=true",
+    ]
+
+
+def _check_managed_link_map(path: Path) -> None:
+    _require(path.is_file() and not path.is_symlink(), "missing NativeAOT link map")
+    text = path.read_text(encoding="utf-8", errors="replace")
+    # Dead-stripped symbols in an Apple map are not evidence of static P/Invoke linkage.
+    live = text.partition("# Dead Stripped Symbols:")[0]
+    _require("# Symbols:" in live, "invalid NativeAOT link map")
+    definitions = set(re.findall(r"^0x[0-9a-fA-F]+\s+0x[0-9a-fA-F]+\s+\[\s*\d+\]\s+_(\w+)\s*$",
+                                 live.split("# Symbols:", 1)[1], re.MULTILINE))
+    for name in ("main", *REQUIRED_IOS_SYMBOLS, "NovaGameInput", "NovaGameDraw"):
+        _require(name in definitions, f"missing live NativeAOT symbol {name}")
 
 
 def _package_managed_ipa(
@@ -983,9 +1122,9 @@ def _package_managed_ipa(
     (proj_dir / "sdk").mkdir(parents=True)
     shutil.copyfile(source / "managed/NovaIos.csproj", proj_dir / "NovaIos.csproj")
     shutil.copyfile(source / "managed/AppDelegate.cs", proj_dir / "AppDelegate.cs")
-    shutil.copyfile(source / "project/Game.cs", proj_dir / "Game.cs")
-    for cs in ("Nova.Language.cs", "Nova.Language.g.cs"):
-        shutil.copyfile(sdk / "language/share/NovaLanguage" / cs, proj_dir / "sdk" / cs)
+    from .platform import _stage_managed_project, _stage_managed_sdk
+    _stage_managed_project(source / "project", proj_dir)
+    _stage_managed_sdk(sdk, proj_dir / "sdk")
 
     bundle_id = str(options.get("bundle_id") or DEFAULT_BUNDLE_ID)
     app_version = str(options.get("app_version") or DEFAULT_APP_VERSION)
@@ -1012,44 +1151,37 @@ def _package_managed_ipa(
     if options.get("nuget_cache"):
         managed_env["NUGET_PACKAGES"] = str(Path(options["nuget_cache"]).resolve(strict=True))
 
-    static_list = ";".join(str(p) for p in sdk_archives)
-    cmd = [
-        str(dotnet), "publish", str(proj_dir / "NovaIos.csproj"),
-        "-c", "Release",
-        "-r", "ios-arm64",
-        "--disable-build-servers",
-        f"-p:ApplicationId={bundle_id}",
-        f"-p:NovaHostLibrary={merged_archive}",
-        f"-p:NovaStaticLibraries={static_list}",
-        f"-p:NovaContentDir={content_stage}",
-        f"-p:NovaInfoPlist={info_plist_path}",
-        f"-p:NovaBuildId={build_id}",
-        f"-p:NovaDevelopment={'true' if development else 'false'}",
-        f"-p:OutputPath={publish_dir}{os.sep}",
-        f"-p:MtouchExtraArgs=-gcc_flags \"-Wl,-map,{link_map}\"",
-        "-p:RestoreIgnoreFailedSources=true",
-    ]
+    cmd = _managed_publish_command(dotnet, proj_dir / "NovaIos.csproj", merged_archive, content_stage,
+                                   link_map, bundle_id, build_id, development)
     _invoke(work, managed_env, "dotnet-publish-ios", cmd, cwd=proj_dir)
 
-    apps = sorted(p for p in publish_dir.rglob("*.app") if p.is_dir())
-    _require(bool(apps), f"dotnet publish produced no .app bundle in {publish_dir}")
-    built_app = apps[0]
-
-    # Normalize bundle name to NovaGame.app in a clean staging tree before IPA zip.
+    _check_managed_link_map(link_map)
+    built_app = publish_dir / f"{DEFAULT_EXECUTABLE}.app"
+    _require(built_app.is_dir() and not built_app.is_symlink()
+             and (built_app / DEFAULT_EXECUTABLE).is_file(), f"missing NativeAOT app or executable in {built_app}")
+    _require(not (built_app / "_CodeSignature").exists() and not (built_app / "embedded.mobileprovision").exists(),
+             "unexpected signing artifacts before final iOS staging")
+    info = plistlib.loads((built_app / "Info.plist").read_bytes())
+    validated = check_info_plist(info, expected_build_id=build_id)
+    _require(validated["bundleId"] == bundle_id and info.get("NovaBuildId") == build_id,
+             "NativeAOT app does not match the selected bundle and build")
+    _check_scene_manifest(info)
     pkg_dir = work / "managed-ipa"
     staged_app = pkg_dir / "Payload" / f"{DEFAULT_EXECUTABLE}.app"
-    shutil.copytree(built_app, staged_app)
-    if not (staged_app / "p/delivery.json").is_file() or not (staged_app / "q/delivery.json").is_file():
-        _stage_content(output, staged_app)
-
-    if not link_map.is_file() or link_map.stat().st_size == 0:
-        fallback_maps = sorted(publish_dir.rglob("*.map"))
-        if fallback_maps:
-            shutil.copyfile(fallback_maps[0], link_map)
-        else:
-            # Record nm symbol table of the linked executable as deterministic map fallback.
-            nm_out = _invoke(work, env, "managed-link-map", [str(toolchain["tools"]["nm"]), "-n", str(staged_app / DEFAULT_EXECUTABLE)])
-            link_map.write_text(nm_out, encoding="utf-8")
+    shutil.copytree(built_app, staged_app, symlinks=True)
+    layout = _content_layout(output)
+    for slot in ("p", "q"):
+        files = layout.get(slot, ())
+        folder = staged_app / slot
+        if not files:
+            _require(not folder.exists(), f"unexpected NativeAOT bundle resources in {slot}")
+            continue
+        _require(folder.is_dir() and {p.name for p in folder.iterdir()} == set(files),
+                 f"unexpected NativeAOT bundle resources in {slot}")
+        for name in files:
+            asset = staged_app / slot / name
+            _require(asset.is_file() and _sha_file(asset) == _sha_file(output / slot / name),
+                     f"missing or changed NativeAOT bundle resource {slot}/{name}")
 
     isolation = check_shipping_isolation(
         staged_app,
@@ -1058,7 +1190,7 @@ def _package_managed_ipa(
         forbidden_roots=forbidden_roots,
         link_map=link_map,
     )
-    signed = _maybe_codesign(staged_app, toolchain, options, work, env)
+    signed = _maybe_codesign(staged_app, toolchain, options, work, env, development=development)
     final_ipa = output / f"{DEFAULT_EXECUTABLE}.ipa"
     _zip_ipa(staged_app, final_ipa)
     isolation["codesigned"] = signed
@@ -1175,7 +1307,7 @@ def build(
     otool = toolchain["tools"]["otool"]
     symbol_info = _check_host_symbols(
         nm, otool, host_archive,
-        is_executable=False, development=development, work=work, env=env,
+        is_executable=False, managed=managed, development=development, work=work, env=env,
     )
 
     forbidden_roots = [source, sdk, work, output]
@@ -1192,7 +1324,7 @@ def build(
         )
         symbol_info = _check_host_symbols(
             nm, otool, exe_path,
-            is_executable=True, development=development, work=work, env=env,
+            is_executable=True, managed=False, development=development, work=work, env=env,
         )
         final_ipa, isolation_info = _package_native_ipa(
             source=source, build_dir=build_dir, work=work, output=output,

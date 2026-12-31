@@ -20,6 +20,8 @@ Emits deterministic text or --json output and honestly separates the automated
 engineering_gate from product_release_gate ("BLOCKED" whenever physical-device
 items such as LBPORT-02/03/04, LBSHIP-02/04/05, or TASK-010-14 / LBAUDIT-01/02
 remain open or legacy retirement is incomplete). Strictly read-only.
+The product gate also requires a pinned four-platform manifest and 13 pinned
+post-retirement receipts, checked independently of the engineering results.
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ import argparse
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 from typing import Any, Callable, Iterable, Sequence
@@ -89,6 +92,7 @@ class ReadinessReport:
     open_packages: tuple[dict[str, Any], ...]
     legacy_gate_blockers: tuple[str, ...]
     release_blocker_reasons: tuple[str, ...]
+    release_evidence: dict[str, Any]
 
     @property
     def engineering_ok(self) -> bool:
@@ -136,6 +140,7 @@ class ReadinessReport:
             "legacy_gate_blockers": list(self.legacy_gate_blockers),
             "release_blocker_ids": list(self.release_blocker_ids),
             "release_blocker_reasons": list(self.release_blocker_reasons),
+            "release_evidence": self.release_evidence,
         }
 
     def format_text(self) -> str:
@@ -189,6 +194,9 @@ class ReadinessReport:
         if not self.open_packages and not self.downstream_audit_blockers:
             lines.append("  - none")
 
+        lines.append("")
+        lines.append(f"Release bundle verified: {self.release_evidence['bundle_verified']}")
+        lines.append(f"Post-retirement reruns verified: {self.release_evidence['reruns_verified']}")
         if self.release_blocker_reasons:
             lines.append("")
             lines.append("Release Gate Blockers:")
@@ -393,11 +401,17 @@ def _reject_non_finite_json(token: str) -> Any:
 
 
 def _parse_json_object(raw: str) -> tuple[dict[str, Any] | None, str | None]:
+    def unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate JSON key")
+        return obj
+
     if not raw or not raw.strip():
         return None, "empty JSON stdout"
     try:
-        parsed = json.loads(raw, parse_constant=_reject_non_finite_json)
-    except (json.JSONDecodeError, ValueError) as exc:
+        parsed = json.loads(raw, parse_constant=_reject_non_finite_json, object_pairs_hook=unique_keys)
+    except (ValueError, RecursionError) as exc:
         return None, f"invalid JSON output: {exc}"
     if not isinstance(parsed, dict):
         return None, f"expected JSON object, got {type(parsed).__name__}"
@@ -858,11 +872,83 @@ def _normalize_open_record(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _check_release_evidence(
+    root: Path, runner: RunnerFn, timeout: int, reasons: list[str],
+    manifest: Path | None, manifest_pin: str | None, reruns: Path | None, reruns_pin: str | None,
+    inventory_pin: str | None,
+) -> dict[str, Any]:
+    evidence = {"manifest_sha256": manifest_pin, "reruns_sha256": reruns_pin,
+                "bundle_verified": False, "reruns_verified": False}
+    have_reruns = reruns is not None and re.fullmatch("[a-f0-9]{64}", reruns_pin or "") is not None
+    if not have_reruns:
+        reasons.append("Post-retirement verification requires --reruns and --reruns-pin")
+    if manifest is None or not re.fullmatch("[a-f0-9]{64}", manifest_pin or ""):
+        reasons.append("Multi-platform release bundle gate not ready (require --manifest and --manifest-pin)")
+        return evidence
+
+    auditors = {spec.id: spec for spec in AUDITOR_SPECS}
+    args = ("--manifest", str(manifest.absolute()), "--manifest-pin", manifest_pin, "--json")
+    outcome = runner(auditors["release_bundle_manifest"], root, args, timeout)
+    report, error = _parse_json_object(outcome.stdout)
+    bundle = report or {}
+    platforms = ["windows", "web", "android", "ios"]
+    targets = bundle.get("platforms")
+    web = targets.get("web") if isinstance(targets, dict) else None
+    mobile = web.get("mobileWeb") if isinstance(web, dict) else None
+    evidence["bundle_verified"] = (
+        outcome.returncode == 0 and not outcome.error and error is None
+        and bundle.get("mode") == "bundle" and bundle.get("manifestSha256") == manifest_pin
+        and bundle.get("verdict") == "PASSED" and bundle.get("lbaudit01Ready") is True
+        and bundle.get("requiredPlatforms") == platforms and bundle.get("passedPlatforms") == platforms
+        and isinstance(mobile, dict) and mobile.get("verdict") == "PASSED"
+        and mobile.get("requiredTargets") == ["android-chrome", "ios-safari"]
+        and mobile.get("physicalExecution") == "complete" and mobile.get("missing") == {}
+        and mobile.get("passedCells") == mobile.get("totalCells") == 8
+        and all(type(bundle.get(field)) is int and bundle[field] == 0
+                for field in ("findingCount", "blockerCount"))
+        and all(bundle.get(field) == [] for field in (
+            "failedPlatforms", "blockedPlatforms", "findings", "blockers", "missingVariants"))
+    )
+    if not evidence["bundle_verified"]:
+        detail = outcome.error or outcome.stderr.strip()[:300] or error or bundle.get("verdict")
+        reasons.append(f"Multi-platform release bundle gate not ready (rc={outcome.returncode}, {detail})")
+    if not have_reruns:
+        return evidence
+
+    spec = auditors["legacy_retirement_plan"]
+    args = (*spec.args_factory(root), "--reruns", str(reruns.absolute()), "--reruns-pin", reruns_pin,
+            "--manifest-pin", manifest_pin)
+    check, report = _evaluate_auditor(spec, runner(spec, root, args, timeout))
+    plan = report or {}
+    cases = plan.get("affectedAcceptanceCases")
+    evidence["reruns_verified"] = (
+        check.ok and plan.get("postRetirementVerified") is True and plan.get("retirementReady") is True
+        and plan.get("manifestSha256") == manifest_pin and plan.get("rerunsSha256") == reruns_pin
+        and bool(inventory_pin) and plan.get("inventoryChecklistSha256") == inventory_pin
+        and plan["summary"].get("affectedAcceptancePostRetirementVerified") == 13
+        and isinstance(cases, list) and len(cases) == 13
+        and all(isinstance(case, dict) and case.get("testId") == f"TEST-010-{idx:02d}"
+                and case.get("postRetirementRerunStatus") == "verified_post_retirement"
+                for idx, case in enumerate(cases, 1))
+    )
+    if not evidence["reruns_verified"]:
+        findings = plan.get("integrityFindings")
+        detail = check.error or "inconsistent evidence"
+        if isinstance(findings, list) and findings and isinstance(findings[0], dict):
+            detail = str(findings[0].get("message", detail))[:300]
+        reasons.append(f"Post-retirement rerun verification failed ({detail})")
+    return evidence
+
+
 def run_readiness_dashboard(
     repo_root: Path = REPO_ROOT,
     *,
     timeout: int = DEFAULT_TIMEOUT_SECONDS,
     runner: RunnerFn | None = None,
+    manifest: Path | None = None,
+    manifest_pin: str | None = None,
+    reruns: Path | None = None,
+    reruns_pin: str | None = None,
 ) -> ReadinessReport:
     """Execute all 14 SPEC-010 LIB auditors and aggregate readiness gates."""
     resolved_root = repo_root.resolve()
@@ -965,29 +1051,21 @@ def run_readiness_dashboard(
                 f"relocation_callers={ret_sum.get('subpathRelocationCallerCount', '?')}, "
                 f"hw_blockers={ret_sum.get('hardwareBlockerCount', '?')})"
             )
+    release_evidence = _check_release_evidence(
+        resolved_root, exec_fn, timeout, release_blocker_reasons, manifest, manifest_pin,
+        reruns, reruns_pin, payloads.get("legacy_retirement_plan", {}).get("inventoryChecklistSha256"),
+    )
     if "release_bundle_manifest" not in payloads:
         release_blocker_reasons.append("Release bundle manifest report unavailable (fail-closed)")
     else:
-        bundle_payload = payloads["release_bundle_manifest"]
-        bundle_verdict = bundle_payload.get("verdict")
-        bundle_ready = bundle_payload.get("lbaudit01Ready") is True
-        bundle_blockers = bundle_payload.get("blockerCount", 0)
-        if (
-            not bundle_ready
-            or bundle_verdict != "PASSED"
-            or (type(bundle_blockers) is int and bundle_blockers > 0)
-        ):
-            blocked_plats = bundle_payload.get("blockedPlatforms", [])
-            plats_str = (
-                ", ".join(str(p) for p in blocked_plats)
-                if isinstance(blocked_plats, list) and blocked_plats
-                else "-"
-            )
-            release_blocker_reasons.append(
-                "Multi-platform release bundle gate not ready "
-                f"(verdict={bundle_verdict}, lbaudit01Ready={bundle_ready}, "
-                f"blockers={bundle_blockers}, blocked_platforms=[{plats_str}])"
-            )
+        # A separately verified bundle only supersedes the repository's missing bundle.
+        repo = payloads["release_bundle_manifest"]
+        blockers = repo.get("blockers")
+        if (repo.get("mode") != "repo_readiness" or not isinstance(blockers, list)
+                or len(blockers) != repo.get("blockerCount")
+                or any(not isinstance(b, dict) or b.get("code") != "RELEASE_BUNDLE_NOT_PINNED"
+                       for b in blockers)):
+            release_blocker_reasons.append("Multi-platform release bundle gate not ready (repository prerequisites)")
 
     product_release_gate = "BLOCKED" if release_blocker_reasons else "READY_FOR_FINAL_REVIEW"
 
@@ -1001,6 +1079,7 @@ def run_readiness_dashboard(
         open_packages=tuple(open_packages),
         legacy_gate_blockers=legacy_gate_blockers,
         release_blocker_reasons=tuple(release_blocker_reasons),
+        release_evidence=release_evidence,
     )
 
 
@@ -1050,9 +1129,16 @@ def main(argv: Iterable[str] | None = None) -> int:
         default=DEFAULT_TIMEOUT_SECONDS,
         help=f"Per-auditor timeout in seconds (default: {DEFAULT_TIMEOUT_SECONDS}).",
     )
+    parser.add_argument("--manifest", type=Path, help="LBAUDIT-01 release bundle manifest")
+    parser.add_argument("--manifest-pin", help="expected SHA-256 of --manifest")
+    parser.add_argument("--reruns", type=Path, help="LBAUDIT-02 post-retirement receipt index")
+    parser.add_argument("--reruns-pin", help="expected SHA-256 of --reruns")
     args = parser.parse_args(list(argv) if argv is not None else None)
 
-    report = run_readiness_dashboard(args.root, timeout=args.timeout)
+    report = run_readiness_dashboard(
+        args.root, timeout=args.timeout, manifest=args.manifest, manifest_pin=args.manifest_pin,
+        reruns=args.reruns, reruns_pin=args.reruns_pin,
+    )
     if args.json:
         payload = report.to_dict()
         _safe_print(

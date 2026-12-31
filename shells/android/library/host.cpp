@@ -69,18 +69,6 @@ void ReleasePixelBuffer() noexcept {
     g_host.capacity = 0;
 }
 
-Status DrainStop(app::Application& application) noexcept {
-    constexpr uint32_t kMaxStopPumps = 1024;
-    Status status = Status::Pending;
-    for (uint32_t i = 0; i < kMaxStopPumps; ++i) {
-        status = app::Stop(application);
-        if (status != Status::Pending) {
-            return status;
-        }
-    }
-    return status;
-}
-
 Status BuildConfig(ANativeWindow* window, uint32_t width, uint32_t height, uint64_t generation, void* entry,
                    app::Config& out) noexcept {
     out = {};
@@ -89,7 +77,9 @@ Status BuildConfig(ANativeWindow* window, uint32_t width, uint32_t height, uint6
     out.profile = NOVA_LIBRARY_DEVELOPMENT ? r::Profile::Development : r::Profile::Shipping;
     out.abi = app::kAbi;
     out.packages[0] = {g_host.dirP, app::kPackages[0].compatibility, app::kPackages[0].delivery};
-    out.packages[1] = {g_host.dirQ, app::kPackages[1].compatibility, app::kPackages[1].delivery};
+    if (app::kPackages[1].directory) {
+        out.packages[1] = {g_host.dirQ, app::kPackages[1].compatibility, app::kPackages[1].delivery};
+    }
 
 #if NOVA_LIBRARY_MANAGED
     if (!entry || reinterpret_cast<NovaLangEntryFn>(entry)(&NovaLangBind, &out.game) != NOVA_LANG_OK) {
@@ -319,6 +309,8 @@ Status Present(const app::Frame& frame) noexcept {
 
 extern "C" {
 
+int NovaAndroidStop() noexcept;
+
 const char* NovaAndroidBackendName() noexcept {
     return kBackendName;
 }
@@ -328,7 +320,8 @@ int NovaAndroidStart(void* entry, void* nativeWindow, const char* contentRoot, i
         return Result(Status::Invalid);
     }
     if (JoinDir(contentRoot, app::kPackages[0].directory, g_host.dirP, sizeof(g_host.dirP)) != Status::Ok ||
-        JoinDir(contentRoot, app::kPackages[1].directory, g_host.dirQ, sizeof(g_host.dirQ)) != Status::Ok) {
+        (app::kPackages[1].directory &&
+         JoinDir(contentRoot, app::kPackages[1].directory, g_host.dirQ, sizeof(g_host.dirQ)) != Status::Ok)) {
         return Result(Status::Invalid);
     }
     auto* window = static_cast<ANativeWindow*>(nativeWindow);
@@ -364,11 +357,14 @@ int NovaAndroidStart(void* entry, void* nativeWindow, const char* contentRoot, i
         kBackendName, NOVA_LIBRARY_BUILD_ID, g_host.application.runtime.id, g_host.application.runtime.generation,
         config.abi, Boolean(NOVA_LIBRARY_MANAGED != 0), Boolean(NOVA_LIBRARY_DEVELOPMENT != 0), Result(opened));
     if (opened != Status::Ok) {
-        (void)DrainStop(g_host.application);
-        ReleasePixelBuffer();
-        ANativeWindow_release(g_host.window);
-        g_host.window = nullptr;
-        ResetHostState();
+        // Attach may have failed with a live display. Keep the host in its
+        // stopping state if the Activity must continue cleanup on later turns.
+        constexpr uint32_t kMaxStopPumps = 1024;
+        for (uint32_t i = 0; i < kMaxStopPumps; ++i) {
+            if (NovaAndroidStop() != Result(Status::Pending)) {
+                break;
+            }
+        }
     }
     return Result(opened);
 }
@@ -473,7 +469,13 @@ int NovaAndroidInput(int kind, int code, int x, int y) noexcept {
         return Result(queried);
     }
     uint64_t serial = 0;
-    const Status queued = QueueInput(runtime, {input.generation, type, static_cast<uint32_t>(code), false}, serial);
+    InputEdge edge{input.generation, type, static_cast<uint32_t>(code), false};
+    if (type == InputKind::Capture || type == InputKind::Uncapture) {
+        edge.x = x;
+        edge.y = y;
+        edge.hasPosition = true;
+    }
+    const Status queued = QueueInput(runtime, edge, serial);
     if (queued == Status::Ok) {
         g_host.read = true;
         __android_log_print(ANDROID_LOG_INFO, kLogTag,
@@ -548,6 +550,14 @@ int NovaAndroidStop() noexcept {
         }
     }
     const Status cleanup = app::Stop(g_host.application);
+    // A failed release can leave the application alive. Report the first
+    // error once ownership is actually returned, and keep retries possible.
+    if (g_host.application.state || g_host.application.display || g_host.application.runtime != RuntimeToken{}) {
+        if (cleanup != Status::Ok && cleanup != Status::Pending && g_host.stopError == Status::Ok) {
+            g_host.stopError = cleanup;
+        }
+        return Result(Status::Pending);
+    }
     const Status stopped = cleanup == Status::Ok ? g_host.stopError : cleanup;
     if (stopped != Status::Pending) {
         ReleasePixelBuffer();

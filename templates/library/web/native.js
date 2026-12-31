@@ -5,6 +5,7 @@ export async function load(canvas) {
     return {
         language: "native",
         profile: "@NOVA_PROFILE@",
+        demandBySlot: "@NOVA_WEB_DEMAND_BY_SLOT@",
         FS: app.FS,
         Start: (width, height) => app._NovaWebStart(0, width, height),
         State: app._NovaWebState,

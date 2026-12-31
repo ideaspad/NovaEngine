@@ -17,6 +17,7 @@ struct Config {
     resources::Target target = resources::Target::None;
     resources::Profile profile = resources::Profile::None;
     uint32_t abi = 0;
+    // Slot zero is required. Omit slot one by leaving every field null.
     Package packages[2]{};
 };
 
@@ -39,6 +40,8 @@ struct Frame {
     graphics::Receipt receipt{};
     graphics::Stats gpu{};
     resources::Stats cpu{};
+    // Selecting an absent alternate reports Rejected / Unsupported here.
+    // The current version remains usable and no ticket is issued.
     resources::Revision change{};
     FrameToken first{};
     uint32_t outfit = 0;
@@ -57,6 +60,10 @@ struct Frame {
 // Readback is optional. Only a matching receipt with a successful readback
 // identifies the caller's current pixels. Presentation is a separate result.
 [[nodiscard]] Status Tick(Application&, uint64_t monotonicNs, graphics::Pixels, Frame&) noexcept;
+// After a missing file arrives, request a retry of this application's current
+// rejected ticket. The next Tick checks game intent before queuing a new ticket.
+// Web waits for this notification. Native hosts also retry with bounded backoff.
+[[nodiscard]] Status RetryContent(Application&, uint64_t serial) noexcept;
 [[nodiscard]] Status Resize(Application&, const graphics::Surface&) noexcept;
 [[nodiscard]] Status Recover(Application&, const graphics::Surface&) noexcept;
 // Pending retains ownership and asks the host to retry on its next pump.

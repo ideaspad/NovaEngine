@@ -6,6 +6,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+// Both bootstrap adapters expose the same per-module MEMFS object.
+// clang-format off
+EM_JS(int, NovaWebLoadContent, (unsigned slot, int demand), {
+    return Module['FS']['novaLoadContent'](slot, demand);
+});
+// clang-format on
+
 #if NOVA_LIBRARY_DEVELOPMENT
 // The query borrows no Wasm storage. A retained function is invalidated on
 // shutdown and a caller receives a new frozen value only when it asks.
@@ -375,6 +382,18 @@ Status Step(uint64_t ns) noexcept {
     }
     browser.read = frame.outfit != frame.desired && frame.change.phase != r::Phase::Rejected &&
                    frame.change.phase != r::Phase::Cancelled;
+    const r::Revision& change = frame.change;
+    if (frame.desired != frame.outfit && change.phase == r::Phase::Rejected && change.ticket.serial &&
+        change.result.fault == r::Fault::Missing && change.result.file != r::File::None &&
+        NovaWebLoadContent(frame.desired, change.result.file == r::File::OnDemand)) {
+        // The download can outlive an intent. Retry only the ticket still
+        // observed by this frame. Resources revalidates all downloaded bytes.
+        const Status retried = app::RetryContent(application, change.ticket.serial);
+        if (retried != Status::Ok) {
+            return retried;
+        }
+        browser.read = true;
+    }
     return read ? Present(frame) : Status::Ok;
 }
 } // namespace
@@ -429,7 +448,9 @@ extern "C" int NovaWebInput(int kind, int code, int x, int y) noexcept {
     if (!browser.active || browser.stopping) {
         return Result(Status::Unavailable);
     }
-    if (kind < 0 || kind > 3 || code != kind / 2) {
+    // Press and Release share the keyboard mapping. Pointer capture has
+    // its own mask and continues to use the primary pointer slot.
+    if (kind < 0 || kind > 3 || (kind < 2 ? (code < 0 || code > 11) : code != 1)) {
         return Result(Status::Invalid);
     }
     const InputKind type = static_cast<InputKind>(kind);
@@ -445,12 +466,16 @@ extern "C" int NovaWebInput(int kind, int code, int x, int y) noexcept {
         return Result(queried);
     }
     uint64_t serial = 0;
-    const Status queued = QueueInput(runtime, {input.generation, type, static_cast<uint32_t>(code), false}, serial);
+    const bool pointer = type == InputKind::Capture || type == InputKind::Uncapture;
+    const InputEdge edge{input.generation, type, static_cast<uint32_t>(code), false, pointer ? x : 0, pointer ? y : 0,
+                         pointer};
+    const Status queued = QueueInput(runtime, edge, serial);
     if (queued == Status::Ok) {
         browser.read = true;
         printf("NOVA_WEB {\"event\":\"input\",\"nowMs\":%.6f,\"frame\":%" PRIu64 ",\"serial\":%" PRIu64
-               ",\"kind\":%d,\"code\":%d,\"x\":%d,\"y\":%d,\"generation\":%" PRIu64 "}\n",
-               emscripten_get_now(), browser.frame, serial, kind, code, x, y, input.generation);
+               ",\"kind\":%d,\"code\":%d,\"x\":%d,\"y\":%d,\"hasPosition\":%s,\"generation\":%" PRIu64 "}\n",
+               emscripten_get_now(), browser.frame, serial, kind, code, edge.x, edge.y, Boolean(edge.hasPosition),
+               input.generation);
     }
     return Result(queued);
 }

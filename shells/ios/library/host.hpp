@@ -53,7 +53,7 @@ const char* NovaIosBackendName(void) NOVA_IOS_NOEXCEPT;
 // retained internally until NovaIosStop completes).
 //   entry:       nullptr when NOVA_LIBRARY_MANAGED == 0; NovaLangEntryFn when NOVA_LIBRARY_MANAGED != 0.
 //   metalLayer:  non-null CAMetalLayer* pointer (bridged from UIView.layer).
-//   contentRoot: UTF-8 directory containing p/ and q/ cooked packages.
+//   contentRoot: UTF-8 directory containing p/ and the optional q/ revision.
 //   width/height: positive drawable pixel extent.
 // Returns int(nova::Status).
 int NovaIosStart(void* entry, void* metalLayer, const char* contentRoot, int width, int height) NOVA_IOS_NOEXCEPT;

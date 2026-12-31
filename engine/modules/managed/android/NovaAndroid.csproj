@@ -11,16 +11,36 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <Nullable>enable</Nullable>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <DefineConstants Condition="Exists('$(NovaContentDir)/q')">$(DefineConstants);NOVA_ANDROID_Q</DefineConstants>
+    <DefineConstants Condition="Exists('$(NovaContentDir)/p/onDemand.pack')">$(DefineConstants);NOVA_ANDROID_DEMAND_P</DefineConstants>
+    <DefineConstants Condition="Exists('$(NovaContentDir)/q/onDemand.pack')">$(DefineConstants);NOVA_ANDROID_DEMAND_Q</DefineConstants>
+    <DefineConstants Condition="Exists('project/Game.Landscape.cs')">$(DefineConstants);NOVA_GAME_LANDSCAPE</DefineConstants>
+    <DefineConstants Condition="Exists('project/Game.Portrait.cs')">$(DefineConstants);NOVA_GAME_PORTRAIT</DefineConstants>
     <Deterministic>true</Deterministic>
     <ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>
     <NovaDevelopment Condition="'$(NovaDevelopment)' == '' and '$(NovaShipping)' == 'true'">false</NovaDevelopment>
     <NovaDevelopment Condition="'$(NovaDevelopment)' == ''">true</NovaDevelopment>
+    <DefineConstants Condition="'$(NovaDevelopment)' == 'true' and '$(NovaShipping)' != 'true' and Exists('project/Game.TouchTrace.cs')">$(DefineConstants);NOVA_GAME_TOUCH_TRACE</DefineConstants>
     <AndroidIncludeDebugSymbols Condition="'$(NovaDevelopment)' != 'true'">false</AndroidIncludeDebugSymbols>
     <AndroidManifest Condition="'$(AndroidManifest)' == '' and Exists('AndroidManifest.xml')">AndroidManifest.xml</AndroidManifest>
   </PropertyGroup>
+  <!-- Game sources copied into a project override the matching SDK modules. -->
+  <ItemGroup>
+    <ProjectGame Include="project/**/Nova.Game.cs" />
+    <ProjectUI Include="project/**/Nova.UI.cs" />
+    <ProjectVfx Include="project/**/Nova.Vfx.cs" />
+    <ProjectSpatial Include="project/**/Nova.Spatial.cs" />
+    <Compile Include="sdk/Nova.UI.cs"
+             Condition="'@(ProjectGame)' != '' and '@(ProjectUI)' == '' and Exists('sdk/Nova.UI.cs')" />
+    <Compile Include="sdk/Nova.Vfx.cs"
+             Condition="'@(ProjectGame)' != '' and '@(ProjectVfx)' == '' and Exists('sdk/Nova.Vfx.cs')" />
+    <Compile Include="sdk/Nova.Spatial.cs"
+             Condition="'@(ProjectGame)' != '' and '@(ProjectSpatial)' == '' and Exists('sdk/Nova.Spatial.cs')" />
+  </ItemGroup>
   <ItemGroup>
     <Compile Include="MainActivity.cs" />
     <Compile Include="Game.cs" />
+    <Compile Include="project/**/*.cs" />
     <Compile Include="sdk/Nova.Language.cs" />
     <Compile Include="sdk/Nova.Language.g.cs" />
     <AndroidNativeLibrary Include="$(NovaHostLibrary)" Abi="arm64-v8a" />

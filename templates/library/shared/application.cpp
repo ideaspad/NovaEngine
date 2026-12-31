@@ -34,16 +34,21 @@ Status Initialize(State& state, const Config& config) noexcept {
     if (!config.abi || config.target == r::Target::None || config.profile == r::Profile::None) {
         return Status::Invalid;
     }
-    for (uint32_t i = 0; i < 2; ++i) {
-        const Status prepared = Prepare(state.deliveries[i], config, config.packages[i]);
+    const Status primary = Prepare(state.deliveries[0], config, config.packages[0]);
+    if (primary != Status::Ok) {
+        return primary;
+    }
+    const Package& package = config.packages[1];
+    if (package.directory || package.compatibility || package.delivery) {
+        const Status prepared = Prepare(state.deliveries[1], config, package);
         if (prepared != Status::Ok) {
             return prepared;
         }
-    }
-    const r::MountInput& initial = state.deliveries[0].mount;
-    const r::MountInput& alternate = state.deliveries[1].mount;
-    if (initial.compatibility != alternate.compatibility || initial.delivery == alternate.delivery) {
-        return Status::Incompatible;
+        const r::MountInput& initial = state.deliveries[0].mount;
+        const r::MountInput& alternate = state.deliveries[1].mount;
+        if (initial.compatibility != alternate.compatibility || initial.delivery == alternate.delivery) {
+            return Status::Incompatible;
+        }
     }
     state.texture = project::Texture();
     state.assets.supports = project::Supports;
@@ -65,7 +70,36 @@ Status StartContent(State& state) noexcept {
     if (result == Status::Ok) {
         result = r::Track(assets, {state.texture}, state.batch).status;
     }
-    return result == Status::Ok ? g::Open(assets, state.graphics) : result;
+    if (result != Status::Ok) {
+        return result;
+    }
+    state.textureCount = 1;
+    return g::Open(assets, state.graphics);
+}
+
+Status TrackProjectTextures(State& state) noexcept {
+    const project::Game& game = state.game;
+    if (!game.textureCount) {
+        return Status::Ok; // Legacy project::Texture() only.
+    }
+    if (game.textureCount > project::kMaxTextures) {
+        return Status::Capacity;
+    }
+    if (game.textures[0] != state.texture) {
+        return Status::Incompatible;
+    }
+    // Track each key before the first pump. No frame can observe a partial
+    // table. Stop owns every successfully tracked slot even if a later one fails.
+    for (uint32_t slot = 1; slot < game.textureCount; ++slot) {
+        const r::Key& key = game.textures[slot];
+        const Status status = r::Track(*state.assets.store, {key}, state.extraBatches[slot - 1]).status;
+        if (status != Status::Ok) {
+            return status;
+        }
+        state.extraTextures[slot - 1] = key;
+        ++state.textureCount;
+    }
+    return Status::Ok;
 }
 
 void Record(State& state, Status result) noexcept {
@@ -149,6 +183,9 @@ Status Open(Application& app, const Config& config) noexcept {
         app.surface = state->graphics.surface;
         result = project::Attach(state->game, app.runtime, config.game);
     }
+    if (result == Status::Ok) {
+        result = TrackProjectTextures(*state);
+    }
     state->ready = result == Status::Ok;
     return result;
 }
@@ -183,8 +220,14 @@ Status Stop(Application& app) noexcept {
         }
     }
     if (!state.stopping) {
-        if (info.state == RuntimeState::Ready && state.batch.serial) {
-            Record(state, resources::Untrack(*state.assets.store, state.batch).status);
+        // A Runtime already stopping owns the batch readers via StopChanges.
+        if (info.state == RuntimeState::Ready) {
+            for (uint32_t n = state.textureCount; n; --n) {
+                r::Batch& batch = n == 1 ? state.batch : state.extraBatches[n - 2];
+                if (batch.serial) {
+                    Record(state, r::Untrack(*state.assets.store, batch).status);
+                }
+            }
         }
         const Status requested = RequestStop(app.runtime);
         if (requested != Status::Ok) {

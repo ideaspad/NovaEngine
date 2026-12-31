@@ -163,15 +163,19 @@ def _receipt(raw):
     except CookError as exc:
         raise _failure(_RECEIPT, exc.diagnostic["code"]) from exc
     _require(raw == canonical(app), "canonical")
-    for field in sorted(_FIELDS ^ app.keys()):
+    resources = app.get("schema") == "nova.library.host.v2"
+    fields = _FIELDS | {"resourcesSha256"} if resources else _FIELDS
+    for field in sorted(fields ^ app.keys()):
         raise CookError("host_receipt", path=_RECEIPT, field=field)
-    _require(app["schema"] == "nova.library.host.v1", "schema")
+    _require(resources or app["schema"] == "nova.library.host.v1", "schema")
     _require(app["linked"] is True, "linked")
     _require(isinstance(app["target"], str) and app["target"] in _HOSTS, "target")
     _require(app["profile"] in ("development", "shipping"), "profile")
     _require(type(app["abi"]) is int and 0 < app["abi"] < 2**32, "abi")
     _require(app["host"] == "custom", "host")
-    _require(app["modules"] == ["RuntimeCore"], "modules")
+    if resources:
+        _require(_sha(app["resourcesSha256"]), "resourcesSha256")
+    _require(app["modules"] == (["RuntimeCore", "Resources"] if resources else ["RuntimeCore"]), "modules")
     _require(app["contentRevision"] is None, "contentRevision")
     for field in _IDS:
         _require(_sha(app[field]), field)

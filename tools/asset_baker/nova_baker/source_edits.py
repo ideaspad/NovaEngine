@@ -1,6 +1,7 @@
 """Explicit V05 authoring operations. The cold reader never calls these."""
 from collections.abc import Mapping
 from dataclasses import dataclass
+import json
 import os
 from pathlib import Path
 import shutil
@@ -10,11 +11,11 @@ from types import MappingProxyType
 from .registry import (CookError, MAX_ASSETS, MAX_METADATA_BYTES, _read_bounded,
                        _validate_rel_path, canonical, digest, document)
 from .source_index import (History, Reference, SourceIndex, _check_path, _guid,
-                           _key, _local, scan_project)
+                           _key, _local, _reference_fields, scan_project)
 
 
 def referrers(index: SourceIndex, guid: str, local_id=None) -> tuple[Reference, ...]:
-    """Return the resolved V05 image fields, including users of old Keys."""
+    """Find all resolved fields including old Keys, optionally filtered by slice."""
     _guid(guid, "guid")
     if local_id is not None:
         _local(local_id, "localId")
@@ -204,6 +205,22 @@ def plan_copy(root, copies, *, history_file=None) -> CopyPlan:
     return _prepare(root, scan_project(root), copies, history_file)
 
 
+class _NumberToken(str):
+    """A numeric lexeme from a source declaration already validated by scan_project."""
+
+
+def _encode_source(value):
+    # Preserve exact decimals until the typed importer rounds them to float32.
+    # Going through a Python float here can change both range checks and rounding.
+    if isinstance(value, _NumberToken):
+        return value.encode("ascii")
+    if isinstance(value, dict):
+        return b"{" + b",".join(canonical(k) + b":" + _encode_source(value[k]) for k in sorted(value)) + b"}"
+    if isinstance(value, list):
+        return b"[" + b",".join(_encode_source(v) for v in value) + b"]"
+    return canonical(value)
+
+
 def _prepare(root, index, copies, history_file):
     cfg = index.project
     if not isinstance(copies, dict) or not copies:
@@ -255,25 +272,24 @@ def _prepare(root, index, copies, history_file):
     for old, spec in copies.items():
         asset = index.assets[old]
         name = spec["path"]
-        meta = asset.metadata
+        meta = json.loads(asset.declaration, parse_float=_NumberToken)
         meta["guid"] = replacements[old]
         if "key" in spec:
             meta["key"] = spec["key"]
         if asset.kind == "Prefab":
             owner = asset.key.split(":")[0] if asset.key else cfg["namespace"]
-            for i, node in enumerate(meta.get("nodes", [])):
-                edge = edges.get((old, f"nodes[{i}].image"))
-                if edge is None:
-                    continue
+            for field, value in _reference_fields(meta.get("nodes", [])):
+                edge = edges[old, field]
                 if edge.target in replacements:
-                    node["image"] = {"guid": replacements[edge.target], "localId": edge.local_id}
-                elif "key" in node["image"]:
-                    node["image"]["key"] = _key(node["image"]["key"], owner, asset.path)
+                    value.pop("key", None)
+                    value["guid"] = replacements[edge.target]
+                elif "key" in value:
+                    value["key"] = _key(value["key"], owner, asset.path)
         if name.endswith(".json"):
-            writes[name] = canonical(meta)
+            writes[name] = _encode_source(meta)
         else:
             writes[name] = asset.data
-            writes[name + ".meta"] = canonical(meta)
+            writes[name + ".meta"] = _encode_source(meta)
     writes[history_file] = canonical(output)
     return CopyPlan(root, index.inputs, MappingProxyType(writes), history_file, canonical(copies))
 

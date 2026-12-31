@@ -6,6 +6,8 @@ import sys
 from pathlib import Path
 import subprocess
 
+from contextlib import nullcontext
+
 ROOT = Path(__file__).resolve().parents[1]
 PROJECT = """cmake_minimum_required(VERSION 3.22)
 project(NovaIncremental LANGUAGES C CXX)
@@ -67,7 +69,15 @@ def main():
     if out.is_relative_to(ROOT):
         parser.error("use an isolated output outside the repository")
     out.mkdir(parents=True, exist_ok=False)
-    src, build = out / "source with spaces", out / "build with spaces"
+    # A localized prefix can be correct while the header paths are still
+    # written in the wrong encoding. Keep the build ASCII to catch SDK-like
+    # external includes even when the build directory gives no such hint.
+    try:
+        unicode_paths = "中文".encode("mbcs").decode("mbcs") == "中文"
+    except (UnicodeEncodeError, LookupError):
+        unicode_paths = False
+    src = out / ("中文 source with spaces" if unicode_paths else "source with spaces")
+    build = out / "build with spaces"
     src.mkdir()
     module = ROOT / "cmake/NovaFoundation.cmake"
     (src / "CMakeLists.txt").write_text(PROJECT, encoding="ascii")
@@ -91,8 +101,20 @@ def main():
     (part / "part.cpp").write_text("int value() { return 1; }\n", encoding="ascii")
 
     def run(label, *cmd, page=None, reject=False):
+        cwd = nullcontext(out)
+        if cmd[0] == "cmake" and not str(out).isascii():
+            # The unmodified mixed-language baseline reaches project() before
+            # Nova can patch the pre-4.3 Windows Ninja find_program failure.
+            sys.path.insert(0, str(ROOT / "tools/project_builder"))
+            try:
+                from nova_builder.cmake_work import cmake_work
+            finally:
+                sys.path.pop(0)
+            cwd = cmake_work(out)
         cmd, options = other_console(page, cmd) if page else (cmd, {})
-        result = subprocess.run(cmd, cwd=out, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=240, **options)
+        with cwd as directory:
+            result = subprocess.run(cmd, cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    timeout=240, **options)
         (out / (label + ".log")).write_bytes(result.stdout)
         if reject:
             check(result.returncode != 0 and b"MSVC /showIncludes bytes differ" in result.stdout,
@@ -120,6 +142,8 @@ def main():
                      if line.startswith(b"msvc_deps_prefix = ")), b"")
 
     runs = {}
+    ninja_page = subprocess.run(["ninja", "-t", "wincodepage"], cwd=out, capture_output=True)
+    utf8_ninja = b"UTF-8" in ninja_page.stdout
 
     def execute(label, page=None):
         run(label + "_build", "cmake", "--build", build, "--target", "consumer", "--parallel", "2", page=page)
@@ -128,6 +152,10 @@ def main():
         targets = [*build.rglob("*.obj"), build / "live.lib", build / "consumer.exe"]
         times = {path.name: path.stat().st_mtime_ns for path in targets}
         runs[label] = {"result": output, "mtime_ns": times, "leaf_entries": deps.count(b"leaf.h")}
+        if unicode_paths and utf8_ninja and not label.startswith("baseline"):
+            lines = [line for line in deps.splitlines() if line.endswith(b"leaf.h")]
+            check(len(lines) == 2 and all(src.name.encode() in line for line in lines),
+                  f"{label} has missing or wrongly encoded header paths")
         print(label, output, "leaf entries", runs[label]["leaf_entries"], flush=True)
         return output, times
 
@@ -156,7 +184,7 @@ def main():
     check(execute("final_idle")[1] == third, "no-op build did work")
     # An English /showIncludes prefix may be identical across code pages.
     # Check the actual compiler output before expecting the guard to reject.
-    if args.cross_codepage and not fixed.isascii():
+    if args.cross_codepage and (not fixed.isascii() or fixed == b"NovaMSVC: "):
         kernel = ctypes.windll.kernel32
         alt = 65001 if kernel.GetConsoleOutputCP() != 65001 else kernel.GetOEMCP()
         probe = run("other_console", "cl", "/nologo", "/showIncludes", "/Zs", "/TP",
@@ -167,9 +195,14 @@ def main():
             check(all(path.stat().st_mtime_ns == third[path.name] for path in build.rglob("*.obj")),
                   "mismatched console changed objects")
             alternate = configure("other_config", page=alt)
-            check(alternate and alternate in probe, "configured prefix differs from compiler bytes")
+            if utf8_ninja and alt != 65001:
+                check(alternate == b"NovaMSVC: ", "missing UTF-8 path conversion")
+            else:
+                check(alternate and alternate in probe, "configured prefix differs from compiler bytes")
             check(execute("other_build", page=alt)[0] == "4 4 20" and runs["other_build"]["leaf_entries"] == 2,
                   "other code page did not rebuild C and C++")
+            check(execute("other_idle", page=alt)[1] == runs["other_build"]["mtime_ns"],
+                  "unchanged headers caused repeated rebuilds on the alternate code page")
             check(configure("original_config") == fixed, "original code page did not round trip")
             (src / "leaf.h").write_text("#define V 5\n", encoding="ascii")
             check(execute("original_build")[0] == "5 5 20" and runs["original_build"]["leaf_entries"] == 2,
@@ -204,6 +237,7 @@ def main():
     run("non_msvc_guard", "cmake", "-P", guard)
     (out / "summary.json").write_text(json.dumps({
         "prefix_before_hex": old.hex(), "prefix_after_hex": fixed.hex(),
+        "unicode_paths": unicode_paths, "utf8_ninja": utf8_ninja,
         "baseline_stale": observed == "1 1 10", "runs": runs,
     }, indent=2), encoding="utf-8")
     print("MSVC_INCREMENTAL_PASS baseline_stale=", observed == "1 1 10")

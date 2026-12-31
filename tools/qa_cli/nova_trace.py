@@ -12,6 +12,9 @@ Sequences default to the next number for that session. Pass seq explicitly to
 test a duplicate. No command is retried automatically. The executable receives
 only --trace, a fresh run ID and two checked local development deliveries.
 Successful image and region requests also produce PNGs and per-record sources.
+For larger images use {"op":"image","session":"c","frame":"before","parts":true}.
+This consumes one sequence per 4096 pixels and archives each wire reply in host.jsonl.
+The Host must retain the entire submission within its configured history budget.
 An exchanged refusal remains a JSON reply. CLI or transport failures exit 2.
 """
 
@@ -59,7 +62,7 @@ PARAMETERS = {
     "inject": ("focus", "kind", "code"), "focus": ("value",), "suspend": ("value",),
     "step": ("mode", "capture", "as"), "move": ("delivery", "sourceMap"),
     "project": ("text",),
-    "image": ("frame",), "region": ("frame", "x", "y", "width", "height", "first", "limit"),
+    "image": ("frame", "first", "count"), "region": ("frame", "x", "y", "width", "height", "first", "limit"),
 }
 
 
@@ -318,6 +321,11 @@ def _arguments(row, frame):
         if op == "region":
             fields.extend(str(_u32(row[k])) for k in ("x", "y", "width", "height"))
             fields.extend((str(_u32(row.get("first", 0))), str(_u32(row.get("limit", 16)))))
+        elif "first" in row or "count" in row:
+            first, count = _u32(row["first"]), _u32(row["count"], 1)
+            _require(count <= trace_images.PART_PIXELS and first + count <= frame["width"] * frame["height"],
+                     "invalid image range")
+            fields.extend((str(first), str(count)))
         return fields
     return []
 
@@ -345,7 +353,7 @@ class Client:
     """State belongs to a single game run. The transport accepts one line without LF."""
 
     def __init__(self, exchange, *, run, target):
-        _require(callable(exchange) and target in ("windows", "web"), "invalid transport or platform")
+        _require(callable(exchange) and target in trace_images.PLATFORMS, "invalid transport or platform")
         self._exchange = exchange
         self.run, self.target = _run(run), target
         self._runtime = self._current = None
@@ -390,6 +398,30 @@ class Client:
         self._receipt(reply, "image")
         identity = {k: reply[k] for k in ("run", "id", "generation", "session", "seq")}
         return trace_images.save_readback(reply, {**self._lookup(frame), **identity}, Path(output))
+
+    def export_image(self, session, frame, output, *, catalogs=None):
+        """Read a frozen frame in consecutive parts. Fail without retry on any refused or missing part."""
+        _require(self._lock.acquire(blocking=False), "concurrent trace command")
+        try:
+            binding = self._sessions[_alias(session)]
+            frozen = self._lookup(frame)
+            expected = dict(frozen, run=self.run, id=self._runtime[0], generation=self._runtime[1],
+                            session=binding["session"], seq=_number(binding["seq"] + 1))
+
+            def replies():
+                for first, count in trace_images.image_parts(frozen):
+                    reply = self._dispatch(dict(op="image", session=session, frame=frozen, first=first, count=count))
+                    _require(reply["result"] == "ok", f"image part {first} refused: {reply['reason']}")
+                    if catalogs is not None:
+                        _check_delivery(reply["current"], catalogs)
+                    yield reply
+
+            metadata = trace_images.save_parts(replies(), expected, Path(output))
+            return dict(metadata, session=binding["session"], firstSeq=expected["seq"], lastSeq=str(binding["seq"]))
+        except (KeyError, TypeError, IndexError, RecursionError) as exc:
+            raise ValueError(f"malformed image request or reply: {exc}") from exc
+        finally:
+            self._lock.release()
 
     def command(self, row):
         """Send one command and return the Host reply, including refusals, without retry.
@@ -486,7 +518,7 @@ class Client:
             _require(not reply["records"] and not reply["truncated"] and reply["next"] == 0,
                      "unexpected record page")
         if op != "image" or not ok:
-            _require(reply["rgba"] is None, "unexpected pixels")
+            _require(reply["rgba"] is None and "first" not in reply and "count" not in reply, "unexpected pixels")
         if frame is not None:
             if frames or ok:
                 _require(len(frames) == 1 and all(frames[0][k] == frame[k] for k in FROZEN),
@@ -495,7 +527,7 @@ class Client:
                 if op == "image":
                     expected_image = dict(frame, run=run, id=runtime[0], generation=runtime[1],
                                           session=binding["session"], seq=seq)
-                    trace_images.readback_rgba(reply, expected_image)
+                    trace_images.readback_rgba(reply, expected_image, first=row.get("first"), count=row.get("count"))
                 else:
                     _page(row, frame, reply)
                 self._receipts[op, binding["session"], seq] = hashlib.sha256(_dump(reply).encode()).digest()
@@ -579,18 +611,24 @@ def _batch(args, out, report):
                 connected = False
                 for index, row in enumerate(rows, 1):
                     report["line"] = index
-                    reply = client.command(row)
-                    if row["op"] == "hello" and reply["result"] == "ok" and not connected:
-                        _check_delivery(reply["current"], catalogs[:1])
-                        connected = True
-                    elif reply["current"]:
-                        _check_delivery(reply["current"], catalogs)
-                    result = dict(reply)
-                    if reply["result"] == "ok" and row["op"] == "image":
+                    if row.get("op") == "image" and row.get("parts") is True:
+                        _require(row.keys() == {"op", "session", "frame", "parts"}, "unexpected multipart fields")
                         name = f"images/{index}.png"
-                        result["image"] = dict(path=name, **client.save_image(reply, row["frame"], out / name))
-                    if reply["result"] == "ok" and row["op"] == "region":
-                        result["sources"] = client.sources(reply)
+                        image = client.export_image(row["session"], row["frame"], out / name, catalogs=catalogs)
+                        result = dict(op="image", frame=row["frame"], image=dict(path=name, **image))
+                    else:
+                        reply = client.command(row)
+                        if row["op"] == "hello" and reply["result"] == "ok" and not connected:
+                            _check_delivery(reply["current"], catalogs[:1])
+                            connected = True
+                        elif reply["current"]:
+                            _check_delivery(reply["current"], catalogs)
+                        result = dict(reply)
+                        if reply["result"] == "ok" and row["op"] == "image" and "first" not in row:
+                            name = f"images/{index}.png"
+                            result["image"] = dict(path=name, **client.save_image(reply, row["frame"], out / name))
+                        if reply["result"] == "ok" and row["op"] == "region":
+                            result["sources"] = client.sources(reply)
                     line = _dump(result)
                     results.write((line + "\n").encode("utf-8"))
                     results.flush()

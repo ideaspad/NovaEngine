@@ -1,4 +1,5 @@
 cmake_minimum_required(VERSION 3.23)
+include(NovaWindowsCompiler.cmake)
 project(NovaRuntime VERSION 1.0.0 LANGUAGES CXX)
 # Strip CMake's default before adding the core's no-exceptions option.
 # Keep these flags local to this standalone directory.

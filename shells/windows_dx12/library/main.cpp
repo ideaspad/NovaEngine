@@ -303,6 +303,27 @@ bool Valid(const app::Application& owner, const app::Frame& frame, bool captured
            (!captured || receipt.readback == Status::Ok);
 }
 
+bool CleanStop(RuntimeToken runtime, const FrameReport& report) noexcept {
+    // Callback errors also put the runtime into Stopping, even when a
+    // callback itself returned Cancelled. Only a requested stop is success.
+    RuntimeInfo info{};
+    RuntimeFailures failures{};
+    return report.closed && report.token.runtime == runtime && report.firstError == Status::Cancelled &&
+           QueryRuntime(runtime, info) == Status::Ok && info.stopRequested && info.state == RuntimeState::Stopping &&
+           QueryFailures(runtime, kFailureVersion, sizeof(failures), &failures) == Status::Ok &&
+           failures.first.point == FailurePoint::None;
+}
+
+bool AwaitingPublication(const app::Frame& frame) noexcept {
+    // A rejected intent may remain desired throughout the retry delay.
+    // Only follow an actual candidate to its first published frame.
+    using resources::Phase;
+    const Phase phase = frame.change.phase;
+    return frame.desired != frame.outfit && frame.change.ticket.serial &&
+           (phase == Phase::Directory || phase == Phase::Startup || phase == Phase::OnDemand ||
+            phase == Phase::Uploading || phase == Phase::Ready);
+}
+
 Status Run(app::Application& owner, win32::Window& window, const win32::Clock& clock, Measurements& timings) noexcept {
     g::Stats initial{};
     if (!owner.display || g::Inspect(*owner.display, initial) != Status::Ok || !initial.adapterVendor ||
@@ -373,7 +394,7 @@ Status Run(app::Application& owner, win32::Window& window, const win32::Clock& c
         }
         restores = window.Restores();
         retry = false;
-        sample = sample || changed || event != published;
+        sample = sample || changed || event != published || window.Submitted() != window.Received();
         if (window.Changed()) {
             continue;
         }
@@ -391,6 +412,9 @@ Status Run(app::Application& owner, win32::Window& window, const win32::Clock& c
         after.Sample();
         if (!window.Read(owner.runtime)) {
             return Status::Failed;
+        }
+        if (result == Status::Cancelled && CleanStop(owner.runtime, frame.report)) {
+            return Status::Ok;
         }
         if (result == Status::Pending) {
             if (!window.Wait(1)) {
@@ -435,7 +459,7 @@ Status Run(app::Application& owner, win32::Window& window, const win32::Clock& c
             Present(frame, pixels, event, done);
             fflush(stdout);
         }
-        sample = frame.desired != frame.outfit;
+        sample = AwaitingPublication(frame);
         published = event;
         failedAt = 0;
         nextNs = now + 16666667;

@@ -401,18 +401,21 @@ class FoundationLinkTests(unittest.TestCase):
         self.assertEqual(links.parse_depfile(dep), [])
 
     def test_check_standalone_headers_gcc_and_msvc_paths(self):
-        fake_root = self.directory / "hdr_repo"
+        fake_root = self.directory / "头文件 仓库"
         foundation = fake_root / "engine/foundation"
         foundation.mkdir(parents=True)
         hdr = foundation / "sample.hpp"
         hdr.write_text("#pragma once\n", encoding="ascii")
-        work = self.directory / "hdr_work"
+        work = self.directory / "编译 目录"
 
         # Clang/GCC path: clean, forbidden transitive dep, and missing depfile.
+        def dep_path(path):
+            return str(path).replace(" ", r"\ ")
+
         def fake_clang(_compiler, args):
             mf = Path(args[args.index("-MF") + 1])
             probe = Path(args[-1])
-            mf.write_text(f"probe.o: {probe} {hdr}\n", encoding="utf-8")
+            mf.write_text(f"probe.o: {dep_path(probe)} {dep_path(hdr)}\n", encoding="utf-8")
             return subprocess.CompletedProcess(args, 0, "", "")
 
         errors, notes = [], []
@@ -422,7 +425,7 @@ class FoundationLinkTests(unittest.TestCase):
 
         def fake_clang_stl(_compiler, args):
             mf = Path(args[args.index("-MF") + 1])
-            mf.write_text(f"probe.o: {hdr} /sys/include/vector\n", encoding="utf-8")
+            mf.write_text(f"probe.o: {dep_path(hdr)} /sys/include/vector\n", encoding="utf-8")
             return subprocess.CompletedProcess(args, 0, "", "")
 
         errors, notes = [], []

@@ -11,8 +11,22 @@
     <DebugType>none</DebugType>
     <Deterministic>true</Deterministic>
   </PropertyGroup>
+  <!-- Game sources copied into a project override the matching SDK modules. -->
+  <ItemGroup>
+    <ProjectGame Include="../project/**/Nova.Game.cs" />
+    <ProjectUI Include="../project/**/Nova.UI.cs" />
+    <ProjectVfx Include="../project/**/Nova.Vfx.cs" />
+    <ProjectSpatial Include="../project/**/Nova.Spatial.cs" />
+    <Compile Include="$(NovaSdkDir)/Nova.UI.cs"
+             Condition="'@(ProjectGame)' != '' and '@(ProjectUI)' == '' and Exists('$(NovaSdkDir)/Nova.UI.cs')" />
+    <Compile Include="$(NovaSdkDir)/Nova.Vfx.cs"
+             Condition="'@(ProjectGame)' != '' and '@(ProjectVfx)' == '' and Exists('$(NovaSdkDir)/Nova.Vfx.cs')" />
+    <Compile Include="$(NovaSdkDir)/Nova.Spatial.cs"
+             Condition="'@(ProjectGame)' != '' and '@(ProjectSpatial)' == '' and Exists('$(NovaSdkDir)/Nova.Spatial.cs')" />
+  </ItemGroup>
   <ItemGroup>
     <Compile Include="../project/Game.cs" />
+    <Compile Include="../project/**/*.cs" Exclude="../project/Game.cs" />
     <Compile Include="$(NovaEntryCheck)" Link="Entry.g.cs" />
     <Compile Include="$(NovaSdkDir)/Nova.Language.g.cs" Link="Nova.Language.g.cs" />
     <Compile Include="$(NovaSdkDir)/Nova.Language.cs" Link="Nova.Language.cs" />

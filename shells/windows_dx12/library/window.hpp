@@ -55,7 +55,8 @@ public:
         return m_focused && !m_hidden && !m_minimized;
     }
     [[nodiscard]] bool Changed() const noexcept {
-        return m_count || m_closing || m_failed;
+        // Deferred edges need a frame to free space before the next Apply.
+        return m_count != m_deferred || m_closing || m_failed;
     }
     [[nodiscard]] uint32_t Width() const noexcept {
         return m_width;
@@ -89,12 +90,14 @@ private:
         UINT dpi = 0;
         uint64_t stampNs = 0;
         uint64_t sequence = 0;
+        uint32_t keyCode = 0;
     };
 
     static LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM key, LPARAM data) noexcept;
-    void Record(HWND window, UINT message, Type type, bool active = true, LPARAM position = 0) noexcept;
+    void Record(HWND window, UINT message, Type type, bool active = true, LPARAM position = 0,
+                uint32_t keyCode = 0) noexcept;
     void DropCapture(HWND window) noexcept;
-    [[nodiscard]] bool Route(RuntimeToken runtime, const Event& event) noexcept;
+    [[nodiscard]] Status Route(RuntimeToken runtime, const Event& event) noexcept;
     [[nodiscard]] bool Sync(RuntimeToken runtime, const Event& event) noexcept;
 
     const Clock& m_clock;
@@ -103,6 +106,7 @@ private:
     ATOM m_class = 0;
     bool m_closing = false;
     bool m_failed = false;
+    bool m_overflow = false;
     bool m_capturing = false;
     bool m_focused = false;
     bool m_minimized = false;
@@ -116,6 +120,7 @@ private:
     uint64_t m_submitted = 0;
     uint64_t m_received = 0;
     uint32_t m_count = 0;
+    uint32_t m_deferred = 0;
     Event m_events[128]{};
 };
 } // namespace nova::win32

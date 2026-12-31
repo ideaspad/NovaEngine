@@ -23,7 +23,7 @@ from nova_baker.library_provenance import source_map
 from nova_baker.library_types import check_resources
 from nova_baker.registry import (CookError, MAX_FILE_BYTES, MAX_MANIFEST_BYTES, _read_bounded,
                                  canonical, digest, document)
-from nova_baker.source_index import _check_path, scan_project
+from nova_baker.source_index import _check_path, _scan_for_import as scan_project
 
 
 _PROJECT = "nova.project.json"
@@ -72,17 +72,29 @@ def _application(project, target):
     for field in sorted(project.keys() - allowed):
         raise CookError("unknown_project_field", path=_PROJECT, field=field)
     app = project.get("application")
-    _require(isinstance(app, dict) and app.keys() == {"language", "entry"}, "application")
+    _require(isinstance(app, dict) and {"language", "entry"} <= app.keys()
+             <= {"language", "entry", "sources"}, "application")
     _require(app["language"] == "C++", "application.language", "unsupported_language",
              target=target, language=app["language"])
     _require(isinstance(app["entry"], str) and app["entry"].endswith((".cpp", ".cc", ".cxx")),
              "application.entry")
+    sources = app.get("sources", [])
+    _require(isinstance(sources, list), "application.sources")
+    seen = {app["entry"].casefold(): app["entry"]}
+    for i, path in enumerate(sources):
+        field = f"application.sources[{i}]"
+        _require(isinstance(path, str) and path.endswith(
+            (".cpp", ".cc", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inl", ".inc")), field)
+        folded = path.casefold()
+        if folded in seen:
+            raise CookError("duplicate_path", path=_PROJECT, field=field, paths=[seen[folded], path])
+        seen[folded] = path
     _require(project.get("host") in ("default", "custom"), "host")
     modules = project.get("modules")
     _require(isinstance(modules, list) and all(isinstance(m, str) for m in modules), "modules")
     _require("RuntimeCore" in modules, "modules", "missing_module", module="RuntimeCore")
     _require(len(set(modules)) == len(modules), "modules", "duplicate_module")
-    return app
+    return dict(app, sources=sorted(sources)) if sources else {"language": app["language"], "entry": app["entry"]}
 
 
 def _snapshot_tools(tools, snapshot):
@@ -144,6 +156,14 @@ def _check_providers(index, schema, selected):
                                        else {"providers": declared[guid]}))
 
 
+def _source_limit(value):
+    """Canonical decimal spelling of an already validated finite float32 bound."""
+    if not value:
+        return "0"
+    text = format(value, "f") if isinstance(value, Decimal) else str(value)
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
 def _generate(root, index, project, target, tools, metadata, extra):
     def load(name):
         raw = _read(root, name)
@@ -183,6 +203,18 @@ def _generate(root, index, project, target, tools, metadata, extra):
     files = metadata.generate(selected, history, references, target, False, _PROJECT, tools / _TOOLS[0])
     public = json.loads(files["description.json"])
     descriptions = {"resourceTypes": _resource_types(), "types": {t["guid"]: t for t in public["types"]}}
+    # The SDK describes rounded binary32 limits. Check source values against
+    # the original decimal bounds too, using only the selected provider.
+    for declaration in schema["types"]:
+        guid = declaration.get("guid")
+        desc = descriptions["types"].get(guid.lower()) if isinstance(guid, str) else None
+        if not desc or desc["provider"] != declaration["provider"]:
+            continue
+        fields = {field["id"]: field for field in declaration["fields"]}
+        for field in desc["fields"]:
+            if field["type"] == "float32":
+                bounds = fields[field["id"]]["range"]
+                field["sourceRange"] = [_source_limit(v) for v in bounds]
     return files, descriptions
 
 
@@ -196,10 +228,15 @@ def _plan(root, target, tools, index, roots, profile, abi):
     _require(profile in ("development", "shipping"), "profile", "unsupported_profile")
     _require(type(abi) is int and 0 < abi < 2**32, "abi", "invalid_abi")
     entry = app["entry"]
-    try:
-        extra = _fingerprint(root, [entry])
-    except CookError as error:
-        raise CookError(**dict(error.diagnostic, field="application.entry")) from error
+    sources = [entry, *app.get("sources", [])]
+    extra = {}
+    for path in sources:
+        try:
+            extra[path] = digest(_read(root, path, MAX_FILE_BYTES))
+        except CookError as error:
+            field = ("application.entry" if path == entry else
+                     f"application.sources[{project['application']['sources'].index(path)}]")
+            raise CookError(**dict(error.diagnostic, field=field)) from error
     try:
         with TemporaryDirectory(prefix="nova-schema-") as temp:
             snapshot = Path(temp)
@@ -240,9 +277,11 @@ def _plan(root, target, tools, index, roots, profile, abi):
             "generated": game_outputs}
     if game_sources:
         code["moduleSources"] = game_sources
+    if len(sources) > 1:
+        code["applicationSources"] = {name: extra[name] for name in sources[1:]}
     importer_inputs = {**generators, **{"project/" + k: v for k, v in tool_sources.items()},
                        **{k: v for k, v in generated.items() if k.startswith("tool/")}}
-    return {"index": index, "graph": graph, "toolPlan": tool, "gamePlan": game,
+    return {"index": index, "sources": sources, "graph": graph, "toolPlan": tool, "gamePlan": game,
             "descriptions": descriptions, "compatibility": compatibility, "normalized": normalized,
             "profile": profile, "abi": abi, "target": target,
             "buildId": digest(canonical(code)), "generators": generators,
@@ -277,7 +316,9 @@ def _input_stamps(root, plan, tools):
     sources = {root / name for name in plan["index"].inputs}
     sources.update(root / name for name in plan["extra"])
     sources.update(tools / name for name in plan["generators"])
-    sources.update(root / name for name in plan["index"].project.get("assetRoots", ()))
+    # A new child only changes its immediate parent. That parent may have
+    # been empty, so it cannot be inferred from the known file paths.
+    sources.update(root / name for name in plan["index"].directories)
     sources.update(path.parent for path in tuple(sources))
     return {path: _stamp(path) for path in sources}
 
@@ -571,7 +612,8 @@ def build_project(root, out, *, target, tools, cache=None, profile="development"
                     candidate = _output_stamps(destination, checked, profile)
                     _inspect(out, receipt, False)
                     stamps = _input_stamps(root, plan, tools)
-                    if (scan_project(root).inputs != index.inputs
+                    refreshed = scan_project(root)
+                    if (refreshed.inputs != index.inputs or refreshed.directories != index.directories
                             or _fingerprint(root, plan["extra"]) != plan["extra"]
                             or _fingerprint(tools, _TOOLS) != plan["generators"]
                             or stamps != _input_stamps(root, plan, tools)):

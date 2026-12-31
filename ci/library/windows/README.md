@@ -18,6 +18,8 @@ if ($language -eq 'managed') {
 
 ## 在交互式桌面验证
 
+在更换机器或目录后复查原始记录时，使用[迁移回读步骤](../../../tests/library/platform/windows/README.md)，同时提供采集时包路径、回执摘要和报告摘要。原始记录保持只读。重新采集使用新目录。
+
 按[运行规程](../../../tests/library/platform/windows/README.md)对四组逐一执行真实窗口和离线重放。每次实跑先独占实际 GPU 和桌面，托管执行另需 Windows-CoreCLR 时段。只给本次启动的窗口投递消息。窗口被遮挡、前台丢失、设备或进程不符时保留现场，重新分配时段。单独做半透明诊断。另用两个托管包在独立目录检查缺失和错配的托管输入。
 
 ```powershell

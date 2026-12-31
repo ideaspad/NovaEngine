@@ -23,6 +23,7 @@ public static class Program
 {
     [DynamicDependency(DynamicallyAccessedMemberTypes.PublicMethods | DynamicallyAccessedMemberTypes.NonPublicMethods, typeof(Game))]
     [DynamicDependency(DynamicallyAccessedMemberTypes.All, typeof(AppDelegate))]
+    [DynamicDependency(DynamicallyAccessedMemberTypes.All, typeof(NovaSceneDelegate))]
     [DynamicDependency(DynamicallyAccessedMemberTypes.All, typeof(NovaMetalView))]
     [DynamicDependency(DynamicallyAccessedMemberTypes.All, typeof(NovaMetalViewController))]
     public static void Main(string[] args)
@@ -34,53 +35,51 @@ public static class Program
 [Register("AppDelegate")]
 public sealed class AppDelegate : UIApplicationDelegate
 {
+    public override void WillTerminate(UIApplication application)
+    {
+        foreach (UIScene scene in application.ConnectedScenes)
+        {
+            if (scene.Delegate is NovaSceneDelegate owner)
+            {
+                owner.Shutdown();
+            }
+        }
+    }
+}
+
+[Register("NovaSceneDelegate")]
+public sealed class NovaSceneDelegate : UIWindowSceneDelegate
+{
     private NovaMetalViewController? _controller;
 
     public override UIWindow? Window { get; set; }
 
-    public override bool FinishedLaunching(UIApplication application, NSDictionary? launchOptions)
+    public override void WillConnect(UIScene scene, UISceneSession session, UISceneConnectionOptions options)
     {
-        _controller = new NovaMetalViewController();
-        Window = new UIWindow(UIScreen.MainScreen.Bounds)
+        if (scene is not UIWindowScene windowScene || Window != null)
         {
-            RootViewController = _controller
-        };
+            return;
+        }
+        _controller = new NovaMetalViewController();
+        Window = new UIWindow(windowScene) { RootViewController = _controller };
         Window.MakeKeyAndVisible();
-        if (application.ApplicationState == UIApplicationState.Active)
+        if (scene.ActivationState == UISceneActivationState.ForegroundActive)
         {
             _controller.OnDidBecomeActive();
         }
-        return true;
     }
 
-    public override void OnResignActive(UIApplication application)
-    {
-        _controller?.OnWillResignActive();
-    }
+    public override void WillResignActive(UIScene scene) => _controller?.OnWillResignActive();
+    public override void DidEnterBackground(UIScene scene) => _controller?.OnDidEnterBackground();
+    public override void WillEnterForeground(UIScene scene) => _controller?.OnWillEnterForeground();
+    public override void DidBecomeActive(UIScene scene) => _controller?.OnDidBecomeActive();
+    public override void DidDisconnect(UIScene scene) => Shutdown();
 
-    public override void DidEnterBackground(UIApplication application)
-    {
-        _controller?.OnDidEnterBackground();
-    }
-
-    public override void WillEnterForeground(UIApplication application)
-    {
-        _controller?.OnWillEnterForeground();
-    }
-
-    public override void OnActivated(UIApplication application)
-    {
-        _controller?.OnDidBecomeActive();
-    }
-
-    public override void WillTerminate(UIApplication application)
+    internal void Shutdown()
     {
         _controller?.Shutdown();
-    }
-
-    public override void ReceiveMemoryWarning(UIApplication application)
-    {
-        _controller?.OnMemoryWarning();
+        _controller = null;
+        Window = null;
     }
 }
 
@@ -97,13 +96,8 @@ internal sealed class NovaMetalView : UIView
         Opaque = true;
         BackgroundColor = UIColor.Black;
         ContentMode = UIViewContentMode.ScaleToFill;
-        AutoresizingMask = UIViewAutoresizing.FlexibleWidth | UIViewAutoresizing.FlexibleHeight;
+        TranslatesAutoresizingMaskIntoConstraints = false;
     }
-
-    [Export("layerClass")]
-    public static Class LayerClass() => new Class(typeof(CAMetalLayer));
-
-    public CAMetalLayer MetalLayer => (CAMetalLayer)Layer;
 
     public override void TouchesBegan(NSSet touches, UIEvent? evt)
     {
@@ -173,6 +167,10 @@ internal sealed unsafe class NovaMetalViewController : UIViewController
     private static extern int NovaIosStop();
 
     private NovaMetalView? _metalView;
+    private CAMetalLayer? _metalLayer;
+#if NOVA_LIBRARY_DEVELOPMENT
+    private UILongPressGestureRecognizer? _finishSession;
+#endif
     private CADisplayLink? _displayLink;
     private NSObject? _interruptionObserver;
     private NSObject? _resignKeyObserver;
@@ -187,6 +185,8 @@ internal sealed unsafe class NovaMetalViewController : UIViewController
     private bool _visible;
     private bool _focused;
     private bool _interrupted;
+    private bool _audioActive;
+    private bool _statePending;
     private bool _pointerDown;
     private string _contentRoot = "";
 
@@ -218,19 +218,16 @@ internal sealed unsafe class NovaMetalViewController : UIViewController
 
     private static bool HasRequiredPackages(string root)
     {
-        string[] dirs = { "p", "q" };
-        string[] files = { "delivery.json", "catalog.json", "startup.pack", "onDemand.pack" };
-        foreach (string dir in dirs)
-        {
-            foreach (string file in files)
-            {
-                if (!File.Exists(Path.Combine(root, dir, file)))
-                {
-                    return false;
-                }
-            }
-        }
-        return true;
+        // Locate the startup package. The native host mounts the revisions in
+        // packages.hpp and validates each delivery's own pack list.
+        static bool HasStartup(string slot) =>
+            File.Exists(Path.Combine(slot, "delivery.json")) &&
+            File.Exists(Path.Combine(slot, "catalog.json")) &&
+            File.Exists(Path.Combine(slot, "startup.pack"));
+
+        string alternate = Path.Combine(root, "q");
+        return HasStartup(Path.Combine(root, "p")) &&
+               (!Directory.Exists(alternate) || HasStartup(alternate));
     }
 
     private static string ResolveContentRoot()
@@ -257,8 +254,29 @@ internal sealed unsafe class NovaMetalViewController : UIViewController
 
     public override void LoadView()
     {
-        _metalView = new NovaMetalView(UIScreen.MainScreen.Bounds, this);
-        View = _metalView;
+        var container = new UIView { BackgroundColor = UIColor.Black };
+        _metalView = new NovaMetalView(CGRect.Empty, this);
+#if NOVA_LIBRARY_DEVELOPMENT
+        // The sample can close cleanly without relying on iOS delivering
+        // WillTerminate when a background process is killed.
+        _finishSession = new UILongPressGestureRecognizer(gesture =>
+        {
+            if (gesture.State == UIGestureRecognizerState.Began)
+            {
+                Shutdown();
+            }
+        }) { NumberOfTouchesRequired = 3, MinimumPressDuration = 1.5 };
+        _metalView.AddGestureRecognizer(_finishSession);
+#endif
+        container.AddSubview(_metalView);
+        UILayoutGuide safe = container.SafeAreaLayoutGuide;
+        NSLayoutConstraint.ActivateConstraints(new[] {
+            _metalView.LeadingAnchor.ConstraintEqualTo(safe.LeadingAnchor),
+            _metalView.TrailingAnchor.ConstraintEqualTo(safe.TrailingAnchor),
+            _metalView.TopAnchor.ConstraintEqualTo(safe.TopAnchor),
+            _metalView.BottomAnchor.ConstraintEqualTo(safe.BottomAnchor),
+        });
+        View = container;
     }
 
     public override void ViewDidLoad()
@@ -267,12 +285,10 @@ internal sealed unsafe class NovaMetalViewController : UIViewController
         _contentRoot = ResolveContentRoot();
         if (string.IsNullOrEmpty(_contentRoot))
         {
-            Console.Error.WriteLine("NovaIos: bundled p/ and q/ content packages were not found in NSBundle.MainBundle.");
+            Console.Error.WriteLine("NovaIos: missing bundled startup content in NSBundle.MainBundle.");
         }
 
-        _interruptionObserver = NSNotificationCenter.DefaultCenter.AddObserver(
-            AVAudioSession.InterruptionNotification,
-            OnAudioSessionInterruption);
+        _interruptionObserver = AVAudioSession.Notifications.ObserveInterruption(OnAudioSessionInterruption);
         _resignKeyObserver = NSNotificationCenter.DefaultCenter.AddObserver(
             UIWindow.DidResignKeyNotification,
             OnWindowResignKey);
@@ -310,7 +326,7 @@ internal sealed unsafe class NovaMetalViewController : UIViewController
         ClearActiveTouch();
         Sync(cancel: true);
         coordinator.AnimateAlongsideTransition(
-            null,
+            static _ => { },
             _ => UpdateLayoutAndSync(forceCancel: true));
     }
 
@@ -335,9 +351,13 @@ internal sealed unsafe class NovaMetalViewController : UIViewController
     {
         _focused = false;
         _visible = false;
+        _interrupted = false;
         ClearActiveTouch();
         PauseDisplayLink();
         Sync(cancel: true);
+        SetAudioActive(false);
+        // The native host retains its old surface until Recover retires it.
+        DetachLayer();
     }
 
     public void OnWillEnterForeground()
@@ -348,31 +368,67 @@ internal sealed unsafe class NovaMetalViewController : UIViewController
 
     public void OnDidBecomeActive()
     {
+        if (_stopping)
+        {
+            return;
+        }
         _visible = true;
-        _focused = true;
+        _focused = View?.Window?.IsKeyWindow == true;
         _interrupted = false;
+        SetAudioActive(true);
         UpdateLayoutAndSync(forceCancel: false);
         UpdateDisplayLinkState();
     }
 
-    public void OnMemoryWarning()
+    public override void DidReceiveMemoryWarning()
     {
+        base.DidReceiveMemoryWarning();
         if (_started && !_stopping)
         {
             GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, blocking: false);
         }
     }
 
-    private void OnAudioSessionInterruption(NSNotification notification)
+    private void SetAudioActive(bool active)
     {
-        NSDictionary? info = notification.UserInfo;
-        if (info == null || !info.TryGetValue(AVAudioSession.InterruptionTypeKey, out NSObject? raw) || raw is not NSNumber typeNumber)
+        if (_audioActive == active)
         {
             return;
         }
-        var kind = (AVAudioSessionInterruptionType)typeNumber.UInt64Value;
+        var session = AVAudioSession.SharedInstance();
+        NSError? error = active ? session.SetCategory(AVAudioSessionCategory.Ambient) : null;
+        if (error == null && session.SetActive(active, out error))
+        {
+            _audioActive = active;
+        }
+        else
+        {
+            Console.Error.WriteLine($"NovaIos: audio session active={active} failed: {error}");
+        }
+    }
+
+    private void OnAudioSessionInterruption(object? sender, AVAudioSessionInterruptionEventArgs args)
+    {
+        var kind = args.InterruptionType;
+        // Older deployments may deliver a delayed background suspension
+        // after returning to the foreground. It is not a new interruption.
+        if (kind == AVAudioSessionInterruptionType.Began &&
+            args.Reason == AVAudioSessionInterruptionReason.AppWasSuspended)
+        {
+            return;
+        }
+        InvokeOnMainThread(() => ApplyInterruption(kind));
+    }
+
+    private void ApplyInterruption(AVAudioSessionInterruptionType kind)
+    {
+        if (_stopping)
+        {
+            return;
+        }
         if (kind == AVAudioSessionInterruptionType.Began)
         {
+            _audioActive = false;
             _interrupted = true;
             _focused = false;
             ClearActiveTouch();
@@ -382,12 +438,14 @@ internal sealed unsafe class NovaMetalViewController : UIViewController
         else if (kind == AVAudioSessionInterruptionType.Ended)
         {
             _interrupted = false;
-            if (UIApplication.SharedApplication.ApplicationState == UIApplicationState.Active)
+            if (View?.Window?.IsKeyWindow == true &&
+                View.Window.WindowScene?.ActivationState == UISceneActivationState.ForegroundActive)
             {
                 _visible = true;
                 _focused = true;
+                SetAudioActive(true);
             }
-            Sync();
+            UpdateLayoutAndSync(forceCancel: false);
             UpdateDisplayLinkState();
         }
     }
@@ -406,11 +464,11 @@ internal sealed unsafe class NovaMetalViewController : UIViewController
     private void OnWindowBecomeKey(NSNotification notification)
     {
         if (notification.Object == View?.Window && !_interrupted &&
-            UIApplication.SharedApplication.ApplicationState == UIApplicationState.Active)
+            View?.Window?.WindowScene?.ActivationState == UISceneActivationState.ForegroundActive)
         {
             _visible = true;
             _focused = true;
-            Sync();
+            UpdateLayoutAndSync(forceCancel: false);
             UpdateDisplayLinkState();
         }
     }
@@ -421,10 +479,6 @@ internal sealed unsafe class NovaMetalViewController : UIViewController
         if (scale <= 0)
         {
             scale = View?.TraitCollection?.DisplayScale ?? 0;
-        }
-        if (scale <= 0)
-        {
-            scale = UIScreen.MainScreen.NativeScale;
         }
         return scale > 0 ? scale : 1;
     }
@@ -461,13 +515,29 @@ internal sealed unsafe class NovaMetalViewController : UIViewController
         else
         {
             Console.Error.WriteLine($"NovaIos: NovaIosStart failed status={status}");
+            // A partially opened runtime can still own resources to drain.
+            while (NovaIosStop() == StatusPending) { }
+            Shutdown();
         }
+    }
+
+    private void DetachLayer()
+    {
+        _metalLayer?.RemoveFromSuperLayer();
+        _metalLayer?.Dispose();
+        _metalLayer = null;
     }
 
     private void UpdateLayoutAndSync(bool forceCancel)
     {
         if (_stopping || _metalView == null)
         {
+            return;
+        }
+        if (!_visible || !_focused || _interrupted || _metalView.Window == null)
+        {
+            PauseDisplayLink();
+            Sync(cancel: ClearActiveTouch() || forceCancel);
             return;
         }
         NFloat scale = DrawableScale();
@@ -488,7 +558,15 @@ internal sealed unsafe class NovaMetalViewController : UIViewController
         {
             _metalView.ContentScaleFactor = scale;
         }
-        CAMetalLayer layer = _metalView.MetalLayer;
+        if (_metalLayer == null)
+        {
+            _metalLayer = new CAMetalLayer();
+            _metalView.Layer.AddSublayer(_metalLayer);
+        }
+        CAMetalLayer layer = _metalLayer;
+        CATransaction.Begin();
+        CATransaction.DisableActions = true;
+        layer.Frame = _metalView.Bounds;
         if (layer.ContentsScale != scale)
         {
             layer.ContentsScale = scale;
@@ -498,6 +576,7 @@ internal sealed unsafe class NovaMetalViewController : UIViewController
         {
             layer.DrawableSize = drawableSize;
         }
+        CATransaction.Commit();
 
         if (!_started)
         {
@@ -516,7 +595,11 @@ internal sealed unsafe class NovaMetalViewController : UIViewController
             _width = width;
             _height = height;
             bool cancelled = ClearActiveTouch();
-            Sync(lost: layerChanged, cancel: cancelled || forceCancel);
+            if (layerChanged)
+            {
+                Sync(lost: true, cancel: true);
+            }
+            Sync(cancel: cancelled || forceCancel);
         }
         else
         {
@@ -531,14 +614,20 @@ internal sealed unsafe class NovaMetalViewController : UIViewController
         {
             return;
         }
-        bool sized = _layerHandle != nint.Zero && _width > 0 && _height > 0;
-        int flags = (_focused ? FlagFocus : 0) |
+        bool sized = IsActive && _metalLayer != null;
+        int flags = (_focused && !lost ? FlagFocus : 0) |
                     (_visible ? FlagVisible : 0) |
                     (lost ? FlagLost : 0) |
                     (sized ? FlagSized : 0) |
                     (cancel ? FlagCancel : 0) |
                     ((_interrupted || interrupted) ? FlagInterrupted : 0);
-        NovaIosState(flags, _layerHandle, _width, _height);
+        int status = NovaIosState(flags, sized ? _layerHandle : nint.Zero, _width, _height);
+        _statePending = status == StatusPending;
+        if (status != StatusOk && !_statePending)
+        {
+            Console.Error.WriteLine($"NovaIos: NovaIosState failed status={status}");
+            Shutdown();
+        }
     }
 
     private bool ClearActiveTouch()
@@ -547,6 +636,23 @@ internal sealed unsafe class NovaMetalViewController : UIViewController
         _pointerDown = false;
         _activeTouch = null;
         return hadTouch;
+    }
+
+    // Match the native entry, including releases outside the view.
+    private static bool TryPixel(NFloat point, NFloat extent, int pixels, out int result)
+    {
+        result = 0;
+        if (!(extent > 0) || pixels <= 0)
+        {
+            return false;
+        }
+        double scaled = Math.Floor((double)point * pixels / (double)extent);
+        if (!(scaled >= int.MinValue && scaled <= int.MaxValue))
+        {
+            return false;
+        }
+        result = (int)scaled;
+        return true;
     }
 
     private bool TryMapTouchPoint(UITouch touch, out int x, out int y)
@@ -559,19 +665,13 @@ internal sealed unsafe class NovaMetalViewController : UIViewController
         }
         CGPoint point = touch.LocationInView(_metalView);
         CGSize bounds = _metalView.Bounds.Size;
-        if (point.X < 0 || point.Y < 0 || point.X > bounds.Width || point.Y > bounds.Height)
-        {
-            return false;
-        }
-        NFloat scale = DrawableScale();
-        x = Math.Clamp((int)Math.Round((double)(point.X * scale)), 0, _width - 1);
-        y = Math.Clamp((int)Math.Round((double)(point.Y * scale)), 0, _height - 1);
-        return true;
+        return TryPixel(point.X, bounds.Width, _width, out x) &&
+               TryPixel(point.Y, bounds.Height, _height, out y);
     }
 
     internal bool HandleTouchesBegan(NSSet touches)
     {
-        if (!IsActive || _pointerDown)
+        if (!IsActive || _statePending || _pointerDown)
         {
             return false;
         }
@@ -579,9 +679,12 @@ internal sealed unsafe class NovaMetalViewController : UIViewController
         {
             return false;
         }
+        if (NovaIosInput(KindCapture, 1, x, y) != StatusOk)
+        {
+            return false;
+        }
         _activeTouch = touch;
         _pointerDown = true;
-        NovaIosInput(KindCapture, 1, x, y);
         return true;
     }
 
@@ -594,12 +697,11 @@ internal sealed unsafe class NovaMetalViewController : UIViewController
         UITouch touch = _activeTouch;
         _activeTouch = null;
         _pointerDown = false;
-        if (!TryMapTouchPoint(touch, out int x, out int y))
+        if (!TryMapTouchPoint(touch, out int x, out int y) ||
+            NovaIosInput(KindUncapture, 1, x, y) != StatusOk)
         {
-            x = Math.Clamp(_width / 2, 0, Math.Max(0, _width - 1));
-            y = Math.Clamp(_height / 2, 0, Math.Max(0, _height - 1));
+            Sync(cancel: true);
         }
-        NovaIosInput(KindUncapture, 1, x, y);
         return true;
     }
 
@@ -648,10 +750,26 @@ internal sealed unsafe class NovaMetalViewController : UIViewController
         {
             return;
         }
+        if (_statePending)
+        {
+            Sync();
+            return;
+        }
         int status = NovaIosTick();
-        if (status != StatusOk && status != StatusPending && status != StatusCancelled)
+        if (status == StatusPending)
+        {
+            // Resource warm-up does not cancel or advance the input generation.
+            Sync();
+        }
+        else if (status == StatusCancelled)
+        {
+            ClearActiveTouch();
+            Sync(cancel: true);
+        }
+        else if (status != StatusOk)
         {
             Console.Error.WriteLine($"NovaIos: NovaIosTick failed status={status}");
+            Shutdown();
         }
     }
 
@@ -677,8 +795,17 @@ internal sealed unsafe class NovaMetalViewController : UIViewController
         ClearActiveTouch();
 
         RemoveObserver(ref _interruptionObserver);
+        SetAudioActive(false);
         RemoveObserver(ref _resignKeyObserver);
         RemoveObserver(ref _becomeKeyObserver);
+#if NOVA_LIBRARY_DEVELOPMENT
+        if (_finishSession != null)
+        {
+            _metalView?.RemoveGestureRecognizer(_finishSession);
+            _finishSession.Dispose();
+            _finishSession = null;
+        }
+#endif
 
         if (_displayLink != null)
         {
@@ -695,6 +822,7 @@ internal sealed unsafe class NovaMetalViewController : UIViewController
             _started = false;
         }
 
+        DetachLayer();
         _layerHandle = nint.Zero;
         _width = 0;
         _height = 0;

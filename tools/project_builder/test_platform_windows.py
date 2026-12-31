@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from nova_builder import platform_windows as win
@@ -40,8 +41,31 @@ class WindowsBuildTest(unittest.TestCase):
                 (self.sdk / "resources/ship/lib/nova_resources.lib").write_bytes(b"ship-resources")
                 (self.sdk / "resources/ship/lib/nova_world_resources.lib").write_bytes(b"ship-bridge")
 
-    def install_native(self):
-        self.install("Runtime", "World", "Resources", "Graphics", "Halo", "Language")
+    def install_native(self, *, halo=True):
+        self.install("Runtime", "World", "Resources", "Graphics", "Language")
+        api = {"postCompletion": ["u32", "const Request*", "u64"]}
+        manifest = dict(buildId=self.args["build_id"], platform="windows", callConvention="cdecl",
+                        functions={"Api": api})
+        if halo:
+            self.install("Halo")
+            manifest["haloVersion"] = 1
+            api["haloCreate"] = ["u32", "const Scope*", "const HaloDefinition*", "HaloToken*", "HaloResult*"]
+        self.manifest = self.sdk / "language/share/NovaLanguage/manifest.json"
+        self.manifest.parent.mkdir(parents=True)
+        self.manifest.write_text(json.dumps(manifest), "utf-8")
+
+    def test_generic_native_does_not_require_the_sample(self):
+        self.install_native(halo=False)
+        flags, libs = win._package_paths(self.sdk, False, False)
+        self.assertEqual(len(flags), 5)
+        self.assertEqual(len(libs), 6)
+        self.assertFalse(any("NovaHalo" in option for option in flags))
+        self.assertNotIn("nova_halo.lib", [lib.name for lib in libs])
+        manifest = json.loads(self.manifest.read_bytes())
+        manifest["haloVersion"] = 1
+        self.manifest.write_text(json.dumps(manifest), "utf-8")
+        with self.assertRaisesRegex(ValueError, "inconsistent Halo"):
+            win._package_paths(self.sdk, False, False)
 
     def test_native_does_not_require_a_managed_adapter(self):
         self.install_native()
@@ -71,10 +95,9 @@ class WindowsBuildTest(unittest.TestCase):
         for lib in libs:
             if not lib.exists():
                 lib.touch()
-        path = self.sdk / "language/share/NovaLanguage/manifest.json"
-        path.parent.mkdir(parents=True)
+        path = self.manifest
         build_id = self.args["build_id"]
-        data = dict(buildId=build_id, platform="windows", callConvention="cdecl")
+        data = json.loads(path.read_bytes())
         resolution = self.work / "packages.txt"
         selected = [build_id] + [str(p) for p in libs]
         resolution.write_text("\n".join(selected), "utf-8")
@@ -116,6 +139,43 @@ class WindowsBuildTest(unittest.TestCase):
             win.build(**self.args)
         self.assertEqual((self.out / "Game.dll").read_bytes(), b"old")
         self.assertFalse(list(self.work.iterdir()))
+
+    def test_startup_only_and_independent_optional_packs(self):
+        # Stop at SDK resolution. These files test staging layout only.
+        with patch.object(win, "_package_paths", side_effect=RuntimeError("SDK lookup")):
+            def accept():
+                with self.assertRaisesRegex(RuntimeError, "SDK lookup"):
+                    win.build(**self.args)
+
+            def reject():
+                with self.assertRaisesRegex(ValueError, "Windows content"):
+                    win.build(**self.args)
+
+            reject()
+            for name in ("p", "q"):
+                folder = self.out / name
+                folder.mkdir()
+                (folder / "delivery.json").touch()
+                (folder / "catalog.json").touch()
+                reject()
+                (folder / "startup.pack").touch()
+                accept()
+                (folder / "onDemand.pack").touch()
+                accept()
+                (folder / "sources.json").touch()
+                reject()
+                (folder / "sources.json").unlink()
+                (folder / "onDemand.pack").unlink()
+            (self.out / "q/onDemand.pack").touch()
+            accept()
+            self.args["development"] = True
+            reject()
+            for name in ("p", "q"):
+                (self.out / name / "sources.json").touch()
+            accept()
+            (self.out / "q/extra").mkdir()
+            reject()
+            self.assertFalse(list(self.work.iterdir()))
 
     def test_coreclr_link_and_import_isolation(self):
         path = self.work / "NovaGame.map"
@@ -228,6 +288,8 @@ class WindowsBuildTest(unittest.TestCase):
         env = {}
 
         def fake_invoke(label, *args):
+            self.assertEqual(env["DOTNET_ADD_GLOBAL_TOOLS_TO_PATH"], "0")
+            self.assertEqual(env["DOTNET_GENERATE_ASPNET_CERTIFICATE"], "false")
             if label == "dotnet":
                 return "10.0.403\n"
             self.assertEqual(label, "managed")

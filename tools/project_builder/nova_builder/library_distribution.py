@@ -19,7 +19,7 @@ SCRIPTS = (
     "tools/project_builder/nova_library.py",
     *("tools/project_builder/nova_builder/" + name + ".py" for name in (
         "__init__", "library_project", "library_distribution", "library_template",
-        "library_export", "library_artifact")),
+        "library_export", "library_artifact", "cmake_work")),
     *("tools/asset_baker/nova_baker/" + name + ".py" for name in (
         "__init__", "registry", "atlas", "source_index", "library_cache", "library_catalog",
         "library_diagnostics", "library_graph", "library_groups", "library_impact",
@@ -141,7 +141,29 @@ def _manifest(raw):
     raise DistributionError("sdk_invalid", MANIFEST)
 
 
-def _archive(data, target, name):
+def resources_snapshot(root, target):
+    """Pin the optional, separately installed core Resources package used by a custom host."""
+    archive = ARCHIVES[target].replace("nova_runtime", "nova_resources")
+    config = "lib/cmake/NovaResources/"
+    required = ("include/nova/resources.hpp", "include/nova/resources_change.hpp", archive,
+                *(config + "NovaResources" + part + ".cmake" for part in
+                  ("Config", "ConfigVersion", "Targets", "Targets-release")))
+    files = {}
+    for name in required:
+        for parent in reversed(Path(name).parents):
+            _directory(root / parent, str(parent))
+        data = read_file(root / name, name)
+        if name == archive:
+            _archive(data, target, name, symbols=(b"ResourceService", b"ResolveKey", b"Mount"))
+        files[name] = sha256(data)
+    # The CMake targets file loads all per-configuration imports by glob.
+    for path in (root / config).glob("NovaResourcesTargets-*.cmake"):
+        if config + path.name not in required:
+            raise DistributionError("sdk_unexpected", config + path.name)
+    return files
+
+
+def _archive(data, target, name, *, symbols=(b"RuntimeVersion", b"CreateRuntime", b"RunHeadlessFrame")):
     # Both formats use ar. Check each object independently of the filename.
     def check(condition):
         if not condition:
@@ -166,7 +188,7 @@ def _archive(data, target, name):
                 check(length > 8 and data[pos:pos + 8] == b"\0asm\x01\0\0\0")
         pos += length + (length & 1)
     check(objects and pos == len(data))
-    check(all(symbol in data for symbol in (b"RuntimeVersion", b"CreateRuntime", b"RunHeadlessFrame")))
+    check(all(symbol in data for symbol in symbols))
 
 
 def validate_runtime(content, target):

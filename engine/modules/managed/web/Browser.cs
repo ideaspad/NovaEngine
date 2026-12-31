@@ -29,6 +29,7 @@ public static partial class Browser
     [DllImport(Bridge, CallingConvention = CallingConvention.Cdecl)]
     private static extern int NovaWebStop();
 
+#if NOVA_WEB_HALO
     // Mono builds the interpreter's calli table from retained P/Invoke signatures.
     // The installed SDK calls haloSetOpacity through a function pointer with a float argument.
     [DllImport(Bridge, CallingConvention = CallingConvention.Cdecl)]
@@ -36,6 +37,7 @@ public static partial class Browser
                                                      float value, NovaLangHaloResult* result);
 
     [DynamicDependency(nameof(NovaWebOpacity))]
+#endif
     public static int Main() => IntPtr.Size == 4 && OperatingSystem.IsBrowser() ? 0 : 1;
 
     [JSExport]

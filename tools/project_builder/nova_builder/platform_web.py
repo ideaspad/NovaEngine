@@ -10,6 +10,9 @@ import re
 import shutil
 import subprocess
 
+from .cmake_work import cmake_work
+from .platform import _has_halo
+
 _SOURCE_MAP_DIRECTIVE_RE = re.compile(r"(?://[#@]|/\*[#@])[ \t]*sourceMappingURL[ \t]*=")
 _LINE_SOURCE_MAP_RE = re.compile(r"^[ \t]*//[#@][ \t]*sourceMappingURL[ \t]*=[^\r\n]*(?:\r?\n|$)", re.MULTILINE)
 _BLOCK_LINE_SOURCE_MAP_RE = re.compile(
@@ -96,15 +99,18 @@ def _packages(sdk: Path, directory: Path, manifest: dict, development: bool) -> 
     profile = "dev" if development else "ship"
     expected = [sdk / folder / "lib" / f"libnova_{name}.a" for name, folder in (
         ("graphics", "graphics/" + profile), ("language", "language"), ("halo", "ship"),
-        ("world_resources", resources), ("world", "world"), ("resources", resources), ("runtime", "runtime"))]
+        ("world_resources", resources), ("world", "world"), ("resources", resources), ("runtime", "runtime"))
+        if name != "halo" or _has_halo(manifest)]
     if not paths or paths[0] != manifest["buildId"] or selected != expected:
         raise ValueError("link inputs outside the selected Web SDK")
     return {p.relative_to(sdk).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in selected}
 
 
-def _link(linkmap: Path, managed: bool) -> None:
+def _link(linkmap: Path, managed: bool, *, halo: bool = True) -> None:
     symbols = linkmap.read_text(encoding="utf-8", errors="replace")
-    expected = {"runtime", "language", "halo", "world", "resources", "world_resources", "graphics"}
+    expected = {"runtime", "language", "world", "resources", "world_resources", "graphics"}
+    if halo:
+        expected.add("halo")
     if managed:
         expected.add("web_bridge")
     archives = set(re.findall(r"(?:lib)?nova_([a-z_]+)\.a\(", symbols))
@@ -249,6 +255,20 @@ def _check_paths(output: Path, roots, *, development: bool = True) -> None:
         _check_shipping_source_maps(output)
 
 
+def _demand_by_slot(output: Path) -> str:
+    """One digit per staged delivery. The common driver validates catalog pins and pack contents."""
+    digits = []
+    for slot in ("p", "q"):
+        folder = output / slot
+        if slot == "q" and not folder.exists():
+            break
+        for name in ("delivery.json", "catalog.json", "startup.pack"):
+            if not (folder / name).is_file():
+                raise ValueError(f"missing Web content {slot}/{name}")
+        digits.append("1" if (folder / "onDemand.pack").is_file() else "0")
+    return "".join(digits)
+
+
 def build(*, source: Path, sdk: Path, work: Path, output: Path, managed: bool,
           development: bool, build_id: str, options: dict) -> dict:
     """Consume the driver's isolated sources and SDK. Publish only the selected host."""
@@ -266,11 +286,18 @@ def build(*, source: Path, sdk: Path, work: Path, output: Path, managed: bool,
             manifest.get("callConvention") != "cdecl" or not isinstance(manifest.get("buildId"), str) or
             not re.fullmatch("[0-9a-f]{64}", manifest["buildId"])):
         raise ValueError("unexpected Web language SDK")
-    env = _environment(work, options)
+    demand_by_slot = _demand_by_slot(output)
+    with cmake_work(work, cache=options["cache"]) as scratch:
+        return _build(source, sdk, work, output, managed, development, build_id, options, manifest, scratch,
+                      demand_by_slot)
+
+
+def _build(source, sdk, work, output, managed, development, build_id, options, manifest, scratch, demand_by_slot):
+    env = _environment(scratch, options)
     logs = work / "logs"
     logs.mkdir()
 
-    def run(label, *argv, cwd=work):
+    def run(label, *argv, cwd=scratch):
         command = list(map(str, argv))
         log = logs / (label + ".log")
         with log.open("wb") as stream:
@@ -300,7 +327,7 @@ def build(*, source: Path, sdk: Path, work: Path, output: Path, managed: bool,
         "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON", "-DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF",
         "-DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF", f"-DNOVA_LIBRARY_SDK={sdk.as_posix()}",
         f"-DNOVA_LIBRARY_BUILD_ID={build_id}", f"-DNOVA_LIBRARY_DEVELOPMENT={int(development)}",
-        f"-DNOVA_LIBRARY_MANAGED={int(managed)}")
+        f"-DNOVA_LIBRARY_MANAGED={int(managed)}", f"-DNOVA_WEB_DEMAND_BY_SLOT={demand_by_slot}")
     archives = _packages(sdk, directory, manifest, development)
     run("compile", "cmake", "--build", directory, "--parallel", options["jobs"], "--verbose")
     run("dependencies", "ninja", "-C", directory, "-t", "deps")
@@ -320,7 +347,7 @@ def build(*, source: Path, sdk: Path, work: Path, output: Path, managed: bool,
             raise ValueError("incomplete browser-wasm deployment")
         result["dispatch"] = _dispatch(app, manifest)
         linkmap = app / "nova.map"
-    _link(linkmap, managed)
+    _link(linkmap, managed, halo=_has_halo(manifest))
     result["map"] = linkmap.relative_to(work).as_posix()
     if managed:
         shutil.copytree(framework, output / "_framework")
@@ -331,7 +358,7 @@ def build(*, source: Path, sdk: Path, work: Path, output: Path, managed: bool,
             shutil.copyfile(site / name, output / name)
     for name in ("index.html", "main.js", "bootstrap.js"):
         shutil.copyfile(site / name, output / name)
-    roots = [source, sdk, work, output, em, node.parent, options["cache"]]
+    roots = [source, sdk, work, output, em, node.parent, options["cache"], scratch]
     if managed:
         roots.extend([options["dotnet"].parent, options["feed"]])
     _check_paths(output, roots)

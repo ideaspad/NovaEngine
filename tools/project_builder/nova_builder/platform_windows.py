@@ -14,6 +14,9 @@ import re
 import shutil
 import subprocess
 
+from .cmake_work import cmake_work
+from .platform import _has_halo, _plain
+
 
 _ENTRY_CHECK = """// Bind by signature at compile time before exposing the unmanaged entry to CoreCLR.
 internal static unsafe class NovaEntryContract
@@ -83,13 +86,13 @@ def _tools(work, jobs):
     temporary.mkdir()
     env.update(TMP=str(temporary), TEMP=str(temporary), VSLANG="1033", DOTNET_PROCESSOR_COUNT=str(jobs))
 
-    def invoke(label, *args):
+    def invoke(label, *args, cwd=work):
         command = list(map(str, args))
         log = work / (label + ".log")
         with log.open("xb") as output:
-            result = subprocess.run(command, cwd=work, env=env, stdout=output, stderr=subprocess.STDOUT)
+            result = subprocess.run(command, cwd=cwd, env=env, stdout=output, stderr=subprocess.STDOUT)
         with (work / "commands.jsonl").open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps({"argv": command, "cwd": str(work), "log": log.name,
+            stream.write(json.dumps({"argv": command, "cwd": str(cwd), "log": log.name,
                                      "returncode": result.returncode}) + "\n")
         if result.returncode:
             raise RuntimeError(f"{label} exited {result.returncode}, see {log}")
@@ -110,6 +113,9 @@ def _package_paths(sdk, managed, development):
     folders = {"Graphics": "graphics/dev" if development else "graphics/ship",
                "World": "world", "Resources": resources, "Runtime": "runtime",
                "Halo": "ship", "Language": "language"}
+    manifest = json.loads((sdk / "language/share/NovaLanguage/manifest.json").read_bytes())
+    if not _has_halo(manifest):
+        del folders["Halo"]
     if managed:
         folders["CoreClr"] = "coreclr"
     flags = []
@@ -182,6 +188,7 @@ def _managed(source, sdk, work, native, output, options, env, invoke, developmen
     home = work / "dotnet-home"
     home.mkdir()
     env.update(DOTNET_ROOT=str(root), DOTNET_CLI_HOME=str(home), DOTNET_CLI_TELEMETRY_OPTOUT="1",
+               DOTNET_ADD_GLOBAL_TOOLS_TO_PATH="0", DOTNET_GENERATE_ASPNET_CERTIFICATE="false",
                DOTNET_NOLOGO="1", DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE="true",
                MSBUILDDISABLENODEREUSE="1", NUGET_PACKAGES=str(home / "packages"),
                NUGET_HTTP_CACHE_PATH=str(home / "http"), APPDATA=str(home / "roaming"),
@@ -220,6 +227,26 @@ def _managed(source, sdk, work, native, output, options, env, invoke, developmen
             "hostfxr": "dotnet/" + fxr.as_posix()}
 
 
+def _check_staging(output: Path, development: bool) -> None:
+    # The driver pins each delivery before and after compilation. Reject a
+    # missing base or a partial second slot before starting any compiler.
+    slots = {path.name for path in output.iterdir()}
+    _require(slots in ({"p"}, {"p", "q"}), "use a fresh Windows content directory with a base delivery")
+    required = {"delivery.json", "catalog.json", "startup.pack"}
+    if development:
+        required.add("sources.json")
+    for slot in slots:
+        folder = output / slot
+        _plain(folder)
+        _require(folder.is_dir(), f"invalid Windows content directory {slot}")
+        names = set()
+        for path in folder.iterdir():
+            _plain(path)
+            _require(path.is_file(), f"unexpected Windows content directory {path}")
+            names.add(path.name)
+        _require(names in (required, required | {"onDemand.pack"}), f"invalid Windows content files in {slot}")
+
+
 def build(*, source: Path, sdk: Path, work: Path, output: Path, managed: bool,
           development: bool, build_id: str, options: dict) -> dict:
     """Compile exactly one Windows package. Do not execute it or open a window."""
@@ -228,15 +255,16 @@ def build(*, source: Path, sdk: Path, work: Path, output: Path, managed: bool,
     jobs = options.get("jobs", 2)
     _require(type(jobs) is int and jobs > 0, "invalid build parallelism")
     source, sdk, work, output = (p.resolve(strict=True) for p in (source, sdk, work, output))
-    _require(not any(work.iterdir()) and not {p.name for p in output.iterdir()} - {"p", "q"},
-             "use a fresh work and deployment directory")
+    _require(not any(work.iterdir()), "use a fresh work directory")
+    _check_staging(output, development)
     flags, archives = _package_paths(sdk, managed, development)
     env, invoke = _tools(work, jobs)
     native = work / "native"
-    invoke("configure", "cmake", "-S", source / "windows", "-B", native, "-G", "Ninja",
-           "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
-           f"-DNOVA_LIBRARY_BUILD_ID={build_id}", f"-DNOVA_LIBRARY_MANAGED={int(managed)}",
-           f"-DNOVA_LIBRARY_DEVELOPMENT={int(development)}", *flags)
+    with cmake_work(work) as cwd:
+        invoke("configure", "cmake", "-S", source / "windows", "-B", native, "-G", "Ninja",
+               "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+               f"-DNOVA_LIBRARY_BUILD_ID={build_id}", f"-DNOVA_LIBRARY_MANAGED={int(managed)}",
+               f"-DNOVA_LIBRARY_DEVELOPMENT={int(development)}", *flags, cwd=cwd)
     language_id = _verify_packages(sdk, native, archives)
     runtime = (_managed(source, sdk, work, native, output, options, env, invoke, development)
                if managed else None)

@@ -31,8 +31,11 @@ if(NOT NovaGraphics_BACKEND STREQUAL "d3d12" OR NovaGraphics_TRACE OR NovaGraphi
     message(FATAL_ERROR "Expected the requested D3D12 SDK without test or trace extensions")
 endif()
 
+# The entry is selected separately. All other translation units share the project bridge.
+file(GLOB_RECURSE project_cpp RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" "../project/*.cpp")
+list(REMOVE_ITEM project_cpp "../project/native.cpp")
 add_executable(NovaGame main.cpp window.cpp ../shared/application.cpp ../shared/content.cpp
-    ../shared/frame.cpp ../project/project.cpp)
+    ../shared/frame.cpp ${project_cpp})
 set_target_properties(NovaGame PROPERTIES CXX_EXTENSIONS OFF UNITY_BUILD OFF DISABLE_PRECOMPILE_HEADERS ON)
 target_include_directories(NovaGame PRIVATE . ../shared ../project ../generated)
 target_compile_features(NovaGame PRIVATE cxx_std_20)
@@ -59,6 +62,10 @@ endif()
 # Resolve the imported files used by the linker. The builder compares all paths
 # against the chosen SDK before compiling the consumer.
 set(resolved "${NovaLanguage_BUILD_ID}\n")
+# Older installations required Halo and did not export the capability flag.
+if(DEFINED NovaLanguage_HAS_HALO AND NOT NovaLanguage_HAS_HALO)
+    list(REMOVE_ITEM archives Halo)
+endif()
 foreach(name IN LISTS archives)
     string(APPEND resolved "$<TARGET_FILE:Nova::${name}>\n")
 endforeach()

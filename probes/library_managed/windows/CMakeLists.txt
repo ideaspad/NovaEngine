@@ -1,4 +1,5 @@
 cmake_minimum_required(VERSION 3.23)
+include(../../../cmake/library/NovaWindowsCompiler.cmake OPTIONAL)
 project(NovaCoreClrProbe LANGUAGES CXX)
 if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "LBPORT-01 requires Windows x64 MSVC")

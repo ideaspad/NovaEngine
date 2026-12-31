@@ -4,7 +4,9 @@
     <TargetFramework>net10.0-ios</TargetFramework>
     <RuntimeIdentifier>ios-arm64</RuntimeIdentifier>
     <OutputType>Exe</OutputType>
-    <AssemblyName Condition="'$(AssemblyName)' == ''">NovaGame</AssemblyName>
+    <!-- Microsoft.Common.props already defaults this to the project name (NovaIos). -->
+    <AssemblyName>NovaGame</AssemblyName>
+    <AppBundleManifest>Info.plist</AppBundleManifest>
     <SupportedOSPlatformVersion>15.0</SupportedOSPlatformVersion>
     <ApplicationId Condition="'$(ApplicationId)' == ''">org.novaengine.library</ApplicationId>
     <PublishAot>true</PublishAot>
@@ -32,9 +34,23 @@
     <DefineConstants>$(DefineConstants);NOVA_LIBRARY_DEVELOPMENT</DefineConstants>
   </PropertyGroup>
 
+  <!-- Game sources copied into a project override the matching SDK modules. -->
+  <ItemGroup>
+    <ProjectGame Include="project/**/Nova.Game.cs" />
+    <ProjectUI Include="project/**/Nova.UI.cs" />
+    <ProjectVfx Include="project/**/Nova.Vfx.cs" />
+    <ProjectSpatial Include="project/**/Nova.Spatial.cs" />
+    <Compile Include="sdk/Nova.UI.cs"
+             Condition="'@(ProjectGame)' != '' and '@(ProjectUI)' == '' and Exists('sdk/Nova.UI.cs')" />
+    <Compile Include="sdk/Nova.Vfx.cs"
+             Condition="'@(ProjectGame)' != '' and '@(ProjectVfx)' == '' and Exists('sdk/Nova.Vfx.cs')" />
+    <Compile Include="sdk/Nova.Spatial.cs"
+             Condition="'@(ProjectGame)' != '' and '@(ProjectSpatial)' == '' and Exists('sdk/Nova.Spatial.cs')" />
+  </ItemGroup>
   <ItemGroup>
     <Compile Include="AppDelegate.cs" />
     <Compile Include="Game.cs" />
+    <Compile Include="project/**/*.cs" />
     <Compile Include="sdk/Nova.Language.cs" />
     <Compile Include="sdk/Nova.Language.g.cs" />
 
@@ -42,25 +58,16 @@
     <DirectPInvoke Include="__Internal" />
     <DirectPInvoke Include="nova_web_bridge" />
 
+    <!-- The builder's libtool archive already includes every selected SDK archive. -->
     <NativeReference Include="$(NovaHostLibrary)" Condition="'$(NovaHostLibrary)' != ''">
       <Kind>Static</Kind>
       <ForceLoad>True</ForceLoad>
       <SmartLink>False</SmartLink>
       <IsCxx>True</IsCxx>
-      <Frameworks>Metal QuartzCore UIKit Foundation CoreGraphics AVFoundation</Frameworks>
+      <Frameworks>Metal QuartzCore UIKit Foundation CoreGraphics AVFoundation AVFAudio</Frameworks>
     </NativeReference>
 
-    <NativeReference Include="$(NovaStaticLibraries)" Condition="'$(NovaStaticLibraries)' != ''">
-      <Kind>Static</Kind>
-      <ForceLoad>False</ForceLoad>
-      <SmartLink>False</SmartLink>
-      <IsCxx>True</IsCxx>
-    </NativeReference>
-
-    <None Include="$(NovaInfoPlist)" Link="Info.plist" LogicalName="Info.plist"
-          Condition="'$(NovaInfoPlist)' != ''" />
-    <None Include="Info.plist" LogicalName="Info.plist"
-          Condition="'$(NovaInfoPlist)' == '' and Exists('Info.plist')" />
+    <None Include="Info.plist" LogicalName="Info.plist" />
 
     <BundleResource Include="$(NovaContentDir)/p/**"
                     Link="p/%(RecursiveDir)%(Filename)%(Extension)"
@@ -69,9 +76,17 @@
     <BundleResource Include="$(NovaContentDir)/q/**"
                     Link="q/%(RecursiveDir)%(Filename)%(Extension)"
                     LogicalName="q/%(RecursiveDir)%(Filename)%(Extension)"
-                    Condition="'$(NovaContentDir)' != ''" />
+                    Condition="'$(NovaContentDir)' != '' and Exists('$(NovaContentDir)/q')" />
 
     <AssemblyMetadata Include="NovaBuildId" Value="$(NovaBuildId)" Condition="'$(NovaBuildId)' != ''" />
+  </ItemGroup>
+
+  <!-- Pass each argument separately to the final Apple linker, including paths with spaces. -->
+  <ItemGroup Condition="'$(NovaLinkMap)' != ''">
+    <LinkerArgument Include="-Xlinker" />
+    <LinkerArgument Include="-map" />
+    <LinkerArgument Include="-Xlinker" />
+    <LinkerArgument Include="$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', '$(NovaLinkMap)'))" />
   </ItemGroup>
 
   <Target Name="ValidateNovaIosBaseline" BeforeTargets="BeforeBuild">

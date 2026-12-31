@@ -9,6 +9,7 @@ export async function load(canvas) {
     return {
         language: "managed",
         profile: "@NOVA_PROFILE@",
+        demandBySlot: "@NOVA_WEB_DEMAND_BY_SLOT@",
         FS: runtime.Module.FS,
         Start: api.Start,
         State: api.State,

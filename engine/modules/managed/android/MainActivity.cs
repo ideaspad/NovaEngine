@@ -15,6 +15,16 @@ namespace Nova.AndroidHost;
 
 [Activity(Name = "org.novaengine.library.MainActivity", MainLauncher = true,
           LaunchMode = LaunchMode.SingleTask, Exported = true,
+#if NOVA_GAME_LANDSCAPE && NOVA_GAME_PORTRAIT
+#error Game.Landscape.cs and Game.Portrait.cs are mutually exclusive
+#elif NOVA_GAME_LANDSCAPE
+          ScreenOrientation = ScreenOrientation.SensorLandscape,
+#elif NOVA_GAME_PORTRAIT
+          ScreenOrientation = ScreenOrientation.SensorPortrait,
+#endif
+#if NOVA_GAME_LANDSCAPE || NOVA_GAME_PORTRAIT
+          Theme = "@android:style/Theme.Material.NoActionBar.Fullscreen",
+#endif
           ConfigurationChanges = ConfigChanges.Orientation | ConfigChanges.ScreenSize | ConfigChanges.ScreenLayout | ConfigChanges.KeyboardHidden)]
 public sealed unsafe class MainActivity : Activity, ISurfaceHolderCallback, Choreographer.IFrameCallback
 {
@@ -27,6 +37,7 @@ public sealed unsafe class MainActivity : Activity, ISurfaceHolderCallback, Chor
     private const int KindCapture = 2;
     private const int KindUncapture = 3;
     private const int Pending = 1;
+    private const int Capacity = 6;
     private const int Cancelled = 8;
 
     // The project bridge is linked into this APK's host. Register once per
@@ -78,6 +89,7 @@ public sealed unsafe class MainActivity : Activity, ISurfaceHolderCallback, Chor
     private static extern void ANativeWindow_release(nint window);
 
     private SurfaceView? _view;
+    private readonly int[] _surfaceOrigin = new int[2];
     private nint _window;
     private int _width;
     private int _height;
@@ -87,26 +99,74 @@ public sealed unsafe class MainActivity : Activity, ISurfaceHolderCallback, Chor
     private bool _framePosted;
     private bool _finishing;
     private bool _retryState;
+    private bool _retryCancel;
     private bool _pointerDown;
+    private bool _releasePending;
+    private int _releaseX;
+    private int _releaseY;
     private int _pointerId = -1;
-    private string _contentRoot = "";
+
+    // A destroyed Activity must never be retained by the stop callback. The
+    // host owns a separate window reference until cleanup reaches a terminal state.
+    private sealed class StopCallback : Java.Lang.Object, Choreographer.IFrameCallback
+    {
+        public void DoFrame(long frameTimeNanos) => PumpStop();
+    }
+
+    private static readonly StopCallback StopFrame = new();
+    private static MainActivity? _waiting;
+    private static bool _stopPending;
+    private static bool _stopPosted;
+
+    private static void PumpStop()
+    {
+        int status = NovaAndroidStop();
+        _stopPending = status == Pending;
+        _stopPosted = false;
+        if (_stopPending)
+        {
+            if (Choreographer.Instance is { } scheduler)
+            {
+                _stopPosted = true;
+                scheduler.PostFrameCallback(StopFrame);
+            }
+            else Log.Error("NovaAndroid", "Stop pending without Choreographer");
+            return;
+        }
+        if (status != 0) Log.Error("NovaAndroid", $"NovaAndroidStop failed status={status}");
+        MainActivity? next = _waiting;
+        _waiting = null;
+        next?.StartHost();
+    }
 
     private string ExtractAssets()
     {
-        string root = System.IO.Path.Combine(FilesDir!.AbsolutePath, "nova_content");
-        string[] dirs = { "p", "q" };
-        string[] files = { "delivery.json", "catalog.json", "startup.pack", "onDemand.pack" };
-        foreach (string dir in dirs)
+        string path = FilesDir?.AbsolutePath ?? throw new IOException("Missing application files directory");
+        AssetManager assets = Assets ?? throw new IOException("Missing application assets");
+        string root = System.IO.Path.Combine(path, "nova_content");
+        void Extract(string dir, string file)
         {
-            string dstDir = System.IO.Path.Combine(root, dir);
-            Directory.CreateDirectory(dstDir);
-            foreach (string file in files)
-            {
-                using Stream src = Assets!.Open($"{dir}/{file}");
-                using FileStream dst = File.Create(System.IO.Path.Combine(dstDir, file));
-                src.CopyTo(dst);
-            }
+            using Stream src = assets.Open($"{dir}/{file}");
+            using FileStream dst = File.Create(System.IO.Path.Combine(root, dir, file));
+            src.CopyTo(dst);
         }
+        void ExtractStartup(string dir)
+        {
+            Directory.CreateDirectory(System.IO.Path.Combine(root, dir));
+            Extract(dir, "delivery.json");
+            Extract(dir, "catalog.json");
+            Extract(dir, "startup.pack");
+        }
+        ExtractStartup("p");
+#if NOVA_ANDROID_DEMAND_P
+        Extract("p", "onDemand.pack");
+#endif
+#if NOVA_ANDROID_Q
+        ExtractStartup("q");
+#if NOVA_ANDROID_DEMAND_Q
+        Extract("q", "onDemand.pack");
+#endif
+#endif
         return root;
     }
 
@@ -117,6 +177,7 @@ public sealed unsafe class MainActivity : Activity, ISurfaceHolderCallback, Chor
     {
         _pointerDown = false;
         _pointerId = -1;
+        _releasePending = false;
     }
 
     private void CancelFrame()
@@ -155,6 +216,7 @@ public sealed unsafe class MainActivity : Activity, ISurfaceHolderCallback, Chor
 
     private void Sync(bool lost = false, bool cancel = false)
     {
+        cancel |= _retryCancel;
         if (cancel || lost) ResetPointer();
         if (!_started || _finishing) return;
         int flags = (_focused ? FlagFocus : 0) | (_visible ? FlagVisible : 0) |
@@ -162,6 +224,7 @@ public sealed unsafe class MainActivity : Activity, ISurfaceHolderCallback, Chor
                     (cancel ? FlagCancel : 0);
         int status = NovaAndroidState(flags, _window, _width, _height);
         _retryState = status == Pending;
+        _retryCancel = cancel && _retryState;
         if (status != 0 && !_retryState) Fail("NovaAndroidState", status);
         Schedule();
     }
@@ -169,7 +232,9 @@ public sealed unsafe class MainActivity : Activity, ISurfaceHolderCallback, Chor
     protected override void OnCreate(Bundle? savedInstanceState)
     {
         base.OnCreate(savedInstanceState);
-        _contentRoot = ExtractAssets();
+#if NOVA_GAME_TOUCH_TRACE
+        Log.Info("NovaAndroid", "NOVA_TOUCH enabled");
+#endif
         _view = new SurfaceView(this);
         _view.Holder!.AddCallback(this);
         SetContentView(_view);
@@ -177,18 +242,60 @@ public sealed unsafe class MainActivity : Activity, ISurfaceHolderCallback, Chor
 
     public void SurfaceCreated(ISurfaceHolder holder)
     {
+        if (_finishing) return;
         Surface? surface = holder.Surface;
-        if (surface == null || _finishing) return;
+        if (surface == null || holder.SurfaceFrame is not Rect frame)
+        {
+            Fail("SurfaceCreated", -1);
+            return;
+        }
+        if (_window != 0) SurfaceDestroyed(holder);
+        if (_finishing) return;
         _window = ANativeWindow_fromSurface(Android.Runtime.JNIEnv.Handle, surface.Handle);
-        Rect frame = holder.SurfaceFrame!;
+        if (_window == 0)
+        {
+            Fail("ANativeWindow_fromSurface", -1);
+            return;
+        }
         _width = Math.Max(1, frame.Width());
         _height = Math.Max(1, frame.Height());
+        StartHost();
+    }
+
+    private void StartHost()
+    {
+        if (_finishing || _window == 0) return;
         if (!_started)
         {
+            if (_stopPending)
+            {
+                _waiting = this;
+                if (!_stopPosted)
+                {
+                    PumpStop();
+                    if (_stopPending && !_stopPosted) Fail("Stop scheduler", -1);
+                }
+                return;
+            }
+            string contentRoot;
+            try
+            {
+                contentRoot = ExtractAssets();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Java.Lang.Exception)
+            {
+                Log.Error("NovaAndroid", ex.Message);
+                Fail("ExtractAssets", -1);
+                return;
+            }
             delegate* unmanaged[Cdecl]<nint, NovaLangGame*, uint> entry = &Game.Enter;
-            int status = NovaAndroidStart((nint)entry, _window, _contentRoot, _width, _height);
-            if (status == 0) _started = true;
-            else Log.Error("NovaAndroid", $"NovaAndroidStart failed status={status}");
+            int status = NovaAndroidStart((nint)entry, _window, contentRoot, _width, _height);
+            if (status != 0)
+            {
+                Fail("NovaAndroidStart", status);
+                return;
+            }
+            _started = true;
         }
         Sync();
     }
@@ -203,6 +310,7 @@ public sealed unsafe class MainActivity : Activity, ISurfaceHolderCallback, Chor
 
     public void SurfaceDestroyed(ISurfaceHolder holder)
     {
+        if (_waiting == this) _waiting = null;
         nint old = _window;
         _window = 0;
         _width = 0;
@@ -214,6 +322,25 @@ public sealed unsafe class MainActivity : Activity, ISurfaceHolderCallback, Chor
     public override void OnWindowFocusChanged(bool hasFocus)
     {
         base.OnWindowFocusChanged(hasFocus);
+#if NOVA_GAME_LANDSCAPE || NOVA_GAME_PORTRAIT
+        if (hasFocus && Window is { } window)
+        {
+            if (OperatingSystem.IsAndroidVersionAtLeast(30))
+            {
+                if (window.InsetsController is { } bars)
+                {
+                    bars.SystemBarsBehavior = (int)WindowInsetsControllerBehavior.ShowTransientBarsBySwipe;
+                    bars.Hide(WindowInsets.Type.SystemBars());
+                }
+            }
+            else
+            {
+                // API 29 predates WindowInsetsController.
+                window.DecorView.SystemUiFlags =
+                    SystemUiFlags.Fullscreen | SystemUiFlags.HideNavigation | SystemUiFlags.ImmersiveSticky;
+            }
+        }
+#endif
         _focused = hasFocus;
         Sync(cancel: !hasFocus);
     }
@@ -232,18 +359,70 @@ public sealed unsafe class MainActivity : Activity, ISurfaceHolderCallback, Chor
         base.OnPause();
     }
 
+    private void ReleasePointer(int x, int y)
+    {
+        ResetPointer();
+        int status = NovaAndroidInput(KindUncapture, 1, x, y);
+#if NOVA_GAME_TOUCH_TRACE
+        Log.Info("NovaAndroid", $"NOVA_TOUCH release status={status}");
+#endif
+        if (status == Capacity)
+        {
+            _releasePending = true;
+            _releaseX = x;
+            _releaseY = y;
+        }
+        else if (status != 0) Fail("NovaAndroidInput", status);
+    }
+
+#if NOVA_GAME_TOUCH_TRACE
+    // Diagnose routing without retaining events, coordinates or pointer identifiers.
+    private static bool TraceEdge(MotionEvent? e) =>
+        e?.ActionMasked is MotionEventActions.Down or MotionEventActions.Up
+            or MotionEventActions.PointerUp or MotionEventActions.Cancel;
+
+    public override bool DispatchTouchEvent(MotionEvent? e)
+    {
+        if (!TraceEdge(e)) return base.DispatchTouchEvent(e);
+        var action = e!.ActionMasked;
+        Log.Info("NovaAndroid", $"NOVA_TOUCH dispatch action={action}");
+        bool handled = base.DispatchTouchEvent(e);
+        Log.Info("NovaAndroid", $"NOVA_TOUCH return action={action} handled={handled}");
+        return handled;
+    }
+#endif
+
     public override bool OnTouchEvent(MotionEvent? e)
     {
-        if (!Active || e == null) return base.OnTouchEvent(e);
+#if NOVA_GAME_TOUCH_TRACE
+        if (TraceEdge(e))
+        {
+            Log.Info("NovaAndroid", $"NOVA_TOUCH callback action={e!.ActionMasked}");
+            if (!Active || _view == null)
+            {
+                string reason = !_started ? "not-started" : _finishing ? "finishing" : !_focused ? "unfocused"
+                    : !_visible ? "hidden" : _window == 0 ? "no-window" : _view == null ? "no-view" : "no-size";
+                Log.Info("NovaAndroid", $"NOVA_TOUCH reject reason={reason}");
+            }
+        }
+#endif
+        if (!Active || e == null || _view == null) return base.OnTouchEvent(e);
         int index = e.ActionIndex;
         int pid = e.GetPointerId(index);
-        int x = (int)e.GetX(index);
-        int y = (int)e.GetY(index);
+        // Activity events use window coordinates. Insets can change after
+        // rotation, focus changes or a system bar gesture.
+        _view.GetLocationInWindow(_surfaceOrigin);
+        int x = (int)MathF.Floor(e.GetX(index) - _surfaceOrigin[0]);
+        int y = (int)MathF.Floor(e.GetY(index) - _surfaceOrigin[1]);
         switch (e.ActionMasked)
         {
-            case MotionEventActions.Down when !_pointerDown && !_retryState &&
+            case MotionEventActions.Down when !_pointerDown && !_releasePending && !_retryState &&
                                                x >= 0 && y >= 0 && x < _width && y < _height:
                 int capture = NovaAndroidInput(KindCapture, 1, x, y);
+#if NOVA_GAME_TOUCH_TRACE
+                Log.Info("NovaAndroid", $"NOVA_TOUCH capture status={capture}");
+#endif
+                if (capture == Capacity) return false;
                 if (capture != 0)
                 {
                     Fail("NovaAndroidInput", capture);
@@ -253,14 +432,21 @@ public sealed unsafe class MainActivity : Activity, ISurfaceHolderCallback, Chor
                 _pointerId = pid;
                 return true;
             case MotionEventActions.Up or MotionEventActions.PointerUp when _pointerDown && pid == _pointerId:
-                ResetPointer();
-                int uncapture = NovaAndroidInput(KindUncapture, 1, x, y);
-                if (uncapture != 0) Fail("NovaAndroidInput", uncapture);
+                ReleasePointer(x, y);
                 return true;
-            case MotionEventActions.Cancel when _pointerDown:
+            case MotionEventActions.Cancel when _pointerDown || _releasePending:
                 Sync(cancel: true);
                 return true;
         }
+#if NOVA_GAME_TOUCH_TRACE
+        if (TraceEdge(e))
+        {
+            string reason = e.ActionMasked == MotionEventActions.Down
+                ? _pointerDown ? "captured" : _releasePending ? "release-pending" : _retryState ? "state-pending" : "outside"
+                : _pointerDown ? "other-pointer" : "no-capture";
+            Log.Info("NovaAndroid", $"NOVA_TOUCH reject reason={reason}");
+        }
+#endif
         return base.OnTouchEvent(e);
     }
 
@@ -282,6 +468,7 @@ public sealed unsafe class MainActivity : Activity, ISurfaceHolderCallback, Chor
             _retryState = true;
         }
         else if (status != 0) Fail("NovaAndroidTick", status);
+        else if (_releasePending) ReleasePointer(_releaseX, _releaseY);
         Schedule();
     }
 
@@ -289,7 +476,8 @@ public sealed unsafe class MainActivity : Activity, ISurfaceHolderCallback, Chor
     {
         _finishing = true;
         CancelFrame();
-        while (NovaAndroidStop() == 1) System.Threading.Thread.Yield();
+        if (_waiting == this) _waiting = null;
+        if (!_stopPosted) PumpStop();
         if (_window != 0)
         {
             ANativeWindow_release(_window);

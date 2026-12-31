@@ -13,13 +13,29 @@
     <RunAOTCompilation>false</RunAOTCompilation>
     <WasmBuildNative>true</WasmBuildNative>
     <EmccExtraLDFlags>-Wl,-Map=nova.map @WEBGL_FLAGS@</EmccExtraLDFlags>
+    <DefineConstants Condition="'@NOVA_WEB_HALO@' == 'ON'">$(DefineConstants);NOVA_WEB_HALO</DefineConstants>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
   </PropertyGroup>
+  <!-- Game sources copied into a project override the matching SDK modules. -->
+  <ItemGroup>
+    <ProjectGame Include="project/**/Nova.Game.cs" />
+    <ProjectUI Include="project/**/Nova.UI.cs" />
+    <ProjectVfx Include="project/**/Nova.Vfx.cs" />
+    <ProjectSpatial Include="project/**/Nova.Spatial.cs" />
+    <Compile Include="sdk/Nova.UI.cs"
+             Condition="'@(ProjectGame)' != '' and '@(ProjectUI)' == '' and Exists('sdk/Nova.UI.cs')" />
+    <Compile Include="sdk/Nova.Vfx.cs"
+             Condition="'@(ProjectGame)' != '' and '@(ProjectVfx)' == '' and Exists('sdk/Nova.Vfx.cs')" />
+    <Compile Include="sdk/Nova.Spatial.cs"
+             Condition="'@(ProjectGame)' != '' and '@(ProjectSpatial)' == '' and Exists('sdk/Nova.Spatial.cs')" />
+  </ItemGroup>
   <ItemGroup>
     <SourceRoot Include="$(MSBuildProjectDirectory)/" />
     <Compile Include="Browser.cs;Game.cs;sdk/Nova.Language.cs;sdk/Nova.Language.g.cs" />
+    <Compile Include="project/**/*.cs" />
     <NativeFileReference Include="sdk/nova_web_bridge.a" />
-    <NativeFileReference Include="sdk/libnova_graphics.a;sdk/libnova_language.a;sdk/libnova_halo.a" />
+    <NativeFileReference Include="sdk/libnova_graphics.a;sdk/libnova_language.a" />
+    <NativeFileReference Include="sdk/libnova_halo.a" Condition="'@NOVA_WEB_HALO@' == 'ON'" />
     <NativeFileReference Include="sdk/libnova_world_resources.a;sdk/libnova_world.a;sdk/libnova_resources.a;sdk/libnova_runtime.a" />
   </ItemGroup>
 </Project>

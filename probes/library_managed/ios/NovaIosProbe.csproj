@@ -22,6 +22,7 @@
 
   <ItemGroup>
     <Compile Include="Program.cs" />
+    <None Include="Info.plist" LogicalName="Info.plist" />
     <Compile Include="../shared/Transport.cs" Link="Transport.cs" />
 
     <!-- Direct static P/Invoke bindings for NativeAOT: zero dynamic library loading. -->

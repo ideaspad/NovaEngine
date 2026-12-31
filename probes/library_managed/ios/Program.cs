@@ -6,23 +6,25 @@ using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+#if !NOVA_LB03_HOST
 using System.Runtime.Versioning;
 using System.Threading;
-using CoreGraphics;
 using Foundation;
 using UIKit;
 
 [assembly: SupportedOSPlatform("ios15.0")]
+#endif
 
 namespace Nova.Probe;
 
+#if !NOVA_LB03_HOST
 public static class Program
 {
     private const string TransportLibrary = "nova_transport";
     private const string InternalLibrary = "__Internal";
     private static int _resolverInstalled;
 
-    internal static void EnsureStaticResolver()
+    private static void EnsureStaticResolver()
     {
         if (Interlocked.Exchange(ref _resolverInstalled, 1) != 0)
         {
@@ -37,6 +39,7 @@ public static class Program
 
     [DynamicDependency(DynamicallyAccessedMemberTypes.PublicMethods | DynamicallyAccessedMemberTypes.NonPublicMethods, typeof(Transport))]
     [DynamicDependency(DynamicallyAccessedMemberTypes.All, typeof(AppDelegate))]
+    [DynamicDependency(DynamicallyAccessedMemberTypes.All, typeof(ProbeSceneDelegate))]
     [DynamicDependency(DynamicallyAccessedMemberTypes.All, typeof(ProbeViewController))]
     public static void Main(string[] args)
     {
@@ -48,52 +51,131 @@ public static class Program
 [Register("AppDelegate")]
 public sealed class AppDelegate : UIApplicationDelegate
 {
+    public override void WillTerminate(UIApplication application)
+    {
+        foreach (UIScene scene in application.ConnectedScenes)
+        {
+            if (scene.Delegate is ProbeSceneDelegate owner)
+            {
+                owner.Shutdown();
+            }
+        }
+    }
+}
+
+[Register("ProbeSceneDelegate")]
+public sealed class ProbeSceneDelegate : UIWindowSceneDelegate
+{
     private ProbeViewController? _controller;
 
     public override UIWindow? Window { get; set; }
 
-    public override bool FinishedLaunching(UIApplication application, NSDictionary? launchOptions)
+    public override void WillConnect(UIScene scene, UISceneSession session, UISceneConnectionOptions options)
     {
-        _controller = new ProbeViewController();
-        Window = new UIWindow(UIScreen.MainScreen.Bounds)
+        if (scene is not UIWindowScene windowScene || Window != null)
         {
-            RootViewController = _controller
-        };
+            return;
+        }
+        _controller = new ProbeViewController();
+        Window = new UIWindow(windowScene) { RootViewController = _controller };
         Window.MakeKeyAndVisible();
         _controller.ReportCreated();
-        if (application.ApplicationState == UIApplicationState.Active)
+        if (scene.ActivationState == UISceneActivationState.ForegroundActive)
         {
             _controller.OnResume();
         }
-        return true;
     }
 
-    public override void OnActivated(UIApplication application)
-    {
-        _controller?.OnResume();
-    }
+    public override void WillResignActive(UIScene scene) => _controller?.OnPause();
+    public override void DidEnterBackground(UIScene scene) => _controller?.OnBackground();
+    public override void DidBecomeActive(UIScene scene) => _controller?.OnResume();
+    public override void DidDisconnect(UIScene scene) => Shutdown();
 
-    public override void OnResignActive(UIApplication application)
-    {
-        _controller?.OnPause();
-    }
-
-    public override void DidEnterBackground(UIApplication application)
-    {
-        _controller?.OnPause();
-    }
-
-    public override void WillTerminate(UIApplication application)
+    internal void Shutdown()
     {
         _controller?.OnTerminate();
+        _controller = null;
+        Window = null;
     }
 }
 
-// TEST-010-07 / LBPORT-03: Only the view controller owns the native probe runtime token across
-// iOS foreground/background transitions. Trimming preserves both Transport.Run and Count.
 [Register("ProbeViewController")]
-internal sealed unsafe class ProbeViewController : UIViewController
+internal sealed class ProbeViewController : UIViewController
 {
+    private UILabel? _label;
+    private UILongPressGestureRecognizer? _finishSession;
+    private readonly ProbeLifecycle _session;
+
+    public ProbeViewController()
+    {
+        _session = new ProbeLifecycle(Report, Architecture.Arm64);
+    }
+
+    public void ReportCreated() => _session.ReportCreated();
+    public void OnResume() => _session.OnResume();
+    public void OnPause() => _session.OnPause();
+    public void OnTerminate() => _session.OnTerminate();
+
+    public void OnBackground()
+    {
+        // Losing focus alone (e.g. Control Center) must not satisfy the device gate.
+        if (!_session.Terminated)
+        {
+            _session.OnPause();
+            Report("scene background");
+        }
+    }
+
+    private void Report(string message)
+    {
+        string bundleId = NSBundle.MainBundle.BundleIdentifier ?? "org.novaengine.lbport03";
+        Console.WriteLine($"NOVA_LB03 {bundleId} {Environment.ProcessId} {message}");
+        if (_label != null)
+        {
+            _label.Text = message;
+        }
+    }
+
+    public override void LoadView()
+    {
+        var root = new UIView()
+        {
+            BackgroundColor = UIColor.Black
+        };
+        _label = new UILabel(root.Bounds)
+        {
+            TextColor = UIColor.White,
+            Lines = 0,
+            AutoresizingMask = UIViewAutoresizing.FlexibleWidth | UIViewAutoresizing.FlexibleHeight
+        };
+        root.AddSubview(_label);
+        // The OS may kill a backgrounded process without WillTerminate.
+        // End the capture while the foreground console is still attached.
+        _finishSession = new UILongPressGestureRecognizer(gesture =>
+        {
+            if (gesture.State == UIGestureRecognizerState.Began)
+            {
+                OnTerminate();
+            }
+        }) { NumberOfTouchesRequired = 3, MinimumPressDuration = 1.5 };
+        root.AddGestureRecognizer(_finishSession);
+        View = root;
+    }
+}
+#endif
+
+// TEST-010-07. Keep the token, dispatch and cleanup logic identical on device and host.
+internal sealed unsafe class ProbeLifecycle
+{
+    private readonly Action<string> _report;
+    private readonly Architecture _architecture;
+
+    internal ProbeLifecycle(Action<string> report, Architecture architecture)
+    {
+        _report = report;
+        _architecture = architecture;
+    }
+
     private const string Library = "__Internal";
     private const uint Ok = 0;
     private const uint Stale = 3;
@@ -104,7 +186,8 @@ internal sealed unsafe class ProbeViewController : UIViewController
     private bool _active;
     private bool _resumed;
     private bool _terminated;
-    private UILabel? _label;
+
+    internal bool Terminated => _terminated;
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
     private static extern uint NovaProbeOpen(out uint id, out uint generation);
@@ -118,19 +201,18 @@ internal sealed unsafe class ProbeViewController : UIViewController
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
     private static uint Count(nint cookie, uint id, uint generation, uint serial)
     {
-        if (cookie == nint.Zero || id == 0 || generation == 0)
+        if (cookie == nint.Zero || id == 0 || generation == 0 || serial != 1)
         {
             return Stale;
         }
         ++*(uint*)cookie;
-        return serial == 1 ? Ok : Stale;
+        return Ok;
     }
 
     [DynamicDependency(DynamicallyAccessedMemberTypes.PublicMethods | DynamicallyAccessedMemberTypes.NonPublicMethods, typeof(Transport))]
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static int RunSharedTransport(out string capturedOutput)
     {
-        Program.EnsureStaticResolver();
         TextWriter previousOut = Console.Out;
         TextWriter previousErr = Console.Error;
         using var buffer = new StringWriter();
@@ -149,32 +231,6 @@ internal sealed unsafe class ProbeViewController : UIViewController
         }
     }
 
-    private void Report(string message)
-    {
-        string bundleId = NSBundle.MainBundle.BundleIdentifier ?? "org.novaengine.lbport03";
-        Console.WriteLine($"NOVA_LB03 {bundleId} {Environment.ProcessId} {message}");
-        if (_label != null)
-        {
-            _label.Text = message;
-        }
-    }
-
-    public override void LoadView()
-    {
-        var root = new UIView(UIScreen.MainScreen.Bounds)
-        {
-            BackgroundColor = UIColor.Black
-        };
-        _label = new UILabel(root.Bounds)
-        {
-            TextColor = UIColor.White,
-            Lines = 0,
-            AutoresizingMask = UIViewAutoresizing.FlexibleWidth | UIViewAutoresizing.FlexibleHeight
-        };
-        root.AddSubview(_label);
-        View = root;
-    }
-
     public void ReportCreated()
     {
         if (_created)
@@ -182,7 +238,7 @@ internal sealed unsafe class ProbeViewController : UIViewController
             return;
         }
         _created = true;
-        Report($"create {RuntimeInformation.FrameworkDescription} {RuntimeInformation.ProcessArchitecture} ptrBits={IntPtr.Size * 8}");
+        _report($"create {RuntimeInformation.FrameworkDescription} {RuntimeInformation.ProcessArchitecture} ptrBits={IntPtr.Size * 8}");
     }
 
     public void OnResume()
@@ -193,9 +249,9 @@ internal sealed unsafe class ProbeViewController : UIViewController
         }
         try
         {
-            if (IntPtr.Size != 8 || RuntimeInformation.ProcessArchitecture != Architecture.Arm64)
+            if (IntPtr.Size != 8 || RuntimeInformation.ProcessArchitecture != _architecture)
             {
-                throw new InvalidOperationException($"expected 64-bit Arm64, got {RuntimeInformation.ProcessArchitecture} ({IntPtr.Size * 8}-bit)");
+                throw new InvalidOperationException($"expected 64-bit {_architecture}, got {RuntimeInformation.ProcessArchitecture} ({IntPtr.Size * 8}-bit)");
             }
 
             int transportStatus = RunSharedTransport(out string v04Line);
@@ -205,7 +261,7 @@ internal sealed unsafe class ProbeViewController : UIViewController
             }
             if (!string.IsNullOrEmpty(v04Line))
             {
-                Report(v04Line);
+                _report(v04Line);
             }
 
             uint previousId = _id;
@@ -218,7 +274,7 @@ internal sealed unsafe class ProbeViewController : UIViewController
 
             if (previousId == 0)
             {
-                Report($"ready V04 token={_id}/{_generation}");
+                _report($"ready V04 token={_id}/{_generation}");
                 return;
             }
             if (previousId == _id && previousGeneration == _generation)
@@ -229,13 +285,16 @@ internal sealed unsafe class ProbeViewController : UIViewController
             // Keep only the previous value token across pause/resume. Dispatch borrows this
             // stack counter synchronously on the main thread and must never invoke stale tokens.
             uint calls = 0;
+            int attempted = 0, rejected = 0;
             delegate* unmanaged[Cdecl]<nint, uint, uint, uint, uint> completion = &Count;
-            for (int replay = 0; replay < 2; ++replay)
+            while (attempted < 2)
             {
+                ++attempted;
                 if (NovaProbeDispatch(previousId, previousGeneration, 1, (nint)(&calls), (nint)completion) != Stale || calls != 0)
                 {
                     throw new InvalidOperationException("late callback delivered to stale token");
                 }
+                ++rejected;
             }
             uint staleDelivered = calls;
             if (NovaProbeDispatch(_id, _generation, 2, (nint)(&calls), (nint)completion) != Stale || calls != 0)
@@ -248,11 +307,11 @@ internal sealed unsafe class ProbeViewController : UIViewController
             }
 
             _resumed = true;
-            Report($"resumed V04 token={_id}/{_generation} stale={staleDelivered} callbacks={calls}");
+            _report($"resumed V04 token={_id}/{_generation} stale={staleDelivered} callbacks={calls} attempted={attempted} rejected={rejected}");
         }
         catch (Exception error)
         {
-            Report($"FAIL {error.GetType().Name}: {error.Message}");
+            _report($"FAIL {error.GetType().Name}: {error.Message}");
         }
     }
 
@@ -268,16 +327,16 @@ internal sealed unsafe class ProbeViewController : UIViewController
             if (status == Ok)
             {
                 _active = false;
-                Report($"paused token={_id}/{_generation}");
+                _report($"paused token={_id}/{_generation}");
             }
             else
             {
-                Report($"FAIL close status={status}");
+                _report($"FAIL close status={status}");
             }
         }
         catch (Exception error)
         {
-            Report($"FAIL {error.GetType().Name}: {error.Message}");
+            _report($"FAIL {error.GetType().Name}: {error.Message}");
         }
     }
 
@@ -292,6 +351,6 @@ internal sealed unsafe class ProbeViewController : UIViewController
         {
             OnPause();
         }
-        Report(!_active && _resumed ? "destroyed" : "FAIL incomplete lifetime");
+        _report(!_active && _resumed ? "destroyed" : "FAIL incomplete lifetime");
     }
 }

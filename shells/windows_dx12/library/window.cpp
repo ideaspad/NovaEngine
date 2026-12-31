@@ -5,6 +5,11 @@
 namespace nova::win32 {
 namespace {
 constexpr wchar_t kClass[] = L"NovaLibraryD3D12";
+// Indices are game input codes, shared with the browser host. Key and
+// pointer masks are independent, so Left and pointer 1 can be held together.
+constexpr WPARAM kKeys[] = {VK_SPACE, VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN, 'Z', 'R', VK_RETURN, 'W', 'A', 'S', 'D'};
+constexpr uint32_t kKeyCount = sizeof(kKeys) / sizeof(kKeys[0]);
+static_assert(kKeyCount <= 64);
 
 const char* Result(InputResult result) noexcept {
     switch (result) {
@@ -103,8 +108,8 @@ void Window::DropCapture(HWND window) noexcept {
 
 // DXGI may dispatch synchronous window messages inside Present or Resize.
 // Only copy their data here. Runtime entry is always deferred until idle.
-void Window::Record(HWND window, UINT message, Type type, bool active, LPARAM position) noexcept {
-    if (m_closing) {
+void Window::Record(HWND window, UINT message, Type type, bool active, LPARAM position, uint32_t keyCode) noexcept {
+    if (m_closing || (m_overflow && type != Type::Close)) {
         return;
     }
     // A modal sizing loop can deliver many adjacent resize notifications.
@@ -113,9 +118,19 @@ void Window::Record(HWND window, UINT message, Type type, bool active, LPARAM po
         m_events[m_count - 1].active == active) {
         --m_count;
     }
+    // Poll limits posted traffic. Synchronous messages can still exhaust
+    // the local buffer. Never retain only half a press/release pair. Cancel
+    // the generation at the next safe boundary and reconcile native state.
+    if (m_count == sizeof(m_events) / sizeof(m_events[0])) {
+        m_count = 0;
+        m_deferred = 0;
+        m_overflow = true;
+        if (type != Type::Close) {
+            type = Type::Cancel;
+        }
+    }
     RECT client{};
-    if (m_count == sizeof(m_events) / sizeof(m_events[0]) || !GetClientRect(window, &client) || client.right < 0 ||
-        client.bottom < 0) {
+    if (!GetClientRect(window, &client) || client.right < 0 || client.bottom < 0) {
         m_failed = true;
         return;
     }
@@ -129,7 +144,8 @@ void Window::Record(HWND window, UINT message, Type type, bool active, LPARAM po
              message,
              GetDpiForWindow(window),
              m_clock.Now(),
-             ++m_sequence};
+             ++m_sequence,
+             keyCode};
 }
 
 LRESULT CALLBACK Window::Procedure(HWND window, UINT message, WPARAM key, LPARAM data) noexcept {
@@ -191,9 +207,12 @@ LRESULT CALLBACK Window::Procedure(HWND window, UINT message, WPARAM key, LPARAM
         }
         case WM_KEYDOWN:
         case WM_KEYUP:
-            if (key == VK_SPACE) {
+            for (uint32_t code = 0; code < kKeyCount; ++code) {
+                if (key != kKeys[code]) {
+                    continue;
+                }
                 if (message == WM_KEYUP || !(data & (1u << 30))) {
-                    self->Record(window, message, Type::Key, message == WM_KEYDOWN);
+                    self->Record(window, message, Type::Key, message == WM_KEYDOWN, 0, code);
                 }
                 return 0;
             }
@@ -228,7 +247,10 @@ LRESULT CALLBACK Window::Procedure(HWND window, UINT message, WPARAM key, LPARAM
 
 bool Window::Poll() noexcept {
     MSG message{};
-    for (uint32_t i = 0; i < 32 && PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE); ++i) {
+    for (uint32_t i = 0; i < 32 && m_count < sizeof(m_events) / sizeof(m_events[0]); ++i) {
+        if (!PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+            break;
+        }
         if (message.message == WM_QUIT) {
             Record(m_handle, WM_QUIT, Type::Close);
             m_closing = true;
@@ -260,31 +282,44 @@ bool Window::Read(RuntimeToken runtime) noexcept {
     }
 }
 
-bool Window::Route(RuntimeToken runtime, const Event& event) noexcept {
+Status Window::Route(RuntimeToken runtime, const Event& event) noexcept {
     InputState state{};
     if (QueryInput(runtime, state) != Status::Ok) {
-        return false;
+        return Status::Failed;
     }
     const bool pointer = event.type == Type::Pointer;
-    const uint32_t code = pointer ? 1u : 0u;
+    const uint32_t code = pointer ? 1u : event.keyCode;
     const InputKind kind = pointer ? (event.active ? InputKind::Capture : InputKind::Uncapture)
                                    : (event.active ? InputKind::Press : InputKind::Release);
     const char* action = pointer ? (event.active ? "capture" : "uncapture") : (event.active ? "press" : "release");
     const uint64_t mask = pointer ? state.captured : state.pressed;
     const bool duplicate = state.focused && ((mask & (uint64_t{1} << code)) != 0) == event.active;
     uint64_t serial = 0;
-    const Status status = duplicate ? Status::Stale : QueueInput(runtime, {state.generation, kind, code}, serial);
     // With PMv2 the signed mouse coordinates are already client pixels.
-    // The full client is the click target, including after a resize.
+    // Keep out-of-bounds positions when releasing a captured pointer.
+    const InputEdge edge{state.generation, kind, code, false, event.x, event.y, pointer};
+    Status status = duplicate ? Status::Stale : QueueInput(runtime, edge, serial);
+    if (status == Status::Capacity) {
+        const uint64_t received = m_received;
+        if (!Read(runtime) || m_submitted == UINT64_MAX) {
+            return Status::Failed;
+        }
+        if (received != m_received) {
+            status = QueueInput(runtime, edge, serial);
+        }
+        if (status == Status::Capacity) {
+            return status;
+        }
+    }
     printf("WIN_INPUT event=%llu ns=%llu message=%u action=%s code=%u serial=%llu generation=%llu status=%u "
            "x=%d y=%d width=%u height=%u dpi=%u\n",
            event.sequence, event.stampNs, event.message, action, code, serial, state.generation,
            static_cast<unsigned>(status), event.x, event.y, event.width, event.height, event.dpi);
     if (status == Status::Ok) {
-        return serial == ++m_submitted;
+        return serial == ++m_submitted ? Status::Ok : Status::Failed;
     }
     // A release arriving after focus cancellation belongs to a retired edge.
-    return duplicate || (!state.focused && status == Status::Unavailable);
+    return (duplicate || (!state.focused && status == Status::Unavailable)) ? Status::Ok : Status::Failed;
 }
 
 bool Window::Sync(RuntimeToken runtime, const Event& event) noexcept {
@@ -349,14 +384,34 @@ bool Window::Sync(RuntimeToken runtime, const Event& event) noexcept {
 }
 
 bool Window::Apply(RuntimeToken runtime) noexcept {
+    if (m_overflow) {
+        DropCapture(m_handle);
+        fprintf(stderr, "WIN_OVERFLOW event=%llu action=cancel\n", m_sequence);
+        m_overflow = false;
+    }
+    // Compact unaccepted edges in place. A focus/capture loss or close
+    // invalidates the deferred tail as well as the runtime's accepted input.
+    m_deferred = 0;
     for (uint32_t i = 0; i < m_count; ++i) {
         const Event& event = m_events[i];
         const bool edge = event.type == Type::Key || event.type == Type::Pointer;
-        if (!(edge ? Route(runtime, event) : Sync(runtime, event))) {
-            return false;
+        if (edge) {
+            const Status status = m_deferred ? Status::Capacity : Route(runtime, event);
+            if (status == Status::Capacity) {
+                m_events[m_deferred++] = event;
+            } else if (status != Status::Ok) {
+                return false;
+            }
+        } else {
+            if (!Sync(runtime, event)) {
+                return false;
+            }
+            if (!Active() || event.type == Type::Cancel) {
+                m_deferred = 0;
+            }
         }
     }
-    m_count = 0;
+    m_count = m_deferred;
     if (m_closing) {
         return !m_failed;
     }
