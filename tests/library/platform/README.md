@@ -6,7 +6,7 @@
 
 ## 准备输入
 
-1. 从 [project](project/) 复制四个游戏文件到空白仓外目录。公共项目桥接为 `project.h` 和 `project.cpp`。C++ 入口使用 `native.cpp`，C# 入口使用 `Game.cs` 的 `Desktop.Game.Enter`。两个构建档均用同一份输入。这个入口针对随附双语言项目布局，额外文件或缺件都会拒绝。
+1. 从 [project](project/) 复制游戏文件到空白仓外源码目录。根目录保留公共桥接 `project.h` 和 `project.cpp`。原生构建需要根目录的 `native.cpp`，托管构建需要根目录 `Game.cs` 的 `Desktop.Game.Enter`，双语言矩阵保留两者。其余 `.cpp` 在两种构建中递归编译，托管构建还会递归编译所有 `.cs`。可以按子目录拆分，例如 `actors/Player.cs`、`physics/Player.cpp` 和 `physics/Player.h`。支持 `.hpp` 头文件。文件和目录名使用文字、数字、下划线、加号、连字符、点和空格，不能以点或空格结尾，大小写折叠后不能重名。构建输出、资源和其他文件放在源码目录外。构建回执按相对路径记录全部源码哈希，含未启用语言的入口。修改源码后重新构建，更新平台模板后重新导出工具包。
 2. 将匹配同版的安装前缀按以下布局装配到独立目录 `sdk/`。旁边的 `sdk.json` 是从 SDK 生产者取得的清单，键为相对于 `sdk/` 的 POSIX 路径，值为小写 SHA-256。生产者核对过的清单摘要另存。安装时对实际文件做全量比较。开发库不开故障注入或跟踪，发行库开启对应的发行选项。
 
 | 路径 | 安装内容 |
@@ -19,6 +19,51 @@
 
 3. 使用 [09 的工程样例](../../../specs/010-library/contracts/project-sample.md) 构建 A、B 各一份。给每个目标和档位重新选择目录。两份必须有一致的目标、档位、ABI、内容构建计划和兼容摘要，目录版本须不同。分别提供发布时冻结的 `delivery.json` 摘要。开发目录还必须带有匹配的 `sources.json`，发行目录不得携带该文件。
 4. 各次任务使用不同仓外目录，程序返回非零时保留现场。检查 SDK、源码、工具和编译环境的来源后再启动构建。摘要用来确认与之前冻结的输入一致。不要从待验证目录现场重算一个新摘要当作批准依据。
+
+如需只构建托管游戏，可将 [Game.cs](../gameplay/Game.cs)、[Player.cs](../gameplay/Player.cs) 和 [project.h](../gameplay/project.h) 放进同一个仓外空目录，再复制 [Nova.Game.cs](../../../sdk/csharp/Nova.Game.cs) 并将 [Nova.Game.cpp](../../../sdk/csharp/Nova.Game.cpp) 复制为 `project.cpp`。把下文的 `$game` 设为该目录，`$language` 设为 `managed`。这个五文件工程沿用下述两份内容，使用帧输入和精灵绘制接口。它没有原生入口，不能作为双语言验收矩阵的输入。
+
+## 在仓外从当前检出目录生成桌面 SDK
+
+[build_desktop_sdk.py](build_desktop_sdk.py) 逐件配置、构建和安装公开组件。使用 Python 3.11+、CMake 3.23+ 和 Ninja，从仓库根执行。输出目录必须尚不存在。Windows 需要 x64 MSVC 开发环境和 DXC，`$hostfxr` 指向 .NET 10 win-x64 宿主包中包含 hostfxr.h 和 coreclr_delegates.h 的 native 目录。Web 使用[配套工具和缓存](../../../ci/library/web/README.md)，本次验证使用 .NET 10 wasm-tools 提供的 Emscripten 3.1.56。
+
+```powershell
+$make = 'tests/library/platform/build_desktop_sdk.py'
+python -B $make --target windows --hostfxr $hostfxr --out "$run/windows" --jobs 4
+python -B $make --target web --emscripten $em --cache $cache --build-node $buildNode --out "$run/web" --jobs 4
+```
+
+每次成功输出的 JSON 中，`sdk` 是交给 export 的清单摘要，`languageBuildId` 是语言绑定标识。分别保存两次输出。安装树是目标输出目录下的 `sdk/`，同级保存 `sdk.json`、`commands.jsonl` 和 `logs/`。若 Web 链接器忽略 `-Map=nova.map`，保留失败日志并使用支持该参数的工具链重新构建 SDK 和应用。不要补写链接图。
+
+Windows 配置从当前开发环境取得 `cl.exe` 的绝对路径。独立 Runtime 使用[单对象规则](../../../tools/project_builder/nova_builder/library_runtime.cmake)，其余组件由[多对象规则](windows_sdk.cmake)固定编译路径和归档成员次序。成员按序号分目录，保留原文件名，允许不同源码生成同名对象。编译器和建库工具均须支持确定性选项。安装后立即用分发器的路径检查核对 `nova_runtime.lib`，失败时保留日志并停止。无需手工重编或替换库。
+
+中文与空格可直接用于工程根、SDK、输出目录和工具路径。[CMake 工作目录处理](../../../tools/project_builder/nova_builder/cmake_work.py)在 Windows 路径需要隔离时为子进程选择临时目录。源码、安装前缀、回执和实际部署目录仍按命令行选择。使用 `EM_CACHE` 时确保缓存已初始化，导出器在切换目录前解析相对路径。发生错误时保留日志和外部构建目录，另选全新输出重跑。复测默认的“重定位 SDK”目录时不要传 `--sdk-folder`。
+
+从第三方工程直接执行 `cmake` 时，编译器发现早于 SDK 加载。Windows 实测版本和旧版启动方式见[直接调用 CMake](../../../specs/010-library/contracts/sdk.md#直接调用-cmake)。下方重定位测试同时覆盖无仓库依赖的外部消费者、同名包冲突、重复配置和恢复。
+
+```powershell
+python -B tests/library/build/test_cmake_relocation.py -v
+python -B tests/library/platform/test_desktop_sdk.py -v
+python -I -B -S tests/library/build/run_native.py --sdk $distribution --vs-root $vsRoot --out $nativeOut
+python -I -B -S tests/library/build/run_web.py --sdk $distribution --toolchain $emscriptenCMake --node $node --out $webOut
+```
+
+上述 `$distribution` 是下节生成的两端最小分发 ZIP。`$vsRoot` 是带 v143 的 Visual Studio 安装目录。`$emscriptenCMake` 指向 `Emscripten.cmake`，`$node` 指向 Node 可执行文件。两端输出均为新的仓外绝对路径。
+
+如需交付任务 09 的最小 SDK，将两端 Runtime 安装目录和同版工具前缀 `$tools` 交给[分发器](../../../tools/project_builder/nova_library_sdk.py)。工具前缀应包含 `share/NovaMetadata/library_metadata.py` 和 `share/NovaModules/generate.py`。固定工具链与源码，在两个新目录重复构建后比较 ZIP 文件的 SHA-256。完整应用 SDK 的清单摘要应分别记录。
+
+```powershell
+python -I -B -S tools/project_builder/nova_library_sdk.py --windows "$run/windows/sdk/runtime" --web "$run/web/sdk/runtime" --tools $tools --out "$run/sdk.zip"
+```
+
+## 回放历史重建与当前交付
+
+[check_rebuilt_matrix.py](web/check_rebuilt_matrix.py) 读取两份独立冻结的矩阵及各自同级的 `packages/`。支持 Web 四包或 Windows 和 Web 八包。旧版使用包含历史缺陷的实际构建，新版使用修复后的构建。两次使用相同项目、工具及 P/Q 内容。每次重建保留独立摘要，原始 b3 回归仍使用其原始输入。
+
+```powershell
+python -B tests/library/platform/web/check_rebuilt_matrix.py --historical "$old/matrix.json" --historical-pin $oldPin --current "$new/matrix.json" --current-pin $newPin
+```
+
+脚本逐件回读 ZIP 和回执，并要求旧发行档重现原生 Wasm 中的来源文件名、托管 Wasm 和 JS 及其 gzip 副本中的四处来源引用。新版两份发行包不得残留任何发现。开发包必须触发开发接口和来源映射检查。移动侧只用合成事件复核 CDP、触摸、旋转及 WebGL2 的矩阵绑定，临时会话用完即丢弃。空设备矩阵仍返回 BLOCKED，新包须重新实测。
 
 ## Windows 和 Web 的资源库分档
 

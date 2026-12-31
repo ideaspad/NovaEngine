@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -383,7 +384,7 @@ class TestDeterministicEmission(GeneratorTestCase):
                 self.assertIn("#ifdef _WIN32\n#define NOVA_LANG_CALL __cdecl\n#else\n#define NOVA_LANG_CALL\n#endif", c_text)
                 self.assertIn('#ifdef __cplusplus\nextern "C" {\n#endif', c_text)
                 self.assertIn("#define NOVA_LANG_VERSION 1u", c_text)
-                self.assertIn("#define NOVA_LANG_RUNTIME_VERSION 1u", c_text)
+                self.assertIn("#define NOVA_LANG_RUNTIME_VERSION 2u", c_text)
                 self.assertIn("#define NOVA_LANG_HALO_VERSION 1u", c_text)
                 self.assertIn(f"#define NOVA_LANG_HALO_SIGNATURE UINT64_C(0x{desc['signature']})", c_text)
                 expected_digest_bytes = ", ".join(f"0x{b:02x}" for b in bytes.fromhex(desc_digest))
@@ -419,8 +420,8 @@ class TestDeterministicEmission(GeneratorTestCase):
                 # Header words: [version, wordCount, ptrSize, endian, callConv, runtimeVer, haloVer, sigLo, sigHi]
                 sig = int(desc["signature"], 16)
                 expected_sig = [f"0x{sig & 0xffffffff:08x}u", f"0x{sig >> 32:08x}u"]
-                self.assertEqual(c_words[4:9], ["1u", "1u", "1u", *expected_sig])
-                self.assertEqual(cs_words[4:9], ["1u", "1u", "1u", *expected_sig])
+                self.assertEqual(c_words[4:9], ["1u", "2u", "1u", *expected_sig])
+                self.assertEqual(cs_words[4:9], ["1u", "2u", "1u", *expected_sig])
 
                 # Digest words: haloDigest (8) + abiDigest (8) + buildId (8) = indices 9..32
                 expected_digests = (
@@ -497,6 +498,116 @@ class TestDeterministicEmission(GeneratorTestCase):
                 self.assertEqual(manifest["haloDigest"], desc_digest)
                 self.assertEqual(manifest["haloSignature"], meta_manifest["signature"])
                 self.assertEqual(manifest["buildId"], VALID_BUILD_ID)
+
+
+class TestProjectTypes(GeneratorTestCase):
+    def metadata(self, standalone):
+        project = json.loads((METADATA_FIXTURES / "halo.json").read_text(encoding="utf-8"))
+        extra = deepcopy(project["types"][0])
+        extra.update(name="Marker", provider="Markers", guid="1001002003004005", retired=[8])
+        extra.pop("example")
+        extra["fields"][0].update(name="icon", aliases=["image"])
+        extra["fields"][1].update(name="scale", range=[-2, 4], default=1.25, setter="setScale")
+        extra["methods"][3]["name"] = "setScale"
+        extra["fields"].append(dict(id=2**64 - 1, name="event", type="uint32", required=False, default=7,
+                                    direction="inout", unit="ticks", permissions=["create", "read"]))
+        project["definitions"].append(dict(name="Markers", public=["RuntimeCore"]))
+        if standalone:
+            project.update(types=[extra], modules=["Markers"], version=3)
+        else:
+            project["types"].append(extra)
+            project["modules"].append("Markers")
+        path, _ = self.write_description(project, "project.json")
+        history, _ = self.write_description({"types": []}, "history.json")
+        references, _ = self.write_description([], "refs.json")
+        out = self.work / "metadata"
+        result = subprocess.run([sys.executable, "-B", METADATA_GENERATOR, "--project", path, "--history", history,
+                                 "--references", references, "--registration", REGISTRATION_GENERATOR,
+                                 "--platform", "windows", "--out", out], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return out / "description.json", json.loads((out / "manifest.json").read_text(encoding="utf-8"))["digest"]
+
+    def test_second_type_precedes_halo_and_is_bound_to_signature(self):
+        path, digest = self.metadata(False)
+        out = self.work / "out"
+        self.run_direct(description=path, digest=digest, platform="windows", out=out)
+        files = self.read_outputs(out)
+        manifest = json.loads(files["manifest.json"])
+        self.assertEqual([t["name"] for t in manifest["types"]], ["Marker", "Halo"])
+        self.assertEqual(manifest["typeGuid"], "a001002003004005")
+        self.assertEqual(manifest["descriptionDigest"], digest)
+        self.assertIn(b"public struct MarkerDefinition", files["Nova.Language.g.cs"])
+        self.assertIn(b" haloCreate;", files["Nova.Language.g.cs"])
+        self.assertNotIn(b"submittedCount", files["manifest.json"])
+        data = json.loads(path.read_bytes())
+        for label, mutate, message in (
+            ("record", lambda t: t["records"]["Definition"].update(size=128), "signature mismatch"),
+            ("field", lambda t: t["fields"][1].update(name="different"), "layout mismatch"),
+            ("alias", lambda t: t["fields"][0].update(aliases=["scale"]), "duplicate field name or alias"),
+            ("id", lambda t: t["fields"][1].update(id=1, stableId="1"), "duplicate fields ID"),
+            ("private", lambda t: t["fields"][0].update(development=True), "private project field"),
+            ("provider", lambda t: t.update(provider="Absent"), "missing game provider"),
+            ("retired", lambda t: t.update(retiredIds=["1"]), "retired"),
+            ("permission", lambda t: t["fields"][0]["permissions"].append("update"), "permissions"),
+            ("setter", lambda t: t["fields"][1].update(setter="create"), "invalid project setter"),
+            ("name", lambda t: t.update(name="Bad{}"), "invalid project identifier"),
+            ("uint", lambda t: t["fields"][2].update(default=2**32), "invalid uint32 default"),
+            ("range", lambda t: t["fields"][1].update(range=[0, 1]), "invalid project float default"),
+        ):
+            with self.subTest(label=label):
+                broken = deepcopy(data)
+                mutate(broken["types"][0])
+                bad_path, bad_digest = self.write_description(broken)
+                self.assert_direct_fails(message, description=bad_path, digest=bad_digest,
+                                         platform="windows", out=self.work / label)
+
+    def test_types_only_compiles_without_halo_and_preserves_failed_writes(self):
+        path, digest = self.metadata(True)
+        out = self.work / "app"
+        # A relocated copy needs only the two files delivered alongside the SDK.
+        for src in (GENERATOR_PATH, ABI_PATH):
+            shutil.copyfile(src, self.work / src.name)
+        proc = subprocess.run([sys.executable, "-I", "-B", self.work / "generate.py", "--types-only",
+                               "--description", path, "--digest", digest, "--platform", "windows",
+                               "--build-id", VALID_BUILD_ID, "--out", out], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual({p.name for p in out.iterdir()}, {"Nova.Project.g.cs", "project-manifest.json"})
+        manifest = json.loads((out / "project-manifest.json").read_bytes())
+        self.assertEqual(manifest["descriptionVersion"], 3)
+        self.assertEqual(manifest["descriptionDigest"], digest)
+        source = (out / "Nova.Project.g.cs").read_text(encoding="utf-8")
+        for forbidden in ("Halo", "TrySetIcon", "TrySetEvent", "SubmittedCount"):
+            self.assertNotIn(forbidden, source)
+        dotnet = shutil.which("dotnet")
+        if not dotnet:
+            self.skipTest("dotnet SDK required for managed execution")
+        env = dict(os.environ, DOTNET_CLI_HOME=str(self.work / "home"), DOTNET_CLI_TELEMETRY_OPTOUT="1",
+                   DOTNET_NOLOGO="1", DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE="true",
+                   DOTNET_GENERATE_ASPNET_CERTIFICATE="false")
+        version = subprocess.check_output([dotnet, "--version"], cwd=out, text=True, env=env).split(".")[0]
+        (out / "NuGet.Config").write_text("<configuration><packageSources><clear/></packageSources></configuration>",
+                                         encoding="utf-8")
+        (out / "Test.csproj").write_text(f"""<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup>
+<TargetFramework>net{int(version)}.0</TargetFramework><OutputType>Exe</OutputType>
+<TreatWarningsAsErrors>true</TreatWarningsAsErrors></PropertyGroup></Project>""", encoding="utf-8")
+        (out / "Program.cs").write_text("""
+using static Nova.Language.ProjectTypes;
+MarkerDefinition marker = default;
+if (marker.IsCreated || marker.TrySetScale(0)) return 1;
+if (!MarkerDefinition.TryCreate(ref marker, out var bad, new Texture(1)) || bad != 0) return 2;
+if (!marker.IsCreated || marker.FieldIcon.LocalId != null || marker.FieldScale != 1.25f ||
+    marker.FieldEvent != 7 || MarkerDefinition.IdEvent != ulong.MaxValue) return 3;
+if (!marker.TrySetScale(-2) || marker.TrySetScale(4.01f) || marker.TrySetScale(float.NaN)) return 4;
+if (MarkerDefinition.TryCreate(ref marker, out bad, new Texture(0)) || bad != MarkerDefinition.IdIcon) return 5;
+if (MarkerDefinition.TryCreate(ref marker, out bad, new Texture(2), float.PositiveInfinity) ||
+    bad != MarkerDefinition.IdScale || marker.FieldScale != -2 || marker.FieldIcon.Guid != 1) return 6;
+if (!MarkerDefinition.TryCreate(ref marker, out bad, new Texture(3, 0), 4, uint.MaxValue) ||
+    marker.FieldIcon.LocalId != 0 || marker.FieldEvent != uint.MaxValue) return 7;
+return 0;
+""", encoding="utf-8")
+        result = subprocess.run([dotnet, "run", "--configuration", "Release"], cwd=out, capture_output=True,
+                                text=True, env=env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 class TestRetiredFieldIdRejection(GeneratorTestCase):
@@ -1074,6 +1185,7 @@ class TestContractAndAbiValidation(GeneratorTestCase):
         cases = (
             ("bad_call_conv", make_case(lambda a: a.update(callConvention="stdcall")), "unsupported transport version or calling convention"),
             ("bad_abi_ver", make_case(lambda a: a.update(abiVersion=2)), "unsupported transport version or calling convention"),
+            ("stale_runtime", make_case(lambda a: a.update(runtimeVersion=1)), "unsupported transport version or calling convention"),
             ("bad_status_bool", make_case(lambda a: a["statusCodes"].update(Incompatible=True)), "invalid status values"),
             ("bad_status_gap", make_case(lambda a: a["statusCodes"].update(InvalidUtf8=99)), "invalid status values"),
             ("bad_status_name", make_case(lambda a: a.update(statusCodes={"ok": 0, **{k: v for k, v in a["statusCodes"].items() if k != "Ok"}})), "invalid status name"),

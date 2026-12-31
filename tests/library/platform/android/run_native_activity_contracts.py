@@ -33,12 +33,19 @@ CASES = (
     "destroy_yield",
     "lifecycle",
     "frame_pump",
+    "input_capacity",
+    "pending_restart",
 )
 
 
 def _discover_msvc_env(work: Path) -> tuple[str, dict[str, str]] | None:
     if os.name != "nt":
         return None
+    # Standalone Build Tools can be active in a developer prompt without vswhere.
+    if os.environ.get("INCLUDE") and os.environ.get("LIB"):
+        compiler = shutil.which("cl.exe")
+        if compiler:
+            return compiler, dict(os.environ, VSLANG="1033")
     pf86 = os.environ.get("ProgramFiles(x86)")
     if not pf86:
         return None
@@ -146,6 +153,7 @@ void SetVirtualMkdir(bool enabled) noexcept;
 void SetNextStartStatus(int status) noexcept;
 void SetNextTickStatus(int status) noexcept;
 void SetNextStateStatus(int status) noexcept;
+void SetNextInputStatus(int status) noexcept;
 uint32_t PendingFrames() noexcept;
 uint32_t FinishCount() noexcept;
 void Vsync() noexcept;
@@ -478,6 +486,7 @@ int g_lastInputY = 0;
 uint32_t g_tickCount = 0;
 int g_nextTickStatus = 0;
 int g_nextStateStatus = 0;
+int g_nextInputStatus = 0;
 uint32_t g_finishCount = 0;
 struct Posted {
     AChoreographer_frameCallback64 callback;
@@ -618,7 +627,9 @@ int NovaAndroidInput(int kind, int code, int x, int y) noexcept {
     g_lastInputCode = code;
     g_lastInputX = x;
     g_lastInputY = y;
-    return 0;
+    const int result = g_nextInputStatus;
+    g_nextInputStatus = 0;
+    return result;
 }
 
 int NovaAndroidTick() noexcept {
@@ -664,6 +675,7 @@ void Reset() noexcept {
     g_tickCount = 0;
     g_nextTickStatus = 0;
     g_nextStateStatus = 0;
+    g_nextInputStatus = 0;
     g_finishCount = 0;
     g_pending = 0;
     g_vsync = 0;
@@ -680,6 +692,7 @@ void Reset() noexcept {
 void SetVirtualMkdir(bool enabled) noexcept { g_virtualMkdir = enabled; }
 void SetNextTickStatus(int status) noexcept { g_nextTickStatus = status; }
 void SetNextStateStatus(int status) noexcept { g_nextStateStatus = status; }
+void SetNextInputStatus(int status) noexcept { g_nextInputStatus = status; }
 uint32_t PendingFrames() noexcept { return g_pending; }
 uint32_t FinishCount() noexcept { return g_finishCount; }
 
@@ -804,7 +817,7 @@ def run_all_contracts() -> dict:
             case_dir.mkdir()
             proc = subprocess.run(
                 [str(exe), case_name, str(case_dir)],
-                capture_output=True, text=True, check=False,
+                capture_output=True, text=True, check=False, timeout=30,
             )
             if proc.returncode != 0:
                 raise RuntimeError(

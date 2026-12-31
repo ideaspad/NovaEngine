@@ -6,8 +6,9 @@ HOST CONTRACT ONLY / MAC-HANDOFF-REQUIRED:
   no-exceptions, no-RTTI flags (/std:c++20 /W4 /WX /GR- /EHs-c- on MSVC),
   verifies ADR-0012 zero-STL compliance across the Metal LIB graphics files,
   audits CMakeLists.txt / graphics.cpp / pipeline.cpp Metal guard isolation,
-  and syntax-checks graphics.cpp + pipeline.cpp under Windows D3D12 to prove
-  zero regression on non-Apple builds.
+  checks D3D12 syntax and exercises real RHI capture commands on a recorder.
+  --objcxx-compiler PATH optionally syntax-checks the original metal.mm with
+  host clang++ and minimal declaration stubs, without linking Apple APIs.
 
   Does NOT compile metal.mm or quad_metal.metal with Apple Xcode 27 and does
   NOT claim macOS or physical iPhoneOS arm64 execution.
@@ -16,15 +17,19 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
+if __package__:
+    from .run_ios_host_contracts import discover_compiler
+else:
+    sys.path.insert(0, str(HERE))
+    from run_ios_host_contracts import discover_compiler
+
 ROOT = HERE.parents[3]
 
 CONTRACT_TEST = HERE / "metal_contract_test.cpp"
@@ -32,6 +37,15 @@ METAL_BACKEND = ROOT / "engine/rendering/library/src/metal.mm"
 METAL_SHADER = ROOT / "engine/rendering/library/src/quad_metal.metal"
 GRAPHICS_CPP = ROOT / "engine/rendering/library/src/graphics.cpp"
 PIPELINE_CPP = ROOT / "engine/rendering/library/src/pipeline.cpp"
+RENDER_CPP = ROOT / "engine/rendering/library/src/render.cpp"
+RHI = ROOT / "engine/rendering/rhi"
+RHI_UNITS = (
+    "device/rhi_types.cpp", "device/device_base.cpp", "device/release_owner.cpp",
+    "resources/format.cpp", "resources/descriptors.cpp", "resources/upload_ring.cpp",
+    "resources/deferred_deletion.cpp", "binding/binding.cpp", "binding/pipeline.cpp",
+    "binding/pipeline_cache.cpp", "commands/command_stream.cpp", "commands/command_encoder.cpp",
+    "sync/barrier_compiler.cpp", "sync/tracker.cpp",
+)
 RENDERING_CMAKE = ROOT / "engine/rendering/library/CMakeLists.txt"
 STL_SCANNER = ROOT / "scripts/library/check_lib_stl.py"
 
@@ -64,6 +78,14 @@ ALLOWED_STD_PREFIXES = (
     "is_", "enable_if", "conditional", "remove_", "add_", "decay",
     "underlying_type", "make_signed", "make_unsigned",
 )
+
+
+def _capture(command, *, cwd, env=None):
+    # Isolated Python ignores PYTHONUTF8. On Windows compiler output may
+    # combine UTF-8 paths with localised diagnostics. Preserve undecodable
+    # bytes instead of losing an entire pipe to a reader-thread exception.
+    return subprocess.run(command, cwd=cwd, env=env, capture_output=True,
+                          encoding="utf-8", errors="backslashreplace", check=False)
 
 
 def _strip_comments_and_strings(code: str) -> str:
@@ -135,7 +157,8 @@ def audit_zero_stl_text(label: str, text: str) -> list[str]:
 
 def audit_zero_stl() -> dict:
     """Audit all Metal LIB graphics sources and run negative/positive detector self-tests."""
-    targets = (METAL_BACKEND, GRAPHICS_CPP, PIPELINE_CPP, CONTRACT_TEST)
+    targets = (METAL_BACKEND, GRAPHICS_CPP, PIPELINE_CPP, RENDER_CPP, RENDER_CPP.with_name("graphics_internal.hpp"),
+               CONTRACT_TEST)
     violations: list[str] = []
     checked: list[str] = []
     for path in targets:
@@ -166,10 +189,10 @@ def audit_zero_stl() -> dict:
 
     repo_scanner_ran = False
     if STL_SCANNER.is_file():
-        res = subprocess.run(
+        res = _capture(
             [sys.executable, "-B", str(STL_SCANNER), "--target", "engine/rendering/library",
              "--target", "tests/library"],
-            cwd=ROOT, capture_output=True, text=True, check=False,
+            cwd=ROOT,
         )
         if res.returncode != 0:
             raise RuntimeError(f"check_lib_stl.py failed ({res.returncode}):\n{res.stdout}\n{res.stderr}")
@@ -244,56 +267,6 @@ def audit_metal_wiring() -> dict:
     }
 
 
-def _discover_msvc_env(work: Path) -> tuple[str, dict[str, str]] | None:
-    if os.name != "nt":
-        return None
-    pf86 = os.environ.get("ProgramFiles(x86)")
-    if not pf86:
-        return None
-    vswhere = Path(pf86) / "Microsoft Visual Studio/Installer/vswhere.exe"
-    if not vswhere.is_file():
-        return None
-    vs = subprocess.check_output(
-        [
-            str(vswhere), "-latest", "-products", "*", "-version", "[17,18)", "-utf8",
-            "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
-            "-property", "installationPath",
-        ],
-        encoding="utf-8",
-    ).strip()
-    if not vs:
-        return None
-    vcvars = Path(vs) / "VC/Auxiliary/Build/vcvars64.bat"
-    if not vcvars.is_file():
-        return None
-    env = os.environ.copy()
-    env["NOVA_VCVARS"] = str(vcvars)
-    env["VSLANG"] = "1033"
-    out = subprocess.check_output(
-        f'"{env["COMSPEC"]}" /d /u /c call "%NOVA_VCVARS%" >nul && set',
-        cwd=work, env=env, encoding="utf-16-le",
-    )
-    for line in out.splitlines():
-        name, _, value = line.partition("=")
-        if name.upper() in {"PATH", "INCLUDE", "LIB", "LIBPATH", "VCTOOLSVERSION", "WINDOWSSDKVERSION"}:
-            env[name.upper()] = value
-    cl = shutil.which("cl.exe", path=env.get("PATH"))
-    if not cl:
-        return None
-    return cl, env
-
-
-def _discover_compiler(work: Path) -> tuple[str, str, dict[str, str]]:
-    msvc = _discover_msvc_env(work)
-    if msvc is not None:
-        return "msvc", msvc[0], msvc[1]
-    for candidate in ("clang++", "g++"):
-        exe = shutil.which(candidate)
-        if exe:
-            return "posix", exe, os.environ.copy()
-    raise RuntimeError("No supported C++20 host compiler found (VS 2022 cl.exe, clang++, or g++)")
-
-
 def _include_dirs() -> list[Path]:
     return [
         ROOT / "engine/rendering/library/src",
@@ -307,11 +280,65 @@ def _include_dirs() -> list[Path]:
     ]
 
 
-def run_host_compile_and_tests() -> dict:
-    """Compile and run metal_contract_test.cpp and syntax-check Windows D3D12 graphics/pipeline."""
+def _objcxx_syntax(clang: Path, work: Path, env: dict[str, str], msvc: bool) -> dict:
+    """Only check ObjC++ language and engine declarations, never SDK compatibility."""
+    headers = {
+        "Foundation/Foundation.h": """
+typedef double CGFloat;
+struct CGSize { CGFloat width, height; };
+inline CGSize CGSizeMake(CGFloat width, CGFloat height) { return {width, height}; }
+#define YES 1
+__attribute__((objc_root_class))
+@interface NSObject
++ (Class)class;
+- (bool)isKindOfClass:(Class)cls;
+@end
+@interface NSThread : NSObject
++ (bool)isMainThread;
+@end
+""",
+        "Metal/Metal.h": "enum MTLPixelFormat { MTLPixelFormatBGRA8Unorm = 80 };\n",
+        "QuartzCore/CAMetalLayer.h": """
+@interface CAMetalLayer : NSObject
+@property MTLPixelFormat pixelFormat;
+@property bool framebufferOnly;
+@property CGSize drawableSize;
+@end
+""",
+        "TargetConditionals.h": "#define TARGET_OS_IOS 1\n",
+    }
+    stubs = work / "objcxx_declarations"
+    for name, declarations in headers.items():
+        path = stubs / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#pragma once\n" + declarations, encoding="ascii")
+    cmd = [
+        str(clang.resolve(strict=True)), "-std=c++20", "-Werror", "-Wall", "-Wextra", "-fsyntax-only",
+        "-fno-exceptions", "-fno-rtti", "-fobjc-runtime=ios-15.0", "-fobjc-arc", "-fblocks",
+        "-DNOVA_GRAPHICS_METAL=1", "-DNOVA_SHIPPING=1", f"-I{stubs}", *(f"-I{inc}" for inc in _include_dirs()),
+    ]
+    if msvc:
+        cmd.extend(["--target=x86_64-pc-windows-msvc", "-fms-compatibility-version=19.44",
+                    "-D_CRT_USE_BUILTIN_OFFSETOF", "-D_HAS_EXCEPTIONS=0"])
+        for path in env.get("INCLUDE", "").split(";"):
+            if path:
+                cmd.extend(["-isystem", path])
+    for simulator in (1, 0):
+        checked = _capture(
+            [*cmd, f"-DTARGET_OS_SIMULATOR={simulator}", str(METAL_BACKEND)], cwd=work, env=env,
+        )
+        rejected = checked.returncode != 0 and "NovaGraphics Metal backend requires iPhoneOS" in checked.stderr
+        if (simulator and not rejected) or (not simulator and checked.returncode):
+            raise RuntimeError(f"ObjC++ stub check failed (TARGET_OS_SIMULATOR={simulator}):\n{checked.stderr}")
+    return {"compiler": cmd[0], "scope": "HOST DECLARATIONS ONLY", "appleSdk": False,
+            "simulatorGuardRejected": True, "syntaxChecked": METAL_BACKEND.relative_to(ROOT).as_posix()}
+
+
+def run_host_compile_and_tests(objcxx_compiler: Path | None = None) -> dict:
+    """Compile host checks, optionally including unmodified metal.mm against stubs."""
     with tempfile.TemporaryDirectory(prefix="nova_metal_contracts_") as tmp:
         work = Path(tmp)
-        kind, compiler, env = _discover_compiler(work)
+        kind, compiler, env = discover_compiler(work)
         exe = work / ("metal_contract_test.exe" if kind == "msvc" else "metal_contract_test")
         includes = _include_dirs()
 
@@ -332,14 +359,14 @@ def run_host_compile_and_tests() -> dict:
                 "-o", str(exe),
             ]
 
-        comp = subprocess.run(compile_cmd, cwd=work, env=env, capture_output=True, text=True, check=False)
+        comp = _capture(compile_cmd, cwd=work, env=env)
         if comp.returncode != 0:
             raise RuntimeError(
                 f"metal_contract_test.cpp compile failed ({comp.returncode}):\n{comp.stdout}\n{comp.stderr}"
             )
 
         # 1. Default __FILE__-derived invocation.
-        run_default = subprocess.run([str(exe)], cwd=work, env=env, capture_output=True, text=True, check=False)
+        run_default = _capture([str(exe)], cwd=work, env=env)
         if run_default.returncode != 0 or "NOVA_IOS_METAL_LIB_CONTRACT PASS" not in run_default.stdout:
             raise RuntimeError(
                 f"metal_contract_test default run failed ({run_default.returncode}):\n"
@@ -349,9 +376,9 @@ def run_host_compile_and_tests() -> dict:
             raise RuntimeError("metal_contract_test output missing HOST CONTRACT ONLY / MAC-HANDOFF-REQUIRED banner")
 
         # 2. Explicit argv paths invocation.
-        run_explicit = subprocess.run(
+        run_explicit = _capture(
             [str(exe), str(METAL_SHADER), str(METAL_BACKEND)],
-            cwd=work, env=env, capture_output=True, text=True, check=False,
+            cwd=work, env=env,
         )
         if run_explicit.returncode != 0 or "NOVA_IOS_METAL_LIB_CONTRACT PASS" not in run_explicit.stdout:
             raise RuntimeError(
@@ -360,12 +387,12 @@ def run_host_compile_and_tests() -> dict:
             )
 
         # 3. Negative missing-shader test must fail with non-zero exit code.
-        run_neg = subprocess.run(
+        run_neg = _capture(
             [str(exe), str(work / "missing.metal"), str(METAL_BACKEND)],
-            cwd=work, env=env, capture_output=True, text=True, check=False,
+            cwd=work, env=env,
         )
-        if run_neg.returncode == 0:
-            raise RuntimeError("metal_contract_test unexpectedly succeeded on missing shader file")
+        if run_neg.returncode != 10 or "Unable to read quad_metal.metal" not in run_neg.stderr:
+            raise RuntimeError(f"unexpected missing shader result ({run_neg.returncode}): {run_neg.stderr}")
 
         # 4. Syntax-check graphics.cpp and pipeline.cpp on Windows D3D12 (proving zero impact on non-Apple builds).
         stub_gen = work / "stub_generated"
@@ -379,7 +406,7 @@ def run_host_compile_and_tests() -> dict:
             encoding="ascii",
         )
         syntax_checked: list[str] = []
-        for src in (GRAPHICS_CPP, PIPELINE_CPP):
+        for src in (GRAPHICS_CPP, PIPELINE_CPP, RENDER_CPP):
             if kind == "msvc":
                 syn_cmd = [
                     compiler, "/nologo", "/std:c++20", "/W4", "/WX", "/GR-", "/EHs-c-",
@@ -397,7 +424,7 @@ def run_host_compile_and_tests() -> dict:
                     *(f"-I{inc}" for inc in includes),
                     str(src),
                 ]
-            syn = subprocess.run(syn_cmd, cwd=work, env=env, capture_output=True, text=True, check=False)
+            syn = _capture(syn_cmd, cwd=work, env=env)
             if syn.returncode != 0:
                 raise RuntimeError(
                     f"Non-Apple D3D12 syntax check failed for {src.name} ({syn.returncode}):\n"
@@ -405,7 +432,9 @@ def run_host_compile_and_tests() -> dict:
                 )
             syntax_checked.append(src.relative_to(ROOT).as_posix())
 
-        # 5. Syntax-check pipeline.cpp Metal branch (__APPLE__=1, NOVA_GRAPHICS_METAL=1) with stub metallib header.
+        # 5. Link the production Metal render logic to a host RHI command recorder.
+        # Only the pipeline translation unit needs __APPLE__ and the stub metallib.
+        # Use a distinct object name for the two pipeline.cpp files on MSVC.
         metal_stub = work / "stub_metal_generated"
         metal_stub.mkdir(parents=True, exist_ok=True)
         (metal_stub / "quad_shaders.hpp").write_text(
@@ -413,16 +442,17 @@ def run_host_compile_and_tests() -> dict:
             "namespace nova::graphics::detail {\n"
             "inline constexpr unsigned char kVertexShader[] = { 0x4d, 0x54, 0x4c, 0x42 };\n"
             "inline constexpr unsigned char kFragmentShader[] = { 0x4d, 0x54, 0x4c, 0x42 };\n"
-            "inline constexpr unsigned char kVertexShaderDigest[32] = {};\n"
-            "inline constexpr unsigned char kFragmentShaderDigest[32] = {};\n"
+            "inline constexpr unsigned char kVertexShaderDigest[32] = {1};\n"
+            "inline constexpr unsigned char kFragmentShaderDigest[32] = {1};\n"
             "} // namespace nova::graphics::detail\n",
             encoding="ascii",
         )
+        pipeline = work / ("graphics_pipeline.obj" if kind == "msvc" else "graphics_pipeline.o")
         if kind == "msvc":
             metal_syn_cmd = [
                 compiler, "/nologo", "/std:c++20", "/W4", "/WX", "/GR-", "/EHs-c-",
                 "/permissive-", "/utf-8", "/Zc:__cplusplus", "/D_HAS_EXCEPTIONS=0",
-                "/D__APPLE__=1", "/DNOVA_GRAPHICS_METAL=1", "/DNOVA_SHIPPING=1", "/Zs",
+                "/D__APPLE__=1", "/DNOVA_GRAPHICS_METAL=1", "/DNOVA_SHIPPING=1", "/c", f"/Fo{pipeline}",
                 f"/I{metal_stub}",
                 *(f"/I{inc}" for inc in includes),
                 str(PIPELINE_CPP),
@@ -430,17 +460,30 @@ def run_host_compile_and_tests() -> dict:
         else:
             metal_syn_cmd = [
                 compiler, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-fno-exceptions", "-fno-rtti",
-                "-D__APPLE__=1", "-DNOVA_GRAPHICS_METAL=1", "-DNOVA_SHIPPING=1", "-fsyntax-only",
+                "-D__APPLE__=1", "-DNOVA_GRAPHICS_METAL=1", "-DNOVA_SHIPPING=1", "-c", "-o", str(pipeline),
                 f"-I{metal_stub}",
                 *(f"-I{inc}" for inc in includes),
                 str(PIPELINE_CPP),
             ]
-        metal_syn = subprocess.run(metal_syn_cmd, cwd=work, env=env, capture_output=True, text=True, check=False)
+        metal_syn = _capture(metal_syn_cmd, cwd=work, env=env)
         if metal_syn.returncode != 0:
             raise RuntimeError(
                 f"Metal branch syntax check failed for pipeline.cpp ({metal_syn.returncode}):\n"
                 f"{metal_syn.stdout}\n{metal_syn.stderr}"
             )
+
+        define = "/D" if kind == "msvc" else "-D"
+        capture_cmd = [
+            *compile_cmd, f"{define}NOVA_GRAPHICS_METAL=1", f"{define}NOVA_SHIPPING=1",
+            str(pipeline), str(RENDER_CPP), str(ROOT / "engine/foundation/nova_foundation.cpp"),
+            *(str(RHI / src) for src in RHI_UNITS),
+        ]
+        build = _capture(capture_cmd, cwd=work, env=env)
+        if build.returncode:
+            raise RuntimeError(f"Metal command recorder build failed:\n{build.stdout}\n{build.stderr}")
+        recorded = _capture([str(exe)], cwd=work, env=env)
+        if recorded.returncode or "NOVA_IOS_CAPTURE_COMMANDS PASS" not in recorded.stdout:
+            raise RuntimeError(f"Metal capture command test failed:\n{recorded.stdout}\n{recorded.stderr}")
 
         return {
             "compilerKind": kind,
@@ -450,12 +493,16 @@ def run_host_compile_and_tests() -> dict:
             "negativeMissingShaderRc": run_neg.returncode,
             "d3d12RegressionSyntaxChecked": syntax_checked,
             "metalPipelineSyntaxChecked": PIPELINE_CPP.relative_to(ROOT).as_posix(),
+            "metalCaptureHostOutput": recorded.stdout.strip(),
+            "objcxxHostSyntax": (_objcxx_syntax(objcxx_compiler, work, env, kind == "msvc")
+                                 if objcxx_compiler else None),
         }
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", action="store_true", help="Emit JSON summary to stdout")
+    parser.add_argument("--objcxx-compiler", type=Path, help="Host clang++ executable for optional ObjC++ stub checks")
     args = parser.parse_args(argv)
 
     summary = {
@@ -465,7 +512,7 @@ def main(argv: list[str] | None = None) -> int:
         "iosDeviceExecuted": False,
         "stlAudit": audit_zero_stl(),
         "wiringAudit": audit_metal_wiring(),
-        "hostCompileAndRun": run_host_compile_and_tests(),
+        "hostCompileAndRun": run_host_compile_and_tests(args.objcxx_compiler),
     }
 
     if args.json:

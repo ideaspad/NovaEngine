@@ -22,20 +22,31 @@ def main():
             setattr(args, name, value.resolve())
     web = args.repo / "tests/library/language/web"
     sys.path.insert(0, str(web))
-    from run_web import setup, write
-    from signatures import audit
-    from verify import digest, inventory, read, require
+    from run_web import cmake_work
+    from verify import require
 
     work, gfx, provider = args.work, args.graphics, args.provider
     for parent in (args.repo, HERE, gfx, provider, args.cache, args.feed, args.emscripten):
         require(not work.is_relative_to(parent), "external --work required")
     work.mkdir(parents=True)
+    with cmake_work(work, cache=args.cache) as scratch:
+        return build_consumer(args, web, scratch)
+
+
+def build_consumer(args, web, scratch):
+    from run_web import setup, write
+    from signatures import audit
+    from verify import digest, inventory, read, require
+
+    work, gfx, provider = args.work, args.graphics, args.provider
     logs = work / "logs"
     logs.mkdir()
-    env = setup(args)
+    env = setup(args, scratch)
 
     def run(label, *argv, cwd=work):
         cmd = list(map(str, argv))
+        if cmd[0] == "cmake":
+            cwd = scratch
         job = subprocess.run(cmd, cwd=cwd, env=env, timeout=1800, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         path = logs / (label + ".log")
         path.write_bytes(job.stdout)

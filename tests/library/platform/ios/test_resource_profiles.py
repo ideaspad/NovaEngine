@@ -13,6 +13,9 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[4]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import check_ios_matrix
+
 sys.path.insert(0, str(ROOT / "tools/project_builder"))
 from nova_builder import platform_ios
 
@@ -98,6 +101,12 @@ class IosResourceProfileTests(unittest.TestCase):
             return
         self.assertEqual(proc.returncode, 0, output)
         selected = platform_ios._packages(self.sdk, build, {"buildId": BUILD_ID}, development)
+        installed = {"sdk/" + p.relative_to(self.sdk).as_posix(): platform_ios._sha_file(p)
+                     for p in self.sdk.rglob("*.a")}
+        for language in ("native", "managed"):
+            check_ios_matrix.check_libraries(
+                "development" if development else "shipping", language, selected, installed
+            )
         root = prefix.relative_to(self.sdk).as_posix()
         for archive in ("resources", "world_resources"):
             self.assertIn(f"{root}/lib/libnova_{archive}.a", selected)

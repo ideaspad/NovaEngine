@@ -7,7 +7,7 @@ import platform
 import subprocess
 import sys
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from time import monotonic, perf_counter_ns, sleep
 
 from desktop import Desktop
@@ -137,6 +137,20 @@ def exercise(api, directory, package, identity):
             save(directory / "trace.json", trace)
 
 
+def check_relocation(root, captured, report_pin, pin, variant_half):
+    require(captured.is_absolute() and ".." not in captured.parts, "expected an absolute captured package")
+    require(digest(root / "report.json") == report_pin, "report pin")
+    require(load(root / "report.json")["environment"] == digest(root / "environment.json"),
+            "changed recorded environment")
+    argv = load(root / "environment.json")["argv"]
+    require(isinstance(argv, list) and all(isinstance(a, str) for a in argv), "bad capture arguments")
+    for flag in ("--package", "--pin", "--out"):
+        require(argv.count(flag) == 1 and argv.index(flag) + 1 < len(argv), "missing capture option " + flag)
+    require(PureWindowsPath(argv[argv.index("--package") + 1]) == captured
+            and argv[argv.index("--pin") + 1] == pin and argv.count("--variant-half") == int(variant_half)
+            and "--replay" not in argv, "capture command mismatch")
+
+
 def run(args):
     package = args.package.resolve(strict=True)
     root = (args.out or args.replay).resolve()
@@ -146,7 +160,12 @@ def run(args):
             "package and evidence must be outside the source tree")
     require(not root.is_relative_to(package) and not package.is_relative_to(root),
             "package and evidence must be disjoint")
+    if args.captured_package is not None or args.report_pin is not None:
+        require(args.replay and args.captured_package and args.report_pin,
+                "relocation requires --replay, --captured-package and --report-pin together")
+        check_relocation(root, args.captured_package, args.report_pin, args.pin, args.variant_half)
     identity = unpack(package, args.pin, args.variant_half)
+    require(len(identity["revisions"]) == 2, "desktop switching exercise requires two revisions")
     if args.out:
         require(os.name == "nt", "live run requires Windows x64")
         root.mkdir(parents=True)
@@ -169,7 +188,7 @@ def run(args):
             exercise(api, root / name, package, identity)
             require(identity == unpack(package, args.pin, args.variant_half),
                     "changed deployment after " + name)
-        reports[name] = review(root / name, package, identity)
+        reports[name] = review(root / name, package, identity, captured_package=args.captured_package)
     report = {"package": identity, "runs": reports,
               "environment": digest(root / "environment.json")}
     require(reports["first"]["trace"] != reports["restart"]["trace"],
@@ -188,6 +207,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--package", required=True, type=Path, help="directory with app/ and receipt.json")
     parser.add_argument("--pin", required=True, help="expected lowercase receipt.json SHA-256")
+    parser.add_argument("--captured-package", type=PureWindowsPath,
+                        help="absolute package directory at capture time for relocated offline replay")
+    parser.add_argument("--report-pin", help="independently frozen report.json SHA-256 for relocated replay")
     parser.add_argument("--variant-half", action="store_true",
                         help="separate managed development diagnostic with 50%% opacity")
     target = parser.add_mutually_exclusive_group(required=True)

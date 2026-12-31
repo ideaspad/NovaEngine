@@ -16,6 +16,8 @@
 //   - Verifies RHI Metal 4-layer capability admission (ADR-0031: iOS 15.0+,
 //     Apple3..Apple9), binding remaps, swapchain/surface/readback/unpack rules,
 //     and DeviceSession epoch/generation invalidation across loss & recovery.
+//   - With NOVA_GRAPHICS_METAL, records production render.cpp submissions on
+//     DeviceBase. The recorder has no GPU, textures with pixels, or drawable.
 //
 // Non-claim:
 //   This test runs on Windows/Linux hosts only. It does NOT compile metal.mm
@@ -37,6 +39,296 @@
 #include <stdio.h>
 #include <string.h>
 #include <type_traits>
+
+#if defined(NOVA_GRAPHICS_METAL)
+// Host-only command recorder. No resource service or Objective-C translation
+// units are linked into this executable. Render only borrows the opaque store.
+namespace nova::resources {
+struct Store {};
+}
+namespace nova::graphics::detail {
+namespace {
+class CaptureSurface final : public rhi::ISurface {
+public:
+    rhi::Extent2D Extent() const noexcept override { return {7, 3}; }
+    rhi::SurfaceState State() const noexcept override { return rhi::SurfaceState::Active; }
+    rhi::Format PreferredFormat() const noexcept override { return rhi::Format::RGBA8Unorm; }
+    void Recover() noexcept override {}
+};
+
+class Recorder final : public rhi::DeviceBase {
+public:
+    Recorder(AllocatorContext allocator, const rhi::metal::CapabilityState& caps) noexcept
+        : DeviceBase(allocator, caps.effectiveCaps, {}), m_capsForProbe(caps) {}
+
+    rhi::FormatCapabilities GetFormatCapabilities(rhi::Format format) const noexcept override {
+        return rhi::metal::ToPublicFormatCapabilities(rhi::metal::QueryFormat(m_capsForProbe, format));
+    }
+    Result<rhi::SwapchainHandle> CreateSwapchain(const rhi::SwapchainDesc& desc) override {
+        creatingImages = true;
+        const auto result = DeviceBase::CreateSwapchain(desc);
+        creatingImages = false;
+        return result;
+    }
+    Result<rhi::TextureHandle> CreateTexture(const rhi::TextureDesc& desc) override {
+        const auto code = rhi::metal::ValidateTextureDescForMetal(m_capsForProbe, desc, creatingImages);
+        return code == ErrorCode::Ok ? DeviceBase::CreateTexture(desc)
+                                     : Result<rhi::TextureHandle>::Failure(Error{code});
+    }
+    Result<rhi::RenderPipelineHandle> CreateRenderPipeline(const rhi::RenderPipelineDesc& desc) override {
+        const auto code = rhi::metal::ValidateRenderPipelineForMetal(
+            m_capsForProbe, desc.sampleCount, static_cast<uint32_t>(desc.colorTargets.Size()), desc.colorTargets.Data(),
+            desc.depthStencil.format, static_cast<uint32_t>(desc.vertexLayout.buffers.Size()),
+            static_cast<uint32_t>(desc.vertexLayout.attributes.Size()));
+        return code == ErrorCode::Ok ? DeviceBase::CreateRenderPipeline(desc)
+                                     : Result<rhi::RenderPipelineHandle>::Failure(Error{code});
+    }
+    Result<rhi::TextureViewHandle> CreateTextureView(rhi::TextureHandle texture,
+                                                    const rhi::TextureViewDesc& desc) override {
+        if (failView) {
+            return Result<rhi::TextureViewHandle>::Failure(Error{ErrorCode::OutOfMemory});
+        }
+        return DeviceBase::CreateTextureView(texture, desc);
+    }
+    Result<void> WriteBuffer(rhi::BufferHandle buffer, uint64_t offset, Span<const uint8_t> bytes) override {
+        writeData = bytes.Data();
+        writeBytes = bytes.Size();
+        if (bytes.Size() >= sizeof(vertices)) {
+            memcpy(vertices, bytes.Data() + bytes.Size() - sizeof(vertices), sizeof(vertices));
+        }
+        if (directWrite) {
+            // Mirror MetalDevice's direct buffer validation. Its private blit
+            // does not allocate from DeviceBase's 4 MiB CPU upload ring.
+            return ValidateAndTrackDirectBufferWrite(buffer, offset, bytes.Size());
+        }
+        return DeviceBase::WriteBuffer(buffer, offset, bytes);
+    }
+    void OnSubmissionPublished(rhi::SubmissionToken, const rhi::CommandBuffer& commands) noexcept override {
+        passes = draws = reads = presents = 0;
+        auto reader = commands.Reader();
+        rhi::CommandRecordView record{};
+        while (reader.Next(record)) {
+            if (record.op == rhi::CommandOp::BeginRenderPass) {
+                const auto* pass = record.TryAs<rhi::CommandBeginRenderPassPayload>();
+                if (passes < 2) {
+                    colors[passes] = pass->colorAttachments[0];
+                }
+                ++passes;
+            } else if (record.op == rhi::CommandOp::SetPipeline) {
+                pipeline = record.TryAs<rhi::CommandSetPipelinePayload>()->pipeline;
+            } else if (record.op == rhi::CommandOp::SetBindGroup) {
+                group = record.TryAs<rhi::CommandSetBindGroupPayload>()->bindGroup;
+            } else if (record.op == rhi::CommandOp::Draw) {
+                draw = *record.TryAs<rhi::CommandDrawPayload>();
+                ++draws;
+            }
+        }
+    }
+    rhi::metal::CapabilityState m_capsForProbe;
+    bool creatingImages = false;
+    bool failView = false;
+    bool failRead = false;
+    bool directWrite = false;
+    uint32_t passes = 0;
+    uint32_t draws = 0;
+    uint32_t reads = 0;
+    uint32_t presents = 0;
+    rhi::RenderPassColorAttachment colors[2]{};
+    rhi::RenderPipelineHandle pipeline{};
+    rhi::BindGroupHandle group{};
+    rhi::CommandDrawPayload draw{};
+    Vertex vertices[6]{};
+    const uint8_t* writeData = nullptr;
+    size_t writeBytes = 0;
+};
+} // namespace
+
+Status AcquireTarget(Backend& backend, rhi::SwapchainImage& image) noexcept {
+    const auto acquired = backend.gpu->AcquireNextImage(backend.chain);
+    if (acquired.IsErr()) {
+        return Status::Unavailable;
+    }
+    image = acquired.Value();
+    return Status::Ok;
+}
+
+Status ReadPixels(Backend& backend, const rhi::SwapchainImage& image, Pixels, rhi::SubmissionToken ticket) noexcept {
+    auto& gpu = *static_cast<Recorder*>(backend.gpu);
+    const auto& source = backend.capture;
+    const auto view = gpu.GetTextureViewTexture(source.view);
+    const auto bindings = gpu.GetBindGroupEntries(source.group);
+    if (gpu.passes != 2 || gpu.presents || gpu.colors[0].view != source.view || gpu.colors[1].view != image.view ||
+        view.IsErr() || view.Value() != source.texture || source.texture == image.texture ||
+        bindings.IsErr() || bindings.Value()->Size() != 1 ||
+        bindings.Value()->Data()[0].resource.handle != source.view.value ||
+        gpu.group != source.group || gpu.pipeline != source.copy || ticket != gpu.LastSubmittedToken() ||
+        gpu.WaitIdle().IsErr() || !gpu.IsComplete(ticket)) {
+        return Status::Stale;
+    }
+    ++gpu.reads;
+    return gpu.failRead ? Status::Failed : Status::Ok;
+}
+
+Status PresentTarget(Backend& backend, const rhi::SwapchainImage& image, rhi::SubmissionToken token) noexcept {
+    auto& gpu = *static_cast<Recorder*>(backend.gpu);
+    ++gpu.presents;
+    return gpu.Present(backend.chain, image, token).IsOk() ? Status::Ok : Status::Failed;
+}
+
+int TestCaptureCommands(AllocatorContext allocator) noexcept {
+    const auto caps = rhi::metal::NegotiateCapabilities(
+        rhi::metal::MakeAppleFamilyReferenceProbe(rhi::metal::AppleGpuFamily::Apple3));
+    CaptureSurface surface;
+    Recorder gpu(allocator, caps);
+    Config config{};
+    config.surface.width = 7;
+    config.surface.height = 3;
+    resources::Store store;
+    Display display(store, config);
+    auto& backend = display.backend;
+    backend.gpu = &gpu;
+    rhi::SwapchainDesc desc{};
+    desc.surface = &surface;
+    desc.width = 7;
+    desc.height = 3;
+    desc.format = rhi::Format::RGBA8Unorm;
+    const auto chain = gpu.CreateSwapchain(desc);
+    if (chain.IsErr() || CreatePipeline(display) != Status::Ok) {
+        return 70;
+    }
+    backend.chain = chain.Value();
+    Packet packet(allocator);
+    if (!packet.vertices.Reserve(4)) {
+        return 83;
+    }
+    Receipt receipt{};
+    uint8_t bytes[7 * 3 * 4]{};
+    const Pixels pixels{bytes, sizeof(bytes)};
+    const auto& capture = backend.capture;
+    if (Render(display, packet, {}, receipt) != Status::Ok || gpu.passes != 1 || gpu.draws || gpu.reads ||
+        gpu.presents != 1 || capture.texture || capture.copy || receipt.readback != Status::Unavailable) {
+        return 71;
+    }
+    gpu.failView = true;
+    if (Render(display, packet, pixels, receipt) != Status::Capacity || !capture.texture || capture.view ||
+        capture.group || gpu.LastSubmittedToken().value != 1) {
+        return 72;
+    }
+    gpu.failView = false;
+    const auto texture = capture.texture;
+    if (Render(display, packet, pixels, receipt) != Status::Ok || gpu.reads != 1 || gpu.presents != 1 ||
+        receipt.readback != Status::Ok || receipt.present != Status::Ok || receipt.token.value != 2 ||
+        capture.texture != texture || gpu.draws != 1 || receipt.drawCalls || gpu.draw.vertexCount != 6 ||
+        gpu.draw.firstVertex || packet.vertices.Size() || display.stats.vertexBytes != sizeof(QuadVertices) ||
+        gpu.colors[0].loadOp != rhi::LoadOp::Clear || gpu.colors[0].storeOp != rhi::StoreOp::Store) {
+        return 73;
+    }
+    const auto copy = gpu.GetRenderPipelineInfo(capture.copy);
+    const auto scene = gpu.GetRenderPipelineInfo(display.pipeline.raster);
+    const auto source = gpu.GetTextureDesc(texture);
+    if (scene.IsErr() || !scene.Value()->colorTargets[0].blend.enabled ||
+        copy.IsErr() || copy.Value()->colorTargets[0].blend.enabled || source.IsErr() ||
+        source.Value().format != rhi::Format::RGBA8Unorm ||
+        source.Value().usage != (rhi::TextureUsage::Sampled | rhi::TextureUsage::ColorAttachment |
+                                 rhi::TextureUsage::CopySrc)) {
+        return 74;
+    }
+    constexpr uint32_t coords[][2]{{0, 0}, {7, 0}, {0, 3}, {0, 3}, {7, 0}, {7, 3}};
+    for (uint32_t i = 0; i < 6; ++i) {
+        const auto& v = gpu.vertices[i];
+        if (v.x != (coords[i][0] ? 1.f : -1.f) || v.y != (coords[i][1] ? -1.f : 1.f) ||
+            v.u != static_cast<float>(coords[i][0]) || v.v != static_cast<float>(coords[i][1]) ||
+            v.bounds[0] || v.bounds[1] || v.bounds[2] != 6 || v.bounds[3] != 2 ||
+            v.rgba[0] != 1 || v.rgba[1] != 1 || v.rgba[2] != 1 || v.rgba[3] != 1) {
+            return 75;
+        }
+    }
+    // A separate sampled texture supplies a real scene draw before the copy.
+    rhi::TextureDesc sampled{};
+    sampled.extent = {1, 1, 1};
+    sampled.format = rhi::Format::RGBA8Unorm;
+    sampled.usage = rhi::TextureUsage::Sampled;
+    const auto input = gpu.CreateTexture(sampled);
+    if (input.IsErr()) {
+        return 76;
+    }
+    const auto view = gpu.CreateTextureView(input.Value(), {});
+    if (view.IsErr()) {
+        return 77;
+    }
+    const rhi::BindGroupEntry binding{0, rhi::BindGroupResource::FromTextureView(view.Value())};
+    const auto group = gpu.CreateBindGroup({{}, display.pipeline.layout, {&binding, 1}});
+    if (group.IsErr() || !display.images.Reserve(1) || !packet.quads.Reserve(3) ||
+        !display.images.TryEmplaceBack() || !packet.quads.TryEmplaceBack() || !packet.vertices.TryEmplaceBack()) {
+        return 78;
+    }
+    display.images[0].pool = Pool::Current;
+    display.images[0].group = group.Value();
+    packet.quads[0].texture = 0;
+    packet.quads[0].clip = {0, 0, 7, 3};
+    gpu.failRead = true;
+    if (Render(display, packet, pixels, receipt) != Status::Ok || receipt.readback != Status::Failed ||
+        receipt.present != Status::Ok || gpu.reads != 1 || gpu.draws != 2 || gpu.draw.firstVertex != 6 ||
+        display.images[0].last != gpu.LastSubmittedToken() || capture.texture != texture) {
+        return 79;
+    }
+    gpu.failRead = false;
+    if (Render(display, packet, {}, receipt) != Status::Ok || gpu.passes != 1 || gpu.reads || gpu.draws != 1 ||
+        gpu.pipeline != display.pipeline.raster || receipt.readback != Status::Unavailable ||
+        gpu.WaitIdle().IsErr() || ReleaseMetalCapture(backend) != Status::Ok ||
+        capture.texture || capture.view || capture.group || gpu.GetTextureDesc(texture).IsOk()) {
+        return 80;
+    }
+    if (Render(display, packet, pixels, receipt) != Status::Ok || texture == capture.texture ||
+        receipt.readback != Status::Ok || receipt.present != Status::Ok || gpu.reads != 1) {
+        return 81;
+    }
+    // Coalesce adjacent records only within a run, even with identical scissor and binding.
+    if (!packet.quads.TryPushBack(packet.quads[0]) || !packet.quads.TryPushBack(packet.quads[0]) ||
+        !packet.vertices.TryEmplaceBack() || !packet.vertices.TryEmplaceBack()) {
+        return 84;
+    }
+    packet.quads[1].run = packet.quads[2].run = 1;
+    const uint64_t live = display.stats.vertexBytes;
+    if (Render(display, packet, {}, receipt) != Status::Ok || gpu.draws != 2 || receipt.drawCalls != 2 ||
+        gpu.draw.firstVertex != 6 || gpu.draw.vertexCount != 12 ||
+        gpu.writeData != reinterpret_cast<const uint8_t*>(packet.vertices.Data()) ||
+        gpu.writeBytes != 3 * sizeof(QuadVertices) || display.stats.vertexBytes != live + gpu.writeBytes ||
+        display.stats.peakVertexBytes != display.stats.vertexBytes) {
+        return 85;
+    }
+    // A full default-sized run needs exactly one contiguous 18 MiB upload.
+    const uint32_t count = display.limits.records;
+    if (!packet.quads.Reserve(count) || !packet.vertices.Reserve(count + 1)) {
+        return 86;
+    }
+    packet.quads[0].run = 1;
+    while (packet.quads.Size() < count) {
+        if (!packet.quads.TryPushBack(packet.quads[0]) || !packet.vertices.TryEmplaceBack()) {
+            return 87;
+        }
+    }
+    gpu.directWrite = true;
+    if (Render(display, packet, {}, receipt) != Status::Ok || gpu.draws != 1 || receipt.drawCalls != 1 ||
+        gpu.draw.firstVertex || gpu.draw.vertexCount != count * kVertices ||
+        gpu.writeData != reinterpret_cast<const uint8_t*>(packet.vertices.Data()) ||
+        gpu.writeBytes != count * sizeof(QuadVertices)) {
+        return 88;
+    }
+    // Also exercise the unmodified CPU upload ring. Rejection must release
+    // the temporary buffer, with no new ticket or retained capture quad.
+    gpu.directWrite = false;
+    const auto ticket = gpu.LastSubmittedToken();
+    const auto before = display.stats.vertexBytes;
+    if (Render(display, packet, pixels, receipt) != Status::Capacity || gpu.LastSubmittedToken() != ticket ||
+        display.stats.vertexBytes != before || packet.vertices.Size() != count) {
+        return 89;
+    }
+    DestroyPipeline(display);
+    return capture.texture || capture.copy ? 82 : 0;
+}
+} // namespace nova::graphics::detail
+#endif
 
 namespace {
 
@@ -82,13 +374,21 @@ static_assert(!metal::UnopenedMetalCaps().limits.supportsAsyncReadback,
 // Zero-STL file reader and substring helpers
 // ----------------------------------------------------------------------------
 
-[[nodiscard]] bool ReadTextFile(const char* path, Array<char>& out) noexcept {
+#if defined(_MSC_VER)
+using PathChar = wchar_t;
+constexpr PathChar kContractFile[] = L"" __FILE__;
+#else
+using PathChar = char;
+constexpr PathChar kContractFile[] = __FILE__;
+#endif
+
+[[nodiscard]] bool ReadTextFile(const PathChar* path, Array<char>& out) noexcept {
     if (!path || !path[0]) {
         return false;
     }
     FILE* file = nullptr;
 #if defined(_MSC_VER)
-    if (fopen_s(&file, path, "rb") != 0 || !file) {
+    if (_wfopen_s(&file, path, L"rb") != 0 || !file) {
         return false;
     }
 #else
@@ -162,53 +462,38 @@ static_assert(!metal::UnopenedMetalCaps().limits.supportsAsyncReadback,
     return strstr(haystack.Data(), needle) != nullptr;
 }
 
-[[nodiscard]] bool BuildRelativePath(const char* repoRoot, const char* relPath, char* outBuf, usize cap) noexcept {
-    if (!repoRoot || !relPath || !outBuf || cap == 0u) {
-        return false;
-    }
-    const usize rootLen = strlen(repoRoot);
-    const usize relLen = strlen(relPath);
-    const bool needsSep = rootLen > 0u && repoRoot[rootLen - 1u] != '/' && repoRoot[rootLen - 1u] != '\\';
-    const usize total = rootLen + (needsSep ? 1u : 0u) + relLen;
-    if (total + 1u > cap) {
-        return false;
-    }
-    memcpy(outBuf, repoRoot, rootLen);
-    usize pos = rootLen;
-    if (needsSep) {
-        outBuf[pos++] = '/';
-    }
-    memcpy(outBuf + pos, relPath, relLen);
-    outBuf[pos + relLen] = '\0';
-    return true;
-}
-
-// Resolve repo root from __FILE__ (tests/library/platform/ios/metal_contract_test.cpp -> 5 dirs up).
-[[nodiscard]] bool DeriveRepoRootFromFile(char* outBuf, usize cap) noexcept {
-    const char* file = __FILE__;
-    const usize len = strlen(file);
-    if (len == 0u || len >= cap) {
-        return false;
-    }
-    memcpy(outBuf, file, len + 1u);
-    int segmentsToStrip = 5;
-    for (usize i = len; i > 0u && segmentsToStrip > 0; --i) {
-        if (outBuf[i - 1u] == '/' || outBuf[i - 1u] == '\\') {
-            outBuf[i - 1u] = '\0';
-            --segmentsToStrip;
+// Keep the native character width for both __FILE__ and command-line paths.
+// Only the fixed repository-relative suffix is ASCII.
+constexpr usize kFileUnits = sizeof(kContractFile) / sizeof(PathChar);
+template <usize N>
+[[nodiscard]] bool SourcePath(const char (&suffix)[N], PathChar (&path)[kFileUnits + N]) noexcept {
+    usize end = kFileUnits - 1u;
+    // Strip tests/library/platform/ios/metal_contract_test.cpp.
+    int remaining = 5;
+    while (end && remaining > 0) {
+        --end;
+        if (kContractFile[end] == '/' || kContractFile[end] == '\\') {
+            --remaining;
         }
     }
-    return segmentsToStrip == 0 && outBuf[0] != '\0';
+    if (remaining != 0) {
+        return false;
+    }
+    memcpy(path, kContractFile, (end + 1u) * sizeof(PathChar));
+    for (usize i = 0; i < N; ++i) {
+        path[end + 1u + i] = static_cast<PathChar>(suffix[i]);
+    }
+    return true;
 }
 
 // ----------------------------------------------------------------------------
 // 1. MSL 2.4 quad shader source contract
 // ----------------------------------------------------------------------------
 
-[[nodiscard]] int TestQuadMetalShaderContract(const char* shaderPath, AllocatorContext alloc) noexcept {
+[[nodiscard]] int TestQuadMetalShaderContract(const PathChar* shaderPath, AllocatorContext alloc) noexcept {
     Array<char> source(alloc);
     if (!ReadTextFile(shaderPath, source)) {
-        fprintf(stderr, "[FAIL] Unable to read quad_metal.metal at %s\n", shaderPath);
+        fprintf(stderr, "[FAIL] Unable to read quad_metal.metal\n");
         return 10;
     }
     if (HasEmbeddedNul(source) || !IsPureAscii(source)) {
@@ -262,10 +547,10 @@ static_assert(!metal::UnopenedMetalCaps().limits.supportsAsyncReadback,
 // 2. metal.mm LIB backend source & zero-STL contract
 // ----------------------------------------------------------------------------
 
-[[nodiscard]] int TestMetalBackendSourceContract(const char* backendPath, AllocatorContext alloc) noexcept {
+[[nodiscard]] int TestMetalBackendSourceContract(const PathChar* backendPath, AllocatorContext alloc) noexcept {
     Array<char> source(alloc);
     if (!ReadTextFile(backendPath, source)) {
-        fprintf(stderr, "[FAIL] Unable to read metal.mm at %s\n", backendPath);
+        fprintf(stderr, "[FAIL] Unable to read metal.mm\n");
         return 20;
     }
     if (HasEmbeddedNul(source) || !IsPureAscii(source)) {
@@ -613,27 +898,21 @@ static_assert(!metal::UnopenedMetalCaps().limits.supportsAsyncReadback,
 
 } // namespace
 
+#if defined(_MSC_VER)
+int wmain(int argc, wchar_t** argv) {
+#else
 int main(int argc, char** argv) {
-    char repoRoot[1024]{};
-    char shaderPath[1200]{};
-    char backendPath[1200]{};
-
-    if (argc >= 3) {
-        if (strlen(argv[1]) >= sizeof(shaderPath) || strlen(argv[2]) >= sizeof(backendPath)) {
-            fprintf(stderr, "[FAIL] Argument path exceeds buffer limit\n");
-            return 1;
-        }
-        memcpy(shaderPath, argv[1], strlen(argv[1]) + 1u);
-        memcpy(backendPath, argv[2], strlen(argv[2]) + 1u);
-    } else {
-        if (!DeriveRepoRootFromFile(repoRoot, sizeof(repoRoot)) ||
-            !BuildRelativePath(repoRoot, "engine/rendering/library/src/quad_metal.metal", shaderPath,
-                               sizeof(shaderPath)) ||
-            !BuildRelativePath(repoRoot, "engine/rendering/library/src/metal.mm", backendPath, sizeof(backendPath))) {
-            fprintf(stderr, "[FAIL] Unable to derive repository source paths from __FILE__\n");
-            return 2;
-        }
+#endif
+    constexpr char shader[] = "engine/rendering/library/src/quad_metal.metal";
+    constexpr char backend[] = "engine/rendering/library/src/metal.mm";
+    PathChar shaderFile[kFileUnits + sizeof(shader)]{};
+    PathChar backendFile[kFileUnits + sizeof(backend)]{};
+    if (argc < 3 && (!SourcePath(shader, shaderFile) || !SourcePath(backend, backendFile))) {
+        fprintf(stderr, "[FAIL] Unable to derive repository source paths from __FILE__\n");
+        return 2;
     }
+    const PathChar* shaderPath = argc >= 3 ? argv[1] : shaderFile;
+    const PathChar* backendPath = argc >= 3 ? argv[2] : backendFile;
 
     HeapAllocator heap{};
     int rc = 0;
@@ -666,6 +945,14 @@ int main(int argc, char** argv) {
         return rc;
     }
 
+#if defined(NOVA_GRAPHICS_METAL)
+    rc = gd::TestCaptureCommands(heap.Context());
+    if (rc != 0) {
+        fprintf(stderr, "[FAIL] TestCaptureCommands failed with code %d\n", rc);
+        return rc;
+    }
+    printf("NOVA_IOS_CAPTURE_COMMANDS PASS [HOST CONTRACT ONLY]\n");
+#endif
     printf("NOVA_IOS_METAL_LIB_CONTRACT PASS "
            "[HOST CONTRACT ONLY / MAC-HANDOFF-REQUIRED: "
            "shader=quad_metal.metal(MSL2.4) backend=metal.mm(zero-STL) "

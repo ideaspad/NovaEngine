@@ -111,7 +111,7 @@ constexpr VkImageUsageFlags kAttachment = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
 constexpr VkImageUsageFlags kCopy = VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
 constexpr VkImageLayout kColorLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 constexpr VkImageLayout kReadLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-enum class Fault { None, Allocation, Begin, Submit, Wait, Invalidate };
+enum class Fault { None, Allocation, Begin, Submit, Wait, Invalidate, CreateChain, AcquireBusy };
 struct Storage {
     uint64_t submitted;
     unsigned char data[kBytes];
@@ -138,6 +138,8 @@ struct Trace {
     unsigned restores = 0;
     unsigned presents = 0;
     unsigned waitAcquire = 0;
+    unsigned blockingWaits = 0;
+    unsigned nonblockingAcquires = 0;
     unsigned signalReady = 0;
     unsigned copies = 0;
     uint64_t submitted = 0;
@@ -195,6 +197,10 @@ VkResult VKAPI_CALL vkGetPhysicalDeviceImageFormatProperties(VkPhysicalDevice, V
 }
 VkResult VKAPI_CALL vkCreateSwapchainKHR(VkDevice, const VkSwapchainCreateInfoKHR* ci, const VkAllocationCallbacks*,
                                          VkSwapchainKHR* chain) {
+    if (trace.fault == Fault::CreateChain) {
+        NOVA_CHECK(ci->oldSwapchain != VK_NULL_HANDLE);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
     trace.requested = ci->imageUsage;
     trace.clipped = ci->clipped;
     *chain = NextHandle<VkSwapchainKHR>();
@@ -210,7 +216,14 @@ VkResult VKAPI_CALL vkGetSwapchainImagesKHR(VkDevice, VkSwapchainKHR, uint32_t* 
     }
     return VK_SUCCESS;
 }
-VkResult VKAPI_CALL vkAcquireNextImageKHR(VkDevice, VkSwapchainKHR, uint64_t, VkSemaphore sem, VkFence, uint32_t* i) {
+VkResult VKAPI_CALL vkAcquireNextImageKHR(VkDevice, VkSwapchainKHR, uint64_t timeout, VkSemaphore sem, VkFence,
+                                          uint32_t* i) {
+    if (!timeout) {
+        ++trace.nonblockingAcquires;
+    }
+    if (trace.fault == Fault::AcquireBusy) {
+        return VK_NOT_READY;
+    }
     trace.acquired = sem;
     *i = trace.index;
     return VK_SUCCESS;
@@ -246,6 +259,7 @@ VkResult VKAPI_CALL vkGetFenceStatus(VkDevice, VkFence) {
     return VK_SUCCESS;
 }
 VkResult VKAPI_CALL vkDeviceWaitIdle(VkDevice) {
+    ++trace.blockingWaits;
     trace.completed = trace.submitted;
     return VK_SUCCESS;
 }
@@ -354,6 +368,7 @@ VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue, const VkPresentInfoKHR* p) {
     return VK_SUCCESS;
 }
 VkResult VKAPI_CALL vkWaitForFences(VkDevice, uint32_t n, const VkFence*, VkBool32 all, uint64_t) {
+    ++trace.blockingWaits;
     NOVA_CHECK(n > 0 && all == VK_TRUE);
     if (trace.fault == Fault::Wait) {
         return VK_TIMEOUT;
@@ -362,6 +377,7 @@ VkResult VKAPI_CALL vkWaitForFences(VkDevice, uint32_t n, const VkFence*, VkBool
     return VK_SUCCESS;
 }
 VkResult VKAPI_CALL vkWaitSemaphores(VkDevice, const VkSemaphoreWaitInfo* p, uint64_t) {
+    ++trace.blockingWaits;
     NOVA_CHECK(p->semaphoreCount == 1 && p->pSemaphores[0] == trace.timeline && p->pValues[0] <= trace.submitted);
     if (trace.fault == Fault::Wait) {
         return VK_TIMEOUT;
@@ -769,6 +785,101 @@ void Offscreen(Case& c) {
     NOVA_CHECK(c.device.DestroyTexture(texture.Value()).IsOk());
 }
 
+void ResizeHeld(Case& c) {
+    const auto waits = trace.blockingWaits;
+    trace.fault = Fault::AcquireBusy;
+    const auto busy = c.device.TryAcquireNextImage(c.swap, c.image);
+    NOVA_CHECK(busy.IsOk() && !busy.Value() && !c.image.valid && !trace.acquired);
+    trace.fault = Fault::None;
+    const auto acquired = c.device.TryAcquireNextImage(c.swap, c.image);
+    NOVA_CHECK(acquired.IsOk() && acquired.Value() && c.image.valid && trace.nonblockingAcquires == 2);
+    const auto old = c.image;
+    const u32 width = trace.extent.height;
+    const u32 height = trace.extent.width;
+    auto stale = old;
+    stale.epoch++;
+    NOVA_CHECK(c.device.TryReconfigureSwapchain(c.swap, width, height, stale).Code() == ErrorCode::InvalidHandle);
+    NOVA_CHECK(c.device.TryReconfigureSwapchain(c.swap, width, height).IsErr());
+    NOVA_CHECK(c.device.ReconfigureSwapchain(c.swap, width, height).IsErr());
+    // Simulate an aborted frame, then a failed private submit while suspended.
+    trace.fault = Fault::Submit;
+    NOVA_CHECK(c.device.TryReconfigureSwapchain(c.swap, width, height, c.image).IsErr());
+    NOVA_CHECK(c.image.valid && trace.acquired && !trace.submitted);
+    trace.fault = Fault::None;
+    const auto drain = c.device.TryReconfigureSwapchain(c.swap, width, height, c.image);
+    NOVA_CHECK(drain.IsOk() && !drain.Value() && c.image.valid);
+    NOVA_CHECK(trace.submitted == 1 && trace.waitAcquire == 1 && !trace.ready && !trace.presents);
+    trace.fault = Fault::Wait;
+    const auto pending = c.device.TryReconfigureSwapchain(c.swap, width, height, c.image);
+    NOVA_CHECK(pending.IsOk() && !pending.Value() && c.image.valid && trace.submitted == 1);
+    trace.completed = trace.submitted;
+    trace.extent = {width, height};
+    trace.fault = Fault::CreateChain;
+    NOVA_CHECK(c.device.TryReconfigureSwapchain(c.swap, width, height, c.image).IsErr());
+    NOVA_CHECK(c.image.valid && c.image.texture == old.texture && trace.waitAcquire == 1);
+    NOVA_CHECK(c.device.TryAcquireNextImage(c.swap, c.image).IsErr());
+    trace.fault = Fault::None;
+    const auto replaced = c.device.TryReconfigureSwapchain(c.swap, width, height, c.image);
+    NOVA_CHECK(replaced.IsOk() && replaced.Value() && !c.image.valid);
+    NOVA_CHECK(trace.blockingWaits == waits && trace.waitAcquire == 1 && !trace.presents && !trace.signalReady);
+    const auto next = c.device.TryAcquireNextImage(c.swap, c.image);
+    NOVA_CHECK(next.IsOk() && next.Value() && c.image.valid && c.image.texture != old.texture);
+    c.Draw();
+    NOVA_CHECK(c.device.TryReconfigureSwapchain(c.swap, height, width, c.image).IsErr());
+    NOVA_CHECK(c.device.Present(c.swap, old, c.ticket).IsErr());
+    NOVA_CHECK(c.device.Present(c.swap, c.image, c.ticket).IsOk());
+    NOVA_CHECK(trace.waitAcquire == 2 && trace.signalReady == 1 && trace.presents == 1);
+}
+
+void ResumeAfterCancelledResize(Case& c) {
+    const auto waits = trace.blockingWaits;
+    const auto acquired = c.device.TryAcquireNextImage(c.swap, c.image);
+    NOVA_CHECK(acquired.IsOk() && acquired.Value() && c.image.valid);
+    const auto held = c.image;
+    // The window returns to its original size before the resize drain completes.
+    // The next preflight must poll the existing image instead of acquiring again.
+    const auto drain = c.device.TryReconfigureSwapchain(c.swap, trace.extent.height, trace.extent.width, c.image);
+    NOVA_CHECK(drain.IsOk() && !drain.Value() && c.image.valid);
+    trace.fault = Fault::Wait;
+    const auto busy = c.device.TryAcquireNextImage(c.swap, c.image);
+    NOVA_CHECK(busy.IsOk() && !busy.Value() && c.image.valid);
+    trace.completed = trace.submitted;
+    trace.fault = Fault::None;
+    const auto resumed = c.device.TryAcquireNextImage(c.swap, c.image);
+    NOVA_CHECK(resumed.IsOk() && resumed.Value() && c.image.texture == held.texture && c.image.view == held.view);
+    NOVA_CHECK(trace.nonblockingAcquires == 1 && trace.blockingWaits == waits && trace.waitAcquire == 1);
+    c.Draw();
+    NOVA_CHECK(c.Read().IsOk());
+    VerifyBytes(c);
+    c.Present();
+    NOVA_CHECK(trace.waitAcquire == 1 && trace.signalReady == 1 && trace.presents == 1);
+}
+
+void ResizeDuringPresentFence(Case& c) {
+    c.Acquire(0);
+    c.Draw();
+    c.Present();
+    c.image = {};
+    trace.completed = trace.submitted;
+    trace.fault = Fault::Wait;
+    const auto waits = trace.blockingWaits;
+    const auto first = c.device.TryAcquireNextImage(c.swap, c.image);
+    NOVA_CHECK(first.IsOk() && !first.Value() && c.image.valid);
+    const auto again = c.device.TryAcquireNextImage(c.swap, c.image);
+    NOVA_CHECK(again.IsOk() && !again.Value() && trace.nonblockingAcquires == 1);
+    trace.extent = {trace.extent.height, trace.extent.width};
+    const auto drain = c.device.TryReconfigureSwapchain(c.swap, trace.extent.width, trace.extent.height, c.image);
+    NOVA_CHECK(drain.IsOk() && !drain.Value() && trace.waitAcquire == 2);
+    trace.completed = trace.submitted;
+    const auto resized = c.device.TryReconfigureSwapchain(c.swap, trace.extent.width, trace.extent.height, c.image);
+    NOVA_CHECK(resized.IsOk() && resized.Value() && !c.image.valid);
+    NOVA_CHECK(trace.blockingWaits == waits && trace.signalReady == 1 && trace.presents == 1);
+    NOVA_CHECK(VulkanProbe::Driver(c.device).retiredCount == 1);
+    trace.fault = Fault::None;
+    c.device.Poll();
+    NOVA_CHECK(VulkanProbe::Driver(c.device).retiredCount == 0);
+}
+
 void Resize(Case& c) {
     c.Acquire(0);
     c.Draw();
@@ -871,6 +982,11 @@ void Suite(Mode mode, const char* name) {
     Run(mode, "no_format_transfer", MissingTransfer, true, false);
     Run(mode, "offscreen", Offscreen);
     Run(mode, "resize", Resize);
+    Run(mode, "resize_held", ResizeHeld);
+    Run(mode, "cancel_resize_held", ResumeAfterCancelledResize);
+    if (mode == Mode::Enhanced) {
+        Run(mode, "resize_during_present_fence", ResizeDuringPresentFence);
+    }
     Run(mode, "allocation", [](Case& c) { FailedCopy(c, Fault::Allocation); });
     Run(mode, "begin", [](Case& c) { FailedCopy(c, Fault::Begin); });
     Run(mode, "submit", [](Case& c) { FailedCopy(c, Fault::Submit); });

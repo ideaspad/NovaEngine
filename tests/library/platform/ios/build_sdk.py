@@ -4,7 +4,7 @@ Mirrors tests/library/platform/android/build_sdk.py for Apple Silicon macOS
 hosts with Xcode 27+ and the iPhoneOS device SDK per ADR-0031 and SPEC-010
 (LBSHIP-02).
 
-Installs Runtime, Modules, Halo (ship), Language (platform=ios), World,
+Installs Runtime, Modules, optional Halo (ship), Language (platform=ios), World,
 Resources/WorldResources, and Graphics (Metal dev/ship) into a fresh
 out-of-repo directory and writes a pinned sdk.json manifest compatible with
 tools/project_builder/nova_platform.py export --target ios.
@@ -123,6 +123,11 @@ class IosSdkValidationError(ValueError):
 def _require(ok: bool, message: str) -> None:
     if not ok:
         raise IosSdkValidationError(message)
+
+
+def _profile_files(paths: tuple[str, ...], no_halo: bool) -> tuple[str, ...]:
+    # Only the top-level ship prefix contains the sample. Shipping resources and graphics stay.
+    return tuple(p for p in paths if not (no_halo and p.startswith("ship/")))
 
 
 def _sha_file(path: Path) -> str:
@@ -398,8 +403,9 @@ def plan_sdk_steps(
     min_os: str = IOS_MIN_VERSION_STR,
     xcode_version: str = "27.0",
     python_exe: str | None = None,
+    no_halo: bool = False,
 ) -> list[dict]:
-    """Return the deterministic 9-component CMake install plan for the iOS arm64 Metal SDK."""
+    """Return the deterministic CMake install plan for the iOS arm64 Metal SDK."""
     min_os_clean = validate_min_os(min_os)
     xcode_ver_norm, _ = parse_xcode_version(xcode_version)
     sysroot_str = str(sysroot).replace("\\", "/")
@@ -438,7 +444,7 @@ def plan_sdk_steps(
         "-DNOVA_GRAPHICS_METAL=ON",
     ]
 
-    return [
+    steps = [
         {
             "name": "runtime",
             "source": repo_root / "cmake/library",
@@ -471,6 +477,7 @@ def plan_sdk_steps(
             "cmakeArgs": [
                 *common_cmake,
                 f"-DNovaRuntime_DIR={(runtime_dir / 'lib/cmake/NovaRuntime').as_posix()}",
+                "-DNOVA_LANGUAGE_HALO=OFF" if no_halo else
                 f"-DNovaHalo_DIR={(ship_dir / 'lib/cmake/NovaHalo').as_posix()}",
             ],
         },
@@ -531,6 +538,7 @@ def plan_sdk_steps(
             ],
         },
     ]
+    return [step for step in steps if not no_halo or step["name"] != "halo"]
 
 
 def inventory_sdk(sdk: Path) -> dict[str, str]:
@@ -571,17 +579,18 @@ def verify_installed_sdk(
     *,
     files: dict[str, str] | None = None,
     require_resources_ship: bool = False,
+    no_halo: bool = False,
 ) -> dict:
     """Verify static archives, CMake config files, and iOS NovaLanguage manifest.json."""
     actual = inventory_sdk(sdk) if files is None else files
-    for archive in EXPECTED_BASE_SDK_ARCHIVES:
+    for archive in _profile_files(EXPECTED_BASE_SDK_ARCHIVES, no_halo):
         _require(archive in actual, f"missing required iOS SDK static archive: {archive}")
         _require((sdk / archive).stat().st_size > 0, f"empty iOS SDK static archive: {archive}")
-    for meta in REQUIRED_BASE_SDK_METADATA:
+    for meta in _profile_files(REQUIRED_BASE_SDK_METADATA, no_halo):
         _require(meta in actual, f"missing required iOS SDK metadata file: {meta}")
 
     has_resources_ship_entries = any(k.startswith("resources/ship/") for k in actual)
-    check_resources_ship = require_resources_ship or has_resources_ship_entries
+    check_resources_ship = no_halo or require_resources_ship or has_resources_ship_entries
     if check_resources_ship:
         for archive in EXPECTED_RESOURCES_SHIP_ARCHIVES:
             _require(archive in actual, f"missing required iOS SDK shipping resources archive: {archive}")
@@ -600,10 +609,19 @@ def verify_installed_sdk(
         and _HEX64_RE.fullmatch(manifest["buildId"]) is not None,
         f"incompatible iOS NovaLanguage manifest.json: {manifest!r}",
     )
-    archive_count = len(EXPECTED_SDK_ARCHIVES) if check_resources_ship else len(EXPECTED_BASE_SDK_ARCHIVES)
+    if no_halo:
+        _require(not any(path.startswith("ship/") for path in actual), "unexpected Halo package")
+        functions = manifest.get("functions")
+        api = functions.get("Api") if isinstance(functions, dict) else None
+        _require(manifest.get("runtimeVersion") == 2 and "haloVersion" not in manifest
+                 and isinstance(api, dict) and api and not any(key.startswith("halo") for key in api),
+                 "expected a NovaLanguage manifest without Halo")
+        for name in ("Nova.Game.cs", "Nova.Game.cpp", "Nova.UI.cs", "Nova.Vfx.cs", "Nova.Spatial.cs"):
+            _require("language/share/NovaLanguage/" + name in actual, f"missing game SDK file: {name}")
+    archives = EXPECTED_SDK_ARCHIVES if check_resources_ship else EXPECTED_BASE_SDK_ARCHIVES
     return {
         "languageBuildId": manifest["buildId"],
-        "archiveCount": archive_count,
+        "archiveCount": len(_profile_files(archives, no_halo)),
         "fileCount": len(actual),
         "resourcesShip": check_resources_ship,
     }
@@ -619,7 +637,7 @@ def _atomic_write_bytes(path: Path, data: bytes) -> str:
     return digest
 
 
-def verify_sdk_package(out_dir: Path, pin: str, *, require_resources_ship: bool = False) -> dict:
+def verify_sdk_package(out_dir: Path, pin: str, *, require_resources_ship: bool = False, no_halo: bool = False) -> dict:
     """Offline-verify an installed iOS SDK directory against its pinned sdk.json SHA-256."""
     _require(isinstance(pin, str) and _HEX64_RE.fullmatch(pin) is not None, f"invalid sdkPin: {pin!r}")
     _check_ancestors_plain(out_dir)
@@ -640,7 +658,8 @@ def verify_sdk_package(out_dir: Path, pin: str, *, require_resources_ship: bool 
     if actual_files != expected_files:
         bad = sorted(k for k in actual_files.keys() | expected_files.keys() if actual_files.get(k) != expected_files.get(k))
         raise IosSdkValidationError(f"sdk/ contents disagree with sdk.json: {bad[:5]}")
-    summary = verify_installed_sdk(sdk_dir, files=actual_files, require_resources_ship=require_resources_ship)
+    summary = verify_installed_sdk(sdk_dir, files=actual_files, require_resources_ship=require_resources_ship,
+                                   no_halo=no_halo)
     return {
         "schema": "nova.platform.ios.sdk_verify.v1",
         "status": "PASSED_OFFLINE_ONLY",
@@ -688,6 +707,7 @@ def _cmake_install(
 def build_ios_sdk(
     *,
     out: Path,
+    no_halo: bool = False,
     jobs: int = 4,
     xcode: Path | None = None,
     min_os: str = IOS_MIN_VERSION_STR,
@@ -741,12 +761,13 @@ def build_ios_sdk(
         sysroot=toolchain["sdkPath"],
         min_os=min_os_clean,
         xcode_version=toolchain["xcodeVersion"],
+        no_halo=no_halo,
     )
     for step in steps:
         _cmake_install(work, step, jobs=jobs, env=env, cmake_exe=cmake_exe, runner=run_cmd)
 
     files = inventory_sdk(sdk)
-    summary = verify_installed_sdk(sdk, files=files, require_resources_ship=True)
+    summary = verify_installed_sdk(sdk, files=files, require_resources_ship=True, no_halo=no_halo)
     manifest_bytes = _canonical_json_bytes(files)
     manifest_path = out_resolved / "sdk.json"
     pin = _atomic_write_bytes(manifest_path, manifest_bytes)
@@ -761,7 +782,7 @@ def build_ios_sdk(
         "languageBuildId": summary["languageBuildId"],
         "sdkPin": pin,
         "files": len(files),
-        "archives": list(EXPECTED_SDK_ARCHIVES),
+        "archives": list(_profile_files(EXPECTED_SDK_ARCHIVES, no_halo)),
         "toolchain": {
             "xcodeVersion": toolchain["xcodeVersion"],
             "xcodeBuild": toolchain["xcodeBuild"],
@@ -794,18 +815,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--xcode", type=Path, help="Optional Xcode.app or Contents/Developer directory (Xcode 27+)")
     parser.add_argument("--min-os", default=IOS_MIN_VERSION_STR, help="Minimum iOS/iPadOS deployment target (>= 15.0)")
     parser.add_argument("--jobs", type=int, default=4, help="Parallel build jobs")
+    parser.add_argument("--no-halo", action="store_true", help="Plan, build or verify without the V05 Halo sample")
     parser.add_argument("--verify-only", type=Path, help="Offline-verify an existing iOS SDK output directory")
     parser.add_argument("--pin", help="Expected 64-hex SHA-256 of sdk.json (required with --verify-only)")
     parser.add_argument(
         "--plan-only",
         action="store_true",
-        help="Emit the deterministic 9-component iOS SDK CMake plan without building (host-portable)",
+        help="Emit the deterministic iOS SDK CMake plan without building (host-portable)",
     )
     args = parser.parse_args(argv)
     try:
         if args.verify_only is not None:
             _require(bool(args.pin), "--pin is required with --verify-only")
-            res = verify_sdk_package(args.verify_only, args.pin)
+            res = verify_sdk_package(args.verify_only, args.pin, no_halo=args.no_halo)
         elif args.plan_only:
             out_dir = args.out or Path("/tmp/nova-ios-sdk-plan")
             min_os_clean = validate_min_os(args.min_os)
@@ -815,6 +837,7 @@ def main(argv: list[str] | None = None) -> int:
                 sysroot="/Applications/Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS27.0.sdk",
                 min_os=min_os_clean,
                 xcode_version="27.0",
+                no_halo=args.no_halo,
             )
             host_ready = sys.platform == "darwin" and py_platform.machine().lower() in ("arm64", "aarch64")
             res = {
@@ -835,7 +858,8 @@ def main(argv: list[str] | None = None) -> int:
             }
         else:
             _require(args.out is not None, "--out is required unless --verify-only or --plan-only is set")
-            res = build_ios_sdk(out=args.out, jobs=args.jobs, xcode=args.xcode, min_os=args.min_os)
+            res = build_ios_sdk(out=args.out, jobs=args.jobs, xcode=args.xcode, min_os=args.min_os,
+                                no_halo=args.no_halo)
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"iOS SDK build failed: {exc}", file=sys.stderr)
         return 1

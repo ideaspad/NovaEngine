@@ -119,7 +119,8 @@ def deployment(work):
             and count["unit"] == "commits", "field contract drift")
     return manifest, {"type": item, "operations": operations, "example": {
         "path": manifest["example"], "digest": manifest["exampleDigest"],
-        "source": (build_dir / "example.cpp").read_text(encoding="utf-8")}}
+        # The CLI returns the exact decoded bytes covered by exampleDigest, including CRLF.
+        "source": (build_dir / "example.cpp").read_bytes().decode("utf-8")}}
 
 
 def invoke(run, name, args, data=b"", code=0):
@@ -520,13 +521,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sdk", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--vs-root", type=Path, help="Absolute path to an unregistered VS 2022 v143 installation")
     args = parser.parse_args()
     sdk, work = args.sdk.resolve(strict=True), args.out.resolve()
     require(args.out.is_absolute() and not work.is_relative_to(ROOT) and not work.is_relative_to(sdk),
             "choose a fresh absolute directory outside the source and SDK trees")
     work.mkdir(parents=True)
     inputs = snapshot(work, sdk)
-    run = Run(work)
+    run = Run(work, vs_root=args.vs_root)
     configure(run, "mix-dev", "dev", "ship", "Local inspection requires the development NovaHalo SDK")
     configure(run, "mix-ship", "ship", "dev", "The shipping host requires the shipping NovaHalo SDK")
     artifacts = {p: build(run, p) for p in ("ship", "dev")}

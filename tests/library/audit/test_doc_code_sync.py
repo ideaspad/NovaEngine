@@ -405,10 +405,8 @@ class DocCodeSyncRealRepoTests(unittest.TestCase):
         self.assertNotIn(str(root), md_text)
         self.assertNotIn(root.as_posix(), md_text)
 
-    def test_main_repo_live_scan_if_present(self) -> None:
-        main_repo = Path("F:/NovaEngine")
-        if not main_repo.is_dir():
-            self.skipTest("F:/NovaEngine not present in environment")
+    def test_current_checkout_live_scan(self) -> None:
+        main_repo = _AUDIT_DIR.parents[2]
         report = sync.scan_doc_code_sync(main_repo)
         self.assertTrue(report["summary"]["ok"], report["findings"])
         self.assertEqual(report["summary"]["finding_count"], 0, report["findings"])

@@ -14,15 +14,16 @@ import unittest
 from unittest import mock
 
 _HERE = Path(__file__).resolve().parent
-if str(_HERE) not in sys.path:
-    sys.path.insert(0, str(_HERE))
+for _path in (_HERE, _HERE.parents[1] / "audit"):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
 
 import check_mobile_matrix as cmm
 import run_preflight as pf
 import test_mobile_matrix as tmm
+from historical_inputs import web_inputs
 
-_REAL_MATRIX = pf.DEFAULT_FROZEN_B3_MATRIX
-_REAL_MATRIX_PIN = pf.DEFAULT_FROZEN_B3_PIN
+_REAL_MATRIX, _REAL_MATRIX_PIN = web_inputs()
 
 
 def _sha(data: bytes) -> str:
@@ -90,6 +91,43 @@ class AdbAndIosDiscoveryTests(unittest.TestCase):
             self.assertEqual([e["serial"] for e in res["emulators"]], ["127.0.0.1:5555", "emulator-5554"])
             self.assertEqual([n["serial"] for n in res["nonReady"]], ["unauth99"])
 
+    def test_adb_requires_physical_arm64_and_successful_property_reads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            adb = Path(tmp) / "adb.exe"
+            adb.write_bytes(b"mock")
+            props = {"ro.product.cpu.abi": "arm64-v8a", "ro.product.model": "22041216C",
+                     "ro.build.version.release": "14", "ro.hardware": "chip",
+                     "ro.kernel.qemu": "0", "ro.boot.qemu": ""}
+
+            def runner(cmd, **kwargs):
+                if "devices" in cmd:
+                    return _completed(cmd, stdout="List of devices attached\nbe9phys01\tdevice\n")
+                value = props[cmd[-1]]
+                if value is None:
+                    return _completed(cmd, rc=1)
+                return _completed(cmd, stdout=value + "\n")
+
+            def probe():
+                return pf.check_adb_devices(adb_path=adb, runner=runner)
+
+            for prop, bad in (("ro.kernel.qemu", "YeS"), ("ro.boot.qemu", "1"), ("ro.boot.qemu", "TRUE"),
+                              ("ro.hardware", "RANCHU"), ("ro.product.model", "sdk_gphone64_arm64")):
+                with self.subTest(prop=prop, bad=bad), mock.patch.dict(props, {prop: bad}):
+                    res = probe()
+                    self.assertEqual(res["status"], "BLOCKED")
+                    self.assertEqual(res["physicalDevices"], [])
+                    self.assertEqual(len(res["emulators"]), 1)
+            for prop, bad in (("ro.product.cpu.abi", "x86_64"), ("ro.product.cpu.abi", ""),
+                              ("ro.boot.qemu", None), ("ro.kernel.qemu", None), ("ro.hardware", None),
+                              ("ro.product.model", ""), ("ro.build.version.release", "")):
+                with self.subTest(prop=prop, bad=bad), mock.patch.dict(props, {prop: bad}):
+                    res = probe()
+                    self.assertEqual(res["status"], "BLOCKED")
+                    self.assertEqual(res["physicalDevices"], [])
+                    self.assertEqual(res["emulators"], [])
+                    self.assertEqual(len(res["nonReady"]), 1)
+            self.assertEqual(probe()["status"], "READY")
+
     def test_adb_only_emulator_or_unauthorized_stays_blocked(self):
         with tempfile.TemporaryDirectory() as tmp:
             fake_adb = Path(tmp) / "adb.exe"
@@ -126,10 +164,10 @@ class AdbAndIosDiscoveryTests(unittest.TestCase):
 
             res_ready = pf.check_ios_devices(
                 idevice_id_path=fake_tool,
-                runner=lambda cmd, **kw: _completed(cmd, stdout="00008120-00AABBCCDD\n"),
+                runner=lambda cmd, **kw: _completed(cmd, stdout="00008120-00AABBCCDDEEFF01\n"),
             )
             self.assertEqual(res_ready["status"], "READY")
-            self.assertEqual(res_ready["physicalDevices"], ["00008120-00AABBCCDD"])
+            self.assertEqual(res_ready["physicalDevices"], ["00008120-00AABBCCDDEEFF01"])
 
             res_sim = pf.check_ios_devices(
                 idevice_id_path=fake_tool,
@@ -141,6 +179,35 @@ class AdbAndIosDiscoveryTests(unittest.TestCase):
             res_missing = pf.check_ios_devices(idevice_id_path=Path(tmp) / "missing_tool")
             self.assertEqual(res_missing["status"], "BLOCKED")
             self.assertFalse(res_missing["probeToolAvailable"])
+
+    def test_ios_discovery_requires_physical_udids_and_clean_list_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tool = Path(tmp) / "idevice_id"
+            tool.write_bytes(b"mock")
+            physical = "00008130-0011223344556677"
+            legacy = "a7" * 20
+
+            def probe(lines: str, rc: int = 0):
+                def invoke(cmd, **kw):
+                    self.assertEqual(cmd, [str(tool), "-l"])
+                    return _completed(cmd, stdout=lines, rc=rc)
+                return pf.check_ios_devices(idevice_id_path=tool, runner=invoke)
+
+            for invalid in ("No devices found", "ERROR: Unable to retrieve device list!",
+                            "00008120-00AABBCCDD", "0" * 40, "00000000-0000000000000000",
+                            "11111111-2222-3333-4444-555555555555", "z" * 40,
+                            physical + " (Network)", " " + physical, physical + "\nwarning"):
+                with self.subTest(invalid=invalid):
+                    result = probe(invalid + "\n")
+                    self.assertEqual(result["status"], "BLOCKED")
+                    self.assertEqual(result["physicalDevices"], [])
+                    self.assertTrue(result["probeToolAvailable"])
+                    self.assertIn("UDID", result["reason"])
+            self.assertEqual(probe(physical, rc=1)["status"], "BLOCKED")
+            self.assertEqual(probe("\n")["reason"], "no physical iOS device attached")
+            ready = probe(f"{legacy}\r\n{physical}\r\n{legacy}\r\n")
+            self.assertEqual(ready["physicalDevices"], sorted([legacy, physical]))
+            self.assertEqual(ready["status"], "READY")
 
 
 class PreflightCoreAndSecurityTests(unittest.TestCase):
@@ -200,7 +267,7 @@ class PreflightCoreAndSecurityTests(unittest.TestCase):
             def dual_device_runner(cmd, **kw):
                 exe = Path(cmd[0]).name
                 if exe == "idevice_id":
-                    return _completed(cmd, stdout="00008120-00AABBCCDD\n")
+                    return _completed(cmd, stdout="00008120-00AABBCCDDEEFF01\n")
                 if "devices" in cmd:
                     return _completed(cmd, stdout="List of devices attached\nbe9phys01\tdevice model:22041216C\n")
                 if "getprop" in cmd:

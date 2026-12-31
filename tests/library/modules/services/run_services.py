@@ -13,6 +13,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--sdk", required=True, type=Path)
+    parser.add_argument("--vs-root", type=Path, help="Absolute VS 2022 installation path if absent from vswhere")
     args = parser.parse_args()
     source = Path(__file__).resolve().parent
     root = source.parents[3]
@@ -41,10 +42,10 @@ def main():
     spec = importlib.util.spec_from_file_location("embed", inputs[-1])
     embed = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(embed)
-    run = embed.Run(out)
+    run = embed.Run(out, vs_root=args.vs_root)
     run("configure", "cmake", "-S", consumer, "-B", build, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
-        f"-DNovaRuntime_DIR={sdk / 'lib/cmake/NovaRuntime'}",
-        f"-DNOVA_EXTENSION={extension}", f"-DNOVA_EVENTS={consumer}")
+        f"-DNovaRuntime_DIR={(sdk / 'lib/cmake/NovaRuntime').as_posix()}",
+        f"-DNOVA_EXTENSION={extension.as_posix()}", f"-DNOVA_EVENTS={consumer.as_posix()}")
     run("compile", "cmake", "--build", build, "--parallel", "2", "--verbose")
     tests = run("ctest", "ctest", "--test-dir", build, "-V", "--no-tests=error")
     embed.require("Test #1: service_consumer" in tests and "100% tests passed" in tests, "CTest discovery")

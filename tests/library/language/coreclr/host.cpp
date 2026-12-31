@@ -1,5 +1,6 @@
 #include <nova/coreclr.hpp>
 
+#include <locale.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <wchar.h>
@@ -173,6 +174,11 @@ int Execute(Application& app, int argc, wchar_t** argv) noexcept {
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
+    // hostfxr writes wide paths through the test process's CRT to its trace file.
+    if (!setlocale(LC_CTYPE, ".UTF8")) {
+        fprintf(stderr, "UTF-8 loader tracing unavailable\n");
+        return 2;
+    }
     Application app{};
     const int result = Execute(app, argc, argv);
     printf("HOST start=%u frame=%u closed=%d stop=%u detached=%d released=%d first=%u\n", app.starts, app.frames,

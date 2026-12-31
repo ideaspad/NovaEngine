@@ -78,7 +78,10 @@ bool Submit(Suite& s) noexcept {
     w::DirectDraw rows[2]{};
     w::DrawSpan spans[2]{};
     w::DrawView views[2]{};
-    const g::Rect areas[]{{0, 0, 16, 16}, {16, 0, 16, 16}};
+    // On the repeat both records use the same physical image and scissor.
+    // The viewport partitions must still produce separate draw commands.
+    const g::Rect shared{0, 0, 32, 16};
+    const g::Rect areas[]{repeat ? shared : g::Rect{0, 0, 16, 16}, repeat ? shared : g::Rect{16, 0, 16, 16}};
     // Both inputs have source (span 0, item 0). Reverse the map to require
     // the original partition index rather than the batch array position.
     g::BatchItem entries[]{{1, 0, 0, s.batches[right]}, {0, 0, 0, s.batches[0]}};
@@ -87,7 +90,7 @@ bool Submit(Suite& s) noexcept {
         NOVA_CHECK(r::AcquireBatch(s.Assets(), entries[1 - i].batch, s.leases[i]).status == Status::Ok);
         NOVA_CHECK(s.leases[i].version == s.current.version);
         rows[i].texture = Binding(s.leases[i]);
-        rows[i].transform = {16, 0, 0, 0, 16, 0};
+        rows[i].transform = {16, 0, repeat && i ? 16.f : 0.f, 0, 16, 0};
         spans[i].direct = &rows[i];
         spans[i].count = 1;
         views[i] = {i + 1u, 1, 1, 0, &spans[i], 1};
@@ -122,6 +125,10 @@ bool Submit(Suite& s) noexcept {
     }
     NOVA_CHECK(History(s, actual, first, {}));
     NOVA_CHECK(s.Draw(views, 2, output));
+    NOVA_CHECK(s.receipt.drawCalls == 2);
+    g::Stats submitted{};
+    NOVA_CHECK(g::Inspect(s.Screen(), submitted) == Status::Ok);
+    NOVA_CHECK(submitted.vertexBytes >= 2 * 6 * 48 && submitted.peakVertexBytes >= submitted.vertexBytes);
     NOVA_CHECK(s.receipt.submission == request.submission && s.receipt.frame == s.frame && s.receipt.records == 2 &&
                s.receipt.mount.version == s.current.version && s.receipt.mount.delivery == s.current.delivery &&
                s.receipt.mount.buildId == s.current.buildId && !s.receipt.redrawn);

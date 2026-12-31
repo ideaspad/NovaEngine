@@ -18,15 +18,16 @@ import unittest
 from unittest import mock
 
 _HERE = Path(__file__).resolve().parent
-if str(_HERE) not in sys.path:
-    sys.path.insert(0, str(_HERE))
+for _path in (_HERE, _HERE.parents[1] / "audit"):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
 
 import check_touch_rotation_lifecycle as trl
 from test_mobile_web import _fixed_canvas_events
 import verify_mobile as vm
+from historical_inputs import web_inputs
 
-_REAL_MATRIX = Path("F:/NovaRuns/SHIP27/desktop-w2-b3/matrix.json")
-_REAL_MATRIX_PIN = "7d3c6ee8517a18310e8a46843c12a6c97a6f18ee3d431930c8c1130b2f632ec1"
+_REAL_MATRIX, _REAL_MATRIX_PIN = web_inputs()
 
 
 def _sha(data: bytes) -> str:
@@ -155,7 +156,7 @@ def _make_valid_log(
             "platform": "iPhone",
             "maxTouchPoints": 5,
             "deviceModel": "iPhone 15",
-            "deviceId": "00008120-00AABBCCDD",
+            "deviceId": "00008120-00AABBCCDDEEFF01",
             "osVersion": "iOS 18.2",
             "browserVersion": "Safari 18.2",
             "webglVendor": "Apple Inc.",
@@ -284,6 +285,19 @@ def _make_valid_log(
 
 
 class TouchRotationLifecycleTests(unittest.TestCase):
+    def test_no_activity_during_or_after_release(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, pin, builds = _make_synthetic_matrix(Path(tmp))
+            pkg = "web/development/managed"
+            record = _make_valid_log(pin, pkg, builds[pkg], "android-chrome")
+            for offset in (-1, len(record["events"])):
+                bad = copy.deepcopy(record)
+                stop = bad["events"][-1]
+                bad["events"].insert(offset, dict(event="input", nowMs=stop["nowMs"], frame=stop["frame"]))
+                with self.assertRaisesRegex(trl.TouchRotationLifecycleError, "terminate"):
+                    trl.verify_capture_log_data(bad)
+            trl.verify_capture_log_data(record)
+
     def test_chrome_visible_then_focused_state_before_resume(self):
         with tempfile.TemporaryDirectory() as tmp:
             _, pin, builds = _make_synthetic_matrix(Path(tmp))

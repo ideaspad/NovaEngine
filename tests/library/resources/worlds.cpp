@@ -306,6 +306,95 @@ struct App {
         return static_cast<App*>(context)->Receive(frame) ? Status::Ok : Status::Failed;
     }
 
+    struct LargeBatch {
+        static constexpr uint32_t kRecords = 65536;
+        App& app;
+        uint32_t count = 0;
+        uint32_t calls = 0;
+
+        static Status Receive(void* context, const w::DrawFrame& frame) noexcept {
+            auto& batch = *static_cast<LargeBatch*>(context);
+            ++batch.calls;
+            r::Stats stats{};
+            if (r::Inspect(*batch.app.resources.store, stats).status != Status::Ok || stats.readers != 2 ||
+                frame.recordCount != batch.count || frame.runCount != 1 || frame.runs[0].count != batch.count) {
+                return Status::Failed;
+            }
+            const uint64_t pin = frame.records[0].texture.lease;
+            for (uint32_t i = 0; i < batch.count; ++i) {
+                const w::DrawRecord& row = frame.records[i];
+                if (!pin || pin == batch.app.direct.lease || row.texture.lease != pin ||
+                    row.image.rgba != batch.app.pixels || row.item != i || row.stableOrder != i + 1) {
+                    return Status::Failed;
+                }
+            }
+            return Status::Ok;
+        }
+
+        bool Run(w::DrawRequest request, w::DirectDraw* items) {
+            w::DrawSpan span{};
+            span.direct = items;
+            w::DrawView view{1, 91, 1, 0, &span, 1};
+            request.views = &view;
+            request.viewCount = 1;
+            r::Stats stats{};
+            CHECK(app.resources.limits.readers == 4096);
+            const uint32_t sizes[]{4096, kRecords};
+            for (const uint32_t size : sizes) {
+                count = span.count = size;
+                ++request.submission;
+                const auto result = w::SubmitDraws(*app.worlds.store, request.frame, request, this, Receive);
+                if (result.outcome.status != Status::Ok) {
+                    fprintf(stderr, "large batch size=%u failed at item=%u\n", size, result.item);
+                }
+                OK(result.outcome);
+                CHECK(result.records == size && result.runs == 1);
+                OK(r::Inspect(*app.resources.store, stats));
+                CHECK(stats.readers == 1);
+            }
+            // An unissued key on a live serial and an expired serial on the right
+            // key must both fail, even after thousands of hits on the valid binding.
+            const w::Resources& bridge = app.worlds.resources;
+            w::Binding other{};
+            CHECK(bridge.retain(bridge.context, app.direct, other) == Status::Ok);
+            w::Binding invalid[]{app.direct, other};
+            ++invalid[0].key.localId;
+            bridge.release(bridge.context, other);
+            for (const auto& binding : invalid) {
+                items[count - 1].texture = binding;
+                ++request.submission;
+                const auto result = w::SubmitDraws(*app.worlds.store, request.frame, request, this, Receive);
+                CHECK(result.outcome.status == Status::Stale && result.outcome.reason == w::Reason::Resource &&
+                      result.view == 0 && result.span == 0 && result.item == count - 1 &&
+                      !result.records && !result.runs);
+                OK(r::Inspect(*app.resources.store, stats));
+                CHECK(stats.readers == 1);
+            }
+            // Independent leases for one slice still consume distinct readers.
+            // Leave 2047 free slots, then require all 2047 pins to roll back.
+            count = span.count = app.resources.limits.readers / 2;
+            uint32_t acquired = 0;
+            for (; acquired < count; ++acquired) {
+                w::Binding source{};
+                if (bridge.retain(bridge.context, app.direct, source) != Status::Ok) {
+                    break;
+                }
+                items[acquired].texture = source;
+            }
+            ++request.submission;
+            const auto full = w::SubmitDraws(*app.worlds.store, request.frame, request, this, Receive);
+            for (uint32_t i = 0; i < acquired; ++i) {
+                bridge.release(bridge.context, items[i].texture);
+            }
+            CHECK(acquired == count && full.outcome.status == Status::Capacity &&
+                  full.outcome.reason == w::Reason::Resource && full.view == 0 && full.span == 0 &&
+                  full.item == count - 1 && !full.records && !full.runs);
+            OK(r::Inspect(*app.resources.store, stats));
+            CHECK(stats.readers == 1);
+            return calls == 2;
+        }
+    };
+
     static Status Submit(void* context, nova::FrameToken token) noexcept {
         App& self = *static_cast<App*>(context);
         const w::DirectDraw batch{{1, 0, 90, 0, 1, 5}, self.direct};
@@ -329,6 +418,21 @@ struct App {
         request.submission = self.frames;
         request.views = views;
         request.viewCount = count;
+        if (self.frames == 1) {
+            auto* items = new (std::nothrow) w::DirectDraw[LargeBatch::kRecords];
+            if (!items) {
+                return Status::Capacity;
+            }
+            for (uint32_t i = 0; i < LargeBatch::kRecords; ++i) {
+                items[i] = batch;
+            }
+            LargeBatch large{self};
+            const bool passed = large.Run(request, items);
+            delete[] items;
+            if (!passed) {
+                return Status::Failed;
+            }
+        }
         const w::DrawResult draw = w::SubmitDraws(*self.worlds.store, token, request, context, Sink);
         return Good(draw.outcome) && draw.runs == count ? Status::Ok : Status::Failed;
     }

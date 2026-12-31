@@ -9,7 +9,7 @@
 //   1. Null-instance and null-activity/window/queue safety across all lifecycle callbacks.
 //   2. snprintf truncation rejection in ExtractContent() (root, sub, dst boundary lengths).
 //   3. Pointer capture/cancel/reset across OnNativeWindowDestroyed, OnPause, OnWindowFocusChanged, and ACTION_CANCEL.
-//   4. OnDestroy() sched_yield() + nanosleep() fallback instead of busy-spinning.
+//   4. OnDestroy() returns to the main looper while Stop is pending.
 //   5. Full NativeActivity lifecycle, resize, window recreation, and clean teardown.
 
 #include "native_activity_stubs.hpp"
@@ -188,6 +188,7 @@ void CaseTruncationRejection(const char* tempDir) noexcept {
         cb.onNativeWindowCreated(&act, &win);
         NOVA_CHECK(nova::na_stubs::MkdirCount() == 0);
         NOVA_CHECK(mgr.openedCount == 0);
+        NOVA_CHECK(nova::na_stubs::FinishCount() == 1);
         NOVA_CHECK(nova::na_stubs::StartCount() == 0);
         cb.onDestroy(&act);
     }
@@ -232,6 +233,7 @@ void CaseTruncationRejection(const char* tempDir) noexcept {
         cb.onNativeWindowCreated(&act, &win);
         NOVA_CHECK(nova::na_stubs::MkdirCount() == 0);
         NOVA_CHECK(mgr.openedCount == 0);
+        NOVA_CHECK(nova::na_stubs::FinishCount() == 1);
         NOVA_CHECK(nova::na_stubs::StartCount() == 0);
         NOVA_CHECK(HasLogContaining("content root path truncated"));
         cb.onDestroy(&act);
@@ -254,6 +256,7 @@ void CaseTruncationRejection(const char* tempDir) noexcept {
         cb.onNativeWindowCreated(&act, &win);
         NOVA_CHECK(nova::na_stubs::MkdirCount() == 1); // root only; sub rejected before MakeDir
         NOVA_CHECK(mgr.openedCount == 0);
+        NOVA_CHECK(nova::na_stubs::FinishCount() == 1);
         NOVA_CHECK(nova::na_stubs::StartCount() == 0);
         NOVA_CHECK(HasLogContaining("content subdir path truncated"));
         cb.onDestroy(&act);
@@ -275,7 +278,8 @@ void CaseTruncationRejection(const char* tempDir) noexcept {
         ANativeWindow win{640, 480};
         cb.onNativeWindowCreated(&act, &win);
         NOVA_CHECK(nova::na_stubs::MkdirCount() == 2); // root + sub("p")
-        NOVA_CHECK(mgr.openedCount == 0);              // rejected before ExtractAsset
+        NOVA_CHECK(mgr.openedCount == 0);
+        NOVA_CHECK(nova::na_stubs::FinishCount() == 1);              // rejected before ExtractAsset
         NOVA_CHECK(nova::na_stubs::StartCount() == 0);
         NOVA_CHECK(HasLogContaining("asset path truncated"));
         cb.onDestroy(&act);
@@ -436,70 +440,33 @@ void CasePointerCancelAndReset(const char* tempDir) noexcept {
     NOVA_CHECK(act.instance == nullptr);
 }
 
-// Case 4: OnDestroy() yields with sched_yield() and falls back to nanosleep() when sched_yield fails.
+// Case 4: Even if sched_yield would fail, there are no waits on this looper.
 void CaseDestroyYieldAndFallback() noexcept {
-    // 4a. Immediate stop (0 Pending) -> 0 yields, 0 nanosleeps.
-    {
-        nova::na_stubs::Reset();
+    namespace st = nova::na_stubs;
+    struct Sequence {
+        unsigned pending;
+        int terminal;
+        int yieldResult;
+    };
+    constexpr Sequence sequences[] = {{0, 0, 0}, {5, 0, 0}, {4, 0, -1}, {2, 2, 0}};
+    for (const Sequence& sequence : sequences) {
+        st::Reset();
         ANativeActivityCallbacks cb{};
         ANativeActivity act{};
         act.callbacks = &cb;
         ANativeActivity_onCreate(&act, nullptr, 0);
-        nova::na_stubs::SetStopSequence(0, 0);
+        st::SetStopSequence(sequence.pending, sequence.terminal);
+        st::SetSchedYieldReturn(sequence.yieldResult);
         cb.onDestroy(&act);
         NOVA_CHECK(act.instance == nullptr);
-        NOVA_CHECK(nova::na_stubs::StopCount() == 1);
-        NOVA_CHECK(nova::na_stubs::SchedYieldCount() == 0);
-        NOVA_CHECK(nova::na_stubs::NanosleepCount() == 0);
-    }
-
-    // 4b. 5 Pending stops with sched_yield() == 0 -> 5 yields, 0 nanosleeps.
-    {
-        nova::na_stubs::Reset();
-        ANativeActivityCallbacks cb{};
-        ANativeActivity act{};
-        act.callbacks = &cb;
-        ANativeActivity_onCreate(&act, nullptr, 0);
-        nova::na_stubs::SetStopSequence(5, 0);
-        nova::na_stubs::SetSchedYieldReturn(0);
-        cb.onDestroy(&act);
-        NOVA_CHECK(act.instance == nullptr);
-        NOVA_CHECK(nova::na_stubs::StopCount() == 6);
-        NOVA_CHECK(nova::na_stubs::SchedYieldCount() == 5);
-        NOVA_CHECK(nova::na_stubs::NanosleepCount() == 0);
-    }
-
-    // 4c. 4 Pending stops with sched_yield() == -1 -> 4 yields + 4 nanosleep(1ms) fallbacks.
-    {
-        nova::na_stubs::Reset();
-        ANativeActivityCallbacks cb{};
-        ANativeActivity act{};
-        act.callbacks = &cb;
-        ANativeActivity_onCreate(&act, nullptr, 0);
-        nova::na_stubs::SetStopSequence(4, 0);
-        nova::na_stubs::SetSchedYieldReturn(-1);
-        cb.onDestroy(&act);
-        NOVA_CHECK(act.instance == nullptr);
-        NOVA_CHECK(nova::na_stubs::StopCount() == 5);
-        NOVA_CHECK(nova::na_stubs::SchedYieldCount() == 4);
-        NOVA_CHECK(nova::na_stubs::NanosleepCount() == 4);
-        NOVA_CHECK(nova::na_stubs::LastNanosleepSec() == 0);
-        NOVA_CHECK(nova::na_stubs::LastNanosleepNsec() == 1000000L);
-    }
-
-    // 4d. 2 Pending stops then terminal error (status=2) -> exits cleanly without infinite spin.
-    {
-        nova::na_stubs::Reset();
-        ANativeActivityCallbacks cb{};
-        ANativeActivity act{};
-        act.callbacks = &cb;
-        ANativeActivity_onCreate(&act, nullptr, 0);
-        nova::na_stubs::SetStopSequence(2, 2);
-        nova::na_stubs::SetSchedYieldReturn(0);
-        cb.onDestroy(&act);
-        NOVA_CHECK(act.instance == nullptr);
-        NOVA_CHECK(nova::na_stubs::StopCount() == 3);
-        NOVA_CHECK(nova::na_stubs::SchedYieldCount() == 2);
+        for (unsigned i = 0; i < sequence.pending; ++i) {
+            NOVA_CHECK(st::StopCount() == i + 1 && st::PendingFrames() == 1);
+            st::Vsync();
+        }
+        NOVA_CHECK(st::StopCount() == sequence.pending + 1 && st::PendingFrames() == 0);
+        NOVA_CHECK(st::SchedYieldCount() == 0 && st::NanosleepCount() == 0);
+        NOVA_CHECK(st::LastNanosleepSec() == 0 && st::LastNanosleepNsec() == 0);
+        NOVA_CHECK(HasLogContaining("NovaAndroidStop failed status=2") == (sequence.terminal != 0));
     }
 }
 
@@ -530,7 +497,15 @@ void CaseLifecycleAndResize(const char* tempDir) noexcept {
     NOVA_CHECK(nova::na_stubs::StateCount() == 0);
     NOVA_CHECK(nova::na_stubs::TickCount() == 0);
 
-    // Second window create succeeds. The first ready vsync drives the tick.
+    // A late callback cannot revive a failed Activity. The next one starts cleanly.
+    cb.onNativeWindowCreated(&act, &win);
+    NOVA_CHECK(nova::na_stubs::FinishCount() == 1);
+    NOVA_CHECK(nova::na_stubs::StartCount() == 1);
+    NOVA_CHECK(HasLogContaining("NovaAndroidStart failed status=2"));
+    cb.onDestroy(&act);
+    ANativeActivity_onCreate(&act, nullptr, 0);
+    cb.onResume(&act);
+    cb.onWindowFocusChanged(&act, 1);
     nova::na_stubs::SetNextStartStatus(0);
     cb.onNativeWindowCreated(&act, &win);
     NOVA_CHECK(nova::na_stubs::StartCount() == 2);
@@ -560,6 +535,111 @@ void CaseLifecycleAndResize(const char* tempDir) noexcept {
     NOVA_CHECK(nova::na_stubs::LastStateFlags() == (kFocus | kSized));
     cb.onDestroy(&act);
     NOVA_CHECK(act.instance == nullptr);
+}
+
+void CaseInputCapacity(const char* tempDir) noexcept {
+    namespace st = nova::na_stubs;
+    st::Reset();
+    ANativeActivityCallbacks cb{};
+    AAssetManager assets{};
+    ANativeActivity act{&cb, nullptr, tempDir, &assets};
+    ANativeWindow win{480, 640};
+    AInputQueue queue{};
+    ANativeActivity_onCreate(&act, nullptr, 0);
+    cb.onInputQueueCreated(&act, &queue);
+    cb.onResume(&act);
+    cb.onWindowFocusChanged(&act, 1);
+    cb.onNativeWindowCreated(&act, &win);
+    auto send = [](AInputQueue& target, int action) {
+        st::PushMotionEvent(target, action, 7, 41.0f, 83.0f);
+        target.callback(0, 0, target.callbackData);
+        return target.handledFlags[target.finishedCount - 1];
+    };
+
+    st::SetNextInputStatus(6);
+    NOVA_CHECK(send(queue, AMOTION_EVENT_ACTION_DOWN) == 0);
+    NOVA_CHECK(send(queue, AMOTION_EVENT_ACTION_UP) == 0);
+    NOVA_CHECK(st::InputCount() == 1 && st::FinishCount() == 0);
+    NOVA_CHECK(send(queue, AMOTION_EVENT_ACTION_DOWN) == 1);
+    st::SetNextInputStatus(6);
+    NOVA_CHECK(send(queue, AMOTION_EVENT_ACTION_UP) == 1);
+    NOVA_CHECK(send(queue, AMOTION_EVENT_ACTION_DOWN) == 0);
+    st::SetNextTickStatus(1);
+    st::Vsync();
+    NOVA_CHECK(st::InputCount() == 3);
+    st::SetNextInputStatus(6);
+    st::Vsync();
+    NOVA_CHECK(st::InputCount() == 4 && st::LastInputKind() == kUncapture);
+    st::Vsync();
+    NOVA_CHECK(st::InputCount() == 5 && st::LastInputX() == 41 && st::LastInputY() == 83);
+    st::Vsync();
+    NOVA_CHECK(st::InputCount() == 5 && st::FinishCount() == 0);
+    NOVA_CHECK(send(queue, AMOTION_EVENT_ACTION_DOWN) == 1);
+    st::SetNextInputStatus(6);
+    NOVA_CHECK(send(queue, AMOTION_EVENT_ACTION_UP) == 1);
+    cb.onWindowFocusChanged(&act, 0);
+    cb.onWindowFocusChanged(&act, 1);
+    st::Vsync();
+    NOVA_CHECK(st::InputCount() == 7);
+
+    NOVA_CHECK(send(queue, AMOTION_EVENT_ACTION_DOWN) == 1);
+    AInputQueue replacement{};
+    st::SetNextStateStatus(1);
+    cb.onInputQueueCreated(&act, &replacement);
+    NOVA_CHECK(queue.callback == nullptr && st::LastStateFlags() == (kActive | kCancel));
+    cb.onInputQueueDestroyed(&act, &queue);
+    NOVA_CHECK(replacement.callback != nullptr);
+    st::Vsync();
+    NOVA_CHECK(st::LastStateFlags() == (kActive | kCancel));
+    NOVA_CHECK(send(replacement, AMOTION_EVENT_ACTION_UP) == 0);
+    NOVA_CHECK(send(replacement, AMOTION_EVENT_ACTION_DOWN) == 1);
+    cb.onInputQueueDestroyed(&act, &replacement);
+    NOVA_CHECK(replacement.callback == nullptr && st::LastStateFlags() == (kActive | kCancel));
+    cb.onInputQueueCreated(&act, &queue);
+    NOVA_CHECK(send(queue, AMOTION_EVENT_ACTION_DOWN) == 1);
+    st::SetNextInputStatus(9);
+    NOVA_CHECK(send(queue, AMOTION_EVENT_ACTION_UP) == 1);
+    NOVA_CHECK(st::FinishCount() == 1 && HasLogContaining("NovaAndroidInput failed status=9"));
+    cb.onDestroy(&act);
+}
+
+void CasePendingRestart(const char* tempDir) noexcept {
+    namespace st = nova::na_stubs;
+    st::Reset();
+    ANativeActivityCallbacks cb{};
+    AAssetManager assets{};
+    ANativeActivity act{&cb, nullptr, tempDir, &assets};
+    ANativeWindow win{480, 640};
+    ANativeActivity_onCreate(&act, nullptr, 0);
+    st::SetNextStartStatus(9);
+    cb.onNativeWindowCreated(&act, &win);
+    st::SetStopSequence(0, 1); // Only an external event can unblock cleanup.
+    cb.onDestroy(&act);
+    NOVA_CHECK(st::StopCount() == 1 && act.instance == nullptr && st::FinishCount() == 1);
+    ANativeActivity_onCreate(&act, nullptr, 0);
+    cb.onNativeWindowCreated(&act, &win);
+    cb.onDestroy(&act);
+    NOVA_CHECK(st::StopCount() == 1);
+    st::Vsync();
+    NOVA_CHECK(st::StartCount() == 1 && st::StopCount() == 2);
+    st::SetNextStartStatus(0);
+    ANativeActivity_onCreate(&act, nullptr, 0);
+    cb.onResume(&act);
+    cb.onWindowFocusChanged(&act, 1);
+    cb.onNativeWindowCreated(&act, &win);
+    for (unsigned i = 0; i < 1025; ++i) {
+        st::Vsync();
+        NOVA_CHECK(st::StopCount() == i + 3 && st::PendingFrames() == 1);
+        NOVA_CHECK(st::StartCount() == 1 && st::TickCount() == 0 && assets.openedCount == 8);
+    }
+    st::SetStopSequence(0, 0);
+    st::Vsync();
+    NOVA_CHECK(st::StartCount() == 2 && st::StopCount() == 1028 && assets.openedCount == 16);
+    st::Vsync();
+    NOVA_CHECK(st::TickCount() == 1 && st::FinishCount() == 1);
+    cb.onDestroy(&act);
+    st::Vsync();
+    NOVA_CHECK(st::PendingFrames() == 0 && st::StopCount() == 1029);
 }
 
 void CaseFramePump(const char* tempDir) noexcept {
@@ -705,6 +785,10 @@ int main(int argc, char** argv) {
         CaseLifecycleAndResize(tempDir);
     } else if (strcmp(selected, "frame_pump") == 0) {
         CaseFramePump(tempDir);
+    } else if (strcmp(selected, "input_capacity") == 0) {
+        CaseInputCapacity(tempDir);
+    } else if (strcmp(selected, "pending_restart") == 0) {
+        CasePendingRestart(tempDir);
     } else {
         fprintf(stderr, "Unknown NativeActivity contract test case: %s\n", selected);
         return 2;

@@ -1,6 +1,6 @@
 """Cross-compile and install the full Android arm64-v8a Nova library SDK.
 
-Installs Runtime, Modules, Halo (ship), Language, World,
+Installs Runtime, Modules, optional Halo (ship), Language, World,
 Resources/WorldResources (full development prefix in <sdk>/resources with
 NOVA_RESOURCES_SHIPPING_STRIP=OFF and shipping-stripped prefix in
 <sdk>/resources/ship with NOVA_RESOURCES_SHIPPING_STRIP=ON), and Graphics
@@ -18,6 +18,9 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[4]
+sys.path.insert(0, str(ROOT / "tools/project_builder"))
+from nova_builder.cmake_work import cmake_tool_root, cmake_work
+from nova_builder import platform as builder
 
 
 def _sha(path: Path) -> str:
@@ -35,11 +38,21 @@ def _inventory(root: Path) -> dict[str, str]:
 
 def _run(work: Path, label: str, cmd: list[str], env: dict) -> None:
     log = work / f"{label}.log"
-    with log.open("xb") as out:
-        proc = subprocess.run(cmd, cwd=work, env=env, stdout=out, stderr=subprocess.STDOUT)
+    with cmake_work(work) as cwd, log.open("xb") as out:
+        proc = subprocess.run(cmd, cwd=cwd, env=env, stdout=out, stderr=subprocess.STDOUT)
     if proc.returncode != 0:
         tail = log.read_text(encoding="utf-8", errors="replace").splitlines()[-40:]
         raise RuntimeError(f"{label} exited {proc.returncode} (see {log}):\n" + "\n".join(tail))
+
+
+def _debug_paths(out: Path, ndk: Path, vma: Path) -> str:
+    # Android's Release toolchain still emits DWARF. An absolute build path
+    # changes Halo's archive digest and thus the managed Language build ID.
+    # Preserve debug information, but name the same logical trees everywhere.
+    flags = ["-fdebug-compilation-dir=."]
+    for path, label in ((out, "out"), (ndk, "ndk"), (ROOT, "src"), (vma, "vma")):
+        flags.append(f'"-ffile-prefix-map={path.as_posix()}=./{label}"')
+    return "-DCMAKE_CXX_FLAGS:STRING=" + " ".join(flags)
 
 
 def _cmake_install(work: Path, name: str, source: Path, prefix: Path, toolchain: Path,
@@ -62,8 +75,9 @@ def _cmake_install(work: Path, name: str, source: Path, prefix: Path, toolchain:
     _run(work, f"{name}-install", ["cmake", "--install", str(bdir)], env)
 
 
-def plan_sdk_steps(*, sdk: Path, vma: Path, glslc: Path, repo_root: Path = ROOT) -> list[dict]:
-    """Return the deterministic 11-step Android arm64-v8a SDK CMake install plan."""
+def plan_sdk_steps(*, sdk: Path, vma: Path, glslc: Path, repo_root: Path = ROOT,
+                   no_halo: bool = False) -> list[dict]:
+    """Return the deterministic Android arm64-v8a SDK CMake install plan."""
     runtime_dir = sdk / "runtime"
     modules_dir = sdk / "modules"
     ship_dir = sdk / "ship"
@@ -102,6 +116,7 @@ def plan_sdk_steps(*, sdk: Path, vma: Path, glslc: Path, repo_root: Path = ROOT)
             "prefix": language_dir,
             "extraArgs": [
                 f"-DNovaRuntime_DIR={(runtime_dir / 'lib/cmake/NovaRuntime').as_posix()}",
+                "-DNOVA_LANGUAGE_HALO=OFF" if no_halo else
                 f"-DNovaHalo_DIR={(ship_dir / 'lib/cmake/NovaHalo').as_posix()}",
             ],
         },
@@ -163,18 +178,19 @@ def plan_sdk_steps(*, sdk: Path, vma: Path, glslc: Path, repo_root: Path = ROOT)
                 "prefix": sdk / "graphics" / backend / profile,
                 "extraArgs": extra,
             })
-    return steps
+    return [step for step in steps if not no_halo or step["name"] != "halo"]
 
 
-def build_android_sdk(*, out: Path, ndk: Path, vma: Path, jobs: int) -> dict:
+def build_android_sdk(*, out: Path, ndk: Path, vma: Path, jobs: int, no_halo: bool = False) -> dict:
     out = out.resolve()
     if out.exists():
         raise ValueError(f"output directory already exists: {out}")
-    toolchain = ndk.resolve(strict=True) / "build/cmake/android.toolchain.cmake"
+    ndk = ndk.resolve(strict=True)
+    toolchain = ndk / "build/cmake/android.toolchain.cmake"
     if not toolchain.is_file():
         raise ValueError(f"missing android.toolchain.cmake at {toolchain}")
     host_tag = "windows-x86_64" if sys.platform == "win32" else "linux-x86_64"
-    glslc = ndk.resolve() / "shader-tools" / host_tag / ("glslc.exe" if sys.platform == "win32" else "glslc")
+    glslc = ndk / "shader-tools" / host_tag / ("glslc.exe" if sys.platform == "win32" else "glslc")
     if not glslc.is_file():
         raise ValueError(f"missing glslc at {glslc}")
     vma = vma.resolve(strict=True)
@@ -191,8 +207,12 @@ def build_android_sdk(*, out: Path, ndk: Path, vma: Path, jobs: int) -> dict:
     for k in ("CMAKE_PREFIX_PATH", "CMAKE_TOOLCHAIN_FILE", "CXXFLAGS", "LDFLAGS"):
         env.pop(k, None)
 
-    for step in plan_sdk_steps(sdk=sdk, vma=vma, glslc=glslc):
-        _cmake_install(work, step["name"], step["source"], step["prefix"], toolchain, step["extraArgs"], jobs, env)
+    with cmake_tool_root(work, ndk) as tools:
+        debug_paths = _debug_paths(out, tools, vma)
+        shader_compiler = tools / glslc.relative_to(ndk)
+        for step in plan_sdk_steps(sdk=sdk, vma=vma, glslc=shader_compiler, no_halo=no_halo):
+            _cmake_install(work, step["name"], step["source"], step["prefix"],
+                           tools / toolchain.relative_to(ndk), [debug_paths, *step["extraArgs"]], jobs, env)
 
     files = _inventory(sdk)
     required_resources = (
@@ -204,6 +224,10 @@ def build_android_sdk(*, out: Path, ndk: Path, vma: Path, jobs: int) -> dict:
     missing_res = [rel for rel in required_resources if rel not in files]
     if missing_res:
         raise RuntimeError(f"installed Android SDK missing NovaResources archives: {missing_res}")
+    if no_halo:
+        if any(path.startswith("ship/") for path in files):
+            raise RuntimeError("unexpected Halo package")
+        builder._language(sdk, "android", files)
 
     # sdk.json MUST remain a flat {rel_path: sha256} inventory matching platform.py::export().
     # Every file under resources/ship/ is recorded directly in sdk.json; structured metadata
@@ -252,9 +276,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ndk", type=Path, required=True)
     parser.add_argument("--vma", type=Path, required=True)
     parser.add_argument("--jobs", type=int, default=4)
+    parser.add_argument("--no-halo", action="store_true", help="Build without the V05 Halo sample")
     args = parser.parse_args(argv)
     try:
-        res = build_android_sdk(out=args.out, ndk=args.ndk, vma=args.vma, jobs=args.jobs)
+        res = build_android_sdk(**vars(args))
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"Android SDK build failed: {exc}", file=sys.stderr)
         return 1

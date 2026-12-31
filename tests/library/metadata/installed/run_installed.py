@@ -273,6 +273,7 @@ def main():
     parser.add_argument("--modules", type=Path)
     parser.add_argument("--source", type=Path, help="producer source root when rebuilding with --modules")
     parser.add_argument("--legacy-01", action="store_true", help="old comparison without profile archive guard")
+    parser.add_argument("--vs-root", type=Path, help="Absolute VS 2022 installation path if absent from vswhere")
     args = parser.parse_args()
     root = args.out.resolve()
     require(args.out.is_absolute() and not root.is_relative_to(ROOT), "use a new external absolute directory")
@@ -289,7 +290,7 @@ def main():
     for origin in inputs:
         require(origin.is_dir() and not root.is_relative_to(origin), f"invalid input or nested output: {origin}")
     root.mkdir(parents=True, exist_ok=False)
-    run = Run(root)
+    run = Run(root, vs_root=args.vs_root)
     consumer = root / "C"
     sources = snapshot(HERE, ["main.cpp", "CMakeLists.txt"], consumer)
     sources["run_installed.py"] = digest(Path(__file__))

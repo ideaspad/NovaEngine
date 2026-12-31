@@ -185,6 +185,13 @@ def _make_project(folder: Path) -> Path:
     return folder
 
 
+def _arm64_host(build_id: str, base_pin: str, alt_pin: str) -> bytes:
+    header = bytearray(64)
+    header[:7] = b"\x7fELF\x02\x01\x01"
+    header[16:20] = b"\x03\x00\xb7\x00"  # ET_DYN, EM_AARCH64
+    return bytes(header) + f" {build_id} {base_pin} {alt_pin}".encode("ascii")
+
+
 def _build_android_deployment(
     root: Path,
     name: str,
@@ -224,12 +231,7 @@ def _build_android_deployment(
     if include_apk:
         omit = set(omit_apk_entries or ())
         overrides = dict(override_apk_entries or {})
-        default_host = (
-            b"\x7fELF"
-            + b" " + build_id.encode("ascii")
-            + b" " + base_pin.encode("ascii")
-            + b" " + alt_pin.encode("ascii")
-        )
+        default_host = _arm64_host(build_id, base_pin, alt_pin)
         entries: dict[str, bytes] = {
             "lib/arm64-v8a/libnova_android_host.so": default_host if host_payload is None else host_payload,
         }
@@ -319,6 +321,7 @@ class AndroidExportAndArgumentValidationTests(unittest.TestCase):
             "nova_builder/__init__.py",
             "nova_builder/platform.py",
             "nova_builder/platform_android.py",
+            "nova_builder/cmake_work.py",
             "src/android/host.cpp",
             "src/android/native_activity.cpp",
             "src/android/CMakeLists.txt",
@@ -453,9 +456,22 @@ class AndroidExportAndArgumentValidationTests(unittest.TestCase):
                 "--base", str(self.root), "--base-pin", "0" * 64,
                 "--alternate", str(self.root), "--alternate-pin", "1" * 64,
                 "--profile", "shipping", "--language", "native",
-                "--backend", "metal", "--out", str(self.root / "out"),
+                "--backend", "unknown", "--out", str(self.root / "out"),
             ])
         self.assertEqual(cm.exception.code, 2)
+
+        # Metal is a valid iOS choice, but must fail for the installed Android kit.
+        stderr_buf = io.StringIO()
+        with patch.object(platform, "_HERE", kit), contextlib.redirect_stderr(stderr_buf):
+            rc = platform.main([
+                "build", "--kit-pin", exported["kit"], "--project", str(self.root),
+                "--base", str(self.root), "--base-pin", "0" * 64,
+                "--alternate", str(self.root), "--alternate-pin", "1" * 64,
+                "--profile", "shipping", "--language", "native",
+                "--backend", "metal", "--out", str(self.root / "out"),
+            ])
+        self.assertEqual(rc, 1)
+        self.assertIn("unsupported Android backend metal", json.loads(stderr_buf.getvalue())["error"])
 
         # Valid --backend vulkan passes parser, reaches build() and returns structured JSON error on missing --ndk
         stderr_buf = io.StringIO()
@@ -465,7 +481,7 @@ class AndroidExportAndArgumentValidationTests(unittest.TestCase):
                 "--base", str(self.root), "--base-pin", "0" * 64,
                 "--alternate", str(self.root), "--alternate-pin", "1" * 64,
                 "--profile", "shipping", "--language", "native",
-                "--backend", "vulkan", "--out", str(self.root / "out"),
+                "--application-id", "com.example.game", "--backend", "vulkan", "--out", str(self.root / "out"),
             ])
         self.assertEqual(rc, 1)
         err = json.loads(stderr_buf.getvalue())
@@ -505,6 +521,16 @@ class AndroidExportAndArgumentValidationTests(unittest.TestCase):
 
 
 class AndroidBackendSeparationUnitTests(unittest.TestCase):
+    def test_application_id_defaults_and_unsafe_values(self):
+        self.assertEqual(platform_android.application_id("native"), "org.novaengine.library.nativeapp")
+        self.assertEqual(platform_android.application_id("managed"), "org.novaengine.library")
+        for value in ("", "game", "com.1app", "com..game", ".com.app", "com.game.", "com.x-y", "com.x\n",
+                      'com.app" other="x', "com.app;Other=true", "org." + "x" * 220, True):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "application ID"):
+                platform_android.application_id("native", value)
+            with self.assertRaisesRegex(ValueError, "application ID"):
+                platform_android._managed_manifest("gles3", value)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -596,6 +622,19 @@ class AndroidBackendSeparationUnitTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "link inputs outside"):
                         platform_android._packages(sdk, build_dir, {"buildId": "0" * 64}, backend, development)
 
+                    # A generic Language kit must not link a stray legacy archive.
+                    generic = dict(manifest, functions={"Api": {"batch": ["Status"]}}, descriptionVersion=1)
+                    with self.assertRaisesRegex(ValueError, "link inputs outside"):
+                        platform_android._packages(sdk, build_dir, generic, backend, development)
+                    (build_dir / "packages.txt").write_text(
+                        "\n".join([generic["buildId"], *(str(p) for p in ordered if p.name != "libnova_halo.a")]),
+                        encoding="utf-8",
+                    )
+                    without_halo = platform_android._packages(sdk, build_dir, generic, backend, development)
+                    self.assertEqual(archives.keys() - {"ship/lib/libnova_halo.a"}, without_halo.keys())
+                    with self.assertRaisesRegex(ValueError, "link inputs outside"):
+                        platform_android._packages(sdk, build_dir, manifest, backend, development)
+
     def test_check_elf_enforces_gles3_vs_vulkan_separation_and_abi_exports(self):
         so = self.root / "libnova_android_host.so"
         so.write_bytes(b"\x7fELF-fake-aarch64")
@@ -670,7 +709,7 @@ class AndroidBackendSeparationUnitTests(unittest.TestCase):
         real_manifest = (_ROOT / "templates/library/android/AndroidManifest.xml").read_text(encoding="utf-8")
 
         for backend in ("gles3", "vulkan"):
-            case_root = self.root / f"native_{backend}"
+            case_root = self.root / f"重定位 SDK native_{backend}"
             source = case_root / "src"
             (source / "android").mkdir(parents=True)
             (source / "android/AndroidManifest.xml").write_text(real_manifest, encoding="utf-8")
@@ -689,7 +728,9 @@ class AndroidBackendSeparationUnitTests(unittest.TestCase):
                 calls.append((label, list(cmd)))
                 if label == "aapt2-link":
                     out_apk = Path(cmd[cmd.index("-o") + 1])
-                    assets_dir = Path(cmd[cmd.index("-A") + 1])
+                    self.assertEqual(cwd, work / "native-apk")
+                    self.assertEqual(cmd[cmd.index("-A") + 1], "assets")
+                    assets_dir = cwd / cmd[cmd.index("-A") + 1]
                     with zipfile.ZipFile(out_apk, "w", compression=zipfile.ZIP_STORED) as zf:
                         zf.writestr("AndroidManifest.xml", Path(cmd[cmd.index("--manifest") + 1]).read_bytes())
                         for item in sorted(assets_dir.rglob("*")):
@@ -707,9 +748,11 @@ class AndroidBackendSeparationUnitTests(unittest.TestCase):
                     raise AssertionError(f"unexpected label {label}")
                 return "ok"
 
+            app_id = "com.example.orchard" if backend == "vulkan" else None
             with self.subTest(backend=backend), patch.object(platform_android, "_invoke", side_effect=fake_invoke):
                 apk = platform_android._package_native_apk(
                     source, work, output, so_path, backend, tools["android_sdk"], tools["java"], {},
+                    app_id=app_id,
                 )
 
             self.assertEqual(apk, output / "NovaGame.apk")
@@ -718,6 +761,9 @@ class AndroidBackendSeparationUnitTests(unittest.TestCase):
                 ["aapt2-link", "zipalign", "keystore", "apksigner-sign", "apksigner-verify"],
             )
             patched = (work / "native-apk/AndroidManifest.xml").read_text(encoding="utf-8")
+            expected = app_id or "org.novaengine.library.nativeapp"
+            self.assertIn(f'package="{expected}"', patched)
+            self.assertEqual((source / "android/AndroidManifest.xml").read_text(encoding="utf-8"), real_manifest)
             if backend == "vulkan":
                 self.assertIn('android.hardware.vulkan.version', patched)
                 self.assertIn('0x401000', patched)
@@ -738,13 +784,16 @@ class AndroidBackendSeparationUnitTests(unittest.TestCase):
     def test_package_managed_apk_invokes_dotnet_and_selects_signed_apk(self):
         tools = _make_fake_toolchains(self.root)
         sdk, _ = _make_android_sdk_tree(self.root / "managed-sdk")
+        helpers = ("Nova.UI.cs", "Nova.Vfx.cs", "Nova.Spatial.cs")
+        for name in helpers:
+            (sdk / "language/share/NovaLanguage" / name).write_text(f"// {name}\n", encoding="utf-8")
         source = self.root / "managed-src"
         (source / "managed").mkdir(parents=True)
         (source / "project").mkdir(parents=True)
         (source / "managed/NovaAndroid.csproj").write_text("<Project />\n", encoding="utf-8")
         (source / "managed/MainActivity.cs").write_text("// MainActivity\n", encoding="utf-8")
         (source / "project/Game.cs").write_text("// Game\n", encoding="utf-8")
-        work = self.root / "managed-work"
+        work = self.root / "托管 managed-work"
         output = self.root / "managed-output"
         work.mkdir()
         _cook_content(output / "p", b"MP", target="android", profile="development")
@@ -753,10 +802,17 @@ class AndroidBackendSeparationUnitTests(unittest.TestCase):
         so_path.write_bytes(b"\x7fELF-managed-host")
 
         seen: list[tuple[str, list[str], dict]] = []
+        build_dirs: list[Path] = []
 
         def fake_invoke(_w, env, label, cmd, cwd=None):
             seen.append((label, list(cmd), dict(env)))
             if label == "dotnet-publish":
+                build_dirs.append(cwd)
+                self.assertTrue((cwd / "NovaAndroid.csproj").is_file())
+                for name in helpers:
+                    self.assertEqual((cwd / "sdk" / name).read_text(encoding="utf-8"), f"// {name}\n")
+                (cwd / "obj").mkdir()
+                (cwd / "obj/project.assets.json").write_bytes(b"restore-evidence")
                 publish = work / "managed-publish"
                 (publish / "app-unsigned.apk").write_bytes(b"unsigned")
                 (publish / "app-Signed.apk").write_bytes(b"signed-apk-bytes")
@@ -767,6 +823,7 @@ class AndroidBackendSeparationUnitTests(unittest.TestCase):
             return "ok"
 
         opts = dict(
+            application_id="com.example.horizon",
             dotnet=tools["dotnet"],
             android_sdk=tools["android_sdk"],
             java=tools["java"],
@@ -779,17 +836,37 @@ class AndroidBackendSeparationUnitTests(unittest.TestCase):
         self.assertEqual([label for label, _, _ in seen], ["dotnet-publish", "apksigner-verify"])
         dotnet_cmd, dotnet_env = seen[0][1], seen[0][2]
         self.assertIn("-t:SignAndroidPackage", dotnet_cmd)
+        self.assertIn("-p:ApplicationId=com.example.horizon", dotnet_cmd)
+        manifest = (work / "managed-app/AndroidManifest.xml").read_text(encoding="utf-8")
+        self.assertIn('package="com.example.horizon"', manifest)
         self.assertIn(f"-p:NovaHostLibrary={so_path}", dotnet_cmd)
         self.assertEqual(dotnet_env.get("NUGET_PACKAGES"), str(tools["nuget_cache"]))
         self.assertFalse((work / "managed-assets/p/sources.json").exists())
         self.assertTrue((work / "managed-app/sdk/Nova.Language.g.cs").is_file())
+        self.assertEqual((work / "managed-app/obj/project.assets.json").read_bytes(), b"restore-evidence")
+        if sys.platform == "win32":
+            self.assertTrue(str(build_dirs[0]).isascii())
+            self.assertFalse(build_dirs[0].exists())
 
         # Empty publish directory must fail
-        work2 = self.root / "managed-work-empty"
+        work2 = self.root / "托管 managed-work-empty"
         work2.mkdir()
         with patch.object(platform_android, "_invoke", return_value="ok"), \
                 self.assertRaisesRegex(ValueError, "produced no APK"):
             platform_android._package_managed_apk(source, sdk, work2, output, so_path, opts, {})
+
+        def ambiguous(_w, env, label, cmd, cwd=None):
+            build_dirs.append(cwd)
+            for name in ("one", "two"):
+                (work3 / f"managed-publish/{name}-Signed.apk").write_bytes(b"apk")
+
+        work3 = self.root / "托管 managed-work-ambiguous"
+        work3.mkdir()
+        with patch.object(platform_android, "_invoke", side_effect=ambiguous), \
+                self.assertRaisesRegex(ValueError, "ambiguous APK"):
+            platform_android._package_managed_apk(source, sdk, work3, output, so_path, opts, {})
+        if sys.platform == "win32":
+            self.assertFalse(build_dirs[-1].exists())
 
     def test_platform_android_build_orchestration_scrubs_env_and_passes_backend_flag(self):
         sdk, _ = _make_android_sdk_tree(self.root / "orch-sdk")
@@ -847,6 +924,10 @@ class AndroidBackendSeparationUnitTests(unittest.TestCase):
                     return _sample_readelf(libs)
                 elif label == "elf-exports":
                     return _sample_nm(_REQUIRED_EXPORTS)
+                elif label == "aapt2-badging":
+                    self.assertEqual(cmd[1:], ["dump", "badging", str(output / "NovaGame.apk")])
+                    package = "org.novaengine.library" if managed else "org.novaengine.library.nativeapp"
+                    return f"package: name='{package}' versionCode='1'"
                 elif label == "aapt2-link":
                     with zipfile.ZipFile(Path(cmd[cmd.index("-o") + 1]), "w") as zf:
                         zf.writestr("AndroidManifest.xml", b"<manifest/>")
@@ -857,6 +938,8 @@ class AndroidBackendSeparationUnitTests(unittest.TestCase):
                 elif label == "apksigner-sign":
                     shutil.copyfile(Path(cmd[-1]), Path(cmd[cmd.index("--out") + 1]))
                 elif label == "dotnet-publish":
+                    (cwd / "obj").mkdir()
+                    (cwd / "obj/project.assets.json").write_bytes(b"restore-evidence")
                     (work / "managed-publish/app-Signed.apk").write_bytes(b"managed-apk")
                 elif label == "apksigner-verify":
                     pass
@@ -886,6 +969,7 @@ class AndroidBackendSeparationUnitTests(unittest.TestCase):
                 )
 
             self.assertEqual(res["entry"], "NovaGame.apk")
+            self.assertEqual(res["signingMode"], "debug")
             self.assertEqual(res["backend"], backend)
             self.assertEqual(res["languageBuildId"], "a" * 64)
             self.assertEqual(res["map"], "native/nova_android_host.map")
@@ -1095,6 +1179,42 @@ class AndroidLinkedImageAndDeploymentTests(unittest.TestCase):
             with self.subTest(tampered=asset), self.assertRaisesRegex(ValueError, f"APK asset mismatch for {asset}"):
                 platform._linked_image(app, receipt)
 
+    def test_linked_image_checks_architecture_inside_arm64_directory(self):
+        _, app, _, _ = _build_android_deployment(self.root, "reference")
+        with zipfile.ZipFile(app / "NovaGame.apk") as archive:
+            host = archive.read("lib/arm64-v8a/libnova_android_host.so")
+        for offset, value in ((4, 1), (5, 2), (18, 0x3E)):
+            other = bytearray(host)
+            other[offset] = value
+            pkg, _, _, pin = _build_android_deployment(self.root, f"host_{offset}", host_payload=bytes(other))
+            with self.subTest(offset=offset), self.assertRaisesRegex(ValueError, "AArch64 ELF"):
+                platform.verify(package=pkg, pin=pin)
+
+    def test_android_deployment_matches_backend_and_abi_type(self):
+        _, app, receipt, _ = _build_android_deployment(self.root, "variant", backend="vulkan")
+        with self.assertRaisesRegex(ValueError, "application identity mismatch"):
+            platform._deployment(app, receipt | dict(backend="gles3"))
+        for value in (True, 1.0):
+            inputs = receipt["inputs"] | dict(abi=value)
+            other = receipt | dict(inputs=inputs, buildId=_sha_bytes(platform._canonical(inputs)))
+            with self.subTest(abi=value), self.assertRaisesRegex(ValueError, "application identity mismatch"):
+                platform._deployment(app, other)
+
+    def test_rejects_ambiguous_apk_members_and_mixed_runtimes(self):
+        for index, (language, path, reason) in enumerate((
+            ("native", "assets/p/STARTUP.pack", "duplicate package member"),
+            ("native", "assets/./p/startup.pack", "invalid package member"),
+            ("native", "classes.dex", "native no-VM"),
+            ("native", "assemblies/Game.DLL", "native no-VM"),
+            ("managed", "lib/x86/libcoreclr.so", "only arm64-v8a"),
+            ("managed", "lib/arm64-v8a/libmonosgen-2.0.so", "mix Mono and CoreCLR"),
+        )):
+            pkg, _, _, pin = _build_android_deployment(
+                self.root, f"invalid_{index}", language=language, extra_apk_entries={path: b"other"},
+            )
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, reason):
+                platform.verify(package=pkg, pin=pin)
+
     def test_deployment_rejects_invalid_android_backend_entry_or_extra_files(self):
         _, app, receipt, _ = _build_android_deployment(self.root, "deploy_checks", backend="vulkan")
 
@@ -1156,7 +1276,7 @@ class AndroidEndToEndRelocatedKitTests(unittest.TestCase):
             map_path.parent.mkdir(parents=True, exist_ok=True)
             map_path.write_bytes(b"android-map-" + backend.encode("ascii"))
             apk = output / "NovaGame.apk"
-            host_bytes = f"\x7fELF {build_id} {base_pin} {alt_pin}".encode("ascii")
+            host_bytes = _arm64_host(build_id, base_pin, alt_pin)
             with zipfile.ZipFile(apk, "w", compression=zipfile.ZIP_STORED) as zf:
                 zf.writestr("lib/arm64-v8a/libnova_android_host.so", host_bytes)
                 for slot in ("p", "q"):
@@ -1208,6 +1328,22 @@ class AndroidEndToEndRelocatedKitTests(unittest.TestCase):
             self.assertEqual(json.loads((gles_out / "receipt.json").read_text("utf-8"))["backend"], "gles3")
             self.assertEqual(json.loads((default_out / "receipt.json").read_text("utf-8"))["backend"], "gles3")
             self.assertEqual(json.loads((vk_out / "receipt.json").read_text("utf-8"))["backend"], "vulkan")
+
+            identities = {}
+            for name in ("com.example.orchard", "com.example.horizon", "org.novaengine.library.nativeapp"):
+                custom = self.root / name
+                result = platform.build(out=custom, application_id=name, **common_args)
+                identities[name] = result["buildId"]
+                self.assertEqual(mock_build.call_args.kwargs["options"]["application_id"], name)
+                self.assertEqual(result, platform.verify(package=custom, pin=result["receipt"]))
+                row = json.loads((custom / "receipt.json").read_bytes())
+                self.assertEqual(row["applicationId"], name)
+                self.assertEqual(row["inputs"]["applicationId"], name)
+                row["applicationId"] = "com.example.other"
+                with self.assertRaisesRegex(ValueError, "application ID mismatch"):
+                    platform._deployment(custom / "app", row)
+            self.assertEqual(len(set(identities.values())), 3)
+            self.assertEqual(identities["org.novaengine.library.nativeapp"], default_res["buildId"])
 
             # Tampering with activated APK fails verify()
             (vk_out / "app/NovaGame.apk").write_bytes(b"corrupted-apk")

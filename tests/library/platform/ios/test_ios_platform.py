@@ -138,27 +138,31 @@ def _make_package(
     omit_managed_marker: bool = False,
     receipt_overrides: dict | None = None,
     duplicate_receipt_key: bool = False,
+    slots: str = "pq",
+    on_demand: str = "pq",
+    remove_content: str | None = None,
 ) -> tuple[Path, str]:
     suffix = f"_{tag}" if tag else ""
     pkg = root / f"pkg_ios_{pkg_format}_{profile}_{language}{suffix}"
     app = pkg / "app"
-    (app / "p").mkdir(parents=True)
-    (app / "q").mkdir(parents=True)
-
-    p_files = {
-        "delivery.json": b'{"slot":"p","target":"ios","rev":1}',
-        "catalog.json": b'{"catalog":"p"}',
-        "startup.pack": b"BAD!p-ios-start" if corrupt_pack_header else b"NPK1p-ios-start",
-        "onDemand.pack": b"NPK1p-ios-ondemand",
-    }
-    q_files = {
-        "delivery.json": b'{"slot":"q","target":"ios","rev":2}',
-        "catalog.json": b'{"catalog":"q"}',
-        "startup.pack": b"NPK1q-ios-start",
-        "onDemand.pack": b"NPK1q-ios-ondemand",
-    }
+    revisions = {}
     files_map: dict[str, str] = {}
-    for slot, items in (("p", p_files), ("q", q_files)):
+    for slot in slots:
+        (app / slot).mkdir(parents=True)
+        items = {"startup.pack": f"NPK1{slot}-ios-start".encode()}
+        if corrupt_pack_header and slot == "p":
+            items["startup.pack"] = b"BAD!p-ios-start"
+        if slot in on_demand:
+            items["onDemand.pack"] = f"NPK1{slot}-ios-ondemand".encode()
+        packs = {name.removesuffix(".pack"): {"file": name, "sha256": _sha(raw), "size": len(raw)}
+                 for name, raw in items.items()}
+        items["catalog.json"] = json.dumps({"packs": packs}).encode()
+        items["delivery.json"] = json.dumps({"slot": slot, "target": "ios", "packs": packs,
+                                             "catalog": {"file": "catalog.json",
+                                                         "sha256": _sha(items["catalog.json"])}}).encode()
+        if remove_content and remove_content.startswith(slot + "/"):
+            items.pop(remove_content[2:])
+        revisions[slot] = items
         for name, raw in items.items():
             (app / slot / name).write_bytes(raw)
             files_map[f"{slot}/{name}"] = _sha(raw)
@@ -170,8 +174,7 @@ def _make_package(
     build_id = _sha(f"ios-{pkg_format}-{backend}-{profile}-{language}-{tag}".encode())
     markers = [
         build_id.encode("ascii"),
-        files_map["p/delivery.json"].encode("ascii"),
-        files_map["q/delivery.json"].encode("ascii"),
+        *(files_map[f"{slot}/delivery.json"].encode("ascii") for slot in slots),
     ]
     if language == "managed" and not omit_managed_marker:
         markers.append(b"Desktop.Game.Enter")
@@ -194,7 +197,7 @@ def _make_package(
         "Info.plist": info_plist_bytes,
         exe_name: exe_bytes,
     }
-    for slot, items in (("p", p_files), ("q", q_files)):
+    for slot, items in revisions.items():
         for name, raw in items.items():
             data = (raw + b"X") if (corrupt_asset and slot == "q" and name == "onDemand.pack") else raw
             bundle_files[f"{content_prefix}{slot}/{name}"] = data
@@ -234,10 +237,7 @@ def _make_package(
         "buildId": build_id,
         "sdkBuildId": _sha(b"ios-lang-sdk"),
         "languageBuildId": _sha(b"ios-lang-sdk"),
-        "content": {
-            "p": {"delivery": files_map["p/delivery.json"]},
-            "q": {"delivery": files_map["q/delivery.json"]},
-        },
+        "content": {slot: {"delivery": files_map[f"{slot}/delivery.json"]} for slot in slots},
         "files": files_map,
     }
     if receipt_overrides:
@@ -255,6 +255,58 @@ def _make_package(
 
 
 class IosPlatformOfflineTests(unittest.TestCase):
+    def test_optional_revision_and_per_slot_pack_layout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for fmt in ("ipa", "app"):
+                for lang in ("native", "managed"):
+                    for slots, demand in (("p", ""), ("p", "p"), ("pq", ""), ("pq", "q"), ("pq", "p")):
+                        with self.subTest(fmt=fmt, lang=lang, slots=slots, demand=demand):
+                            pkg, pin = _make_package(Path(tmp), pkg_format=fmt, language=lang, slots=slots,
+                                                     on_demand=demand, tag=f"layout_{slots}_{demand}")
+                            result = vi.verify_package(pkg, pin)
+                            self.assertEqual(result["package"]["contentLayout"], ",".join(slots))
+
+    def test_missing_claimed_pack_and_unrequested_alternate_fail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for i, (options, message) in enumerate((
+                (dict(slots="q"), "expected p"),
+                (dict(remove_content="p/startup.pack"), "missing embedded"),
+                (dict(remove_content="q/onDemand.pack"), "pack declarations"),
+                (dict(slots="p", extra_bundle_entries={"q/delivery.json": b"{}"}), "unexpected embedded"),
+                (dict(slots="p", extra_bundle_entries={"Q/startup.pack": b"NPK1"}), "unexpected embedded"),
+                (dict(slots="p", on_demand="", extra_bundle_entries={"p/onDemand.pack": b"NPK1"}),
+                 "unexpected embedded"),
+            )):
+                pkg, pin = _make_package(Path(tmp), tag=str(i), **options)
+                with self.subTest(options=options), self.assertRaisesRegex(vi.IosVerifyError, message):
+                    vi.verify_package(pkg, pin)
+
+    def test_macho_command_sizes_and_metal_frameworks(self):
+        valid = _fake_arm64_macho([])
+        ncmds, size = struct.unpack_from("<2I", valid, 16)
+        for offset, value, reason in ((16, ncmds - 1, "ncmds"), (32 + 20, 1, "tool list")):
+            broken = bytearray(valid)
+            struct.pack_into("<I", broken, offset, value)
+            with self.assertRaisesRegex(vi.IosVerifyError, reason):
+                vi.inspect_macho_arm64(broken)
+
+        duplicate = bytearray(_fake_arm64_macho([], legacy_min_ios=vi.IOS_MIN_VERSION_PACKED))
+        duplicate[32:32] = _lc_version_min_iphoneos()
+        struct.pack_into("<2I", duplicate, 16, ncmds + 2, size + 32)
+        with self.assertRaisesRegex(vi.IosVerifyError, "duplicate LC_VERSION_MIN_IPHONEOS"):
+            vi.inspect_macho_arm64(duplicate)
+
+        linked = vi.inspect_macho_arm64(valid)["linkedDylibs"]
+        for framework in ("Metal", "UIKit", "Foundation", "QuartzCore"):
+            with self.subTest(framework=framework):
+                missing = [path for path in linked if not path.endswith("/" + framework)]
+                with self.assertRaisesRegex(vi.IosVerifyError, "missing required system framework " + framework):
+                    vi.inspect_macho_arm64(_fake_arm64_macho([], dylibs=missing))
+        for path in ("/System/Library/PrivateFrameworks/Extra.framework/Extra", "/usr/lib/../other/Extra"):
+            with self.assertRaisesRegex(vi.IosVerifyError, "non-system"):
+                vi.inspect_macho_arm64(_fake_arm64_macho([], dylibs=[*linked, path]))
+        self.assertEqual(vi.inspect_macho_arm64(valid)["platform"], "iPhoneOS")
+
     def test_valid_native_and_managed_ipa_and_app_packages(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -511,6 +563,44 @@ class IosPlatformOfflineTests(unittest.TestCase):
             with self.assertRaisesRegex(vi.IosVerifyError, "static-only"):
                 vi.verify_package(pkg2, pin2)
 
+    def test_shared_ios_host_symbols_do_not_prove_managed_linkage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for fmt in ("ipa", "app"):
+                for tag, marker in (("export", b"_NovaIosStart"),
+                                    ("native_audio", b"NovaIos: ambient audio category failed: %@")):
+                    with self.subTest(fmt=fmt, marker=marker):
+                        pkg, pin = _make_package(Path(tmp), language="managed", tag=tag, pkg_format=fmt,
+                                                 omit_managed_marker=True, leak_vm_marker=marker)
+                        with self.assertRaisesRegex(vi.IosVerifyError, "managed runtime/entry evidence"):
+                            vi.verify_package(pkg, pin)
+                        pkg, pin = _make_package(Path(tmp), language="native", tag=tag, pkg_format=fmt,
+                                                 leak_vm_marker=marker)
+                        self.assertEqual(vi.verify_package(pkg, pin)["language"], "native")
+                pkg, pin = _make_package(Path(tmp), language="managed", tag="controller", pkg_format=fmt,
+                                         omit_managed_marker=True, leak_vm_marker=b"NovaMetalViewController")
+                self.assertEqual(vi.verify_package(pkg, pin)["language"], "managed")
+                for marker in (b"NovaMetalViewController", b"Nova.Language"):
+                    pkg, pin = _make_package(Path(tmp), language="native", tag=marker.decode(), pkg_format=fmt,
+                                             leak_vm_marker=marker)
+                    with self.assertRaisesRegex(vi.IosVerifyError, "VM marker"):
+                        vi.verify_package(pkg, pin)
+
+    def test_optional_plist_variant_matches_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            expected = {"NovaLanguage": "managed", "NovaProfile": "shipping"}
+            for fmt, plist_fmt in (("ipa", plistlib.FMT_XML), ("app", plistlib.FMT_BINARY)):
+                for key, wrong in (("NovaProfile", "development"), ("NovaLanguage", "native")):
+                    with self.subTest(fmt=fmt, key=key):
+                        pkg, pin = _make_package(
+                            Path(tmp), language="managed", tag=key, pkg_format=fmt, plist_fmt=plist_fmt,
+                            plist_overrides={"extra": {**expected, key: wrong}},
+                        )
+                        with self.assertRaisesRegex(vi.IosVerifyError, key):
+                            vi.verify_package(pkg, pin)
+                pkg, pin = _make_package(Path(tmp), language="managed", tag="matching", pkg_format=fmt,
+                                         plist_fmt=plist_fmt, plist_overrides={"extra": expected})
+                self.assertEqual(vi.verify_package(pkg, pin)["profile"], "shipping")
+
     def test_negative_10_embedded_pq_content_digest_and_pack_header(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -599,6 +689,26 @@ class IosPlatformOfflineTests(unittest.TestCase):
             (pkg3 / "app/NovaGame.app/p/catalog.json").write_bytes(b'{"tampered":true}')
             with self.assertRaisesRegex(vi.IosVerifyError, "differ from receipt.json"):
                 vi.verify_package(pkg3, pin3)
+
+    def test_duplicate_and_aliased_ipa_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertWarnsRegex(UserWarning, "Duplicate name"):
+                pkg, pin = _make_package(
+                    root, tag="duplicate", extra_ipa_entries={"Payload/NovaGame.app/Info.plist": b"duplicate"}
+                )
+            with self.assertRaisesRegex(vi.IosVerifyError, "duplicate"):
+                vi.verify_package(pkg, pin)
+            for tag, rel, reason in (("case", "info.plist", "case-colliding"),
+                                     ("directory", "NovaGame/", "duplicate"),
+                                     ("slash", "p//catalog.json", "path traversal"),
+                                     ("dot", "./Info.plist", "path traversal")):
+                with self.subTest(tag=tag):
+                    pkg, pin = _make_package(root, tag=tag, extra_ipa_entries={"Payload/NovaGame.app/" + rel: b""})
+                    with self.assertRaisesRegex(vi.IosVerifyError, reason):
+                        vi.verify_package(pkg, pin)
+            pkg, pin = _make_package(root, tag="restored", extra_ipa_entries={"Payload/NovaGame.app/": b""})
+            self.assertEqual(vi.verify_package(pkg, pin)["status"], "PASSED_OFFLINE_ONLY")
 
     def test_negative_13_raw_shader_source_and_restore_clean_package(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -16,14 +16,15 @@ import urllib.error
 import urllib.request
 
 _HERE = Path(__file__).resolve().parent
-if str(_HERE) not in sys.path:
-    sys.path.insert(0, str(_HERE))
+for _path in (_HERE, _HERE.parents[1] / "audit"):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
 
 import run_ios_safari as ios_safari
 import verify_mobile as vm
+from historical_inputs import web_inputs
 
-_REAL_MATRIX = Path("F:/NovaRuns/SHIP27/desktop-w2-b3/matrix.json")
-_REAL_MATRIX_PIN = "7d3c6ee8517a18310e8a46843c12a6c97a6f18ee3d431930c8c1130b2f632ec1"
+_REAL_MATRIX, _REAL_MATRIX_PIN = web_inputs()
 
 _IPHONE_SAFARI_UA = (
     "Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) "
@@ -207,7 +208,7 @@ class OfflineSafariAssemblyTests(unittest.TestCase):
         matrix, matrix_pin, builds, _ = _make_matrix_and_unpacked(root, pkg)
         info = vm.load_frozen_web_matrix(matrix, matrix_pin)
         build = builds[pkg]
-        device = {"deviceId": "00008120-00AABBCCDD", "deviceModel": "iPhone 15", "osVersion": "iOS 18.2"}
+        device = {"deviceId": "00008120-00AABBCCDDEEFF01", "deviceModel": "iPhone 15", "osVersion": "iOS 18.2"}
         if browser_version is not None:
             device["browserVersion"] = browser_version
         _, profile, language = pkg.split("/")
@@ -329,7 +330,7 @@ class OfflineSafariAssemblyTests(unittest.TestCase):
             original = json.loads(observed.read_bytes())
             for label, mutate in (
                 ("wrong build", lambda r: r.update(buildId="0" * 64)),
-                ("device", lambda r: r["environment"].update(deviceId="00008120-OTHER")),
+                ("device", lambda r: r["environment"].update(deviceId="00008120-00AABBCCDDEEFF99")),
                 ("agent", lambda r: r["environment"].update(userAgent=_IPAD_SAFARI_UA)),
                 ("substituted events", lambda r: r.update(events=[{"event": "startup"}])),
                 ("wrong HTTP", lambda r: r.update(httpResponses=[])),
@@ -407,6 +408,10 @@ class IosSafariHarnessTests(unittest.TestCase):
             ("emulated_flag", lambda d: d.update(emulated=True)),
             ("virtual_reality", lambda d: d.update(reality="virtual")),
             ("simulator_udid", lambda d: d.update(deviceId="sim-12345678")),
+            ("truncated_udid", lambda d: d.update(deviceId="00008120-00AABBCCDD")),
+            ("zero_udid", lambda d: d.update(deviceId="0" * 40)),
+            ("identifier_only", lambda d: d.update(deviceId="11111111-2222-3333-4444-555555555555")),
+            ("padded_udid", lambda d: d.update(deviceId=d["deviceId"] + " ")),
             ("emulator_udid", lambda d: d.update(deviceId="emulator-5554")),
             ("simulator_model", lambda d: d.update(deviceModel="iPhone 15 Simulator")),
             ("mac_model", lambda d: d.update(deviceModel="MacBook Pro")),
@@ -415,6 +420,7 @@ class IosSafariHarnessTests(unittest.TestCase):
             ("macos_os", lambda d: d.update(osVersion="macOS 15.2")),
             ("x86_abi", lambda d: d.update(abi="x86_64")),
             ("arm64_sim_abi", lambda d: d.update(abi="arm64-simulator")),
+            ("abi_prefix_only", lambda d: d.update(abi="arm64-other")),
             ("chrome_browser_ver", lambda d: d.update(browserVersion="Chrome 131.0")),
             ("firefox_browser_ver", lambda d: d.update(browserVersion="Firefox 133.0")),
             ("simulator_hw_plat", lambda d: d.update(hardwarePlatform="iphonesimulator")),
@@ -448,6 +454,13 @@ class IosSafariHarnessTests(unittest.TestCase):
                 self.assertEqual(info["deviceId"], udid)
                 self.assertEqual(info["osVersion"], "iOS 18.2")
                 self.assertEqual(info["abi"], "arm64e")
+
+            for conflict in ("UniqueDeviceID: " + "a" * 40, "DeviceClass: Watch", "CPUArchitecture: x86_64"):
+                mixed = subprocess.CompletedProcess(
+                    args=[], returncode=0, stdout=conflict + "\n" + good_stdout, stderr="")
+                with self.subTest(conflict=conflict), mock.patch("subprocess.run", return_value=mixed):
+                    with self.assertRaisesRegex(vm.MobileWebError, "duplicate"):
+                        ios_safari.probe_physical_ios_ideviceinfo(fake_bin, udid)
 
             # Non-zero exit code rejected
             with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(
@@ -540,6 +553,27 @@ class IosSafariHarnessTests(unittest.TestCase):
                 ios_safari.probe_physical_ios_devicectl(unpaired_udid, devicectl_json=jpath)
             with self.assertRaises(vm.MobileWebError):
                 ios_safari.probe_physical_ios_devicectl("00008130-NOTFOUND", devicectl_json=jpath)
+            with self.assertRaises(vm.MobileWebError):
+                ios_safari.probe_physical_ios_devicectl("00008130-0011223344556699", devicectl_json=jpath)
+
+            # An alias is not proof of a device with a different hardware UDID.
+            for tag in ("different_hardware", "ambiguous", "missing_pairing", "missing_cpu"):
+                changed = json.loads(json.dumps(devicectl))
+                devices = changed["result"]["devices"]
+                if tag == "different_hardware":
+                    devices[0]["hardwareProperties"]["udid"] = "00008130-0011223344556688"
+                elif tag == "ambiguous":
+                    devices.append(devices[0])
+                elif tag == "missing_cpu":
+                    del devices[0]["hardwareProperties"]["cpuType"]
+                else:
+                    devices[0]["connectionProperties"].clear()
+                path = root / (tag + ".json")
+                _write_json(path, changed)
+                with self.subTest(tag=tag), self.assertRaises(vm.MobileWebError):
+                    ios_safari.probe_physical_ios_devicectl(phys_udid, devicectl_json=path)
+            restored = ios_safari.probe_physical_ios_devicectl(phys_udid, devicectl_json=jpath)
+            self.assertEqual(restored, dev)
 
             # Duplicate JSON key rejected
             dup = root / "dup_devicectl.json"
@@ -652,7 +686,7 @@ class IosSafariHarnessTests(unittest.TestCase):
                 self.assertEqual(headers.get("Content-Type"), "application/wasm")
 
                 # Server not yet closed -> capture/template builders must reject serverClosed=False
-                device = {"deviceId": "00008120-001", "deviceModel": "iPhone 15", "osVersion": "iOS 18.2"}
+                device = {"deviceId": "00008120-00112233445566AA", "deviceModel": "iPhone 15", "osVersion": "iOS 18.2"}
                 with self.assertRaises(vm.MobileWebError):
                     ios_safari.build_http_capture(info, pkg, device, srv.responses, server_closed=srv.closed)
                 with self.assertRaises(vm.MobileWebError):
@@ -675,7 +709,7 @@ class IosSafariHarnessTests(unittest.TestCase):
             mpath, mpin, _, pkg_dir = _make_matrix_and_unpacked(root, pkg)
             info = vm.load_frozen_web_matrix(mpath, mpin)
             build, store = ios_safari.load_pinned_app_tree(info, pkg, pkg_dir)
-            device = {"deviceId": "00008120-00AABBCCDD", "deviceModel": "iPhone 15", "osVersion": "iOS 18.2"}
+            device = {"deviceId": "00008120-00AABBCCDDEEFF01", "deviceModel": "iPhone 15", "osVersion": "iOS 18.2"}
 
             # Serve every frozen file to physical iPhone Safari UA
             with ios_safari.start_pinned_server(
@@ -729,7 +763,7 @@ class IosSafariHarnessTests(unittest.TestCase):
                 "platform": "iPhone",
                 "maxTouchPoints": 5,
                 "deviceModel": "iPhone 15",
-                "deviceId": "00008120-00AABBCCDD",
+                "deviceId": "00008120-00AABBCCDDEEFF01",
                 "osVersion": "iOS 18.2",
                 "browserVersion": "Safari 18.2",
                 "webglVendor": "Apple Inc.",
@@ -759,7 +793,7 @@ class IosSafariHarnessTests(unittest.TestCase):
                 ("bool_max_touch_points", lambda c, e: e.update(maxTouchPoints=True)),
                 ("server_not_closed", lambda c, e: c.update(serverClosed=False)),
                 ("swapped_http_digest", lambda c, e: c["httpResponses"][0].update(sha256="0" * 64)),
-                ("device_mismatch", lambda c, e: e.update(deviceId="00008120-OTHER")),
+                ("device_mismatch", lambda c, e: e.update(deviceId="00008120-00AABBCCDDEEFF99")),
             ]
             for label, mutator in bad_cases:
                 with self.subTest(label=label):
@@ -788,7 +822,7 @@ class IosSafariHarnessTests(unittest.TestCase):
                     sys.executable, "-B", str(script),
                     "--matrix", str(mpath), "--matrix-pin", mpin,
                     "--package-key", pkg, "--package-dir", str(pkg_dir),
-                    "--udid", "00008120-001",
+                    "--udid", "00008120-00112233445566AA",
                     "--device-model", "iPhone 15 Simulator",
                     "--os-version", "iOS 18.2",
                     "--out", str(out_capture),
@@ -806,7 +840,7 @@ class IosSafariHarnessTests(unittest.TestCase):
                     sys.executable, "-B", str(script),
                     "--matrix", str(mpath), "--matrix-pin", mpin,
                     "--package-key", pkg, "--package-dir", str(pkg_dir),
-                    "--udid", "00008130-IPAD001",
+                    "--udid", "00008130-0011223344556611",
                     "--device-model", "iPad Pro",
                     "--os-version", "iPadOS 18.2",
                     "--out", str(out_capture),
@@ -871,7 +905,7 @@ class IosSafariHarnessTests(unittest.TestCase):
                     sys.executable, "-B", str(script),
                     "--matrix", str(mpath), "--matrix-pin", mpin,
                     "--package-key", pkg, "--package-dir", str(pkg_dir),
-                    "--udid", "00008130-IPAD001",
+                    "--udid", "00008130-0011223344556611",
                     "--device-model", "iPad Pro",
                     "--os-version", "iPadOS 18.2",
                     "--out", str(out_capture),
@@ -887,7 +921,7 @@ class IosSafariHarnessTests(unittest.TestCase):
                     sys.executable, "-B", str(script),
                     "--matrix", str(mpath), "--matrix-pin", mpin,
                     "--package-key", pkg, "--package-dir", str(pkg_dir),
-                    "--udid", "00008130-IPAD001",
+                    "--udid", "00008130-0011223344556611",
                     "--device-model", "iPad Pro",
                     "--os-version", "iPadOS 18.2",
                     "--out", str(same_path),
@@ -903,7 +937,7 @@ class IosSafariHarnessTests(unittest.TestCase):
             pkg = "web/shipping/native"
             mpath, mpin, builds, _ = _make_matrix_and_unpacked(root, pkg)
             info = vm.load_frozen_web_matrix(mpath, mpin)
-            device = {"deviceId": "00008120-001", "deviceModel": "iPhone 15", "osVersion": "iOS 18.2"}
+            device = {"deviceId": "00008120-00112233445566AA", "deviceModel": "iPhone 15", "osVersion": "iOS 18.2"}
             valid_resp = [{
                 "path": "index.html",
                 "status": 200,
@@ -971,9 +1005,9 @@ class IosSafariHarnessTests(unittest.TestCase):
                 with self.assertRaises(vm.MobileWebError):
                     ios_safari.load_pinned_http_capture(dummy_file, dummy_pin)
                 with self.assertRaises(vm.MobileWebError):
-                    ios_safari.probe_physical_ios_devicectl("00008120-001", devicectl_json=dummy_file)
+                    ios_safari.probe_physical_ios_devicectl("00008120-00112233445566AA", devicectl_json=dummy_file)
                 with self.assertRaises(vm.MobileWebError):
-                    ios_safari.probe_physical_ios_ideviceinfo(dummy_file, "00008120-001")
+                    ios_safari.probe_physical_ios_ideviceinfo(dummy_file, "00008120-00112233445566AA")
 
     def test_real_frozen_b3_matrix_binds_when_present(self):
         if not _REAL_MATRIX.is_file():

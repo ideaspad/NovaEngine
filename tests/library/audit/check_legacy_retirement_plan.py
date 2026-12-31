@@ -23,6 +23,14 @@ with strict honesty guarantees:
   - Fails closed (``auditPassed: false``, exit 1) on any LIB surface leak,
     premature ``Done`` / false claim, missing acceptance case, tampered
     inventory JSON, duplicate JSON key, non-finite number, or symlink escape.
+
+Post-retirement verification needs an independently pinned JSON index
+{"schema": "nova.library.audit.retirement_reruns.v1", "cases": {
+  "TEST-010-01": {"path": "01.json", "sha256": "..."}, ...}}.
+Each file records testId, phase="post_retirement", manifestSha256,
+inventoryChecklistSha256 (live post-removal inventory), command, output,
+exitCode=0 and verdict="PASSED". The release dashboard separately verifies
+the pinned manifest and all target reports. Never execute receipt commands.
 """
 from __future__ import annotations
 
@@ -46,6 +54,7 @@ if str(AUDIT_DIR) not in sys.path:
 import inventory_legacy_callers as inventory_mod
 
 SCHEMA_VERSION = "nova.library.audit.legacy_retirement_plan.v1"
+RERUN_SCHEMA = "nova.library.audit.retirement_reruns.v1"
 
 AFFECTED_ACCEPTANCE_CASE_IDS: tuple[str, ...] = tuple(
     f"TEST-010-{idx:02d}" for idx in range(1, 14)
@@ -474,10 +483,57 @@ def _map_caller_to_boundary(caller: dict[str, Any]) -> str | None:
     return None
 
 
+def _read_pinned_json(path: Path, digest: str) -> dict[str, Any]:
+    if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+        raise ValueError(f"missing or invalid SHA-256 for {path}")
+    if any(_is_symlink_or_reparse(p) for p in (path, *path.absolute().parents)) or not path.is_file():
+        raise ValueError(f"expected a regular file without symlink or reparse points: {path}")
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise ValueError(f"SHA-256 mismatch for {path}")
+    value = json.loads(raw.decode("utf-8"), object_pairs_hook=_strict_json_pairs,
+                       parse_constant=_reject_non_finite)
+    if not isinstance(value, dict):
+        raise ValueError(f"expected an object in {path}")
+    return value
+
+
+def _verify_reruns(path: Path, pin: str, manifest_pin: str, inventory_pin: str) -> dict[str, str]:
+    if not re.fullmatch("[0-9a-f]{64}", manifest_pin):
+        raise ValueError("expected release manifest SHA-256")
+    index = _read_pinned_json(path, pin)
+    cases = index.get("cases")
+    if (index.get("schema") != RERUN_SCHEMA or not isinstance(cases, dict)
+            or set(cases) != set(AFFECTED_ACCEPTANCE_CASE_IDS)):
+        raise ValueError("rerun index must cover exactly TEST-010-01 through TEST-010-13")
+    verified = {}
+    for test_id in AFFECTED_ACCEPTANCE_CASE_IDS:
+        row = cases[test_id]
+        if not isinstance(row, dict) or not isinstance(row.get("path"), str):
+            raise ValueError(f"{test_id}: missing receipt path")
+        report_path, error = _check_plain_under_root(path.parent, row["path"])
+        if report_path is None:
+            raise ValueError(f"{test_id}: {error}")
+        receipt = _read_pinned_json(report_path, row.get("sha256", ""))
+        if (receipt.get("testId") != test_id or receipt.get("phase") != "post_retirement"
+                or receipt.get("manifestSha256") != manifest_pin
+                or receipt.get("inventoryChecklistSha256") != inventory_pin
+                or receipt.get("verdict") != "PASSED"
+                or type(receipt.get("exitCode")) is not int or receipt["exitCode"] != 0
+                or not all(isinstance(receipt.get(key), str) and receipt[key].strip()
+                           for key in ("command", "output"))):
+            raise ValueError(f"{test_id}: wrong run identity, incomplete or failed receipt")
+        verified[test_id] = row["sha256"]
+    return verified
+
+
 def analyze_retirement_readiness(
     repo_root: Path,
     *,
     inventory_data: dict[str, Any] | None = None,
+    reruns: Path | None = None,
+    reruns_pin: str | None = None,
+    manifest_pin: str | None = None,
 ) -> dict[str, Any]:
     """Run the LBAUDIT-02 retirement readiness cross-check against repo_root."""
     root = Path(repo_root).resolve()
@@ -797,14 +853,7 @@ def analyze_retirement_readiness(
         else:
             baseline_status = "incomplete"
 
-        if (
-            lbaudit_02.get("status") == "Done"
-            and task_14.get("status") == "Done"
-            and not any_legacy_on_disk
-            and baseline_status == "done_pre_retirement"
-        ):
-            post_rerun = "verified_post_retirement"
-        elif baseline_status != "done_pre_retirement":
+        if baseline_status != "done_pre_retirement":
             post_rerun = "blocked_baseline_incomplete"
         elif any_legacy_on_disk:
             post_rerun = "not_run_legacy_entries_still_present"
@@ -916,6 +965,27 @@ def analyze_retirement_readiness(
         ),
     }
 
+    if any(arg is not None for arg in (reruns, reruns_pin, manifest_pin)):
+        try:
+            if reruns is None or not reruns_pin or not manifest_pin or inventory_data is not None:
+                raise ValueError("require --reruns, --reruns-pin, --manifest-pin and a live inventory")
+            for entry in inventory_mod.LEGACY_ENTRY_POINTS:
+                candidate, error = _check_plain_under_root(root, entry)
+                if candidate is None or candidate.exists():
+                    raise ValueError(error or f"legacy entry still present: {entry}")
+            if (findings or audit_gate_blockers or open_packages or hardware_blockers
+                    or unmigrated_external_count or relocation_required_paths or missing_replacement_paths
+                    or not inv_summary.get("all_legacy_entries_ready_to_retire")
+                    or any(c["baselineStatus"] != "done_pre_retirement" for c in acceptance_cases)):
+                raise ValueError("post-retirement verification requires closed migration and audit gates")
+            # Validate the entire set before marking even one case verified.
+            receipts = _verify_reruns(reruns, reruns_pin, manifest_pin, inventory["checklist_sha256"])
+            for case in acceptance_cases:
+                case["postRetirementRerunStatus"] = "verified_post_retirement"
+                case["receiptSha256"] = receipts[case["testId"]]
+        except (ValueError, OSError, RuntimeError) as exc:
+            findings.append(IntegrityFinding("invalid_retirement_reruns", "error", str(reruns), str(exc)))
+
     return _finalize_report(
         root=root,
         inventory=inventory,
@@ -926,6 +996,8 @@ def analyze_retirement_readiness(
         blockers=blockers,
         work_items=work_items,
         tasks=tasks,
+        reruns_pin=reruns_pin,
+        manifest_pin=manifest_pin,
     )
 
 
@@ -940,6 +1012,8 @@ def _finalize_report(
     blockers: dict[str, Any],
     work_items: dict[str, dict[str, Any]],
     tasks: dict[str, dict[str, Any]],
+    reruns_pin: str | None = None,
+    manifest_pin: str | None = None,
 ) -> dict[str, Any]:
     findings.sort(key=lambda f: (f.severity, f.rule, f.file, f.evidence, f.message))
     audit_passed = len(findings) == 0
@@ -987,6 +1061,9 @@ def _finalize_report(
         "inventoryChecklistSha256": inventory.get("checklist_sha256") if inventory else None,
         "auditPassed": audit_passed,
         "retirementReady": retirement_ready,
+        "postRetirementVerified": retirement_ready and post_rerun_done_count == 13,
+        "rerunsSha256": reruns_pin if post_rerun_done_count == 13 else None,
+        "manifestSha256": manifest_pin if post_rerun_done_count == 13 else None,
         "verdict": verdict,
         "summary": {
             "scannedTextFiles": inv_summary.get("scanned_text_files", 0),
@@ -1140,8 +1217,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--require-retirement-ready",
         action="store_true",
-        help="Exit with code 2 unless retirementReady is true (post-migration gate mode).",
+        help="Exit 2 unless pre-retirement prerequisites pass. Supply --reruns to verify post-retirement runs.",
     )
+    parser.add_argument("--reruns", type=Path, help="post-retirement index of 13 test receipts")
+    parser.add_argument("--reruns-pin", help="expected SHA-256 of --reruns")
+    parser.add_argument("--manifest-pin", help="release manifest SHA-256 required in every receipt")
     args = parser.parse_args(argv)
 
     inv_data: dict[str, Any] | None = None
@@ -1152,7 +1232,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"check_legacy_retirement_plan: error: {exc}", file=sys.stderr)
             return 1
 
-    report = analyze_retirement_readiness(args.repo_root, inventory_data=inv_data)
+    report = analyze_retirement_readiness(
+        args.repo_root, inventory_data=inv_data, reruns=args.reruns,
+        reruns_pin=args.reruns_pin, manifest_pin=args.manifest_pin,
+    )
     serialized = format_json(report)
 
     if args.out is not None:

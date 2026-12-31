@@ -2,7 +2,7 @@
 
 Validates all 4 standard iOS arm64 + Metal configurations:
   metal x (development, shipping) x (native, managed)
-against one pinned iOS kit.json, one frozen 4-file game project, and same-source
+against one pinned iOS kit.json, one frozen game project, and same-source
 V05 p/q cooked NBL1 content revisions. Enforces ADR-0031 (iOS 15.0+, arm64,
 Metal single backend, Xcode 27+), App Store static-only linking, native no-VM
 vs managed static AOT separation, and shipping isolation.
@@ -29,6 +29,7 @@ _ROOT = _HERE.parents[3]
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
+import build_sdk
 import verify_ipa as vi
 
 MATRIX_SCHEMA = "nova.platform.ios.matrix.v1"
@@ -71,10 +72,12 @@ _IOS_TEMPLATE_FILES = (
     ("src/shared/application.hpp", "templates/library/shared/application.hpp"),
     ("src/shared/project.hpp", "templates/library/shared/project.hpp"),
     ("src/shared/internal.hpp", "templates/library/shared/internal.hpp"),
+    ("src/shared/world_objects.hpp", "templates/library/shared/world_objects.hpp"),
     ("src/shared/content.cpp", "templates/library/shared/content.cpp"),
     ("src/shared/frame.cpp", "templates/library/shared/frame.cpp"),
     ("src/ios/host.hpp", "shells/ios/library/host.hpp"),
     ("src/ios/host.mm", "shells/ios/library/host.mm"),
+    ("src/ios/native_main.mm", "templates/library/ios/native_main.mm"),
     ("src/ios/CMakeLists.txt", "templates/library/ios/CMakeLists.txt"),
     ("src/ios/Info.plist.in", "templates/library/ios/Info.plist.in"),
     ("src/managed/NovaIos.csproj", "engine/modules/managed/ios/NovaIos.csproj"),
@@ -87,6 +90,7 @@ _HOST_CONTRACT_ARTIFACTS = (
     "engine/rendering/library/src/quad_metal.metal",
     "shells/ios/library/host.hpp",
     "shells/ios/library/host.mm",
+    "templates/library/ios/native_main.mm",
     "engine/modules/managed/ios/AppDelegate.cs",
     "engine/modules/managed/ios/NovaIos.csproj",
     "templates/library/ios/CMakeLists.txt",
@@ -284,6 +288,12 @@ def _packages_header(contents: dict, abi: int) -> str:
     ])
 
 
+def _has_shipping_resources(files: dict) -> bool:
+    # The builder only falls back for SDKs with no resources/ship prefix at all.
+    prefix = "sdk/resources/ship"
+    return any(k == prefix or k.startswith(prefix + "/") for k in files)
+
+
 def kit_input(folder: Path, pin: str, *, check_templates: bool = True, repo_root: Path | None = None) -> dict:
     """Pin and validate a single iOS arm64/Metal platform kit.json and its SDK/template tree."""
     require(folder.exists(), f"missing iOS kit folder: {folder}")
@@ -306,9 +316,22 @@ def kit_input(folder: Path, pin: str, *, check_templates: bool = True, repo_root
 
     _match_files(_collect_files(folder, exclude="kit.json"), files, str(folder))
 
+    # Older snapshots without a full language manifest require the original sample archive.
+    manifest = "sdk/language/share/NovaLanguage/manifest.json"
+    halo = True
+    if manifest in files:
+        language = _read_pinned_json(folder / manifest, files[manifest], manifest)
+        require(language.get("platform") == TARGET and language.get("buildId") == kit["languageBuildId"],
+                "wrong iOS kit language identity")
+        if "functions" in language:
+            table = language["functions"]
+            api = table.get("Api") if isinstance(table, dict) else None
+            halo = "haloVersion" in language
+            require(isinstance(api, dict) and api and any(k.startswith("halo") for k in api) == halo,
+                    "inconsistent iOS Halo declarations")
+    require(halo == ("sdk/ship/lib/libnova_halo.a" in files), "wrong iOS Halo archive profile")
     common_archives = (
         "sdk/runtime/lib/libnova_runtime.a",
-        "sdk/ship/lib/libnova_halo.a",
         "sdk/language/lib/libnova_language.a",
         "sdk/world/lib/libnova_world.a",
         "sdk/resources/lib/libnova_resources.a",
@@ -316,6 +339,15 @@ def kit_input(folder: Path, pin: str, *, check_templates: bool = True, repo_root
     )
     for rel in common_archives:
         require(rel in files, f"iOS kit missing required static SDK archive {rel}")
+
+    # Empty directories do not appear in kit.json. An empty shipping prefix
+    # still prevents platform_ios.resolve_resources_root from falling back.
+    if _has_shipping_resources(files) or (folder / "sdk/resources/ship").exists():
+        for rel in (*build_sdk.EXPECTED_RESOURCES_SHIP_ARCHIVES, *build_sdk.REQUIRED_RESOURCES_SHIP_METADATA):
+            name = "sdk/" + rel
+            require(name in files, f"iOS kit missing shipping resources input {name}")
+            if rel in build_sdk.EXPECTED_RESOURCES_SHIP_ARCHIVES:
+                require((folder / name).stat().st_size > 0, f"empty iOS shipping resources archive {name}")
 
     gfx_digests: dict[str, str] = {}
     for tier in ("dev", "ship"):
@@ -394,8 +426,8 @@ def assets(folder: Path) -> dict[str, list[str]]:
     return {guid: result[guid] for guid in sorted(result)}
 
 
-def check_libraries(profile: str, language: str, libraries: dict, installed: dict) -> None:
-    """Require the exact 7 iOS static SDK archive roles matching profile."""
+def check_libraries(profile: str, language: str, libraries: dict, installed: dict, *, halo: bool = True) -> None:
+    """Require the exact iOS static SDK archive roles matching the selected profile."""
     require(profile in PROFILES, f"unsupported profile {profile!r}")
     require(language in LANGUAGES, f"unsupported language {language!r}")
     require(isinstance(libraries, dict), "receipt archives must be a JSON object")
@@ -404,16 +436,18 @@ def check_libraries(profile: str, language: str, libraries: dict, installed: dic
     metal_gfx = f"graphics/metal/{tier}/lib/libnova_graphics.a"
     flat_gfx = f"graphics/{tier}/lib/libnova_graphics.a"
     gfx_key = metal_gfx if ("sdk/" + metal_gfx) in installed else flat_gfx
+    resources = "resources/ship" if profile == "shipping" and _has_shipping_resources(installed) else "resources"
 
     expected = {
         "runtime/lib/libnova_runtime.a",
-        "ship/lib/libnova_halo.a",
         "language/lib/libnova_language.a",
         "world/lib/libnova_world.a",
-        "resources/lib/libnova_resources.a",
-        "resources/lib/libnova_world_resources.a",
+        f"{resources}/lib/libnova_resources.a",
+        f"{resources}/lib/libnova_world_resources.a",
         gfx_key,
     }
+    if halo:
+        expected.add("ship/lib/libnova_halo.a")
     require(
         libraries.keys() == expected,
         f"wrong iOS static archive set for metal/{profile}/{language}: {sorted(libraries.keys())}",
@@ -562,7 +596,8 @@ def inspect_ios_package(folder: Path, pin: str, kit_pin: str, kit: dict, project
         for sym in _SHIPPING_FORBIDDEN_MAP_SYMBOLS:
             require(sym not in map_text, f"shipping link map {map_rel} leaked forbidden dev symbol {sym!r}")
 
-    check_libraries(profile, language, receipt.get("archives"), kit["files"])
+    check_libraries(profile, language, receipt.get("archives"), kit["files"],
+                    halo="sdk/ship/lib/libnova_halo.a" in kit["files"])
 
     # Verify V05 NBL1 cooked asset blocks in app/p and app/q
     blocks = {slot: assets(folder / "app" / slot) for slot in ("p", "q")}
@@ -737,8 +772,11 @@ def audit_ios_matrix(
     """Run the complete offline audit over 1 pinned iOS kit and 4 iOS Metal builds."""
     kit = kit_input(Path(kit_folder), kit_pin, check_templates=check_templates, repo_root=repo_root)
     project_files = _collect_files(Path(project))
-    require(project_files.keys() == PROJECT_FILES,
-            f"expected exact 4 project files {sorted(PROJECT_FILES)}, got {sorted(project_files.keys())}")
+    require(PROJECT_FILES <= project_files.keys()
+            and all(name.endswith((".cs", ".cpp", ".h", ".hpp"))
+                    and all(re.fullmatch(r"[\w.+ -]+", part) and not part.endswith((" ", "."))
+                            for part in name.split("/")) for name in project_files),
+            f"expected project sources including {sorted(PROJECT_FILES)}, got {sorted(project_files.keys())}")
 
     rows = [
         inspect_ios_package(Path(folder), pin, kit_pin, kit, project_files)

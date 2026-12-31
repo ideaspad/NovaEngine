@@ -50,11 +50,12 @@ def make_project(folder):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--vs-root", type=Path, help="Absolute VS 2022 installation path if absent from vswhere")
     args = parser.parse_args()
     out = args.out.resolve()
     require(not out.is_relative_to(ROOT), "use a fresh directory outside the checkout")
     out.mkdir(parents=True, exist_ok=False)
-    run = Run(out)
+    run = Run(out, vs_root=args.vs_root)
     sdk = out / "sdk"
     project = out / "project"
     project.mkdir()

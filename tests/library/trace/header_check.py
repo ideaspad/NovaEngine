@@ -211,7 +211,8 @@ def check_profile(args, run, env, flags, profile):
     rejected = reject_headers(run, work, build, profile, packages, web)
     units = dependencies(run, env, work, build, profile, targets, web)
     if web:
-        system = [work / "cache/sysroot", args.emscripten.parent / "lib/clang"]
+        # WasmBuild may isolate the private cache outside a Unicode build root.
+        system = [(Path(env["EM_CACHE"]) / "sysroot").resolve(strict=True), args.emscripten.parent / "lib/clang"]
     else:
         system = [Path(p).resolve() for p in env["INCLUDE"].split(os.pathsep) if p]
     used = {}
@@ -239,9 +240,12 @@ def check_profile(args, run, env, flags, profile):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline", action="store_true")
+    parser.add_argument("--vs-root", type=Path, help="absolute VS 2022 installation for Windows")
     for name in ("sdk", "out", "emscripten", "cache", "node"):
         parser.add_argument("--" + name, type=Path, required=name in ("sdk", "out"))
     args = parser.parse_args()
+    if args.vs_root and (args.emscripten or not args.vs_root.is_absolute()):
+        parser.error("--vs-root requires an absolute Windows toolchain path and cannot be used with Web")
     if any((args.emscripten, args.cache, args.node)) and not all((args.emscripten, args.cache, args.node)):
         parser.error("Web requires --emscripten, --cache and --node")
     if not args.out.is_absolute():
@@ -259,7 +263,7 @@ def main():
         run, flags = tools.run, tools.flags
         record = "tools.json"
     else:
-        tools = shared.embed.Run(work)
+        tools = shared.embed.Run(work, vs_root=args.vs_root)
         run, flags = tools, shared.lifetime.OPTIONS
         record = "toolchain.json"
         run("compiler", "cl")

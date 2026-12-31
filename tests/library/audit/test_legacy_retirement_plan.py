@@ -203,7 +203,7 @@ class LegacyRetirementPlanUnitTests(unittest.TestCase):
         r3 = planner.analyze_retirement_readiness(self.root, inventory_data=loaded)
         self.assertEqual(r1["planSha256"], r3["planSha256"])
 
-    def test_fully_migrated_and_closed_fixture_becomes_retirement_ready(self) -> None:
+    def _close_prerequisites(self) -> None:
         # Remove legacy external callers and close all hardware/audit prerequisites in fixture.
         self._write("CMakeLists.txt", "cmake_minimum_required(VERSION 3.23)\n")
         (self.root / "shells/windows_dx12/legacy_host.cpp").unlink()
@@ -213,6 +213,8 @@ class LegacyRetirementPlanUnitTests(unittest.TestCase):
         self._set_statuses("tasks", {"TASK-010-07": "Done", "TASK-010-13": "Done"})
         self._set_statuses("work", dict.fromkeys((*INITIAL_HARDWARE, "LBAUDIT-01"), "Done"))
 
+    def test_fully_migrated_and_closed_fixture_becomes_retirement_ready(self) -> None:
+        self._close_prerequisites()
         report = planner.analyze_retirement_readiness(self.root)
         self.assertTrue(report["auditPassed"], report["integrityFindings"])
         self.assertTrue(report["retirementReady"], report["blockers"])
@@ -224,6 +226,85 @@ class LegacyRetirementPlanUnitTests(unittest.TestCase):
         with redirect_stdout(out):
             rc = planner.main(["--repo-root", str(self.root), "--require-retirement-ready", "--json"])
         self.assertEqual(rc, 0)
+
+    def _retired_fixture(self):
+        self._close_prerequisites()
+        self._set_statuses("work", {"LBAUDIT-02": "Done"})
+        self._set_statuses("tasks", {"TASK-010-14": "Done"})
+        self._replace("specs/010-library/tasks.md", "| Done | - | - |",
+                      "| Done | fixture | [audit](evidence/TASK-010-14.md) |")
+        self._write("specs/010-library/evidence/TASK-010-14.md", "# fixture")
+        for entry in inventory_mod.LEGACY_ENTRY_POINTS:
+            shutil.rmtree(self.root / entry)
+        report = planner.analyze_retirement_readiness(self.root)
+        self.assertTrue(report["auditPassed"], report["integrityFindings"])
+        self.assertTrue(report["retirementReady"])
+        self.assertFalse(report["postRetirementVerified"])
+        self.assertEqual(report["summary"]["affectedAcceptancePostRetirementVerified"], 0)
+        self.assertTrue(all(case["postRetirementRerunStatus"] == "pending_lbaudit_02_rerun"
+                            for case in report["affectedAcceptanceCases"]))
+        return report["inventoryChecklistSha256"]
+
+    def _receipts(self, inventory_pin, **changes):
+        cases = {}
+        for test_id in planner.AFFECTED_ACCEPTANCE_CASE_IDS:
+            receipt = dict(testId=test_id, phase="post_retirement", verdict="PASSED", exitCode=0,
+                           command="fixture run", output=f"{test_id} passed",
+                           inventoryChecklistSha256=inventory_pin, manifestSha256="a" * 64)
+            if test_id == "TEST-010-13":
+                receipt.update(changes)
+            path = self._write(f"out/{test_id}.json", json.dumps(receipt))
+            cases[test_id] = dict(path=path.name, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+        path = self._write("out/index.json", json.dumps(dict(schema=planner.RERUN_SCHEMA, cases=cases)))
+        return dict(reruns=path, reruns_pin=hashlib.sha256(path.read_bytes()).hexdigest(),
+                    manifest_pin="a" * 64)
+
+    def test_post_retirement_needs_pinned_receipts_for_every_test(self):
+        args = self._receipts(self._retired_fixture())
+        with redirect_stdout(io.StringIO()) as out:
+            rc = planner.main(["--repo-root", str(self.root), "--json", "--reruns", str(args["reruns"]),
+                               "--reruns-pin", args["reruns_pin"], "--manifest-pin", args["manifest_pin"]])
+        self.assertEqual(rc, 0, out.getvalue())
+        result = json.loads(out.getvalue())
+        self.assertTrue(result["postRetirementVerified"])
+        self.assertEqual(result["summary"]["affectedAcceptancePostRetirementVerified"], 13)
+        self.assertEqual(result["rerunsSha256"], args["reruns_pin"])
+        self.assertEqual(result["manifestSha256"], args["manifest_pin"])
+
+    def test_rerun_integrity_and_no_partial_credit(self):
+        inv = self._retired_fixture()
+
+        def rejected(args):
+            report = planner.analyze_retirement_readiness(self.root, **args)
+            self.assertIn("invalid_retirement_reruns", self._finding_rules(report))
+            self.assertFalse(report["postRetirementVerified"])
+            self.assertEqual(report["summary"]["affectedAcceptancePostRetirementVerified"], 0)
+
+        for change in (dict(exitCode=False), dict(exitCode=1), dict(verdict="FAILED"),
+                       dict(testId="TEST-010-12"), dict(phase="baseline"), dict(output=""),
+                       dict(inventoryChecklistSha256="c"*64), dict(manifestSha256="b"*64)):
+            with self.subTest(change=change):
+                rejected(self._receipts(inv, **change))
+        args = self._receipts(inv)
+        rejected(dict(args, reruns_pin="0"*64))
+        rejected(dict(args, inventory_data=inventory_mod.scan_repository(self.root, include_self_internal=True)))
+        self._write("out/TEST-010-13.json", "{}")
+        rejected(args)
+        for fault in ("missing", "escape", "duplicate"):
+            args = self._receipts(inv)
+            index = json.loads(self._read("out/index.json"))
+            if fault == "missing":
+                del index["cases"]["TEST-010-13"]
+            if fault == "escape":
+                index["cases"]["TEST-010-13"]["path"] = "../out/TEST-010-13.json"
+            raw = json.dumps(index)
+            if fault == "duplicate":
+                raw = '{"cases":{},' + raw[1:]
+            path = self._write("out/index.json", raw)
+            rejected(dict(args, reruns_pin=hashlib.sha256(path.read_bytes()).hexdigest()))
+        args = self._receipts(inv)
+        (self.root / inventory_mod.LEGACY_ENTRY_POINTS[0]).mkdir()
+        rejected(args)
 
     # ------------------------------------------------------------------
     # Negative tests: LIB leaks, premature/false claims, tampering, CLI

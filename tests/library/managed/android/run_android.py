@@ -1,4 +1,7 @@
-"""LBPORT-04. Build an isolated arm64 Android debug APK, then verify on a reserved device."""
+"""LBPORT-04. Build an arm64 Debug APK, verify on a reserved phone or replay saved records.
+
+See DEVICE_REPLAY.md for the independent build and transcript pins.
+"""
 
 import argparse
 import hashlib
@@ -8,6 +11,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import time
 import zipfile
@@ -98,22 +102,95 @@ def build(args, out, log):
                 "bytes": apk.stat().st_size, "sha256": digest(apk), "native": digest(native)}
     print(manifest, file=log)
     (out / "build.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    print(f"build.json sha256={digest(out / 'build.json')}")
     print(f"Built {apk}. Device evidence still required.")
 
 
-def verify(args, out, log):
-    nonce = secrets.token_hex(12)
-    manifest = json.loads((out / "build.json").read_text(encoding="utf-8"))
-    apk = (out / manifest["apk"]).resolve()
-    package = manifest["package"]
-    if not re.fullmatch(r"org\.novaengine\.lbport04\.run[0-9a-f]{12}", package):
-        raise RuntimeError("Unexpected probe identity")
-    if not apk.is_relative_to(out) or digest(apk) != manifest["sha256"]:
-        raise RuntimeError("APK changed after build")
-    print(manifest, file=log)
+def plain_file(path):
+    for item in [path, *path.parents]:
+        info = item.lstat()
+        if (stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0)
+                & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)):
+            raise RuntimeError(f"Linked probe input: {item}")
+    if not path.is_file():
+        raise RuntimeError(f"Expected regular probe file: {path}")
 
-    def adb(*command):
-        return run(log, args.adb, "-P", args.port, "-s", args.serial, *command)
+
+def pinned_json(path, pin):
+    def unique(pairs):
+        data = dict(pairs)
+        if len(data) != len(pairs):
+            raise RuntimeError("Duplicate probe JSON key")
+        return data
+
+    plain_file(path)
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != pin:
+        raise RuntimeError(f"Wrong independent pin for {path.name}")
+    doc = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+    if not isinstance(doc, dict):
+        raise RuntimeError("Invalid probe JSON document")
+    return doc
+
+
+def checked_build(out, pin):
+    # A second reviewer only needs the pinned build.json and signed APK.
+    manifest = pinned_json(out / "build.json", pin)
+    package = manifest.get("package")
+    if not isinstance(package, str) or not re.fullmatch(r"org\.novaengine\.lbport04\.run[0-9a-f]{12}", package):
+        raise RuntimeError("Unexpected probe identity")
+    relative = f"android/bin/Debug/net10.0-android/android-arm64/{package}-Signed.apk"
+    if set(manifest) != {"apk", "sha256", "bytes", "package", "native"} or manifest["apk"] != relative:
+        raise RuntimeError("APK changed after build")
+    apk = out / relative
+    plain_file(apk)
+    if (type(manifest["bytes"]) is not int or apk.stat().st_size != manifest["bytes"]
+            or digest(apk) != manifest["sha256"]):
+        raise RuntimeError("APK changed after build")
+    with zipfile.ZipFile(apk) as archive:
+        native = "lib/arm64-v8a/libnova_transport.so"
+        if (archive.namelist().count(native) != 1 or archive.namelist().count("lib/arm64-v8a/libcoreclr.so") != 1
+                or hashlib.sha256(archive.read(native)).hexdigest() != manifest["native"]):
+            raise RuntimeError("Unexpected ARM64 probe or runtime payload")
+    return manifest
+
+
+def check_target(serial, port, pause):
+    if (not isinstance(serial, str) or not serial or not serial.isprintable() or any(c.isspace() for c in serial)
+            or serial.casefold().startswith("emulator-")):
+        raise RuntimeError("Need a reserved physical ARM64 device")
+    if not isinstance(port, str) or not re.fullmatch(r"[1-9][0-9]{0,4}", port) or int(port) > 65535:
+        raise RuntimeError("Invalid ADB server port")
+    if pause not in ("keyevent", "intent"):
+        raise RuntimeError("Invalid HOME method")
+
+
+def check_phone(adb):
+    if adb("get-state").strip() != "device":
+        raise RuntimeError("Android device not ready or unauthorized")
+    keys = ("ro.product.model", "ro.product.manufacturer", "ro.hardware", "ro.build.version.sdk",
+            "ro.build.version.release", "ro.build.fingerprint", "ro.product.cpu.abi")
+    props = {key: adb("shell", "getprop", key).strip() for key in keys}
+    qemu = [adb("shell", "getprop", key).strip() for key in ("ro.kernel.qemu", "ro.boot.qemu")]
+    sdk = props["ro.build.version.sdk"]
+    if (not all(value and value.isprintable() for value in props.values())
+            or props["ro.product.cpu.abi"] != "arm64-v8a"
+            or not re.fullmatch(r"[0-9]+", sdk) or int(sdk) < 29
+            or any(value not in ("", "0") for value in qemu)
+            or props["ro.hardware"].casefold() in ("ranchu", "goldfish", "cutf_cvm", "qemu")
+            or any(token in props["ro.product.model"].casefold() for token in
+                   ("emulator", "sdk_gphone", "android sdk built for", "cuttlefish"))):
+        raise RuntimeError("Need a reserved physical ARM64 device")
+
+
+def exercise(adb, manifest, nonce, pause, *, offline):
+    """Drive the live probe and validate the same sequence against a read-only transcript."""
+    package = manifest["package"]
+
+    def start(*options):
+        result = adb("shell", "am", "start", "-W", *options)
+        if "Status: ok" not in result.splitlines():
+            raise RuntimeError("Android Activity launch was not confirmed")
 
     def events(marker, count, previous):
         deadline = time.monotonic() + 100
@@ -121,6 +198,8 @@ def verify(args, out, log):
             lines = adb("logcat", "-d", "-v", "raw", "-s", "NovaLB04:I")
             messages = [line.split(" ", 2)[1:] for line in lines.splitlines()
                         if line.startswith(f"{package}/{nonce} ")]
+            if any(len(row) != 2 for row in messages):
+                raise RuntimeError("Malformed Android probe event")
             if any(msg.startswith("FAIL") for _, msg in messages):
                 raise RuntimeError("Android probe reported a failure")
             if len(messages) > count or messages[:len(previous)] != previous:
@@ -129,44 +208,96 @@ def verify(args, out, log):
                 if len(messages) != count or not messages[-1][1].startswith(marker):
                     raise RuntimeError(f"Unexpected {marker} ordering")
                 return messages
-            time.sleep(1)
+            if not offline:
+                time.sleep(1)
         raise RuntimeError(f"Timed out waiting for {marker}")
 
-    adb("version")
-    for key in ("ro.product.model", "ro.build.version.sdk", "ro.build.fingerprint"):
-        adb("shell", "getprop", key)
-    if (adb("shell", "getprop", "ro.product.cpu.abi").strip() != "arm64-v8a"
-            or adb("shell", "getprop", "ro.kernel.qemu").strip() == "1"
-            or args.serial.startswith("emulator-")):
-        raise RuntimeError("Need a reserved physical ARM64 device")
-    if package in adb("shell", "pm", "list", "packages", package):
-        raise RuntimeError("Probe already exists. Build another isolated APK.")
-    if "Success" not in adb("install", "-t", apk):
+    if not adb("version").startswith("Android Debug Bridge version "):
+        raise RuntimeError("Missing Android Debug Bridge version")
+    check_phone(adb)
+    installed = adb("shell", "pm", "list", "packages", package).strip()
+    if installed:
+        raise RuntimeError("Probe already exists or absence was not confirmed. Build another isolated APK.")
+    if adb("install", "-t", manifest["apk"]).strip().splitlines()[-1:] != ["Success"]:
         raise RuntimeError("Install rejected")
     try:
         component = package + "/org.novaengine.lbport04.MainActivity"
-        adb("shell", "am", "start", "-W", "-n", component, "--es", "run", nonce)
+        start("-n", component, "--es", "run", nonce)
         startup = events("ready ", 2, [])
         pid = startup[0][0]
-        if not pid.isdecimal() or pid != adb("shell", "pidof", package).strip():
+        if not re.fullmatch(r"[1-9][0-9]*", pid) or pid != adb("shell", "pidof", package).strip():
             raise RuntimeError("Unexpected application process")
-        adb("shell", "input", "keyevent", "KEYCODE_HOME")
+        if pause == "intent":
+            start("-a", "android.intent.action.MAIN", "-c", "android.intent.category.HOME")
+        else:
+            adb("shell", "input", "keyevent", "KEYCODE_HOME")
         paused = events("paused ", 3, startup)
-        adb("shell", "am", "start", "-W", "-n", component)
+        start("-n", component)
         observed = events("destroyed", 6, paused)
         if any(process != pid for process, _ in observed):
             raise RuntimeError("Process changed during pause")
         timeline = "\n".join(msg for _, msg in observed)
-        expected = (r"create \.NET 10\S* Arm64\nready V04 token=([1-9]\d*/[1-9]\d*)\npaused token=\1\n"
-                    r"resumed V04 token=([1-9]\d*/[1-9]\d*) stale=0 callbacks=1\npaused token=\2\ndestroyed")
+        expected = (r"create \.NET 10\.0\.[0-9]+ Arm64\nready V04 token=([1-9][0-9]*/[1-9][0-9]*)\npaused token=\1\n"
+                    r"resumed V04 token=([1-9][0-9]*/[1-9][0-9]*) stale=0 callbacks=1\npaused token=\2\ndestroyed")
         match = re.fullmatch(expected, timeline)
-        if not match or match[1] == match[2]:
+        if not match or match[1] == match[2] or any(
+                int(v) > 0xffffffff for token in match.groups() for v in token.split("/")):
             raise RuntimeError(f"Unexpected activity lifetime\n{timeline}")
     finally:
-        if "Success" not in adb("uninstall", package):
+        if adb("uninstall", package).strip().splitlines()[-1:] != ["Success"]:
             raise RuntimeError(f"Could not remove temporary probe {package}")
+    return timeline
+
+
+SCHEMA = "nova.library.managed.android.probe.v1"
+
+
+def verify(args, out, log):
+    manifest = checked_build(out, args.pin)
+    check_target(args.serial, args.port, args.pause)
+    print(manifest, file=log)
+    nonce = secrets.token_hex(12)
+    records = []
+
+    def adb(*command):
+        actual = list(command)
+        if actual[0] == "install":
+            actual[-1] = out / manifest["apk"]
+        response = run(log, args.adb, "-P", args.port, "-s", args.serial, *actual)
+        records.append({"args": list(command), "stdout": response})
+        return response
+
+    timeline = exercise(adb, manifest, nonce, args.pause, offline=False)
+    checked_build(out, args.pin)
     print("LBPORT-04 PASS", file=log)
     print(timeline)
+    return dict(schema=SCHEMA, buildPin=args.pin, serial=args.serial, port=args.port,
+                pause=args.pause, nonce=nonce, records=records)
+
+
+def replay(out, build_pin, serial, trace, trace_pin):
+    manifest = checked_build(out, build_pin)
+    doc = pinned_json(trace, trace_pin)
+    if (set(doc) != {"schema", "buildPin", "serial", "port", "pause", "nonce", "records"}
+            or doc["schema"] != SCHEMA or doc["serial"] != serial or doc["buildPin"] != build_pin
+            or not isinstance(doc["nonce"], str) or not re.fullmatch("[0-9a-f]{24}", doc["nonce"])
+            or not isinstance(doc["records"], list)):
+        raise RuntimeError("Wrong probe capture, serial or build")
+    check_target(serial, doc["port"], doc["pause"])
+    records = iter(doc["records"])
+
+    def recorded(*command):
+        row = next(records, None)
+        if (not isinstance(row, dict) or set(row) != {"args", "stdout"}
+                or row["args"] != list(command) or not isinstance(row["stdout"], str)):
+            raise RuntimeError(f"Missing or mismatched recorded command: {command[0]}")
+        return row["stdout"]
+
+    timeline = exercise(recorded, manifest, doc["nonce"], doc["pause"], offline=True)
+    if any(True for _ in records):
+        raise RuntimeError("Unexpected commands after probe cleanup")
+    return dict(status="MATCHED_OFFLINE_ONLY", deviceExecution="not_run", buildPin=build_pin,
+                apkSha256=manifest["sha256"], tracePin=trace_pin, serial=serial, timeline=timeline.splitlines())
 
 
 def main():
@@ -180,18 +311,34 @@ def main():
     device = tasks.add_parser("device", help="Use only after reserving and checking the physical device")
     device.add_argument("--adb", type=Path, required=True)
     device.add_argument("--port", default="5037")
-    device.add_argument("--serial", required=True)
+    device.add_argument("--pause", choices=("keyevent", "intent"), default="keyevent")
+    saved = tasks.add_parser("replay", help="Read-only verification of one independently pinned command trace")
+    saved.add_argument("--trace", type=Path, required=True)
+    saved.add_argument("--trace-pin", required=True)
+    for task in (device, saved):
+        task.add_argument("--serial", required=True)
+        task.add_argument("--pin", required=True, help="Independent SHA-256 of build.json")
     args = parser.parse_args()
-    out = args.run.resolve()
-    if out.is_relative_to(ROOT):
+    out = args.run.absolute()
+    if out.resolve().is_relative_to(ROOT):
         parser.error("Use a directory outside the source tree")
     if args.task == "build":
         out.mkdir(parents=True, exist_ok=False)
         with (out / "build.log").open("x", encoding="utf-8") as log:
             build(args, out, log)
-    else:
-        with (out / f"device-{time.time_ns()}.log").open("x", encoding="utf-8") as log:
-            verify(args, out, log)
+        return
+    try:
+        if args.task == "replay":
+            print(json.dumps(replay(out, args.pin, args.serial, args.trace, args.trace_pin), sort_keys=True))
+            return
+        path = out / f"device-{time.time_ns()}.json"
+        with path.with_suffix(".log").open("x", encoding="utf-8") as log:
+            capture = verify(args, out, log)
+        with path.open("x", encoding="utf-8") as trace:
+            json.dump(capture, trace, indent=2)
+        print(f"Trace {path} sha256={digest(path)}")
+    except (OSError, ValueError, RuntimeError, zipfile.BadZipFile, subprocess.SubprocessError) as exc:
+        parser.error(str(exc))
 
 
 if __name__ == "__main__":

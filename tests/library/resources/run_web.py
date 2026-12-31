@@ -10,6 +10,7 @@ does not exercise a browser, GPU, device or shipping host.
 """
 
 import argparse
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ import re
 import shutil
 import subprocess
 import sys
+import weakref
 
 import run_isolated as shared
 from run_isolated import APPLICATIONS, digest, inventory, read, require, write
@@ -214,9 +216,18 @@ def relocated_sdk(source, work):
 class WasmBuild:
     def __init__(self, args):
         self.root = args.out
+        # CMake records EM_CACHE/sysroot in generated Ninja rules. Keep the
+        # same private copy through configure, compilation and any retries.
+        # Existing callers retain this driver (or its bound run method).
+        with ExitStack() as setup:
+            self.cmake_cwd = setup.enter_context(shared.embed.cmake_work(self.root, cache=args.cache))
+            self._prepare(args)
+            self.close = weakref.finalize(self, setup.pop_all().close)
+
+    def _prepare(self, args):
         self.logs = args.out / "logs"
         self.logs.mkdir()
-        temp, cache = args.out / "temp", args.out / "cache"
+        temp, cache = args.out / "temp", self.cmake_cwd / "cache"
         temp.mkdir()
         em = args.emscripten
         compiler = em / ("em++.bat" if os.name == "nt" else "em++")
@@ -228,6 +239,7 @@ class WasmBuild:
             require(path, f"missing {name}")
             tools[name] = Path(path)
         require((args.cache / "sysroot/include").is_dir(), "supply a populated Emscripten cache")
+        require(not cache.resolve().is_relative_to(args.cache.resolve()), "cache copy would overlap its input")
         shutil.copytree(args.cache, cache)
         self.env = os.environ.copy()
         for key in ("CMAKE_PREFIX_PATH", "CMAKE_TOOLCHAIN_FILE", "CXXFLAGS", "LDFLAGS", "EMCC_CFLAGS",
@@ -256,12 +268,14 @@ class WasmBuild:
 
     def run(self, name, *argv, cwd=None):
         cmd = [str(arg) for arg in argv]
-        result = subprocess.run(cmd, cwd=cwd or self.root, env=self.env, timeout=1800 if "--build" in cmd else 600,
+        if cwd is None:
+            cwd = self.cmake_cwd if Path(cmd[0]).name.casefold() in ("cmake", "cmake.exe") else self.root
+        result = subprocess.run(cmd, cwd=cwd, env=self.env, timeout=1800 if "--build" in cmd else 600,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         log = self.logs / (name + ".log")
         log.write_bytes(result.stdout)
         with (self.root / "commands.jsonl").open("a", encoding="utf-8") as out:
-            out.write(json.dumps({"argv": cmd, "cwd": str(cwd or self.root),
+            out.write(json.dumps({"argv": cmd, "cwd": str(cwd),
                                   "log": log.name, "exit": result.returncode}) + "\n")
         print(name, result.returncode, flush=True)
         text = result.stdout.decode("utf-8", errors="replace")

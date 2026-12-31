@@ -24,6 +24,23 @@ VENDOR = "Microsoft Corporation"
 ALLOWED_RULE_IDS = ["LOCAL_WORKSPACE_PATH"]
 ALLOWED_PREFIXES = ["D:/a/_work/1/s/src/runtime/"]
 
+# Signed win-x64 10.0.16 binaries from SDK 10.0.405 use a different build drive.
+# Bind it to the exact upstream files, never infer it from strings in the app.
+_WIN_X64_16 = {
+    "hostfxr.dll": "a9079f418d751ceb5242da26c18eebc902cf7d6a5f736cccaad0da050fd9ab12",
+    "clrgc.dll": "0bcfa6346379d470738bd8bbe84be02c65d39b2513238bf26cbf16b3f0fe6174",
+    "clrjit.dll": "6cf6baa059419173a82f5b22b683251779e4547ec27bc22f145373f3346255a4",
+    "coreclr.dll": "14e0754bf3a6ac6643d16b1813ac716eb20193ec741e2614c73f1b6e3b4495b2",
+    "hostpolicy.dll": "b73a6a481080d43c40aa2dcb23fa77af724c1061c8174fed8ab84f87519da703",
+    "mscorrc.dll": "f2a55cf25144049cdf78d55e02803ffc2d4fc6071b3cc316dabb27dcbd10422b",
+}
+
+
+def _build_prefixes(version: str, rel: str, digest: str) -> list[str]:
+    if version == "10.0.16" and _WIN_X64_16.get(PurePosixPath(rel).name) == digest:
+        return ["C:/a/_work/1/s/src/runtime/"]
+    return list(ALLOWED_PREFIXES)
+
 _VERSION_RE = re.compile(r"10\.0\.\d+")
 _HEX64_RE = re.compile(r"[0-9a-f]{64}")
 
@@ -160,7 +177,11 @@ def _check_authenticode_batch(paths: list[Path]) -> dict[Path, tuple[str, str]]:
         return {}
     script = (
         "$ErrorActionPreference = 'Stop'; "
-        "$paths = @($input); "
+        # A child of pwsh can inherit PowerShell 7's incompatible Security
+        # and Utility modules. Use the built-ins of this Windows PowerShell.
+        "$env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules'); "
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
+        "$paths = ConvertFrom-Json -InputObject ($input -join ''); "
         "$out = foreach ($p in $paths) { "
         "  $sig = Get-AuthenticodeSignature -LiteralPath $p; "
         "  [PSCustomObject]@{ "
@@ -173,7 +194,9 @@ def _check_authenticode_batch(paths: list[Path]) -> dict[Path, tuple[str, str]]:
     )
     proc = subprocess.run(
         ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
-        input=("\n".join(str(p) for p in paths) + "\n").encode("utf-8"),
+        # Windows PowerShell decodes $input with the console code page before
+        # the script runs. ASCII JSON escapes preserve every input path.
+        input=(json.dumps(list(map(str, paths)), ensure_ascii=True) + "\n").encode("ascii"),
         capture_output=True,
         check=False,
         timeout=60,
@@ -182,7 +205,7 @@ def _check_authenticode_batch(paths: list[Path]) -> dict[Path, tuple[str, str]]:
         proc.returncode == 0,
         f"Authenticode check failed (exit {proc.returncode}): {proc.stderr.decode('utf-8', errors='replace').strip()}",
     )
-    raw = proc.stdout.decode("utf-8-sig", errors="replace").strip()
+    raw = proc.stdout.decode("utf-8-sig").strip()
     try:
         rows = json.loads(raw)
     except json.JSONDecodeError as exc:
@@ -193,6 +216,7 @@ def _check_authenticode_batch(paths: list[Path]) -> dict[Path, tuple[str, str]]:
     results: dict[Path, tuple[str, str]] = {}
     for expected_path, row in zip(paths, rows, strict=True):
         _require(isinstance(row, dict), "malformed Authenticode row")
+        _require(row.get("path") == str(expected_path), "Authenticode response path mismatch")
         status = str(row.get("status", ""))
         subject = str(row.get("subject", ""))
         _require(
@@ -282,7 +306,7 @@ def generate(
         entry: dict[str, object] = {
             "sha256": digests[rel],
             "allowedRuleIds": list(ALLOWED_RULE_IDS),
-            "allowedPrefixes": list(ALLOWED_PREFIXES),
+            "allowedPrefixes": _build_prefixes(version, rel, digests[rel]),
         }
         if verify_authenticode:
             entry["authenticodeSubject"] = auth_subjects[rel]
@@ -393,9 +417,7 @@ def verify(
         )
         prefixes = entry.get("allowedPrefixes")
         _require(
-            isinstance(prefixes, list)
-            and bool(prefixes)
-            and all(isinstance(p, str) and p in ALLOWED_PREFIXES for p in prefixes),
+            prefixes == _build_prefixes(version, rel, expected_sha),
             f"invalid allowedPrefixes for {rel}: {prefixes!r}",
         )
 

@@ -15,6 +15,22 @@ python -B tests/library/platform/android/run_backend_contracts.py --json
 
 ## 交叉编译 Android arm64 SDK 与 APK
 
+### 仅有启动资源的工程
+
+用 [single_content_fixture.py](../single_content_fixture.py) 生成单纹理工程。下面的 `$seed` 和 `$nativeProject` 为两个不同的仓外新目录，`$kit` 为用同版构建器导出的 Android 套件。
+
+```powershell
+python -B tests/library/platform/single_content_fixture.py --target android --profile development --language "$kit/sdk/language/share/NovaLanguage" --out $seed
+New-Item -ItemType Directory $nativeProject
+Copy-Item "$seed/project/project.h","$seed/project/project.cpp","tests/library/platform/android/single/native.cpp" $nativeProject
+```
+
+两次运行 `$kit/nova_platform.py build` 都传 `--base "$seed/p"` 和 `--base-pin (Get-Content "$seed/argv.txt")[2]`，省略两个备用版本参数。托管使用 `--language managed --project "$seed/project"`，原生使用 `--language native --project $nativeProject`。分别指定独立输出目录、套件摘要、工具链、开发档和后端。原生入口与托管游戏都经同版绘制协议提交一张居中纹理。
+
+用下述验包命令核对 APK 中只有 `assets/p/` 的 `delivery.json`、`catalog.json` 与 `startup.pack` 三个游戏资源文件。常规工程可以为每个版本独立提供 `onDemand.pack`。打包时确定提取清单，缺失清单内的资源会使启动失败。双版本设备矩阵继续要求两套不同的资源，单包离线验证不覆盖换装与真机恢复。
+
+### 标准矩阵
+
 在独立仓外目录运行 [build_sdk.py](build_sdk.py) 安装 Android arm64 公开 SDK，随后使用 `tools/project_builder/nova_platform.py` 导出并构建目标 APK。每个应用单独保留回执、APK、部署归档和构建日志。
 
 从构建清单取得 `$package` 和独立的 `$receiptPin`。前者是包含 `receipt.json` 和 `app/NovaGame.apk` 的目录，后者为该回执首读 SHA-256 的小写十六进制值。`$sdk`、`$ndk`、`$jdk` 分别为 Android SDK、NDK 和 JDK 根目录。
@@ -25,7 +41,7 @@ python -B tests/library/platform/android/verify_apk.py `
   --ndk $ndk --android-sdk $sdk --java $jdk
 ```
 
-[验包工具](verify_apk.py)只有同时收到 `--ndk` 与 `--android-sdk` 才调用工具链核对签名、最低 API、自有宿主的动态依赖及导出符号。核对退出码 0、`toolchain.signatureVerified=true` 和对应后端依赖。仅传回执与应用目录时，`toolchain` 为空，不能据 `PASSED_OFFLINE_ONLY` 推定已验签。
+[验包工具](verify_apk.py)同时收到 `--ndk` 与 `--android-sdk` 时调用工具链核对签名、包名、启动 Activity、最低 API、自有宿主的动态依赖及导出符号。单传一项或仅传 `--java` 会失败。核对退出码 0、`toolchain.signatureVerified=true` 和对应后端依赖。仅传回执与应用目录时，`toolchain` 为空，不能据 `PASSED_OFFLINE_ONLY` 推定已验签。重复 APK 条目、应用标识与输入不符、P/Q 交付摘要错位均须拒绝。
 
 发行包另跑[原始隔离扫描](../../audit/check_shipping_isolation.py)。将 `$isolationOut` 指向包外新的输出文件。托管发行包还要运行下文的[程序集检查](#托管发行包的程序集检查)。
 
@@ -39,6 +55,8 @@ python -B tests/library/audit/check_shipping_isolation.py `
 > 离线构包与验包仅产出 `PASSED_OFFLINE_ONLY / deviceExecution=not_run`，不可代替物理 ARM64 真机实测与独立复核。
 
 ## ARM64 真机回归
+
+安装前分别查询 `ro.kernel.qemu` 与 `ro.boot.qemu`。两次查询均须成功，允许空串或 `0`。报告保留采集器原有的九项设备资料。双启动、连续恢复及补充成本复核都检查设备号、厂商、硬件、机型、系统版本、API 等级、架构、系统指纹与显示尺寸。额外或冲突字段、带空白的设备号、模拟器标记及缺失版本均拒绝。旧报告未记录这两次属性查询的原文，离线检查无法还原当时结果。合成样本仅验证检查器。
 
 本节沿用上面的安装目录、包目录和回执摘要。每个包单独运行并保留一份新的仓外输出目录 `$run`，不覆盖先前结果。只操作已获授权并独占预约的真机。确认目标应用未安装，屏幕已解锁。执行过程中保持设备连接，不在目标应用上进行其他操作。
 
@@ -96,11 +114,15 @@ foreach ($runItem in $sessions) {
     $cli += @('--run', $runItem.report, $runItem.reportPin,
               $runItem.log, $runItem.logPin)
 }
-$cli += @('--require-vulkan-caps', '--out', $matrixOut)
+$cli += @('--require-vulkan-caps', '--require-gles3-context', '--out', $matrixOut)
 python @cli
 ```
 
 退出码 0 表示十二项设备记录均通过，2 表示有效但缺测，1 表示输入或验证失败。保留 `notRunCells`、报告摘要与退出码，交给独立复核人。设备矩阵只验证设备证据。签名、部署内容及发行隔离仍须分别核对。
+
+GLES3 包每次成功打开 EGL 窗口时由 `NovaGraphics` 输出一条 `NOVA_GLES3`。保留 logcat 的 `threadtime` 格式。检查器将 GL_VENDOR、GL_RENDERER、GL_VERSION 的十六进制原文解码到 `gles3Context`，核对进程、线程、窗口尺寸和 `NOVA_ANDROID` 状态中的设备与显示目标代数。GL 驱动字符串与数值型厂商和设备 ID 分列，不把未知的 `0x0` 换成估算值。复核单次完整启动及恢复时使用 `python -B tests/library/platform/android/verify_gles3_log.py --log $firstLaunch --require-gles3-context`。
+
+旧包没有该记录，回放旧日志可省略 `--require-gles3-context`，矩阵相应标记 `contextVerified=false`。存在部分记录时仍核验所有打开和恢复，缺失、错代、软件渲染器或混入 Vulkan 均报错。设备采集仍须独立复核。
 
 成功的 `device_run.v1` 报告和采集记录须对应同版采集器的字段及类型。保留失败报告的原貌，不能将失败诊断混入成功样本。启用丢弃重试检查时，首轮和恢复后都须有独立的判定对象，即使当次未补发也要保留依据。未启用时两处均保留空对象。变更采集格式时同步更新核验器及反例。
 
@@ -121,3 +143,9 @@ python -B tests/library/platform/android/check_assembly_store.py --package $pack
 [成本记录复算](cost/README.md)按独立固定的包和实测记录核对冷启、恢复、内存、面板模式与目标图层呈现间隔。两个时间窗分开统计。不同尺寸或显示模式下的样本不可直接推算语言差异或 GPU 帧耗。
 
 [运行时来源核对](runtime_provenance/README.md)面向托管应用。保留工作负载、实际运行库及程序集变换前后各阶段的来源证据。来源一致不能免除签名、路径隔离、实测或对应的独立复核。
+
+## Windows 中文工具与构建路径
+
+传入原始 NDK r28c 根目录即可。Windows 上若目录含非 ASCII 字符，构建器在临时目录建立本轮专用入口，避免 CMake 解析 NDK 链接器路径时崩溃。禁止建立符号链接的主机将完整复制 NDK，须预留相应空间。配置、编译与安装共用该入口，结束或失败后回收临时树。原始 NDK、APK 和用户指定的输出目录保留。
+
+托管包在独立工作目录生成项目、编译和发布。归档保留实际交付文件和 R2R 证据供离线复核。静态验包需分别检查两种后端的签名、ELF、链接图和运行库来源，不能在 GLES3 与 Vulkan 之间互换托管来源清单。详见[发行包复核](../../audit/WEB_PACKAGE_REPLAY.md)。

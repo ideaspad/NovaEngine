@@ -34,7 +34,7 @@ SURFACE = ("width", "height", "device", "targetGeneration")
 CONTENT = ("r", "g", "b", "a", "revision", "build", "mount", "outfit", "desired")
 COUNTERS = ("frame", "submission", "present", "sdkCalls", "batched", "copiedBytes", "callbacks", "settled")
 HEADER = re.compile(r"^(\d\d-\d\d \d\d:\d\d:\d\d\.\d{3})\s+([1-9]\d*)\s+([1-9]\d*)\s+I\s+"
-                    r"(NovaAndroid|NovaGraphics)\s*:\s*(NOVA_ANDROID|NOVA_GLES_SURFACE|NOVA_VULKAN|NOVA_VK_CAPS) (.*)$")
+                    r"(NovaAndroid|NovaGraphics)\s*:\s*(NOVA_ANDROID|NOVA_GLES3|NOVA_GLES_SURFACE|NOVA_VULKAN|NOVA_VK_CAPS) (.*)$")
 GLES = re.compile(r"requested=(\d+)x(\d+) live=(\d+)x(\d+) chain=(\d+)x(\d+) rebound=(\d+)x(\d+) status=([01])")
 
 # Successful v1 captures never include the collector's failure evidence.
@@ -121,8 +121,10 @@ def prefix_table(raw: str, backend: str, events: list[dict]) -> tuple[int, Prefi
         else:
             require(tag == "NovaGraphics", f"line {n}: wrong graphics tag")
             if backend == "gles3":
-                require(name == "NOVA_GLES_SURFACE", f"line {n}: foreign graphics log")
-                check_surface(body, events, count, n)
+                # _strict_first_launch checks every EGL context against the original state timeline.
+                require(name in ("NOVA_GLES_SURFACE", "NOVA_GLES3"), f"line {n}: foreign graphics log")
+                if name == "NOVA_GLES_SURFACE":
+                    check_surface(body, events, count, n)
             else:
                 require(name in ("NOVA_VULKAN", "NOVA_VK_CAPS"), f"line {n}: foreign graphics log")
         prefixes.counts[digest.hexdigest()] = count
@@ -406,15 +408,7 @@ def audit_log(raw: str, pin: dict, tier: str) -> tuple[dict, list, list, Prefixe
 def check_installation(report: dict, pin: dict, pid: int) -> None:
     """Match the physical host, installation, cleanup, and the log process."""
     info, c = report["device"], report["capture"]
-    require(all(isinstance(info[k], str) and info[k].strip()
-                for k in ("serial", "manufacturer", "hardware", "model", "fingerprint", "osVersion"))
-            and not info["serial"].casefold().startswith("emulator-")
-            and info["hardware"].casefold() not in rd._EMULATOR_HARDWARE
-            and not any(t in info["model"].casefold() for t in rd._EMULATOR_MODEL_TOKENS)
-            and info["abi"] == "arm64-v8a" and info["osVersion"].startswith("Android ")
-            and type(info["sdkInt"]) is int and info["sdkInt"] >= 29
-            and len(info["displaySize"]) == 2 and all(type(v) is int and v > 0 for v in info["displaySize"]),
-            "invalid physical Android context")
+    rd.validate_physical_device(info)
     installed, settings = c["installed"], c["originalRotation"]
     require(installed["apkSha256"] == pin["apkSha256"] and installed["uid"].isdecimal()
             and installed["user"].isdecimal() and int(installed["uid"]) // 100000 == int(installed["user"])

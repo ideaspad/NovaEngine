@@ -518,11 +518,30 @@ def inspect_bundle(
         "files": dict(sorted(required_entries.items())),
         "optionalFiles": dict(sorted(optional_entries.items())),
         "macPreflightSteps": [
-            "1. Confirm Apple Silicon Mac (macOS 26.6+), Xcode 27.0+, iPhoneOS SDK >= 15.0, and .NET 10 ios-arm64 workload.",
-            "2. Run `python -B tests/library/platform/ios/check_mac_handoff_bundle.py verify --repo-root <repo> --manifest <manifest> --pin <sha256>`.",
-            "3. Run `python -B tests/library/platform/ios/build_sdk.py --out <out-of-repo-sdk>` to build & pin iOS arm64 Metal SDK.",
-            "4. Run `python -B tools/project_builder/nova_platform.py export --target ios ...` and build all 4 cells ({development,shipping} x {native,managed}).",
-            "5. Run `verify_ipa.py` and `check_ios_matrix.py`, then sign out-of-repo and execute LBPORT-03 & LBSHIP-02 on physical iOS 15.x/16.x + 17+ devices via `run_device.py`.",
+            "1. Verify this manifest against the complete checkout or independently verified source archive "
+            "using tests/library/platform/ios/check_mac_handoff_bundle.py verify with --repo-root, --manifest "
+            "and the independent manifest --pin. Follow ci/library/ios/README.md for the exact commands.",
+            "2. Confirm Apple Silicon Mac (macOS 26.6+), Xcode 27.0+, iPhoneOS SDK >= 15.0, Metal tools, "
+            "CMake 3.24+, Ninja, Python 3.11+ and the .NET 10 ios-arm64 workload.",
+            (
+                "3. For LBPORT-03, publish and sign probes/library_managed/ios/NovaIosProbe.csproj per its README.md. "
+                "Capture NOVA_LB03 on physical hardware. Use tests/library/managed/ios/check_probe.py with "
+                "--metadata, --device-log and --emit-receipt, then replay the v2 --receipt with its independent "
+                "--pin and the same --device-log."
+                if lbport03_present else
+                "3. LBPORT-03 inputs are incomplete. Obtain the full probe and complete independent device review."
+            ),
+            "4. For LBSHIP-02, prepare both P/Q pairs with tests/library/platform/ios/prepare_content.py. "
+            "Build and pin the iOS arm64 Metal SDK with tests/library/platform/ios/build_sdk.py. "
+            "Export via tools/project_builder/nova_platform.py and use the installed kit to build "
+            "all four development/shipping and native/managed combinations.",
+            "5. Build signed LBSHIP-02 variants for installation in fresh directories with authorized "
+            "external signing inputs. Verify the final packages and their own receipt pins with the kit, "
+            "tests/library/platform/ios/verify_ipa.py and tests/library/platform/ios/check_ios_matrix.py.",
+            "6. Use tests/library/platform/ios/run_device.py for direct LBSHIP-02 capture on iOS 17+ only. "
+            "For iOS 15.x/16.x use signed distribution, independent device capture and --logs replay. "
+            "Review the full matrix with tests/library/platform/ios/check_device_matrix.py and retain "
+            "missing measurements for independent review.",
         ],
     }
     _check_no_float_nan(manifest)

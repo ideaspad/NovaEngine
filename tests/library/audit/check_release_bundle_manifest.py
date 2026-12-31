@@ -23,8 +23,20 @@ Verifies five LBAUDIT-01 isolation dimensions per target:
      no cross-platform artifact SHA-256 replay, and anti-spoofing checks
      rejecting simulator/emulator/desktop-substituted device claims.
 
+Manifest v1 accepts a single report or {path, sha256} per target as before.
+For complete coverage, targets.<platform> = {"variants": [reportOrRef, ...]}.
+Each shipping backend needs independent native and managed reports (FR-010-13).
+An old language="both" summary can be inspected but does not identify either
+individual artifact. Web desktop/mobile share the same artifact per language.
+For Web, supply manifest.mobileWeb = {"matrix": ref, "inputs": ref}, each ref
+being {path, sha256} relative to the manifest. Supply the frozen LBSHIP-03
+matrix and LBSHIP-05 matrix_inputs.v1 with sessions and screenshots for all
+eight cells. The verifier reads the original inputs, not a verdict summary.
+For launcher-only Web reports, sourceEvidence.matrixSha256 must pin the
+same matrix. An index.html digest alone cannot identify the deployed Wasm.
+
 Honesty gate:
-  - verdict == "PASSED"  ONLY when all 4 platforms pass all 5 isolation checks
+  - verdict == "PASSED"  ONLY when all variants pass all 5 isolation checks
                          AND have verified signing + physical device execution
                          + independent reviewer sign-off.
   - verdict == "BLOCKED" when zero isolation violations exist, but one or more
@@ -38,8 +50,8 @@ Supports two CLI modes:
                    (exit 0=PASSED, 1=FAILED/invalid, 2=BLOCKED)
   - Live repo mode: --repo-root <path> [--strict-release-gate]
                    (reads specs/010-library/{tasks.md,work.md} and verifies
-                   pre-audit tooling presence; honestly emits verdict="BLOCKED"
-                   while physical device / TASK-010-14 gates remain open;
+                   pre-audit tooling presence; remains BLOCKED even with
+                   completed ledgers because this mode reads no artifacts;
                    exit 0 unless --strict-release-gate -> exit 2 on BLOCKED,
                    or exit 1 on integrity/error).
 
@@ -56,6 +68,7 @@ import re
 import stat
 import sys
 from typing import Any
+import zipfile
 
 SCHEMA_MANIFEST = "nova.library.audit.release_bundle_manifest.v1"
 SCHEMA_TARGET_REPORT = "nova.library.audit.target_release_report.v1"
@@ -64,6 +77,7 @@ SCHEMA_SHIPPING_ISOLATION = "nova.library.shipping_isolation.v1"
 SCHEMA_RUNTIME_PROVENANCE = "nova.library.runtime_provenance.v1"
 
 REQUIRED_PLATFORMS: tuple[str, ...] = ("windows", "web", "android", "ios")
+REQUIRED_LANGUAGES = ("native", "managed")
 
 PLATFORM_SPEC: dict[str, dict[str, Any]] = {
     "windows": {
@@ -243,6 +257,21 @@ def _is_bool(value: object) -> bool:
 
 def _is_str(value: object) -> bool:
     return type(value) is str
+
+
+def _has_review_identity(value: object) -> bool:
+    # Match scripts/library/check_lib_evidence.py even in the standalone auditor.
+    return _is_str(value) and value.strip().casefold() not in {
+        "", "-", "--", "—", "–", "待补", "未测", "待复核", "待实机",
+        "tbd", "n/a", "na", "none", "null",
+    }
+
+
+def _includes_author(author: str, reviewer: str) -> bool:
+    key = author.strip().casefold()
+    return key == reviewer.strip().casefold() or any(
+        key == token.strip().casefold() for token in re.split(r"[,/;、+]+", reviewer)
+    )
 
 
 def _is_digest(value: object) -> bool:
@@ -886,11 +915,99 @@ def _validate_delivery_slot(
     )
 
 
+def _load_mobile_web(refs: object, base_dir: Path | None) -> dict[str, Any]:
+    """Replay the two browsers' sessions and screenshots against one pinned desktop matrix."""
+    if not isinstance(refs, dict) or set(refs) != {"matrix", "inputs"} or base_dir is None:
+        raise ReleaseBundleError("mobileWeb requires matrix and inputs references under the bundle directory")
+
+    def resolve(key: str) -> tuple[Path, str]:
+        ref = refs[key]
+        if not isinstance(ref, dict) or set(ref) != {"path", "sha256"} or not _is_digest(ref["sha256"]):
+            raise ReleaseBundleError(f"mobileWeb.{key} requires a path and 64-hex sha256 pin")
+        return _resolve_child_path(base_dir, ref["path"], f"mobileWeb.{key}"), ref["sha256"]
+
+    matrix, matrix_pin = resolve("matrix")
+    inputs, inputs_pin = resolve("inputs")
+    mobile_dir = str(Path(__file__).resolve().parents[1] / "platform" / "mobile_web")
+    if mobile_dir not in sys.path:
+        sys.path.insert(0, mobile_dir)
+    try:
+        import check_mobile_matrix as mobile
+
+        sessions, screenshots = mobile.load_pinned_matrix_inputs(inputs, inputs_pin, expected_matrix_pin=matrix_pin)
+        verified = mobile.evaluate_mobile_matrix(matrix, matrix_pin, sessions, screenshots)
+        frozen, _ = _load_json_file(matrix, "mobileWeb.matrix", pin=matrix_pin)
+    except (OSError, ImportError, ValueError, TypeError, KeyError, IndexError, AttributeError,
+            OverflowError, RecursionError, zipfile.BadZipFile) as exc:
+        raise ReleaseBundleError(f"mobileWeb verification failed: {exc}") from exc
+    return {
+        "builds": frozen["builds"],
+        "summary": {
+            "inputsSha256": inputs_pin,
+            **{key: verified[key] for key in (
+                "matrixPin", "verdict", "physicalExecution", "requiredTargets", "passedCells", "totalCells", "missing",
+            )},
+        },
+    }
+
+
+def _check_mobile_web(report: dict[str, Any], mobile: dict[str, Any] | None,
+                      findings: list[Finding], blockers: list[Blocker]) -> None:
+    if mobile is None:
+        blockers.append(Blocker("MISSING_MOBILE_WEB_MATRIX", "web",
+                                "require pinned Android Chrome and iOS Safari sessions and screenshots"))
+        return
+    summary = mobile["summary"]
+    if summary["verdict"] != "PASSED" or summary["physicalExecution"] != "complete":
+        blockers.append(Blocker("INCOMPLETE_MOBILE_WEB_MATRIX", "web",
+                                f"verified {summary['passedCells']}/{summary['totalCells']} mobile browser cells"))
+    # Compare only well-formed shipping reports. Earlier checks diagnose
+    # malformed reports, and language=both never satisfies either variant.
+    if findings or report.get("language") not in REQUIRED_LANGUAGES:
+        return
+    key = "web/shipping/" + report["language"]
+    build = mobile["builds"][key]
+    files = build["files"]
+    source = report.get("sourceEvidence", {})
+    # check_shipping_isolation hashes all app files for a directory scan.
+    # A launcher-only report needs a separate pin for all the deployed files.
+    directory_sha = _sha256_bytes("".join(f"{name}:{files[name]}\n" for name in sorted(files)).encode())
+    artifact = report["entrypoints"]["artifactSha256"]
+    if artifact != directory_sha and isinstance(source, dict) and "matrixSha256" not in source:
+        blockers.append(Blocker("MISSING_WEB_MATRIX_PIN", "web",
+                                f"{key} launcher-only report requires sourceEvidence.matrixSha256"))
+    mismatch = (
+        not isinstance(source, dict)
+        or source.get("matrixSha256", summary["matrixPin"]) != summary["matrixPin"]
+        or source.get("matrixKey", key) != key
+        or source.get("kitSha256", build["kit"]) != build["kit"]
+        or report["buildId"] != build["buildId"]
+        or artifact not in (directory_sha, files["index.html"])
+        or (source.get("artifactScope") == "app-directory" and artifact != directory_sha)
+    )
+    ev = report.get("evidence")
+    if isinstance(ev, dict) and _is_digest(ev.get("receiptSha256")):
+        mismatch |= ev["receiptSha256"] != build["receipt"]
+    slots = report["assetDelivery"]["slots"]
+    mismatch |= set(slots) != {"p", "q"}
+    for name in ("p", "q"):
+        slot = slots[name]
+        content = build["content"][name]
+        mismatch |= any(slot[field] != content[field] for field in ("buildId", "compatibility", "contentRevision"))
+        mismatch |= slot["deliverySha256"] != content["delivery"]
+        mismatch |= any(pack["sha256"] != files[f"{name}/{kind}.pack"] for kind, pack in slot["packs"].items())
+    if mismatch:
+        findings.append(Finding("MOBILE_WEB_BUILD_MISMATCH", "evidence", "web",
+                                f"{key} does not match the mobile matrix package, receipt or content"))
+
+
 def validate_target_report(
     platform: str,
     report: dict[str, Any],
     *,
     base_dir: Path | None = None,
+    _web_replay=None,
+    _mobile_web=None,
 ) -> dict[str, Any]:
     """Validate one platform's release isolation report across all 5 dimensions + evidence."""
     if platform not in PLATFORM_SPEC:
@@ -935,7 +1052,7 @@ def validate_target_report(
                 f"shipping ABI must be integer 3, got {report.get('abi')!r}",
             )
         )
-    if report.get("language") not in ("native", "managed", "both"):
+    if report.get("language") not in (*REQUIRED_LANGUAGES, "both"):
         findings.append(
             Finding(
                 "INVALID_LANGUAGE",
@@ -976,6 +1093,13 @@ def validate_target_report(
                     findings.append(Finding("INVALID_ARCHIVE_ENTRY", "link_isolation", platform, "non-string archive entry"))
                     continue
                 norm = _normalize_slashes(item)
+                if platform == "android":
+                    named = re.search(r"(?:^|/)graphics/(gles3|vulkan)/", norm, re.IGNORECASE)
+                    if named and named.group(1).lower() != backend:
+                        findings.append(Finding(
+                            "ANDROID_BACKEND_CONTAMINATION", "link_isolation", platform,
+                            f"archive {item!r} contradicts declared backend {backend!r}", item,
+                        ))
                 if _FORBIDDEN_LINK_RE.search(norm):
                     findings.append(
                         Finding(
@@ -1081,6 +1205,13 @@ def validate_target_report(
             _scan_strings_for_leaks(strings, platform=platform, dimension="symbol_isolation", context="embeddedStrings", findings=findings)
 
             all_syms = {s.lstrip("_") for s in (*exported, *imported) if _is_str(s)}
+            if platform == "web" and _web_replay is not None:
+                # The standard Web build binds some symbols internally. Do
+                # not count a manifest's own map, or report them as exports.
+                try:
+                    all_syms.update(_web_replay(report))
+                except ValueError as exc:
+                    findings.append(Finding("WEB_REPLAY_MISMATCH", "symbol_isolation", platform, str(exc)))
             req_syms = spec["requiredSymbols"]
             alt_syms = spec["allowedAltSymbols"]
             missing_req = [s for s in req_syms if s not in all_syms]
@@ -1110,7 +1241,11 @@ def validate_target_report(
                 slot_identities[slot_name] = _validate_delivery_slot(
                     slot_name, slots[slot_name], platform, findings
                 )
-            if "p" in slot_identities and "q" in slot_identities:
+            if not {"p", "q"}.issubset(slot_identities):
+                findings.append(Finding(
+                    "MISSING_DELIVERY_PAIR", "asset_delivery", platform, "shipping evidence requires both p and q"
+                ))
+            else:
                 pb, pc, pr = slot_identities["p"]
                 qb, qc, qr = slot_identities["q"]
                 if pb and qb and pb != qb:
@@ -1165,6 +1300,11 @@ def validate_target_report(
                     )
                 )
 
+        for flag in ("getTaskAllow", "androidDebuggable"):
+            if flag in entry and not _is_bool(entry[flag]):
+                findings.append(Finding(
+                    "INVALID_DEBUG_FLAG", "entrypoints", platform, f"entrypoints.{flag} must be boolean"
+                ))
         if entry.get("getTaskAllow") is True:
             findings.append(
                 Finding("IOS_GET_TASK_ALLOW_ENABLED", "entrypoints", platform, "shipping bundle enables get-task-allow")
@@ -1208,7 +1348,8 @@ def validate_target_report(
             iso_doc: dict[str, Any] | None = None
             if isinstance(iso_ref, dict) and iso_ref.get("schema") == SCHEMA_SHIPPING_ISOLATION:
                 iso_doc = iso_ref
-            elif isinstance(iso_ref, dict) and "path" in iso_ref and "sha256" in iso_ref and base_dir is not None:
+            elif (isinstance(iso_ref, dict) and "path" in iso_ref and _is_digest(iso_ref.get("sha256"))
+                  and base_dir is not None):
                 iso_path = _resolve_child_path(base_dir, iso_ref["path"], f"{platform}.{ref_name}")
                 iso_doc, _ = _load_json_file(iso_path, f"{platform}.{ref_name}", pin=iso_ref["sha256"])
             else:
@@ -1282,6 +1423,10 @@ def validate_target_report(
             findings.append(
                 Finding("INVALID_SIMULATOR_FLAGS", "evidence", platform, "isSimulator and isEmulated must be booleans")
             )
+        if dev_exec == "passed" and "isPhysicalDevice" in ev and not _is_bool(is_physical):
+            findings.append(Finding(
+                "INVALID_PHYSICAL_DEVICE_FLAG", "evidence", platform, "isPhysicalDevice must be boolean"
+            ))
 
         # Anti-spoofing: claiming passed on simulator/emulator/non-physical hardware is a hard failure
         if dev_exec == "passed" and (is_sim is True or is_emu is True or is_physical is False):
@@ -1321,11 +1466,19 @@ def validate_target_report(
             )
 
         if dev_exec == "passed":
-            if not _is_str(reviewer) or not reviewer.strip():
+            if "isPhysicalDevice" not in ev:
+                blockers.append(Blocker(
+                    "MISSING_PHYSICAL_DEVICE", platform, "passed execution requires isPhysicalDevice=true"
+                ))
+            if not _has_review_identity(author):
+                blockers.append(Blocker(
+                    "MISSING_AUTHOR", platform, "cannot establish independent review without an author"
+                ))
+            if not _has_review_identity(reviewer):
                 blockers.append(
                     Blocker("MISSING_INDEPENDENT_REVIEW", platform, "missing independentReviewer sign-off")
                 )
-            elif _is_str(author) and author.strip() and reviewer.strip() == author.strip():
+            elif _has_review_identity(author) and _includes_author(author, reviewer):
                 findings.append(
                     Finding(
                         "SELF_REVIEW_REJECTED",
@@ -1339,6 +1492,8 @@ def validate_target_report(
                     Blocker("MISSING_RECEIPT_PIN", platform, "missing valid 64-hex evidence.receiptSha256")
                 )
 
+    if platform == "web":
+        _check_mobile_web(report, _mobile_web, findings, blockers)
     if findings:
         plat_status = "FAILED"
     elif blockers:
@@ -1362,11 +1517,128 @@ def validate_target_report(
 # ---------------------------------------------------------------------------
 
 
+def _read_report(
+    entry: object, base_dir: Path | None, label: str
+) -> dict[str, Any]:
+    if not isinstance(entry, dict) or "variants" in entry:
+        raise ReleaseBundleError(f"{label} must be a target report or a pinned reference")
+    if "path" not in entry:
+        return entry
+    if base_dir is None:
+        raise ReleaseBundleError(f"{label} uses file path reference without a base_dir")
+    pin = entry.get("sha256")
+    if not _is_digest(pin):
+        raise ReleaseBundleError(f"{label} file reference requires 64-hex sha256 pin")
+    path = _resolve_child_path(base_dir, entry["path"], f"{label}.path")
+    report, _ = _load_json_file(path, label, pin=pin)
+    return report
+
+
+def _aggregate_platform(
+    platform: str,
+    entry: object,
+    base_dir: Path | None,
+    identities: dict[tuple[str, str], tuple[str, str]],
+    web_replay=None,
+    mobile_web=None,
+) -> dict[str, Any]:
+    """Inspect every report, including incomplete historical platform summaries."""
+    label = f"targets.{platform}"
+    required = [f"{platform}/{backend}/{language}"
+                for backend in PLATFORM_SPEC[platform]["backends"] for language in REQUIRED_LANGUAGES]
+    if isinstance(entry, dict) and "variants" in entry:
+        if set(entry) != {"variants"} or not isinstance(entry["variants"], list):
+            raise ReleaseBundleError(f"{label} must contain only the variants array")
+        entries = entry["variants"]
+    else:
+        entries = [] if entry is None else [entry]
+
+    findings = []
+    blockers = []
+    variants = []
+    reported = set()
+    content = None
+    for i, item in enumerate(entries):
+        report = _read_report(item, base_dir, f"{label}[{i}]")
+        result = validate_target_report(platform, report, base_dir=base_dir, _web_replay=web_replay,
+                                        _mobile_web=mobile_web)
+        link = report.get("linkIsolation")
+        backend = link.get("backend") if isinstance(link, dict) else None
+        language = report.get("language")
+        key = f"{platform}/{backend}/{language}"
+        ev = report.get("evidence")
+        pins = {
+            "artifactSha256": result["artifactSha256"],
+            "buildId": report.get("buildId"),
+            "receiptSha256": ev.get("receiptSha256") if isinstance(ev, dict) else None,
+        }
+        if key in reported:
+            result["findings"].append(Finding(
+                "DUPLICATE_VARIANT", "evidence", platform, f"duplicate shipping report for {key}"
+            ).to_dict())
+        reported.add(key)
+
+        # check_matrix.group, check_android_matrix.group and check_ios_matrix.group
+        # freeze a single content pair for each target/profile across variants.
+        if key in required and not result["findings"]:
+            slots = report["assetDelivery"]["slots"]
+            pair = tuple(slots[slot][field] for slot in ("p", "q")
+                         for field in ("buildId", "compatibility", "contentRevision", "deliverySha256"))
+            if content is None:
+                content = pair
+            elif pair != content:
+                result["findings"].append(Finding(
+                    "VARIANT_CONTENT_MISMATCH", "asset_delivery", platform,
+                    f"{key} does not use the same shipping p/q content as the other variants"
+                ).to_dict())
+
+        # A platform summary has no per-language identity. Still check it for
+        # leakage and cross-platform replay, but never count it as two builds.
+        for field, digest in pins.items():
+            if not _is_digest(digest):
+                continue
+            prev_platform, prev_key = identities.setdefault((field, digest), (platform, key))
+            if prev_platform != platform and field == "artifactSha256":
+                rule = "CROSS_PLATFORM_ARTIFACT_REPLAY"
+            elif platform == "web" and field == "artifactSha256":
+                # Both Web builds may ship the same index.html launcher.
+                continue
+            elif prev_key != key:
+                rule = "VARIANT_IDENTITY_REPLAY"
+            else:
+                continue
+            result["findings"].append(Finding(
+                rule, "leakage_check", platform, f"{key} reuses {field} from {prev_key}"
+            ).to_dict())
+
+        findings.extend(dict(f, variant=key) for f in result["findings"])
+        blockers.extend(dict(b, variant=key) for b in result["blockers"])
+        variants.append({"variant": key, **pins, "status": "FAILED" if result["findings"] else result["status"]})
+
+    missing = [key for key in required if key not in reported]
+    if missing:
+        code = "MISSING_PLATFORM_REPORT" if not entries else "MISSING_SHIPPING_VARIANTS"
+        blockers.append(Blocker(code, platform, f"missing shipping reports: {', '.join(missing)}").to_dict())
+    return {
+        "platform": platform,
+        "status": "FAILED" if findings else "BLOCKED" if blockers else "PASSED",
+        "artifactSha256": variants[0]["artifactSha256"] if len(variants) == 1 else None,
+        "variants": variants,
+        "requiredVariants": required,
+        "missingVariants": missing,
+        "findingCount": len(findings),
+        "blockerCount": len(blockers),
+        "findings": findings,
+        "blockers": blockers,
+    }
+
+
 def aggregate_release_bundle(
     manifest: dict[str, Any],
     *,
     base_dir: Path | None = None,
     manifest_sha256: str | None = None,
+    web_packages: tuple[Path, Path, str, Path, str] | None = None,
 ) -> dict[str, Any]:
     """Aggregate and validate a multi-platform LBAUDIT-01 release bundle manifest."""
     if not isinstance(manifest, dict):
@@ -1387,62 +1659,36 @@ def aggregate_release_bundle(
     per_platform: dict[str, dict[str, Any]] = {}
     all_findings: list[dict[str, Any]] = []
     all_blockers: list[dict[str, Any]] = []
-    seen_artifact_shas: dict[str, str] = {}
+    identities: dict[tuple[str, str], tuple[str, str]] = {}
 
+    web_replay = None
+    if web_packages is not None:
+        if not _is_digest(manifest_sha256):
+            raise ReleaseBundleError("Web package replay requires a pinned release manifest")
+        # Keep the original standalone validator usable without a checkout.
+        if str(Path(__file__).resolve().parent) not in sys.path:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import replay_web_symbols
+        try:
+            verified = replay_web_symbols.capture(*web_packages)
+        except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, StopIteration,
+                zipfile.BadZipFile, RuntimeError) as exc:
+            raise ReleaseBundleError(f"Web package replay failed: {exc}") from exc
+
+        def web_replay(report):
+            return replay_web_symbols.match(report, verified)
+
+    mobile_web = _load_mobile_web(manifest["mobileWeb"], base_dir) if "mobileWeb" in manifest else None
+    if web_packages is not None and mobile_web and web_packages[2] != mobile_web["summary"]["matrixPin"]:
+        raise ReleaseBundleError("mobileWeb.matrix must match the replayed Web packages matrix")
     for platform in REQUIRED_PLATFORMS:
-        entry = targets_obj.get(platform)
-        if entry is None:
-            blk = Blocker(
-                "MISSING_PLATFORM_REPORT",
-                platform,
-                f"no signed shipping release isolation report provided for {platform}",
-            ).to_dict()
-            per_platform[platform] = {
-                "platform": platform,
-                "status": "BLOCKED",
-                "artifactSha256": None,
-                "findingCount": 0,
-                "blockerCount": 1,
-                "findings": [],
-                "blockers": [blk],
-            }
-            all_blockers.append(blk)
-            continue
-
-        if not isinstance(entry, dict):
-            raise ReleaseBundleError(f"manifest.targets.{platform} must be an object or null")
-
-        if "path" in entry:
-            if base_dir is None:
-                raise ReleaseBundleError(
-                    f"manifest.targets.{platform} uses file path reference without a base_dir"
-                )
-            pin = entry.get("sha256")
-            if not _is_digest(pin):
-                raise ReleaseBundleError(f"manifest.targets.{platform} file reference requires 64-hex sha256 pin")
-            report_path = _resolve_child_path(base_dir, entry["path"], f"targets.{platform}.path")
-            target_report, _ = _load_json_file(report_path, f"targets.{platform}", pin=pin)
-        else:
-            target_report = entry
-
-        res = validate_target_report(platform, target_report, base_dir=base_dir)
-
-        # Reject cross-platform artifact SHA-256 replay
-        art_sha = res["artifactSha256"]
-        if art_sha is not None:
-            prev_plat = seen_artifact_shas.get(art_sha)
-            if prev_plat is not None and prev_plat != platform:
-                replay = Finding(
-                    "CROSS_PLATFORM_ARTIFACT_REPLAY",
-                    "leakage_check",
-                    platform,
-                    f"artifactSha256 {art_sha[:16]}... duplicates platform {prev_plat!r}",
-                ).to_dict()
-                res["findings"].append(replay)
-                res["findingCount"] += 1
-                res["status"] = "FAILED"
-            else:
-                seen_artifact_shas[art_sha] = platform
+        res = _aggregate_platform(platform, targets_obj.get(platform), base_dir, identities, web_replay, mobile_web)
+        if platform == "web" and mobile_web:
+            res["mobileWeb"] = mobile_web["summary"]
+        if platform == "web" and web_packages is not None:
+            res["webLinkReplay"] = {"sha256": web_packages[4], "matrixSha256": web_packages[2],
+                                    "symbolSource": "lld-code",
+                                    "moduleTables": "deployed-wasm", "execution": "not_run"}
 
         per_platform[platform] = res
         all_findings.extend(res["findings"])
@@ -1463,6 +1709,8 @@ def aggregate_release_bundle(
         "schema": SCHEMA_REPORT,
         "mode": "bundle",
         "manifestSha256": manifest_sha256,
+        "requiredVariants": [v for p in per_platform.values() for v in p["requiredVariants"]],
+        "missingVariants": [v for p in per_platform.values() for v in p["missingVariants"]],
         "verdict": verdict,
         "lbaudit01Ready": verdict == "PASSED",
         "requiredPlatforms": list(REQUIRED_PLATFORMS),
@@ -1477,10 +1725,13 @@ def aggregate_release_bundle(
     }
 
 
-def load_and_aggregate_manifest(manifest_path: Path, *, pin: str | None = None) -> dict[str, Any]:
+def load_and_aggregate_manifest(manifest_path: Path, *, pin: str | None = None,
+                                web_packages: tuple[Path, Path, str, Path, str] | None = None) -> dict[str, Any]:
+    if web_packages is not None and pin is None:
+        raise ReleaseBundleError("--web-packages requires --manifest-pin")
     path = Path(manifest_path)
     doc, digest = _load_json_file(path, "release_bundle_manifest", pin=pin)
-    return aggregate_release_bundle(doc, base_dir=path.parent, manifest_sha256=digest)
+    return aggregate_release_bundle(doc, base_dir=path.parent, manifest_sha256=digest, web_packages=web_packages)
 
 
 # ---------------------------------------------------------------------------
@@ -1555,17 +1806,13 @@ def audit_repo_release_readiness(repo_root: Path) -> dict[str, Any]:
                         f"{item} status is {state!r} (signed physical-device evidence required)",
                     ).to_dict()
                 )
-        if lbaudit01_status != "Done" or task14_status != "Done":
-            plat_blockers.append(
-                Blocker(
-                    "RELEASE_BUNDLE_NOT_PINNED",
-                    platform,
-                    f"LBAUDIT-01 ({lbaudit01_status}) / TASK-010-14 ({task14_status}) awaiting 4-platform signed bundle",
-                ).to_dict()
-            )
+        plat_blockers.append(Blocker(
+            "RELEASE_BUNDLE_NOT_PINNED", platform,
+            "repo_readiness reads no artifacts; verify the signed bundle with --manifest and --manifest-pin",
+        ).to_dict())
         per_platform[platform] = {
             "platform": platform,
-            "status": "BLOCKED" if plat_blockers else "PASSED",
+            "status": "BLOCKED",
             "workItems": item_states,
             "findingCount": 0,
             "blockerCount": len(plat_blockers),
@@ -1574,31 +1821,20 @@ def audit_repo_release_readiness(repo_root: Path) -> dict[str, Any]:
         }
         all_blockers.extend(plat_blockers)
 
-    passed_platforms = [p for p in REQUIRED_PLATFORMS if per_platform[p]["status"] == "PASSED"]
-    blocked_platforms = [p for p in REQUIRED_PLATFORMS if per_platform[p]["status"] == "BLOCKED"]
-    failed_platforms = [p for p in REQUIRED_PLATFORMS if per_platform[p]["status"] == "FAILED"]
-
-    if findings or failed_platforms:
-        verdict = "FAILED"
-    elif blocked_platforms:
-        verdict = "BLOCKED"
-    else:
-        verdict = "PASSED"
-
     return {
         "schema": SCHEMA_REPORT,
         "mode": "repo_readiness",
         "repoRoot": str(root),
-        "verdict": verdict,
-        "lbaudit01Ready": verdict == "PASSED",
+        "verdict": "FAILED" if findings else "BLOCKED",
+        "lbaudit01Ready": False,
         "task01014Status": task14_status,
         "lbaudit01Status": lbaudit01_status,
         "preAuditScriptsPresent": len(REQUIRED_PREAUDIT_SCRIPTS) - len(findings),
         "preAuditScriptsTotal": len(REQUIRED_PREAUDIT_SCRIPTS),
         "requiredPlatforms": list(REQUIRED_PLATFORMS),
-        "passedPlatforms": passed_platforms,
-        "blockedPlatforms": blocked_platforms,
-        "failedPlatforms": failed_platforms,
+        "passedPlatforms": [],
+        "blockedPlatforms": list(REQUIRED_PLATFORMS),
+        "failedPlatforms": [],
         "findingCount": len(findings),
         "blockerCount": len(all_blockers),
         "platforms": per_platform,
@@ -1657,14 +1893,23 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="in --repo-root mode, exit 2 when verdict is BLOCKED (always true in --manifest mode)",
     )
+    parser.add_argument("--web-packages", nargs=5,
+                        metavar=("ROOT", "MATRIX", "MATRIX_SHA256", "LINK_JSON", "LINK_SHA256"),
+                        help="with a pinned manifest, recheck both Web packages, LLD maps and deployed Wasm tables")
     parser.add_argument("--json", action="store_true", help="emit canonical JSON report to stdout")
     parser.add_argument("--out", type=Path, help="optional path to write JSON report")
     parser.add_argument("--quiet", action="store_true", help="suppress stdout output")
     args = parser.parse_args(argv)
 
     try:
+        web = None
+        if args.web_packages:
+            if args.manifest is None:
+                raise ReleaseBundleError("--web-packages requires --manifest and --manifest-pin")
+            root, matrix, matrix_pin, link, digest = args.web_packages
+            web = (Path(root), Path(matrix), matrix_pin, Path(link), digest)
         if args.manifest is not None:
-            report = load_and_aggregate_manifest(args.manifest, pin=args.manifest_pin)
+            report = load_and_aggregate_manifest(args.manifest, pin=args.manifest_pin, web_packages=web)
         else:
             report = audit_repo_release_readiness(args.repo_root)
     except ReleaseBundleError as exc:
@@ -1673,8 +1918,13 @@ def main(argv: list[str] | None = None) -> int:
 
     rendered_json = json.dumps(report, indent=2, sort_keys=True) + "\n"
     if args.out is not None:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(rendered_json, encoding="utf-8")
+        try:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            with args.out.open("x", encoding="utf-8", newline="\n") as stream:
+                stream.write(rendered_json)
+        except OSError as exc:
+            print(f"cannot create release audit report: {exc}", file=sys.stderr)
+            return 1
 
     if not args.quiet:
         sys.stdout.write(rendered_json if args.json else _format_text(report))

@@ -1,7 +1,9 @@
 """Offline mock-devicectl unit, negative, and restore tests for LBSHIP-02 iOS run_device.py."""
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -10,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 _HERE = Path(__file__).resolve().parent
@@ -105,6 +108,8 @@ def _build_valid_launch_logs(
     include_rotate: bool = True,
     include_interruption: bool = True,
     include_pause_resume: bool = True,
+    include_resume_touch: bool = True,
+    hold_resume_touch: bool = False,
     include_surface_recovery: bool = True,
     include_release: bool = True,
     release_source_refs: int = 0,
@@ -138,7 +143,7 @@ def _build_valid_launch_logs(
             "deviceName": device_name,
             "nvshVersion": nvsh_version,
             "simulator": metal_simulator,
-            "readbackSupported": False,
+            "readbackSupported": True,
         },
     )
 
@@ -158,6 +163,7 @@ def _build_valid_launch_logs(
     )
 
     frame = 0
+    generation = 1
     dev_id = 1
     tgen = 1
     w, h = 1179, 2556
@@ -174,6 +180,8 @@ def _build_valid_launch_logs(
         pressed: int = 0,
         gen: int = 1,
     ) -> None:
+        nonlocal generation
+        generation = gen
         emit(
             "NOVA_IOS",
             {
@@ -199,7 +207,7 @@ def _build_valid_launch_logs(
             },
         )
 
-    def present(*, outfit: int, desired: int) -> None:
+    def present(*, outfit: int, desired: int, captured: int = 0) -> None:
         nonlocal frame
         frame += 1
         rev = p_rev if outfit == 0 else q_rev
@@ -239,9 +247,9 @@ def _build_valid_launch_logs(
                 "gc2": 0,
                 "callbacks": frame,
                 "settled": frame,
-                "generation": 1,
+                "generation": generation,
                 "pressed": 0,
-                "captured": 0,
+                "captured": captured,
             },
         )
 
@@ -280,16 +288,43 @@ def _build_valid_launch_logs(
 
         # 4. System/audio interruption -> recovery -> present
         if include_interruption:
-            state(rd.FLAG_VISIBLE | rd.FLAG_SIZED | rd.FLAG_CANCEL | rd.FLAG_INTERRUPTED,
+            state(rd.FLAG_VISIBLE | rd.FLAG_CANCEL | rd.FLAG_INTERRUPTED,
                   active=False, suspended=True, focused=False, interrupted=True, gen=4)
             state(rd.FLAG_ACTIVE, active=True, suspended=False, focused=True, interrupted=False, gen=5)
             present(outfit=1 if include_touch_switch else 0, desired=1 if include_touch_switch else 0)
 
-        # 5. Background / pause -> resume -> present
+        # 5. Background -> foreground -> first tap (quick tap or held across ticks).
+        current = int(include_touch_switch)
         if include_pause_resume:
-            state(rd.FLAG_SIZED | rd.FLAG_CANCEL, active=False, suspended=True, focused=False, gen=6)
-            state(rd.FLAG_ACTIVE, active=True, suspended=False, focused=True, gen=7)
-            present(outfit=1 if include_touch_switch else 0, desired=1 if include_touch_switch else 0)
+            state(rd.FLAG_CANCEL, active=False, suspended=True, focused=False, gen=6)
+            state(rd.FLAG_VISIBLE | rd.FLAG_CANCEL, active=False, suspended=True, focused=False, gen=6)
+            if include_surface_recovery:
+                state(rd.FLAG_VISIBLE | rd.FLAG_SIZED | rd.FLAG_LOST | rd.FLAG_CANCEL,
+                      active=False, suspended=True, focused=False, lost=True, gen=6)
+                dev_id += 1
+                tgen += 1
+            state(rd.FLAG_ACTIVE, active=True, suspended=False, focused=True, gen=6)
+            present(outfit=current, desired=current)
+            if include_resume_touch and include_touch_switch:
+                def input_edge(serial: int, kind: int) -> None:
+                    emit("NOVA_IOS", {"event": "input", "frame": frame, "serial": serial, "kind": kind,
+                                      "code": 1, "x": 500, "y": 900, "generation": generation})
+
+                def game_receipt(serial: int) -> None:
+                    emit("NOVA_IOS", {"event": "receipt", "frame": frame + 1, "serial": serial,
+                                      "result": rd.INPUT_RESULT_GAME, "deliveredFrame": frame + 1})
+
+                input_edge(4, rd.KIND_CAPTURE)
+                if hold_resume_touch:
+                    game_receipt(4)
+                    present(outfit=current, desired=1 - current, captured=2)
+                    present(outfit=1 - current, desired=1 - current, captured=2)
+                input_edge(5, rd.KIND_UNCAPTURE)
+                if not hold_resume_touch:
+                    game_receipt(4)
+                game_receipt(5)
+                current = 1 - current
+                present(outfit=current, desired=current)
 
         # 6. Metal surface/device loss -> recovery (new device & targetGeneration) -> present
         if include_surface_recovery:
@@ -299,7 +334,7 @@ def _build_valid_launch_logs(
             dev_id += 1
             tgen += 1
             state(rd.FLAG_ACTIVE, active=True, suspended=False, focused=True, lost=False, gen=9)
-            present(outfit=1 if include_touch_switch else 0, desired=1 if include_touch_switch else 0)
+            present(outfit=current, desired=current)
 
     if include_release:
         emit(
@@ -332,12 +367,16 @@ def _make_mock_devicectl_runner(
     launch_logs: list[str],
     uninstall_rc: int = 0,
     launch_rc: int = 0,
+    install_rc: int = 0,
+    existing: bool = False,
+    broken_inventory: bool = False,
+    keep_after_uninstall: bool = False,
 ):
     calls: list[list[str]] = []
     launch_idx = 0
 
     def runner(cmd: list[str], *, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
-        nonlocal launch_idx
+        nonlocal launch_idx, existing
         calls.append(list(cmd))
         if "xcodebuild" in cmd and "-version" in cmd:
             return subprocess.CompletedProcess(cmd, 0, stdout=xcode_output, stderr="")
@@ -347,13 +386,22 @@ def _make_mock_devicectl_runner(
                 out_idx = cmd.index("--json-output") + 1
                 Path(cmd[out_idx]).write_text(json.dumps(payload), encoding="utf-8")
             return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+        if "info" in cmd and "apps" in cmd:
+            bundle = cmd[cmd.index("--bundle-id") + 1]
+            apps = [{"bundleIdentifier": bundle}] if existing else []
+            payload = {"result": {} if broken_inventory else {"apps": apps}}
+            Path(cmd[cmd.index("--json-output") + 1]).write_text(json.dumps(payload), "utf-8")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if "install" in cmd and "app" in cmd:
-            return subprocess.CompletedProcess(cmd, 0, stdout="App installed.\n", stderr="")
+            existing = install_rc == 0
+            return subprocess.CompletedProcess(cmd, install_rc, stdout="App installed.\n" if existing else "",
+                                               stderr="" if existing else "install rejected")
         if "process" in cmd and "launch" in cmd:
             out = launch_logs[min(launch_idx, len(launch_logs) - 1)] if launch_logs else ""
             launch_idx += 1
             return subprocess.CompletedProcess(cmd, launch_rc, stdout=out, stderr="" if launch_rc == 0 else "launch failed")
         if "uninstall" in cmd and "app" in cmd:
+            existing = keep_after_uninstall or uninstall_rc != 0
             return subprocess.CompletedProcess(cmd, uninstall_rc, stdout="Uninstalled.\n" if uninstall_rc == 0 else "", stderr="" if uninstall_rc == 0 else "uninstall error")
         return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=f"unexpected cmd: {cmd}")
 
@@ -361,6 +409,152 @@ def _make_mock_devicectl_runner(
 
 
 class IosDeviceRunnerTests(unittest.TestCase):
+    def test_install_bundle_is_private_pinned_and_removed_on_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg, pin, _ = _make_ios_package(Path(tmp), tag="extract")
+            pinned = rd.pin_package(pkg, pin)
+            ipa = pinned["entryPath"]
+            original = ipa.read_bytes()
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                with rd._install_bundle(pinned) as app:
+                    self.assertEqual(app.name, "NovaGame.app")
+                    with zipfile.ZipFile(ipa) as archive:
+                        for member in archive.infolist():
+                            if not member.is_dir():
+                                rel = member.filename.removeprefix("Payload/NovaGame.app/")
+                                self.assertEqual((app / rel).read_bytes(), archive.read(member))
+                    if os.name != "nt":
+                        self.assertTrue((app / pinned["executable"]).stat().st_mode & 0o111)
+                    raise RuntimeError("interrupted")
+            self.assertFalse(app.parent.exists())
+            self.assertEqual(ipa.read_bytes(), original)
+            ipa.write_bytes(original + b"changed")
+            with self.assertRaisesRegex(rd.IosDeviceRunError, "IPA changed"), rd._install_bundle(pinned):
+                self.fail("a changed IPA cannot be installed")
+
+    def test_app_inventory_install_failure_and_verified_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            package, pin, receipt = _make_ios_package(Path(tmp), tag="existing")
+            dev = _device_record()
+            logs = [_build_valid_launch_logs(receipt, launch_num=i) for i in (1, 2)]
+            for options, reason, changes in (
+                ({"existing": True}, "refusing to replace", []),
+                ({"broken_inventory": True}, "app inventory", []),
+                ({"install_rc": 1}, "install rejected", ["install"]),
+                ({"keep_after_uninstall": True}, "still installed", ["install", "uninstall"]),
+                ({"launch_rc": 1}, "launch failed", ["install", "uninstall"]),
+            ):
+                mock, calls = _make_mock_devicectl_runner(devices=[dev], launch_logs=logs, **options)
+                with self.subTest(reason=reason), self.assertRaisesRegex(rd.IosDeviceRunError, reason):
+                    rd.run_device(package_dir=package, pin=pin, udid=dev["identifier"], runner=mock,
+                                  sleep_fn=lambda _: None, sys_platform="darwin", machine="arm64")
+                self.assertEqual([arg for call in calls for arg in call if arg in ("install", "uninstall")], changes)
+
+    def test_live_console_stops_at_release_and_rejects_timeouts(self):
+        # A scene can be disconnected while UIKit remains alive. Exercise real
+        # subprocess I/O without launching any Apple tooling.
+        line = 'NOVA_IOS {"event":"release","status":0}'
+        cmd = [sys.executable, "-I", "-B", "-c",
+               f"import time;print({line!r},flush=True);time.sleep(60)"]
+        self.assertEqual(rd._console_until_release(cmd, 8).stdout.strip(), line)
+        cmd[-1] = """import time
+print('private device name NOVA_IOS {"event":"state","frame":2,"path":"private"}', flush=True)
+time.sleep(60)"""
+        diagnostics = []
+        with self.assertRaisesRegex(rd.IosDeviceRunError, "without a release"):
+            rd._observe_commands(None, diagnostics)([*cmd, "--console"], timeout=1)
+        self.assertEqual(diagnostics, [{"phase": "launch", "timedOut": True,
+                                        "events": [{"event": "state", "frame": 2}]}])
+
+    def test_failure_diagnostic_is_private_exclusive_and_separate_from_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            pkg, pin, receipt = _make_ios_package(root, tag="diagnostics")
+            dev = _device_record(name="private phone")
+            base = ["--package", str(pkg), "--pin", pin, "--udid", dev["identifier"]]
+            success = [root / "success.json", root / "console.log", root / "device.json"]
+            live = [*base, "--out", str(success[0]), "--log-out", str(success[1]), "--device-out", str(success[2])]
+            valid = [_build_valid_launch_logs(receipt, launch_num=i) for i in (1, 2)]
+            original = rd.run_device
+
+            def run(path, logs, expected, **options):
+                runner, _ = _make_mock_devicectl_runner(devices=[dev], launch_logs=logs, **options)
+
+                def simulated(**kwargs):
+                    return original(**kwargs, runner=runner, sleep_fn=lambda _: None,
+                                    sys_platform="darwin", machine="arm64")
+
+                with patch.object(rd, "run_device", side_effect=simulated), redirect_stdout(io.StringIO()), \
+                        redirect_stderr(io.StringIO()):
+                    self.assertEqual(rd.main([*live, "--failure-log-out", str(path)]), expected)
+
+            partial = "\n".join((dev["identifier"], "private phone", 'NOVA_METAL {"deviceName":"private"}',
+                                 'NOVA_IOS {"event":"private"}', 'NOVA_IOS {"event":"state","frame":"private"}',
+                                 'NOVA_IOS {"event":', 'NOVA_IOS {"event":"release","status":1,"note":"private"}'))
+            for label, options, logs, phases in (
+                ("install", {"install_rc": 2}, valid, ["install"]),
+                ("launch", {"launch_rc": 3}, [partial], ["install", "launch", "uninstall"]),
+                ("incomplete", {}, [valid[0], partial], ["install", "launch", "launch", "uninstall"]),
+                ("cleanup", {"uninstall_rc": 4}, valid, ["install", "launch", "launch", "uninstall"]),
+                ("still-installed", {"keep_after_uninstall": True}, valid,
+                 ["install", "launch", "launch", "uninstall"]),
+            ):
+                with self.subTest(label=label):
+                    path = root / f"{label}.json"
+                    run(path, logs, 1, **options)
+                    text = path.read_text("utf-8")
+                    data = json.loads(text)
+                    self.assertIs(data["diagnosticOnly"], True)
+                    self.assertEqual([r["phase"] for r in data["commands"]], phases)
+                    if label == "still-installed":
+                        self.assertIs(data["commands"][-1]["removalConfirmed"], False)
+                    if label == "cleanup":
+                        self.assertEqual(data["commands"][-1]["returncode"], 4)
+                    if partial in logs:
+                        self.assertEqual(data["commands"][-2]["events"], [
+                            {"event": "metal"}, {"event": "unknown"}, {"event": "state"},
+                            {"event": "malformed"}, {"event": "release", "status": 1}])
+                    for token in (dev["identifier"], "private", "NOVA_IOS", "NOVA_METAL", receipt["buildId"]):
+                        self.assertNotIn(token, text)
+                    self.assertFalse(any(p.exists() for p in success))
+                    with self.assertRaises(rd.IosDeviceRunError):
+                        rd.verify_captured_device_logs(package_dir=pkg, pin=pin, logs_path=path)
+
+            saved = path.read_bytes()
+            for invalid in (path, *success, root / "absent/diagnostic", pkg / "diagnostic", _HERE / "diagnostic"):
+                with self.subTest(target=invalid), patch.object(rd, "run_device") as invoke, redirect_stderr(io.StringIO()):
+                    self.assertEqual(rd.main([*live, "--failure-log-out", str(invalid)]), 1)
+                    invoke.assert_not_called()
+            self.assertEqual(path.read_bytes(), saved)
+            unused = root / "unused.json"
+            run(unused, valid, 1, existing=True)
+            self.assertFalse(unused.exists())
+            with redirect_stderr(io.StringIO()):
+                self.assertEqual(rd.main([*base, "--logs", str(path), "--failure-log-out", str(unused)]), 1)
+            run(unused, valid, 0)
+            self.assertFalse(unused.exists())
+            self.assertTrue(all(p.is_file() for p in success))
+
+    def test_diagnostic_tail_retains_only_last_64_events(self):
+        lines = [f'NOVA_IOS {{"event":"present","frame":{i}}}' for i in range(100)]
+        tail = rd._diagnostic_tail("\n".join(lines))
+        self.assertEqual(len(tail), 64)
+        self.assertEqual(tail[0], {"event": "present", "frame": 36})
+        self.assertEqual(tail[-1], {"event": "present", "frame": 99})
+
+    def test_missing_first_release_cannot_be_supplied_by_second_launch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            package, pin, receipt = _make_ios_package(Path(tmp), tag="no-release")
+            dev = _device_record()
+            logs = [_build_valid_launch_logs(receipt, include_release=False),
+                    _build_valid_launch_logs(receipt, launch_num=2)]
+            mock, calls = _make_mock_devicectl_runner(devices=[dev], launch_logs=logs)
+            with self.assertRaisesRegex(rd.IosDeviceRunError, "launch 1 did not reach"):
+                rd.run_device(package_dir=package, pin=pin, udid=dev["identifier"], runner=mock,
+                              sleep_fn=lambda _: None, sys_platform="darwin", machine="arm64")
+            self.assertEqual(sum("--console" in call for call in calls), 1)
+            self.assertEqual(sum("uninstall" in call for call in calls), 1)
+
     def test_01_fail_closed_on_non_macos_and_non_arm64_and_xcode26(self):
         with tempfile.TemporaryDirectory() as tmp:
             pkg, pin, receipt = _make_ios_package(Path(tmp), tag="host")
@@ -459,12 +653,24 @@ class IosDeviceRunnerTests(unittest.TestCase):
                 self.assertEqual(report["logSha256"], _sha(raw.encode("utf-8")))
                 # Verify exact cleanup uninstall happened
                 self.assertTrue(any("uninstall" in c for c in calls))
+                installed, = [Path(c[-1]) for c in calls if "install" in c]
+                self.assertEqual(installed.name, "NovaGame.app")
+                self.assertEqual(installed.exists(), pkg_format == "app")
 
     def test_04_reject_simulator_apple2_ipad_mini_4_and_invalid_udids(self):
         # Bad UDIDs
-        for bad_udid in ("", "   ", "booted", "auto", "simulator-1234", "bad udid with spaces", "short"):
+        for bad_udid in ("", "   ", "booted", "auto", "simulator-1234", "bad udid with spaces", "short",
+                         "12345678", "00000000-0000-0000-0000-000000000000", "0" * 40, "00000000-0000000000000000"):
             with self.assertRaises(rd.IosDeviceRunError):
                 rd.validate_udid(bad_udid)
+            with self.assertRaises(rd.IosDeviceRunError):
+                rd.validate_physical_ios_device_record(_device_record(udid=bad_udid), bad_udid)
+
+        legacy = "a1" * 20
+        record = _device_record(udid=legacy, product_type="iPad6,3", marketing_name="iPad Pro",
+                                cpu_name="arm64", gpu_family=None)
+        record["identifier"] = "EABA7AD5-1111-2222-3333-000011112222"
+        self.assertEqual(rd.validate_physical_ios_device_record(record, legacy)["udid"], legacy)
 
         udid = "00008130-001A2B3C4D5E6F78"
         bad_records = [
@@ -473,6 +679,8 @@ class IosDeviceRunnerTests(unittest.TestCase):
             ("simulator_platform", _device_record(udid=udid, platform_name="iPhoneSimulator"), "simulator"),
             ("simulator_name", _device_record(udid=udid, marketing_name="iPhone 15 Simulator"), "simulator"),
             ("non_arm64_cpu", _device_record(udid=udid, cpu_name="x86_64"), "arm64"),
+            ("simulator_cpu", _device_record(udid=udid, cpu_name="arm64_simulator"), "arm64"),
+            ("noncanonical_type", _device_record(udid=udid, product_type="iPad5,1 Extra"), "productType"),
             ("unpaired_device", _device_record(udid=udid, pairing_state="unpaired"), "not paired"),
             ("ios_14_below_floor", _device_record(udid=udid, os_version="14.8.1"), "below ADR-0031 minimum 15.0"),
             ("macos_platform", _device_record(udid=udid, platform_name="macOS"), "iOS' or 'iPadOS"),
@@ -597,6 +805,25 @@ class IosDeviceRunnerTests(unittest.TestCase):
             with self.assertRaisesRegex(rd.IosDeviceRunError, "nvshVersion=2"):
                 rd.verify_device_logs(rd.parse_ios_logs(bad_nvsh), pin_info)
 
+    def test_metal_capability_bound_to_each_launch_and_readback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg, pin, receipt = _make_ios_package(Path(tmp), tag="metal-binding")
+            pin_info = rd.pin_package(pkg, pin)
+            first = _build_valid_launch_logs(receipt, launch_num=1)
+            second = _build_valid_launch_logs(receipt, launch_num=2)
+            lines = second.splitlines(keepends=True)
+            record = next(line for line in lines if "NOVA_METAL " in line)
+            with self.assertRaisesRegex(rd.IosDeviceRunError, "missing NOVA_METAL"):
+                rd.verify_device_logs(rd.parse_ios_logs(record + first + second.replace(record, "")), pin_info)
+            rejected = (first + second).replace('"readbackSupported":true', '"readbackSupported":false', 1)
+            with self.assertRaisesRegex(rd.IosDeviceRunError, "readbackSupported"):
+                rd.verify_device_logs(rd.parse_ios_logs(rejected), pin_info)
+            # The LIB quad uses an embedded metallib. Absent NVSH data must stay absent.
+            raw = (first + second).replace('"nvshVersion":2,', "")
+            summary = rd.verify_device_logs(rd.parse_ios_logs(raw), pin_info)
+            self.assertIsNone(summary["metal"]["nvshVersion"])
+            self.assertIs(summary["metal"]["readbackSupported"], True)
+
     def test_08_negative_metal_capabilities_fallback_and_static_violation(self):
         with tempfile.TemporaryDirectory() as tmp:
             pkg, pin, receipt = _make_ios_package(Path(tmp), tag="metal")
@@ -638,6 +865,7 @@ class IosDeviceRunnerTests(unittest.TestCase):
                 ("missing_rotate", {"include_rotate": False}, "orientation rotation"),
                 ("missing_interruption", {"include_interruption": False}, "system interruption"),
                 ("missing_pause_resume", {"include_pause_resume": False}, "background/resume"),
+                ("pre_pause_touch_only", {"include_resume_touch": False}, "first touch after background/resume"),
                 ("missing_surface_recovery", {"include_surface_recovery": False}, "Metal surface/device recovery"),
                 ("missing_release", {"include_release": False}, "missing clean release"),
                 ("leaked_source_refs", {"release_source_refs": 2}, "sourceReferences leaked"),
@@ -656,6 +884,93 @@ class IosDeviceRunnerTests(unittest.TestCase):
             ok_res = rd.verify_device_logs(rd.parse_ios_logs(ok_raw), pin_info)
             self.assertTrue(all(ok_res["scenarios"].values()))
 
+    def test_live_device_export_round_trip_and_separate_byte_pins(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg, pin, receipt = _make_ios_package(root, tag="records")
+            selected = _device_record(name="探针 手机")
+            other = _device_record(udid="00008000-0011223344556677", name="Other paired device")
+            launches = [_build_valid_launch_logs(receipt, launch_num=i) for i in (1, 2)]
+            runner, _ = _make_mock_devicectl_runner(devices=[other, selected], launch_logs=launches)
+            record, log = root / "采集 设备.json", root / "two.log"
+            base = ["--package", str(pkg), "--pin", pin, "--udid", selected["identifier"]]
+            live = [*base, "--device-out", str(record), "--log-out", str(log)]
+            stdout = io.StringIO()
+            original = rd.run_device
+
+            def simulated(**kwargs):
+                return original(**kwargs, runner=runner, sleep_fn=lambda _: None,
+                                sys_platform="darwin", machine="arm64")
+
+            with patch.object(rd, "run_device", side_effect=simulated), redirect_stdout(stdout):
+                self.assertEqual(rd.main(live), 0)
+            result = json.loads(stdout.getvalue())
+            self.assertEqual(json.loads(record.read_bytes()), selected)
+            self.assertNotIn(other["identifier"].encode(), record.read_bytes())
+            self.assertEqual(result["deviceSha256"], _sha(record.read_bytes()))
+            self.assertEqual(result["logSha256"], _sha(log.read_bytes()))
+            replay = [*base, "--logs", str(log), "--log-pin", result["logSha256"],
+                      "--device-json", str(record), "--device-pin", result["deviceSha256"]]
+            stdout = io.StringIO()
+            with redirect_stdout(stdout):
+                self.assertEqual(rd.main(replay), 0)
+            verified = json.loads(stdout.getvalue())
+            self.assertTrue(verified["devicePinVerified"] and verified["logPinVerified"])
+            self.assertEqual(verified["device"], result["device"])
+            self.assertEqual(verified["deviceSha256"], result["deviceSha256"])
+            self.assertEqual(verified["status"], "PASSED_LOG_VERIFY_ONLY")
+
+            original_bytes = record.read_bytes()
+            record.write_bytes(original_bytes + b" ")
+            with redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(rd.main(replay), 1)
+                self.assertIn("device metadata SHA-256 mismatch", err.getvalue())
+            record.write_bytes(original_bytes)
+            target = root / "new"
+            for args in (live, [*base, "--device-json", str(record)], [*replay, "--device-out", str(target)],
+                         [*base, "--device-out", str(target), "--out", str(target)],
+                         [*base, "--device-out", str(target), "--log-out", str(target / "nested")],
+                         [*base, "--device-out", str(pkg / "device.json")],
+                         [*base, "--logs", str(log), "--device-pin", result["deviceSha256"]]):
+                with self.subTest(args=args), patch.object(rd, "run_device") as invoke, redirect_stderr(io.StringIO()):
+                    self.assertEqual(rd.main(args), 1)
+                    invoke.assert_not_called()
+            self.assertEqual(record.read_bytes(), original_bytes)
+            self.assertFalse(target.exists())
+
+    def test_live_hardware_must_match_full_os_and_known_gpu_before_export(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg, pin, receipt = _make_ios_package(root, tag="mismatch")
+            device = _device_record()
+            record = root / "device.json"
+            for os_ver, gpu, reason in (("18.2.9", "Apple9", "OS version disagree"),
+                                        ("18.2", "Apple3", "GPU family disagree")):
+                logs = [_build_valid_launch_logs(receipt, launch_num=i, os_version=os_ver, gpu_family=gpu)
+                        for i in (1, 2)]
+                mock, calls = _make_mock_devicectl_runner(devices=[device], launch_logs=logs)
+                with self.subTest(reason=reason), self.assertRaisesRegex(rd.IosDeviceRunError, reason):
+                    rd.run_device(package_dir=pkg, pin=pin, udid=device["identifier"], runner=mock,
+                                  sleep_fn=lambda _: None, sys_platform="darwin", machine="arm64", device_out=record)
+                self.assertTrue(any("uninstall" in cmd for cmd in calls))
+                self.assertFalse(record.exists())
+
+            for group, field, value in (("deviceProperties", "osBuildUpdate", 123),
+                                       ("deviceProperties", "osBuildUpdate", " "),
+                                       ("hardwareProperties", "productType", "HostMac")):
+                damaged = _device_record()
+                damaged[group][field] = value
+                with self.assertRaisesRegex(rd.IosDeviceRunError, field):
+                    rd.validate_physical_ios_device_record(damaged, device["identifier"])
+            unknown = _device_record(gpu_family=None)
+            logs = [_build_valid_launch_logs(receipt, launch_num=i, os_version="18.2.0", gpu_family="Apple9")
+                    for i in (1, 2)]
+            mock, _ = _make_mock_devicectl_runner(devices=[unknown], launch_logs=logs)
+            result, _ = rd.run_device(package_dir=pkg, pin=pin, udid=device["identifier"], runner=mock,
+                                      sleep_fn=lambda _: None, sys_platform="darwin", machine="arm64", device_out=record)
+            self.assertEqual(result["metal"]["gpuFamily"], "Apple9")
+            self.assertEqual(json.loads(record.read_bytes()), unknown)
+
     def test_10_cli_macos_handoff_guard_and_logs_mode(self):
         script = _HERE / "run_device.py"
         with tempfile.TemporaryDirectory() as tmp:
@@ -666,6 +981,14 @@ class IosDeviceRunnerTests(unittest.TestCase):
             log_file = root / "captured.log"
             log_file.write_text(l1 + l2, encoding="utf-8")
             out_file = root / "report.json"
+            collision = subprocess.run(
+                [sys.executable, "-B", str(script), "--package", str(pkg), "--pin", pin,
+                 "--out", str(out_file), "--log-out", str(out_file)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(collision.returncode, 1)
+            self.assertIn("distinct files", collision.stderr)
+            self.assertFalse(out_file.exists())
 
             # 1. --logs mode works offline on Windows/Linux/macOS and writes deterministic JSON report
             ok = subprocess.run(
@@ -676,6 +999,8 @@ class IosDeviceRunnerTests(unittest.TestCase):
             self.assertEqual(ok.returncode, 0, ok.stderr)
             parsed_out = json.loads(out_file.read_text(encoding="utf-8"))
             self.assertEqual(parsed_out["status"], "PASSED_LOG_VERIFY_ONLY")
+            self.assertFalse(parsed_out["logPinVerified"])
+            self.assertEqual(parsed_out["logSha256"], _sha(log_file.read_bytes()))
             self.assertTrue(all(parsed_out["scenarios"].values()))
 
             # 2. Refuses to overwrite existing --out
@@ -696,6 +1021,147 @@ class IosDeviceRunnerTests(unittest.TestCase):
                 )
                 self.assertEqual(live.returncode, 1)
                 self.assertIn("MAC-HANDOFF-REQUIRED", live.stderr)
+
+    def test_11_first_resume_touch_requires_its_own_generation_receipts_and_pixels(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg, pin, receipt = _make_ios_package(Path(tmp), tag="resume")
+            pin_info = rd.pin_package(pkg, pin)
+            raw = _build_valid_launch_logs(receipt) + _build_valid_launch_logs(receipt, launch_num=2)
+            events = rd.parse_ios_logs(raw)["iosEvents"]
+            down = next(i for i, e in enumerate(events) if e["event"] == "input" and e["serial"] == 4)
+            bg, foreground, before = down - 5, down - 2, down - 1
+            up, game_down, game_up, after = range(down + 1, down + 5)
+            for label, index, changes in (
+                ("resigned only", bg, {"flags": rd.FLAG_VISIBLE | rd.FLAG_SIZED | rd.FLAG_CANCEL}),
+                ("stale suspension", bg, {"generation": 5}),
+                ("retained pointer", bg + 1, {"captured": 2}),
+                ("dirty foreground", foreground, {"captured": 2}),
+                ("unfocused", foreground, {"focused": False}),
+                ("wrong foreground generation", foreground, {"generation": 7}),
+                ("pending previous change", before, {"desired": 0}),
+                ("replayed input", down, {"serial": 1}),
+                ("old capture", down, {"generation": 5}),
+                ("old uncapture", up, {"generation": 5}),
+                ("duplicate edge", up, {"kind": rd.KIND_CAPTURE}),
+                ("uncapture first", down, {"kind": rd.KIND_UNCAPTURE}),
+                ("duplicate serial", up, {"serial": 4}),
+                ("wrong receipt", game_down, {"serial": 1}),
+                ("ui stole tap", game_down, {"result": rd.INPUT_RESULT_UI}),
+                ("uncapture cancelled", game_up, {"result": rd.INPUT_RESULT_CANCELLED, "deliveredFrame": 0}),
+                ("replayed delivery", game_up, {"deliveredFrame": 1}),
+                ("stale present", after, {"generation": 5}),
+                ("bool desired", after, {"desired": False}),
+                ("unchanged desired", after, {"desired": 1}),
+                ("uncleared pressed", after, {"pressed": 1}),
+                ("uncleared pointer", after, {"captured": 2}),
+                ("unchanged actual pixels", after, {k: events[before][k] for k in ("revision", "outfit", "r", "g")}),
+            ):
+                with self.subTest(case=label):
+                    parsed = rd.parse_ios_logs(raw)
+                    parsed["iosEvents"][index].update(changes)
+                    reason = ("leaked captured=2" if label == "retained pointer"
+                              else "first touch after background/resume")
+                    with self.assertRaisesRegex(rd.IosDeviceRunError, reason):
+                        rd.verify_device_logs(parsed, pin_info)
+
+            for index in (bg + 2, down, up, game_down, game_up, after):
+                with self.subTest(missing=index):
+                    parsed = rd.parse_ios_logs(raw)
+                    del parsed["iosEvents"][index]
+                    with self.assertRaisesRegex(rd.IosDeviceRunError, "first touch after background/resume"):
+                        rd.verify_device_logs(parsed, pin_info)
+
+            # A second successful tap cannot hide a failed first one.
+            parsed = rd.parse_ios_logs(raw)
+            parsed["iosEvents"][down:down] = [
+                events[down], events[up],
+                dict(events[game_down], result=rd.INPUT_RESULT_IGNORED),
+                dict(events[game_up], result=rd.INPUT_RESULT_IGNORED),
+            ]
+            with self.assertRaisesRegex(rd.IosDeviceRunError, "not delivered to Game"):
+                rd.verify_device_logs(parsed, pin_info)
+
+            parsed = rd.parse_ios_logs(raw)
+            parsed["iosEvents"].insert(after + 1, events[game_up])
+            with self.assertRaisesRegex(rd.IosDeviceRunError, "replayed input or receipt"):
+                rd.verify_device_logs(parsed, pin_info)
+
+            # First touch may precede the first resumed display-link tick.
+            parsed = rd.parse_ios_logs(raw)
+            del parsed["iosEvents"][before]
+            self.assertTrue(rd.verify_device_logs(parsed, pin_info)["scenarios"]["firstResumeTouch"])
+            for hold in (True, False):
+                restored = (_build_valid_launch_logs(receipt, hold_resume_touch=hold)
+                            + _build_valid_launch_logs(receipt, launch_num=2))
+                report = rd.verify_device_logs(rd.parse_ios_logs(restored), pin_info)
+                detail = report["launches"][0]["firstResumeTouch"]
+                self.assertEqual((detail["generation"], detail["captureSerial"], detail["uncaptureSerial"]), (6, 4, 5))
+                self.assertEqual(detail["revision"], pin_info["pRevision"])
+                self.assertTrue(report["scenarios"]["firstResumeTouch"])
+
+    def test_interruption_bits_and_release_frames_are_observed_per_launch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg, pin, receipt = _make_ios_package(Path(tmp), tag="interrupt")
+            info = rd.pin_package(pkg, pin)
+            raw = _build_valid_launch_logs(receipt) + _build_valid_launch_logs(receipt, launch_num=2)
+            events = rd.parse_ios_logs(raw)["iosEvents"]
+            interrupted = next(i for i, event in enumerate(events) if event.get("interrupted"))
+            for change in ({"interrupted": False}, {"flags": rd.FLAG_VISIBLE | rd.FLAG_CANCEL},
+                           {"focused": True}, {"suspended": False},
+                           {"flags": events[interrupted]["flags"] | rd.FLAG_FOCUS}):
+                parsed = rd.parse_ios_logs(raw)
+                parsed["iosEvents"][interrupted].update(change)
+                with self.subTest(change=change), self.assertRaisesRegex(rd.IosDeviceRunError, "interrupt"):
+                    rd.verify_device_logs(parsed, info)
+            releases = [i for i, e in enumerate(events) if e["event"] == "release"]
+            self.assertEqual(len(releases), 2)
+            for i in releases:
+                for change in ({"gameFrames": False}, {"gameFrames": 0}, {"frame": 0, "gameFrames": 0}):
+                    parsed = rd.parse_ios_logs(raw)
+                    parsed["iosEvents"][i].update(change)
+                    with self.subTest(index=i, change=change), self.assertRaisesRegex(
+                            rd.IosDeviceRunError, "release frame"):
+                        rd.verify_device_logs(parsed, info)
+            self.assertTrue(all(rd.verify_device_logs(rd.parse_ios_logs(raw), info)["scenarios"].values()))
+
+    def test_12_cli_pins_exact_bytes_before_decoding_and_restores(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg, pin, receipt = _make_ios_package(root, tag="raw")
+            lf = (_build_valid_launch_logs(receipt) + _build_valid_launch_logs(receipt, launch_num=2)).encode("utf-8")
+            crlf = lf.replace(b"\n", b"\r\n")
+            log_file = root / "captured.log"
+            report_file = root / "out.json"
+            cmd = [sys.executable, "-B", str(_HERE / "run_device.py"), "--package", str(pkg), "--pin", pin,
+                   "--out", str(report_file)]
+            for data, digest, reason in (
+                (lf, _sha(crlf), "SHA-256 mismatch"),
+                (crlf, _sha(lf), "SHA-256 mismatch"),
+                (crlf, "bad", "lowercase SHA-256"),
+                (b"\xff", _sha(crlf), "SHA-256 mismatch"),
+                (b"\xff", _sha(b"\xff"), "UTF-8"),
+                (None, _sha(crlf), "--log-pin requires --logs"),
+            ):
+                with self.subTest(reason=reason, pin=digest):
+                    args = cmd + ["--log-pin", digest]
+                    if data is not None:
+                        log_file.write_bytes(data)
+                        args += ["--logs", str(log_file)]
+                    failure = subprocess.run(args, capture_output=True, text=True, check=False)
+                    self.assertEqual(failure.returncode, 1)
+                    self.assertIn(reason, failure.stderr)
+                    self.assertNotIn("Traceback", failure.stderr)
+                    self.assertFalse(report_file.exists())
+
+            log_file.write_bytes(crlf)
+            ok = subprocess.run(cmd + ["--logs", str(log_file), "--log-pin", _sha(crlf)],
+                                capture_output=True, text=True, check=False)
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            report = json.loads(report_file.read_bytes())
+            self.assertEqual(report["status"], "PASSED_LOG_VERIFY_ONLY")
+            self.assertTrue(report["logPinVerified"])
+            self.assertEqual(report["logSha256"], _sha(crlf))
+            self.assertNotEqual(report["logSha256"], _sha(lf))
 
 
 if __name__ == "__main__":

@@ -456,7 +456,7 @@ bool TestMultiNodeHeterogeneousPlaybackAndTelemetry(AllocatorContext allocator) 
     REQUIRE(cpuTel.fallbackReason == VfxFallbackReason::BackendUnbound);
     cpuFx.Shutdown();
 
-    // Honest AnalyticGpu telemetry when analytic capability + variant are verified.
+    // Selection can verify an analytic candidate even though this bridge has no analytic stream submitter.
     LiveVfxMultiNodeStartDesc analyticStart{};
     analyticStart.plan = analyticPlan;
     analyticStart.worldKey = 7u;
@@ -472,12 +472,43 @@ bool TestMultiNodeHeterogeneousPlaybackAndTelemetry(AllocatorContext allocator) 
     analyticStart.analyticCaps.supportsIntegerVertexAttributes = true;
     analyticStart.analyticCaps.r32FloatSampleable = true;
     analyticStart.computeEnabled = false;
+    const vfx::VfxPlanSelectionResult selected =
+        vfx::SelectExecutionPlan(*analyticPlan.Get(), analyticStart.requestedMode, analyticStart.vfxCaps);
+    REQUIRE(selected.supported && selected.groupCount == 1u);
+    REQUIRE(selected.groups[0].selectedPath == vfx::VfxSelectedPath::AnalyticGpu);
     LiveVfxMultiNodeInstance analyticFx;
     OK(analyticFx.Start(allocator, analyticStart, LiveVfxBackend{}, renderer));
+    OK(analyticFx.PrepareFrame(LiveVfxBackend{}, renderer));
+    gfx.BeginFrame();
+    renderer.ConfigureGraphics(gfx);
+    OK(analyticFx.DrawPreparedForCamera(gfx, renderer, cam0, stableOrder, &drawStats));
+    REQUIRE(drawStats.analyticStreamsDrawn == 0u && drawStats.gpuImagesDrawn == 0u);
+    REQUIRE(drawStats.quadsDrawn == 2u && gfx.Instances().Size() == 2u);
     const VfxInstanceExecutionTelemetry anTel = analyticFx.QueryTelemetry();
-    REQUIRE(anTel.actualPath == VfxExecutionPath::AnalyticGpu);
-    REQUIRE(anTel.analyticNodeCount == 1u && anTel.gpuNodeCount == 0u && anTel.cpuNodeCount == 0u);
-    REQUIRE(anTel.fallbackReason == VfxFallbackReason::None);
+    REQUIRE(anTel.actualPath == VfxExecutionPath::Cpu && analyticFx.NodePath(0u) == VfxExecutionPath::Cpu);
+    REQUIRE(anTel.analyticNodeCount == 0u && anTel.gpuNodeCount == 0u && anTel.cpuNodeCount == 1u);
+    REQUIRE(anTel.aliveParticles == 2u && anTel.gpuDispatchesThisStep == 0u);
+    REQUIRE(anTel.fallbackReason == VfxFallbackReason::UnsupportedBackend);
+    analyticFx.Shutdown();
+    analyticStart.requestedMode = vfx::Nef1SimMode::ForceGpu;
+    REQUIRE(analyticFx.Start(allocator, analyticStart, LiveVfxBackend{}, renderer).Code() ==
+            ErrorCode::UnsupportedPlatform);
+    REQUIRE(!analyticFx.IsInitialized());
+
+    // A valid Compute variant with a bound dispatcher still satisfies ForceGpu.
+    REQUIRE(CookPlan(allocator, StringView(kSingleBurstEffectJson), true, true, analyticStart.plan));
+    analyticStart.computeEnabled = true;
+    const uint32_t dispatchesBefore = mockGpu.dispatches;
+    OK(analyticFx.Start(allocator, analyticStart, gpuBackend, renderer));
+    OK(analyticFx.PrepareFrame(gpuBackend, renderer));
+    gfx.BeginFrame();
+    renderer.ConfigureGraphics(gfx);
+    OK(analyticFx.DrawPreparedForCamera(gfx, renderer, cam0, stableOrder, &drawStats));
+    REQUIRE(mockGpu.dispatches == dispatchesBefore + 1u);
+    REQUIRE(drawStats.gpuImagesDrawn == 1u && drawStats.analyticStreamsDrawn == 0u);
+    REQUIRE(drawStats.quadsDrawn == 0u && drawStats.stretchedQuadsDrawn == 0u);
+    REQUIRE(analyticFx.QueryTelemetry().actualPath == VfxExecutionPath::ComputeGpu);
+    REQUIRE(analyticFx.QueryTelemetry().fallbackReason == VfxFallbackReason::None);
     analyticFx.Shutdown();
 
     // ForceGpu fail-closed rejection: MUST NOT silently fall back to CPU and MUST NOT leak leases.
@@ -1381,6 +1412,70 @@ bool TestVfxCpuRuntimeMultiNodeOverridesAndTelemetry(AllocatorContext allocator)
     return true;
 }
 
+bool TestCpuExplicitBurstRouting(AllocatorContext allocator) noexcept {
+    Shared<vfx::Nef1Plan> plan;
+    REQUIRE(CookPlan(allocator, StringView(kMultiNodeEffectJson), false, false, plan));
+    vfx::VfxInjectedCapabilities caps{};
+    caps.deviceCaps = NullDevice::NullCaps();
+    vfx::VfxCpuEffectInstance cpu;
+    OK(cpu.Initialize(allocator, plan, 5u, 77u, 3u, vfx::Nef1SimMode::Auto, caps, {}, 0u));
+    // Drain the authored time-zero bursts and their death cascade first.
+    OK(cpu.AdvanceSteps(61u, {}));
+    REQUIRE(cpu.QueryExecutionTelemetry().aliveParticles == 0u);
+
+    // A single animation event can match two rules on the same instance.
+    OK(cpu.StageExplicitBurst(2u, 0u));
+    OK(cpu.StageExplicitBurst(3u, 1u));
+    OK(cpu.CommitOverrides());
+    REQUIRE(cpu.CommittedOverrides().pendingBurstCount == 5u);
+    const uint64_t staged = cpu.ComputeStateFingerprint();
+    vfx::VfxCpuEffectInstance alternate;
+    OK(alternate.Initialize(allocator, plan, 5u, 77u, 3u, vfx::Nef1SimMode::Auto, caps, {}, 0u));
+    OK(alternate.AdvanceSteps(61u, {}));
+    auto different = cpu.CommittedOverrides();
+    different.pendingBurstsByNode[0] = 1u;
+    REQUIRE(alternate.StageOverrides(different).Code() == ErrorCode::InvalidArgument);
+    different.pendingBurstsByNode[4] = 1u;
+    REQUIRE(alternate.StageOverrides(different).Code() == ErrorCode::InvalidArgument);
+    REQUIRE(!alternate.HasStagedOverrides());
+    different.pendingBurstsByNode[4] = 0u;
+    different.pendingBurstsByNode[1] = 4u;
+    OK(alternate.StageOverrides(different));
+    OK(alternate.CommitOverrides());
+    REQUIRE(alternate.ComputeStateFingerprint() != staged);
+
+    OK(cpu.StageExplicitBurst(1u, 2u));
+    cpu.RollbackOverrides();
+    OK(cpu.AdvanceSteps(0u, {}));
+    REQUIRE(cpu.AdvanceSteps(2u, {}, 1u, false, true).IsErr());
+    REQUIRE(cpu.ComputeStateFingerprint() == staged);
+    OK(cpu.AdvanceSteps(2u, {}));
+    REQUIRE(cpu.NodeParticles(0u).Size() == 2u);
+    REQUIRE(cpu.NodeParticles(1u).Size() == 3u);
+    REQUIRE(cpu.NodeParticles(2u).IsEmpty());
+    REQUIRE(cpu.CommittedOverrides().pendingBurstCount == 0u);
+
+    // A broadcast reaches roots only. Targeted requests also reach a cascade child,
+    // and repeated commits before the next step must preserve all earlier requests.
+    OK(cpu.StageExplicitBurst(1u, 2u));
+    OK(cpu.CommitOverrides());
+    OK(cpu.StageExplicitBurst(1u));
+    OK(cpu.StageExplicitBurst(1u, 2u));
+    OK(cpu.StageExplicitBurst(1u, 0u));
+    REQUIRE(cpu.StageExplicitBurst(UINT32_MAX, 1u).Code() == ErrorCode::Overflow);
+    REQUIRE(cpu.StageExplicitBurst(1u, 4u).Code() == ErrorCode::InvalidArgument);
+    OK(cpu.CommitOverrides());
+    REQUIRE(cpu.CommittedOverrides().pendingBurstCount == 4u);
+    OK(cpu.AdvanceSteps(1u, {}));
+    REQUIRE(cpu.NodeParticles(0u).Size() == 4u);
+    REQUIRE(cpu.NodeParticles(1u).Size() == 4u);
+    REQUIRE(cpu.NodeParticles(2u).Size() == 2u);
+    REQUIRE(cpu.NodeParticles(3u).Size() == 1u);
+    REQUIRE(cpu.QueryExecutionTelemetry().droppedSpawns == 0u);
+    puts("PASS TestCpuExplicitBurstRouting");
+    return true;
+}
+
 // ============================================================================
 // Test 8: NEF1 Multi-Node Budget Preflight, Hybrid Routing & ForceGpu Fail-Closed
 // ============================================================================
@@ -2068,6 +2163,7 @@ int main() {
     if (!TestDeviceGenerationResetCleanup(allocator)) return 1;
     if (!TestVfxSystemMultiEmitterOverridesRollbackAndTelemetry(allocator)) return 1;
     if (!TestVfxCpuRuntimeMultiNodeOverridesAndTelemetry(allocator)) return 1;
+    if (!TestCpuExplicitBurstRouting(allocator)) return 1;
     if (!TestRuntimeNef1PlanBudgetAndForceGpuFailClosed(allocator)) return 1;
     if (!TestFlipbookUvParityAcrossCpuAnalyticAndCompute(allocator)) return 1;
     if (!TestLiveVfxMultiNodeUnifiedParityAndRollback(allocator)) return 1;

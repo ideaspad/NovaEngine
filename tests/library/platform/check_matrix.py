@@ -20,6 +20,13 @@ def kit_input(folder, pin):
     target = kit["target"]
     require(kit["schema"] == "nova.platform.kit.v1" and target in ("web", "windows"), "invalid kit")
     builder._match(builder._files(folder, exclude="kit.json"), kit["files"], folder)
+    sdk = {k[4:]: v for k, v in kit["files"].items() if k.startswith("sdk/")}
+    require(builder._language(folder / "sdk", target, sdk) == kit["languageBuildId"],
+            "wrong kit language identity")
+    manifest = "language/share/NovaLanguage/manifest.json"
+    language = builder._read(folder / "sdk" / manifest, sdk[manifest])
+    sample = "ship/lib/nova_halo.lib" if target == "windows" else "ship/lib/libnova_halo.a"
+    require(builder._has_halo(language) == (sample in sdk), "wrong kit Halo archive profile")
     for key, origin in builder._templates(target):
         require(kit["files"][key] == builder._sha(origin), f"rebuild {target} after change to {origin}")
     return target, kit
@@ -44,15 +51,17 @@ def assets(folder):
     return result
 
 
-def check_libraries(target, profile, language, libraries, installed):
+def check_libraries(target, profile, language, libraries, installed, *, halo=True):
     """Require one profile for Graphics, Resources and WorldResources."""
     graphics = "graphics/dev" if profile == "development" else "graphics/ship"
     resources = "resources" if profile == "development" else "resources/ship"
     roles = [
-        ("runtime", "runtime"), ("ship", "halo"), ("language", "language"),
+        ("runtime", "runtime"), ("language", "language"),
         ("world", "world"), (resources, "resources"), (resources, "world_resources"),
         (graphics, "graphics"),
     ]
+    if halo:
+        roles.append(("ship", "halo"))
     if target == "windows" and language == "managed":
         roles.append(("coreclr", "coreclr"))
     pattern = "nova_{}.lib" if target == "windows" else "libnova_{}.a"
@@ -86,7 +95,8 @@ def inspect(folder, pin, kits, project):
     work = (folder / "work").resolve(strict=True)
     link_map = (work / receipt["map"]).resolve(strict=True)
     require(link_map.is_relative_to(work) and builder._sha(link_map) == receipt["mapSha256"], "wrong link map")
-    check_libraries(target, profile, language, receipt["archives"], kit["files"])
+    sample = "sdk/ship/lib/nova_halo.lib" if target == "windows" else "sdk/ship/lib/libnova_halo.a"
+    check_libraries(target, profile, language, receipt["archives"], kit["files"], halo=sample in kit["files"])
     content = receipt["content"]
     blocks = {k: assets(folder / "app" / k) for k in ("p", "q")}
     require(blocks["p"].keys() == blocks["q"].keys() and blocks["p"] != blocks["q"], "no V05 replacement")

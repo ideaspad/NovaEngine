@@ -101,6 +101,11 @@ def audit_stl() -> dict:
 def _discover_msvc_env(work: Path) -> tuple[str, dict[str, str]] | None:
     if os.name != "nt":
         return None
+    # An initialized x64 developer shell can supply an unregistered Build Tools install.
+    if os.environ.get("INCLUDE") and os.environ.get("LIB"):
+        compiler = shutil.which("cl.exe")
+        if compiler and shutil.which("link.exe"):
+            return compiler, dict(os.environ, VSLANG="1033")
     pf86 = os.environ.get("ProgramFiles(x86)")
     if not pf86:
         return None

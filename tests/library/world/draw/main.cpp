@@ -282,11 +282,12 @@ struct Receipt {
     uint32_t partitions = 0;
     uint32_t records = 0;
     uint32_t runs = 0;
+    uint32_t pins = 0;
     DrawPartition views[2]{};
     SavedRecord items[kLimit]{};
     DrawRun batches[kLimit]{};
 
-    bool Record(Store& store, const DrawRecord& row, const DrawView& view, SavedRecord& copy) const {
+    bool Record(Store& store, const DrawRecord& row, const DrawView& view, SavedRecord& copy, Binding& original) const {
         CHECK(row.span < view.spanCount);
         const DrawSpan& span = view.spans[row.span];
         CHECK(Same(row.group, span.group));
@@ -295,7 +296,6 @@ struct Receipt {
             declared += view.spans[i].direct ? view.spans[i].count : 1u;
         }
         CHECK(row.stableOrder == declared + row.item && row.texture.version == version && row.texture.lease);
-        Binding original{};
         if (span.direct) {
             CHECK(row.item < span.count);
             const DirectDraw& direct = span.direct[row.item];
@@ -376,6 +376,8 @@ struct Receipt {
         partitions = result.viewCount;
         records = result.recordCount;
         runs = result.runCount;
+        pins = 0;
+        Binding sources[kLimit]{};
         uint32_t index = 0;
         uint32_t batch = 0;
         for (uint32_t v = 0; v < partitions; ++v) {
@@ -398,7 +400,7 @@ struct Receipt {
                 uint32_t used = 0;
                 for (uint32_t j = 0; j < range.count; ++j, ++index) {
                     const DrawRecord& row = result.records[index];
-                    CHECK(Record(store, row, input, items[index]));
+                    CHECK(Record(store, row, input, items[index], sources[index]));
                     CHECK(row.stableOrder && row.stableOrder <= view.count && !seen[row.stableOrder - 1]);
                     seen[row.stableOrder - 1] = true;
                     CHECK(Same(row.group, result.records[range.first].group));
@@ -411,8 +413,16 @@ struct Receipt {
                         slots[used++] = row.texture.key;
                     }
                     CHECK(row.textureSlot == slot);
+                    bool shared = false;
                     for (uint32_t p = 0; p < index; ++p) {
-                        CHECK(result.records[p].texture.lease != row.texture.lease);
+                        const bool same = sources[p].lease == sources[index].lease &&
+                                          sources[p].key == sources[index].key &&
+                                          sources[p].version == sources[index].version;
+                        CHECK((result.records[p].texture.lease == row.texture.lease) == same);
+                        shared |= same;
+                    }
+                    if (!shared) {
+                        ++pins;
                     }
                 }
                 CHECK(used == range.slotCount);
@@ -572,8 +582,8 @@ struct Driver {
         if (status == Status::Ok) {
             CHECK(Is(result.outcome, status, Reason::None) && result.records == accepted.records &&
                   result.runs == accepted.runs);
-            CHECK(temporary == result.records && after.reads == before.reads + temporary &&
-                  after.checks == before.checks + temporary);
+            CHECK(temporary == accepted.pins && after.reads == before.reads + temporary &&
+                  after.checks == before.checks + result.records);
             CHECK(published == previous + 1 && accepted.frame == token &&
                   failures.lastFrame.point == FailurePoint::None);
         } else {
@@ -773,9 +783,9 @@ bool Simulate(Driver& driver, Mixed& mixed) {
     CHECK(driver.Frame(mixed.views, 2, Status::Stale, Reason::StaleRuntime, Mode::OldFrame));
     CHECK(mixed.Submit(driver));
     CHECK(driver.Frame(mixed.views, 2, Status::Failed, Reason::None, Mode::FailSink));
-    CHECK(driver.temporary == 10 && mixed.Submit(driver));
+    CHECK(driver.temporary == 3 && mixed.Submit(driver));
     CHECK(driver.Frame(mixed.views, 2, Status::Invalid, Reason::None, Mode::PendingSink));
-    CHECK(driver.temporary == 10 && mixed.Submit(driver));
+    CHECK(driver.temporary == 3 && mixed.Submit(driver));
     puts("two views: targets 91/4,21/4, A012C stable 1..5, K1=1/3/1 K2=5 source-over=56,80,160 A01C2=56,144,96");
     puts("frame: input=1 battle=40/0 preview=71/1 event=1 snapshot reused after capacity, stale frame and sink "
          "failures");
@@ -1030,7 +1040,7 @@ bool Versions(Driver& driver, Mixed& mixed, Binding original) {
     CHECK(ChangeOnCheck(app.catalog, 10, alternate) == Status::Ok);
     CHECK(driver.Frame(mixed.views, 2, Status::Stale, Reason::Resource));
     CHECK(driver.result.view == UINT32_MAX && driver.result.span == UINT32_MAX && driver.result.item == UINT32_MAX &&
-          driver.temporary == 10);
+          driver.temporary == 3);
     CHECK(OldReader(app, original));
     Generation green;
     CHECK(green.Prepare(app, alternate) && green.Draw(driver, app.battle, original));
@@ -1043,7 +1053,7 @@ bool Versions(Driver& driver, Mixed& mixed, Binding original) {
     DrawView views[]{Camera(9, spans, 2), Camera(2, spans, 2)};
     CHECK(ChangeOnCheck(app.catalog, 3, device) == Status::Ok);
     CHECK(driver.Frame(views, 2, Status::Stale, Reason::Resource));
-    CHECK(driver.temporary == 4 && driver.result.view == 1 && driver.result.span == 1 && driver.result.item == 0);
+    CHECK(driver.temporary == 2 && driver.result.view == 1 && driver.result.span == 1 && driver.result.item == 0);
     Generation firstDevice;
     CHECK(firstDevice.Prepare(app, device) && firstDevice.Draw(driver, green.scene, green.direct));
     const DrawVersion replacement{true, 1, 9};

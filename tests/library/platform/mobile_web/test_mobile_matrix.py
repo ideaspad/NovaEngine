@@ -14,16 +14,17 @@ import unittest
 from unittest import mock
 
 _HERE = Path(__file__).resolve().parent
-if str(_HERE) not in sys.path:
-    sys.path.insert(0, str(_HERE))
+for _path in (_HERE, _HERE.parents[1] / "audit"):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
 
 import check_mobile_matrix as cmm
 import check_screenshots as cs
 import verify_mobile as vm
 from test_screenshots import _make_canvas_rgba
+from historical_inputs import web_inputs
 
-_REAL_MATRIX = cmm.DEFAULT_FROZEN_B3_MATRIX
-_REAL_MATRIX_PIN = cmm.DEFAULT_FROZEN_B3_PIN
+_REAL_MATRIX, _REAL_MATRIX_PIN = web_inputs()
 
 
 def _sha(data: bytes) -> str:
@@ -143,7 +144,7 @@ def _make_valid_session(matrix_pin: str, pkg_key: str, build: dict, target: str)
             "platform": "iPhone",
             "maxTouchPoints": 5,
             "deviceModel": "iPhone 15",
-            "deviceId": "ios-udid-01",
+            "deviceId": "00008130-0011223344556601",
             "osVersion": "iOS 18.2",
             "browserVersion": "Safari 18.2",
             "webglVendor": "Apple Inc.",
@@ -358,6 +359,73 @@ def _driver_fixture() -> tuple[list[dict], ...]:
 
 
 class ChromeMatrixTests(unittest.TestCase):
+    def test_new_capture_keeps_the_reserved_device_and_driver_color_sequence(self):
+        import run_chrome_session as run
+
+        binding = {"deviceId": "PHONE"}
+        device = dict(binding, abi="arm64-v8a")
+        run.validate_capture_device(binding, binding, dict(device=device))
+        for source, rotation, phone in (
+                ({}, binding, device), (binding, {}, device), (binding, binding, binding),
+                (binding, dict(deviceId="other"), device), (binding, binding, dict(device, deviceId="other")),
+                (binding, binding, dict(device, abi="x86_64"))):
+            with self.assertRaisesRegex(vm.MobileWebError, "same physical"):
+                run.validate_capture_device(source, rotation, dict(device=phone))
+        names = "first touch cancel rotated resumed restored recoveredTouch".split()
+        colors = "red green red red red red green".split()
+        shots = [dict(name=name, file=name + ".png", sha256=_sha(name.encode()), expectedColor=color)
+                 for name, color in zip(names, colors, strict=True)]
+        files = {"drive/" + shot["file"]: shot["sha256"] for shot in shots}
+        run.validate_capture_shots(dict(shots=shots), files)
+        for index in range(len(shots)):
+            for update in ({"syntheticControlOnly": True},
+                           {"expectedColor": "red" if colors[index] == "green" else "green"}):
+                bad = copy.deepcopy(shots)
+                bad[index].update(update)
+                with self.assertRaises(vm.MobileWebError):
+                    run.validate_capture_shots(dict(shots=bad), files)
+
+    def test_original_chrome_observations_must_bracket_the_live_game(self):
+        import run_chrome_session as run
+
+        commands, stream = [], []
+
+        def console(name, frame):
+            text = "NOVA_WEB " + json.dumps(dict(event=name, frame=frame, nowMs=frame))
+            stream.append(dict(method="Runtime.consoleAPICalled", params=dict(type="info", args=[dict(value=text)])))
+
+        def reply(expression=None, **data):
+            seq = len(commands) + 1
+            method = "Runtime.evaluate" if expression else "Page.captureScreenshot"
+            commands.append(dict(id=seq, method=method, params=dict(expression=expression, returnByValue=True)))
+            stream.append(dict(id=seq, result=dict(result=dict(type="object", value=data))))
+
+        console("present", 1)
+        reply(run.cdp.TELEMETRY_EXPRESSION, __novaTelemetry=True, webdriver=False, emulated=False)
+        for _ in range(3):
+            reply()
+        for _ in range(2):
+            reply("(window.top === window && location.href === 'test') ? ("
+                  + run.cdp.ROTATION_EXPRESSION + ") : ({wrongPage:true})", __novaRotation=True)
+        for _ in range(4):
+            reply()
+        console("stopped", 10)
+        reply(run.cdp.POST_STOP_INSPECT_EXPRESSION, __novaPostStop=True, novaInspectPresentAfterStop=False,
+              novaInspectAfterStop=None)
+        self.assertTrue(run.replay_observations(commands, stream).has_stopped())
+        for bad in ([stream[1], stream[0], *stream[2:]], [*stream[:-2], stream[-1], stream[-2]],
+                    stream[:-1], stream[:5] + stream[6:]):
+            with self.assertRaises(vm.MobileWebError):
+                run.replay_observations(commands, bad)
+        for i in (0, 4, -1):
+            wrong = copy.deepcopy(commands)
+            wrong[i]["params"]["expression"] = "other"
+            with self.assertRaises(vm.MobileWebError):
+                run.replay_observations(wrong, stream)
+        stream[-1]["result"]["result"]["value"]["novaInspectPresentAfterStop"] = True
+        with self.assertRaisesRegex(vm.MobileWebError, "removing novaInspect"):
+            run.replay_observations(commands, stream)
+
     def test_driver_input_page_and_screenshot_binding(self):
         original = _driver_fixture()
         cmm._verify_actions(*original)
@@ -418,6 +486,11 @@ class ChromeMatrixTests(unittest.TestCase):
             cap = {k: session[k] for k in ("packageKey", "matrixPin", "receiptPin", "buildId")}
             cap.update(schema="nova.platform.mobile_web.chrome_capture.v1", files={"drive/screenshots.json": digest})
             capture = root / "capture.json"
+            for marker in (True, 1, 0, "false", None):
+                marked = _write_json(capture, dict(cap, syntheticControlOnly=marker))
+                with self.subTest(marker=marker), self.assertRaisesRegex(cmm.MobileMatrixError, "Synthetic Chrome"):
+                    cmm.evaluate_mobile_matrix(matrix, pin, [ses], [(path, digest)],
+                                               capture_specs=[(capture, marked)])
             item = (capture, _write_json(capture, cap))
             for label, sessions, screenshots, error in (
                 ("missing session", [], [(path, digest)], "--session"),
@@ -442,6 +515,78 @@ class ChromeMatrixTests(unittest.TestCase):
 
 
 class MobileMatrixAggregatorTests(unittest.TestCase):
+    def test_session_and_screenshots_cannot_hide_stale_touches_or_resume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path, pin, builds = _make_synthetic_matrix(root)
+            key = "web/shipping/native"
+            for target in ("android-chrome", "ios-safari"):
+                session = _make_valid_session(pin, key, builds[key], target)
+                shots, _, desc = _make_screenshot_bundle(root / target, pin, key, builds[key], target)
+                sample = session["observation"]["rotation"][0]
+                for row in session["events"]:
+                    if row["event"] == "resize":
+                        sample = session["observation"]["rotation"][1]
+                    if row["event"] in ("pointerdown", "pointerup"):
+                        row.update(x=10, y=10, clientX=sample["x"] + 10, clientY=sample["y"] + 10,
+                                   left=sample["x"], top=sample["y"],
+                                   **{k: sample[k] for k in ("width", "height", "cssWidth", "cssHeight")})
+
+                def replay(record):
+                    file = root / target / "session.json"
+                    session_pin = _write_json(file, record)
+                    shot_pin = _write_json(shots, dict(desc, sessionPin=session_pin))
+                    return cmm.evaluate_mobile_matrix(path, pin, [(file, session_pin)], [(shots, shot_pin)])
+
+                for label, alter in (
+                    ("wrong release", lambda e: e[5].update(pointerId=77)),
+                    ("wrong cancel", lambda e: e[8].update(pointerId=77)),
+                    ("stale capture", lambda e: e[9].update(captured=1)),
+                    ("hidden press", lambda e: e[14].update(pressed=1)),
+                    ("failed resume", lambda e: e[16].update(active=False, suspended=True)),
+                    ("bad coordinates", lambda e: e[4].update(x=99)),
+                    ("missing coordinates", lambda e: e[23].pop("clientX")),
+                    ("missing quit", lambda e: e.pop(-3)),
+                    ("non-button quit", lambda e: e[-3].update(reason="error")),
+                    ("duplicate quit", lambda e: e.insert(-3, dict(e[-3]))),
+                    ("late input", lambda e: e.insert(-2, dict(event="input", nowMs=407, frame=14))),
+                    ("after stop", lambda e: e.append(dict(e[25], nowMs=420, frame=15))),
+                    ("during stop", lambda e: e.insert(-1, dict(event="input", nowMs=412, frame=14))),
+                ):
+                    with self.subTest(target=target, change=label):
+                        changed = copy.deepcopy(session)
+                        alter(changed["events"])
+                        with self.assertRaises(cmm.MobileMatrixError):
+                            replay(changed)
+                self.assertEqual(replay(session)["passedCells"], 1)
+
+    def test_recovered_host_capture_and_release_require_game_receipts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, pin, builds = _make_synthetic_matrix(Path(tmp))
+            key = "web/development/managed"
+            record = _make_valid_session(pin, key, builds[key], "ios-safari")
+            events = record["events"]
+            events[-2].update(gameFrames=14, settled=14, callbacks=13, cancelled=1)
+            for index, kind in ((24, 3), (23, 2)):
+                source = events[index]
+                source.update(x=50, y=12)
+                events[index+1:index+1] = [
+                    dict(event="input", nowMs=source["nowMs"] + 1, frame=source["frame"], generation=5,
+                         x=50, y=12, kind=kind, code=1, serial=kind),
+                    dict(event="receipt", nowMs=source["nowMs"] + 2, frame=source["frame"] + 1,
+                         deliveredFrame=source["frame"] + 1, result=2, serial=kind),
+                ]
+            for index, fields in ((24, {"x": 12}), (24, {"kind": 3}), (24, {"serial": True}),
+                                  (25, {"result": 0}), (25, {"deliveredFrame": 0}),
+                                  (27, {"serial": 2}), (28, {"serial": 99}), (-2, {"callbacks": 100}),
+                                  (-2, {"callbacks": 14, "cancelled": 0})):
+                with self.subTest(index=index, fields=fields):
+                    bad = copy.deepcopy(events)
+                    bad[index].update(fields)
+                    with self.assertRaises(vm.MobileWebError):
+                        vm._verify_events(bad, builds[key], record["observation"])
+            vm._verify_events(events, builds[key], record["observation"])
+
     def test_full_8cell_matrix_passes_and_is_deterministic(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -582,7 +727,10 @@ class MobileMatrixAggregatorTests(unittest.TestCase):
                 pinned = (path, _write_json(path, dict(source, sessionPin=session[1])))
                 self.assertEqual(cmm.evaluate_mobile_matrix(*matrix, [session], [pinned])["passedCells"], 1)
                 other = copy.deepcopy(item["session_obj"])
-                other["environment"]["deviceId"] += "-another"
+                if target == "ios-safari":
+                    other["environment"]["deviceId"] = "00008130-0011223344556699"
+                else:
+                    other["environment"]["deviceId"] += "-another"
                 spec = (alternative, _write_json(alternative, other))
                 self.assertEqual(cmm.evaluate_mobile_matrix(*matrix, [spec])["verifiedSessionCount"], 1)
                 with self.assertRaisesRegex(cmm.MobileMatrixError, "sessionPin mismatch"):

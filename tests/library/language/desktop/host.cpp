@@ -10,6 +10,7 @@ bool BindNative(NovaLangGame& game) noexcept;
 #define NOMINMAX
 #include <windows.h>
 
+#include <locale.h>
 #include <stdio.h>
 #include <wchar.h>
 
@@ -209,6 +210,13 @@ int Exercise(const NovaLangGame& game) noexcept {
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
+#if defined(NOVA_DESKTOP_CORECLR)
+    // hostfxr writes wide paths through the test process's CRT to its trace file.
+    if (!setlocale(LC_CTYPE, ".UTF8")) {
+        fprintf(stderr, "UTF-8 loader tracing unavailable\n");
+        return 2;
+    }
+#endif
     setvbuf(stdout, nullptr, _IONBF, 0);
     if (IsVmLoaded()) {
         return 2;

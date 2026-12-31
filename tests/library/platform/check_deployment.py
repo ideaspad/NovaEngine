@@ -53,6 +53,8 @@ def receipt(data, row, project):
     require(app["files"] == row["files"], "receipt and matrix file lists differ")
     require(inputs["project"] == project and inputs["kit"] == row["kit"]
             and canonical(inputs["tools"]) == canonical(row["tools"]), "changed project, kit or tools")
+    require({key.removeprefix("project/"): pin for key, pin in inputs["sources"].items()
+             if key.startswith("project/")} == project, "changed project source list")
     require(digest(app["sdkBuildId"]) and app["sdkBuildId"] == app["languageBuildId"]
             == inputs["languageBuildId"], "wrong language SDK")
 
@@ -98,8 +100,11 @@ def readback(report, folder, targets):
     require(report["schema"] == "nova.platform.matrix.v1" and report["execution"] == "not_run",
             "expected a desktop build matrix")
     project = report["project"]
-    require(set(project) == {"Game.cs", "project.cpp", "project.h", "native.cpp"}
-            and all(digest(pin) for pin in project.values()), "invalid project")
+    require({"Game.cs", "project.cpp", "project.h", "native.cpp"} <= project.keys()
+            and len({k.casefold() for k in project}) == len(project)
+            and all(digest(pin) and name.endswith((".cs", ".cpp", ".h", ".hpp"))
+                    and all(re.fullmatch(r"[\w.+ -]+", part) and not part.endswith((" ", "."))
+                            for part in name.split("/")) for name, pin in project.items()), "invalid project")
     keys = {f"{t}/{p}/{lang}" for t in targets for p in ("development", "shipping")
             for lang in ("native", "managed")}
     builds, archives = report["builds"], report["archives"]

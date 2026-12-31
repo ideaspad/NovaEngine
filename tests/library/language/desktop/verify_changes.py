@@ -14,6 +14,7 @@ def main():
     parser.add_argument("--repo", type=Path, required=True)
     parser.add_argument("--build", type=Path, required=True)
     parser.add_argument("--work", type=Path, required=True)
+    parser.add_argument("--vs-root", type=Path, help="absolute VS 2022 installation root instead of vswhere")
     args = parser.parse_args()
     repo = args.repo.resolve(strict=True)
     build = args.build.resolve(strict=True)
@@ -25,7 +26,7 @@ def main():
     require(args.work.is_absolute() and not work.is_relative_to(repo) and not work.is_relative_to(build),
             "fresh external directory required")
     work.mkdir(parents=True, exist_ok=False)
-    run = Run(work)
+    run = Run(work, vs_root=args.vs_root)
     run.env.update(DOTNET_PROCESSOR_COUNT="2")
     details = runtime(run)
     summary = read(build / "summary.json")

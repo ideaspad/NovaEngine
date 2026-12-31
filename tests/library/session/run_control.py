@@ -415,6 +415,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sdk", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--vs-root", type=Path, help="Absolute path to an unregistered VS 2022 v143 installation")
     args = parser.parse_args()
     sdk, work = args.sdk.resolve(strict=True), args.out.resolve()
     require(args.out.is_absolute() and not work.is_relative_to(sdk) and not work.is_relative_to(suite.ROOT),
@@ -425,6 +426,8 @@ def main():
     regression = work / "regression"
     command = [sys.executable, "-B", "-X", "utf8", str(runner.with_name("run_session.py")),
                "--sdk", str(sdk), "--out", str(regression)]
+    if args.vs_root is not None:
+        command.extend(["--vs-root", str(args.vs_root)])
     write_json(work / "regression-command.json", command)
     subprocess.run(command, cwd=work, check=True)
     original = read(regression / "summary.json")

@@ -166,6 +166,20 @@ class MetalShaderVerifierTests(unittest.TestCase):
         self.assertIn("FORBIDDEN_FRAMEBUFFER_ONLY_NO", codes)
         self.assertIn("MISSING_FRAMEBUFFER_ONLY_YES", codes)
 
+    def test_rejects_direct_or_unsynchronized_readback_and_restores(self) -> None:
+        for old, new, code in (
+            ("Readback(source,", "Readback(image.texture,", "DIRECT_DRAWABLE_READBACK"),
+            ("source = backend.capture.texture", "source = image.texture", "INVALID_CAPTURE_ORDER"),
+            ("!host->device->IsComplete(ticket)", "false", "INVALID_CAPTURE_ORDER"),
+            ("ticket != host->device->LastSubmittedToken()", "false", "INVALID_CAPTURE_ORDER"),
+            ("ReleaseMetalCapture(backend)", "Status::Ok", "MISSING_CAPTURE_RESET"),
+        ):
+            with self.subTest(old=old):
+                mutated = self.backend_text.replace(old, new)
+                findings, _ = cms.audit_metal_backend(mutated)
+                self.assertIn(code, {f.code for f in findings})
+                self.assertEqual(cms.audit_metal_backend(self.backend_text)[0], [])
+
     def test_rejects_opengles_moltenvk_runtime_compile_and_metal3_apis(self) -> None:
         cases = [
             ("#import <OpenGLES/ES3/gl.h>\n", "FORBIDDEN_OPENGLES"),

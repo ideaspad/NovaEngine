@@ -164,7 +164,7 @@ public static unsafe class Game
             lastRegistration = scope->registration;
             lastGeneration = scope->generation;
             var session = owner.Session;
-            Check(session.BeginRequest(out owner.Request) == 0, "begin");
+            Check(session.BeginRequest(ref owner.Request) == 0, "begin");
             var ticket = owner.Request;
             Check(ticket.id == scope->id && ticket.generation == scope->generation &&
                   ticket.registration == scope->registration && ticket.serial != 0, "request identity");
@@ -234,7 +234,8 @@ public static unsafe class Game
             if (owner.Slot == 4)
             {
                 uint stop = owner.Session.RequestStop();
-                uint begin = owner.Session.BeginRequest(out var next);
+                NovaLangRequest next = default;
+                uint begin = owner.Session.BeginRequest(ref next);
                 Log($"GSTOP slot={owner.Slot} request={stop} begin={begin} serial={next.serial}");
                 Check(stop == 0 && begin == (uint)NovaLangStatus.Cancelled && next.id == 0 &&
                       next.generation == 0 && next.registration == 0 && next.serial == 0 &&

@@ -206,7 +206,21 @@ function network(item, visit, origin) {
         assert(count.browser > 0 && (!first || count.server === count.browser),
                'unmatched download: ' + name);
     }
-    for (const name of required) assert(sources.has(name), 'missing request: ' + name);
+    // Both exercises switch from P to Q. Both startup groups are required.
+    // Historical hosts fetched both optional packs too. New hosts report the
+    // exact subset requested, independently of the complete deployment above.
+    const optional = ['p/onDemand.pack', 'q/onDemand.pack'];
+    const events = (visit.console || []).map(e => parseEvent(e.text)).filter(Boolean);
+    if (events.some(e => e.event === 'startup' && e.content === 'on-request')) {
+        const packs = only(events, 'stopped').requestedPacks;
+        assert(Array.isArray(packs), 'missing requested packs');
+        assert.deepEqual([...packs].sort(), optional.filter(name => sources.has(name)), 'pack traffic mismatch');
+    } else {
+        for (const name of optional) assert(sources.has(name), 'missing request: ' + name);
+    }
+    for (const name of required) {
+        if (!optional.includes(name)) assert(sources.has(name), 'missing request: ' + name);
+    }
     const wasm = [...sources.keys()].filter(x => x.endsWith('.wasm'));
     if (first || receipt.language === 'native') assert(wasm.length, 'missing WebAssembly responses');
     if (receipt.language === 'managed') {
@@ -430,6 +444,10 @@ function scenario(item, visit, dir, PNG, startupOnly) {
         const draw = present(name);
         assert.equal(input.kind, kind);
         assert.equal(input.code, Math.floor(kind / 2));
+        if (Object.hasOwn(input, 'hasPosition')) {
+            assert.equal(input.hasPosition, kind >= 2);
+            if (kind < 2) assert.deepEqual([input.x, input.y], [0, 0]);
+        }
         assert.equal(input.serial, ack.serial);
         assert.equal(ack.result, 2);
         assert.equal(ack.deliveredFrame, input.frame + 1);

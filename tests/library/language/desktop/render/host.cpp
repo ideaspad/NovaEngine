@@ -15,6 +15,7 @@ bool BindNative(NovaLangGame& game) noexcept;
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#include <locale.h>
 #include <stdio.h>
 #include <string.h>
 #include <wchar.h>
@@ -389,6 +390,13 @@ bool ToHash(const wchar_t* src, char (&dst)[65]) noexcept {
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
+#if defined(NOVA_DESKTOP_MANAGED)
+    // hostfxr writes wide paths through the test process's CRT to its trace file.
+    if (!setlocale(LC_CTYPE, ".UTF8")) {
+        fprintf(stderr, "UTF-8 loader tracing unavailable\n");
+        return 2;
+    }
+#endif
     setvbuf(stdout, nullptr, _IONBF, 0);
 #if defined(NOVA_DESKTOP_D3D12)
     constexpr const wchar_t* kMode = L"--d3d12";

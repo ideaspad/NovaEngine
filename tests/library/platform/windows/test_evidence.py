@@ -3,7 +3,7 @@
 import json
 import tempfile
 import unittest
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from unittest.mock import Mock, patch
 
 import evidence as ev
@@ -171,6 +171,63 @@ class Offline(unittest.TestCase):
         self.assertEqual(report["observed"][-1]["width"], 640)
         self.assertEqual(report["observed"][4]["width"], 800)
 
+    def test_single_revision_receipt_is_not_a_switching_run(self):
+        for item in (self.app / "q").iterdir():
+            item.unlink()
+        (self.app / "q").rmdir()
+        data = ev.load(self.receipt)
+        base = self.app / "p"
+        delivery = ev.load(base / "delivery.json")
+        startup = base / "startup.pack"
+        startup.write_bytes(b"fixture")
+        packs = {"startup": {"file": startup.name, "size": startup.stat().st_size, "sha256": ev.digest(startup)}}
+        write(base / "catalog.json", {"packs": packs})
+        revision = ev.digest(base / "catalog.json")
+        delivery.update(packs=packs, compatibility="d" * 64, contentRevision=revision, catalog={"sha256": revision})
+        write(base / "sources.json", {"buildId": delivery["buildId"], "contentRevision": revision})
+        delivery["sourceMap"]["sha256"] = ev.digest(base / "sources.json")
+        write(base / "delivery.json", delivery)
+        data["content"] = {"p": dict(delivery=ev.digest(base / "delivery.json"),
+                                     buildId=delivery["buildId"], contentRevision=revision,
+                                     compatibility=delivery["compatibility"])}
+        data["inputs"] = {"content": data["content"]}
+
+        def repin():
+            data["files"] = {f.relative_to(self.app).as_posix(): ev.digest(f)
+                             for f in self.app.rglob("*") if f.is_file()}
+            write(self.receipt, data)
+            return ev.digest(self.receipt)
+
+        pin = repin()
+        identity = ev.unpack(self.package, pin)
+        self.assertEqual(identity["revisions"], [revision])
+        self.assertEqual(identity["purpose"], "single-revision")
+        options = Mock(package=self.package, pin=pin, out=self.directory / "live", replay=None,
+                       captured_package=None, report_pin=None, variant_half=False)
+        with patch.object(verify, "Desktop") as desktop, self.assertRaisesRegex(ValueError, "two revisions"):
+            verify.run(options)
+        desktop.assert_not_called()
+        self.assertFalse(options.out.exists())
+
+        data["inputs"]["content"] = {}
+        with self.assertRaisesRegex(ValueError, "content"):
+            ev.unpack(self.package, repin())
+        data["inputs"]["content"] = data["content"]
+        (self.app / "q").mkdir()
+        with self.assertRaisesRegex(ValueError, "content"):
+            ev.unpack(self.package, repin())
+        (self.app / "q").rmdir()
+        (base / "onDemand.pack").touch()
+        with self.assertRaisesRegex(ValueError, "pack"):
+            ev.unpack(self.package, repin())
+        (base / "onDemand.pack").unlink()
+        startup.write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "pack"):
+            ev.unpack(self.package, repin())
+        startup.unlink()
+        with self.assertRaisesRegex(ValueError, "pack"):
+            ev.unpack(self.package, repin())
+
     def test_managed_profiles(self):
         for profile in ("development", "shipping"):
             with self.subTest(profile=profile):
@@ -269,6 +326,48 @@ class Offline(unittest.TestCase):
         for mode in ("native", "managed"):
             with self.assertRaisesRegex(ValueError, "runtime source"):
                 ev.check_modules(self.app, mode, modules)
+
+    def test_relocated_offline_package_replays_without_accessing_original_paths(self):
+        self.deploy("managed", "shipping")
+        old = PureWindowsPath("W:/已移除 目录/production")
+        modules = self.trace["steps"][0]["metric"]["modules"]
+        for name in ("novagame.exe", "coreclr.dll"):
+            modules[name] = str(old / Path(modules[name]).relative_to(self.package))
+        write(self.directory / "trace.json", self.trace)
+        with self.assertRaisesRegex(ValueError, "wrong running image"):
+            self.review()
+        result = ev.review(self.directory, self.package, self.identity, captured_package=old)
+        self.assertEqual(result["trace"], ev.digest(self.directory / "trace.json"))
+        for path in (old / "app" / "dotnet" / ".." / "coreclr.dll",
+                     old / "app" / "dotnet" / "shared" / "Microsoft.NETCore.App" / "10.0.2" / "coreclr.dll",
+                     self.app / "dotnet" / "shared" / "Microsoft.NETCore.App" / "10.0.1" / "coreclr.dll"):
+            modules["coreclr.dll"] = str(path)
+            write(self.directory / "trace.json", self.trace)
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "runtime"):
+                ev.review(self.directory, self.package, self.identity, captured_package=old)
+
+    def test_relocation_binds_report_to_capture_environment_and_command(self):
+        old = PureWindowsPath("W:/历史 目录/game")
+        report = self.directory / "report.json"
+        environment = self.directory / "environment.json"
+        argv = ["verify.py", "--package", str(old), "--pin", self.pin, "--out", "W:/test"]
+        write(environment, {"argv": argv})
+        write(report, {"environment": ev.digest(environment)})
+        frozen = ev.digest(report)
+        verify.check_relocation(self.directory, old, frozen, self.pin, False)
+        for original, digest, pin, half in (
+            (old / "other", frozen, self.pin, False), (old / "..", frozen, self.pin, False),
+            (PureWindowsPath("game"), frozen, self.pin, False), (old, "0" * 64, self.pin, False),
+            (old, frozen, "1" * 64, False), (old, frozen, self.pin, True),
+        ):
+            with self.subTest(original=original, digest=digest, pin=pin, half=half), self.assertRaises(ValueError):
+                verify.check_relocation(self.directory, original, digest, pin, half)
+        write(environment, {"argv": argv + ["--package", str(old)]})
+        with self.assertRaisesRegex(ValueError, "environment"):
+            verify.check_relocation(self.directory, old, frozen, self.pin, False)
+        write(report, {"environment": ev.digest(environment)})
+        with self.assertRaisesRegex(ValueError, "capture option"):
+            verify.check_relocation(self.directory, old, ev.digest(report), self.pin, False)
 
     def test_timer_resolution_is_not_missing_data(self):
         rows = [ev.parse(line) for line in (self.directory / "stdout.log").read_text().splitlines()]

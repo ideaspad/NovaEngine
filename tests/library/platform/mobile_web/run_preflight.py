@@ -4,7 +4,7 @@ Verifies all offline and host-side prerequisites before physical Android Chrome
 and iOS Safari execution:
   1. Frozen LBSHIP-03 desktop matrix.json SHA-256 pin & 4-package kit binding
   2. Local loopback TCP bind/roundtrip/close capability (127.0.0.1:0)
-  3. ADB physical Android device discovery (filtering out emulators / qemu=1 /
+  3. ADB physical ARM64 Android device discovery (filtering out emulators /
      unauthorized / offline devices) and optional read-only iOS device probe
   4. check_screenshots.py PNG decoder + 25-point pixel verifier self-check
   5. check_webgl2_capabilities.py WebGL2/lifecycle/memory/audio verifier
@@ -47,7 +47,6 @@ DEFAULT_FROZEN_B3_PIN = cmm.DEFAULT_FROZEN_B3_PIN
 
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _DRIVE_RELATIVE_RE = re.compile(r"^[A-Za-z]:(?![\\/])")
-_SIMULATOR_TOKENS = ("simulator", "emulator", "virtual")
 
 
 class PreflightError(vm.MobileWebError):
@@ -278,43 +277,42 @@ def check_adb_devices(
     non_ready: list[dict[str, str]] = []
 
     def getprop(serial: str, prop: str) -> str:
-        try:
-            r = runner(
-                base + ["-s", serial, "shell", "getprop", prop],
-                capture_output=True,
-                text=True,
-                timeout=5.0,
-                check=False,
-            )
-            return r.stdout.strip() if r.returncode == 0 else ""
-        except (OSError, subprocess.SubprocessError):
-            return ""
+        r = runner(base + ["-s", serial, "shell", "getprop", prop],
+                   capture_output=True, text=True, timeout=5.0, check=False)
+        # A failed query must not be mistaken for an unset QEMU property.
+        r.check_returncode()
+        return r.stdout.strip()
 
     for rec in sorted(parsed, key=lambda r: r["serial"]):
         serial = rec["serial"]
         state = rec["state"]
-        if serial.startswith("emulator-"):
-            emulators.append({"serial": serial, "state": state, "reason": "emulator serial rejected"})
+        reason = vm.android_emulator_reason(serial)
+        if reason:
+            emulators.append({"serial": serial, "state": state, "reason": reason})
             continue
         if state != "device":
             non_ready.append({"serial": serial, "state": state})
             continue
-        qemu = getprop(serial, "ro.kernel.qemu")
-        model = getprop(serial, "ro.product.model") or rec["model"]
-        os_rel = getprop(serial, "ro.build.version.release")
-        abi = getprop(serial, "ro.product.cpu.abi")
-        if qemu == "1" or any(tok in model.casefold() for tok in _SIMULATOR_TOKENS):
-            emulators.append({
-                "serial": serial,
-                "state": state,
-                "model": model,
-                "reason": "ro.kernel.qemu=1 or emulator model rejected",
-            })
+        try:
+            model = getprop(serial, "ro.product.model")
+            os_rel = getprop(serial, "ro.build.version.release")
+            abi = getprop(serial, "ro.product.cpu.abi")
+            reason = vm.android_emulator_reason(serial, model, hardware=getprop(serial, "ro.hardware"),
+                                                kernel_qemu=getprop(serial, "ro.kernel.qemu"),
+                                                boot_qemu=getprop(serial, "ro.boot.qemu"))
+        except (OSError, subprocess.SubprocessError):
+            non_ready.append({"serial": serial, "state": state, "reason": "getprop failed"})
+            continue
+        if reason:
+            emulators.append({"serial": serial, "state": state, "model": model, "reason": reason})
+            continue
+        if abi != vm.ANDROID_DEVICE_ABI or not model or not os_rel:
+            non_ready.append({"serial": serial, "state": state, "reason": "ARM64 ABI, model and OS required"})
             continue
         physical.append({
             "serial": serial,
             "model": model,
-            "osVersion": f"Android {os_rel}" if os_rel else "",
+            "osVersion": f"Android {os_rel}",
             "abi": abi,
         })
 
@@ -329,7 +327,7 @@ def check_adb_devices(
         }
     reason = "no authorized physical Android device attached"
     if non_ready:
-        reason = f"no ready physical Android device (found {len(non_ready)} unauthorized/offline)"
+        reason = f"no ready physical Android ARM64 device ({len(non_ready)} unavailable or incompatible)"
     elif emulators:
         reason = f"only emulator device(s) detected ({len(emulators)}); physical ARM64 hardware required"
     return {
@@ -384,11 +382,14 @@ def check_ios_devices(
             "reason": f"idevice_id exited {proc.returncode}: {proc.stderr.strip()}",
         }
 
-    udids = sorted({
-        line.strip()
-        for line in proc.stdout.splitlines()
-        if line.strip() and not any(tok in line.casefold() for tok in _SIMULATOR_TOKENS)
-    })
+    udids = sorted({line for line in proc.stdout.splitlines() if line.strip()})
+    if any(not vm.is_ios_udid(udid) for udid in udids):
+        return {
+            "status": "BLOCKED",
+            "probeToolAvailable": True,
+            "physicalDevices": [],
+            "reason": "idevice_id returned an invalid USB UDID list",
+        }
     if udids:
         return {
             "status": "READY",
@@ -500,7 +501,7 @@ def _build_self_check_webgl2_report(matrix_info: dict[str, Any] | None) -> dict[
             "platform": "iPhone",
             "maxTouchPoints": 5,
             "deviceModel": "iPhone 15",
-            "deviceId": "preflight-selftest-ios",
+            "deviceId": "00008120-0011223344556677",  # synthetic self-test only
             "osVersion": "iOS 18.2",
             "browserVersion": "Safari 18.2",
             "webglVendor": "Apple Inc.",

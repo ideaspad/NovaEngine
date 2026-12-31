@@ -33,7 +33,7 @@ SOURCES = [
         "resources.cpp", "residency.cpp", "batches.cpp", "texture_port.cpp", "retired.cpp",
     )),
     *(GRAPHICS / "src" / name for name in (
-        "graphics.cpp", "retire.cpp", "images.cpp", "packet.cpp",
+        "graphics.cpp", "retire.cpp", "images.cpp", "packet.cpp", "vertices.cpp",
     )),
 ]
 INCLUDES = [

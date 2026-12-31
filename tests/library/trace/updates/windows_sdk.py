@@ -40,6 +40,7 @@ def arguments():
     mode.add_argument("--from-sdk", type=Path)
     parser.add_argument("--apps", action="store_true")
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--vs-root", type=Path)
     parser.add_argument("--jobs", type=int, choices=range(1, 7), default=1)
     args = parser.parse_args()
     if args.from_sdk and not args.apps:
@@ -296,7 +297,7 @@ def main():
     else:
         check_packages(origin)
     work.mkdir(parents=True)
-    run = trace.BuildRun(work, args.jobs)
+    run = trace.BuildRun(work, args.jobs, vs_root=args.vs_root)
     records = work / "records.cmake"
     records.write_text('string(APPEND CMAKE_CXX_COMPILE_OBJECT " /sourceDependencies <OBJECT>.json")\n',
                        encoding="utf-8")

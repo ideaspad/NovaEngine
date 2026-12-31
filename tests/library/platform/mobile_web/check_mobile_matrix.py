@@ -14,6 +14,8 @@ Explicit synthetic screenshot controls are for offline checks only.
 For a Chrome capture, pass --session, --screenshots and --capture for the
 same run, each pinned independently. The capture binds the full CDP exchange
 and driver actions to both the session and its screenshot manifest.
+For Safari, --safari-replay adds a byte-for-byte reconstruction from pinned
+HTTP, observation and console files to the session and screenshot checks.
 
 Honestly emits verdict="BLOCKED" (exit 2) whenever physical mobile runs or
 pinned screenshot sets are absent or incomplete, verdict="PASSED" (exit 0)
@@ -38,6 +40,7 @@ if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
 import check_screenshots as cs
+import run_ios_safari as safari
 import verify_mobile as vm
 
 MATRIX_REPORT_SCHEMA = "nova.platform.mobile_web.matrix_report.v1"
@@ -55,6 +58,8 @@ _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _DRIVE_RELATIVE_RE = re.compile(r"^[A-Za-z]:(?![\\/])")
 _REQUIRED_ORIENTATIONS = sorted(cs.VALID_ORIENTATIONS)
 _REQUIRED_COLORS = sorted(cs.VALID_COLORS)
+PinnedFile = tuple[Path, str]
+SafariInputs = tuple[PinnedFile, PinnedFile, PinnedFile]
 
 
 class MobileMatrixError(vm.MobileWebError):
@@ -411,6 +416,8 @@ def _verify_bound_screenshot_manifest(
     manifest_pin: str,
     session_inputs: dict[tuple[str, str], tuple[Path, str]],
     replay: dict | None = None,
+    *,
+    safari_cells: set[tuple[str, str]] | None = None,
 ) -> tuple[str, str, dict[str, Any]]:
     # Select the verified session by identity, never by input order. A
     # standalone manifest still contributes to the missing-evidence report.
@@ -424,6 +431,8 @@ def _verify_bound_screenshot_manifest(
     target, pkg_key = manifest.get("browserTarget"), manifest.get("packageKey")
     _require(_is_str(target) and _is_str(pkg_key), "missing screenshot target or package")
     session_path, session_pin = session_inputs.get((target, pkg_key), (None, None))
+    if safari_cells and (target, pkg_key) in safari_cells:
+        _require("sessionPin" in manifest, "Safari replay requires sessionPin in screenshot manifest")
     if "sessionPin" in manifest:
         _require(_is_digest(manifest["sessionPin"]) and
                  (session_pin is None or manifest["sessionPin"] == session_pin),
@@ -477,6 +486,33 @@ def _verify_bound_screenshot_manifest(
     return target, pkg_key, verdict
 
 
+def _replay_safari(
+    info: dict[str, Any],
+    specs: list[SafariInputs],
+    sessions: dict[tuple[str, str], dict[str, Any]],
+) -> dict[tuple[str, str], dict[str, str]]:
+    results = {}
+    for capture, observations, console in specs:
+        _require(info.get("archives") is not None, "Safari replay requires a frozen desktop archive")
+        try:
+            session = safari.replay_safari_session(info, capture, observations, console)
+            pin = _sha256_bytes(safari.canonical_json_bytes(session))
+        except (OSError, ValueError, TypeError, KeyError, RecursionError, OverflowError) as exc:
+            raise MobileMatrixError(f"Safari replay failed ({capture[0]}): {exc}") from exc
+        cell = session["browserTarget"], session["packageKey"]
+        _require(cell not in results, f"duplicate Safari replay for {cell}")
+        _require(cell in sessions, f"Safari replay requires matching --session for {cell}")
+        _require(pin == sessions[cell]["sessionPin"], f"Safari replay sessionPin mismatch for {cell}")
+        results[cell] = {
+            "deviceExecution": "not_run",
+            "capturePin": capture[1],
+            "observationsPin": observations[1],
+            "consolePin": console[1],
+            "sessionPin": pin,
+        }
+    return results
+
+
 def evaluate_mobile_matrix(
     matrix_path: Path,
     matrix_pin: str,
@@ -484,6 +520,7 @@ def evaluate_mobile_matrix(
     screenshot_specs: list[tuple[Path, str]] | None = None,
     *,
     capture_specs: list[tuple[Path, str]] | None = None,
+    safari_specs: list[SafariInputs] | None = None,
 ) -> dict[str, Any]:
     """Evaluate the 8-cell LBSHIP-05 mobile browser matrix against a frozen LBSHIP-03 matrix.json."""
     _require(_is_digest(matrix_pin), f"invalid matrix pin: {matrix_pin!r}")
@@ -499,7 +536,7 @@ def evaluate_mobile_matrix(
     try:
         matrix_info = vm.load_frozen_web_matrix(matrix_path, matrix_pin)
         gate_result = vm.verify_gate(matrix_path, matrix_pin, session_specs)
-    except vm.MobileWebError as exc:
+    except (vm.MobileWebError, OSError) as exc:
         raise MobileMatrixError(str(exc)) from exc
 
     sessions_by_cell: dict[tuple[str, str], dict[str, Any]] = {}
@@ -524,6 +561,7 @@ def evaluate_mobile_matrix(
         _require(replay["manifestPin"] not in replays, "duplicate capture for the same manifest")
         replays[replay["manifestPin"]] = replay
 
+    safari_replays = _replay_safari(matrix_info, safari_specs or [], sessions_by_cell)
     screenshots_by_cell: dict[tuple[str, str], dict[str, Any]] = {}
     seen_manifest_pins: set[str] = set()
     shot_sha_target: dict[str, str] = {}
@@ -532,6 +570,7 @@ def evaluate_mobile_matrix(
         seen_manifest_pins.add(mpin)
         target, pkg_key, shot_verdict = _verify_bound_screenshot_manifest(
             matrix_info, mpath, mpin, session_inputs, replays.get(mpin),
+            safari_cells=set(safari_replays),
         )
         cell = (target, pkg_key)
         _require(
@@ -547,6 +586,10 @@ def evaluate_mobile_matrix(
             )
             shot_sha_target[shot_sha] = target
         screenshots_by_cell[cell] = shot_verdict
+
+    for cell, replay in safari_replays.items():
+        _require(cell in screenshots_by_cell, f"Safari replay requires matching --screenshots for {cell}")
+        replay["manifestPin"] = screenshots_by_cell[cell]["manifestPin"]
 
     # Assemble canonical 8-cell table
     cells: dict[str, dict[str, Any]] = {}
@@ -623,6 +666,8 @@ def evaluate_mobile_matrix(
             "session": session_summary,
             "screenshots": screenshot_summary,
         }
+        if (target, pkg_key) in safari_replays:
+            cells[cell_id]["safariReplay"] = safari_replays[target, pkg_key]
 
     verified_session_count = len(sessions_by_cell)
     verified_screenshot_count = len(screenshots_by_cell)
@@ -704,6 +749,11 @@ def main(argv: list[str] | None = None) -> int:
         "--capture", action="append", default=[], metavar="PATH=SHA256",
         help="Replay a Chrome capture.json with its matching --session and --screenshots",
     )
+    parser.add_argument(
+        "--safari-replay", action="append", default=[], nargs=3,
+        metavar=("HTTP=SHA256", "OBSERVATIONS=SHA256", "CONSOLE=SHA256"),
+        help="Rebuild a pinned Safari session and verify its session-bound screenshots, once per package",
+    )
     parser.add_argument("--inputs", type=Path, help="Optional pinned matrix_inputs.v1 JSON bundle")
     parser.add_argument("--inputs-pin", help="Expected SHA-256 of --inputs JSON bundle")
     parser.add_argument("--out", type=Path, help="Optional exclusive output path for canonical JSON report")
@@ -713,6 +763,11 @@ def main(argv: list[str] | None = None) -> int:
         session_specs = [parse_pinned_spec(item, "--session") for item in args.session]
         screenshot_specs = [parse_pinned_spec(item, "--screenshots") for item in args.screenshots]
         capture_specs = [parse_pinned_spec(item, "--capture") for item in args.capture]
+        safari_specs = [
+            (parse_pinned_spec(http, "Safari HTTP"), parse_pinned_spec(obs, "Safari observations"),
+             parse_pinned_spec(log, "Safari console"))
+            for http, obs, log in args.safari_replay
+        ]
         if args.inputs is not None:
             _require(args.inputs_pin is not None, "--inputs requires --inputs-pin")
             bundle_sessions, bundle_shots = load_pinned_matrix_inputs(
@@ -731,6 +786,7 @@ def main(argv: list[str] | None = None) -> int:
             session_specs=session_specs,
             screenshot_specs=screenshot_specs,
             capture_specs=capture_specs,
+            safari_specs=safari_specs,
         )
         if args.out is not None:
             write_report_exclusive(args.out, report)

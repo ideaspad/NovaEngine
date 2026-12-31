@@ -162,7 +162,7 @@ def build_env(out: Path) -> dict:
             f"BINARYEN_ROOT = r'{emxx_dir.parent}'\n"
             f"NODE_JS = r'{Path(node).resolve() if Path(node).is_file() else node}'\n"
             f"CACHE = r'{em_cache}'\n",
-            encoding="ascii",
+            encoding="utf-8",
         )
         env["EM_CONFIG"] = str(cfg_path)
     return env

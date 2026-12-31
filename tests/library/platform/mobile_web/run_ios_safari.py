@@ -42,6 +42,7 @@ from verify_mobile import (  # noqa: E402
     _verify_device_environment,
     _verify_events,
     _verify_http_responses,
+    is_ios_udid,
     load_frozen_web_matrix,
     verify_safari_downloads,
     validate_ios_safari_user_agent,
@@ -114,11 +115,7 @@ def validate_ios_safari_environment(env: object) -> dict[str, Any]:
 
 def probe_physical_ios_ideviceinfo(ideviceinfo: Path, udid: str) -> dict[str, Any]:
     """Probe a physical USB-attached iOS device via libimobiledevice `ideviceinfo`."""
-    _require(_is_str(udid) and udid.strip(), f"empty iOS UDID rejected: {udid!r}")
-    udid = udid.strip()
-    _require(not any(tok in udid.casefold() for tok in ("simulator", "emulator"))
-             and not udid.casefold().startswith(("sim-", "emulator-")),
-             f"simulator or emulator UDID rejected: {udid!r}")
+    _require(is_ios_udid(udid), "invalid physical iOS UDID")
     _check_plain(ideviceinfo)
     exe = ideviceinfo.resolve()
     _check_plain(exe)
@@ -132,7 +129,11 @@ def probe_physical_ios_ideviceinfo(ideviceinfo: Path, udid: str) -> dict[str, An
     for line in proc.stdout.splitlines():
         if ":" in line:
             key, val = line.split(":", 1)
-            props[key.strip()] = val.strip()
+            key = key.strip()
+            if key in ("UniqueDeviceID", "DeviceClass", "ProductType", "ProductName", "ProductVersion",
+                       "CPUArchitecture", "HardwarePlatform"):
+                _require(key not in props, f"duplicate ideviceinfo field: {key}")
+                props[key] = val.strip()
 
     reported_udid = props.get("UniqueDeviceID", "")
     _require(reported_udid == udid,
@@ -167,11 +168,7 @@ def probe_physical_ios_devicectl(
     xcrun: Path | None = None,
 ) -> dict[str, Any]:
     """Verify a physical iOS device from `xcrun devicectl list devices --json-output`."""
-    _require(_is_str(udid) and udid.strip(), f"empty iOS UDID rejected: {udid!r}")
-    udid = udid.strip()
-    _require(not any(tok in udid.casefold() for tok in ("simulator", "emulator"))
-             and not udid.casefold().startswith(("sim-", "emulator-")),
-             f"simulator or emulator UDID rejected: {udid!r}")
+    _require(is_ios_udid(udid), "invalid physical iOS UDID")
 
     if devicectl_json is not None:
         _check_plain(devicectl_json)
@@ -202,7 +199,7 @@ def probe_physical_ios_devicectl(
     devices = result_block.get("devices")
     _require(isinstance(devices, list), "devicectl output missing result.devices list")
 
-    matched = None
+    matches = []
     for entry in devices:
         if not isinstance(entry, dict):
             continue
@@ -210,15 +207,16 @@ def probe_physical_ios_devicectl(
         if not isinstance(hw, dict):
             continue
         if hw.get("udid") == udid or entry.get("identifier") == udid:
-            matched = entry
-            break
-    _require(matched is not None, f"physical iOS device {udid!r} not found in devicectl output")
+            matches.append(entry)
+    _require(len(matches) == 1, f"expected one devicectl record for the UDID, found {len(matches)}")
+    matched = matches[0]
 
     hw = matched.get("hardwareProperties") or {}
     dev_props = matched.get("deviceProperties") or {}
     conn_props = matched.get("connectionProperties") or {}
     _require(isinstance(hw, dict) and isinstance(dev_props, dict) and isinstance(conn_props, dict),
              "malformed devicectl device entry")
+    _require(hw.get("udid", matched.get("identifier")) == udid, "devicectl hardware UDID mismatch")
 
     reality = hw.get("reality")
     _require(_is_str(reality) and reality.casefold() == "physical",
@@ -230,16 +228,16 @@ def probe_physical_ios_devicectl(
     _require(_is_str(device_type) and device_type in ("iPhone", "iPad"),
              f"unsupported iOS deviceType rejected: {device_type!r}")
     pairing = conn_props.get("pairingState")
-    if pairing is not None:
-        _require(_is_str(pairing) and pairing.casefold() == "paired",
-                 f"iOS device {udid!r} is not paired (pairingState={pairing!r})")
+    _require(_is_str(pairing) and pairing.casefold() == "paired",
+             f"iOS device {udid!r} is not paired (pairingState={pairing!r})")
 
     os_ver_num = dev_props.get("osVersionNumber")
     _require(_is_str(os_ver_num) and os_ver_num.strip(), "devicectl missing deviceProperties.osVersionNumber")
     os_prefix = "iPadOS" if device_type == "iPad" else "iOS"
     model = hw.get("marketingName") or hw.get("productType") or ""
-    cpu_type = hw.get("cpuType") or {}
-    abi = cpu_type.get("name") if isinstance(cpu_type, dict) else None
+    cpu_type = hw.get("cpuType")
+    abi = cpu_type.get("name") if isinstance(cpu_type, dict) else cpu_type
+    _require(_is_str(abi) and abi.strip(), "devicectl missing physical CPU architecture")
 
     return validate_ios_device_info({
         "deviceId": udid,
@@ -783,10 +781,14 @@ def assemble_ios_safari_session(
     }
 
 
+def canonical_json_bytes(payload: dict[str, Any]) -> bytes:
+    return (json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
+
+
 def _write_json_new(path: Path, payload: dict[str, Any]) -> str:
     _require(not os.path.lexists(path), f"refusing to overwrite existing output: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
-    raw = (json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
+    raw = canonical_json_bytes(payload)
     with path.open("xb") as stream:
         stream.write(raw)
     return _sha256_bytes(raw)
@@ -822,10 +824,69 @@ def _resolve_device_from_args(args: argparse.Namespace) -> dict[str, Any]:
     return validate_ios_device_info(raw_device)
 
 
-def _assemble_cli(argv: list[str]) -> int:
-    """Combine independently pinned inputs from one completed Safari run, without starting a server."""
+def replay_safari_session(
+    info: dict[str, Any],
+    capture_spec: tuple[Path, str],
+    observations_spec: tuple[Path, str],
+    console_spec: tuple[Path, str],
+    *,
+    package_key: str | None = None,
+) -> dict[str, Any]:
+    """Rebuild a session from independently pinned originals without serving or writing files."""
     from check_touch_rotation_lifecycle import verify_capture_log_data
 
+    capture = load_pinned_http_capture(*capture_spec)
+    observed = _load_pinned_json(*observations_spec)
+    console, console_pin = console_spec
+    if package_key is None:
+        package_key = capture.get("packageKey")
+    _require(_is_str(package_key) and package_key in info["builds"], "unknown Safari packageKey")
+    _require(observed.get("schema") == SESSION_SCHEMA and observed.get("events") == [],
+             "use the completed template with events left empty for the pinned console log")
+    _require(capture.get("browserTarget") == BROWSER_TARGET and capture.get("packageKey") == package_key,
+             "Safari capture is for a different target or package")
+    _require(observed.get("serverClosed") is True, "template does not record server shutdown")
+    for key in ("matrixPin", "browserTarget", "packageKey", "receiptPin", "buildId"):
+        _require(observed.get(key) == capture.get(key), f"template {key} mismatch with HTTP capture")
+    _require(capture.get("syntheticControlOnly", False) is False and
+             observed.get("syntheticControlOnly", False) is False,
+             "synthetic controls cannot supply a physical Safari session")
+    env, observation = observed.get("environment"), observed.get("observation")
+    _require(isinstance(env, dict) and isinstance(observation, dict) and "rotation" in observation,
+             "complete environment and observation.rotation before assembly")
+    _require("novaInspectAfterStop" in observation and observation["novaInspectAfterStop"] is None,
+             "missing or inconsistent post-stop observation")
+    uas = capture.get("observedUserAgents")
+    _require(isinstance(uas, list) and uas and all(ua == env.get("userAgent") for ua in uas),
+             "Safari user agent does not match the HTTP capture")
+    # Re-create immutable fields with the same defaults and explicit browser version
+    # used by the server. Validate observations separately as 200.0 == 200 in Python.
+    expected = build_session_template(
+        info, package_key, capture.get("device"), capture.get("httpResponses"),
+        server_closed=True, observed_user_agents=uas,
+    )
+    for key, value in expected["environment"].items():
+        if key not in ("maxTouchPoints", "webglVendor", "webglRenderer"):
+            _require(key in env and env[key] == value, f"template environment.{key} mismatch")
+    build = info["builds"][package_key]
+    _validate_captured_http_responses(observed.get("httpResponses"), build["files"], build["profile"],
+                                      require_complete=True)
+    _require(observed["httpResponses"] == expected["httpResponses"], "template httpResponses mismatch")
+    _check_plain(console)
+    _require(console.is_file() and _is_digest(console_pin), "invalid console file or pin")
+    raw = console.read_bytes()
+    _require(_sha256_bytes(raw) == console_pin, "console digest mismatch")
+    text = raw.decode("utf-8")
+    events = parse_nova_web_console_lines(text)
+    _require(len(events) == sum(bool(re.search(r"\bNOVA_WEB\b", line)) for line in text.splitlines()),
+             "malformed NOVA_WEB entry in console log")
+    session = assemble_ios_safari_session(info, capture, env, events, observation)
+    verify_capture_log_data(session, matrix_info=info)
+    return session
+
+
+def _assemble_cli(argv: list[str]) -> int:
+    """Combine independently pinned inputs from one completed Safari run, without starting a server."""
     parser = argparse.ArgumentParser(
         prog="run_ios_safari.py assemble",
         description="Replay the HTTP capture, completed observation template and raw Safari console export.",
@@ -839,49 +900,10 @@ def _assemble_cli(argv: list[str]) -> int:
     try:
         _require(not os.path.lexists(args.out), f"refusing to overwrite existing output: {args.out}")
         info = load_frozen_web_matrix(args.matrix, args.matrix_pin)
-        capture = load_pinned_http_capture(args.capture, args.capture_pin)
-        observed = _load_pinned_json(args.observations, args.observations_pin)
-        _require(observed.get("schema") == SESSION_SCHEMA and observed.get("events") == [],
-                 "use the completed template with events left empty for the pinned console log")
-        _require(capture.get("browserTarget") == BROWSER_TARGET and capture.get("packageKey") == args.package_key,
-                 "Safari capture is for a different target or package")
-        _require(observed.get("serverClosed") is True, "template does not record server shutdown")
-        for key in ("matrixPin", "browserTarget", "packageKey", "receiptPin", "buildId"):
-            _require(observed.get(key) == capture.get(key), f"template {key} mismatch with HTTP capture")
-        _require(capture.get("syntheticControlOnly", False) is False and
-                 observed.get("syntheticControlOnly", False) is False,
-                 "synthetic controls cannot supply a physical Safari session")
-        env, observation = observed.get("environment"), observed.get("observation")
-        _require(isinstance(env, dict) and isinstance(observation, dict) and "rotation" in observation,
-                 "complete environment and observation.rotation before assembly")
-        _require("novaInspectAfterStop" in observation and observation["novaInspectAfterStop"] is None,
-                 "missing or inconsistent post-stop observation")
-        uas = capture.get("observedUserAgents")
-        _require(isinstance(uas, list) and uas and all(ua == env.get("userAgent") for ua in uas),
-                 "Safari user agent does not match the HTTP capture")
-        # Re-create immutable fields with the same defaults and explicit browser version
-        # used by the server. Validate observations separately as 200.0 == 200 in Python.
-        expected = build_session_template(
-            info, args.package_key, capture.get("device"), capture.get("httpResponses"),
-            server_closed=True, observed_user_agents=uas,
+        session = replay_safari_session(
+            info, (args.capture, args.capture_pin), (args.observations, args.observations_pin),
+            (args.console, args.console_pin), package_key=args.package_key,
         )
-        for key, value in expected["environment"].items():
-            if key not in ("maxTouchPoints", "webglVendor", "webglRenderer"):
-                _require(key in env and env[key] == value, f"template environment.{key} mismatch")
-        build = info["builds"][args.package_key]
-        _validate_captured_http_responses(observed.get("httpResponses"), build["files"], build["profile"],
-                                          require_complete=True)
-        _require(observed["httpResponses"] == expected["httpResponses"], "template httpResponses mismatch")
-        _check_plain(args.console)
-        _require(args.console.is_file() and _is_digest(args.console_pin), "invalid console file or pin")
-        raw = args.console.read_bytes()
-        _require(_sha256_bytes(raw) == args.console_pin, "console digest mismatch")
-        text = raw.decode("utf-8")
-        events = parse_nova_web_console_lines(text)
-        _require(len(events) == sum(bool(re.search(r"\bNOVA_WEB\b", line)) for line in text.splitlines()),
-                 "malformed NOVA_WEB entry in console log")
-        session = assemble_ios_safari_session(info, capture, env, events, observation)
-        verify_capture_log_data(session, matrix_info=info)
         session_pin = _write_json_new(args.out, session)
     except (OSError, ValueError, TypeError, KeyError, RecursionError, OverflowError) as exc:
         print(f"Safari session assembly failed: {exc}", file=sys.stderr)

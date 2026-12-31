@@ -56,6 +56,14 @@ def check_resolver(generator, manifest):
     reject("overflow", lambda d, m: m["types"][0].update(guid="a" * 17), "invalid value")
     reject("source", lambda d, m: m["sources"].update(game=["../escape.cpp"]), "invalid value")
     reject("entry", lambda d, m: m["types"][0].update(game="Bad();"), "invalid value")
+    for target, entry in (("game", "project::new"), ("tool", "class::provider"),
+                          ("tool", "project::requires::provider"), ("game", "co_await"),
+                          ("game", "project::or_eq"), ("tool", "project::impl__hidden")):
+        reject(f"reserved-{entry}", lambda d, m: m["types"][0].update({target: entry}),
+               f"Glow.types[0].{target}", "reserved C++ identifier", entry, target=target)
+    near = deepcopy(manifest)
+    near["definitions"][2]["types"][0].update(game="project::New::newFactory", tool="project::new")
+    require("&::project::New::newFactory" in generator.render(plan(near)), "valid entry rejected")
     reject("removeReferenced", lambda d, m: d.update(modules=["RuntimeCore"]),
            "fx.json", "nodes[0].component", "Halo", "Glow")
 
@@ -80,6 +88,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--sdk", type=Path, required=True)
+    parser.add_argument("--vs-root", type=Path)
     args = parser.parse_args()
     source = Path(__file__).resolve().parent
     root = source.parents[2]
@@ -109,17 +118,18 @@ def main():
     tools = importlib.util.spec_from_file_location("embed", source.parent / "embed/run_isolated.py")
     embed = importlib.util.module_from_spec(tools)
     tools.loader.exec_module(embed)
-    env = embed.toolchain(out)
+    env = embed.toolchain(out, args.vs_root)
 
     def run(label, *cmd, error=None):
         command = [str(arg) for arg in cmd]
         command[0] = shutil.which(command[0], path=env["PATH"]) or command[0]
         log = out / (label + ".log")
         print(label, flush=True)
-        with log.open("wb") as handle:
+        with log.open("wb") as handle, embed.command_work(out, command[0]) as cwd:
             handle.write((subprocess.list2cmdline(command) + "\n").encode())
+            handle.write(f"cwd={cwd}\n".encode())
             handle.flush()
-            result = subprocess.run(command, cwd=out, env=env, stdout=handle, stderr=subprocess.STDOUT)
+            result = subprocess.run(command, cwd=cwd, env=env, stdout=handle, stderr=subprocess.STDOUT)
         report = log.read_text(encoding="utf-8", errors="replace")
         if error is None:
             require(result.returncode == 0, report[-3000:])

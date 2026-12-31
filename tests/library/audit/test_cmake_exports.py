@@ -23,7 +23,9 @@ REAL_REPO_ROOT = auditor.default_repo_root()
 
 # All CMake files belonging to the 9 canonical SPEC-010 LIB packages.
 CLONE_FILES: tuple[str, ...] = (
+    "cmake/NovaMsvcIncludes.cmake",
     "cmake/library/CMakeLists.txt",
+    "cmake/library/NovaWindowsCompiler.cmake",
     "cmake/library/nova_runtime.cmake",
     "cmake/library/NovaRuntimeConfig.cmake.in",
     "engine/extension/package/CMakeLists.txt",
@@ -423,8 +425,25 @@ class LiveRepoCMakeExportsTests(unittest.TestCase):
         report = auditor.audit_cmake_exports(REAL_REPO_ROOT, require_all_canonical=True)
         self.assertTrue(report.passed, report.to_text(verbose=True))
         self.assertEqual(len(report.findings), 0)
-        self.assertEqual(len(report.packages), 9)
-        self.assertEqual(sum(len(p.targets) for p in report.packages), 11)
+        # The live checkout also ships the SPEC-011 effects and UI exports.
+        # Keep the isolated SPEC-010 fixture above pinned to its original set.
+        expected = {
+            "NovaMetadata": ["Metadata"],
+            "NovaModules": ["Modules", "Services"],
+            "NovaRuntime": ["Runtime"],
+            "NovaResources": ["Resources", "WorldResources"],
+            "NovaWorld": ["World"],
+            "NovaLanguage": ["Language"],
+            "NovaCoreClr": ["CoreClr"],
+            "NovaGraphics": ["Graphics"],
+            "NovaTrace": ["Trace"],
+            "NovaEffects": ["Effects"],
+            "NovaUiLayout": ["UiBinding", "UiControls", "UiImeWin32", "UiLayout", "UiTextWin32"],
+        }
+        self.assertCountEqual([p.name for p in report.packages], list(expected))
+        for package in report.packages:
+            with self.subTest(package=package.name):
+                self.assertCountEqual([t.export_name for t in package.targets], expected[package.name])
 
 
 if __name__ == "__main__":

@@ -149,7 +149,7 @@ class RealRepoParityTests(unittest.TestCase):
         self.assertEqual(report.checks_passed, report.checks_total)
         self.assertEqual(report.checks_total, 11)
         self.assertEqual(report.matrix["abiVersion"], 1)
-        self.assertEqual(report.matrix["runtimeVersion"], 1)
+        self.assertEqual(report.matrix["runtimeVersion"], 2)
         self.assertEqual(report.matrix["callConvention"], "cdecl")
         self.assertEqual(report.matrix["abiStatusCount"], 17)
         self.assertEqual(report.matrix["runtimeStatusCount"], 13)
@@ -310,7 +310,7 @@ class NegativeMutationTests(unittest.TestCase):
     def test_cli_returns_nonzero_on_failure(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = _clone_audited_files(Path(tmp))
-            _mutate_text(root, "runtime_hpp", "kRuntimeVersion = 1;", "kRuntimeVersion = 2;")
+            _mutate_text(root, "runtime_hpp", "kRuntimeVersion = 2;", "kRuntimeVersion = 1;")
             buf = io.StringIO()
             with redirect_stdout(buf):
                 rc = parity.main(["--repo-root", str(root), "--json"])
@@ -465,7 +465,7 @@ class NegativeMutationTests(unittest.TestCase):
 
     def test_abi_runtime_version_drift_detected(self) -> None:
         def mutate(root: Path) -> None:
-            _mutate_abi_json(root, lambda d: d.__setitem__("runtimeVersion", 2))
+            _mutate_abi_json(root, lambda d: d.__setitem__("runtimeVersion", 1))
 
         report = self._run_mutated(mutate)
         self._assert_has_code(report, "runtime_version_mismatch")
@@ -597,7 +597,7 @@ class NegativeMutationTests(unittest.TestCase):
 
     def test_runtime_version_constant_drift_detected(self) -> None:
         def mutate(root: Path) -> None:
-            _mutate_text(root, "runtime_hpp", "kRuntimeVersion = 1;", "kRuntimeVersion = 3;")
+            _mutate_text(root, "runtime_hpp", "kRuntimeVersion = 2;", "kRuntimeVersion = 3;")
 
         report = self._run_mutated(mutate)
         self._assert_has_code(report, "runtime_version_mismatch")

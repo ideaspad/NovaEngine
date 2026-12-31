@@ -77,6 +77,13 @@ bool CheckWorkers() {
     CHECK(RunHeadlessFrame(runtime, {10}, {}, report) == Status::Ok);
     CHECK(results.calls == 1 && results.settlements == 1 && results.status == Status::Ok);
     CHECK(results.value == (firstWon ? 11u : 22u));
+    FrameToken token{};
+    CHECK(BeginFrame(runtime, {11}, token) == Status::Ok);
+    Status inspected{};
+    std::thread observer([token, &inspected] { inspected = ValidateFrame(token.runtime, token); });
+    observer.join();
+    CHECK(inspected == Status::WrongThread && ValidateFrame(runtime, token) == Status::Ok);
+    CHECK(EndFrame(runtime, token, report) == Status::Ok && ValidateFrame(runtime, token) == Status::Stale);
     CHECK(Close(runtime));
     CHECK(Open(runtime));
     Status late{};
@@ -96,12 +103,15 @@ struct Routes {
     unsigned game = 0;
     unsigned injected = 0;
     uint32_t gameCode = 0;
+    InputEdge lastUi{};
+    InputEdge lastGame{};
     Status nested = Status::Ok;
 };
 
 bool Ui(void* context, const InputEdge& edge) noexcept {
     Routes& routes = *static_cast<Routes*>(context);
     ++routes.ui;
+    routes.lastUi = edge;
     routes.nested = RouteInput(routes.frame, {});
     return edge.code == 63;
 }
@@ -109,6 +119,7 @@ bool Ui(void* context, const InputEdge& edge) noexcept {
 void OnInput(void* context, const InputEdge& edge) noexcept {
     Routes& routes = *static_cast<Routes*>(context);
     ++routes.game;
+    routes.lastGame = edge;
     routes.gameCode = edge.code;
     if (edge.injected) {
         ++routes.injected;
@@ -121,7 +132,9 @@ Status Route(void* context, const FrameView& view) noexcept {
     routes.frame = view.token;
     routes.elapsed = view.elapsedNs;
     InputState state{};
-    if (QueryInput(view.token.runtime, state) != Status::Ok ||
+    if (ValidateFrame(view.token.runtime, view.token) != Status::Ok ||
+        ValidateFrame(view.token.runtime, {view.token.runtime, view.token.frameId - 1}) != Status::Stale ||
+        QueryInput(view.token.runtime, state) != Status::Ok ||
         RouteInput(view.token, {context, Ui, OnInput}) != Status::Ok ||
         RouteInput(view.token, {context, Ui, OnInput}) != Status::Conflict) {
         return Status::Failed;
@@ -139,6 +152,10 @@ bool Receipt(RuntimeToken runtime, uint64_t serial, uint64_t frameId, InputResul
 
 bool CheckInput() {
     RuntimeToken runtime{};
+    const RuntimeConfig config{};
+    CHECK(RuntimeVersion() == kRuntimeVersion);
+    CHECK(CreateRuntime(1, sizeof(config), &config, runtime) == Status::Incompatible);
+    CHECK(runtime == RuntimeToken{});
     CHECK(Open(runtime));
     Routes routes{};
     const FrameWork work{&routes, Route};
@@ -160,6 +177,7 @@ bool CheckInput() {
     CHECK(RunHeadlessFrame(runtime, {10}, work, report) == Status::Ok);
     CHECK(routes.calls == 1 && routes.ui == 2 && routes.game == 1 && routes.injected == 1);
     CHECK(routes.nested == Status::Reentrant && routes.gameCode == 0 && routes.frame.frameId == 1);
+    CHECK(!routes.lastUi.hasPosition && !routes.lastGame.hasPosition);
     CHECK(Receipt(runtime, key, 1, InputResult::Ui) && Receipt(runtime, pointer, 1, InputResult::Game));
     CHECK(QueryInput(runtime, state) == Status::Ok && state.pressed == (uint64_t{1} << 63) && state.captured == 1);
 
@@ -183,11 +201,124 @@ bool CheckInput() {
     CHECK(RunHeadlessFrame(runtime, {9}, work, report) == Status::Invalid);
     CHECK(RunHeadlessFrame(runtime, {100000}, work, report) == Status::Ok);
     CHECK(routes.elapsed == 0 && routes.gameCode == 2 && routes.ui == 3 && routes.game == 2);
+    CHECK(!routes.lastGame.hasPosition && routes.lastGame.x == 0 && routes.lastGame.y == 0);
     CHECK(Receipt(runtime, key, 2, InputResult::Game));
     CHECK(RunHeadlessFrame(runtime, {100007}, work, report) == Status::Ok);
     CHECK(routes.elapsed == 7 && routes.game == 2 && TakeInputReceipt(runtime, receipt) == Status::Pending);
     CHECK(Close(runtime));
     printf("Input: unavailable then UI/game once, cancelled old edges, resume elapsedNs=0/7\n");
+    return true;
+}
+
+bool CheckPositions() {
+    RuntimeToken runtime{};
+    CHECK(Open(runtime));
+    CHECK(SetFocus(runtime, true) == Status::Ok);
+    InputState state{};
+    CHECK(QueryInput(runtime, state) == Status::Ok);
+    Routes routes{};
+    const FrameWork work{&routes, Route};
+    FrameReport report{};
+    uint64_t pointer = 0;
+    uint64_t ui = 0;
+    InputEdge edge{state.generation, InputKind::Capture, 3, false, 0, 0, true};
+    CHECK(QueueInput(runtime, edge, pointer) == Status::Ok);
+    edge.x = 1919;
+    edge.y = 1079;
+    CHECK(RunHeadlessFrame(runtime, {1, false}, work, report) == Status::Unavailable);
+    CHECK(RunHeadlessFrame(runtime, {1}, work, report) == Status::Ok);
+    CHECK(routes.lastUi.hasPosition && routes.lastUi.x == 0 && routes.lastUi.y == 0);
+    CHECK(routes.lastGame.hasPosition && routes.lastGame.x == 0 && routes.lastGame.y == 0);
+    CHECK(Receipt(runtime, pointer, 1, InputResult::Game));
+
+    // The same generation, code, kind and capture mask can refer to a different location.
+    CHECK(QueueInput(runtime, edge, pointer) == Status::Ok);
+    CHECK(QueueInput(runtime, {state.generation, InputKind::Press, 63, true, -17, 90000, true}, ui) == Status::Ok);
+    CHECK(RunHeadlessFrame(runtime, {2}, work, report) == Status::Ok);
+    CHECK(routes.ui == 3 && routes.game == 2);
+    CHECK(routes.lastGame.hasPosition && routes.lastGame.x == 1919 && routes.lastGame.y == 1079);
+    CHECK(routes.lastUi.hasPosition && routes.lastUi.x == -17 && routes.lastUi.y == 90000);
+    CHECK(routes.lastUi.injected && !routes.lastGame.injected);
+    CHECK(Receipt(runtime, pointer, 2, InputResult::Game) && Receipt(runtime, ui, 2, InputResult::Ui));
+
+    edge = {state.generation, InputKind::Uncapture, 3, false, INT32_MAX, INT32_MIN, true};
+    CHECK(QueueInput(runtime, edge, pointer) == Status::Ok);
+    CHECK(RunHeadlessFrame(runtime, {3}, work, report) == Status::Ok);
+    CHECK(routes.lastGame.hasPosition && routes.lastGame.x == INT32_MAX && routes.lastGame.y == INT32_MIN);
+    CHECK(QueryInput(runtime, state) == Status::Ok && state.captured == 0);
+    CHECK(Receipt(runtime, pointer, 3, InputResult::Game));
+    CHECK(Close(runtime));
+    printf("Positions: origin, distinct captures, UI consumption and signed out-of-bounds release preserved\n");
+    return true;
+}
+
+bool CheckFocusClock() {
+    RuntimeToken runtime{};
+    CHECK(Open(runtime));
+    Routes routes{};
+    const FrameWork work{&routes, Route};
+    FrameReport report{};
+    // Headless frames can precede the first logical focus notification.
+    CHECK(RunHeadlessFrame(runtime, {100}, work, report) == Status::Ok && routes.elapsed == 0);
+    CHECK(ValidateFrame(runtime, report.token) == Status::Stale);
+    CHECK(SetFocus(runtime, true) == Status::Ok);
+    CHECK(RunHeadlessFrame(runtime, {107}, work, report) == Status::Ok && routes.elapsed == 7);
+    InputState state{};
+    CHECK(QueryInput(runtime, state) == Status::Ok);
+    uint64_t cancelled = 0;
+    CHECK(QueueInput(runtime, {state.generation, InputKind::Capture, 2}, cancelled) == Status::Ok);
+    CHECK(SetFocus(runtime, false) == Status::Ok && SetFocus(runtime, false) == Status::Ok);
+
+    // A host may stop issuing opportunities while unfocused without suspending.
+    // Neither maintenance nor a rejected opportunity consumes the reset or input.
+    Results completion{};
+    RequestToken request{};
+    CHECK(BeginRequest(runtime, {&completion, Deliver, Settle}, request) == Status::Ok);
+    CHECK(PostCompletion(request, 55) == Status::Ok);
+    CHECK(SetFocus(runtime, true) == Status::Ok);
+    CHECK(QueryInput(runtime, state) == Status::Ok && state.generation == 2 && !state.captured);
+    uint64_t accepted = 0;
+    CHECK(QueueInput(runtime, {state.generation, InputKind::Press, 4}, accepted) == Status::Ok);
+    CHECK(Pump(runtime) == Status::Ok);
+    CHECK(RunHeadlessFrame(runtime, {500, false}, work, report) == Status::Unavailable);
+    CHECK(RunHeadlessFrame(runtime, {106}, work, report) == Status::Invalid);
+    CHECK(routes.calls == 2 && !completion.calls && !completion.settlements);
+    CHECK(RunHeadlessFrame(runtime, {10000000007ull}, work, report) == Status::Ok);
+    CHECK(routes.elapsed == 0 && routes.frame.frameId == 3);
+    CHECK(routes.game == 1 && routes.gameCode == 4);
+    CHECK(Receipt(runtime, cancelled, 0, InputResult::Cancelled) && Receipt(runtime, accepted, 3, InputResult::Game));
+    CHECK(completion.calls == 1 && completion.settlements == 1 && completion.value == 55);
+    CHECK(SetFocus(runtime, true) == Status::Ok);
+    CHECK(RunHeadlessFrame(runtime, {10000000016ull}, work, report) == Status::Ok && routes.elapsed == 9);
+    CHECK(routes.game == 1 && completion.calls == 1 && completion.settlements == 1);
+    CHECK(Close(runtime));
+    return true;
+}
+
+bool CheckActiveFrame() {
+    RuntimeToken first{};
+    RuntimeToken second{};
+    CHECK(Open(first) && Open(second));
+    FrameToken a{};
+    FrameToken b{};
+    CHECK(ValidateFrame(first, {first, 0}) == Status::Stale);
+    CHECK(BeginFrame(first, {1}, a) == Status::Ok && BeginFrame(second, {1}, b) == Status::Ok);
+    CHECK(a.frameId == b.frameId && ValidateFrame(first, b) == Status::Stale);
+    CHECK(ValidateFrame(second, a) == Status::Stale && ValidateFrame(first, {first, a.frameId + 1}) == Status::Stale);
+    CHECK(ValidateFrame(first, a) == Status::Ok && ValidateFrame(second, b) == Status::Ok);
+    const auto submit = [](void*, FrameToken token) noexcept { return ValidateFrame(token.runtime, token); };
+    CHECK(DispatchFrame(first, a, {nullptr, nullptr, submit}) == Status::Ok);
+    FrameReport report{};
+    CHECK(EndFrame(first, a, report) == Status::Ok && report.submitted);
+    CHECK(ValidateFrame(first, a) == Status::Stale && ValidateFrame(second, b) == Status::Ok);
+    CHECK(EndFrame(second, b, report) == Status::Ok);
+    CHECK(Close(first) && Open(first));
+    FrameToken next{};
+    CHECK(BeginFrame(first, {1}, next) == Status::Ok && next.frameId == a.frameId);
+    CHECK(next.runtime.id == a.runtime.id && next.runtime.generation != a.runtime.generation);
+    CHECK(ValidateFrame(a.runtime, a) == Status::Stale && ValidateFrame(first, a) == Status::Stale);
+    CHECK(ValidateFrame(first, next) == Status::Ok && EndFrame(first, next, report) == Status::Ok);
+    CHECK(Close(first) && Close(second));
     return true;
 }
 
@@ -484,8 +615,9 @@ int main() {
 #if defined(NOVA_TEST_WORKERS)
     return CheckWorkers() ? 0 : 1;
 #else
-    const bool passed = CheckInput() && CheckFailedFrame() && CheckCapacity() && CheckCutoff() &&
-                        CheckCancellation() && CheckStopOnSettle() && CheckPeerReentry();
+    const bool passed = CheckInput() && CheckPositions() && CheckFocusClock() && CheckActiveFrame() &&
+                        CheckFailedFrame() && CheckCapacity() && CheckCutoff() && CheckCancellation() &&
+                        CheckStopOnSettle() && CheckPeerReentry();
     return passed ? 0 : 1;
 #endif
 }

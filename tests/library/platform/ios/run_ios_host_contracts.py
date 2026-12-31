@@ -244,6 +244,11 @@ def audit_static_contracts() -> dict:
 def _discover_msvc_env(work: Path) -> tuple[str, dict[str, str]] | None:
     if os.name != "nt":
         return None
+    # A configured developer prompt can use a standalone toolchain absent from vswhere.
+    if os.environ.get("INCLUDE") and os.environ.get("LIB"):
+        compiler = shutil.which("cl.exe")
+        if compiler:
+            return compiler, dict(os.environ, VSLANG="1033")
     pf86 = os.environ.get("ProgramFiles(x86)")
     if not pf86:
         return None
@@ -280,7 +285,7 @@ def _discover_msvc_env(work: Path) -> tuple[str, dict[str, str]] | None:
     return cl, env
 
 
-def _discover_compiler(work: Path) -> tuple[str, str, dict[str, str]]:
+def discover_compiler(work: Path) -> tuple[str, str, dict[str, str]]:
     msvc = _discover_msvc_env(work)
     if msvc is not None:
         return "msvc", msvc[0], msvc[1]
@@ -436,7 +441,7 @@ def run_all() -> dict:
 
     with tempfile.TemporaryDirectory(prefix="nova_ios_host_contracts_") as tmp:
         work = Path(tmp)
-        kind, compiler, env = _discover_compiler(work)
+        kind, compiler, env = discover_compiler(work)
 
         # 1. Compile and execute C++20 contract test in 3 macro configurations.
         cpp_runs = [

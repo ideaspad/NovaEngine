@@ -10,8 +10,8 @@ pinned receipt.json without requiring macOS, Xcode, or physical iOS hardware:
 - Info.plist validation (MinimumOSVersion=15.0, CFBundleExecutable,
   CFBundlePackageType=APPL, LSRequiresIPhoneOS=true,
   UIRequiredDeviceCapabilities arm64+metal, no simulator platform markers)
-- Embedded p/ and q/ content digests (delivery.json, catalog.json,
-  startup.pack, onDemand.pack) plus buildId & delivery digests in Mach-O
+- Embedded p/ and optional q/ content digests (delivery.json, catalog.json,
+  startup.pack and any declared onDemand.pack) plus buildId & delivery digests in Mach-O
 - App Store static-only compliance (rejects .dylib, embedded .framework,
   non-system LC_LOAD_DYLIB, JIT/unsigned-memory entitlements)
 - Native no-VM isolation vs managed static-linked .NET iOS runtime checks
@@ -66,7 +66,7 @@ IOS_MIN_VERSION_STR = "15.0"
 IOS_MIN_VERSION_TUPLE = (15, 0, 0)
 IOS_MIN_VERSION_PACKED = 0x000F0000
 
-_CONTENT_FILES = ("delivery.json", "catalog.json", "startup.pack", "onDemand.pack")
+_STARTUP_FILES = ("delivery.json", "catalog.json", "startup.pack")
 
 _FORBIDDEN_STATIC_SUFFIXES = (".dylib", ".so", ".a")
 _FORBIDDEN_SOURCE_SUFFIXES = (".metal", ".air", ".das", ".cpp", ".mm", ".hpp", ".h")
@@ -79,24 +79,23 @@ _FORBIDDEN_NATIVE_VM_PATH_TOKENS = (
     "microsoft.ios",
     "novaios",
 )
-_FORBIDDEN_NATIVE_VM_BINARY_MARKERS = (
-    b"libcoreclr",
-    b"libmonosgen",
-    b"System.Private.CoreLib",
-    b"Microsoft.iOS",
-    b"Desktop.Game.Enter",
-    b"NovaIos.dll",
-    b"Nova.IosHost",
-)
 _MANAGED_EVIDENCE_BINARY_MARKERS = (
     b"Desktop.Game.Enter",
     b"Nova.IosHost",
+    # Registered by AppDelegate.cs only. The common NovaIos* exports and
+    # native_main.mm audio diagnostics are present in no-VM builds too.
     b"NovaMetalView",
-    b"NovaIos",
     b"System.Private.CoreLib",
     b"Microsoft.iOS",
     b"Nova.Language",
 )
+_FORBIDDEN_NATIVE_VM_BINARY_MARKERS = (
+    b"libcoreclr",
+    b"libmonosgen",
+    b"NovaIos.dll",
+    *_MANAGED_EVIDENCE_BINARY_MARKERS,
+)
+_REQUIRED_SYSTEM_FRAMEWORKS = ("Metal", "UIKit", "Foundation", "QuartzCore")
 _FORBIDDEN_DYLIB_TOKENS = (
     "opengles",
     "glkit",
@@ -184,8 +183,9 @@ def _validate_archive_entry_name(name: str) -> str:
         bool(name) and "\\" not in name and ":" not in name and "\x00" not in name and not name.startswith("/"),
         f"unsafe archive entry path: {name!r}",
     )
-    parts = PurePosixPath(name).parts
-    _require(".." not in parts and "." not in parts, f"path traversal entry forbidden: {name!r}")
+    # Inspect the original segments before PurePosixPath can collapse '.' or '//'.
+    parts = name.removesuffix("/").split("/")
+    _require(not any(part in ("", ".", "..") for part in parts), f"path traversal entry forbidden: {name!r}")
     return name
 
 
@@ -234,22 +234,28 @@ def _load_receipt(package_dir: Path, pin: str) -> dict:
              f"invalid buildId in receipt.json: {build_id!r}")
 
     content = receipt.get("content")
-    _require(isinstance(content, dict) and {"p", "q"} <= set(content), "receipt.json missing p/q content map")
+    _require(isinstance(content, dict) and set(content) in ({"p"}, {"p", "q"}),
+             "receipt.json expected p and optional q content")
+    if "inputs" in receipt:
+        _require(isinstance(receipt["inputs"], dict) and receipt["inputs"].get("content") == content,
+                 "receipt.json content does not match build inputs")
     deliveries: dict[str, str] = {}
-    for slot in ("p", "q"):
+    for slot in content:
         slot_obj = content.get(slot)
         _require(isinstance(slot_obj, dict), f"receipt.json content.{slot} must be an object")
         d = slot_obj.get("delivery")
         _require(isinstance(d, str) and _HEX64.fullmatch(d) is not None,
                  f"invalid content.{slot}.delivery digest: {d!r}")
         deliveries[slot] = d
-    _require(deliveries["p"] != deliveries["q"], "p and q delivery digests must be distinct revisions")
+    _require(deliveries["p"] != deliveries.get("q"), "p and q delivery digests must be distinct revisions")
 
     files = receipt.get("files")
     _require(isinstance(files, dict) and bool(files), "receipt.json missing files map")
     for k, v in files.items():
         _require(isinstance(k, str) and isinstance(v, str) and _HEX64.fullmatch(v) is not None,
                  f"invalid receipt.json files entry: {k!r}")
+        if k.casefold().startswith(("p/", "q/")):
+            _require(k[0] in content, f"undeclared slot in receipt.json files: {k}")
     return receipt
 
 
@@ -286,10 +292,12 @@ def inspect_macho_arm64(raw: bytes, *, expected_min_os: str = IOS_MIN_VERSION_ST
         if cmd == LC_BUILD_VERSION:
             _require(cmdsize >= 24, "truncated LC_BUILD_VERSION load command")
             _require(build_cmd is None, "duplicate LC_BUILD_VERSION load command")
-            platform_id, minos, sdk_ver, _ntools = struct.unpack_from("<4I", raw, offset + 8)
+            platform_id, minos, sdk_ver, ntools = struct.unpack_from("<4I", raw, offset + 8)
+            _require(cmdsize == 24 + 8 * ntools, "LC_BUILD_VERSION tool list size mismatch")
             build_cmd = (platform_id, minos, sdk_ver)
         elif cmd == LC_VERSION_MIN_IPHONEOS:
-            _require(cmdsize >= 16, "truncated LC_VERSION_MIN_IPHONEOS load command")
+            _require(cmdsize == 16, "invalid LC_VERSION_MIN_IPHONEOS load command size")
+            _require(legacy_min_ios is None, "duplicate LC_VERSION_MIN_IPHONEOS load command")
             legacy_min_ios = struct.unpack_from("<2I", raw, offset + 8)
         elif cmd == LC_RPATH:
             raise IosVerifyError("App Store static-only violation: LC_RPATH load command is forbidden")
@@ -299,14 +307,16 @@ def inspect_macho_arm64(raw: bytes, *, expected_min_os: str = IOS_MIN_VERSION_ST
             _require(24 <= name_offset < cmdsize, f"invalid dylib name offset {name_offset} in cmd 0x{cmd:x}")
             name_slice = raw[offset + name_offset : offset + cmdsize]
             nul = name_slice.find(b"\x00")
-            name_bytes = name_slice if nul == -1 else name_slice[:nul]
+            _require(nul >= 0, "unterminated dylib path in Mach-O load command")
+            name_bytes = name_slice[:nul]
             try:
                 dylib_path = name_bytes.decode("utf-8")
             except UnicodeDecodeError as exc:
                 raise IosVerifyError(f"non-UTF-8 dylib path in Mach-O load command: {exc}") from exc
             _require(bool(dylib_path), "empty dylib path in Mach-O load command")
             _require(
-                dylib_path.startswith(("/System/Library/", "/usr/lib/")),
+                dylib_path.startswith(("/System/Library/Frameworks/", "/usr/lib/"))
+                and not any(part in ("", ".", "..") for part in dylib_path[1:].split("/")),
                 f"App Store static-only violation: non-system dynamic library linked: {dylib_path!r}",
             )
             low = dylib_path.lower()
@@ -316,6 +326,7 @@ def inspect_macho_arm64(raw: bytes, *, expected_min_os: str = IOS_MIN_VERSION_ST
 
         offset += cmdsize
 
+    _require(offset == end, "Mach-O ncmds and sizeofcmds disagree")
     _require(build_cmd is not None,
              "Mach-O missing LC_BUILD_VERSION (legacy LC_VERSION_MIN_IPHONEOS-only binary rejected)")
     platform_id, minos, sdk_ver = build_cmd
@@ -332,6 +343,9 @@ def inspect_macho_arm64(raw: bytes, *, expected_min_os: str = IOS_MIN_VERSION_ST
     if legacy_min_ios is not None:
         _require(legacy_min_ios[0] == minos and legacy_min_ios[0] >= IOS_MIN_VERSION_PACKED,
                  "legacy LC_VERSION_MIN_IPHONEOS disagrees with LC_BUILD_VERSION")
+    for framework in _REQUIRED_SYSTEM_FRAMEWORKS:
+        expected = f"/System/Library/Frameworks/{framework}.framework/{framework}"
+        _require(expected in linked_dylibs, f"missing required system framework {framework}")
 
     return {
         "magic": f"0x{magic:08x}",
@@ -346,7 +360,8 @@ def inspect_macho_arm64(raw: bytes, *, expected_min_os: str = IOS_MIN_VERSION_ST
     }
 
 
-def inspect_info_plist(raw: bytes, *, expected_min_os: str = IOS_MIN_VERSION_STR) -> dict:
+def inspect_info_plist(raw: bytes, *, expected_min_os: str = IOS_MIN_VERSION_STR,
+                       expected_language: str | None = None, expected_profile: str | None = None) -> dict:
     """Validate Info.plist (XML or binary plist) against ADR-0031 iOS 15.0 + Metal rules."""
     _require(isinstance(raw, (bytes, bytearray)) and len(raw) > 0, "Info.plist is empty")
     try:
@@ -355,6 +370,9 @@ def inspect_info_plist(raw: bytes, *, expected_min_os: str = IOS_MIN_VERSION_STR
         raise IosVerifyError(f"failed to parse Info.plist: {exc}") from exc
 
     _require(isinstance(info, dict), "Info.plist root must be a dictionary")
+    for field, expected in (("NovaLanguage", expected_language), ("NovaProfile", expected_profile)):
+        if expected is not None and field in info:
+            _require(info[field] == expected, f"Info.plist {field} does not match receipt {expected!r}")
 
     exe = info.get("CFBundleExecutable")
     _require(
@@ -492,7 +510,8 @@ def inspect_bundle(bundle_entries: dict[str, bytes], all_entries: set[str], rece
     _check_static_only_entries(all_entries, app_prefix=app_prefix)
 
     _require("Info.plist" in bundle_entries, f"{app_bundle_name} missing Info.plist")
-    plist_info = inspect_info_plist(bundle_entries["Info.plist"])
+    plist_info = inspect_info_plist(bundle_entries["Info.plist"], expected_language=receipt["language"],
+                                    expected_profile=receipt["profile"])
     if plist_info["novaBuildId"] is not None:
         _require(plist_info["novaBuildId"] == receipt["buildId"],
                  f"Info.plist NovaBuildId {plist_info['novaBuildId']!r} != receipt buildId {receipt['buildId']!r}")
@@ -502,16 +521,22 @@ def inspect_bundle(bundle_entries: dict[str, bytes], all_entries: set[str], rece
     exe_bytes = bundle_entries[exe_name]
     macho_info = inspect_macho_arm64(exe_bytes, expected_min_os=plist_info["minimumOSVersion"])
 
-    # Verify buildId and p/q delivery digests are embedded in the linked Mach-O executable
+    # Verify the build and each selected revision against the linked Mach-O executable.
     _require(receipt["buildId"].encode("ascii") in exe_bytes,
              f"{exe_name} missing embedded application buildId")
     content_prefix = _resolve_content_prefix(bundle_entries)
-    for slot in ("p", "q"):
+    slots = sorted(receipt["content"])
+    expected = set()
+    for slot in slots:
         delivery_sha = receipt["content"][slot]["delivery"]
         _require(delivery_sha.encode("ascii") in exe_bytes,
                  f"{exe_name} missing embedded {slot} delivery digest")
-        for fname in _CONTENT_FILES:
+        names = list(_STARTUP_FILES)
+        if f"{slot}/onDemand.pack" in receipt["files"]:
+            names.append("onDemand.pack")
+        for fname in names:
             rel_path = f"{content_prefix}{slot}/{fname}"
+            expected.add(rel_path)
             _require(rel_path in bundle_entries, f"{app_bundle_name} missing embedded {rel_path}")
             payload = bundle_entries[rel_path]
             actual_sha = _sha(payload)
@@ -525,6 +550,34 @@ def inspect_bundle(bundle_entries: dict[str, bytes], all_entries: set[str], rece
             if fname.endswith(".pack"):
                 _require(len(payload) >= 4 and payload[:4] == b"NPK1",
                          f"{app_bundle_name}/{rel_path} missing NPK1 pack header")
+
+        # Reissuing a receipt without a pack cannot cancel the delivery's declaration.
+        try:
+            delivery = json.loads(bundle_entries[f"{content_prefix}{slot}/delivery.json"])
+            catalog = json.loads(bundle_entries[f"{content_prefix}{slot}/catalog.json"])
+        except ValueError as exc:
+            raise IosVerifyError(f"invalid embedded {slot} metadata") from exc
+        packs = delivery.get("packs") if isinstance(delivery, dict) else None
+        groups = {name.removesuffix(".pack") for name in names if name.endswith(".pack")}
+        catalog_pin = receipt["files"][f"{slot}/catalog.json"]
+        _require(isinstance(delivery, dict) and delivery.get("catalog") ==
+                 {"file": "catalog.json", "sha256": catalog_pin},
+                 f"embedded {slot} catalog digest mismatch")
+        _require(isinstance(packs, dict) and set(packs) == groups and
+                 isinstance(catalog, dict) and catalog.get("packs") == packs,
+                 f"embedded {slot} pack declarations disagree with receipt")
+        for group in groups:
+            descriptor = packs[group]
+            filename = group + ".pack"
+            data = bundle_entries[f"{content_prefix}{slot}/{filename}"]
+            _require(isinstance(descriptor, dict) and descriptor.get("file") == filename
+                     and descriptor.get("size") == len(data)
+                     and descriptor.get("sha256") == receipt["files"][f"{slot}/{filename}"],
+                     f"embedded {slot}/{filename} descriptor mismatch")
+
+    for name in bundle_entries:
+        if name.casefold().startswith(("p/", "q/", "assets/p/", "assets/q/")):
+            _require(name in expected, f"unexpected embedded content {name}")
 
     # Check any bundled entitlements plist
     profile = receipt["profile"]
@@ -589,7 +642,7 @@ def inspect_bundle(bundle_entries: dict[str, bytes], all_entries: set[str], rece
         "executable": exe_name,
         "executableSha256": _sha(exe_bytes),
         "entryCount": len(all_entries),
-        "contentLayout": f"{content_prefix}p,{content_prefix}q",
+        "contentLayout": ",".join(content_prefix + slot for slot in slots),
         "macho": macho_info,
         "infoPlist": plist_info,
     }
@@ -619,22 +672,23 @@ def inspect_ipa_contents(ipa_path: Path, receipt: dict) -> dict:
     with zf_ctx as zf:
         for info in zf.infolist():
             name = _validate_archive_entry_name(info.filename)
+            _require(info.orig_filename == name, f"invalid IPA member name: {info.orig_filename!r}")
             # Reject symlinks stored inside ZIP archives
             unix_mode = (info.external_attr >> 16) & 0o170000
             _require(unix_mode != stat.S_IFLNK, f"symlink entry forbidden inside IPA: {name!r}")
+            folded = name.removesuffix("/").casefold()
+            _require(folded not in seen_casefold, f"duplicate or case-colliding IPA entry: {name!r}")
+            seen_casefold.add(folded)
             if info.is_dir():
                 parts = PurePosixPath(name).parts
                 if len(parts) >= 2 and parts[0] == "Payload" and parts[1].endswith(".app"):
                     app_bundles.add(parts[1])
                 continue
-            folded = name.casefold()
-            _require(folded not in seen_casefold, f"duplicate or case-colliding IPA entry: {name!r}")
-            seen_casefold.add(folded)
             all_entries.add(name)
             parts = PurePosixPath(name).parts
             if len(parts) >= 2 and parts[0] == "Payload" and parts[1].endswith(".app"):
                 app_bundles.add(parts[1])
-            raw_by_name[name] = zf.read(info.filename)
+            raw_by_name[name] = zf.read(info)
 
     _require(len(app_bundles) == 1,
              f"IPA must contain exactly one Payload/<App>.app bundle, found {sorted(app_bundles)}")

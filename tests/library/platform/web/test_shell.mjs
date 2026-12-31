@@ -22,13 +22,15 @@ class Target {
     }
     removeEventListener(name, cb) { this.events.get(name)?.delete(cb); }
     send(type, values = {}) {
-        const e = {type, target:this, isTrusted:true, preventDefault() { this.defaultPrevented = true; }, ...values};
+        const target = type === "keyup" || type === "keydown" ? this.document.activeElement : this;
+        const e = {type, target, isTrusted:true, preventDefault() { this.defaultPrevented = true; }, ...values};
         for (const cb of this.events.get(type) || []) cb(e);
         return e;
     }
     count() { return [...this.events.values()].reduce((total, each) => total + each.size, 0); }
 }
-async function fixture({badFile = false, badStart = false, full = false, badStop = false, interruption} = {}) {
+async function fixture({badFile = false, badStart = false, full = false, badStop = false, interruption, serve,
+                        demandBySlot = "11"} = {}) {
     const document = new Target();
     const window = new Target();
     const canvas = new Target();
@@ -38,11 +40,12 @@ async function fixture({badFile = false, badStart = false, full = false, badStop
     let started = false, clock = 80, lost = false, frames = 0, stops = 0, active = false, context = null;
     let focused = true;
     const queue = new Map();
-    const receipts = [], calls = [], inputs = [], files = [];
+    const receipts = [], calls = [], inputs = [], files = [], directories = [];
     let request = 0;
     const schedule = callback => { queue.set(++request, callback); return request; };
     const rect = {left:20, top:42, width:640, height:360};
     Object.assign(document, {
+        activeElement:null,
         hidden:false, visibilityState:"visible", hasFocus:() => focused,
         getElementById:name => nodes[name], querySelector:key => nodes[key.slice(1)]
     });
@@ -50,7 +53,8 @@ async function fixture({badFile = false, badStart = false, full = false, badStop
     Object.assign(canvas, {
         isConnected: true, width:640, height:360,
         getBoundingClientRect:() => rect, getContext:() => {assert.ok(started, "JS claimed GL before graphics opened");return context;},
-        focus:() => {}, setPointerCapture:id => {capture = id;}, hasPointerCapture:id => capture === id,
+        focus:() => {document.activeElement = canvas;},
+        setPointerCapture:id => {capture = id;}, hasPointerCapture:id => capture === id,
         releasePointerCapture:id => {if (capture === id) { capture = null; canvas.send("lostpointercapture",{pointerId:id}); }}
     });
     class WebGL2RenderingContext {
@@ -63,7 +67,8 @@ async function fixture({badFile = false, badStart = false, full = false, badStop
     }
     context = new WebGL2RenderingContext();
     const client = {
-        FS:{mkdir(){}, writeFile(path) {files.push(path);}},
+        demandBySlot,
+        FS:{mkdir(path){directories.push(path);}, writeFile(path) {files.push(path);}},
         Start(w,h) {
             started = true;
             calls.push(["start", w,h]);
@@ -101,7 +106,7 @@ async function fixture({badFile = false, badStart = false, full = false, badStop
         requestAnimationFrame:schedule, cancelAnimationFrame:id=>queue.delete(id),
         setTimeout:schedule, clearTimeout:id=>queue.delete(id),
         performance:{now:()=>clock}, WebGL2RenderingContext,
-        HTMLCanvasElement:Target, fetch:async () => ({ok:!badFile, status:badFile ? 404 : 200, arrayBuffer:async () => new ArrayBuffer(3)})
+        HTMLCanvasElement:Target, fetch:serve || (async () => response(!badFile))
     });
     await vm.runInNewContext("(async()=>{" + code + "})()",window);
     await new Promise(resolve => setImmediate(resolve));
@@ -113,7 +118,7 @@ async function fixture({badFile = false, badStart = false, full = false, badStop
         }
     }
     return {
-        window,document,nodes,canvas,quit,status,rect,receipts,calls,inputs,files,tick,
+        window,document,nodes,canvas,quit,status,rect,receipts,calls,inputs,files,directories,tick,load:client.FS.novaLoadContent,
         frameCount:() => frames, stopCount:() => stops, scheduled:() => queue.size,
         listeners:() => window.count() + document.count() + canvas.count() + quit.count(),
         hasCapture:() => capture !== null, setContext:gl => {context = gl;},
@@ -122,12 +127,131 @@ async function fixture({badFile = false, badStart = false, full = false, badStop
         loss:value => {lost = value; return canvas.send(value ? "webglcontextlost" : "webglcontextrestored");}
     };
 }
+function response(ok) {
+    return {ok, status:ok ? 200 : 404, arrayBuffer:async () => new ArrayBuffer(3)};
+}
+const settle = () => new Promise(resolve => setImmediate(resolve));
+const initial = ["/p/delivery.json", "/p/catalog.json", "/p/startup.pack"];
+{
+    const f = await fixture();
+    const keys = ["Space","ArrowLeft","ArrowRight","ArrowUp","ArrowDown","KeyZ","KeyR","Enter","KeyW","KeyA","KeyS","KeyD"];
+    for (const code of keys) {
+        expect(f.window.send("keydown",{code}).defaultPrevented,"game handles "+code);
+        f.window.send("keydown",{code,repeat:true});
+        f.window.send("keydown",{code});
+    }
+    for (const code of keys) f.window.send("keyup",{code,ctrlKey:true});
+    for (const kind of [0,1]) {
+        assert.deepEqual(f.inputs.filter(e=>e.kind===kind).map(e=>e.code),keys.map((_,i)=>i));
+    }
+    f.window.send("keydown",{code:"KeyZ",ctrlKey:true});
+    f.window.send("keydown",{code:"KeyR",isComposing:true});
+    expect(f.inputs.length===24,"ignore browser shortcuts and IME composition");
+    f.window.send("keydown",{code:"KeyW"});
+    f.window.send("keydown",{code:"ArrowRight"});
+    f.focus(false);
+    f.window.send("keydown",{code:"KeyZ"});
+    f.focus(true);
+    f.window.send("keyup",{code:"KeyW"});
+    f.window.send("keyup",{code:"ArrowRight"});
+    expect(f.inputs.length===26,"cancel simultaneous keys across window blur");
+    f.window.send("keydown",{code:"KeyW"});
+    f.document.activeElement = f.quit;
+    f.canvas.send("blur");
+    expect(!f.window.send("keydown",{code:"Enter"}).defaultPrevented,"quit button keeps Enter");
+    expect(f.calls.some(c=>c[0]==="state" && c[1]&16),"canvas blur cancels held keys");
+    f.canvas.focus();
+    f.window.send("keyup",{code:"KeyW"});
+    f.window.send("keydown",{code:"KeyW"});
+    expect(f.inputs.length===28 && f.inputs.at(-1).kind===0,"fresh press after refocus");
+    f.quit.send("click"); f.tick(5);
+}
+for (const demandBySlot of ["0","1","00","01","10","11"]) {
+    const requests = [];
+    const f = await fixture({demandBySlot,serve:async url => {
+        requests.push(url.pathname.slice("/build".length));
+        return response(true);
+    }});
+    f.tick(1);
+    assert.deepEqual(f.directories,demandBySlot.length===1 ? ["/p"] : ["/p","/q"]);
+    assert.deepEqual(requests,initial);
+    for (const slot of [0,1,2,-1]) {
+        expect(f.load(slot,1)===0,"asynchronous or absent demand");
+        await settle();
+        expect(f.load(slot,1)===Number(demandBySlot[slot]==="1"),"unavailable packs stay absent");
+    }
+    expect(f.load(1,0)===0,"asynchronous or absent alternate");
+    await settle();
+    expect(f.load(1,0)===Number(demandBySlot.length===2),"only declared alternate loads");
+    f.tick(64);
+    const expected = [...initial];
+    if (demandBySlot[0]==="1") expected.push("/p/onDemand.pack");
+    if (demandBySlot[1]==="1") expected.push("/q/onDemand.pack");
+    if (demandBySlot.length===2) expected.push(...initial.map(path=>path.replace("/p/","/q/")));
+    assert.deepEqual(requests,expected);
+    assert.deepEqual(f.files,expected);
+    f.quit.send("click"); f.tick(5);
+    const stopped = JSON.parse(f.receipts.at(-1)[0].slice("NOVA_WEB ".length));
+    assert.deepEqual(stopped.requestedPacks,expected.filter(path=>path.endsWith("onDemand.pack")).map(path=>path.slice(1)));
+}
+for (const demandBySlot of ["","111","2","10\n",null,1]) {
+    const f = await fixture({demandBySlot});
+    expect(!f.calls.length && f.status.textContent==="运行失败" && !f.files.length,"reject invalid slot descriptor");
+}
+for (const missing of initial) {
+    const f = await fixture({serve:async url => response(!url.pathname.endsWith(missing))});
+    f.tick(2);
+    expect(!f.calls.length && f.status.textContent==="运行失败" && !f.listeners(),missing+" is required");
+}
+for (const [slot, demand, missing] of [[0,1,"/p/onDemand.pack"],[1,1,"/q/onDemand.pack"],
+                                      [1,0,"/q/delivery.json"],[1,0,"/q/catalog.json"],[1,0,"/q/startup.pack"]]) {
+    const requests = [];
+    let recovered = false;
+    const f = await fixture({serve:async (url, options) => {
+        const path = url.pathname.slice("/build".length);
+        requests.push({path,cache:options.cache});
+        return response(recovered || path!==missing);
+    }});
+    f.tick(2);
+    assert.deepEqual(requests.map(r=>r.path),initial);
+    expect(f.frameCount()===2 && !f.status.textContent,missing+" permits startup");
+    expect(f.load(slot,demand)===0 && f.load(slot,demand)===0,"coalesce pending reads");
+    await settle();
+    expect(f.receipts.some(([row])=>row.includes('"event":"contentUnavailable"') && row.includes(missing.slice(1)+" HTTP 404")),
+           missing+" reports HTTP failure");
+    expect(f.load(slot,demand)===0 && requests.filter(r=>r.path===missing).length===1,"no hot retry loop");
+    recovered = true;
+    f.tick(32);
+    expect(f.frameCount()===34 && !f.stopCount() && !f.files.includes(missing),"keep current version running");
+    expect(f.load(slot,demand)===0,"retry is asynchronous");
+    await settle();
+    expect(f.load(slot,demand)===1,"retry succeeded");
+    const attempts = requests.filter(r=>r.path===missing);
+    expect(attempts.length===2 && attempts[1].cache==="reload","retry bypasses cached failure");
+    assert.deepEqual(f.files,demand ? [...initial,missing] : [...initial,...initial.map(path=>path.replace("/p/","/q/"))]);
+    f.quit.send("click"); f.tick(5);
+    const stopped = JSON.parse(f.receipts.at(-1)[0].slice("NOVA_WEB ".length));
+    assert.deepEqual(stopped.requestedPacks,demand ? [missing.slice(1)] : []);
+}
+{
+    let finish, signal;
+    const f = await fixture({serve:async (url,options) => {
+        if (!url.pathname.endsWith("/q/onDemand.pack")) return response(true);
+        signal = options.signal;
+        return {ok:true, arrayBuffer:() => new Promise(resolve => {finish=resolve;})};
+    }});
+    expect(f.load(1,1)===0,"pending response body");
+    await settle();
+    f.quit.send("click"); f.tick(5);
+    finish(new ArrayBuffer(8)); await settle();
+    expect(signal.aborted && !f.scheduled() && !f.listeners(),"shutdown cancels downloads");
+    assert.deepEqual(f.files,initial,"late bytes must not modify a stopped module");
+}
 {
     const f = await fixture();
     f.tick(2);
     expect(f.frameCount()===2,"initial RAF");
-    assert.deepEqual(f.files,["/p/delivery.json","/p/catalog.json","/p/startup.pack","/p/onDemand.pack",
-                               "/q/delivery.json","/q/catalog.json","/q/startup.pack","/q/onDemand.pack"]);
+    assert.deepEqual(f.files,initial);
     expect(f.canvas.width===1280 && f.canvas.height===720,"DPR conversion");
     f.window.send("keydown",{code:"Space"});
     f.window.send("keydown",{code:"Space",repeat:true});
@@ -139,7 +263,8 @@ async function fixture({badFile = false, badStart = false, full = false, badStop
     f.canvas.send("pointerdown",mouse);
     expect(f.hasCapture(),"native pointer capture");
     f.canvas.send("pointerup",{...mouse,clientX:-20});
-    expect(!f.hasCapture() && f.inputs.length===4 && f.inputs[2].x===640 && f.inputs[2].y===360, "pointer map and release");
+    expect(!f.hasCapture() && f.inputs.length===4 && f.inputs[2].x===640 && f.inputs[2].y===360 &&
+           f.inputs[3].x===-80 && f.inputs[3].y===360, "pointer map and outside release");
     f.canvas.send("pointerdown",{...mouse,pointerType:"touch"});
     f.canvas.send("pointercancel",mouse);
     expect(!f.hasCapture() && f.calls.some(c=>c[0]==="state" && c[1]&16),"cancellation");

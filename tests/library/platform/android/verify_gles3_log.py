@@ -150,7 +150,15 @@ ANDROID_EVENT_KEYS: dict[str, frozenset[str]] = {
     }),
 }
 
-_MARKER_RE = re.compile(r"\b(NOVA_VULKAN|NOVA_ANDROID)\b")
+_MARKER_RE = re.compile(r"\b(NOVA_VULKAN|NOVA_ANDROID|NOVA_GLES3)\b")
+GLES3_CONTEXT_KEYS = frozenset({
+    "backend", "targetGeneration", "width", "height", "realEgl", "pbuffer",
+    "vendorHex", "rendererHex", "versionHex",
+})
+_CONTEXT_HEADER = re.compile(
+    r"\s*\d\d-\d\d \d\d:\d\d:\d\d\.\d+\s+([1-9]\d*)\s+([1-9]\d*)\s+I\s+"
+    r"(NovaAndroid|NovaGraphics)\s*:\s*(NOVA_ANDROID|NOVA_GLES3)\s+\{"
+)
 _HEX_U32_RE = re.compile(r"^0x[0-9a-f]{1,8}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _UINT64_MAX = (1 << 64) - 1
@@ -540,6 +548,93 @@ def _check_gles3_isolation(
         )
 
 
+def _driver_strings(event: dict, label: str) -> dict[str, str]:
+    _require_exact_keys(event, GLES3_CONTEXT_KEYS, label)
+    _require(event["backend"] == "gles3" and event["realEgl"] is True and event["pbuffer"] is False,
+             f"{label}: expected real GLES3 window EGL context")
+    identity = {}
+    for name, capacity in (("vendor", 128), ("renderer", 256), ("version", 128)):
+        raw = _require_str(event, name + "Hex", label)
+        _require(len(raw) < capacity * 2 and re.fullmatch(r"(?:[0-9a-f]{2})+", raw),
+                 f"{label}: invalid {name}Hex")
+        try:
+            value = bytes.fromhex(raw).decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise Gles3LogVerifyError(f"{label}: invalid {name} encoding") from exc
+        _require(value.strip() and value.isprintable(), f"{label}: empty or invalid {name}")
+        _require(not any(token in value.casefold() for token in
+                         ("swiftshader", "llvmpipe", "lavapipe", "softpipe", "software rasterizer",
+                          "android emulator", "novamockgles3", "contract driver")),
+                 f"{label}: software or mock GLES3 context")
+        identity[name] = value
+    _require(re.match(r"^OpenGL ES 3\.\d+\b", identity["version"]), f"{label}: invalid GLES3 version")
+    return identity
+
+
+def verify_gles3_contexts(text: str, *, launches: int = 2, required: bool = False) -> dict | None:
+    """Bind real EGL opens to the owning thread, device generation and NOVA_ANDROID surface.
+
+    Old APKs expose only numeric adapter fields (often both zero). Never infer
+    a renderer from these, or treat a partial context sequence as a legacy log.
+    """
+    if "NOVA_GLES3" not in text:
+        _require(not required, "missing NOVA_GLES3 context evidence")
+        return None
+    lines = text.splitlines()
+    identity = owner = pending = None
+    processes = set()
+    started = False
+    current_device = opens = 0
+    for rec in parse_log_stream(text):
+        number = rec["line"]
+        label = f"line {number} {rec['stream']}"
+        header = _CONTEXT_HEADER.match(lines[number - 1])
+        graphics = rec["stream"] == "NOVA_GLES3"
+        _require(header and header[4] == rec["stream"] and header[3] == ("NovaGraphics" if graphics else "NovaAndroid"),
+                 f"{label}: unscoped or foreign context log")
+        thread = (header[1], header[2])
+        event = rec["payload"]
+        if owner is None:
+            _require(graphics and thread[0] not in processes, f"{label}: missing GLES3 startup or reused process")
+            owner = thread
+            processes.add(thread[0])
+        _require(owner == thread, f"{label}: GLES3 process/thread mismatch")
+        if graphics:
+            _require(pending is None, f"{label}: duplicate GLES3 context")
+            driver = _driver_strings(event, label)
+            if identity is None:
+                identity = driver
+            _require(driver == identity, f"{label}: GLES3 driver changed")
+            pending = tuple(_require_int(event, k, label, min_val=1, max_val=_UINT64_MAX)
+                            for k in ("targetGeneration", "width", "height"))
+            opens += 1
+            continue
+        name = event.get("event")
+        if name == "application":
+            _require(not started and pending is not None, f"{label}: unexpected application")
+            started = True
+            continue
+        _require(started, f"{label}: missing application")
+        if name == "state":
+            new_device = _require_uint(event, "device", label)
+            if pending is not None:
+                _require(new_device > current_device and _require_uint(event, "gpuState", label) == GPU_STATE_READY
+                         and pending == tuple(_require_uint(event, k, label)
+                                              for k in ("targetGeneration", "width", "height")),
+                         f"{label}: GLES3 context does not match new device and surface")
+                current_device, pending = new_device, None
+            elif new_device:
+                _require(new_device == current_device, f"{label}: device changed without GLES3 context")
+        else:
+            _require(pending is None, f"{label}: missing state for GLES3 context")
+            if name == "release":
+                _require(opens >= (2 if len(processes) == 1 else 1), f"{label}: missing GLES3 recovery context")
+                owner, started, current_device, opens = None, False, 0, 0
+    _require(identity is not None and owner is None and len(processes) == launches,
+             "incomplete GLES3 context evidence")
+    return identity
+
+
 def verify_gles3_log(
     text: str,
     *,
@@ -549,6 +644,7 @@ def verify_gles3_log(
     expected_revisions: tuple[str, str] | None = None,
     reject_software_adapter: bool = True,
     require_post_recovery_touch: bool = True,
+    require_context: bool = False,
 ) -> dict[str, Any]:
     """Verify a complete Android GLES3 physical-run NOVA_ANDROID log stream."""
     if expected_profile is not None:
@@ -574,13 +670,14 @@ def verify_gles3_log(
     for rec in raw_records:
         if rec["stream"] == "NOVA_VULKAN":
             vulkan_records.append(rec)
-        else:
+        elif rec["stream"] == "NOVA_ANDROID":
             android_events.append(
                 _validate_android_event(rec["payload"], rec["line"], reject_software_adapter=reject_software_adapter)
             )
 
     # 1. Strict GLES3 vs Vulkan isolation
     _check_gles3_isolation(vulkan_records, android_events)
+    context = verify_gles3_contexts(text, launches=1, required=require_context)
     _require(bool(android_events), "no NOVA_ANDROID events found in log stream")
 
     # 2. Walk chronological timeline to verify lifecycle invariants
@@ -917,6 +1014,7 @@ def verify_gles3_log(
             "vulkanRecords": 0,
             "vendor": adapter_hex_pair[0],
             "adapter": adapter_hex_pair[1],
+            **({"context": context} if context is not None else {}),
         },
         "application": {
             "appBuildId": app_evt["appBuildId"],
@@ -1017,6 +1115,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--expected-build-id")
     parser.add_argument("--expected-status", type=int)
     parser.add_argument("--allow-software-adapter", action="store_true")
+    parser.add_argument("--require-gles3-context", action="store_true", help="require driver records for each EGL open")
     parser.add_argument("--out", type=Path, help="Optional path to write JSON verdict (must not exist)")
     args = parser.parse_args(argv)
 
@@ -1030,8 +1129,10 @@ def main(argv: list[str] | None = None) -> int:
                 expected_language=args.expected_language,
                 expected_build_id=args.expected_build_id,
                 reject_software_adapter=not args.allow_software_adapter,
+                require_context=args.require_gles3_context,
             )
         else:
+            _require(not args.require_gles3_context, "context verification requires run mode")
             result = verify_gles3_rejection(text, expected_status=args.expected_status)
 
         rendered = json.dumps(result, indent=2, sort_keys=True) + "\n"

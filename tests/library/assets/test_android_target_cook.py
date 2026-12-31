@@ -96,14 +96,19 @@ class AndroidTargetCookTests(unittest.TestCase):
 
     def _stage_tools(self, destination: Path) -> Path:
         prefix = os.environ.get("NOVA_LIBRARY_TOOLS")
-        if prefix:
-            return Path(prefix).resolve()
+        # The readback case temporarily moves this directory. Never move
+        # caller-owned tools, which may also live on a different volume.
         for rel, source in (("share/NovaModules/generate.py", "engine/bridges/registration/generate.py"),
                             ("share/NovaMetadata/library_metadata.py", "tools/binding_generator/library_metadata.py")):
             dst = destination / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(ROOT / source, dst)
+            shutil.copyfile(Path(prefix) / rel if prefix else ROOT / source, dst)
         return destination
+
+    def test_readback_only_parks_private_tools(self):
+        self.assertEqual(self.tools, self.work / "tools")
+        self.assertTrue((self.tools / "share/NovaModules/generate.py").is_file())
+        self.assertTrue((self.tools / "share/NovaMetadata/library_metadata.py").is_file())
 
     def _reject(self, code: str, fn, *args, field=None, path=None, **kwargs) -> dict:
         with self.assertRaises(CookError) as ctx:

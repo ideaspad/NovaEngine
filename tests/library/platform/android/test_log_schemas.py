@@ -59,10 +59,15 @@ class LogSchemaParityTests(unittest.TestCase):
             set(streams["NOVA_IOS"]["events"].keys()),
             {"application", "state", "input", "receipt", "present", "interrupted", "release", "staticPolicyViolation"},
         )
-        self.assertEqual(streams["NOVA_GLES3"]["emitterStatus"], "not_emitted_in_source")
-        self.assertEqual(streams["NOVA_METAL"]["emitterStatus"], "not_emitted_in_source")
-        self.assertIn("gpuFamily", streams["NOVA_METAL"]["verifierConsumedFields"])
-        self.assertIn("mslVersion", streams["NOVA_METAL"]["verifierConsumedFields"])
+        self.assertEqual(streams["NOVA_GLES3"]["emitterStatus"], "emitted_in_source")
+        self.assertEqual(streams["NOVA_GLES3"]["events"]["<root>"]["fieldCount"], 9)
+        self.assertEqual(streams["NOVA_METAL"]["emitterStatus"], "emitted_in_source")
+        record = streams["NOVA_METAL"]["events"]["<root>"]
+        self.assertEqual(record["source"], "shells/ios/library/host.mm")
+        self.assertEqual(record["fields"], {
+            "gpuFamily": "string", "mslVersion": "string", "osVersion": "string", "deviceName": "string",
+            "backend": "string", "ready": "bool", "simulator": "bool", "readbackSupported": "bool",
+        })
 
     def test_02_cloned_fixture_baseline_passes(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -236,9 +241,12 @@ class LogSchemaParityTests(unittest.TestCase):
             self.assertFalse(report["ok"])
             self.assertIn("RUNNER_UNKNOWN_FIELD", _finding_codes(report))
 
-    def test_14_metal_mm_future_emitter_valid_and_invalid_contracts(self):
+    def test_14_metal_missing_valid_and_invalid_contracts(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = _clone_fixture_repo(Path(tmp))
+            host = root / "shells/ios/library/host.mm"
+            host.write_text(host.read_text(encoding="utf-8").replace("NOVA_METAL ", "NO_METAL "), encoding="utf-8")
+            self.assertIn("METAL_MISSING_EMITTER", _finding_codes(cls.audit_repo(root)))
             metal_mm = root / "engine/rendering/library/src/metal.mm"
             base_text = metal_mm.read_text(encoding="utf-8")
 
@@ -268,6 +276,23 @@ class LogSchemaParityTests(unittest.TestCase):
             self.assertIn("METAL_TYPE_DRIFT", codes)
 
     # --- Backend isolation & flag constant parity negative tests ---
+
+    def test_gles3_live_context_required_on_real_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _clone_fixture_repo(Path(tmp))
+            path = root / "engine/rendering/library/src/gles3.cpp"
+            source = path.read_text("utf-8")
+            for field, change, code in (
+                ("NOVA_GLES3 ", "NO_CONTEXT ", "GLES3_MISSING_EMITTER"),
+                ("rendererHex", "model", "GLES3_SCHEMA_DRIFT"),
+                (r'\"pbuffer\":%s', r'\"pbuffer\":\"%s\"', "GLES3_TYPE_DRIFT"),
+            ):
+                with self.subTest(code=code):
+                    self.assertIn(field, source)
+                    path.write_text(source.replace(field, change), encoding="utf-8")
+                    self.assertIn(code, _finding_codes(cls.audit_repo(root)))
+            path.write_text(source, encoding="utf-8")
+            self.assertTrue(cls.audit_repo(root)["ok"])
 
     def test_15_detect_gles3_cpp_emitting_nova_vulkan(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -130,10 +130,34 @@ def _make_target_report(platform: str, *, include_isolation_report: bool = True)
 
 
 def _make_full_manifest() -> dict:
+    """Original v1 four-report input. Its language summaries lack variant evidence."""
     return {
         "schema": agg.SCHEMA_MANIFEST,
         "targets": {p: _make_target_report(p) for p in agg.REQUIRED_PLATFORMS},
     }
+
+
+def _make_variant_manifest() -> dict:
+    targets = {}
+    for platform in agg.REQUIRED_PLATFORMS:
+        variants = []
+        for backend in agg.PLATFORM_SPEC[platform]["backends"]:
+            for language in ("native", "managed"):
+                row = _make_target_report(platform)
+                key = f"{platform}/{backend}/{language}"
+                row["language"] = language
+                row["buildId"] = _sha_hex("build-" + key)
+                row["evidence"]["receiptSha256"] = _sha_hex("receipt-" + key)
+                row["entrypoints"]["artifactSha256"] = _sha_hex("artifact-" + key)
+                row["leakageCheck"]["shippingIsolationReport"]["sha256"] = _sha_hex("artifact-" + key)
+                if backend == "vulkan":
+                    link = row["linkIsolation"]
+                    link["backend"] = "vulkan"
+                    link["archives"][0] = "graphics/vulkan/ship/lib/libnova_graphics.a"
+                    link["dynamicLibs"] = ["libandroid.so", "liblog.so", "libvulkan.so"]
+                variants.append(row)
+        targets[platform] = {"variants": variants}
+    return {"schema": agg.SCHEMA_MANIFEST, "targets": targets}
 
 
 class ReleaseBundleManifestTest(unittest.TestCase):
@@ -149,11 +173,48 @@ class ReleaseBundleManifestTest(unittest.TestCase):
         path.write_bytes(raw)
         return path, hashlib.sha256(raw).hexdigest()
 
+    def _with_mobile(self) -> dict:
+        """Use synthetic LBSHIP-05 test sessions, never production evidence."""
+        if not hasattr(self, "_mobile"):
+            mobile_dir = str(AUDIT_DIR.parent / "platform" / "mobile_web")
+            if mobile_dir not in sys.path:
+                sys.path.insert(0, mobile_dir)
+            from test_mobile_matrix import _build_full_8cell_fixture
+            self._mobile = _build_full_8cell_fixture(self.root)
+        fixture = self._mobile
+        inputs = {"schema": "nova.platform.mobile_web.matrix_inputs.v1", "matrixPin": fixture["matrix_pin"]}
+        for kind in ("sessions", "screenshots"):
+            inputs[kind] = [{"file": path.relative_to(self.root).as_posix(), "sha256": pin}
+                            for path, pin in fixture[kind]]
+        _, pin = self._write_json("inputs.json", inputs)
+        manifest = _make_variant_manifest()
+        manifest["mobileWeb"] = {
+            "matrix": {"path": "matrix.json", "sha256": fixture["matrix_pin"]},
+            "inputs": {"path": "inputs.json", "sha256": pin},
+        }
+        for row in manifest["targets"]["web"]["variants"]:
+            build = fixture["builds"]["web/shipping/" + row["language"]]
+            row["sourceEvidence"] = {"matrixSha256": fixture["matrix_pin"]}
+            row["buildId"] = build["buildId"]
+            row["evidence"]["receiptSha256"] = build["receipt"]
+            row["entrypoints"]["artifactSha256"] = build["files"]["index.html"]
+            row["leakageCheck"]["shippingIsolationReport"]["sha256"] = build["files"]["index.html"]
+            for name, slot in row["assetDelivery"]["slots"].items():
+                content = build["content"][name]
+                for field in ("buildId", "compatibility", "contentRevision"):
+                    slot[field] = content[field]
+                slot["deliverySha256"] = content["delivery"]
+                for group, pack in slot["packs"].items():
+                    pack["sha256"] = build["files"][f"{name}/{group}.pack"]
+        return manifest
+
     # 1. All 4 platforms clean, signed, and physically verified -> PASSED
     def test_01_all_four_platforms_clean_and_signed_passes(self) -> None:
-        manifest = _make_full_manifest()
-        report = agg.aggregate_release_bundle(manifest)
+        manifest = self._with_mobile()
+        report = agg.aggregate_release_bundle(manifest, base_dir=self.root)
         self.assertEqual(report["schema"], agg.SCHEMA_REPORT)
+        self.assertEqual(len(report["requiredVariants"]), 10)
+        self.assertEqual(report["missingVariants"], [])
         self.assertEqual(report["verdict"], "PASSED")
         self.assertTrue(report["lbaudit01Ready"])
         self.assertEqual(report["passedPlatforms"], ["windows", "web", "android", "ios"])
@@ -164,41 +225,24 @@ class ReleaseBundleManifestTest(unittest.TestCase):
 
     # 2. Pinned external per-platform report files & pinned shippingIsolationReport -> PASSED
     def test_02_pinned_file_references_pass_and_tamper_rejected(self) -> None:
-        targets_refs: dict = {}
-        for plat in agg.REQUIRED_PLATFORMS:
-            target_obj = _make_target_report(plat, include_isolation_report=False)
-            iso_obj = {
-                "schema": agg.SCHEMA_SHIPPING_ISOLATION,
-                "target": plat,
-                "sha256": target_obj["entrypoints"]["artifactSha256"],
-                "status": "PASSED",
-                "findingCount": 0,
-                "findings": [],
-            }
-            _, iso_sha = self._write_json(f"iso/{plat}.json", iso_obj)
-            target_obj["leakageCheck"]["shippingIsolationReport"] = {
-                "path": f"iso/{plat}.json",
-                "sha256": iso_sha,
-            }
-            _, rep_sha = self._write_json(f"targets/{plat}.json", target_obj)
-            targets_refs[plat] = {"path": f"targets/{plat}.json", "sha256": rep_sha}
+        targets_refs = self._pinned_targets()
 
-        mpath, msha = self._write_json("bundle.json", {"schema": agg.SCHEMA_MANIFEST, "targets": targets_refs})
+        mpath, msha = self._write_json("bundle.json", {**self._with_mobile(), "targets": targets_refs})
         report = agg.load_and_aggregate_manifest(mpath, pin=msha)
         self.assertEqual(report["verdict"], "PASSED")
         self.assertEqual(report["manifestSha256"], msha)
 
         # Tampering with pinned iOS report triggers pin mismatch
-        (self.root / "targets/ios.json").write_text('{"tampered":true}', encoding="utf-8")
+        (self.root / "targets/ios-1.json").write_text('{"tampered":true}', encoding="utf-8")
         with self.assertRaisesRegex(agg.ReleaseBundleError, "sha256 pin mismatch"):
             agg.load_and_aggregate_manifest(mpath, pin=msha)
 
     # 3. Missing platform reports -> honestly BLOCKED (not PASSED, not FAILED)
     def test_03_missing_mobile_platforms_returns_honest_blocked(self) -> None:
-        manifest = _make_full_manifest()
+        manifest = self._with_mobile()
         manifest["targets"]["ios"] = None
         del manifest["targets"]["android"]
-        report = agg.aggregate_release_bundle(manifest)
+        report = agg.aggregate_release_bundle(manifest, base_dir=self.root)
         self.assertEqual(report["verdict"], "BLOCKED")
         self.assertFalse(report["lbaudit01Ready"])
         self.assertEqual(report["passedPlatforms"], ["windows", "web"])
@@ -209,11 +253,11 @@ class ReleaseBundleManifestTest(unittest.TestCase):
 
     # 4. Unsigned mobile APK/IPA or not_run physical device execution -> BLOCKED
     def test_04_unsigned_or_unrun_device_evidence_blocks_release(self) -> None:
-        manifest = _make_full_manifest()
-        manifest["targets"]["android"]["evidence"]["signed"] = False
-        manifest["targets"]["ios"]["evidence"]["deviceExecution"] = "not_run"
-        manifest["targets"]["web"]["evidence"]["deviceExecution"] = "blocked"
-        report = agg.aggregate_release_bundle(manifest)
+        manifest = self._with_mobile()
+        manifest["targets"]["android"]["variants"][0]["evidence"]["signed"] = False
+        manifest["targets"]["ios"]["variants"][0]["evidence"]["deviceExecution"] = "not_run"
+        manifest["targets"]["web"]["variants"][0]["evidence"]["deviceExecution"] = "blocked"
+        report = agg.aggregate_release_bundle(manifest, base_dir=self.root)
         self.assertEqual(report["verdict"], "BLOCKED")
         self.assertEqual(report["passedPlatforms"], ["windows"])
         self.assertEqual(report["blockedPlatforms"], ["web", "android", "ios"])
@@ -378,12 +422,12 @@ class ReleaseBundleManifestTest(unittest.TestCase):
 
     # 14. Recovery proof: inject leakage -> FAILED, clear it -> PASSED
     def test_14_violation_recovery_transitions_failed_to_passed(self) -> None:
-        manifest = _make_full_manifest()
+        manifest = self._with_mobile()
         broken = copy.deepcopy(manifest)
-        broken["targets"]["ios"]["leakageCheck"]["traceLinked"] = True
-        self.assertEqual(agg.aggregate_release_bundle(broken)["verdict"], "FAILED")
-        broken["targets"]["ios"]["leakageCheck"]["traceLinked"] = False
-        self.assertEqual(agg.aggregate_release_bundle(broken)["verdict"], "PASSED")
+        broken["targets"]["ios"]["variants"][0]["leakageCheck"]["traceLinked"] = True
+        self.assertEqual(agg.aggregate_release_bundle(broken, base_dir=self.root)["verdict"], "FAILED")
+        broken["targets"]["ios"]["variants"][0]["leakageCheck"]["traceLinked"] = False
+        self.assertEqual(agg.aggregate_release_bundle(broken, base_dir=self.root)["verdict"], "PASSED")
 
     # 15. Live repository readiness audit on actual repo root -> honest BLOCKED with 0 findings
     def test_15_live_repo_readiness_honestly_reports_blocked(self) -> None:
@@ -402,7 +446,7 @@ class ReleaseBundleManifestTest(unittest.TestCase):
     # 16. CLI exit codes across PASSED (0), FAILED (1), BLOCKED (2 in bundle/strict mode; 0 in repo scan)
     def test_16_cli_exit_codes_and_json_output(self) -> None:
         # PASSED bundle -> exit 0
-        pass_path, pass_pin = self._write_json("pass_bundle.json", _make_full_manifest())
+        pass_path, pass_pin = self._write_json("pass_bundle.json", self._with_mobile())
         out_pass = self.root / "out/pass.json"
         rc_pass = agg.main(["--manifest", str(pass_path), "--manifest-pin", pass_pin, "--out", str(out_pass), "--quiet"])
         self.assertEqual(rc_pass, 0)
@@ -438,6 +482,18 @@ class ReleaseBundleManifestTest(unittest.TestCase):
             rc_err = agg.main(["--manifest", str(self.root / "missing.json"), "--quiet"])
         self.assertEqual(rc_err, 1)
         self.assertIn("cannot stat", stderr_buf.getvalue())
+
+    def test_cli_never_overwrites_a_report_or_its_input(self) -> None:
+        path, pin = self._write_json("manifest.json", self._with_mobile())
+        out = self.root / "审计 结果.json"
+        args = ["--manifest", str(path), "--manifest-pin", pin, "--quiet", "--out"]
+        self.assertEqual(agg.main([*args, str(out)]), 0)
+        original = [p.read_bytes() for p in (path, out)]
+        for target in (path, out):
+            with self.subTest(target=target), contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(agg.main([*args, str(target)]), 1)
+                self.assertIn("cannot create release audit report", err.getvalue())
+                self.assertEqual([p.read_bytes() for p in (path, out)], original)
 
     def _make_valid_runtime_provenance(self, platform: str = "windows") -> dict:
         if platform == "android":
@@ -521,29 +577,25 @@ class ReleaseBundleManifestTest(unittest.TestCase):
         }
 
     # 17. Valid runtimeProvenance inside pinned external & inline shippingIsolationReport -> PASSED
-    def test_17_valid_runtime_provenance_passes_cross_verification(self) -> None:
-        targets_refs: dict = {}
-        for plat in agg.REQUIRED_PLATFORMS:
-            target_obj = _make_target_report(plat, include_isolation_report=False)
-            iso_obj: dict = {
-                "schema": agg.SCHEMA_SHIPPING_ISOLATION,
-                "target": plat,
-                "sha256": target_obj["entrypoints"]["artifactSha256"],
-                "status": "PASSED",
-                "findingCount": 0,
-                "findings": [],
-            }
-            if plat in ("windows", "android"):
-                iso_obj["runtimeProvenance"] = self._make_valid_runtime_provenance(plat)
-            _, iso_sha = self._write_json(f"iso/{plat}.json", iso_obj)
-            target_obj["leakageCheck"]["shippingIsolationReport"] = {
-                "path": f"iso/{plat}.json",
-                "sha256": iso_sha,
-            }
-            _, rep_sha = self._write_json(f"targets/{plat}.json", target_obj)
-            targets_refs[plat] = {"path": f"targets/{plat}.json", "sha256": rep_sha}
+    def _pinned_targets(self, *, provenance: bool = False) -> dict:
+        targets = self._with_mobile()["targets"]
+        for plat, entry in targets.items():
+            for i, target in enumerate(entry["variants"]):
+                iso = target["leakageCheck"]["shippingIsolationReport"]
+                if provenance and plat in ("windows", "android") and target["language"] == "managed":
+                    iso["runtimeProvenance"] = self._make_valid_runtime_provenance(plat)
+                iso_path = f"iso/{plat}-{i}.json"
+                _, iso_sha = self._write_json(iso_path, iso)
+                target["leakageCheck"]["shippingIsolationReport"] = {"path": iso_path, "sha256": iso_sha}
+                path = f"targets/{plat}-{i}.json"
+                _, digest = self._write_json(path, target)
+                entry["variants"][i] = {"path": path, "sha256": digest}
+        return targets
 
-        mpath, msha = self._write_json("prov_bundle.json", {"schema": agg.SCHEMA_MANIFEST, "targets": targets_refs})
+    def test_17_valid_runtime_provenance_passes_cross_verification(self) -> None:
+        targets_refs = self._pinned_targets(provenance=True)
+
+        mpath, msha = self._write_json("prov_bundle.json", {**self._with_mobile(), "targets": targets_refs})
         report = agg.load_and_aggregate_manifest(mpath, pin=msha)
         self.assertEqual(report["verdict"], "PASSED")
         self.assertEqual(report["findingCount"], 0)
@@ -654,6 +706,242 @@ class ReleaseBundleManifestTest(unittest.TestCase):
         win_rules = {f["ruleId"] for f in report["platforms"]["windows"]["findings"]}
         self.assertIn("RUNTIME_PROVENANCE_FORBIDDEN_LOCAL_MATCH", win_rules)
         self.assertIn("RUNTIME_PROVENANCE_UNLISTED_FILE", win_rules)
+
+    def test_22_original_v1_summaries_are_readable_but_do_not_cover_variants(self) -> None:
+        original = _make_full_manifest()
+        legacy = agg.aggregate_release_bundle(original)
+        self.assertEqual(legacy["verdict"], "BLOCKED")
+        self.assertFalse(legacy["lbaudit01Ready"])
+        self.assertEqual(legacy["findingCount"], 0)
+        self.assertEqual(legacy["missingVariants"], legacy["requiredVariants"])
+        self.assertEqual(len(legacy["missingVariants"]), 10)
+        self.assertIn("android/vulkan/managed", agg._format_text(legacy))
+        row = original["targets"]["android"]
+        row["language"] = "native"
+        _, digest = self._write_json("old-android.json", row)
+        original["targets"]["android"] = {"path": "old-android.json", "sha256": digest}
+        path, pin = self._write_json("old-bundle.json", original)
+        report = agg.load_and_aggregate_manifest(path, pin=pin)
+        self.assertEqual(report["verdict"], "BLOCKED")
+        self.assertEqual(report["platforms"]["android"]["missingVariants"],
+                         ["android/gles3/managed", "android/vulkan/native", "android/vulkan/managed"])
+        self.assertEqual(report["platforms"]["android"]["artifactSha256"], row["entrypoints"]["artifactSha256"])
+        row["leakageCheck"]["traceLinked"] = True
+        _, new_digest = self._write_json("old-android.json", row)
+        original["targets"]["android"]["sha256"] = new_digest
+        self.assertEqual(agg.aggregate_release_bundle(original, base_dir=self.root)["verdict"], "FAILED")
+
+    def test_23_physical_flag_is_strict_even_when_all_variants_are_present(self) -> None:
+        manifest = self._with_mobile()
+        ev = manifest["targets"]["ios"]["variants"][1]["evidence"]
+        del ev["isPhysicalDevice"]
+        missing = agg.aggregate_release_bundle(manifest, base_dir=self.root)
+        self.assertEqual(missing["verdict"], "BLOCKED")
+        self.assertEqual(missing["blockers"][0]["code"], "MISSING_PHYSICAL_DEVICE")
+        self.assertEqual(missing["blockers"][0]["variant"], "ios/metal/managed")
+        for value in (None, 0, 1, "false", "true", [], {}):
+            with self.subTest(value=value):
+                ev["isPhysicalDevice"] = value
+                report = agg.aggregate_release_bundle(manifest, base_dir=self.root)
+                self.assertEqual(report["verdict"], "FAILED")
+                self.assertIn("INVALID_PHYSICAL_DEVICE_FLAG", {f["ruleId"] for f in report["findings"]})
+        ev["isPhysicalDevice"] = False
+        self.assertIn("SPOOFED_DEVICE_EVIDENCE", {f["ruleId"] for f in agg.aggregate_release_bundle(manifest, base_dir=self.root)["findings"]})
+        ev["deviceExecution"] = "not_run"
+        del ev["isPhysicalDevice"]
+        self.assertEqual(agg.aggregate_release_bundle(manifest, base_dir=self.root)["verdict"], "BLOCKED")
+        ev.update(deviceExecution="passed", isPhysicalDevice=True)
+        self.assertEqual(agg.aggregate_release_bundle(manifest, base_dir=self.root)["verdict"], "PASSED")
+
+    def test_24_review_identity_requires_two_distinct_nonempty_strings(self) -> None:
+        for field, code in (("author", "MISSING_AUTHOR"), ("independentReviewer", "MISSING_INDEPENDENT_REVIEW")):
+            manifest = self._with_mobile()
+            ev = manifest["targets"]["web"]["variants"][0]["evidence"]
+            del ev[field]
+            self.assertEqual(agg.aggregate_release_bundle(manifest, base_dir=self.root)["verdict"], "BLOCKED")
+            for value in (None, False, 1, "  ", ["other"], " 待复核 ", "TBD", "n/A", "—"):
+                with self.subTest(field=field, value=value):
+                    ev[field] = value
+                    report = agg.aggregate_release_bundle(manifest, base_dir=self.root)
+                    self.assertEqual(report["verdict"], "BLOCKED")
+                    self.assertIn(code, {b["code"] for b in report["blockers"]})
+            for reviewer in ("builder", "BUILDER", "other/ Builder 、third", "BUILDER+other"):
+                with self.subTest(reviewer=reviewer):
+                    ev.update(author=" builder ", independentReviewer=reviewer)
+                    report = agg.aggregate_release_bundle(manifest, base_dir=self.root)
+                    self.assertEqual(report["verdict"], "FAILED")
+                    self.assertIn("SELF_REVIEW_REJECTED", {f["ruleId"] for f in report["findings"]})
+            ev["independentReviewer"] = "reviewer"
+            self.assertEqual(agg.aggregate_release_bundle(manifest, base_dir=self.root)["verdict"], "PASSED")
+
+    def test_25_one_absent_variant_blocks_and_replacement_by_duplicate_fails(self) -> None:
+        for platform, entry in self._with_mobile()["targets"].items():
+            for index, row in enumerate(entry["variants"]):
+                key = f"{platform}/{row['linkIsolation']['backend']}/{row['language']}"
+                with self.subTest(missing=key):
+                    manifest = self._with_mobile()
+                    cells = manifest["targets"][platform]["variants"]
+                    cells.pop(index)
+                    partial = agg.aggregate_release_bundle(manifest, base_dir=self.root)
+                    self.assertEqual(partial["verdict"], "BLOCKED")
+                    self.assertEqual(partial["missingVariants"], [key])
+                    self.assertEqual(partial["blockedPlatforms"], [platform])
+                    cells.append(copy.deepcopy(cells[0]))
+                    duplicate = agg.aggregate_release_bundle(manifest, base_dir=self.root)
+                    self.assertEqual(duplicate["verdict"], "FAILED")
+                    self.assertIn("DUPLICATE_VARIANT", {f["ruleId"] for f in duplicate["findings"]})
+                    self.assertEqual(duplicate["missingVariants"], [key])
+                    cells[-1] = row
+                    self.assertEqual(agg.aggregate_release_bundle(manifest, base_dir=self.root)["verdict"], "PASSED")
+
+    def test_26_distinct_build_identity_content_and_backend_are_checked_per_variant(self) -> None:
+        for field in ("receiptSha256", "buildId", "artifactSha256", "contentRevision", "archives"):
+            with self.subTest(field=field):
+                manifest = self._with_mobile()
+                first, _, _, last = manifest["targets"]["android"]["variants"]
+                reason = "VARIANT_IDENTITY_REPLAY"
+                if field == "receiptSha256":
+                    last["evidence"][field] = first["evidence"][field]
+                elif field == "artifactSha256":
+                    last["entrypoints"][field] = first["entrypoints"][field]
+                    last["leakageCheck"]["shippingIsolationReport"]["sha256"] = first["entrypoints"][field]
+                elif field == "buildId":
+                    last[field] = first[field]
+                elif field == "contentRevision":
+                    last["assetDelivery"]["slots"]["q"][field] = _sha_hex("different cooked assets")
+                    reason = "VARIANT_CONTENT_MISMATCH"
+                else:
+                    last["linkIsolation"][field] = first["linkIsolation"][field]
+                    reason = "ANDROID_BACKEND_CONTAMINATION"
+                report = agg.aggregate_release_bundle(manifest, base_dir=self.root)
+                self.assertEqual(report["verdict"], "FAILED")
+                self.assertIn((reason, "android/vulkan/managed"),
+                              {(f["ruleId"], f["variant"]) for f in report["findings"]})
+
+        # One index.html can bootstrap both Web packages. Receipts/builds must still differ.
+        manifest = self._with_mobile()
+        first, second = manifest["targets"]["web"]["variants"]
+        second["entrypoints"]["artifactSha256"] = first["entrypoints"]["artifactSha256"]
+        second["leakageCheck"]["shippingIsolationReport"]["sha256"] = first["entrypoints"]["artifactSha256"]
+        self.assertEqual(agg.aggregate_release_bundle(manifest, base_dir=self.root)["verdict"], "PASSED")
+        second["buildId"] = first["buildId"]
+        self.assertEqual(agg.aggregate_release_bundle(manifest, base_dir=self.root)["verdict"], "FAILED")
+
+    def test_27_reject_bad_variant_structure_unpinned_references_and_invalid_flags(self) -> None:
+        manifest = self._with_mobile()
+        original = manifest["targets"]["android"]
+        for replacement in ({"variants": {}}, {"variants": [None]}, {"variants": [], "path": "fake.json"},
+                            {"variants": [original]}, {"variants": [{"path": "file.json", "sha256": None}]}):
+            with self.subTest(replacement=replacement), self.assertRaises(agg.ReleaseBundleError):
+                manifest["targets"]["android"] = replacement
+                agg.aggregate_release_bundle(manifest, base_dir=self.root)
+        manifest["targets"]["android"] = original
+        row = original["variants"][2]
+        row["entrypoints"]["androidDebuggable"] = 1
+        del row["assetDelivery"]["slots"]["q"]
+        self._write_json("iso.json", row["leakageCheck"]["shippingIsolationReport"])
+        row["leakageCheck"]["shippingIsolationReport"] = {"path": "iso.json", "sha256": None}
+        report = agg.aggregate_release_bundle(manifest, base_dir=self.root)
+        self.assertEqual(report["verdict"], "FAILED")
+        self.assertEqual({f["ruleId"] for f in report["findings"]},
+                         {"INVALID_DEBUG_FLAG", "MISSING_DELIVERY_PAIR", "INVALID_ISOLATION_REPORT_REF"})
+
+    def test_28_all_done_is_still_only_repo_readiness(self) -> None:
+        for rel in agg.REQUIRED_PREAUDIT_SCRIPTS:
+            path = self.root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        specs = self.root / "specs/010-library"
+        specs.mkdir(parents=True)
+        items = ["LBAUDIT-01", *(item for spec in agg.PLATFORM_SPEC.values() for item in spec["workItems"])]
+        (specs / "work.md").write_text("".join(f"|{item}|-|-|-|-|-|-|Done|\n" for item in items))
+        (specs / "tasks.md").write_text("|TASK-010-14|-|-|-|-|Done|-|-|\n")
+        result = agg.audit_repo_release_readiness(self.root)
+        self.assertEqual(result["mode"], "repo_readiness")
+        self.assertEqual((result["task01014Status"], result["lbaudit01Status"]), ("Done", "Done"))
+        self.assertEqual(result["verdict"], "BLOCKED")
+        self.assertFalse(result["lbaudit01Ready"])
+        self.assertEqual(result["passedPlatforms"], [])
+        self.assertEqual(result["blockedPlatforms"], list(agg.REQUIRED_PLATFORMS))
+        self.assertEqual({b["code"] for b in result["blockers"]}, {"RELEASE_BUNDLE_NOT_PINNED"})
+        self.assertEqual(agg.main(["--repo-root", str(self.root), "--strict-release-gate", "--quiet"]), 2)
+        path.unlink()
+        self.assertEqual(agg.audit_repo_release_readiness(self.root)["verdict"], "FAILED")
+
+    def test_29_one_physical_flag_or_one_browser_never_covers_both(self) -> None:
+        report = agg.aggregate_release_bundle(_make_variant_manifest())
+        self.assertEqual(report["verdict"], "BLOCKED")
+        self.assertEqual(report["blockedPlatforms"], ["web"])
+        self.assertEqual({b["code"] for b in report["blockers"]}, {"MISSING_MOBILE_WEB_MATRIX"})
+        manifest = self._with_mobile()
+        inputs = json.loads((self.root / "inputs.json").read_bytes())
+        for browser in ("android-chrome", "ios-safari"):
+            with self.subTest(missing=browser):
+                partial = copy.deepcopy(inputs)
+                for kind in ("sessions", "screenshots"):
+                    partial[kind] = [row for row in partial[kind] if browser not in row["file"]]
+                _, pin = self._write_json("inputs.json", partial)
+                manifest["mobileWeb"]["inputs"]["sha256"] = pin
+                report = agg.aggregate_release_bundle(manifest, base_dir=self.root)
+                self.assertEqual(report["verdict"], "BLOCKED")
+                self.assertFalse(report["lbaudit01Ready"])
+                self.assertEqual({b["code"] for b in report["blockers"]}, {"INCOMPLETE_MOBILE_WEB_MATRIX"})
+                mobile = report["platforms"]["web"]["mobileWeb"]
+                self.assertEqual((mobile["passedCells"], mobile["totalCells"]), (4, 8))
+                self.assertEqual(list(mobile["missing"]), [browser])
+        report = agg.aggregate_release_bundle(self._with_mobile(), base_dir=self.root)
+        self.assertEqual(report["verdict"], "PASSED")
+        self.assertEqual(report["platforms"]["web"]["mobileWeb"]["passedCells"], 8)
+
+    def test_30_replay_rejects_mixed_batches_and_substituted_web_packages(self) -> None:
+        manifest = self._with_mobile()
+        row = manifest["targets"]["web"]["variants"][1]
+        row.pop("sourceEvidence")
+        missing = agg.aggregate_release_bundle(manifest, base_dir=self.root)
+        self.assertEqual(missing["verdict"], "BLOCKED")
+        self.assertEqual({b["code"] for b in missing["blockers"]}, {"MISSING_WEB_MATRIX_PIN"})
+        files = self._mobile["builds"]["web/shipping/managed"]["files"]
+        directory = _sha_hex("".join(f"{name}:{files[name]}\n" for name in sorted(files)))
+        row["sourceEvidence"] = {"artifactScope": "app-directory", "matrixSha256": self._mobile["matrix_pin"]}
+        row["entrypoints"]["artifactSha256"] = directory
+        row["leakageCheck"]["shippingIsolationReport"]["sha256"] = directory
+        self.assertEqual(agg.aggregate_release_bundle(manifest, base_dir=self.root)["verdict"], "PASSED")
+        for field in ("buildId", "evidence.receiptSha256", "sourceEvidence.matrixSha256",
+                      "assetDelivery.slots.q.packs.startup.sha256", "entrypoints.artifactSha256"):
+            with self.subTest(field=field):
+                broken = copy.deepcopy(manifest)
+                target = broken["targets"]["web"]["variants"][1]
+                obj = target
+                *parents, key = field.split(".")
+                for name in parents:
+                    obj = obj[name]
+                obj[key] = _sha_hex("other batch")
+                if field == "entrypoints.artifactSha256":
+                    target["leakageCheck"]["shippingIsolationReport"]["sha256"] = obj[key]
+                result = agg.aggregate_release_bundle(broken, base_dir=self.root)
+                self.assertEqual(result["verdict"], "FAILED")
+                self.assertIn(("MOBILE_WEB_BUILD_MISMATCH", "web/webgl2/managed"),
+                              {(f["ruleId"], f["variant"]) for f in result["findings"]})
+
+    def test_31_recheck_pinned_inputs_even_after_repinning_simulated_session(self) -> None:
+        manifest = self._with_mobile()
+        refs = manifest["mobileWeb"]
+        for replacement in ({"verdict": "PASSED"}, {"matrix": refs["matrix"], "inputs": {"path": "inputs.json"}},
+                            {**refs, "matrix": {"path": "matrix.json", "sha256": _sha_hex("stale")}}):
+            with self.subTest(refs=replacement), self.assertRaises(agg.ReleaseBundleError):
+                agg.aggregate_release_bundle({**manifest, "mobileWeb": replacement}, base_dir=self.root)
+        inputs = json.loads((self.root / "inputs.json").read_bytes())
+        session = inputs["sessions"][0]
+        record = json.loads((self.root / session["file"]).read_bytes())
+        record["environment"]["emulated"] = True
+        _, pin = self._write_json(session["file"], record)
+        with self.assertRaisesRegex(agg.ReleaseBundleError, "digest mismatch"):
+            agg.aggregate_release_bundle(manifest, base_dir=self.root)
+        session["sha256"] = pin
+        _, inputs_pin = self._write_json("inputs.json", inputs)
+        refs["inputs"]["sha256"] = inputs_pin
+        with self.assertRaisesRegex(agg.ReleaseBundleError, "emulated"):
+            agg.aggregate_release_bundle(manifest, base_dir=self.root)
 
 
 if __name__ == "__main__":

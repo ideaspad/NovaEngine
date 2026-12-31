@@ -18,6 +18,7 @@ if str(_HERE) not in sys.path:
 
 import check_device_matrix as matrix
 from test_android_matrix import _build_full_matrix, _PROJECT_DIR
+from test_gles3_log import _context
 from test_run_device import DroppedTap, MockAdbDevice
 
 
@@ -28,15 +29,28 @@ def _pinned(path, data):
     return str(path), hashlib.sha256(data).hexdigest()
 
 
-def _fixture(folder, pin, receipt, tier, *, drop=False, modern=False, device_api=None):
+class _GlesContextDevice(MockAdbDevice):
+    def _emit_android(self, payload):
+        if payload["event"] == "application":
+            self._logged_device = 1
+        elif payload["event"] == "state" and payload["device"] != self._logged_device:
+            self._logged_device = payload["device"]
+        else:
+            return super()._emit_android(payload)
+        header = f"12-27 22:00:00.100  {self._pid}  {self._pid} I NovaGraphics: NOVA_GLES3 "
+        self.logcat_lines.append(header + json.dumps(_context(self._target_gen, self._width, self._height)))
+        super()._emit_android(payload)
+
+
+def _fixture(folder, pin, receipt, tier, *, drop=False, modern=False, device_api=None, context=False):
     serial = "TEST-13" if tier == "vulkan-1.3" else "TEST-11"
     policy = "enhanced" if tier == "vulkan-1.3" else "classic"
     if modern:
         policy = "modern"
     if drop:
         serial = "PHONE"
-    mock = MockAdbDevice(receipt, serial=serial, vulkan_policy=policy, adb_port=5111,
-                         vulkan_device_api=device_api)
+    device = _GlesContextDevice if context else MockAdbDevice
+    mock = device(receipt, serial=serial, vulkan_policy=policy, adb_port=5111, vulkan_device_api=device_api)
     dropped = DroppedTap()
 
     def simulate(cmd, *, timeout):
@@ -126,6 +140,28 @@ class DeviceMatrixTests(unittest.TestCase):
         self.invoke([self.runs["vulkan-1.1-development-native"]], 1, extra=("--require-vulkan-caps",))
         result = self.invoke([self.runs["gles3-development-native"]], 2, extra=("--require-vulkan-caps",))
         self.assertTrue(result["requireVulkanCaps"])
+
+    def test_gles_contexts_required_on_each_open_and_cold_launch(self):
+        flag = ("--require-gles3-context",)
+        self.invoke([self.runs["gles3-development-native"]], 1, extra=flag)
+        pin, package = next((pin, p) for pin, p in self.pins.items() if p["receipt"]["backend"] == "gles3")
+        folder = next(Path(p) for p, h in self.packages if h == pin)
+        report, raw = _fixture(folder, pin, package["receipt"], "gles3", context=True)
+        lines = raw.splitlines(keepends=True)
+        indices = [i for i, line in enumerate(lines) if b"NOVA_GLES3 " in line]
+        self.assertEqual(len(indices), 3)
+        for index in indices:
+            with self.subTest(missing=index):
+                log = _pinned(self.base / "broken-gles.log", b"".join(lines[:index] + lines[index + 1:]))
+                broken = dict(report, logcatSha256=log[1])
+                run = (*_pinned(self.base / "broken-gles.json", broken), *log)
+                self.invoke([run], 1)
+        run = (*_pinned(self.base / "gles.json", report), *_pinned(self.base / "gles.log", raw))
+        result = self.invoke([run], 2, extra=flag)
+        self.assertTrue(result["requireGles3Context"])
+        cell = next(c for c in result["cells"].values() if c["status"] == "PASSED")
+        self.assertTrue(cell["contextVerified"])
+        self.assertEqual(cell["gles3Context"]["renderer"], 'Test "GPU"')
 
     def test_vulkan_caps_required_in_each_of_three_windows(self):
         report, raw = self.pair()
@@ -250,6 +286,19 @@ class DeviceMatrixTests(unittest.TestCase):
                 obj[last] = value
                 with self.assertRaises(ValueError):
                     matrix.replay(report, raw, self.pins[original["receiptPin"]], report["logcatSha256"])
+
+    def test_synthetic_device_facts_reject_ambiguous_or_extra_fields(self):
+        # In-memory replay of a synthetic capture, never physical device evidence.
+        report, raw = self.pair()
+        pin = self.pins[report["receiptPin"]]
+        for field, value in (("serial", " emulator-5554"), ("serial", "bad serial"), ("hardware", "ranchu "),
+                             ("osVersion", "Android "), ("sdkInt", True), ("displaySize", [True, 2]),
+                             ("ro.boot.qemu", "1"), ("physical", False)):
+            changed = deepcopy(report)
+            changed["device"][field] = value
+            with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                matrix.replay(changed, raw, pin, changed["logcatSha256"])
+        matrix.replay(report, raw, pin, report["logcatSha256"])
 
     def test_success_cannot_mix_in_failure_diagnostics(self):
         original, raw = self.pair()

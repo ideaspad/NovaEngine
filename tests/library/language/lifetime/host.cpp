@@ -4,6 +4,7 @@
 #define NOMINMAX
 #include <windows.h>
 
+#include <locale.h>
 #include <stdint.h>
 #include <stdio.h>
 
@@ -272,6 +273,11 @@ bool RunSession(Host& host) noexcept {
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
+    // hostfxr writes wide paths through the test process's CRT to its trace file.
+    if (!setlocale(LC_CTYPE, ".UTF8")) {
+        fprintf(stderr, "UTF-8 loader tracing unavailable\n");
+        return 2;
+    }
     Host host{};
     wchar_t round[3]{};
     if (argc != 5 || !MatchesBuild(argv[4]) || GetEnvironmentVariableW(L"NOVA_LIFETIME_ROUND", round, 3) != 1 ||

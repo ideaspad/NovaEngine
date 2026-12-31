@@ -237,6 +237,76 @@ def validate_images(manifest, files):
                 and item.get("sha256") == files["drive/" + file], "Unbound screenshot " + stage)
 
 
+def validate_capture_device(meta, rotation, http):
+    device = http.get("device")
+    require(isinstance(device, dict) and device.get("abi") == vm.ANDROID_DEVICE_ABI
+            and isinstance(device.get("deviceId"), str) and not vm.android_emulator_reason(device["deviceId"])
+            and device["deviceId"] == meta.get("deviceId") == rotation.get("deviceId"),
+            "Chrome capture, HTTP and rotation require the same physical Android ARM64 device")
+
+
+def validate_capture_shots(manifest, files):
+    validate_images(manifest, files)
+    require(manifest.get("syntheticControlOnly", False) is False
+            and all(s.get("syntheticControlOnly", False) is False for s in manifest["shots"]),
+            "Synthetic Chrome screenshots rejected")
+    require([s.get("expectedColor") for s in manifest["shots"]] ==
+            ["red", "green", "red", "red", "red", "red", "green"],
+            "Screenshot sequence differs from the Chrome driver")
+
+
+def replay_observations(commands, messages):
+    """Keep the driver's measurements in wire order, including the console events."""
+    collector = cdp.CdpEventCollector()
+    images = 0
+    observations = []
+    for message in messages:
+        request = message.get("id")
+        if request is not None:
+            require(type(request) is int and 1 <= request <= len(commands), "Unknown CDP response")
+            command = commands[request - 1]
+            result = message.get("result", {})
+            require(type(command.get("id")) is int and command["id"] == request and isinstance(result, dict),
+                    "Mismatched CDP command and response")
+            remote = result.get("result", {})
+            value = remote.get("value") if isinstance(remote, dict) else None
+            if command.get("method") == "Page.captureScreenshot":
+                images += 1
+            if "product" in result or "Browser" in result:
+                require(command.get("method") == "Browser.getVersion", "Unbound browser version")
+            if isinstance(value, dict):
+                params = command.get("params", {})
+                require(isinstance(params, dict) and value.get("syntheticControlOnly", False) is False,
+                        "Invalid or synthetic Chrome observation")
+                expr = params.get("expression")
+                for marker in ("__novaTelemetry", "__novaRotation", "__novaPostStop"):
+                    if marker not in value:
+                        continue
+                    require(value[marker] is True and command.get("method") == "Runtime.evaluate"
+                            and params.get("returnByValue") is True, "Unbound Chrome observation")
+                    if marker == "__novaTelemetry":
+                        require(expr == cdp.TELEMETRY_EXPRESSION and not collector.has_stopped()
+                                and value.get("webdriver") is False and value.get("emulated") is False
+                                and any(e["event"] == "present" for e in collector.events),
+                                "Chrome telemetry must follow first presentation")
+                    elif marker == "__novaRotation":
+                        require(isinstance(expr, str) and expr.startswith("(window.top === window && location.href === ")
+                                and expr.endswith(" ? (" + cdp.ROTATION_EXPRESSION + ") : ({wrongPage:true})"),
+                                "Wrong rotation measurement")
+                    else:
+                        require(expr == cdp.POST_STOP_INSPECT_EXPRESSION and collector.has_stopped(),
+                                "Chrome post-stop inspection must follow stopped")
+                        require(value.get("novaInspectPresentAfterStop") is False
+                                and "novaInspectAfterStop" in value and value["novaInspectAfterStop"] is None,
+                                "Chrome stopped without removing novaInspect")
+                    observations.append((marker, images))
+        collector.feed(message)
+    require(observations == [("__novaTelemetry", 0), ("__novaRotation", 3),
+                             ("__novaRotation", 3), ("__novaPostStop", 7)],
+            "Missing or misplaced Chrome environment, rotation or post-stop observation")
+    return collector
+
+
 def capture(args):
     out = args.out.resolve()
     require(not out.is_relative_to(_HERE.parents[3]), "Use a fresh directory outside the repository")
@@ -251,7 +321,7 @@ def capture(args):
                    receiptPin=build["receipt"], buildId=build["buildId"])
     out.mkdir(parents=True, exist_ok=False)
     run = chrome._adb(args.adb, args.serial, args.adb_port)
-    rotation = {}
+    rotation = {"deviceId": args.serial}
     started = utc()
     try:
         with chrome.controlled_site(
@@ -277,6 +347,7 @@ def capture(args):
     files = {p.relative_to(out).as_posix(): cdp.pin_file(p)
              for p in sorted(out.rglob("*")) if p.is_file()}
     save(out / "capture.json", dict(schema="nova.platform.mobile_web.chrome_capture.v1",
+                                    deviceId=args.serial,
                                     start=started, end=utc(), files=files, launch=args.launch,
                                     transport=state["transport"], deviceHttpPin=args.device_http_pin, **binding))
     return cdp.pin_file(out / "capture.json")
@@ -285,6 +356,7 @@ def capture(args):
 def review(matrix, matrix_pin, capture_path, capture_pin, out):
     info = vm.load_frozen_web_matrix(matrix, matrix_pin)
     meta = cdp.load_pinned_json(capture_path, capture_pin)
+    require(meta.get("syntheticControlOnly", False) is False, "Synthetic Chrome capture rejected")
     require(meta.get("schema") == "nova.platform.mobile_web.chrome_capture.v1"
             and meta.get("matrixPin") == info["matrixPin"], "Wrong capture or matrix")
     key = meta.get("packageKey")
@@ -308,7 +380,8 @@ def review(matrix, matrix_pin, capture_path, capture_pin, out):
             and meta.get("transport") in ("device", "reverse")
             and state.get("transport") == meta.get("transport")
             and state.get("deviceHttpPin") == meta.get("deviceHttpPin"), "HTTP transport mismatch")
-    validate_navigation(state, cdp.load_pinned_cdp_messages(base / "commands.ndjson", files["commands.ndjson"]))
+    commands = cdp.load_pinned_cdp_messages(base / "commands.ndjson", files["commands.ndjson"])
+    validate_navigation(state, commands)
     if state.get("transport") == "device":
         require("http.phone.json" in files
                 and state.get("deviceHttpReportSha256") == files["http.phone.json"],
@@ -316,18 +389,27 @@ def review(matrix, matrix_pin, capture_path, capture_pin, out):
     rotation = cdp.load_pinned_json(base / "rotation.json", files["rotation.json"])
     validate_rotation(rotation)
     driver = cdp.load_pinned_json(base / "driver.json", files["driver.json"])
+    require(all(row.get("syntheticControlOnly", False) is False for row in (state, rotation, driver)),
+            "Synthetic Chrome source record rejected")
     require(driver.get("manifest") == "drive/screenshots.json" and driver.get("shots") == 7
             and driver.get("actions") == "drive/actions.jsonl"
             and driver.get("sha256") == files["drive/screenshots.json"], "Driver manifest mismatch")
     http = cdp.load_pinned_http_capture(base / "http.json", files["http.json"])
+    validate_capture_device(meta, rotation, http)
     if state.get("transport") == "device":
         phone = cdp.load_pinned_json(base / "http.phone.json", files["http.phone.json"])
+        require(phone.get("syntheticControlOnly", False) is False, "Synthetic Chrome HTTP record rejected")
         validate_phone(state, phone, http, build["files"])
     logs = cdp.load_pinned_cdp_messages(base / "cdp.ndjson", files["cdp.ndjson"])
-    collector = cdp.CdpEventCollector()
-    collector.feed_all(logs)
+    collector = replay_observations(commands, logs)
     session = cdp.assemble_session(info, http, collector, expected_package_key=key,
                                    require_android_rotation=True)
+    require(session["observation"]["rotation"][0]["angle"] == rotation["angle"],
+            "Chrome and Android disagree about the initial rotation")
+    require(any(e["event"] == "release" and "gameFrames" in e for e in session["events"]),
+            "Missing original Chrome runtime release counters")
+    from check_touch_rotation_lifecycle import verify_capture_log_data
+    verify_capture_log_data(session, matrix_info=info, require_android_rotation=True)
     out = out.resolve()
     require(not out.is_relative_to(_HERE.parents[3]), "Use an external review directory")
     out.mkdir(parents=True, exist_ok=False)
@@ -338,7 +420,7 @@ def review(matrix, matrix_pin, capture_path, capture_pin, out):
     shot_path = base / "drive/screenshots.json"
     shot_pin = files["drive/screenshots.json"]
     manifest = cdp.load_pinned_json(shot_path, shot_pin)
-    validate_images(manifest, files)
+    validate_capture_shots(manifest, files)
     picture_result = shots.verify_screenshot_manifest(
         shot_path, shot_pin, session_path=session_path, session_pin=pin,
         commands_path=base / "commands.ndjson", commands_pin=files["commands.ndjson"],

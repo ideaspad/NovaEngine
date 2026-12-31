@@ -27,6 +27,17 @@ python -B tests/library/platform/android/runtime_provenance/verify.py `
 python -B -m unittest discover -s tests/library/platform/android/runtime_provenance -p "test_*.py"
 ```
 
+## 构建矩阵复用来源清单
+
+[build_matrix.py](../build_matrix.py) 默认保留原始严格检查。对包含托管发行档的构建，可以在已有 SDK、工具和内容参数之后追加以下选项。先冻结下节列出的来源材料和清单摘要。保留原始检查结果，用新的输出目录执行复验。
+
+```powershell
+python -B tests/library/platform/android/build_matrix.py @buildArgs --out $newRun --archive `
+  --dotnet $dotnetExe --nuget-cache $packageCache --runtime-sources $sources $sourcesPin
+```
+
+可先追加 `--dry-run` 核对计划与清单格式。实际构建会按后端分别执行来源复核，在 `reports/` 留存 `provenance-apk-*.json` 和 `runtime-apk-*.json`。构建器核对回执、BuildId、APK、清单摘要并从报告重新推导清单。只有对应清单能用于同一档位的 APK 和程序集检查。缺包、错误摘要、上游以外的程序集命中都阻止通过。原生包、开发包和 `--compare-dir` 保持原有检查范围。矩阵通过只表示离线检查通过，仍需独立验签和设备实跑。
+
 ## 独立来源清单
 
 每项均必填，键名区分大小写。除 `packages` 是对象外，各值均为字符串。版本如表中已测组合。摘要取文件原始字节的 SHA-256。用构建前清单和已独立核准的上游材料提供期望值，不用待验 APK、其工作目录或现场重新计算的回执为自身背书。

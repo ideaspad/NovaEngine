@@ -11,6 +11,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, required=True)
     parser.add_argument("--work", type=Path, required=True)
+    parser.add_argument("--vs-root", type=Path, help="absolute VS 2022 installation root instead of vswhere")
     args = parser.parse_args()
     work = args.work.resolve()
     repo = args.repo.resolve(strict=True)
@@ -19,7 +20,7 @@ def main():
 
     require(args.work.is_absolute() and not work.is_relative_to(repo), "external work directory required")
     work.mkdir(parents=True, exist_ok=False)
-    run = Run(work)
+    run = Run(work, vs_root=args.vs_root)
     run.env.update(PYTHONDONTWRITEBYTECODE="1", DOTNET_CLI_TELEMETRY_OPTOUT="1",
                    DOTNET_NOLOGO="1", DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE="true",
                    DOTNET_CLI_HOME=str(work / "home"))
@@ -32,7 +33,7 @@ def main():
     provider_dirs = ("cmake/library", "engine/library", "engine/scripting/language", "sdk/csharp",
                      "engine/extension/public", "engine/reflection/public", "engine/modules/coreclr")
     provider_files = ("tools/binding_generator/library_metadata.py", "engine/bridges/registration/generate.py",
-                      "tests/library/embed/run_isolated.py")
+                      "tests/library/embed/run_isolated.py", "cmake/NovaMsvcIncludes.cmake")
     files = [p for directory in provider_dirs for p in (repo / directory).rglob("*")
              if p.is_file() and "__pycache__" not in p.parts]
     files += [repo / p for p in provider_files]

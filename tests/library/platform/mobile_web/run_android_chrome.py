@@ -28,7 +28,8 @@ from typing import Callable
 from urllib.parse import urlsplit
 
 from cdp_capture import CdpSessionClient, load_pinned_json
-from verify_mobile import MobileWebError, _check_plain, _sha256_bytes, load_frozen_web_matrix
+from verify_mobile import (ANDROID_DEVICE_ABI, MobileWebError, _check_plain, _sha256_bytes,
+                           android_emulator_reason, load_frozen_web_matrix)
 
 _MIME = {
     ".html": "text/html; charset=utf-8",
@@ -147,7 +148,7 @@ def start_pinned_server(store: dict[str, bytes], *, landing: str | None = None) 
 
 
 def _adb(adb: Path, serial: str, adb_port: int | None):
-    if not serial.strip() or serial.startswith("emulator-") or any(c.isspace() for c in serial):
+    if not serial.strip() or android_emulator_reason(serial) or any(c.isspace() for c in serial):
         raise MobileWebError("explicit physical device serial required")
     if adb_port is not None and (type(adb_port) is not int or not 1 <= adb_port <= 65535):
         raise MobileWebError("invalid adb server port")
@@ -171,10 +172,12 @@ def probe_physical_android(adb: Path, serial: str, adb_port: int | None = None) 
     model = run("shell", "getprop", "ro.product.model")
     abi = run("shell", "getprop", "ro.product.cpu.abi")
     release = run("shell", "getprop", "ro.build.version.release")
-    if (abi != "arm64-v8a" or not model or not release or
-            run("shell", "getprop", "ro.kernel.qemu") == "1" or
-            run("shell", "getprop", "ro.hardware") in ("ranchu", "goldfish", "cutf_cvm", "qemu") or
-            any(name in model.lower() for name in ("sdk_gphone", "emulator", "android sdk built for"))):
+    reason = android_emulator_reason(serial, model, hardware=run("shell", "getprop", "ro.hardware"),
+                                     kernel_qemu=run("shell", "getprop", "ro.kernel.qemu"),
+                                     boot_qemu=run("shell", "getprop", "ro.boot.qemu"))
+    if reason:
+        raise MobileWebError(f"physical Android ARM64 device required: {reason}")
+    if abi != ANDROID_DEVICE_ABI or not model or not release:
         raise MobileWebError("physical Android ARM64 device required")
     chrome = run("shell", "dumpsys package com.android.chrome | grep 'versionName=' | head -n1")
     version = re.fullmatch(r"versionName=(\d+(?:\.\d+){3})", chrome)

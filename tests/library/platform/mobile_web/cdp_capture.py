@@ -204,6 +204,7 @@ def load_pinned_http_capture(path: Path, pin: str) -> dict[str, Any]:
     """Load and validate a pinned nova.platform.mobile_web.http_capture.v1 file."""
     data = load_pinned_json(path, pin)
     _require(isinstance(data, dict), f"expected JSON object in {path}")
+    _require(data.get("syntheticControlOnly", False) is False, "synthetic HTTP capture rejected")
     _require(
         data.get("schema") == HTTP_CAPTURE_SCHEMA,
         f"unexpected HTTP capture schema: {data.get('schema')!r}",
@@ -475,6 +476,21 @@ class CdpEventCollector:
         self.events.append(parsed)
         return parsed
 
+    @staticmethod
+    def _remember(target: dict, key: str, value: Any) -> None:
+        # A later Runtime.evaluate or Browser.getVersion result must not
+        # silently erase a contradictory device or browser observation.
+        if key in target:
+            _require(type(target[key]) is type(value) and target[key] == value,
+                     f"conflicting CDP {key}")
+        target[key] = value
+
+    def _ingest_browser_version(self, result: dict[str, Any]) -> None:
+        for key in ("product", "userAgent"):
+            if key in result:
+                self._remember(self.browser_version_info, key, result[key])
+        self.browser_version_info.update(result)
+
     def _ingest_telemetry_payload(self, payload: dict[str, Any]) -> None:
         if "__novaRotation" in payload:
             _require(payload["__novaRotation"] is True, "invalid rotation marker")
@@ -494,6 +510,8 @@ class CdpEventCollector:
         if payload.get("__novaTelemetry") is True or any(
             k in payload for k in ("userAgent", "webglRenderer", "webglVendor", "maxTouchPoints", "platform")
         ):
+            if payload.get("__novaTelemetry") is True and "abi" in payload:
+                self._remember(self.telemetry, "abi", payload["abi"])
             for key in (
                 "userAgent",
                 "platform",
@@ -509,7 +527,7 @@ class CdpEventCollector:
                 "browserVersion",
             ):
                 if key in payload and payload[key] is not None:
-                    self.telemetry[key] = payload[key]
+                    self._remember(self.telemetry, key, payload[key])
             if "novaInspectPresent" in payload:
                 _require(
                     _is_bool(payload["novaInspectPresent"]),
@@ -520,7 +538,7 @@ class CdpEventCollector:
     def _ingest_cdp_result(self, result: dict[str, Any]) -> None:
         # Browser.getVersion response shape
         if _is_str(result.get("product")) and ("protocolVersion" in result or _is_str(result.get("userAgent"))):
-            self.browser_version_info.update(result)
+            self._ingest_browser_version(result)
             return
         # HTTP /json/version response shape (capitalized/hyphenated keys)
         if _is_str(result.get("Browser")) and ("Protocol-Version" in result or _is_str(result.get("User-Agent"))):
@@ -530,7 +548,7 @@ class CdpEventCollector:
                 normalized["userAgent"] = result["User-Agent"]
             if _is_str(result.get("Protocol-Version")):
                 normalized["protocolVersion"] = result["Protocol-Version"]
-            self.browser_version_info.update(normalized)
+            self._ingest_browser_version(normalized)
             return
 
         # Runtime.evaluate response shape
@@ -645,6 +663,9 @@ def _derive_browser_version(
     cdp_ua = browser_version_info.get("userAgent")
     if cdp_ua is not None:
         _require(_is_str(cdp_ua) and bool(cdp_ua.strip()), "invalid CDP Browser.getVersion userAgent")
+        if target == "android-chrome":
+            _require(vm.android_chrome_major(cdp_ua) == vm.android_chrome_major(user_agent),
+                     "CDP and page Chrome userAgent versions differ")
         cdp_ua_low = cdp_ua.casefold()
         _require(
             "headless" not in cdp_ua_low,
@@ -731,6 +752,15 @@ def _build_environment(
     webgl_renderer = telemetry.get("webglRenderer")
     _require(_is_str(webgl_vendor) and bool(webgl_vendor.strip()), "telemetry missing webglVendor")
     _require(_is_str(webgl_renderer) and bool(webgl_renderer.strip()), "telemetry missing webglRenderer")
+
+    if target == "android-chrome":
+        vm.validate_android_device_abi(http_device)
+        vm.validate_android_device_abi(telemetry)
+        # Compare explicit device facts only. Chrome may reduce the OS version
+        # and model in its user agent even on the same physical phone.
+        for key in ("deviceId", "deviceModel", "osVersion"):
+            if key in http_device and key in telemetry:
+                _require(http_device[key] == telemetry[key], f"conflicting Android {key}")
 
     device_model = http_device.get("deviceModel") or telemetry.get("deviceModel")
     _require(_is_str(device_model) and bool(device_model.strip()), "missing physical deviceModel")
@@ -829,6 +859,7 @@ def assemble_session(
     require_android_rotation: bool = False,
 ) -> dict[str, Any]:
     """Assemble and strictly validate a nova.platform.mobile_web.session.v1 object."""
+    _require(http_capture.get("syntheticControlOnly", False) is False, "synthetic HTTP capture rejected")
     _require(not collector.errors, f"CDP capture recorded browser/runtime errors: {'; '.join(collector.errors)}")
 
     pkg_key = http_capture.get("packageKey")
@@ -873,6 +904,7 @@ def assemble_session(
         _require(telemetry_override is None and observation_override is None,
                  "controlled rotation capture cannot use telemetry or observation overrides")
         _require("product" in collector.browser_version_info, "missing CDP browser version")
+        _require(_is_str(collector.browser_version_info.get("userAgent")), "missing CDP browser userAgent")
         _require("browserVersion" in http_capture.get("device", {}), "missing installed Android Chrome version")
 
     environment = _build_environment(

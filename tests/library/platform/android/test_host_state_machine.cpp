@@ -448,6 +448,18 @@ void CasePointerCaptureCancelGenerations() noexcept {
     NOVA_CHECK(NovaAndroidTick() == AsInt(nova::Status::Ok));
     NOVA_CHECK(HasLogContaining("\"event\":\"present\""));
     NOVA_CHECK(CountLogsContaining("\"event\":\"receipt\"") == receiptsBefore + 4);
+    const auto capture = nova::test_stubs::RoutedEdge(0);
+    const auto release = nova::test_stubs::RoutedEdge(1);
+    NOVA_CHECK(capture.kind == nova::InputKind::Capture && capture.hasPosition && capture.x == 100 && capture.y == 200);
+    NOVA_CHECK(release.kind == nova::InputKind::Uncapture && release.hasPosition && release.x == -25 && release.y == 3000);
+
+    NOVA_CHECK(NovaAndroidInput(kKindPress, 0, 15, 99) == AsInt(nova::Status::Ok));
+    NOVA_CHECK(NovaAndroidInput(kKindRelease, 0, 15, 99) == AsInt(nova::Status::Ok));
+    NOVA_CHECK(NovaAndroidTick() == AsInt(nova::Status::Ok));
+    const auto press = nova::test_stubs::RoutedEdge(0);
+    const auto keyUp = nova::test_stubs::RoutedEdge(1);
+    NOVA_CHECK(press.kind == nova::InputKind::Press && !press.hasPosition && !press.x && !press.y);
+    NOVA_CHECK(keyUp.kind == nova::InputKind::Release && !keyUp.hasPosition && !keyUp.x && !keyUp.y);
 
     // Monotonic generation advance across focus loss, pause, resize, and surface loss.
     uint64_t prevGen = st.generation; // 2
@@ -757,6 +769,14 @@ void CaseStopReleaseCleanupPending() noexcept {
     NOVA_CHECK(NovaAndroidStop() == AsInt(nova::Status::Ok));
     NOVA_CHECK(win.refCount == 0);
     NOVA_CHECK(CountLogsContaining("\"event\":\"release\"") == 2);
+
+    // A release error is retryable while the runtime still owns the display.
+    NOVA_CHECK(NovaAndroidStart(ValidEntryPtr(), &win, "/data/nova", 1080, 2400) == AsInt(nova::Status::Ok));
+    nova::test_stubs::FailNextRelease();
+    NOVA_CHECK(NovaAndroidStop() == AsInt(nova::Status::Pending));
+    NOVA_CHECK(win.refCount == 1 && CountLogsContaining("\"event\":\"release\"") == 2);
+    NOVA_CHECK(NovaAndroidStop() == AsInt(nova::Status::Conflict));
+    NOVA_CHECK(win.refCount == 0 && CountLogsContaining("\"event\":\"release\"") == 3);
 }
 
 // Case 5: Stop when runtime is already in Stopping && stopRequested (StopInput branch).
@@ -819,6 +839,32 @@ void CaseStartFailureCleanup() noexcept {
     NOVA_CHECK(win.refCount == 0);
     NOVA_CHECK(nova::test_stubs::StopCount() == 4);
 
+    // Attach can fail after a live runtime and display have borrowed the window.
+    // Outlast the former 1024-pump limit and resume cleanup from the host.
+    constexpr uint32_t kPending = 1025;
+    const uint32_t before = nova::test_stubs::StopCount();
+    nova::test_stubs::FailNextAttach();
+    nova::test_stubs::SetStopPendingCalls(kPending);
+    NOVA_CHECK(NovaAndroidStart(ValidEntryPtr(), &win, "/data/nova", 1080, 2400) == AsInt(nova::Status::Failed));
+    const auto runtime = nova::test_stubs::CurrentRuntime();
+    NOVA_CHECK(runtime != nova::RuntimeToken{} && win.refCount == 1);
+    ANativeWindow other{640, 480, 0};
+    NOVA_CHECK(NovaAndroidStart(ValidEntryPtr(), &other, "/data/other", 640, 480) == AsInt(nova::Status::Invalid));
+    NOVA_CHECK(other.refCount == 0);
+    NOVA_CHECK(NovaAndroidState(kActive, &win, 1080, 2400) == AsInt(nova::Status::Invalid));
+    NOVA_CHECK(NovaAndroidTick() == AsInt(nova::Status::Invalid));
+    NOVA_CHECK(NovaAndroidInput(kKindCapture, 1, 1, 1) == AsInt(nova::Status::Unavailable));
+    const uint32_t drained = nova::test_stubs::StopCount() - before;
+    NOVA_CHECK(drained < kPending);
+    for (uint32_t i = drained; i < kPending; ++i) {
+        NOVA_CHECK(NovaAndroidStop() == AsInt(nova::Status::Pending));
+        NOVA_CHECK(nova::test_stubs::CurrentRuntime() == runtime && win.refCount == 1);
+    }
+    NOVA_CHECK(NovaAndroidStop() == AsInt(nova::Status::Ok));
+    NOVA_CHECK(nova::test_stubs::CurrentRuntime() == nova::RuntimeToken{} && win.refCount == 0);
+    NOVA_CHECK(NovaAndroidStop() == AsInt(nova::Status::Ok));
+    NOVA_CHECK(nova::test_stubs::StopCount() == before + kPending + 1);
+
     // Subsequent valid start (including fresh pixel buffer reservation at larger extent) succeeds!
     NOVA_CHECK(NovaAndroidStart(ValidEntryPtr(), &win, "/data/nova", 1440, 3200) == AsInt(nova::Status::Ok));
     NOVA_CHECK(win.refCount == 1);
@@ -829,7 +875,7 @@ void CaseStartFailureCleanup() noexcept {
 }
 
 #if !NOVA_LIBRARY_MANAGED
-// Case 7: NativeActivity lifecycle, asset extraction, pointer ID filtering, and Pending destroy loop.
+// Case 7: NativeActivity lifecycle, asset extraction, pointer ID filtering, and deferred stop.
 void CaseNativeActivityLifecycleAndInput(const char* tempDir) noexcept {
     nova::test_stubs::Reset();
 
@@ -974,7 +1020,29 @@ void CaseNativeActivityLifecycleAndInput(const char* tempDir) noexcept {
         NOVA_CHECK(nova::test_stubs::CurrentRuntime() == rt && activity.finished == 0);
     }
 
-    // Pause -> Stop -> NativeWindowDestroyed -> InputQueueDestroyed -> Destroy (with Pending stop pumps!).
+    // One free slot admits DOWN but defers UP until Tick has drained all receipts.
+    const uint32_t receipts = CountLogsContaining("\"event\":\"receipt\"");
+    for (uint32_t i = 0; i < nova::kInputCapacity - 1; ++i) {
+        NOVA_CHECK(NovaAndroidInput((i % 2) ? kKindRelease : kKindPress, 0, 0, 0) == AsInt(nova::Status::Ok));
+    }
+    queue.finishedCount = 0;
+    nova::test_stubs::PushMotionEvent(queue, AMOTION_EVENT_ACTION_DOWN, 1, 0.0f, 0.0f);
+    nova::test_stubs::PushMotionEvent(queue, AMOTION_EVENT_ACTION_UP, 1, -4.0f, 28.0f);
+    queue.callback(0, 0, queue.callbackData);
+    NOVA_CHECK(queue.finishedCount == 2 && queue.handledFlags[0] == 1 && queue.handledFlags[1] == 1);
+    NOVA_CHECK(nova::QueryInput(rt, st) == nova::Status::Ok && st.captured);
+    NOVA_CHECK(nova::test_stubs::RunFrameCallback());
+    NOVA_CHECK(nova::QueryInput(rt, st) == nova::Status::Ok && !st.captured);
+    NOVA_CHECK(CountLogsContaining("\"event\":\"receipt\"") == receipts + nova::kInputCapacity);
+    const auto down = nova::test_stubs::RoutedEdge(nova::kInputCapacity - 1);
+    NOVA_CHECK(down.kind == nova::InputKind::Capture && down.hasPosition && down.x == 0 && down.y == 0);
+    NOVA_CHECK(nova::test_stubs::RunFrameCallback());
+    const auto up = nova::test_stubs::RoutedEdge(0);
+    NOVA_CHECK(up.kind == nova::InputKind::Uncapture && up.hasPosition && up.x == -4 && up.y == 28);
+    NOVA_CHECK(CountLogsContaining("\"event\":\"receipt\"") == receipts + nova::kInputCapacity + 1);
+    NOVA_CHECK(activity.finished == 0);
+
+    // Pause -> Stop -> NativeWindowDestroyed -> InputQueueDestroyed -> Destroy.
     callbacks.onPause(&activity);
     callbacks.onStop(&activity);
     callbacks.onNativeWindowDestroyed(&activity, &replacement);
@@ -984,12 +1052,21 @@ void CaseNativeActivityLifecycleAndInput(const char* tempDir) noexcept {
     nova::test_stubs::SetStopPendingCalls(3);
     callbacks.onDestroy(&activity);
     NOVA_CHECK(activity.instance == nullptr);
-    NOVA_CHECK(win.refCount == 0 && replacement.refCount == 0);
+    NOVA_CHECK(win.refCount == 0 && replacement.refCount == 1);
     NOVA_CHECK(activity.finished == 0);
+    NOVA_CHECK(nova::test_stubs::StopCount() == 1);
+    // The stale gameplay callback cannot touch the destroyed Activity.
     const uint32_t finalLogCount = nova::test_stubs::LogCount();
     NOVA_CHECK(nova::test_stubs::RunFrameCallback());
-    NOVA_CHECK(nova::test_stubs::FrameCallbacks() == 0);
     NOVA_CHECK(nova::test_stubs::LogCount() == finalLogCount);
+    for (uint32_t attempt = 2; attempt <= 4; ++attempt) {
+        NOVA_CHECK(nova::test_stubs::FrameCallbacks() == 1);
+        NOVA_CHECK(nova::test_stubs::RunFrameCallback());
+        NOVA_CHECK(nova::test_stubs::StopCount() == attempt);
+        NOVA_CHECK(replacement.refCount == (attempt == 4 ? 0 : 1));
+    }
+    NOVA_CHECK(nova::test_stubs::FrameCallbacks() == 0);
+    NOVA_CHECK(win.refCount == 0 && replacement.refCount == 0);
     NOVA_CHECK(HasLogContaining("\"event\":\"release\""));
 }
 #endif

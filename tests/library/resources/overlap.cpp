@@ -123,8 +123,8 @@ struct Host {
         return ResourceService(&host.config, token, stage, host.owns);
     }
 
-    bool Start(Delivery& first, uint64_t capacity) {
-        config.limits = {capacity, capacity, 104, 16, 2, 4};
+    bool Start(Delivery& first, uint64_t capacity, uint64_t fixed = 104) {
+        config.limits = {capacity, capacity, fixed, 16, 2, 4};
         config.supports = sample::Supports;
         const nova::RuntimeConfig options{this, Lifecycle};
         OK(nova::CreateRuntime(nova::kRuntimeVersion, sizeof(options), &options, runtime));
@@ -206,7 +206,7 @@ struct Host {
                    static_cast<unsigned>(result.status), static_cast<unsigned>(result.fault),
                    static_cast<unsigned>(revision.phase));
             CHECK(revision.phase == Phase::Rejected && result.fault == expected && result.shortage == shortage);
-            if (expected == Fault::PayloadBudget) {
+            if (expected == Fault::PayloadBudget || expected == Fault::FixedBudget) {
                 CHECK(result.status == Status::Capacity);
             } else {
                 CHECK(result.status == Status::Invalid && result.file == File::Catalog && result.guid == kHigh.guid);
@@ -242,12 +242,32 @@ bool OneByteShort(Delivery& a, Delivery& b) {
     const Version baseline = host.current.version;
     Revision rejected{};
     CHECK(host.Prepare(b, rejected, Fault::PayloadBudget, 1));
+    CHECK(rejected.result.guid == kBlade.guid && rejected.result.file == File::Startup);
+    CHECK(rejected.result.offset == 80);
     CHECK(Counts(store, kStart, 0, 0, 0) && Resident(store, kBlade, true) && Resident(store, kMain, true));
     CHECK(b.Balanced() && !b.files.Count(File::Startup).reads);
     Stats stats{};
     OK(Inspect(store, stats));
     CHECK(!stats.evicted && stats.peak == kStart);
     CHECK(host.OpenFrame() && host.current.version == baseline);
+    // A real lease or policy pin must outrank the first rollback-only block.
+    Lease reader{};
+    OK(Acquire(store, kMain, baseline, reader));
+    CHECK(host.Prepare(b, rejected, Fault::PayloadBudget, 1));
+    CHECK(rejected.result.guid == kMain.guid && rejected.result.file == File::Startup);
+    OK(Release(store, reader));
+    OK(Prioritize(store, kMain, Priority::Fixed));
+    CHECK(host.Prepare(b, rejected, Fault::PayloadBudget, 1));
+    CHECK(rejected.result.guid == kMain.guid && rejected.result.file == File::Startup);
+    OK(Prioritize(store, kMain, Priority::Normal));
+    // Queued scratch is a commitment even without a resident reader.
+    Receipt waiting{};
+    OK(Request(store, kOrdinary, {&waiting, 1, 1, Receipt::Alive, Receipt::Deliver, Receipt::Settle}, waiting.token));
+    CHECK(host.Prepare(b, rejected, Fault::PayloadBudget, 81));
+    CHECK(rejected.result.guid == kOrdinary.guid && rejected.result.file == File::OnDemand);
+    OK(Cancel(store, waiting.token));
+    CHECK(waiting.settled == 1 && waiting.status == Status::Cancelled && !waiting.delivered);
+    CHECK(Counts(store, kStart, 0, 0, 0));
     // The owner can explicitly make room and submit a fresh operation.
     Reclaimed freed{};
     OK(Reclaim(store, 1, freed));
@@ -260,6 +280,24 @@ bool OneByteShort(Delivery& a, Delivery& b) {
     CHECK(a.Balanced() && !b.files.Count(File::OnDemand).reads);
     CHECK(Counts(store, kStart, 0, 0, 0));
     CHECK(host.Stop() && b.Balanced());
+    return true;
+}
+
+// The second slice increases the same fixed texture from 80 to 104 bytes.
+bool FixedGrowth(Delivery& a, Delivery& multi) {
+    Host host;
+    CHECK(host.Start(a, 2 * kStart + 24, 80));
+    auto& store = *host.config.store;
+    OK(Prioritize(store, kBlade, Priority::Fixed));
+    Revision refused{};
+    CHECK(host.Prepare(multi, refused, Fault::FixedBudget, 24));
+    CHECK(refused.result.guid == kBlade.guid && refused.result.file == File::Startup && refused.result.offset == 80);
+    CHECK(multi.Balanced() && !multi.files.Count(File::Startup).reads && Counts(store, kStart, 0, 0, 80));
+    OK(Prioritize(store, kBlade, Priority::Normal));
+    Revision ready{};
+    CHECK(host.Prepare(multi, ready) && ready.payload == kStart + 24);
+    CHECK(host.Publish(ready) && Counts(store, kStart + 24, 0, 0, 0));
+    CHECK(host.Stop() && multi.Balanced());
     return true;
 }
 
@@ -282,6 +320,7 @@ bool RetiredPressure(Delivery& a, Delivery& b) {
     CHECK(Pixel(store, green, true));
     Revision refused{};
     CHECK(host.Prepare(a, refused, Fault::PayloadBudget, 80));
+    CHECK(refused.result.guid == red.key.guid && refused.result.file == File::Startup && refused.result.offset == 80);
     CHECK(Counts(store, kStart, 80, 0, 0) && a.files.refs.load() == 1 && b.files.refs.load() == 1);
     CHECK(Pixel(store, red, false) && Pixel(store, green, true));
     OK(Release(store, red));
@@ -403,17 +442,19 @@ bool Policies(Delivery& a, Delivery& b, Delivery& demand) {
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 19) {
-        fprintf(stderr, "overlap requires 65, 65B and onlyDemand deliveries\n");
+    if (argc != 19 && argc != 25) {
+        fprintf(stderr, "overlap requires 65, 65B, onlyDemand and optionally multi deliveries\n");
         return 2;
     }
-    Delivery a, b, demand;
+    Delivery a, b, demand, multi;
     if (!sample::Parse(argv + 1, a.files, a.input) || !sample::Parse(argv + 7, b.files, b.input) ||
-        !sample::Parse(argv + 13, demand.files, demand.input)) {
+        !sample::Parse(argv + 13, demand.files, demand.input) ||
+        (argc == 25 && !sample::Parse(argv + 19, multi.files, multi.input))) {
         fprintf(stderr, "overlap invalid delivery arguments\n");
         return 2;
     }
-    if (!OneByteShort(a, b) || !RetiredPressure(a, b) || !Policies(a, b, demand)) {
+    if (!OneByteShort(a, b) || !RetiredPressure(a, b) || (argc == 25 && !FixedGrowth(a, multi)) ||
+        !Policies(a, b, demand)) {
         return 1;
     }
     puts("overlap=ok");

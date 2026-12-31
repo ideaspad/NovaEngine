@@ -610,6 +610,8 @@ struct ForcedOrderGate {
         }
         Identity ticket = kBaseTicket;
         ticket.request = dc.reqId;
+        const CumulativeMetrics before = jobs.TotalMetrics();
+        bool snapshotsValid = before.claimed == before.returned;
         NOVA_CHECK(
             batch.ParallelFor(jobs, ticket, dc.input, dc.expectedChunks, ForcedOrderGate::Transform, &gate, dc.grain)
                 .IsOk());
@@ -632,12 +634,24 @@ struct ForcedOrderGate {
             NOVA_CHECK(hi < dc.expectedChunks);
             gate.inGateMask.fetch_and(~(uint32_t{1} << hi), std::memory_order_acq_rel);
             gate.activeInGate.fetch_sub(1u, std::memory_order_acq_rel);
+            const CumulativeMetrics held = jobs.TotalMetrics();
+            snapshotsValid &= held.claimed == before.claimed + done + need && held.returned == before.returned + done;
             gate.canFinish[hi].store(1u, std::memory_order_release);
-            while (jobs.Progress().returned <= done) {
+            // Sample concurrently with Complete and the next Claim. Keep releasing
+            // the remaining gates even on failure so the pool can still drain.
+            do {
+                const CumulativeMetrics sample = jobs.TotalMetrics();
+                snapshotsValid &= sample.claimed >= held.claimed &&
+                                  sample.claimed <= before.claimed + dc.expectedChunks &&
+                                  sample.returned >= held.returned && sample.returned <= held.returned + 1 &&
+                                  sample.returned <= sample.claimed && sample.claimed - sample.returned <= workers &&
+                                  sample.stolen <= sample.claimed;
                 YieldThread();
-            }
+            } while (jobs.Progress().returned <= done);
+            snapshotsValid &= jobs.Progress().returned == done + 1;
         }
         NOVA_CHECK(batch.Finish(ticket, outVal.AsSpan(), outFact.AsSpan()).IsOk());
+        NOVA_CHECK(snapshotsValid);
         const Metrics m = jobs.Last();
         NOVA_CHECK(m.claimed == dc.expectedChunks && m.returned == dc.expectedChunks);
         bool sawReversal = false;

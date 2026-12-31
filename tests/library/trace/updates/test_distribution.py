@@ -43,6 +43,20 @@ class V07DistributionTests(unittest.TestCase):
             audit.link_inputs(text + " unchanged.a", False, [], [obj])
         audit.link_inputs(text, False, [], [obj])
 
+    def test_compile_output_must_stay_inside_origin_and_match_link(self):
+        root = "e:/中文 验证/build-ship"
+        for suffix in (".obj", ".o"):
+            obj = "CMakeFiles/nova_trace_app.dir/app.cpp" + suffix
+            for output in (obj, root + "/" + obj, obj.replace("/", "\\")):
+                observed = audit.object_path(output, root)
+                self.assertEqual(observed, obj.lower())
+                audit.link_inputs("link " + obj, suffix == ".obj", [], [observed])
+                with self.assertRaisesRegex(ValueError, "unexpected linked object"):
+                    audit.link_inputs("link other" + suffix, suffix == ".obj", [], [observed])
+            for bad in ("../", root + "/../", "c:/", "d:", "/", "//server/", "a//", r"a\.." + "\\"):
+                with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "bad compilation output"):
+                    audit.object_path(bad + obj, root)
+
     def test_ambiguous_json(self):
         for bad in (b'{"asset":{"key":"a","key":"b"}}', b'{"cost":NaN}', b'{"cost":Infinity}'):
             with self.assertRaises(ValueError):

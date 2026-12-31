@@ -25,8 +25,8 @@ APP = "nova_trace_app"
 
 
 class BuildRun(gfx.embed.Run):
-    def __init__(self, work, jobs):
-        super().__init__(work)
+    def __init__(self, work, jobs, *, vs_root=None):
+        super().__init__(work, vs_root=vs_root)
         self.jobs = jobs
 
     def __call__(self, label, *command, **opts):
@@ -52,6 +52,7 @@ def arguments():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--apps", action="store_true")
     parser.add_argument("--dxc", type=Path)
+    parser.add_argument("--vs-root", type=Path)
     parser.add_argument("--jobs", type=int, choices=range(1, 7), default=1,
                         help="parallel compile jobs per profile (default: 1)")
     args = parser.parse_args()
@@ -230,7 +231,7 @@ def main():
     if args.from_sdk:
         check_packages(origin)
     work.mkdir(parents=True)
-    run = BuildRun(work, args.jobs)
+    run = BuildRun(work, args.jobs, vs_root=args.vs_root)
     records = work / "records.cmake"
     records.write_text('string(APPEND CMAKE_CXX_COMPILE_OBJECT " /sourceDependencies <OBJECT>.json")\n',
                        encoding="utf-8")

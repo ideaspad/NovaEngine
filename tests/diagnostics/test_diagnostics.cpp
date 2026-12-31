@@ -1021,6 +1021,15 @@ void TestWave3SubsystemTelemetry(HeapAllocator& allocator) {
                       bridgeSnap.memoryResidency.sizeHistogram[7] == UINT64_C(512) * 1024u,
               "C23-W10 bridge publishes exact residency histogram, peak, refused retries, and trim metrics");
 
+        MemoryTrimResult differentTrim{};
+        differentTrim.skippedPinnedPools = 3u;
+        differentTrim.refusedHostReturnRetries = 7u;
+        const auto sampled = BuildMemoryResidencyTelemetry(&residencyReport, &differentTrim);
+        Check(sampled.refusedFreeRetries == 3u && sampled.lastTrimSkippedPinnedPools == 3u &&
+                      sampled.lastTrimReclaimedBytes == 0u &&
+                      BuildMemoryResidencyTelemetry(nullptr, &differentTrim).refusedFreeRetries == 7u,
+              "C23 preserve cumulative retries and publish exact zero-reclaim trim counts");
+
         // Free remaining Asset bytes to drop Soft -> Normal and verify transition publishes cleanly.
         Check(pressureReg.RecordFree(MemoryTag::Asset, UINT64_C(1) * 1024u * 1024u) == ErrorCode::Ok &&
                       pressureReg.RecordFree(MemoryTag::Core, UINT64_C(1) * 1024u * 1024u) == ErrorCode::Ok,

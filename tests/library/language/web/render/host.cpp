@@ -321,17 +321,53 @@ unsigned Close(Application& app) noexcept {
     return 1;
 }
 
-unsigned Drain(Application& app) noexcept {
-    const Status pump = Pump(app.runtime);
-    RuntimeInfo info{};
-    if ((pump != Status::Ok && pump != Status::Pending) || QueryRuntime(app.runtime, info) != Status::Ok) {
-        return Finish(27);
+unsigned PumpAndRelease(RuntimeToken token, RuntimeInfo& info) noexcept {
+    const Status pump = Pump(token);
+    if (QueryRuntime(token, info) != Status::Ok) {
+        return 27;
     }
-    if (info.state != RuntimeState::Stopped) {
+    // A failed drain still owns the runtime. Pump again on a later turn.
+    // Cleanup can return an error and reach Stopped in the same call.
+    if (info.state == RuntimeState::Stopping && (pump == Status::Pending || info.cleanupError != Status::Ok)) {
         return 1;
     }
-    if (info.firstError != Status::Ok || info.cleanupError != Status::Ok || app.assets.store || app.worlds.store ||
-        app.ownsAssets || app.ownsWorlds || app.files.refs.load() ||
+    if (info.state != RuntimeState::Stopped) {
+        return 27;
+    }
+    RuntimeInfo retired{};
+    if (Release(token) != Status::Ok || QueryRuntime(token, retired) != Status::Stale) {
+        return 30;
+    }
+    return 0;
+}
+
+// Exercise the same shutdown path before the two rendering generations.
+// A rejected Start enters Stopping with a nonzero firstError.
+bool VerifyFailedStart() noexcept {
+    const auto reject = [](void*, RuntimeToken, Stage stage) noexcept {
+        return stage == Stage::Start ? Status::Failed : Status::Ok;
+    };
+    const RuntimeConfig config{nullptr, reject};
+    RuntimeToken token{};
+    if (CreateRuntime(kRuntimeVersion, sizeof(config), &config, token) != Status::Ok) {
+        return false;
+    }
+    const Status started = Start(token);
+    const Status stop = RequestStop(token);
+    RuntimeInfo info{};
+    const unsigned result = PumpAndRelease(token, info);
+    return started == Status::Failed && stop == Status::Ok && !result && info.firstError == Status::Failed &&
+           info.failedStage == Stage::Start && info.cleanupError == Status::Ok;
+}
+
+unsigned Drain(Application& app) noexcept {
+    RuntimeInfo info{};
+    const unsigned result = PumpAndRelease(app.runtime, info);
+    if (result) {
+        return result == 1 ? 1 : Finish(result);
+    }
+    ++program.pass;
+    if (app.assets.store || app.worlds.store || app.ownsAssets || app.ownsWorlds || app.files.refs.load() ||
         app.files.retains.load() != app.files.releases.load()) {
         return Finish(28);
     }
@@ -340,11 +376,10 @@ unsigned Drain(Application& app) noexcept {
         return Finish(29);
     }
 #endif
-    if (Release(app.runtime) != Status::Ok || QueryRuntime(app.runtime, info) != Status::Stale) {
-        return Finish(30);
+    if (!program.failure && (info.firstError != Status::Ok || info.cleanupError != Status::Ok)) {
+        program.failure = 28;
     }
     printf("STOP released=1 sources=%u\n", app.files.refs.load());
-    ++program.pass;
     if (program.failure || program.pass == 2) {
         return Finish(program.failure);
     }
@@ -399,6 +434,9 @@ extern "C" uint32_t NovaRenderStart(void* entry) noexcept {
         game.bytes != sizeof(game) || game.api != api || !game.start || !game.frame || !game.stop || !game.deliver ||
         !game.settle) {
         return 4;
+    }
+    if (!VerifyFailedStart()) {
+        return 5;
     }
     printf("HOST managed=%u graphics=%u build=%s\n", managed, graphics, NOVA_LANG_BUILD_ID);
     program.phase = StageId::Open;

@@ -132,6 +132,16 @@ def link_inputs(command, windows, expected_libraries, expected_objects):
     require(Counter(objects) == Counter(expected_objects), "unexpected linked object")
 
 
+def object_path(output, origin):
+    # CMake can record either a path relative to the compilation directory or
+    # the equivalent absolute path. Compare both against Ninja's link inputs.
+    relative = output.replace("\\", "/").lower().removeprefix(origin + "/")
+    require(relative.endswith((".obj", ".o")) and ":" not in relative
+            and all(part not in ("", ".", "..") for part in relative.split("/")),
+            "bad compilation output")
+    return relative
+
+
 def profile(root, receipt, proof, manifest, sources, target, tag):
     windows = target == "windows"
     ship = tag == "ship"
@@ -147,12 +157,11 @@ def profile(root, receipt, proof, manifest, sources, target, tag):
     got = set()
     for unit in commands:
         name = unit["file"].replace("\\", "/").lower()
-        output = unit["output"].replace("\\", "/").lower()
         require(unit["directory"].replace("\\", "/").lower() == origin and
-                output.startswith(origin + "/") and name not in got and
-                name in unit["command"].replace("\\", "/").lower(), "bad compilation provenance")
+                name not in got and name in unit["command"].replace("\\", "/").lower(),
+                "bad compilation provenance")
         got.add(name)
-        objects.append(output.removeprefix(origin + "/"))
+        objects.append(object_path(unit["output"], origin))
     require(got == src and len(set(objects)) == len(objects), "wrong compiled source set")
     log = ("suite-" if windows else "") + tag + "-commands.log"
     lines = read(root / "logs" / log, receipt["logs"][log]).decode("utf-8-sig").splitlines()

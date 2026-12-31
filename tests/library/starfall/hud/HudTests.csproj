@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <Sample>../../../../samples/library/Starfall</Sample>
+    <SdkSources>../../../../sdk/csharp</SdkSources>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="HudTests.cs;$(Sample)/Game.cs;$(Sample)/Hud.cs;$(Sample)/Simulation.cs;$(Sample)/Flight.cs" />
+    <Compile Include="$(SdkSources)/Nova.Game.cs;$(SdkSources)/Nova.UI.cs;$(SdkSources)/Nova.Vfx.cs" />
+    <Compile Include="$(NovaSdkDir)/Nova.Language.cs;$(NovaSdkDir)/Nova.Language.g.cs" />
+  </ItemGroup>
+</Project>

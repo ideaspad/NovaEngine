@@ -15,14 +15,15 @@ import threading
 import unittest
 
 _HERE = Path(__file__).resolve().parent
-if str(_HERE) not in sys.path:
-    sys.path.insert(0, str(_HERE))
+for _path in (_HERE, _HERE.parents[1] / "audit"):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
 
 import cdp_capture as cc
 import verify_mobile as vm
+from historical_inputs import web_inputs
 
-_REAL_MATRIX = Path("F:/NovaRuns/SHIP27/desktop-w2-b3/matrix.json")
-_REAL_MATRIX_PIN = "7d3c6ee8517a18310e8a46843c12a6c97a6f18ee3d431930c8c1130b2f632ec1"
+_REAL_MATRIX, _REAL_MATRIX_PIN = web_inputs()
 
 
 def _sha(data: bytes) -> str:
@@ -635,6 +636,25 @@ class TestCdpEventCollector(unittest.TestCase):
 
 
 class TestSessionAssemblyAndPinning(unittest.TestCase):
+    def test_synthetic_http_cannot_become_an_unmarked_session(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, pin, builds = _make_synthetic_matrix(root)
+            info = vm.load_frozen_web_matrix(source, pin)
+            for key, build in builds.items():
+                capture = _make_http_capture(pin, key, build)
+                trace = cc.CdpEventCollector()
+                trace.feed_all(_make_cdp_trace(key, build))
+                for marker in (True, 1, 0, "false", None):
+                    with self.subTest(package=key, marker=marker):
+                        bad = dict(capture, syntheticControlOnly=marker)
+                        file = root / "http.json"
+                        with self.assertRaisesRegex(cc.CdpCaptureError, "synthetic"):
+                            cc.load_pinned_http_capture(file, _write_json(file, bad))
+                        with self.assertRaisesRegex(cc.CdpCaptureError, "synthetic"):
+                            cc.assemble_session(info, bad, trace)
+                cc.assemble_session(info, capture, trace)
+
     def test_all_four_frozen_packages_assemble_pin_and_pass_verify_mobile(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -749,6 +769,25 @@ class TestSessionAssemblyAndPinning(unittest.TestCase):
 
 
 class TestNegativeAndRestore(unittest.TestCase):
+    def test_conflicting_cdp_identities_cannot_be_overwritten_by_a_clean_sample(self):
+        tel = _make_android_telemetry("development")
+        version = dict(product="Chrome/151.0.7922.71", userAgent=tel["userAgent"])
+        for key, bad in (("userAgent", "Android Headless Chrome/151.0.0.0"), ("webdriver", 0),
+                         ("deviceId", "other"), ("abi", "x86"), ("emulated", True),
+                         ("webglRenderer", "SwiftShader")):
+            good = dict(tel, deviceId="phone", abi="arm64-v8a")
+            for first, second in ((good, dict(good, **{key: bad})), (dict(good, **{key: bad}), good)):
+                with self.subTest(key=key, first=first[key]):
+                    collector = cc.CdpEventCollector()
+                    collector._ingest_telemetry_payload(first)
+                    with self.assertRaisesRegex(cc.CdpCaptureError, "conflicting CDP"):
+                        collector._ingest_telemetry_payload(second)
+        for key, bad in (("product", "Chrome/152.0"), ("userAgent", "Android Chrome/152.0")):
+            collector = cc.CdpEventCollector()
+            collector._ingest_cdp_result(dict(version, **{key: bad}))
+            with self.assertRaisesRegex(cc.CdpCaptureError, "conflicting CDP"):
+                collector._ingest_cdp_result(version)
+
     def test_negative_mutations_and_restore(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -791,7 +830,26 @@ class TestNegativeAndRestore(unittest.TestCase):
             expect_fail("ua_spoof_major_mismatch", mutate_msgs=lambda m: m[0]["result"].update(product="Chrome/140.0.1000.0"))
             expect_fail("non_chrome_android", mutate_msgs=lambda m: m[1]["result"]["result"]["value"].update(userAgent="Mozilla/5.0 (Linux; Android 14; Pixel 8) Chrome/151.0.7922.71 EdgA/151.0"))
             expect_fail("emulator_serial", mutate_http=lambda h: h["device"].update(deviceId="emulator-5554"))
+            for key, value in (("deviceId", "ABC 001"), ("deviceId", " EMULATOR-5554"),
+                               ("deviceModel", "Cuttlefish"), ("osVersion", "iOS 18.2")):
+                expect_fail(key + value, mutate_http=lambda h, k=key, v=value: h["device"].update({k: v}))
+            for invalid in ("Android Chrome/151.0 Edg/152", "Android Headless Chrome/151.0",
+                            "Android Chrome/151.0 iPhone", "Android Chrome/151.0 Chrome/152.0",
+                            "Android Chrome/151.0; wv)", "Android Chrome/152.0", "iPhone Chrome/151.0"):
+                expect_fail("cdp_" + invalid, mutate_msgs=lambda m, ua=invalid: m[0]["result"].update(userAgent=ua))
+                expect_fail("page_" + invalid,
+                            mutate_msgs=lambda m, ua=invalid: m[1]["result"]["result"]["value"].update(userAgent=ua))
             expect_fail("emulator_model", mutate_http=lambda h: h["device"].update(deviceModel="Android SDK built for arm64 Emulator"))
+            for abi in ("x86_64", "armeabi-v7a", "", None, True, ["arm64-v8a"]):
+                expect_fail(f"http_abi_{abi}", mutate_http=lambda h, value=abi: h["device"].update(abi=value))
+            expect_fail("contradictory_abi",
+                        mutate_msgs=lambda m: m[1]["result"]["result"]["value"].update(abi="x86_64"))
+            for key in ("deviceId", "deviceModel", "osVersion"):
+                expect_fail(f"contradictory_{key}",
+                            mutate_msgs=lambda m, k=key: m[1]["result"]["result"]["value"].update({k: "other"}))
+            legacy = copy.deepcopy(base_http)
+            del legacy["device"]["abi"]
+            self.assertEqual(run_case(legacy, base_msgs), run_case(base_http, base_msgs))
 
             # Observation negatives
             expect_fail("dev_missing_inspect", mutate_msgs=lambda m: m[1]["result"]["result"]["value"].update(novaInspectPresent=False))
@@ -989,6 +1047,12 @@ class TestControlledCapture(unittest.TestCase):
                     observed = cc.CdpEventCollector()
                     observed.feed_all(cc.load_pinned_cdp_messages(path, _write_ndjson(path, rows)))
                     session = cc.assemble_session(info, http, observed, require_android_rotation=True)
+                    wrong = copy.deepcopy(http)
+                    wrong["device"]["abi"] = "x86_64"
+                    with self.assertRaisesRegex(vm.MobileWebError, "ARM64"):
+                        cc.assemble_session(info, wrong, observed, require_android_rotation=True)
+                    del wrong["device"]["abi"]
+                    self.assertEqual(session, cc.assemble_session(info, wrong, observed, require_android_rotation=True))
                     self.assertEqual(session["observation"]["rotation"], rotation)
                     self.assertEqual(session["events"], events)
                     rec = cc.write_pinned_session(session, path.with_suffix(".json"), info)

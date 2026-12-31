@@ -23,6 +23,13 @@ if ($LASTEXITCODE -ne 0) { throw '离线回读不一致' }
 
 回读只查磁盘，不启动程序。记录输出的 `report.json` 摘要并与本批独立冻结记录核对。回读能检查输入、原始日志、外部采样和统计的一致性。独立签收仍需复核源、构建、部署和实际运行。
 
+将归档解到另一台机器或另一目录后，给出当前部署目录、采集时的 Windows 绝对包路径，以及独立保存的回执和报告摘要。采集时用绝对路径传入包目录。迁移回读逐件复算当前部署，用冻结报告校验原始命令、模块路径和两次进程记录。全程不访问旧盘，也不改写采集路径。省略两项迁移参数会沿用原址检查，只给一项或在实跑中给出会被拒绝。
+
+```powershell
+python -B tests/library/platform/windows/verify.py --package $restored --pin $pin --replay $evidence --captured-package $originalPackage --report-pin $reportPin
+if ($LASTEXITCODE -ne 0) { throw '迁移回读不一致' }
+```
+
 ## 每轮做什么
 
 - 核对部署的每个文件及其 SHA-256，拒绝缺件、增件、内容变化和链接。通过绝对路径无参数启动游戏，使用空的仓外工作目录。首帧取进程模块快照，原生组检查无 CLR，托管组检查包内 CoreCLR。退出后重新核对整包。

@@ -28,6 +28,17 @@ SDK_FILES = ("Nova.Language.g.cs", "Nova.Language.cs", "manifest.json")
 APP_FILES = ("Game.dll", "Game.pdb", "Game.runtimeconfig.json", "Game.deps.json")
 
 
+class HostBuild(Run):
+    """Use vcvars' selected compiler even when VS is absent from the installer registry."""
+
+    def __init__(self, work, *, vs_root=None):
+        super().__init__(work, vs_root=vs_root)
+        self.vs_root = vs_root
+        # Both generators keep the Release subdirectory used by the link audits.
+        self.generator = (("-G", "Ninja Multi-Config") if vs_root is not None
+                          else ("-G", "Visual Studio 17 2022", "-A", "x64"))
+
+
 def read(path):
     return json.loads(path.read_text(encoding="utf-8-sig"))
 
@@ -123,8 +134,8 @@ def build_host(run, sdk, source, prefixes):
     build = run.work / "native"
     packages = ("CoreClr", "Language", "Runtime", "Halo")
     args = [f"-DNova{p}_DIR={sdk / p / 'lib/cmake' / ('Nova' + p)}" for p in packages]
-    run("host-configure", "cmake", "-S", source, "-B", build, "-G", "Visual Studio 17 2022",
-        "-A", "x64", *args, f"--graphviz={run.work / 'links.dot'}")
+    run("host-configure", "cmake", "-S", source, "-B", build, *run.generator,
+        *args, f"--graphviz={run.work / 'links.dot'}")
     manifest = read(build / "sdk/manifest.json")
     build_id = manifest["buildId"]
     require(re.fullmatch("[0-9a-f]{64}", build_id) and manifest["platform"] == "windows" and
@@ -328,6 +339,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("runtime", "halo", "language", "clr", "work"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--vs-root", type=Path, help="absolute VS 2022 installation root instead of vswhere")
     args = parser.parse_args()
     work = args.work.resolve()
     require(args.work.is_absolute() and not work.is_relative_to(ROOT), "use an absolute external path")
@@ -337,7 +349,7 @@ def main():
         require((prefix / f"lib/cmake/Nova{name}/Nova{name}Config.cmake").is_file(), f"bad {name} prefix")
         require(not work.is_relative_to(prefix), f"output nested in {name} package")
     work.mkdir(parents=True, exist_ok=False)
-    run = Run(work)
+    run = HostBuild(work, vs_root=args.vs_root)
     sdk, source, installed, sources = stage(run, prefixes)
     run("cmake-version", "cmake", "--version")
     run("cl-version", "cl")

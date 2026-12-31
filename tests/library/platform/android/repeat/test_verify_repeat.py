@@ -15,6 +15,7 @@ if __package__:
 else:
     import verify_repeat as check
 import test_run_device as fixture
+from test_gles3_log import _context
 from test_vulkan_caps import _CLASSIC
 
 rd = check.rd
@@ -259,6 +260,27 @@ class ReplayTests(unittest.TestCase):
                         check.audit_log("".join(rows[:i] + [row] + rows[i+1:]), pin,
                                         report["capture"]["expectedVulkanTier"])
 
+    def test_gles_contexts_across_five_recoveries(self):
+        _, raw, pin = sample(self.root)
+        lines = []
+        device = 0
+        contexts = []
+        for line in raw.decode().splitlines(keepends=True):
+            header, data = line.split("NovaAndroid: NOVA_ANDROID ")
+            event = json.loads(data)
+            if event["event"] == "state" and event["device"] > device:
+                device = event["device"]
+                index = 0 if device == 1 else len(lines)
+                contexts.append(index)
+                context = _context(event["targetGeneration"], event["width"], event["height"])
+                lines.insert(index, header + "NovaGraphics: NOVA_GLES3 " + json.dumps(context) + "\n")
+            lines.append(line)
+        self.assertEqual(len(contexts), 6)
+        check.audit_log("".join(lines), pin, "auto")
+        for missing in contexts:
+            with self.subTest(missing=missing), self.assertRaises(ValueError):
+                check.audit_log("".join(lines[:missing] + lines[missing+1:]), pin, "auto")
+
     def test_gles_diagnostics_match_surface(self):
         report, raw, pin = sample(self.root)
         rows = raw.decode().splitlines(keepends=True)
@@ -315,6 +337,18 @@ class ReplayTests(unittest.TestCase):
                 check.verify(report, raw, pin, **{**trusted, key: value})
         with self.assertRaisesRegex(ValueError, "identity"):
             check.verify(report, raw + b"\n", pin, **trusted)
+
+    def test_device_facts_even_when_capture_and_report_agree(self):
+        report, raw, pin = sample(self.root)
+        trusted = dict(sources=SOURCES, serial=SERIAL, port=PORT, tier="auto")
+        for key, value in (("osVersion", "Android "), ("hardware", "goldfish "),
+                           ("physical", False), ("ro.kernel.qemu", "1")):
+            changed = deepcopy(report)
+            for owner in (changed, changed["capture"]):
+                owner["device"][key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                check.verify(changed, raw, pin, **trusted)
+        check.verify(report, raw, pin, **trusted)
 
     def test_dispatch_and_receipt_mutations(self):
         report, raw, pin = sample(self.root)

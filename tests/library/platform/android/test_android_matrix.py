@@ -16,15 +16,16 @@ import zipfile
 _HERE = Path(__file__).resolve().parent
 _ROOT = _HERE.parents[3]
 _BUILDER_ROOT = _ROOT / "tools/project_builder"
-for _path in (_HERE, _BUILDER_ROOT):
+for _path in (_HERE, _BUILDER_ROOT, _HERE.parents[1] / "audit"):
     _text = str(_path)
     if _text not in sys.path:
         sys.path.insert(0, _text)
 
 from nova_builder import platform as builder
 import check_android_matrix as cam
+from historical_inputs import android_inputs
 
-_REAL_RUN_ROOT = Path("F:/NovaRuns/LBSHIP04-android")
+_REAL_RUN_ROOT = android_inputs()[0]
 _PROJECT_DIR = _ROOT / "tests/library/platform/project"
 
 
@@ -214,6 +215,7 @@ def _build_v05_content_pair(root: Path, profile: str, *, q_salt: bytes = b"q-v05
 
 def _build_android_kit(root: Path, *, tag: str = "kit",
                        alias_vulkan_to_gles3: bool = False,
+                       with_halo: bool = True,
                        split_resources: bool = False,
                        salt: bytes = b"kit-1") -> tuple[Path, str]:
     kit_dir = root / tag
@@ -223,21 +225,25 @@ def _build_android_kit(root: Path, *, tag: str = "kit",
     lang_build_id = _sha(b"android-lang-sdk-" + salt)
     manifest_path = sdk_dir / "language/share/NovaLanguage/manifest.json"
     manifest_path.parent.mkdir(parents=True)
-    manifest_path.write_bytes(_canonical_bytes({
+    manifest = {
         "platform": "android",
         "callConvention": "cdecl",
         "abiVersion": 1,
         "buildId": lang_build_id,
-    }))
+    }
+    if not with_halo:
+        manifest.update(functions={"Api": {"batch": ["Status"]}}, descriptionVersion=1)
+    manifest_path.write_bytes(_canonical_bytes(manifest))
 
     common = (
         "runtime/lib/libnova_runtime.a",
-        "ship/lib/libnova_halo.a",
         "language/lib/libnova_language.a",
         "world/lib/libnova_world.a",
         "resources/lib/libnova_resources.a",
         "resources/lib/libnova_world_resources.a",
     )
+    if with_halo:
+        common += ("ship/lib/libnova_halo.a",)
     if split_resources:
         common += (
             "resources/ship/lib/libnova_resources.a",
@@ -400,12 +406,13 @@ def _build_android_package(
     archive_names = (
         f"graphics/{backend}/{tier}/lib/libnova_graphics.a",
         "language/lib/libnova_language.a",
-        "ship/lib/libnova_halo.a",
         "resources/lib/libnova_world_resources.a",
         "world/lib/libnova_world.a",
         "resources/lib/libnova_resources.a",
         "runtime/lib/libnova_runtime.a",
     )
+    if "sdk/ship/lib/libnova_halo.a" in kit["files"]:
+        archive_names += ("ship/lib/libnova_halo.a",)
     if archives_override is not None:
         archives = archives_override
     else:
@@ -668,6 +675,33 @@ class AndroidMatrixIntegrationAndNegativeTests(unittest.TestCase):
                 else:
                     with self.assertRaisesRegex(cam.AndroidMatrixError, "aliases development"):
                         cam.kit_input(kit_dir, pin)
+
+    def test_no_halo_matrix_binds_archives_to_pinned_language_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            kit_dir, pin = _build_android_kit(root, with_halo=False)
+            kit = cam.kit_input(kit_dir, pin)
+            _, _, packages = _build_full_matrix(root, kit_dir=kit_dir, kit_pin=pin)
+            report = cam.audit_android_matrix(kit_dir, pin, packages, _PROJECT_DIR)
+            self.assertEqual(report["matrix"]["verified"], 8)
+            halo = "ship/lib/libnova_halo.a"
+            for folder, _ in packages:
+                receipt = json.loads((folder / "receipt.json").read_bytes())
+                self.assertNotIn(halo, receipt["archives"])
+                with self.assertRaisesRegex(cam.AndroidMatrixError, "wrong Android archive set"):
+                    cam.check_libraries(receipt["backend"], receipt["profile"], receipt["language"],
+                                        receipt["archives"] | {halo: "a" * 64}, kit["files"])
+            # Even a newly pinned kit must not mix Language profiles and archives.
+            extra = kit_dir / "sdk" / halo
+            extra.parent.mkdir(parents=True)
+            extra.write_bytes(b"!<arch>\n")
+            with self.assertRaisesRegex(cam.AndroidMatrixError, "Halo archive disagrees"):
+                cam.kit_input(kit_dir, _pin_android_kit(kit_dir, kit["languageBuildId"]))
+            legacy, old_pin = _build_android_kit(root, tag="legacy")
+            old = cam.kit_input(legacy, old_pin)
+            (legacy / "sdk" / halo).unlink()
+            with self.assertRaisesRegex(cam.AndroidMatrixError, "Halo archive disagrees"):
+                cam.kit_input(legacy, _pin_android_kit(legacy, old["languageBuildId"]))
 
     def test_full_8_configuration_matrix_passes_and_cli_is_deterministic(self):
         with tempfile.TemporaryDirectory() as tmp:

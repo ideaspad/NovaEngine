@@ -104,7 +104,48 @@ OUTSIDE_BATCH_CATEGORIES = (
 )
 # Explicit attribution for every non-registered verifier script in the repository so uncategorized == 0.
 OUTSIDE_BATCH_CLASSIFICATION = {
+    # SPEC-011 replays need independent evidence. Inventory alone grants no execution credit.
+    "tests/refactor/acceptance/placement/verify_intent.py": (
+        "device_or_external_blocked",
+        "The two-card exercise requires the pinned placement run and original disk receipts",
+    ),
+    "tests/refactor/consumer/reopen/verify.py": (
+        "device_or_external_blocked",
+        "The 28-step asset replay requires frames and receipts recorded by the sample game",
+    ),
+    "tests/refactor/edits/verify_merge.py": (
+        "device_or_external_blocked",
+        "RFEDIT-03 requires pinned edit captures and the independent host readback",
+    ),
+    "tests/refactor/targets/ios/handoff/verify.py": (
+        "device_or_external_blocked",
+        "The iOS source handoff check requires a pinned Windows host run",
+    ),
+    "tests/refactor/targets/web/verify.py": (
+        "device_or_external_blocked",
+        "Desktop Web replay requires the installed files and original event pin",
+    ),
+    "tests/refactor/targets/web/verify_mobile.py": (
+        "device_or_external_blocked",
+        "Mobile Web replay requires pinned desktop and Android WebView captures",
+    ),
+    "tools/authoring/verify.py": (
+        "legacy_or_manual_probe",
+        "RFC-0022 runs the standalone authoring example in a fresh external directory",
+    ),
     # SPEC-010 consumers take separately produced inputs. These rows grant no execution credit.
+    "ci/library/verify_host.py": (
+        "device_or_external_blocked",
+        "SPEC-010 host regression requires external SDK, content fixtures, pinned history and host toolchains",
+    ),
+    "ci/library/verify_game.py": (
+        "device_or_external_blocked",
+        "SPEC-010 CPU game regression requires an x64 MSVC developer shell, the Windows SDK and .NET 10",
+    ),
+    "tests/library/starfall/flight/verify.py": (
+        "device_or_external_blocked",
+        "TEST-010-05/06 flight frames require a .NET 10 SDK and run separately through ci/library/verify_game.py",
+    ),
     "tests/library/language/desktop/verify_changes.py": (
         "legacy_or_manual_probe",
         "TASK-010-06 managed edit and SDK mismatch check requires an existing desktop consumer build",

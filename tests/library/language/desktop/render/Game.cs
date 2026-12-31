@@ -59,7 +59,7 @@ public static unsafe class Game
             if (active != null || scope == null || scope->registration == 0 || scope->frameId != 0) return Failed;
             var current = new Instance(*scope);
             active = current;
-            return new Session(image, *scope).HaloCreate(Blade, 7UL, 1f, out current.Token).status;
+            return new Session(image, *scope).HaloCreate(Blade, 7UL, 1f, ref current.Token).status;
         }
         catch (Exception) { return Failed; }
     }
@@ -82,7 +82,7 @@ public static unsafe class Game
                 actual.textureGuid != Blade || actual.hasLocalId != 1 || actual.localId != 7) return Failed;
             // Only a value crosses the asynchronous boundary. No managed pointer survives this callback.
             current.Value = (scope->frameId << 32) | BitConverter.SingleToUInt32Bits(actual.opacity);
-            if (frame.BeginRequest(out current.Ticket) != 0) return Failed;
+            if (frame.BeginRequest(ref current.Ticket) != 0) return Failed;
             return frame.PostCompletion(current.Ticket, current.Value);
         }
         catch (Exception) { return Failed; }

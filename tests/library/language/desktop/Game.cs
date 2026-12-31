@@ -57,7 +57,7 @@ public static unsafe class Game
         {
             State state = new(*owner);
             active = state;
-            return new Session(image, *owner).HaloCreate(ulong.MaxValue, ulong.MaxValue, 1f, out state.Halo).status;
+            return new Session(image, *owner).HaloCreate(ulong.MaxValue, ulong.MaxValue, 1f, ref state.Halo).status;
         }
         catch (Exception) { return Failed; }
     }

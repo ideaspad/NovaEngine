@@ -15,7 +15,7 @@ import zipfile
 _HERE = Path(__file__).resolve().parent
 _ROOT = _HERE.parents[3]
 _BUILDER_ROOT = _ROOT / "tools/project_builder"
-for _path in (_HERE, _BUILDER_ROOT):
+for _path in (_HERE, _BUILDER_ROOT, _HERE.parents[1] / "audit"):
     _text = str(_path)
     if _text not in sys.path:
         sys.path.insert(0, _text)
@@ -25,9 +25,9 @@ import build_matrix as bm
 import check_android_matrix as cam
 import test_android_matrix as tam
 import test_assembly_store as tas
+from historical_inputs import android_inputs
 
-_REAL_TOOLCHAIN = Path("F:/NovaRuns/LBPORT-04-toolchain")
-_REAL_RUN_ROOT = Path("F:/NovaRuns/LBSHIP04-android")
+_REAL_RUN_ROOT, _REAL_TOOLCHAIN = android_inputs()
 _PROJECT_DIR = _ROOT / "tests/library/platform/project"
 
 
@@ -252,6 +252,69 @@ class BuildMatrixUnitTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 with self.assertRaises(bm.MatrixBuildError):
                     bm.parse_cells(bad)
+
+    def test_pinned_sources_are_opt_in_and_per_shipping_apk(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tc = _make_fake_toolchain(root)
+            croot, _ = _make_content_root(root)
+            path = root / "sources.json"
+            path.write_bytes(_canonical_bytes({
+                "schema": "nova.platform.android.runtime_sources.v1", "dotnetSdk": "10.0.405",
+                "manifestBand": "10.0.100", "androidVersion": "36.1.2", "runtimeVersion": "10.0.16",
+                "androidCommit": "1" * 40, "dotnetCommit": "2" * 40, "manifestSha256": "3" * 64,
+                "packages": {k: "4" * 64 for k in bm.provenance.MEMBERS}, "readyToRunSha256": "5" * 64,
+            }))
+            pin = _sha(path.read_bytes())
+            options = dict(out=root / "out", project=_PROJECT_DIR, toolchain_root=tc["toolchain_root"],
+                           vma=tc["vma"], content_root=croot, nuget_cache=tc["nuget_cache"])
+            with self.assertRaises(bm.MatrixBuildError):
+                bm.prepare_config(**options, runtime_sources=(path, "0" * 64))
+            with self.assertRaises(bm.MatrixBuildError):
+                bm.prepare_config(**options, runtime_sources=(path, pin), cells_spec="gles3/shipping/native")
+            plan = bm.build_plan(bm.prepare_config(**options, runtime_sources=(path, pin)))
+            stages = [s for s in plan["steps"] if s["stage"] == "verify_runtime"]
+            self.assertEqual({s["cell"] for s in stages}, {"gles3/shipping/managed", "vulkan/shipping/managed"})
+            self.assertEqual(len({s["expectedOutputs"][0] for s in stages}), 2)
+            for stage in stages:
+                cell = stage["cell"]
+                self.assertIn(pin, stage["argv"])
+                consumers = [s for s in plan["steps"] if s["cell"] == cell
+                             and "--runtime-provenance" in s["argv"]]
+                self.assertEqual([s["stage"] for s in consumers], ["check_shipping_isolation", "check_assembly_store"])
+                for s in consumers:
+                    self.assertEqual(s["argv"][-2:], [stage["expectedOutputs"][0], f"<RUNTIME_PIN:{cell}>"])
+            self.assertFalse(options["out"].exists())
+
+    def test_runtime_summary_binds_sources_receipt_and_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest, report = Path(tmp) / "manifest.json", Path(tmp) / "report.json"
+            identity = {"receiptPin": "1" * 64, "buildId": "2" * 64}
+            result = {**identity, "apkVerify": {"apkSha256": "3" * 64}}
+            doc = {**identity, "schema": "nova.platform.android.runtime_provenance.v1",
+                   "status": "MATCHED", "deviceExecution": "not_run", "backend": "vulkan",
+                   "profile": "shipping", "language": "managed", "sourcesPin": "4" * 64,
+                   "apkSha256": "3" * 64,
+                   "packages": {bm.provenance.HOST: {"version": "36.1.2", "apkMemberSha256": "5" * 64},
+                                bm.provenance.CLR: {"version": "10.0.16"}},
+                   "assemblyStore": {"member": bm.cas.STORE, "sha256": "6" * 64, "findings": [],
+                                     "assembly": bm.provenance.DLL, "expanded": {"sha256": "7" * 64}}}
+            original = _canonical_bytes(bm.provenance.build_isolation_provenance_manifest(doc))
+            manifest.write_bytes(original)
+            doc["isolationManifest"] = {"path": str(manifest), "sha256": _sha(original)}
+            args = ([str(manifest), str(report)], "vulkan/shipping/managed", result, doc["sourcesPin"])
+            for field in doc:
+                with self.subTest(field=field), self.assertRaises(bm.MatrixBuildError):
+                    bm._runtime_summary({**doc, field: None}, *args)
+            manifest.write_bytes(b"{}\n")
+            with self.assertRaises(bm.MatrixBuildError):
+                bm._runtime_summary(doc, *args)
+            changed = {**doc, "isolationManifest": {"path": str(manifest), "sha256": _sha(manifest.read_bytes())}}
+            with self.assertRaisesRegex(bm.MatrixBuildError, "disagrees"):
+                bm._runtime_summary(changed, *args)
+            self.assertFalse(report.exists())
+            manifest.write_bytes(original)
+            self.assertEqual(bm._runtime_summary(doc, *args)["reportSha256"], _sha(report.read_bytes()))
 
     def test_dry_run_all_three_sdk_modes_and_cli_determinism(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -800,6 +863,19 @@ class BuildMatrixExecutionTests(unittest.TestCase):
             with self.assertRaises(bm.MatrixBuildError):
                 bm._isolation_summary(raw_path, cell, clean["apkSha256"], 1)
             self.assertEqual(bm._isolation_summary(raw_path, cell, clean["apkSha256"], 0)["status"], "PASSED")
+            runtime = {"manifestSha256": "a" * 64}
+            raw["runtimeProvenance"] = runtime
+            raw_path.write_bytes(_canonical_bytes(raw))
+            for wrong in (None, "b" * 64):
+                with self.assertRaises(bm.MatrixBuildError):
+                    bm._isolation_summary(raw_path, cell, clean["apkSha256"], 0, wrong)
+            result["shippingIsolation"] = bm._isolation_summary(raw_path, cell, clean["apkSha256"], 0, "a" * 64)
+            clean["shippingIsolation"]["runtimeProvenance"] = runtime
+            clean["assemblyStore"]["runtimeProvenance"] = {"manifestSha256": "b" * 64}
+            with self.assertRaises(bm.MatrixBuildError):
+                bm._assembly_summary(clean, root / "mismatch.json", cell, result, 0)
+            clean["assemblyStore"]["runtimeProvenance"] = runtime
+            bm._assembly_summary(clean, root / "matched.json", cell, result, 0)
 
     def test_mocked_partial_cells_execution(self):
         with tempfile.TemporaryDirectory() as tmp:

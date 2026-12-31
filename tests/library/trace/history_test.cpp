@@ -1,4 +1,4 @@
-#include <nova/trace.hpp>
+#include <nova/trace_session.hpp>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -250,6 +250,12 @@ void Limits() noexcept {
     Check(t::Open(kRuntime, {1, 1, 7}, history) == Status::Ok && history, "small budget");
     Sample tiny(1, 1, 1, 9);
     tiny.Reject(*history, Status::Capacity);
+    tiny.receipt.mount.target = r::Target::None;
+    tiny.Reject(*history, Status::Invalid);
+    tiny.receipt.mount.target = r::Target::Ios;
+    tiny.receipt.mount.profile = r::Profile::Shipping;
+    tiny.Reject(*history, Status::Invalid);
+    tiny.receipt.mount.profile = r::Profile::Development;
     tiny.receipt.readback = Status::Unavailable;
     tiny.output.readback = {};
     const auto records = tiny.Save(*history, t::Capture::Records);
@@ -313,12 +319,126 @@ void Attachments() noexcept {
     t::Close(right);
     Check(!left && !right, "both closed");
 }
+
+// Exercise the public wire protocol with known pixels. No physical GPU or presentation is implied.
+struct ImageHost {
+    static constexpr uint32_t kWidth = 129;
+    static constexpr uint32_t kHeight = 128;
+    nova::RuntimeToken runtime{};
+    t::Channel* channel = nullptr;
+    r::Target target;
+    // The tests run serially. Keep both large buffers off the Web stack.
+    inline static uint8_t pixels[kWidth * kHeight * 4]{};
+    inline static char response[t::kReplyBytes + 1]{};
+
+    static Status Inspect(void* context, t::Snapshot& snapshot) noexcept {
+        auto& host = *static_cast<ImageHost*>(context);
+        snapshot.state = t::State::Paused;
+        snapshot.current = Sample(1, 1, 1, 1, host.runtime).receipt.mount;
+        snapshot.current.target = host.target;
+        return Status::Ok;
+    }
+
+    static Status Execute(void* context, const t::Request& request, t::History* history, t::Reply& reply) noexcept {
+        if (request.op == t::Op::Detach) {
+            return Status::Ok;
+        }
+        if (request.op != t::Op::Step || !history) {
+            return Status::Unsupported;
+        }
+        auto& host = *static_cast<ImageHost*>(context);
+        Sample sample(1, 1, 1, 1, host.runtime);
+        sample.receipt.mount.target = host.target;
+        sample.receipt.width = kWidth;
+        sample.receipt.height = kHeight;
+        for (uint32_t i = 0; i < sizeof(host.pixels); ++i) {
+            host.pixels[i] = static_cast<uint8_t>(i + i / 16384);
+        }
+        sample.output.readback = {host.pixels, sizeof(host.pixels)};
+        const auto status = t::Save(*history, {request.capture}, sample.frame, sample.output, sample.receipt,
+                                    reply.frames[0]);
+        memset(host.pixels, 0, sizeof(host.pixels));
+        reply.frameCount = status == Status::Ok ? 1u : 0u;
+        return status;
+    }
+
+    explicit ImageHost(r::Target platform) noexcept : target(platform) {
+        const nova::RuntimeConfig config{};
+        Check(nova::CreateRuntime(nova::kRuntimeVersion, sizeof(config), &config, runtime) == Status::Ok &&
+                  nova::Start(runtime) == Status::Ok,
+              "image runtime");
+        const t::Host host{1, runtime, true, {1, 1, sizeof(pixels)}, this, Inspect, Execute};
+        Check(t::Start(host, channel) == Status::Ok, "image host");
+    }
+
+    ImageHost(const ImageHost&) = delete;
+    ImageHost& operator=(const ImageHost&) = delete;
+
+    ~ImageHost() noexcept {
+        Check(t::Shutdown(channel) == Status::Ok && nova::RequestStop(runtime) == Status::Ok &&
+                  nova::Pump(runtime) == Status::Ok && nova::Release(runtime) == Status::Ok,
+              "image shutdown");
+    }
+
+    void Send(const char* line) noexcept {
+        uint32_t used = 0;
+        Check(t::Exchange(*channel, line, static_cast<uint32_t>(strlen(line)), response, sizeof(response), used) ==
+                      Status::Ok &&
+                  used <= t::kReplyBytes && strlen(response) == used,
+              "image exchange");
+    }
+};
+
+void ImageRanges(r::Target platform) noexcept {
+    ImageHost host(platform);
+    host.Send("HELLO 2 0000000000000001 control");
+    const char* session = strstr(host.response, "\"session\":\"");
+    const char* name = platform == r::Target::Ios ? "\"platform\":\"ios\"" : "\"platform\":\"android\"";
+    Check(session && strstr(host.response, name), "mobile session");
+    const auto id = strtoull(session + strlen("\"session\":\""), nullptr, 10);
+    uint32_t seq = 0;
+    auto send = [&](const char* op) {
+        char line[t::kCommandBytes]{};
+        snprintf(line, sizeof(line), "Q %llu %u 0000000000000001 %u %u 0c%062u 0b%062u 1 %s", id, ++seq,
+                 host.runtime.id, host.runtime.generation, 0u, 0u, op);
+        host.Send(line);
+    };
+    send("step plain pixels");
+    Check(strstr(host.response, "\"readback\":\"ready\""), "mobile history");
+    auto image = [&](const char* suffix, const char* expected) {
+        char op[256]{};
+        snprintf(op, sizeof(op), "image 1 1 7 2 4 5 1 0d%062u 0e%062u%s", 0u, 0u, suffix);
+        send(op);
+        Check(strstr(host.response, expected) != nullptr, expected);
+    };
+    image("", "\"reason\":\"response_capacity\"");
+    image(" 0 0", "\"reason\":\"syntax\"");
+    image(" 0 4097", "\"reason\":\"syntax\"");
+    image(" 4294967295 2", "\"reason\":\"image_range\"");
+    image(" 16511 2", "\"reason\":\"image_range\"");
+    image(" 4096 4096", "\"rgba\":\"01020304");
+    Check(strstr(host.response, "\"count\":4096") && strstr(host.response, "\"first\":4096"), "image range echo");
+    image(" 16511 1", "\"rgba\":\"00010203\"");
+}
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && !strcmp(argv[1], "--image-session")) {
+        ImageHost host(r::Target::Android);
+        char line[t::kCommandBytes + 2]{};
+        while (fgets(line, sizeof(line), stdin)) {
+            line[strcspn(line, "\r\n")] = '\0';
+            host.Send(line);
+            puts(host.response);
+            fflush(stdout);
+        }
+        return 0;
+    }
     Ring();
     Limits();
     Attachments();
-    puts("trace history ok: identity, bounded retention, recovery, independent attachments");
+    ImageRanges(r::Target::Android);
+    ImageRanges(r::Target::Ios);
+    puts("trace history ok: identity, bounded retention, recovery, independent attachments, mobile image parts");
     return 0;
 }

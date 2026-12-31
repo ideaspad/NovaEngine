@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 
 
@@ -43,7 +44,7 @@ def save(path, data):
     path.write_text(json.dumps(data, ensure_ascii=False, sort_keys=True, indent=2) + "\n", encoding="utf-8")
 
 
-def environment(root, toolchain, node):
+def environment(root, toolchain, node, cache_root):
     # Do not inherit project search paths, user CMake registries or compiler overrides.
     em = toolchain.parents[3]
     tools = em.parent
@@ -64,7 +65,7 @@ def environment(root, toolchain, node):
     env.update(PATH=os.pathsep.join(map(str, paths)), HOME=str(home), USERPROFILE=str(home),
                APPDATA=str(home), LOCALAPPDATA=str(home), TMP=str(temp), TEMP=str(temp),
                TMPDIR=str(temp), PYTHONUTF8="1", EMCC_CORES="2", EMSDK_PYTHON=sys.executable,
-               EM_CACHE=str(root / "isolated-cache"), EM_CONFIG=str(em / ".emscripten"))
+               EM_CACHE=str(cache_root / "isolated-cache"), EM_CONFIG=str(em / ".emscripten"))
     pack = tools.parents[1]
     if ".Sdk.win-x64" in pack.name:
         cache_pack = pack.with_name(pack.name.replace(".Sdk.win-x64", ".Cache.win-x64"))
@@ -75,12 +76,13 @@ def environment(root, toolchain, node):
         cache = Path(os.environ.get("EM_CACHE", em / "cache"))
         env["EM_CONFIG"] = os.environ.get("EM_CONFIG", env["EM_CONFIG"])
     require((cache / "sysroot").is_dir(), "Missing Emscripten sysroot")
-    require(not root.is_relative_to(cache.resolve()), "Output must be outside the source sysroot")
+    require(not any(p.is_relative_to(cache.resolve()) for p in (root, cache_root)),
+            "Output must be outside the source sysroot")
     shutil.copytree(cache, env["EM_CACHE"])
     return env
 
 
-def check_dependencies(sdk, work, source, toolchain):
+def check_dependencies(sdk, work, source, toolchain, cache):
     build = work / "build"
     include = sdk / "runtime/web/include"
     archive = sdk / ARCHIVE
@@ -110,7 +112,7 @@ def check_dependencies(sdk, work, source, toolchain):
         require(unit in files and include / f"nova/{units[unit]}.hpp" in files,
                 f"Missing actual dependency: {unit}")
         declared = {unit, include / "nova/frame.hpp", include / "nova/runtime.hpp"}
-        system = (work.parent / "isolated-cache/sysroot", toolchain.parents[4] / "lib/clang")
+        system = (cache / "sysroot", toolchain.parents[4] / "lib/clang")
         for dep in files - declared:
             require(any(dep.resolve().is_relative_to(prefix) for prefix in system),
                     f"Undeclared source dependency: {dep}")
@@ -152,7 +154,25 @@ def check_execution(output, edited):
 
 
 def exercise(root, sdk, toolchain, node):
-    env = environment(root, toolchain, node)
+    # Keep an independent, known sysroot for the dependency audit. Emscripten
+    # calls cmake_path(CONVERT) on it before configuring the installed project.
+    if os.name == "nt" and not str(root).isascii():
+        for base in dict.fromkeys((Path(tempfile.gettempdir()), *root.parents)):
+            base = base.resolve()
+            if not str(base).isascii():
+                continue
+            try:
+                scratch = tempfile.TemporaryDirectory(prefix="nova-web-", dir=base)
+            except OSError:
+                continue
+            with scratch as cache_root:
+                return _exercise(root, sdk, toolchain, node, Path(cache_root))
+        raise RuntimeError("No writable temporary directory usable by Emscripten")
+    return _exercise(root, sdk, toolchain, node, root)
+
+
+def _exercise(root, sdk, toolchain, node, cache_root):
+    env = environment(root, toolchain, node, cache_root)
     logs = root / "logs"
     logs.mkdir()
     cwd = root / "empty"
@@ -239,10 +259,10 @@ def exercise(root, sdk, toolchain, node):
     def publish(label, destination, *, edited, profile="development"):
         published = link(label, host, destination=destination, profile=profile)
         work = root / ("work-" + label)
-        check_dependencies(sdk, work, source, toolchain)
+        check_dependencies(sdk, work, source, toolchain, Path(env["EM_CACHE"]))
         actual = read(destination / "app.json")
         require(actual == published and actual["sdkSha256"] == digest(sdk / "distribution.json")
-                and actual["host"] == "custom" and actual["abi"] == 1
+                and actual["host"] == "custom" and actual["abi"] == (3 if profile == "shipping" else 1)
                 and actual["linked"] is True and actual["modules"] == ["RuntimeCore"]
                 and actual["contentRevision"] is None and actual["target"] == "web"
                 and actual["profile"] == profile, "Unexpected host metadata")
@@ -312,7 +332,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("sdk", "out", "toolchain", "node"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--sdk-folder", default="重定位 SDK",
+                        help="relocation test directory name with non-ASCII characters and a space")
     args = parser.parse_args()
+    require(not args.sdk_folder.isascii() and re.fullmatch(r"\w+(?: \w+)+", args.sdk_folder),
+            "Use a single Unicode folder name containing a space")
     root = args.out.resolve()
     require(not any((p / "AGENTS.md").exists() and (p / "engine").is_dir() for p in root.parents),
             "Use a new directory outside NovaEngine")
@@ -320,7 +344,7 @@ def main():
     runner = Path(__file__).resolve()
     shutil.copyfile(runner, root / "run_web.py")
     stage = root / "staging"
-    sdk = root / "重定位 SDK"
+    sdk = root / args.sdk_folder
     before = digest(args.sdk)
     with zipfile.ZipFile(args.sdk) as archive:
         archive.extractall(stage)
@@ -330,6 +354,7 @@ def main():
     require(inventory(sdk) == installed and digest(args.sdk) == before, "Package changed during acceptance")
     require(digest(runner) == digest(root / "run_web.py"), "Runner changed during acceptance")
     report["zipSha256"] = before
+    report["sdkFolder"] = args.sdk_folder
     report["runner"] = digest(runner)
     save(root / "report.json", report)
     print("Web host verified by Node:", digest(root / "report.json"))

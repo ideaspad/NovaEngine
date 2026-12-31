@@ -351,6 +351,7 @@ void RunGles3BackendSuite() noexcept {
         NOVA_CHECK(OpenBackend(b, alloc, {&win1, nullptr, 1080, 2400, 1, 1}) == nova::Status::Unsupported);
         NOVA_CHECK(b.host == nullptr && b.gpu == nullptr && !b.chain);
         NOVA_CHECK(stubs::GlesCreateSwapchainCalls() == 0u);
+        NOVA_CHECK(stubs::GlesContextLogCount() == 0u && stubs::GlesContextLog()[0] == 0);
         NOVA_CHECK(stubs::LiveAllocations() == 0u);
     }
 
@@ -361,6 +362,7 @@ void RunGles3BackendSuite() noexcept {
         Backend b{};
         NOVA_CHECK(OpenBackend(b, alloc, {&win1, nullptr, 1080, 2400, 1, 1}) == nova::Status::Capacity);
         NOVA_CHECK(b.host == nullptr && b.gpu == nullptr && !b.chain);
+        NOVA_CHECK(stubs::GlesContextLogCount() == 0u && stubs::GlesContextLog()[0] == 0);
         NOVA_CHECK(stubs::LiveAllocations() == 0u);
     }
 
@@ -372,6 +374,12 @@ void RunGles3BackendSuite() noexcept {
         NOVA_CHECK(b.host != nullptr && b.gpu != nullptr && static_cast<bool>(b.chain));
         NOVA_CHECK(b.pollShutdown != nullptr);
         NOVA_CHECK(b.adapterVendor == 0u && b.adapterDevice == 0u);
+        // The renderer includes a quote, a backslash and a two-byte UTF-8 character.
+        const char* context =
+            "NOVA_GLES3 {\"backend\":\"gles3\",\"targetGeneration\":1,\"width\":1080,\"height\":2400,"
+            "\"realEgl\":true,\"pbuffer\":false,\"vendorHex\":\"54657374\","
+            "\"rendererHex\":\"475055225cc3a9\",\"versionHex\":\"4f70656e474c20455320332e32\"}";
+        NOVA_CHECK(stubs::GlesContextLogCount() == 1u && strcmp(stubs::GlesContextLog(), context) == 0);
         NOVA_CHECK(OpenBackend(b, alloc, {&win1, nullptr, 1080, 2400, 1, 1}) == nova::Status::Conflict);
 
         // Normal resize 1080x2400 -> 2400x1080.
@@ -380,6 +388,7 @@ void RunGles3BackendSuite() noexcept {
         NOVA_CHECK(stubs::GlesCurrentSurfaceHeight() == 1080u);
         NOVA_CHECK(stubs::GlesSurfaceExtentWidth() == 2400u);
         NOVA_CHECK(stubs::GlesResumeCalls() == 0u && stubs::GlesSurfaceLog()[0] == 0);
+        NOVA_CHECK(stubs::GlesContextLogCount() == 1u);
         NOVA_CHECK(stubs::GlesSurfaceExtentHeight() == 1080u);
 
         // Reject mismatched window or zero dimensions on ResizeTarget.
@@ -909,6 +918,66 @@ void RunVulkanBackendSuite() noexcept {
         NOVA_CHECK(AcquireTarget(b, img) == nova::Status::Unavailable);
         NOVA_CHECK(stubs::LogCount() == 2u);
 
+        CloseBackend(b);
+        NOVA_CHECK(stubs::LiveAllocations() == 0u);
+    }
+
+    // A pending acquire can own a real WSI image before it is safe to draw.
+    // An aborted frame must not strand that image while the host is suspended.
+    {
+        stubs::Reset();
+        auto gpu = ProbeAdapter(vk::kVersion13, 3u, true);
+        gpu.SetPresentFenceState(State::Supported);
+        stubs::SetVulkanProbe(vk::kVersion13, kFullInstance, gpu, 3u, 1u);
+        Backend b{};
+        const Surface next{&win1, nullptr, 2400, 1080, 1, 2};
+        NOVA_CHECK(OpenBackend(b, alloc, {&win1, nullptr, 1080, 2400, 1, 1}) == nova::Status::Ok);
+        nova::rhi::SwapchainImage img{};
+        stubs::SetVulkanBusy(true, false);
+        NOVA_CHECK(AcquireTarget(b, img) == nova::Status::Pending && !img.valid);
+        NOVA_CHECK(stubs::VulkanAcquireCalls() == 0u);
+        stubs::SetVulkanBusy(false, true);
+        NOVA_CHECK(AcquireTarget(b, img) == nova::Status::Pending && !img.valid);
+        NOVA_CHECK(AcquireTarget(b, img) == nova::Status::Pending && !img.valid);
+        NOVA_CHECK(stubs::VulkanAcquireCalls() == 1u);
+        stubs::SetVulkanBusy(false, false);
+        NOVA_CHECK(AcquireTarget(b, img) == nova::Status::Ok && img.valid);
+        const auto held = img;
+        // A preflighted image survives uploads between BeginFrame and Draw.
+        // A second queue probe here would fail after game code already ran.
+        stubs::SetVulkanBusy(true, false);
+        nova::rhi::SwapchainImage drawable{};
+        NOVA_CHECK(AcquireTarget(b, drawable) == nova::Status::Ok && drawable.texture == held.texture);
+        NOVA_CHECK(stubs::VulkanAcquireCalls() == 1u);
+        stubs::SetVulkanBusy(false, false);
+        NOVA_CHECK(ResizeTarget(b, {&win2, nullptr, 720, 1280, 1, 2}) == nova::Status::Unavailable);
+        NOVA_CHECK(AcquireTarget(b, img) == nova::Status::Ok && img.texture == held.texture);
+        NOVA_CHECK(stubs::VulkanAcquireCalls() == 1u);
+        NOVA_CHECK(ResizeTarget(b, next) == nova::Status::Pending);
+        stubs::SetVulkanBusy(true, false);
+        drawable = {};
+        NOVA_CHECK(AcquireTarget(b, drawable) == nova::Status::Pending && !drawable.valid);
+        NOVA_CHECK(ResizeTarget(b, next) == nova::Status::Pending);
+        NOVA_CHECK(stubs::VulkanSurfaceExtentWidth() == 1080u && stubs::VulkanSurfaceExtentHeight() == 2400u);
+        stubs::SetVulkanBusy(false, false);
+        stubs::SetVulkanReconfigureError(nova::ErrorCode::OutOfMemory);
+        NOVA_CHECK(ResizeTarget(b, next) == nova::Status::Capacity);
+        NOVA_CHECK(AcquireTarget(b, img) == nova::Status::Unavailable);
+        NOVA_CHECK(PresentTarget(b, held, {1u, held.epoch}) == nova::Status::Unavailable);
+        NOVA_CHECK(ReadPixels(b, held, {nullptr, 1}) == nova::Status::Unavailable);
+        NOVA_CHECK(stubs::VulkanSurfaceExtentWidth() == 1080u && stubs::VulkanSurfaceExtentHeight() == 2400u);
+        NOVA_CHECK(ResizeTarget(b, next) == nova::Status::Ok);
+        NOVA_CHECK(stubs::VulkanSurfaceExtentWidth() == 2400u && stubs::VulkanSurfaceExtentHeight() == 1080u);
+        NOVA_CHECK(AcquireTarget(b, img) == nova::Status::Ok && img.texture != held.texture);
+        NOVA_CHECK(PresentTarget(b, held, {2u, held.epoch}) == nova::Status::Stale);
+        NOVA_CHECK(PresentTarget(b, img, {2u, img.epoch}) == nova::Status::Ok);
+        NOVA_CHECK(stubs::VulkanAcquireCalls() == 2u);
+        // Presentation consumes the reservation even if the following frame
+        // cannot yet obtain a new image.
+        stubs::SetVulkanBusy(true, false);
+        drawable = {};
+        NOVA_CHECK(AcquireTarget(b, drawable) == nova::Status::Pending && !drawable.valid);
+        NOVA_CHECK(stubs::VulkanAcquireCalls() == 2u);
         CloseBackend(b);
         NOVA_CHECK(stubs::LiveAllocations() == 0u);
     }

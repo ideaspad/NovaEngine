@@ -64,7 +64,7 @@ class SiteTests(unittest.TestCase):
         self.error_cmd = None
         self.props = {"ro.hardware": "chip", "ro.product.cpu.abi": "arm64-v8a",
                       "ro.build.version.release": "14", "ro.product.model": "sample",
-                      "ro.kernel.qemu": ""}
+                      "ro.kernel.qemu": "", "ro.boot.qemu": "0"}
         self.devtools = stack.enter_context(patch.object(ac, "_devtools", side_effect=self.devtools_reply))
         self.cdp = stack.enter_context(patch.object(ac, "CdpSessionClient"))
         self.browser = self.cdp.return_value.__enter__.return_value
@@ -561,12 +561,20 @@ class SiteTests(unittest.TestCase):
         self.start.assert_not_called()
 
     def test_incompatible_devices_do_not_open_ports(self):
-        for prop, bad in (("ro.product.cpu.abi", "x86"), ("ro.kernel.qemu", "1"),
-                          ("ro.hardware", "ranchu"), ("ro.product.model", "sdk_gphone64_arm64")):
-            with patch.dict(self.props, {prop: bad}), self.assertRaises(ac.MobileWebError):
-                with ac.controlled_site(**self.kw):
-                    self.fail()
+        cases = [(key, value) for key in ("ro.kernel.qemu", "ro.boot.qemu")
+                 for value in ("1", "True", "YES", "on", "y")]
+        cases.extend([("ro.product.cpu.abi", "x86"), ("ro.product.cpu.abi", ""),
+                      ("ro.hardware", "ranchu"), ("ro.hardware", "GoldFish"),
+                      ("ro.product.model", "sdk_gphone64_arm64"), ("ro.product.model", "Virtual Phone")])
+        for transport in ({}, dict(device_http=self.bin, device_http_pin=self.bin_pin)):
+            for prop, bad in cases:
+                with self.subTest(prop=prop, bad=bad, device_http=bool(transport)), patch.dict(self.props, {prop: bad}):
+                    with self.assertRaisesRegex(ac.MobileWebError, "physical Android ARM64"):
+                        with ac.controlled_site(**self.kw, **transport):
+                            self.fail()
+        self.device_site.assert_not_called()
         self.start.assert_not_called()
+        self.assertFalse(self.out.exists())
 
     def test_invalid_serial_or_port_rejected(self):
         for serial, port in (("emulator-5554", 5037), ("", 5037), ("abc", -1), ("abc", True)):

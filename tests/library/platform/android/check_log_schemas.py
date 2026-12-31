@@ -51,7 +51,7 @@ CPP_SOURCES: dict[str, dict[str, Any]] = {
         "forbiddenStreams": ("NOVA_VULKAN", "NOVA_GLES3", "NOVA_ANDROID"),
     },
     "shells/ios/library/host.mm": {
-        "allowedStreams": ("NOVA_IOS",),
+        "allowedStreams": ("NOVA_IOS", "NOVA_METAL"),
         "forbiddenStreams": ("NOVA_ANDROID", "NOVA_VULKAN", "NOVA_GLES3"),
     },
 }
@@ -888,6 +888,21 @@ def audit_repo(repo_root: Path) -> dict[str, Any]:
     gles_py = "tests/library/platform/android/verify_gles3_log.py"
     if gles_py in py_trees:
         consts = py_consts[gles_py]
+        context = canonical["NOVA_GLES3"].get(None)
+        expected = consts.get("GLES3_CONTEXT_KEYS")
+        if context is None:
+            findings.append(Finding("GLES3_MISSING_EMITTER", "error", "NOVA_GLES3", gles_py,
+                                    "missing NOVA_GLES3 actual window context record"))
+        elif expected != set(context.fields):
+            findings.append(Finding("GLES3_SCHEMA_DRIFT", "error", "NOVA_GLES3", gles_py,
+                                    f"GLES3_CONTEXT_KEYS disagrees with {context.source}:{context.line}"))
+        else:
+            for key, actual in context.fields.items():
+                field_type = ("bool" if key in ("realEgl", "pbuffer") else
+                              "int" if key in ("width", "height", "targetGeneration") else "string")
+                if actual != field_type:
+                    findings.append(Finding("GLES3_TYPE_DRIFT", "error", "NOVA_GLES3", context.source,
+                                            f"expected {key} to be {field_type}, found {actual}", context.line))
         _, and_py_types = _extract_strict_verifier_types(py_trees[gles_py])
         _compare_strict_android_schema(canonical["NOVA_ANDROID"], consts.get("ANDROID_EVENT_KEYS"), and_py_types, gles_py, findings)
 
@@ -934,7 +949,7 @@ def audit_repo(repo_root: Path) -> dict[str, Any]:
         _compare_consumer_events(
             "NOVA_IOS", canonical["NOVA_IOS"], consumed_ios["eventKeys"], ios_runner, findings
         )
-        # 7b. NOVA_METAL fields consumed by ios/run_device.py (cross-checked whenever metal.mm emits NOVA_METAL)
+        # 7b. The iOS host must report the active Metal device after readback.
         used_metal = consumed_ios["secondaryKeys"]
         metal_consumed_fields = sorted(used_metal)
         if not used_metal:
@@ -943,7 +958,12 @@ def audit_repo(repo_root: Path) -> dict[str, Any]:
                 "no NOVA_METAL field accesses found in _verify_metal_records",
             ))
         cpp_metal = canonical["NOVA_METAL"].get(None)
-        if cpp_metal is not None:
+        if cpp_metal is None:
+            findings.append(Finding(
+                "METAL_MISSING_EMITTER", "error", "NOVA_METAL", ios_runner,
+                "no NOVA_METAL capability record produced for ios/run_device.py",
+            ))
+        else:
             cpp_mkeys = set(cpp_metal.fields.keys())
             # Required NOVA_METAL fields in _verify_metal_records: ready, gpuFamily, mslVersion, osVersion, deviceName
             required_metal = {"ready", "gpuFamily", "mslVersion", "osVersion", "deviceName"}
@@ -958,7 +978,7 @@ def audit_repo(repo_root: Path) -> dict[str, Any]:
             if unknown_emitted:
                 findings.append(Finding(
                     "METAL_UNVERIFIED_EMITTED_FIELD", "error", "NOVA_METAL", ios_runner,
-                    f"metal.mm emits NOVA_METAL fields not handled by _verify_metal_records: {unknown_emitted}",
+                    f"NOVA_METAL fields not handled by _verify_metal_records: {unknown_emitted}",
                     cpp_metal.line,
                 ))
             if cpp_metal.fields.get("ready") not in (None, "bool"):

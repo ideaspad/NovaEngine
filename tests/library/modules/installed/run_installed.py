@@ -197,6 +197,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sdk", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--vs-root", type=Path, help="Absolute VS 2022 installation path if absent from vswhere")
     args = parser.parse_args()
     work, origin = args.out.resolve(), args.sdk.resolve()
     require(not work.is_relative_to(ROOT) and not work.is_relative_to(origin),
@@ -205,7 +206,7 @@ def main():
     work.mkdir(parents=True, exist_ok=False)
     hashes = stage(work)
     embed.write_json(work / "inputs.json", hashes)
-    run = embed.Run(work)
+    run = embed.Run(work, vs_root=args.vs_root)
     run("compiler", "cl")
     run("cmake", "cmake", "--version")
     run("ninja", "ninja", "--version")
@@ -236,7 +237,7 @@ def main():
                                      forbidden + ([] if game else [runtime]))
 
     with withheld(runtime):
-        consume("no-runtime", full, "game", error="NovaRuntimeConfig.cmake")
+        consume("no-runtime", full, "game", error="Missing or incompatible NovaRuntime")
         consume("wrong-version", registration, "tool", version="1.0.1", error="1.0.1")
         with withheld(registration / "share/NovaModules/generate.py"):
             consume("no-generator", registration, "tool", error="generate.py")

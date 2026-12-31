@@ -1,7 +1,7 @@
 """Physical ARM64 ADB device runner and logcat verifier for LBSHIP-04.
 
 Pins receipt.json and NovaGame.apk first (via verify_apk.py), refuses
-emulators (emulator-* serials, ro.kernel.qemu=1, or non-arm64 ABIs),
+emulators (including both QEMU properties) and non-arm64 ABIs,
 installs on an explicit --serial, drives touch, touch-cancel, rotation,
 pause/resume, and clean relaunch, verifies structured NOVA_ANDROID and
 NOVA_VULKAN logcat (including Vulkan 1.1/1.3 negotiation with zero GLES
@@ -27,13 +27,11 @@ if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
 import verify_apk as va
-from verify_gles3_log import verify_gles3_log
+from verify_gles3_log import verify_gles3_contexts, verify_gles3_log
 from verify_vulkan_log import verify_vulkan_log
 
-PACKAGE_NATIVE = "org.novaengine.library.nativeapp"
-ACTIVITY_NATIVE = "android.app.NativeActivity"
-PACKAGE_MANAGED = "org.novaengine.library"
-ACTIVITY_MANAGED = "org.novaengine.library.MainActivity"
+PACKAGE_NATIVE, ACTIVITY_NATIVE = va.COMPONENTS["native"]
+PACKAGE_MANAGED, ACTIVITY_MANAGED = va.COMPONENTS["managed"]
 
 FLAG_FOCUS = 1
 FLAG_VISIBLE = 2
@@ -63,7 +61,7 @@ VK_STAGE_READY = 8
 
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _HEX_U32 = re.compile(r"^0x[0-9a-fA-F]{1,8}$")
-_WM_SIZE_RE = re.compile(r"(?:Override|Physical)\s+size:\s*(\d+)x(\d+)")
+_WM_SIZE_RE = re.compile(r"(Override|Physical)\s+size:\s*([0-9]+)x([0-9]+)")
 _NOVA_ANDROID_RE = re.compile(r"NOVA_ANDROID\s+(\{.*\})\s*$")
 _NOVA_VULKAN_RE = re.compile(r"NOVA_VULKAN\s+(\{.*\})\s*$")
 _FATAL_PATTERNS = (
@@ -107,6 +105,34 @@ def _is_str(value: object) -> bool:
 
 def _is_digest(value: object) -> bool:
     return _is_str(value) and _HEX64.fullmatch(value) is not None
+
+
+def _require_physical_serial(serial: str) -> None:
+    _require(_is_str(serial) and bool(serial) and serial.isprintable()
+             and not any(ch.isspace() for ch in serial),
+             f"explicit non-empty --serial required, got {serial!r}")
+    _require(not serial.casefold().startswith("emulator-"),
+             f"emulator serial rejected: {serial!r}")
+
+
+def validate_physical_device(info: dict) -> None:
+    """Validate exactly the device facts written by the v1 collector on both replay paths."""
+    fields = {"serial", "manufacturer", "hardware", "model", "fingerprint", "osVersion",
+              "abi", "sdkInt", "displaySize"}
+    _require(isinstance(info, dict) and info.keys() == fields, "invalid physical Android device fields")
+    _require_physical_serial(info["serial"])
+    for key in ("manufacturer", "hardware", "model", "fingerprint", "osVersion"):
+        value = info[key]
+        _require(_is_str(value) and value and value.strip() == value and value.isprintable(),
+                 f"invalid Android device {key}")
+    _require(info["hardware"].casefold() not in _EMULATOR_HARDWARE
+             and not any(t in info["model"].casefold() for t in _EMULATOR_MODEL_TOKENS),
+             "emulator hardware or model rejected")
+    _require(info["osVersion"].startswith("Android ") and info["abi"] == "arm64-v8a"
+             and _is_int(info["sdkInt"]) and info["sdkInt"] >= 29, "invalid Android OS or ABI")
+    size = info["displaySize"]
+    _require(isinstance(size, list) and len(size) == 2 and all(_is_int(v) and v > 0 for v in size),
+             "invalid Android display size")
 
 
 def _check_plain(path: Path) -> None:
@@ -187,7 +213,8 @@ def pin_package(
             package_dir,
             pin,
             ndk=ndk,
-            android_sdk=android_sdk,
+            # The device runner also uses an SDK alone to find its platform tools.
+            android_sdk=android_sdk if ndk is not None else None,
             java_home=java_home,
         )
     except va.AndroidVerifyError as exc:
@@ -219,12 +246,8 @@ def pin_package(
     _require(len(content_builds) <= 1, "receipt p/q content buildId mismatch")
     content_build_id = next(iter(content_builds)) if content_builds else None
 
-    if receipt["language"] == "managed":
-        package_name = PACKAGE_MANAGED
-        activity = ACTIVITY_MANAGED
-    else:
-        package_name = PACKAGE_NATIVE
-        activity = ACTIVITY_NATIVE
+    package_name = verified["applicationId"]
+    activity = va.COMPONENTS[receipt["language"]][1]
 
     return {
         "packageDir": package_dir,
@@ -269,11 +292,7 @@ class AdbClient:
         runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
         timeout_sec: float = 30.0,
     ) -> None:
-        _require(_is_str(serial) and bool(serial.strip()) and serial == serial.strip()
-                 and not any(ch.isspace() for ch in serial),
-                 f"explicit non-empty --serial required, got {serial!r}")
-        _require(not serial.casefold().startswith("emulator-"),
-                 f"emulator serial rejected: {serial!r}")
+        _require_physical_serial(serial)
         if adb_port is not None:
             _require(_is_int(adb_port) and 1 <= adb_port <= 65535, f"invalid adb port: {adb_port!r}")
         self.adb_path = str(adb_path)
@@ -316,14 +335,14 @@ def probe_physical_arm64_device(adb: AdbClient) -> dict:
     state = (adb.run("get-state").stdout or "").strip()
     _require(state == "device", f"device {adb.serial} not ready/authorized (state={state!r})")
 
-    qemu = adb.getprop("ro.kernel.qemu")
-    _require(qemu != "1" and qemu.casefold() != "true",
-             f"device {adb.serial} reported ro.kernel.qemu={qemu!r} (emulator rejected)")
-    boot_qemu = adb.getprop("ro.boot.qemu")
-    _require(boot_qemu != "1" and boot_qemu.casefold() != "true",
-             f"device {adb.serial} reported ro.boot.qemu={boot_qemu!r} (emulator rejected)")
+    # As in the mobile Web collector, only an unset property or explicit zero
+    # qualifies. getprop failures already raise in AdbClient.run.
+    for prop in ("ro.kernel.qemu", "ro.boot.qemu"):
+        flag = adb.getprop(prop)
+        _require(flag in ("", "0"), f"device {adb.serial} reported {prop}={flag!r} (emulator rejected)")
 
     hardware = adb.getprop("ro.hardware")
+    _require(bool(hardware), f"device {adb.serial} returned empty ro.hardware")
     _require(hardware.casefold() not in _EMULATOR_HARDWARE,
              f"device {adb.serial} reported emulator hardware={hardware!r}")
 
@@ -344,26 +363,35 @@ def probe_physical_arm64_device(adb: AdbClient) -> dict:
     manufacturer = adb.getprop("ro.product.manufacturer")
     release = adb.getprop("ro.build.version.release")
     fingerprint = adb.getprop("ro.build.fingerprint")
+    for prop, value in (("ro.product.manufacturer", manufacturer), ("ro.build.version.release", release),
+                        ("ro.build.fingerprint", fingerprint)):
+        _require(bool(value), f"device {adb.serial} returned empty {prop}")
 
-    wm_out = adb.shell("wm", "size", check=False)
-    matches = _WM_SIZE_RE.findall(wm_out)
-    if matches:
-        width, height = int(matches[-1][0]), int(matches[-1][1])
+    wm_out = adb.shell("wm", "size")
+    sizes = {}
+    for line in wm_out.splitlines():
+        if not line.strip():
+            continue
+        match = _WM_SIZE_RE.fullmatch(line.strip())
+        _require(match is not None and match[1] not in sizes, f"invalid wm size output: {wm_out!r}")
+        width, height = int(match[2]), int(match[3])
         _require(width > 0 and height > 0, f"invalid display size from wm size: {wm_out!r}")
-    else:
-        width, height = 1080, 1920
+        sizes[match[1]] = [width, height]
+    _require(bool(sizes), f"device {adb.serial} returned empty wm size")
 
-    return {
+    info = {
         "serial": adb.serial,
         "model": model,
         "manufacturer": manufacturer,
-        "osVersion": f"Android {release}" if release else "Android",
+        "osVersion": f"Android {release}",
         "sdkInt": sdk_int,
         "abi": abi,
         "hardware": hardware,
         "fingerprint": fingerprint,
-        "displaySize": [width, height],
+        "displaySize": sizes["Override"] if "Override" in sizes else sizes["Physical"],
     }
+    validate_physical_device(info)
+    return info
 
 
 def parse_logcat(raw_logcat: str) -> dict:
@@ -1001,7 +1029,7 @@ def _start(adb: AdbClient, component: str, user: str) -> None:
 
 
 def _focused(package: str) -> str:
-    _require(package in (PACKAGE_NATIVE, PACKAGE_MANAGED), "unexpected package for input")
+    _require(va.valid_application_id(package), "unexpected package for input")
     return ("dumpsys window | grep 'mCurrentFocus=' | head -n 1 | "
             f"grep -F ' {package}/' >/dev/null")
 
@@ -1419,6 +1447,12 @@ def _exercise(adb: AdbClient, watch: _Observation, user: str, rotate: Callable[[
     adb.shell("am", "force-stop", "--user", user, package)
     launch()
     finish()
+    if "NOVA_GLES3" in watch.evidence["raw"]:
+        _require(pin["receipt"]["backend"] == "gles3", "unexpected GLES3 context on Vulkan")
+        try:
+            verify_gles3_contexts(watch.evidence["raw"])
+        except ValueError as exc:
+            raise AndroidDeviceRunError(f"GLES3 context verification failed: {exc}") from exc
     return verify_device_logs(parse_logcat(watch.evidence["raw"]), pin,
                               expected_vulkan_tier=watch.evidence["expectedVulkanTier"])
 

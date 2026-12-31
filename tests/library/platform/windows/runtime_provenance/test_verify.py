@@ -87,6 +87,26 @@ class WindowsRuntimeProvenanceTests(unittest.TestCase):
         self.assertEqual(res["fileCount"], 6)
         self.assertEqual(res["notVerified"], ["authenticode"])
 
+    def test_upstream_drive_requires_exact_version_file_and_digest(self) -> None:
+        digest = prov._WIN_X64_16["coreclr.dll"]
+        select = prov._build_prefixes
+        self.assertEqual(select("10.0.16", "coreclr.dll", digest), ["C:/a/_work/1/s/src/runtime/"])
+        for version, name, pin in (
+            (self.VERSION, "coreclr.dll", digest),
+            ("10.0.16", "clrjit.dll", digest),
+            ("10.0.16", "coreclr.dll", "0" * 64),
+        ):
+            self.assertEqual(select(version, name, pin), ["D:/a/_work/1/s/src/runtime/"])
+
+    def test_reject_additional_drive_even_with_new_manifest_pin(self) -> None:
+        prov.generate(dotnet_root=self.dotnet, app_dir=self.app, out_path=self.manifest)
+        doc = json.loads(self.manifest.read_bytes())
+        next(iter(doc["files"].values()))["allowedPrefixes"].append("C:/a/_work/1/s/src/runtime/")
+        self.manifest.write_bytes(prov._canonical_json(doc))
+        with self.assertRaisesRegex(ValueError, "invalid allowedPrefixes"):
+            prov.verify(manifest_path=self.manifest, pin=_sha(self.manifest.read_bytes()),
+                        app_dir=self.app, dotnet_root=self.dotnet)
+
     def test_optional_compression_native_supported_when_present(self) -> None:
         self._populate_runtime(include_compression=True)
         gen = prov.generate(dotnet_root=self.dotnet, app_dir=self.app, out_path=self.manifest)
@@ -226,6 +246,23 @@ class WindowsRuntimeProvenanceTests(unittest.TestCase):
                     app_dir=self.app,
                     dotnet_root=self.dotnet,
                 )
+
+    def test_authenticode_paths_survive_non_utf8_console_and_bind_to_result(self) -> None:
+        paths = [self.root / "重定位 SDK" / file for file in ("hostfxr.dll", "coreclr.dll")]
+        rows = [{"path": str(p), "status": "Valid", "subject": f"O={prov.VENDOR}"} for p in paths]
+        with patch.object(prov.sys, "platform", "win32"), patch.object(prov.subprocess, "run") as call:
+            result = call.return_value
+            result.returncode, result.stderr = 0, b""
+            result.stdout = json.dumps(rows, ensure_ascii=False).encode("utf-8")
+            self.assertEqual(list(prov._check_authenticode_batch(paths)), paths)
+            request = call.call_args.kwargs["input"]
+            script = call.call_args.args[0][-1]
+            self.assertLess(script.index("$env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules')"),
+                            script.index("ConvertFrom-Json"))
+            self.assertEqual(json.loads(request.decode("ascii")), list(map(str, paths)))
+            result.stdout = json.dumps(rows[::-1]).encode("ascii")
+            with self.assertRaisesRegex(ValueError, "response path mismatch"):
+                prov._check_authenticode_batch(paths)
 
     def test_authenticode_mocked_generate_and_verify(self) -> None:
         subject = "CN=.NET, O=Microsoft Corporation, L=Redmond, S=Washington, C=US"

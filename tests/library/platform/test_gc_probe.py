@@ -44,7 +44,7 @@ class ProbeTest(unittest.TestCase):
             if key == "Game.cs":
                 data = data.replace(b"\r\n", b"\n")
                 self.assertEqual(sha256(data).hexdigest(),
-                                 "da717280a31ac355568b13d528dfc96b83b196d323427000e041da30f5ad2dc9")
+                                 "334c11485c4b1fc29e185dd7826b46f128ace3b9e88d15b5c9a518bc2c8a5412")
                 self.assertEqual(data.replace(probe.PROBE, b"").replace(probe.GUARD, b""),
                                  (original / key).read_bytes().replace(b"\r\n", b"\n"))
             else:

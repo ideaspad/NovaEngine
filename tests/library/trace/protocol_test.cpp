@@ -146,6 +146,10 @@ struct Fixture {
         memset(mount.version.revision.bytes, 0xbb, sizeof(mount.version.revision.bytes));
         memset(mount.delivery.bytes, 0xcc, sizeof(mount.delivery.bytes));
         memset(mount.sourceMap.bytes, 0xdd, sizeof(mount.sourceMap.bytes));
+        Connect(control);
+    }
+
+    void Connect(bool control = true) {
         const t::Host host{kRun, app.runtime, control, {}, &app, Application::Inspect, Application::Execute};
         CHECK(t::Start(host, channel) == Status::Ok && channel);
     }
@@ -273,6 +277,129 @@ void Roles() {
     Decimal("games", 1);
     Field("state", "paused");
     CHECK(t::Shutdown(f.channel) == Status::Ok && !f.channel && f.app.detached == 2);
+}
+
+void Channels() {
+    Fixture f;
+    const uint64_t owner = f.Hello(true);
+    f.Send(owner, 1, "pause");
+    f.Send(owner, 2, "step plain off");
+    t::Channel* first = f.channel;
+    f.channel = nullptr;
+    f.Connect();
+    f.Raw(kControl, kBusy);
+    const uint64_t reader = f.Hello(false);
+    CHECK(reader != owner);
+    f.Send(reader, 1, "query");
+    f.Bytes(f.line, f.Format(owner, 2, "step plain off", f.current), kOld);
+    CHECK(f.app.snapshot.games == 1);
+    CHECK(t::Shutdown(first) == Status::Ok && !first);
+    const uint64_t next = f.Hello(true);
+    CHECK(next > reader);
+    f.Bytes(f.line, f.Format(owner, 2, "step plain off", f.current), kOld);
+    f.Send(next, 2, "step plain off");
+    f.Send(next, 2, "step plain off", kDuplicate);
+    CHECK(f.app.snapshot.games == 2);
+    CHECK(t::Shutdown(f.channel) == Status::Ok && !f.channel);
+    f.Connect();
+    CHECK(f.Hello(true) > next);
+    f.Bytes(f.line, f.Format(next, 3, "step plain off", f.current), kOld);
+    CHECK(f.app.snapshot.games == 2);
+}
+
+void StaleShutdown() {
+    Fixture f;
+    const auto old = f.app.runtime;
+    f.Hello(true);
+    CHECK(nova::RequestStop(old) == Status::Ok && nova::Pump(old) == Status::Ok);
+    CHECK(nova::Release(old) == Status::Ok);
+    const nova::RuntimeConfig config{};
+    f.app.runtime = {};
+    CHECK(nova::CreateRuntime(nova::kRuntimeVersion, sizeof(config), &config, f.app.runtime) == Status::Ok);
+    CHECK(f.app.runtime.id == old.id && f.app.runtime.generation != old.generation);
+    CHECK(nova::Start(f.app.runtime) == Status::Ok);
+    f.current.runtime = f.app.runtime;
+    f.app.snapshot.current.version.runtime = f.app.runtime;
+    t::Channel* stale = f.channel;
+    f.channel = nullptr;
+    f.Connect();
+    const uint64_t owner = f.Hello(true);
+    CHECK(t::Shutdown(stale) == Status::Stale && !stale && !f.app.detached);
+    f.Raw(kControl, kBusy);
+    f.Send(owner, 1, "pause");
+}
+
+struct Mixed {
+    uint32_t calls = 0;
+
+    static void Input(void* context, const nova::InputEdge& edge) noexcept {
+        auto& mixed = *static_cast<Mixed*>(context);
+        switch (++mixed.calls) {
+            case 1:
+                CHECK(!edge.injected && edge.kind == nova::InputKind::Press && edge.code == 4);
+                break;
+            case 2:
+                CHECK(edge.injected && edge.kind == nova::InputKind::Press && edge.code == 63);
+                break;
+            case 3:
+                CHECK(!edge.injected && edge.kind == nova::InputKind::Capture && edge.code == 3);
+                break;
+            case 4:
+                CHECK(!edge.injected && edge.kind == nova::InputKind::Press && edge.code == 7);
+                break;
+            case 5:
+                CHECK(edge.injected && edge.kind == nova::InputKind::Press && edge.code == 2);
+                break;
+            default:
+                CHECK(false);
+        }
+    }
+
+    static Status Game(void* context, const nova::FrameView& frame) noexcept {
+        return nova::RouteInput(frame.token, {context, nullptr, Input});
+    }
+};
+
+void DisconnectInput(bool eof) {
+    Fixture f;
+    const uint64_t owner = f.Hello(true);
+    const auto runtime = f.app.runtime;
+    uint64_t key = 0, capture = 0, pending = 0, hostInjected = 0;
+    CHECK(nova::QueueInput(runtime, {1, nova::InputKind::Press, 4}, key) == Status::Ok);
+    f.Send(owner, 1, "inject 1 press 63");
+    CHECK(nova::QueueInput(runtime, {1, nova::InputKind::Capture, 3}, capture) == Status::Ok);
+    Mixed mixed{};
+    nova::FrameReport report{};
+    CHECK(nova::RunHeadlessFrame(runtime, {1}, {&mixed, Mixed::Game}, report) == Status::Ok);
+    CHECK(mixed.calls == 3);
+    // Unread host receipts, a delivered auxiliary key, pending host keys and
+    // auxiliary events sharing the same key codes must survive independently.
+    f.Send(owner, 2, "inject 1 release 4");
+    CHECK(nova::QueueInput(runtime, {1, nova::InputKind::Press, 7}, pending) == Status::Ok);
+    f.Send(owner, 3, "inject 1 press 7");
+    CHECK(nova::QueueInput(runtime, {1, nova::InputKind::Press, 2, true}, hostInjected) == Status::Ok);
+    f.Send(owner, 4, "inject 1 press 6");
+    if (eof) {
+        CHECK(t::Shutdown(f.channel) == Status::Ok && !f.channel);
+    } else {
+        f.Send(owner, 5, "detach");
+        Field("result", "game");
+        Field("result", "cancelled");
+    }
+    nova::InputState state{};
+    CHECK(nova::QueryInput(runtime, state) == Status::Ok);
+    CHECK(state.focused && !state.suspended && state.generation == 1 && state.captured == 8);
+    CHECK(state.pressed == ((1u << 4) | (1u << 7) | (1u << 2)));
+    CHECK(nova::RunHeadlessFrame(runtime, {2}, {&mixed, Mixed::Game}, report) == Status::Ok);
+    CHECK(mixed.calls == 5);
+    nova::InputReceipt receipt{};
+    const uint64_t ids[] = {key, capture, pending, hostInjected};
+    for (uint64_t id : ids) {
+        CHECK(nova::TakeInputReceipt(runtime, receipt) == Status::Ok);
+        CHECK(receipt.result == nova::InputResult::Game && receipt.serial == id);
+        CHECK(receipt.frame.runtime == runtime && receipt.frame.frameId == (id <= capture ? 1u : 2u));
+    }
+    CHECK(nova::TakeInputReceipt(runtime, receipt) == Status::Pending);
 }
 
 void Identities() {
@@ -443,6 +570,10 @@ void Stop() {
 
 int main() {
     Roles();
+    Channels();
+    StaleShutdown();
+    DisconnectInput(false);
+    DisconnectInput(true);
     Identities();
     Framing();
     Steps();

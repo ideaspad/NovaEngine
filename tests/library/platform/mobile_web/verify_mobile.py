@@ -21,6 +21,7 @@ import zipfile
 from typing import Any
 
 REQUIRED_TARGETS = ("android-chrome", "ios-safari")
+ANDROID_DEVICE_ABI = "arm64-v8a"
 # Receipt profile -> bootstrap.js startup label and SDK ABI.
 _HOST_PROFILES = {"development": ("dev", 1), "shipping": ("ship", 3)}
 # host.cpp prints %.6f milliseconds; JS emits the unrounded performance.now().
@@ -178,7 +179,10 @@ def _load_pinned_json(path: Path, pin: str) -> dict:
     raw = path.read_bytes()
     actual = _sha256_bytes(raw)
     _require(actual == pin, f"digest mismatch for {path}: expected {pin}, got {actual}")
+    return _parse_json_object(raw, path)
 
+
+def _parse_json_object(raw: bytes, path: Path) -> dict:
     def unique_pairs(pairs):
         obj = {}
         for k, v in pairs:
@@ -287,6 +291,15 @@ def validate_ios_browser_version(browser_version: object) -> str:
     return cleaned
 
 
+# Keep discovery, collection and offline replay aligned with the USB UDID
+# contract used by platform/ios/run_device.py, including older 40-hex devices.
+_UDID_RE = re.compile(r"(?:[0-9A-Fa-f]{40}|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{16})", re.ASCII)
+
+
+def is_ios_udid(value: object) -> bool:
+    return _is_str(value) and _UDID_RE.fullmatch(value) is not None and bool(value.strip("0-"))
+
+
 def validate_ios_device_info(device: object) -> dict[str, Any]:
     """Validate physical iPhone/iPad hardware metadata and reject Simulator/non-iOS devices."""
     _require(isinstance(device, dict), "device info must be an object")
@@ -302,12 +315,7 @@ def validate_ios_device_info(device: object) -> dict[str, Any]:
                  f"non-physical device rejected (reality={reality!r})")
 
     device_id = device.get("deviceId")
-    _require(_is_str(device_id) and device_id.strip(), "missing physical iOS deviceId/UDID")
-    device_id = device_id.strip()
-    id_low = device_id.casefold()
-    _require(not any(tok in id_low for tok in ("simulator", "emulator", "virtual"))
-             and not id_low.startswith(("sim-", "emulator-")),
-             f"simulator or emulator deviceId rejected: {device_id!r}")
+    _require(is_ios_udid(device_id), "invalid physical iOS deviceId/UDID")
 
     model = device.get("deviceModel")
     _require(_is_str(model) and model.strip(), "missing physical iOS deviceModel")
@@ -338,7 +346,7 @@ def validate_ios_device_info(device: object) -> dict[str, Any]:
         _require(_is_str(abi) and abi.strip(), "invalid abi")
         abi = abi.strip()
         abi_low = abi.casefold()
-        _require(abi_low.startswith("arm64") and "sim" not in abi_low,
+        _require(abi_low in ("arm64", "arm64e"),
                  f"physical iOS device requires arm64 ABI, got: {abi!r}")
         result["abi"] = abi
 
@@ -364,6 +372,47 @@ def validate_ios_device_info(device: object) -> dict[str, Any]:
         result["browserVersion"] = validate_ios_browser_version(device["browserVersion"])
 
     return result
+
+
+def android_emulator_reason(serial: str, model: str = "", *, hardware: str = "",
+                            kernel_qemu: str = "", boot_qemu: str = "") -> str:
+    """Share the Android exclusions across discovery, both transports and replay."""
+    if not serial or any(c.isspace() for c in serial):
+        return "invalid Android serial"
+    if serial.casefold().startswith("emulator-"):
+        return "emulator serial rejected"
+    if any(token in model.casefold() for token in
+           ("sdk_gphone", "android sdk built for", "simulator", "emulator", "virtual", "cuttlefish")):
+        return "emulator model rejected"
+    if hardware.casefold() in ("ranchu", "goldfish", "cutf_cvm", "qemu"):
+        return "emulator hardware rejected"
+    # Match device_http.deploy. An unset property prints the empty string.
+    for key, value in (("ro.kernel.qemu", kernel_qemu), ("ro.boot.qemu", boot_qemu)):
+        if value not in ("", "0"):
+            return f"{key}={value!r} rejected"
+    return ""
+
+
+def validate_android_device_abi(device: dict) -> None:
+    # Historical HTTP controls and assembled sessions can omit this field.
+    # The application's numeric event ABI is unrelated to this ADB property.
+    if "abi" in device:
+        _require(device["abi"] == ANDROID_DEVICE_ABI, "physical Android ARM64 device ABI required")
+
+
+def android_chrome_major(ua: str) -> str:
+    """Accept reduced Android UA strings, while rejecting conflicting identities."""
+    _require(_is_str(ua) and re.search(r"\bAndroid\b", ua, re.I), "missing Android userAgent")
+    versions = re.findall(r"\bChrome/([0-9]+)(?:\.[0-9]+)*(?=\s|$)", ua)
+    _require(len(versions) == 1 and ua.casefold().count("chrome/") == 1,
+             "expected one Android Chrome userAgent version")
+    forbidden = _DESKTOP_UA_TOKENS + (
+        "headless", "webdriver", "playwright", "iphone", "ipad", "ipod",
+        "firefox/", "edga/", "edg/", "opr/", "samsungbrowser/", "; wv)", "crios/",
+    )
+    _require(not any(token in ua.casefold() for token in forbidden),
+             "desktop, headless or non-Chrome Android browser rejected")
+    return versions[0]
 
 
 def _verify_device_environment(target: str, env: dict) -> dict:
@@ -400,13 +449,17 @@ def _verify_device_environment(target: str, env: dict) -> dict:
         _require(bad not in ren_low, f"software WebGL renderer rejected: {renderer}")
 
     if target == "android-chrome":
-        _require("android" in ua_low and "chrome/" in ua_low,
-                 f"android-chrome requires Android Chrome userAgent, got: {ua}")
-        _require("edga/" not in ua_low and "firefox" not in ua_low,
-                 f"non-Chrome Android browser rejected: {ua}")
+        major = android_chrome_major(ua)
+        version = re.fullmatch(r"(?:Chrome[ /])?([0-9]+)(?:\.[0-9]+)*", browser_ver)
+        _require(version and version[1] == major, "Chrome version disagrees with Android userAgent")
+        _require(re.fullmatch(r"Android \S.*", os_ver) and plat_low not in ("iphone", "ipad", "ipod"),
+                 "Android OS or platform mismatch")
         serial = env.get("deviceId")
-        _require(_is_str(serial) and serial.strip() and not serial.startswith("emulator-"),
+        _require(_is_str(serial) and serial.strip(),
                  f"android-chrome requires physical deviceId, got: {serial!r}")
+        reason = android_emulator_reason(serial, model)
+        _require(not reason, reason)
+        validate_android_device_abi(env)
     else:
         # The same checks apply to the Safari collector, standalone session and matrix.
         validate_ios_safari_user_agent(ua)
@@ -453,9 +506,11 @@ def _verify_http_responses(
             _require(size > 0 or digest == _sha256_bytes(b""), f"empty HTTP body for {rel}")
             _require(served.setdefault(rel, size) == size, f"inconsistent HTTP body sizes for {rel}")
             total_bytes += size
+    # Both color changes require their startup groups. The complete deployment
+    # is pinned separately. Match optional transfers to host events in verify_session.
     for req in ("index.html", "main.js", "bootstrap.js",
-                "p/delivery.json", "p/catalog.json", "p/startup.pack", "p/onDemand.pack",
-                "q/delivery.json", "q/catalog.json", "q/startup.pack", "q/onDemand.pack"):
+                "p/delivery.json", "p/catalog.json", "p/startup.pack",
+                "q/delivery.json", "q/catalog.json", "q/startup.pack"):
         _require(req in served, f"frozen package file was never served: {req}")
     # The b3 site loads raw JS/WASM, never the compressed transport siblings.
     # A cache validation without an observed response body cannot attest to these bytes.
@@ -635,6 +690,34 @@ def verify_launch_identity(
     _require(label == wire or (not require_wire_profile and label == profile), "startup profile mismatch")
 
 
+def _verify_recovered_input(events: list[dict], restored: int, edges: list[dict]) -> None:
+    # Older compact traces contain DOM events alone. When the host wire
+    # records are available, changed pixels cannot substitute for delivery.
+    if not any(row["event"] in ("input", "receipt") or
+               (row["event"] == "release" and "gameFrames" in row) for row in events):
+        return
+    after = events[restored + 1:]
+    serials = set()
+    for kind, source in enumerate(edges[:2], start=2):
+        index = after.index(source) + 1
+        _require(index < len(after), "missing host input after recovery")
+        event = after[index]
+        serial = event.get("serial")
+        _require(event["event"] == "input" and _is_int(serial) and serial > 0 and serial not in serials
+                 and _is_int(event.get("kind")) and event["kind"] == kind
+                 and _is_int(event.get("code")) and event["code"] == 1
+                 and all(_is_int(event.get(k)) and event[k] == source.get(k) for k in ("frame", "x", "y")),
+                 "recovered host input disagrees with the touch")
+        serials.add(serial)
+        acknowledgements = [row for row in after[index + 1:]
+                            if row["event"] == "receipt" and row.get("serial") == serial]
+        _require(len(acknowledgements) == 1, "missing or duplicate recovered touch receipt")
+        ack = acknowledgements[0]
+        _require(all(_is_int(ack.get(k)) for k in ("serial", "result", "deliveredFrame"))
+                 and ack["result"] == 2 and ack["deliveredFrame"] == ack["frame"] == event["frame"] + 1,
+                 "recovered touch was not delivered to the game")
+
+
 def verify_context_recovery(events: list[dict]) -> str:
     """Check the controlled WebGL loss exercise in a measured mobile session."""
     # An animation frame can see gl.isContextLost() before the DOM callback.
@@ -704,7 +787,27 @@ def verify_context_recovery(events: list[dict]) -> str:
              and _is_int(inputs[0].get("pointerId")) and _is_int(inputs[1].get("pointerId"))
              and inputs[0]["pointerId"] == inputs[1]["pointerId"], "missing fresh post-recovery touch pair")
     _require(changed, "missing content change on the rebuilt device")
+    _verify_recovered_input(events, resume, inputs)
     return "state-first" if start == suspended[0] else "dom-first"
+
+
+def verify_teardown(events: list[dict]) -> None:
+    """The host releases one runtime and synchronously reports stopped on that frame."""
+    _require(len(events) >= 3, "missing shutdown events")
+    quit_event, release, stopped = events[-3:]
+    _require(quit_event["event"] == "quit" and quit_event.get("reason") == "button"
+             and sum(row["event"] == "quit" for row in events) == 1
+             and release["event"] == "release" and stopped["event"] == "stopped"
+             and quit_event["frame"] == release["frame"] == stopped["frame"],
+             "button quit, release and stopped must terminate the event stream on the same frame")
+    counters = ("gameFrames", "callbacks", "settled", "cancelled")
+    if any(k in release for k in counters):
+        _require(all(_is_int(release.get(k)) and release[k] >= 0 for k in counters)
+                 and release["frame"] == release["gameFrames"] == release["settled"]
+                 and release["cancelled"] == 1 and release["callbacks"] + 1 == release["settled"],
+                 "inconsistent game frame and callback counters at release")
+        samples = sum(row["event"] == "sample" for row in events)
+        _require(not samples or samples == release["gameFrames"], "sample count disagrees with release")
 
 
 def _verify_events(events: object, build: dict, observation: object, *, require_rotation: bool = False) -> dict:
@@ -900,6 +1003,7 @@ def _verify_events(events: object, build: dict, observation: object, *, require_
     _require(post_recovery_touch_idx >= 0 and post_recovery_verified,
              "missing post-recovery valid touch input and color change")
     _require(release_evt is not None and stopped_evt is not None, "missing clean release/stopped events")
+    verify_teardown(events)
     loss_order = verify_context_recovery(events) if measured else None
 
     _require(isinstance(observation, dict), "missing observation block")
@@ -956,6 +1060,28 @@ def verify_session(
         session.get("events"), build, session.get("observation"),
         require_rotation=require_android_rotation and target == "android-chrome",
     )
+    optional = ["p/onDemand.pack", "q/onDemand.pack"]
+    served = {row["path"] for row in session["httpResponses"]}
+    startup = next(row for row in session["events"] if row["event"] == "startup")
+    # Earlier hosts always fetched both packs. Only an explicit new-mode
+    # receipt can justify a subset, and it must match every observed transfer.
+    requested = (session["events"][-1].get("requestedPacks")
+                 if startup.get("content") == "on-request" else optional)
+    _require(isinstance(requested, list) and all(_is_str(name) for name in requested)
+             and sorted(requested) == [name for name in optional if name in served],
+             "optional pack traffic mismatch")
+    if event_summary["rotationSource"] == "viewport":
+        # A separately pinned session must prove the same lifecycle as its raw replay.
+        # Older summaries may omit coordinates. Never ignore partial measurements.
+        from check_touch_rotation_lifecycle import TouchRotationLifecycleError, verify_touch_rotation_events
+        events = session["events"]
+        measured = any(e["event"] in ("pointerdown", "pointerup") and
+                       any(field in e for field in ("x", "y", "clientX", "clientY")) for e in events)
+        try:
+            verify_touch_rotation_events(events, target=target, observation=session["observation"],
+                                         require_touch_coords=measured)
+        except TouchRotationLifecycleError as exc:
+            raise MobileWebError(str(exc)) from exc
 
     return {
         "schema": "nova.platform.mobile_web.session_verdict.v1",

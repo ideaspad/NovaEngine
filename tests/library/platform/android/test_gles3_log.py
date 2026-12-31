@@ -278,6 +278,14 @@ def _build_valid_gles3_lines(
     return lines
 
 
+def _context(generation=1, width=1080, height=2400, **changes):
+    return dict({
+        "backend": "gles3", "targetGeneration": generation, "width": width, "height": height,
+        "realEgl": True, "pbuffer": False, "vendorHex": b"Test Vendor".hex(),
+        "rendererHex": b'Test "GPU"'.hex(), "versionHex": b"OpenGL ES 3.2 Test".hex(),
+    }, **changes)
+
+
 class Gles3LogVerifierTests(unittest.TestCase):
     # --- Positive tests ---
 
@@ -320,6 +328,39 @@ class Gles3LogVerifierTests(unittest.TestCase):
         self.assertEqual(res["status"], "PASSED")
         self.assertEqual(res["gles3"]["vendor"], "0x5143")
         self.assertEqual(res["gles3"]["adapter"], "0x6050001")
+
+    def test_context_binds_initial_and_recovered_surface_without_inventing_ids(self):
+        legacy = _build_valid_gles3_lines(vendor="0x5143", adapter="0x6050001")
+        self.assertNotIn("context", vgl.verify_gles3_log("\n".join(legacy))["gles3"])
+        with self.assertRaisesRegex(vgl.Gles3LogVerifyError, "missing NOVA_GLES3"):
+            vgl.verify_gles3_log("\n".join(legacy), require_context=True)
+        prefix = "12-27 22:25:01.100  5100  5120 I NovaGraphics: NOVA_GLES3 "
+
+        def log(start=True, recover=True, duplicate=False, wrong_thread=False, **changes):
+            lines = legacy.copy()
+            state = next(i for i, line in enumerate(lines) if '"event":"state"' in line and '"device":2' in line)
+            if recover:
+                header = prefix.replace("5120", "5121") if wrong_thread else prefix
+                lines.insert(state, header + json.dumps(_context(3, 2400, 1080, **changes)))
+            if start:
+                lines.insert(1, prefix + json.dumps(_context()))
+            if duplicate:
+                lines.insert(1, lines[1])
+            return "\n".join(lines)
+
+        for change in (
+            {"start": False}, {"recover": False}, {"wrong_thread": True}, {"duplicate": True},
+            {"realEgl": 1}, {"pbuffer": True}, {"targetGeneration": 2}, {"targetGeneration": True},
+            {"vendorHex": "00"}, {"vendorHex": "ff"}, {"rendererHex": "abc"},
+            {"rendererHex": b"SwiftShader".hex()}, {"rendererHex": b"llvmpipe".hex()},
+            {"versionHex": b"OpenGL ES 2.0".hex()}, {"vendorHex": b"other".hex()}, {"extra": 1},
+        ):
+            with self.subTest(change=change), self.assertRaises(vgl.Gles3LogVerifyError):
+                vgl.verify_gles3_log(log(**change))
+        result = vgl.verify_gles3_log(log(), require_context=True)["gles3"]
+        self.assertEqual((result["vendor"], result["adapter"]), ("0x5143", "0x6050001"))
+        self.assertEqual(result["context"], {"vendor": "Test Vendor", "renderer": 'Test "GPU"',
+                                             "version": "OpenGL ES 3.2 Test"})
 
     def test_04_valid_gles3_explicit_startup_rejection(self):
         log = "\n".join([

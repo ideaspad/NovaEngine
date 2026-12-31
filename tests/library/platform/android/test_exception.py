@@ -14,12 +14,14 @@ import zipfile
 _HERE = Path(__file__).resolve().parent
 _ROOT = _HERE.parents[3]
 _REAL_PROJECT = _ROOT / "tests/library/platform/project"
-_REAL_ANDROID_PKG = Path("F:/NovaRuns/LBSHIP04-android/apk4-gles3-dm")
-
-if str(_HERE) not in sys.path:
-    sys.path.insert(0, str(_HERE))
+for _path in (_HERE, _HERE.parents[1] / "audit"):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
 
 import check_exception as ce
+from historical_inputs import android_inputs
+
+_REAL_ANDROID_PKG = android_inputs()[0] / "apk4-gles3-dm"
 
 
 def _sha(data: bytes) -> str:

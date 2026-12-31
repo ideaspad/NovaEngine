@@ -4,9 +4,9 @@
 // Verifies against engine/scene/library/ (NovaWorld) and engine/library/ (NovaRuntime):
 //   1. Cross-world & cross-runtime handle isolation (Read/Stage/Commit/Close)
 //   2. Stale component, entity, collection, edit & snapshot rejection across slot reuse
-//   3. Hierarchy cycle rejection (self, 2-hop, 16-hop, mixed draft+live) & singular KeepWorld
+//   3. Hierarchy cycle rejection, singular KeepWorld, local transform propagation and rollback
 //   4. Partial Prefab rollback with zero active-set pollution & zero object/lease leaks
-//   5. Multi-viewport isolation in SubmitDraws (partition separation, Painter vs TransparentDepth,
+//   5. Moving one sprite across frames and viewports (partition separation, Painter vs TransparentDepth,
 //      duplicate partition rejection, stale snapshot/frame rejection, failed DrawSink rollback)
 //   6. High-churn stress loop + triple-layer zero-leak accounting (provider objects,
 //      texture leases, global operator new/delete, and MSVC Debug CRT heap diff when enabled)
@@ -19,6 +19,7 @@
 #include <nova/world_resources.hpp>
 
 #include <atomic>
+#include <float.h>
 #include <math.h>
 #include <new>
 #include <stddef.h>
@@ -737,6 +738,15 @@ bool TestCrossWorldAndCrossRuntimeIsolation() noexcept {
     OK_OUT(QueryWorld(host1.GetStore(), wA, beforeA));
     OK_OUT(QueryWorld(host1.GetStore(), wB, beforeB));
 
+    {
+        Edit edit{};
+        OK_OUT(Begin(host1.GetStore(), wA, edit));
+        OK_OUT(StageTransform(host1.GetStore(), edit, {entB}, {}));
+        uint32_t req = 0;
+        EXPECT_OUT(Commit(host1.GetStore(), edit, nullptr, 0, req), Status::Invalid, Reason::WrongWorld);
+        OK_OUT(Discard(host1.GetStore(), edit));
+    }
+
     // (a) StageParent with foreign child (wB) or foreign parent (wB / wC)
     {
         Edit edit{};
@@ -993,6 +1003,15 @@ bool TestStaleHandlesAndSlotReuse() noexcept {
     {
         Edit edit{};
         OK_OUT(Begin(store, w, edit));
+        OK_OUT(StageTransform(store, edit, {ent}, {}));
+        uint32_t req = 0;
+        EXPECT_OUT(Commit(store, edit, nullptr, 0, req), Status::Stale, Reason::StaleEntity);
+        OK_OUT(Discard(store, edit));
+        EXPECT_OUT(StageTransform(store, edit, {ent}, {}), Status::Stale, Reason::StaleEdit);
+    }
+    {
+        Edit edit{};
+        OK_OUT(Begin(store, w, edit));
         OK_OUT(StageUnload(store, edit, col));
         uint32_t req = 0;
         EXPECT_OUT(Commit(store, edit, nullptr, 0, req), Status::Stale, Reason::StaleCollection);
@@ -1157,6 +1176,92 @@ bool TestHierarchyCyclesAndSingularTransforms() noexcept {
     WorldInfo afterInfo{};
     OK_OUT(QueryWorld(store, w, afterInfo));
     CHECK(afterInfo.entities == snapInfo.entities + 1); // only singularParent was committed
+
+    // Reject each invalid update even if a later command would overwrite it.
+    const Matrix invalid[]{{1, NAN, 0, 0, 1, 0}, {1, 0, 0, 0, 1, INFINITY}};
+    Edit move{};
+    uint32_t required = 0;
+    for (const Matrix& bad : invalid) {
+        OK_OUT(Begin(store, w, move));
+        OK_OUT(StageTransform(store, move, {chain[0]}, {}));
+        OK_OUT(StageTransform(store, move, {chain[1]}, bad));
+        OK_OUT(StageTransform(store, move, {chain[1]}, {}));
+        const Outcome failure = Commit(store, move, nullptr, 0, required);
+        EXPECT_OUT(failure, Status::Invalid, Reason::Field);
+        CHECK(failure.index == 1 && failure.origin.entity == chain[1]);
+        OK_OUT(Discard(store, move));
+    }
+
+    // All locals are finite, but the first child's translation would overflow.
+    OK_OUT(Begin(store, w, move));
+    OK_OUT(StageTransform(store, move, {chain[0]}, {FLT_MAX, 0, 0, 0, 1, 0}));
+    OK_OUT(StageTransform(store, move, {singularParent}, {}));
+    const Outcome overflow = Commit(store, move, nullptr, 0, required);
+    EXPECT_OUT(overflow, Status::Invalid, Reason::Field);
+    CHECK(overflow.index == 0 && overflow.origin.entity == chain[1]);
+    OK_OUT(Discard(store, move));
+    WorldInfo rolledBack{};
+    OK_OUT(QueryWorld(store, w, rolledBack));
+    CHECK(rolledBack.revision == afterInfo.revision);
+    OK_OUT(ReadEntity(store, chain[kChainLen - 1], leafAfter));
+    CHECK(leafAfter.world.m02 == 32 && leafAfter.world.m12 == 48);
+
+    // Rotate the root, then detach the leaf with KeepWorld in the same edit.
+    // Its new world position is (100, 20) + rotate90(15 * (2, 3)).
+    OK_OUT(Begin(store, w, move));
+    OK_OUT(StageTransform(store, move, {chain[0]}, {0, -1, 100, 1, 0, 20}));
+    OK_OUT(StageParent(store, move, {chain[kChainLen - 1]}, {}, ParentMode::KeepWorld));
+    Draft child{};
+    OK_OUT(StageEntity(store, move, {{}, {chain[0]}}, child));
+    OK_OUT(StageTransform(store, move, {{}, child}, {1, 0, 7, 0, 1, 9}));
+    Published created{};
+    EXPECT_OUT(Commit(store, move, nullptr, 0, required), Status::Capacity, Reason::Capacity);
+    CHECK(required == 1);
+    OK_OUT(ReadEntity(store, chain[kChainLen - 1], leafAfter));
+    CHECK(leafAfter.world.m02 == 32 && leafAfter.parent == chain[kChainLen - 2]);
+    OK_OUT(Commit(store, move, &created, 1, required));
+    CHECK(created.draft == child && required == 1);
+    OK_OUT(ReadEntity(store, chain[kChainLen - 1], leafAfter));
+    CHECK(leafAfter.parent == EntityRef{} && leafAfter.local.m02 == 55 && leafAfter.local.m12 == 50);
+    CHECK(leafAfter.world.m01 == -1 && leafAfter.world.m10 == 1);
+    EntityView added{};
+    OK_OUT(ReadEntity(store, created.entity, added));
+    CHECK(added.parent == chain[0] && added.local.m02 == 7 && added.local.m12 == 9);
+    CHECK(added.world.m02 == 91 && added.world.m12 == 27);
+
+    // Translate first, then invert the linear part. Subtracting two rounded
+    // inverse translations here changes the world position by eight pixels.
+    const EntityRef parent = chain[0], leaf = chain[kChainLen - 1];
+    OK_OUT(Begin(store, w, move));
+    OK_OUT(StageTransform(store, move, {parent}, {5, 0, 100000000, 0, 1, 0}));
+    OK_OUT(StageTransform(store, move, {leaf}, {1, 0, 100000024, 0, 1, 0}));
+    OK_OUT(StageParent(store, move, {leaf}, {parent}, ParentMode::KeepWorld));
+    OK_OUT(Commit(store, move, nullptr, 0, required));
+    OK_OUT(ReadEntity(store, leaf, leafAfter));
+    CHECK(leafAfter.parent == parent && leafAfter.world.m02 == 100000024);
+
+    // Reasserting the same parent must preserve the precise local translation,
+    // even if a large world origin had hidden a fraction in the displayed pose.
+    OK_OUT(Begin(store, w, move));
+    OK_OUT(StageTransform(store, move, {leaf}, {1, 0, 5, 0, 1, 0}));
+    OK_OUT(StageParent(store, move, {leaf}, {parent}, ParentMode::KeepWorld));
+    OK_OUT(StageTransform(store, move, {parent}, {5, 0, 0, 0, 1, 0}));
+    OK_OUT(Commit(store, move, nullptr, 0, required));
+    OK_OUT(ReadEntity(store, leaf, leafAfter));
+    CHECK(leafAfter.local.m02 == 5 && leafAfter.world.m02 == 25);
+
+    // A later local write must not hide overflow during reparenting.
+    OK_OUT(Begin(store, w, move));
+    OK_OUT(StageTransform(store, move, {singularParent}, {0.5f, 0, 0, 0, 1, 0}));
+    OK_OUT(StageTransform(store, move, {leaf}, {1, 0, FLT_MAX / 8, 0, 1, 0}));
+    OK_OUT(StageParent(store, move, {leaf}, {singularParent}, ParentMode::KeepWorld));
+    OK_OUT(StageTransform(store, move, {leaf}, {}));
+    const Outcome localOverflow = Commit(store, move, nullptr, 0, required);
+    EXPECT_OUT(localOverflow, Status::Invalid, Reason::Field);
+    CHECK(localOverflow.index == 2 && localOverflow.origin.entity == leaf);
+    OK_OUT(Discard(store, move));
+    OK_OUT(ReadEntity(store, leaf, leafAfter));
+    CHECK(leafAfter.parent == parent && leafAfter.local.m02 == 5 && leafAfter.world.m02 == 25);
 
     OK_OUT(CloseWorld(store, w));
     CHECK(host.provider.liveObjects == 0 && host.resources.liveLeases == 0);
@@ -1520,6 +1625,7 @@ bool TestMultiViewportDrawIsolation() noexcept {
         Binding directLease{};
         uint32_t leasesBeforeSubmit = 0;
         bool passed = false;
+        float expectedX = 11.0f;
     } sctx{&store, &host.resources, snapA, snapB, staleSnap, cA, cB, directLease, leasesBeforeSubmit, false};
 
     auto submitCb = [](void* raw, FrameToken token) noexcept -> Status {
@@ -1579,8 +1685,8 @@ bool TestMultiViewportDrawIsolation() noexcept {
             audit.views[2].viewport != 1 || audit.views[2].pass != 1 || audit.views[2].first != 5 || audit.views[2].count != 1) {
             return Status::Failed;
         }
-        // VP1 Painter preserves order: 1001(x=11), 1002(x=33) with stableOrder 1, 2
-        if (audit.recordTags[0] != 1001 || audit.recordWorldX[0] != 11.0f || audit.recordStableOrders[0] != 1 ||
+        // VP1 Painter preserves order even as the sprite moves past the direct draw.
+        if (audit.recordTags[0] != 1001 || audit.recordWorldX[0] != ctx.expectedX || audit.recordStableOrders[0] != 1 ||
             audit.recordTags[1] != 1002 || audit.recordWorldX[1] != 33.0f || audit.recordStableOrders[1] != 2) {
             return Status::Failed;
         }
@@ -1591,7 +1697,7 @@ bool TestMultiViewportDrawIsolation() noexcept {
             return Status::Failed;
         }
         // VP1 pass 1 restarts stableOrder at 1
-        if (audit.recordTags[5] != 3001 || audit.recordStableOrders[5] != 1) {
+        if (audit.recordTags[5] != 3001 || audit.recordStableOrders[5] != 1 || audit.recordWorldX[5] != ctx.expectedX) {
             return Status::Failed;
         }
         if (ctx.resources->liveLeases != ctx.leasesBeforeSubmit) {
@@ -1680,6 +1786,27 @@ bool TestMultiViewportDrawIsolation() noexcept {
             return Status::Failed;
         }
 
+        // Both arguments come from the caller. Even matching tokens must
+        // designate the actual active frame before the receiver is invoked.
+        DrawRequest misplaced = req;
+        misplaced.frame = token.frameId > 1 ? FrameToken{token.runtime, token.frameId - 1} : wrongToken;
+        misplaced.submission = 7;
+        const DrawResult mismatch =
+            SubmitDraws(*ctx.store, misplaced.frame, misplaced, &wrongAudit, &DrawAudit::Sink);
+        if (mismatch.outcome.status != Status::Stale || mismatch.outcome.reason != Reason::StaleRuntime ||
+            wrongAudit.calls ||
+            ctx.resources->liveLeases != ctx.leasesBeforeSubmit) {
+            fprintf(stderr, "matching wrong tokens status=%u calls=%u\n", unsigned(mismatch.outcome.status),
+                    unsigned(wrongAudit.calls));
+            return Status::Failed;
+        }
+        misplaced.frame = token;
+        const DrawResult retried = SubmitDraws(*ctx.store, token, misplaced, &wrongAudit, &DrawAudit::Sink);
+        if (retried.outcome.status != Status::Ok || wrongAudit.calls != 1 ||
+            ctx.resources->liveLeases != ctx.leasesBeforeSubmit) {
+            return Status::Failed;
+        }
+
         ctx.passed = true;
         return Status::Ok;
     };
@@ -1695,6 +1822,50 @@ bool TestMultiViewportDrawIsolation() noexcept {
     FrameReport report{};
     CHECK(nova::EndFrame(host.runtime, frame, report) == Status::Ok);
     CHECK(report.entered && report.closed && report.submitted && sctx.passed);
+
+    // Keep the original snapshot and both sprite identities. The game moves A
+    // by two pixels per step. B stays frozen while both passes consume A.
+    work.game = [](void* raw, const FrameView& view) noexcept {
+        SubmitCtx& ctx = *static_cast<SubmitCtx*>(raw);
+        Store& scene = *ctx.store;
+        const EntityRef actor = ctx.cA.entity;
+        EntityView current{};
+        Edit motion{};
+        if (ReadEntity(scene, actor, current).status != Status::Ok ||
+            Begin(scene, actor.world, motion).status != Status::Ok) {
+            return Status::Failed;
+        }
+        current.local.m02 += 2;
+        uint32_t count = 0;
+        if (StageTransform(scene, motion, {actor}, current.local).status != Status::Ok ||
+            Commit(scene, motion, nullptr, 0, count).status != Status::Ok || count != 0 ||
+            Advance(scene, actor.world, view.elapsedNs).status != Status::Ok ||
+            Capture(scene, actor.world, ctx.snapA).status != Status::Ok) {
+            return Status::Failed;
+        }
+        ctx.leasesBeforeSubmit = ctx.resources->liveLeases;
+        return Status::Ok;
+    };
+    constexpr uint32_t kFrames = 32;
+    for (uint32_t step = 1; step <= kFrames; ++step) {
+        sctx.passed = false;
+        sctx.expectedX = 11 + 2 * static_cast<float>(step);
+        CHECK(nova::BeginFrame(host.runtime, {1000000 + step * 16666667ULL, true}, frame) == Status::Ok);
+        const Status dispatched = nova::DispatchFrame(host.runtime, frame, work);
+        CHECK(nova::EndFrame(host.runtime, frame, report) == Status::Ok);
+        CHECK(dispatched == Status::Ok && report.entered && report.closed && report.submitted && sctx.passed);
+        OK_OUT(ReleaseSnapshot(store, sctx.snapA));
+        CHECK(host.resources.liveLeases == leasesBeforeSubmit);
+    }
+    SnapshotView original{};
+    OK_OUT(ReadSnapshot(store, snapA, original));
+    CHECK(original.info.entities == 1 && original.entities[0].ref == eA && original.entities[0].world.m02 == 11);
+    WorldInfo moving{};
+    WorldInfo frozen{};
+    OK_OUT(QueryWorld(store, wA, moving));
+    OK_OUT(QueryWorld(store, wB, frozen));
+    CHECK(moving.advances == kFrames && moving.revision == original.info.revision + kFrames);
+    CHECK(frozen.advances == 0 && host.provider.totalPrepared == 2);
 
     // Calling SubmitDraws outside InFrame must fail with Conflict/Busy
     DrawRequest outReq{};
@@ -1718,7 +1889,10 @@ bool TestMultiViewportDrawIsolation() noexcept {
 // ---------------------------------------------------------------------------
 // Suite 6: High-Churn Stress Loop (200 iterations + zero leaks)
 // ---------------------------------------------------------------------------
+#include "world_commit_tests.hpp"
+
 bool TestHighChurnStressLoop() noexcept {
+    CHECK(TestCommitEdits());
     WorldHost host{};
     CHECK(host.StartHost(0x77));
     Store& store = host.GetStore();

@@ -828,6 +828,108 @@ uint64_t TestRound6RawEventsValidationAndOverflow(HeapAllocator& heap) {
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((noinline))
 #endif
+class ProfileAllocator final : public IAllocator {
+public:
+    explicit ProfileAllocator(HeapAllocator& heap) noexcept : m_heap(heap) {}
+    void* Allocate(size_t bytes, size_t alignment) noexcept override {
+        return failAfter > 0u && --failAfter == 0u ? nullptr : m_heap.Allocate(bytes, alignment);
+    }
+    bool Deallocate(void* ptr, size_t bytes, size_t alignment) noexcept override {
+        return m_heap.Deallocate(ptr, bytes, alignment);
+    }
+    uint64_t InstanceId() const noexcept override { return m_heap.InstanceId(); }
+    uint32_t failAfter = 0u;
+
+private:
+    HeapAllocator& m_heap;
+};
+
+void TestProfileCalibrationAndReplacement(HeapAllocator& heap) {
+    ProfileAllocator allocator(heap);
+    InputSystemConfig cfg{};
+    cfg.allocator = MakeAllocatorContext(allocator);
+    cfg.scope = {1u, 10u, 0u};
+    const ActionDef move{kActionMove, ActionValueType::Axis2D, AggregateMode::SumClamp};
+    const InputBinding plain{101u, kActionMove, DeviceKind::Gamepad, 201u};
+    InputBinding a = plain;
+    a.calibration.inner = 0.12f;
+    InputBinding b = plain;
+    b.calibration.inner = 0.32f;
+    cfg.customActions = {&move, 1u};
+    cfg.customBindings = {&a, 1u};
+    InputSystem2D sys;
+    R2D_IN_CHECK(sys.Initialize(cfg));
+    R2D_IN_CHECK(sys.RegisterProfile("A", {&a, 1u}) && sys.SwitchProfile("A"));
+    R2D_IN_CHECK(sys.RegisterProfile("B", {&b, 1u}));
+    auto pad = sys.ConnectGamepad(100u);
+    R2D_IN_CHECK(pad && sys.FeedGamepadAxis(pad.Value(), 201u, 0.2f, 0.0f, 200u));
+    auto frame = sys.PumpAndStep(1u);
+    R2D_IN_CHECK(frame && frame.Value()->Find(kActionMove) && frame.Value()->Find(kActionMove)->Value().x > 0.0f);
+    R2D_IN_CHECK(sys.SwitchProfile("B"));
+    R2D_IN_CHECK(sys.FeedGamepadStick(pad.Value(), 201u, 0.2f, 0.0f, 300u));
+    frame = sys.PumpAndStep(2u);
+    R2D_IN_CHECK(frame && frame.Value()->Find(kActionMove) && frame.Value()->Find(kActionMove)->Value().x == 0.0f);
+    R2D_IN_CHECK(sys.RegisterProfile("plain", {&plain, 1u}) && sys.SwitchProfile("plain"));
+    R2D_IN_CHECK(sys.EffectiveAnalogStickConfigForAction(kActionMove).innerDeadzone ==
+                 cfg.analogStickConfig.innerDeadzone);
+    R2D_IN_CHECK(sys.UnregisterProfile(sys.ActiveProfile()) && sys.SwitchProfile("A"));
+    R2D_IN_CHECK(sys.SwitchProfile("missing").Code() == ErrorCode::NotFound);
+    R2D_IN_CHECK(sys.EffectiveAnalogStickConfigForAction(kActionMove).innerDeadzone == 0.12f);
+
+    const RuntimeInputProfileDef replacements[] = {{"C", {&b, 1u}}, {"D", {&a, 1u}}};
+    AnalogStickConfig global{};
+    global.innerDeadzone = 0.4f;
+    // Capture-based rebinding is separate from an ActionMap edit transaction. The
+    // adapter may pass its initial checks but the router must still reject a switch.
+    const ComboPattern original{42u, ComboKind::Sequence, 2u, {kActionMove, kActionMove}};
+    const ComboPattern changed{43u, ComboKind::Sequence, 2u, {kActionMove, kActionMove}};
+    R2D_IN_CHECK(sys.RegisterComboPattern(original) && sys.Router().BeginRebind(101u));
+    R2D_IN_CHECK(sys.ApplyExtendedInputConfig(true, global, {}, {replacements, 2u}, {&changed, 1u}, "C").Code() ==
+                 ErrorCode::InvalidState);
+    R2D_IN_CHECK(sys.ApplyExtendedInputConfig(true, global, {}, {}, {&changed, 1u}, "B").Code() ==
+                 ErrorCode::InvalidState);
+    R2D_IN_CHECK(sys.ActiveProfile() == "A" && sys.HasProfile("B") && !sys.HasProfile("C"));
+    R2D_IN_CHECK(!sys.HasExplicitGlobalAnalogCalibration() && sys.HasComboPattern(42u) && !sys.HasComboPattern(43u));
+    R2D_IN_CHECK(sys.Router().OnHostSuspend(400u));
+    // Fail each allocation in turn, including those after a valid first candidate.
+    bool replaced = false;
+    for (uint32_t fail = 1u; fail <= 64u; ++fail) {
+        allocator.failAfter = fail;
+        const auto result = sys.ApplyExtendedInputConfig(true, global, {}, {replacements, 2u}, {&changed, 1u}, "C");
+        allocator.failAfter = 0u;
+        if (result) {
+            replaced = true;
+            break;
+        }
+        R2D_IN_CHECK(result.Code() == ErrorCode::OutOfMemory);
+        R2D_IN_CHECK(sys.ProfileCount() == 2u && sys.ActiveProfile() == "A" && sys.HasProfile("B"));
+        R2D_IN_CHECK(sys.HasComboPattern(42u) && !sys.HasComboPattern(43u));
+        R2D_IN_CHECK(!sys.HasExplicitGlobalAnalogCalibration() && sys.SwitchProfile("B"));
+        R2D_IN_CHECK(sys.EffectiveAnalogStickConfigForAction(kActionMove).innerDeadzone == 0.32f);
+        R2D_IN_CHECK(sys.SwitchProfile("A"));
+        R2D_IN_CHECK(sys.EffectiveAnalogStickConfigForAction(kActionMove).innerDeadzone == 0.12f);
+    }
+    R2D_IN_CHECK(replaced && sys.ProfileCount() == 2u && sys.ActiveProfile() == "C" && sys.HasProfile("D"));
+    R2D_IN_CHECK(!sys.HasComboPattern(42u) && sys.HasComboPattern(43u));
+    R2D_IN_CHECK(!sys.HasProfile("A") && !sys.HasProfile("B") && sys.SwitchProfile("D"));
+    R2D_IN_CHECK(sys.EffectiveAnalogStickConfigForAction(kActionMove).innerDeadzone == 0.4f);
+    sys.Shutdown();
+
+    cfg.inputProfiles = {replacements, 2u};
+    cfg.initialInputProfile = "C";
+    R2D_IN_CHECK(sys.Initialize(cfg));
+    R2D_IN_CHECK(!sys.ShapeAnalogStickForAction(kActionMove, {0.2f, 0.0f}).active);
+    const uint64_t allocsBefore = heap.TotalAllocationCount();
+    R2D_IN_CHECK(sys.SwitchProfile("D") && sys.ShapeAnalogStickForAction(kActionMove, {0.2f, 0.0f}).active);
+    R2D_IN_CHECK(sys.SwitchProfile("C") && !sys.ShapeAnalogStickForAction(kActionMove, {0.2f, 0.0f}).active);
+    R2D_IN_CHECK(heap.TotalAllocationCount() == allocsBefore);
+    R2D_IN_CHECK(sys.UnregisterProfile(sys.ActiveProfile()) && sys.ActiveProfile().IsEmpty());
+    R2D_IN_CHECK(sys.RegisterProfile("C", {&a, 1u}));
+    R2D_IN_CHECK(!sys.ShapeAnalogStickForAction(kActionMove, {0.2f, 0.0f}).active);
+    R2D_IN_CHECK(sys.SwitchProfile("C") && sys.ShapeAnalogStickForAction(kActionMove, {0.2f, 0.0f}).active);
+    sys.Shutdown();
+}
+
 uint64_t TestAdapterHardeningAndWave10Controls(HeapAllocator& heap) {
     const AllocatorContext alloc = heap.Context();
     uint64_t hash = UINT64_C(0xAD000005);
@@ -959,6 +1061,7 @@ int main() {
         overall = Mix64(overall ^ TestRound6KeyCodesAndAdapterBinding(heap.Context()));
         overall = Mix64(overall ^ TestRound6RawEventsValidationAndOverflow(heap));
         overall = Mix64(overall ^ TestAdapterHardeningAndWave10Controls(heap));
+        TestProfileCalibrationAndReplacement(heap);
     }
     R2D_IN_CHECK(heap.ActiveBytes() == 0u);
     R2D_IN_CHECK(heap.ActiveCount() == 0u);

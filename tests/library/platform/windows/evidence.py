@@ -5,7 +5,7 @@ import json
 import math
 import re
 import stat
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 
 INITIAL = (640, 360)
@@ -56,6 +56,27 @@ def expected_color(identity, version):
     return (HALF_RGB if identity["variantHalf"] else RGB)[version]
 
 
+def _check_delivery(directory, delivery, declaration, inventory):
+    name = directory.name
+    require(declaration == {"delivery": inventory[f"{name}/delivery.json"],
+                            "buildId": delivery["buildId"], "compatibility": delivery.get("compatibility"),
+                            "contentRevision": delivery["contentRevision"]}, "content identity " + name)
+    packs = delivery.get("packs")
+    require(isinstance(packs, dict) and set(packs) in ({"startup"}, {"startup", "onDemand"})
+            and load(directory / "catalog.json").get("packs") == packs, "pack declarations " + name)
+    expected = {"delivery.json", "catalog.json"}
+    if delivery["profile"] == "development":
+        expected.add("sources.json")
+    for group, descriptor in packs.items():
+        filename = group + ".pack"
+        expected.add(filename)
+        key = f"{name}/{filename}"
+        require(key in inventory and isinstance(descriptor, dict) and descriptor.get("file") == filename
+                and descriptor.get("sha256") == inventory[key] and type(descriptor.get("size")) is int
+                and descriptor["size"] == (directory / filename).stat().st_size, "wrong pack " + key)
+    require({p.name for p in directory.iterdir()} == expected, "unexpected pack files in " + name)
+
+
 def unpack(package, pin, variant_half=False):
     """Pin the original receipt and every deployed byte, independent of the build tree."""
     receipt = package / "receipt.json"
@@ -87,8 +108,20 @@ def unpack(package, pin, variant_half=False):
         inventory[path.relative_to(app).as_posix()] = digest(path)
         total += info.st_size
     require(data["files"] == inventory and data["entry"] in inventory, "deployed files")
+    # A single revision must be explicit in both the pinned receipt and the
+    # build inputs. Earlier desktop captures without declarations remain pairs.
+    slots = ("p", "q")
+    content = data.get("content")
+    if "content" in data or "inputs" in data:
+        require(isinstance(content, dict) and set(content) in ({"p"}, {"p", "q"})
+                and isinstance(data.get("inputs"), dict) and data["inputs"].get("content") == content,
+                "content declarations")
+        if "q" not in content:
+            slots = ("p",)
+        require(all((app / name).is_dir() for name in slots) and ("q" in content) == (app / "q").exists(),
+                "content directories")
     deliveries = []
-    for name in ("p", "q"):
+    for name in slots:
         directory = app / name
         delivery = load(directory / "delivery.json")
         require(delivery["target"] == "windows" and delivery["profile"] == data["profile"]
@@ -105,10 +138,16 @@ def unpack(package, pin, variant_half=False):
             mapping = load(directory / "sources.json")
             require(all(mapping[k] == delivery[k] for k in ("buildId", "contentRevision")),
                     "source map identity")
+        if content is not None:
+            _check_delivery(directory, delivery, content[name], inventory)
         deliveries.append(delivery)
-    require(deliveries[0]["buildId"] == deliveries[1]["buildId"]
-            and deliveries[0]["contentRevision"] != deliveries[1]["contentRevision"],
-            "incompatible or identical content pair")
+    if len(deliveries) == 2:
+        require(deliveries[0]["buildId"] == deliveries[1]["buildId"]
+                and deliveries[0].get("compatibility") == deliveries[1].get("compatibility")
+                and deliveries[0]["contentRevision"] != deliveries[1]["contentRevision"],
+                "incompatible or identical content pair")
+    else:
+        require(not variant_half, "half-opacity diagnostic requires two revisions")
     managed = data["language"] == "managed"
     for filename in ("Game.dll", "Game.deps.json", "Game.runtimeconfig.json"):
         require((filename in inventory) == managed, "unexpected payload for " + filename)
@@ -126,7 +165,8 @@ def unpack(package, pin, variant_half=False):
     return {"profile": data["profile"], "mode": data["language"], "receipt": pin,
             "languageBuild": data["languageBuildId"], "runtime": runtime,
             "variantHalf": variant_half,
-            "purpose": "half-opacity-diagnostic" if variant_half else "desktop-acceptance",
+            "purpose": "half-opacity-diagnostic" if variant_half else
+                       "single-revision" if len(deliveries) == 1 else "desktop-acceptance",
             "hostBuild": data["buildId"], "contentBuild": deliveries[0]["buildId"],
             "revisions": [d["contentRevision"] for d in deliveries],
             "bytes": total, "files": len(inventory), "exe": inventory[data["entry"]]}
@@ -187,18 +227,28 @@ def distribution(values):
             **{f"p{p}": ordered[math.ceil(p * len(values) / 100) - 1] for p in (50, 95, 99)}}
 
 
-def check_modules(app, mode, modules):
+def check_modules(app, mode, modules, *, captured_app=None, runtime=None):
+    # The original drive may be offline. Compare recorded names lexically and
+    # open files only inside the freshly verified, receipt-pinned payload.
+    original = captured_app or PureWindowsPath(app)
     require({"novagame.exe", "d3d12.dll", "dxgi.dll"} <= modules.keys(), "graphics modules")
-    require(Path(modules["novagame.exe"]) == app / "NovaGame.exe", "wrong running image")
+    require(PureWindowsPath(modules["novagame.exe"]) == original / "NovaGame.exe", "wrong running image")
     require("clr.dll" not in modules, "unexpected desktop CLR")
     if mode == "managed":
         require("coreclr.dll" in modules, "missing active CoreCLR")
     for name in ("hostfxr.dll", "hostpolicy.dll", "coreclr.dll"):
         if name in modules:
-            path = Path(modules[name])
-            require(mode == "managed" and path.name.lower() == name
-                    and path.is_relative_to(app / "dotnet") and path.is_file(),
+            path = PureWindowsPath(modules[name])
+            require(mode == "managed" and path.name.lower() == name and ".." not in path.parts
+                    and path.is_relative_to(original / "dotnet"),
                     "unexpected runtime source " + name)
+            relative = path.relative_to(original)
+            if runtime:
+                expected = (runtime["hostfxr"] if name == "hostfxr.dll"
+                            else f"dotnet/shared/Microsoft.NETCore.App/{runtime['version']}/{name}")
+                require(relative == PureWindowsPath(expected), "unexpected runtime version " + name)
+            require(all(":" not in part for part in relative.parts) and app.joinpath(*relative.parts).is_file(),
+                    "missing runtime source " + name)
 
 
 def check_patch(directory, number, item, present, expected):
@@ -316,7 +366,7 @@ def check_samples(rows, identity):
             "withoutReadback": timings(select(samples, "SAMPLE", readback=0))}
 
 
-def review(directory, package, identity):
+def review(directory, package, identity, *, captured_package=None):
     """Recalculate the result from raw stdout, observation ranges and external patches."""
     trace = load(directory / "trace.json")
     require(trace["package"] == identity and trace["returncode"] == 0
@@ -440,7 +490,9 @@ def review(directory, package, identity):
             if action == "boot":
                 require(metric["machine"] == metric["nativeMachine"] == 0x8664,
                         "expected a native x64 Windows process")
-                check_modules(package / "app", identity["mode"], metric["modules"])
+                check_modules(package / "app", identity["mode"], metric["modules"],
+                              captured_app=captured_package / "app" if captured_package else None,
+                              runtime=identity["runtime"])
             measures.append(metric)
             point = {key: num(matched, key) for key in (
                 "present", "frame", "generation", "submission", "mount", "version",

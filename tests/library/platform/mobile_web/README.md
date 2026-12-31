@@ -116,7 +116,25 @@ python3 -B "$tool" assemble --matrix "$matrix" --matrix-pin "$matrix_pin" \
 
 按完整事件数组从 0 起记录每次截图的 `presentIndex`，并保留对应呈现的帧、版本、设备与目标代次、画布尺寸、捕获几何和结束时间。新清单应带上该会话的 `sessionPin`，提供时由矩阵核对。旧清单可省略此字段，若两批画面和时序完全相同，仍须依靠独立保存的原始材料区分来源。组装成功后继续在下面的矩阵中复核，合成测试不能签收真机。
 
+### 从原始记录复核 Safari 会话和截图
+
+可在无设备的电脑上使用以下命令。将 `session_pin` 和 `shots_pin` 设为独立保存的会话和截图清单 SHA-256。每包追加一组 `--session`、`--screenshots` 和 `--safari-replay`。最后一项依次指定 HTTP 记录、补齐的观察表和控制台导出。保留同版桌面 ZIP，截图清单须写入对应的 `sessionPin`。
+
+```sh
+python3 -B tests/library/platform/mobile_web/check_mobile_matrix.py \
+  --matrix "$matrix" --matrix-pin "$matrix_pin" \
+  --session "$run/session.json=$session_pin" --screenshots "$run/screenshots.json=$shots_pin" \
+  --safari-replay "$run/http.json=$http_pin" "$run/observations.json=$observations_pin" \
+    "$run/console.log=$console_pin"
+```
+
+程序按包重新执行 `assemble` 的校验，并在内存中逐字节复原会话，核对会话摘要、截图清单、PNG 和呈现时序。复核成功的单元格在 `safariReplay` 列出五份文件的摘要及 `deviceExecution=not_run`。离线复核不会启动服务，仍需独立的真机采集和复核。指定复核但缺少对应原件或校验失败时退出 1。仅提交一包时，即使该包通过，矩阵仍因其余项缺证退出 2。省略 `--safari-replay` 时沿用原有会话和截图检查。
+
 ## 门禁复核
+
+提供视口转屏记录的会话也会单独复核指针配对、取消后输入清零、坐标换算、隐藏时挂起和恢复后呈现。新批次请保留完整的坐标、宿主输入、回执和退出计数。Chrome 与 Safari 的原始采集重放都检查触摸坐标，标记为 `syntheticControlOnly` 的采集不能用于验收。带宿主记录时，恢复后的首个触摸按下和抬起都须有同帧匹配的输入与下一帧的游戏回执。点按退出按钮后应在同一帧依次记录 `quit`、`release`、`stopped` 并结束事件流。
+
+Chrome 的完整采集复核要求 `capture.json`、`rotation.json` 与 HTTP 记录的设备串号一致，且 HTTP 设备记录包含 ARM64 ABI。允许 Chrome 简化系统版本与机型。调试协议和页面的用户代理、已安装 Chrome 的主版本须一致。首帧呈现后采集环境，取消触摸后执行两次转屏测量，停止后确认 `novaInspect` 已撤销。驱动七张截图的预期颜色依次为红、绿、红、红、红、红、绿。复核保留退出计数和原始命令及响应。旧的精简会话可用于已有字段的回归，不能替代新采集缺失的原始材料。
 
 分别收集 Android Chrome 和 iOS Safari 四档同版制品的独立会话和首读摘要。下面用红米四档归档演示。第一个命令校验会话，第二个命令同时校验截图、交互命令和响应。两者都应报告 Android Chrome 四档通过、iOS Safari 四档未执行，整体退出码为 2。
 

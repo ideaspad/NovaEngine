@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <GenerateRuntimeConfigurationFiles>true</GenerateRuntimeConfigurationFiles>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <EnableDefaultItems>false</EnableDefaultItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Game.cs;Player.cs;Nova.Game.cs" />
+    <Compile Include="$(NovaSdkDir)/Nova.Language.g.cs" Link="Nova.Language.g.cs" />
+    <Compile Include="$(NovaSdkDir)/Nova.Language.cs" Link="Nova.Language.cs" />
+  </ItemGroup>
+</Project>

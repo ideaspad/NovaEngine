@@ -122,8 +122,22 @@ public static unsafe class Game
             var app = new Application(*scope);
             active = app;
             var session = new Session(image, app.Owner);
-            Check(session.HaloCreate(ulong.MaxValue, ulong.MaxValue, 1f, out app.Halo).status == 0, "create");
-            Check(session.BeginRequest(out app.Request) == 0, "begin");
+            Check(session.HaloCreate(ulong.MaxValue, ulong.MaxValue, 1.5f, ref app.Halo).status ==
+                  (uint)NovaLangStatus.Invalid && app.Halo.owner == 0 && app.Halo.slot == 0 &&
+                  app.Halo.generation == 0, "invalid-create");
+            Check(session.HaloCreate(ulong.MaxValue, ulong.MaxValue, 1f, ref app.Halo).status == 0, "create");
+            var halo = app.Halo;
+            Check(session.HaloCreate(ulong.MaxValue, ulong.MaxValue, 1.5f, ref app.Halo).status ==
+                  (uint)NovaLangStatus.Conflict, "occupied-invalid-create");
+            Check(session.HaloCreate(ulong.MaxValue, ulong.MaxValue, 1f, ref app.Halo).status ==
+                  (uint)NovaLangStatus.Conflict && app.Halo.owner == halo.owner && app.Halo.slot == halo.slot &&
+                  app.Halo.generation == halo.generation, "preserve-halo");
+            Check(session.BeginRequest(ref app.Request) == 0, "begin");
+            var ticket = app.Request;
+            Check(session.BeginRequest(ref app.Request) == (uint)NovaLangStatus.Conflict &&
+                  app.Request.id == ticket.id && app.Request.generation == ticket.generation &&
+                  app.Request.registration == ticket.registration && app.Request.serial == ticket.serial,
+                  "preserve-request");
             Check(session.PostCompletion(app.Request, Payload) == 0, "post");
             Check(!app.Delivered && !app.Settled, "inline-delivery");
             if (inject) throw ErrorAt("injected");

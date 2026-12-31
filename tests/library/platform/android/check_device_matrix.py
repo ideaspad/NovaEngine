@@ -20,7 +20,7 @@ if str(_HERE) not in sys.path:
 
 import check_android_matrix as builds
 import run_device as device
-from verify_gles3_log import verify_gles3_log
+from verify_gles3_log import verify_gles3_contexts, verify_gles3_log
 from verify_vulkan_log import verify_vulkan_log
 
 SCHEMA = "nova.platform.android.device_matrix.v1"
@@ -135,8 +135,6 @@ def check_launches(text: str, parsed: dict, vk: dict | None):
             pid = int(header[1])
             if process is None:
                 require(pid not in pids and graphics == bool(vk), "missing negotiation or reused launch")
-                if pids:
-                    cut = number - 1
                 pids.append(pid)
                 process = pid
             require(process == pid, "event from a different application process")
@@ -152,6 +150,9 @@ def check_launches(text: str, parsed: dict, vk: dict | None):
                     started = True
                 require(started, "missing launch")
                 if event["event"] == "release":
+                    if len(pids) == 1:
+                        # Stop before the cold process opens its EGL/Vulkan context.
+                        cut = number
                     process, started = None, False
         else:
             require("NOVA_ANDROID" not in line and "NOVA_VULKAN" not in line, "malformed log entry")
@@ -265,15 +266,7 @@ def check_tap(proof, dispatches, i, windows, start, prefixes, first_event):
 
 def check_capture(report, parsed, pin, pids, prefixes):
     info, c = report["device"], report["capture"]
-    require(all(isinstance(info[k], str) and info[k].strip()
-                for k in ("serial", "manufacturer", "hardware", "model", "fingerprint", "osVersion"))
-            and not info["serial"].casefold().startswith("emulator-")
-            and info["hardware"].casefold() not in device._EMULATOR_HARDWARE
-            and not any(t in info["model"].casefold() for t in device._EMULATOR_MODEL_TOKENS)
-            and info["abi"] == "arm64-v8a" and info["osVersion"].startswith("Android ")
-            and type(info["sdkInt"]) is int and info["sdkInt"] >= 29
-            and len(info["displaySize"]) == 2 and all(type(v) is int and v > 0 for v in info["displaySize"]),
-            "invalid physical Android context")
+    device.validate_physical_device(info)
     installed, settings = c["installed"], c["originalRotation"]
     require(installed["apkSha256"] == pin["apkSha256"] and installed["uid"].isdecimal()
             and installed["user"].isdecimal() and int(installed["uid"]) // 100000 == int(installed["user"])
@@ -346,7 +339,7 @@ def check_capture(report, parsed, pin, pids, prefixes):
 
 
 
-def replay(report, raw, package, log_pin, require_caps=False):
+def replay(report, raw, package, log_pin, require_caps=False, require_gles3_context=False):
     receipt = package["receipt"]
     require(isinstance(report, dict) and report.keys() == _SUCCESS_KEYS,
             "invalid device_run.v1 success fields")
@@ -361,6 +354,10 @@ def replay(report, raw, package, log_pin, require_caps=False):
     text = raw.decode("utf-8")
     parsed = device.parse_logcat(text)
     vk = report["vulkan"]
+    if vk:
+        require("NOVA_GLES3" not in text, "unexpected GLES3 context on Vulkan")
+    else:
+        verify_gles3_contexts(text, required=require_gles3_context)
     pids, prefixes, first = check_launches(text, parsed, vk)
     # Use the entire first process including negotiation before "application".
     # The independent backend verifiers require touch and color change after recovery.
@@ -396,7 +393,7 @@ def replay(report, raw, package, log_pin, require_caps=False):
     return "vulkan-" + vk["tier"]
 
 
-def audit(matrix_input, apps, runs, require_caps=False):
+def audit(matrix_input, apps, runs, require_caps=False, require_gles3_context=False):
     source, matrix_pin = matrix_input
     pinned = pin_builds(load_json(Path(source), matrix_pin), apps)
     cells = {}
@@ -414,7 +411,7 @@ def audit(matrix_input, apps, runs, require_caps=False):
         require(report["receiptPin"] in pinned, "unknown receipt")
         package = pinned[report["receiptPin"]]
         try:
-            tier = replay(report, raw, package, log_pin, require_caps)
+            tier = replay(report, raw, package, log_pin, require_caps, require_gles3_context)
         except (ValueError, KeyError, TypeError, AttributeError, IndexError, StopIteration) as exc:
             raise ValueError(f"{path}: {exc}") from exc
         identity = report["device"]
@@ -429,11 +426,15 @@ def audit(matrix_input, apps, runs, require_caps=False):
                 f"duplicate or mismatched cell: {key}")
         if report["vulkan"]:
             cell.update(capsVerified=b"NOVA_VK_CAPS" in raw, policy=report["vulkan"]["policy"])
+        else:
+            context = report["capture"]["strictFirstLaunch"]["gles3"].get("context")
+            cell.update(contextVerified=context is not None, gles3Context=context)
         cell.update(status="PASSED", reportPin=run_pin, logPin=log_pin, model=identity["model"],
                     serialSha256=hashlib.sha256(serial.encode("utf-8")).hexdigest())
     missing = sorted(k for k, v in cells.items() if v["status"] == "NOT_RUN")
     return dict(schema=SCHEMA, target="android", scope="device_replay_only", matrixPin=matrix_pin,
                 requireVulkanCaps=require_caps,
+                requireGles3Context=require_gles3_context,
                 verdict="BLOCKED" if missing else "PASSED", totalCells=len(cells),
                 passedCells=len(cells) - len(missing), notRunCells=missing, cells=cells)
 
@@ -451,6 +452,8 @@ def main(argv=None):
                         metavar=("REPORT_JSON", "REPORT_SHA256", "RAW_LOG", "LOG_SHA256"))
     parser.add_argument("--require-vulkan-caps", action="store_true",
                         help="require queue and extension evidence on every Vulkan run")
+    parser.add_argument("--require-gles3-context", action="store_true",
+                        help="require GL vendor, renderer and version on every GLES3 run")
     parser.add_argument("--out", type=Path, required=True)
     try:
         args = parser.parse_args(argv)
@@ -458,7 +461,7 @@ def main(argv=None):
         require(not args.out.exists() and args.out.parent.is_dir()
                 and all(not args.out.resolve().is_relative_to(Path(p).resolve()) for p, _ in args.app),
                 "choose a new report outside the packages")
-        result = audit(args.matrix, args.app, args.run, args.require_vulkan_caps)
+        result = audit(args.matrix, args.app, args.run, args.require_vulkan_caps, args.require_gles3_context)
         payload = json.dumps(result, indent=2, sort_keys=True, allow_nan=False) + "\n"
         with args.out.open("x", encoding="utf-8", newline="\n") as output:
             output.write(payload)

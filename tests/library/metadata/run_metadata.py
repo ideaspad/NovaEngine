@@ -62,6 +62,30 @@ def regressions(module, source, work):
     require(json.loads(base["impact.json"]) == {"changes": []}, "unexpected baseline changes")
     require("submittedCount" not in "".join(ship.values()), "development field escaped into Shipping")
     require("submittedCount" in base["development.json"], "missing inspection field")
+    data = deepcopy(original)
+    current = data[0]["types"][0]["fields"]
+    previous = data[1]["types"][0]["fields"]
+    current[2].update(name="privateCounter", aliases=["oldCounter"], unit="privateUnit")
+    previous[2].update(aliases=["debugAlias"])
+    previous[1].update(permissions=["create", "read", "prefab", "update"])
+    require("privateCounter" in render(data)["impact.json"], "development migration lost")
+    require(render(data, False) == ship, "development-only changes affected shipping outputs")
+    previous[1].update(permissions=["create", "read", "inspect"])
+    previous[2].update(development=True)
+    report = render(data, False)["impact.json"]
+    change, = json.loads(report)["changes"]
+    require(change["id"] == 2 and change["before"] == {"permissions": ["create", "read"]}
+            and change["after"] == {"permissions": ["create", "prefab", "read", "update"]},
+            f"shipping permission migration mismatch: {report}")
+    current.pop()
+    try:
+        render(data, False)
+    except ValueError as exc:
+        require("must be retired" in str(exc), str(exc))
+    else:
+        raise RuntimeError("shipping skipped development retirement validation")
+    data[0]["types"][0]["retired"].append(3)
+    require(render(data, False)["impact.json"] == report, "retired development field in shipping report")
     failures = {}
     for label, message, mutate in [
         ("duplicate-number", "duplicate field id", lambda p, t, f, h, r: f[1].update(id=1)),
@@ -352,6 +376,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--generate-only", action="store_true")
     parser.add_argument("--modules", type=Path, help="Optional directory containing NovaModulesConfig.cmake")
+    parser.add_argument("--vs-root", type=Path, help="Absolute VS 2022 installation path if absent from vswhere")
     args = parser.parse_args()
     work = args.out.resolve()
     require(args.out.is_absolute() and not work.is_relative_to(ROOT), "use a new absolute path outside the checkout")
@@ -365,7 +390,7 @@ def main():
                 "development": module.checksum(dev["development.json"]),
                 "rejected": len(failures), "publishing": len(publishing), "builds": {}}
     if not args.generate_only:
-        run = Run(work)
+        run = Run(work, vs_root=args.vs_root)
         modules = args.modules.resolve() if args.modules else None
         if modules:
             evidence["modulePackage"] = inventory(modules)

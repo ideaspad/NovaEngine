@@ -89,6 +89,24 @@ class WebBuild(unittest.TestCase):
         self.addCleanup(scratch.cleanup)
         self.work = Path(scratch.name).resolve()
 
+    def test_web_content_selection(self):
+        for expected in ("0", "1", "00", "01", "10", "11"):
+            with self.subTest(expected=expected):
+                staging = self.work / expected
+                for slot, demand in zip(("p", "q"), expected):
+                    folder = staging / slot
+                    folder.mkdir(parents=True)
+                    for name in ("catalog.json", "delivery.json", "startup.pack"):
+                        (folder / name).touch()
+                    if demand == "1":
+                        (folder / "onDemand.pack").touch()
+                self.assertEqual(web._demand_by_slot(staging), expected)
+                (folder / "startup.pack").unlink()
+                with self.assertRaisesRegex(ValueError, "startup.pack"):
+                    web._demand_by_slot(staging)
+        with self.assertRaisesRegex(ValueError, "delivery.json"):
+            web._demand_by_slot(self.work)
+
     def test_reject_before_compilation(self):
         work, sdk, out = (self.work / name for name in ("work", "sdk", "output"))
         for path in (work, sdk, out):
@@ -330,7 +348,11 @@ class WebBuild(unittest.TestCase):
             "callConvention": "cdecl",
             "abiVersion": 1,
             "buildId": lang_id,
-            "functions": {"Api": {"postCompletion": ["u32", "const Request*", "u64"]}},
+            "haloVersion": 1,
+            "functions": {"Api": {
+                "postCompletion": ["u32", "const Request*", "u64"],
+                "haloCreate": ["u32", "const Scope*", "const HaloDefinition*", "HaloToken*", "HaloResult*"],
+            }},
         }
         (sdk / "language/share/NovaLanguage/manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 
@@ -361,11 +383,15 @@ class WebBuild(unittest.TestCase):
             out = self.work / f"out_{tag}"
             work.mkdir()
             out.mkdir()
+            (out / "p").mkdir()
+            for name in ("delivery.json", "catalog.json", "startup.pack"):
+                (out / "p" / name).touch()
 
             def fake_run(argv, **kwargs):
                 if argv[0] == str(node) and len(argv) >= 2 and argv[1] == "-e":
                     return real_run(argv, **kwargs)
                 if len(argv) >= 2 and argv[0] == "cmake" and argv[1] == "-G":
+                    self.assertIn("-DNOVA_WEB_DEMAND_BY_SLOT=0", argv)
                     bdir = Path(argv[argv.index("-B") + 1])
                     bdir.mkdir(parents=True, exist_ok=True)
                     profile = "dev" if development else "ship"

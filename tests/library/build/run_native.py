@@ -40,14 +40,18 @@ def read_json(path):
     return json.loads(path.read_bytes())
 
 
-def toolchain(root):
+def toolchain(root, vs_root=None):
     """Retain only the system, selected tools and vcvars64's SDK search paths."""
     require(os.name == "nt", "Windows x64 required")
-    locator = Path(os.environ["ProgramFiles(x86)"]) / "Microsoft Visual Studio/Installer/vswhere.exe"
-    vs = subprocess.check_output([
-        locator, "-latest", "-products", "*", "-version", "[17,18)", "-utf8",
-        "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath",
-    ], cwd=root, encoding="utf-8").strip()
+    if vs_root is None:
+        locator = Path(os.environ["ProgramFiles(x86)"]) / "Microsoft Visual Studio/Installer/vswhere.exe"
+        vs = subprocess.check_output([
+            locator, "-latest", "-products", "*", "-version", "[17,18)", "-utf8",
+            "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath",
+        ], cwd=root, encoding="utf-8").strip()
+    else:
+        require(vs_root.is_absolute(), "--vs-root must be an absolute installation path")
+        vs = vs_root.resolve(strict=True)
     vcvars = Path(vs) / "VC/Auxiliary/Build/vcvars64.bat"
     require(vs and vcvars.is_file(), "VS 2022 x64 C++ tools unavailable")
     tools = [shutil.which(name) for name in ("cmake", "ninja")]
@@ -70,14 +74,17 @@ def toolchain(root):
         if name.upper() in {"PATH", "INCLUDE", "LIB", "LIBPATH", "VCTOOLSVERSION", "WINDOWSSDKVERSION"}:
             env[name.upper()] = value
     require(env.get("INCLUDE") and env.get("LIB"), "vcvars64 did not initialize SDK paths")
+    if vs_root is not None:
+        require(env.get("VCTOOLSVERSION", "").startswith(("14.3", "14.4")),
+                "expected a VS 2022 v143 toolset")
     write_json(root / "toolchain.json", {"python": sys.version, "environment": env})
     return env
 
 
 class Run:
-    def __init__(self, root):
+    def __init__(self, root, vs_root=None):
         self.root = root
-        self.env = toolchain(root)
+        self.env = toolchain(root, vs_root)
         self.cwd = root / "cwd"
         self.cwd.mkdir()
         self.logs = root / "logs"
@@ -246,6 +253,9 @@ def standalone(run, project):
     shutil.copyfile(run.sdk / "templates/library/host/CMakeLists.txt", source / "CMakeLists.txt")
     shutil.copyfile(project / "src/game.cpp", source / "game.cpp")
     configure = ["cmake", "-S", source, "-B", build, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release"]
+    compiler = shutil.which("cl.exe", path=run.env["PATH"])
+    require(compiler, "MSVC compiler unavailable")
+    configure.append(f"-DCMAKE_CXX_COMPILER:FILEPATH={Path(compiler).as_posix()}")
     for target, sdk, reason in (("web", "web", b"Emscripten"), ("windows", "web", b"NovaRuntime"),
                                 ("windows", "windows", None)):
         package = run.sdk / "runtime" / sdk / "lib/cmake/NovaRuntime"
@@ -296,7 +306,8 @@ def check_app(run, name, project, profile, edited):
     build = inspect_build(run, name, work, project)
     require(receipt == read_json(app / "app.json"), "host receipt differs from CLI result")
     expected = {"schema": "nova.library.host.v1", "target": "windows", "linked": True, "profile": profile,
-                "host": "custom", "modules": ["RuntimeCore"], "abi": 1, "contentRevision": None,
+                "host": "custom", "modules": ["RuntimeCore"], "abi": 3 if profile == "shipping" else 1,
+                "contentRevision": None,
                 "files": {"nova_host.exe": build["exe"]}, "sdkSha256": digest(run.sdk / "distribution.json"),
                 "toolchainSha256": digest(work / "toolchain.json")}
     require(plan["linked"] is False and receipt["planId"] == plan["buildId"]
@@ -430,6 +441,7 @@ def exercise(run):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sdk", type=Path, required=True)
+    parser.add_argument("--vs-root", type=Path, help="standalone VS 2022 installation absent from vswhere")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     package, root = args.sdk.resolve(strict=True), args.out.resolve()
@@ -438,7 +450,7 @@ def main():
     root.mkdir(parents=True, exist_ok=False)
     runner = Path(__file__).resolve()
     shutil.copyfile(runner, root / "run_native.py")
-    run = Run(root)
+    run = Run(root, args.vs_root)
     run.call("cmake-version", "cmake", "--version")
     run.call("ninja-version", "ninja", "--version")
     run.call("compiler", "cl")

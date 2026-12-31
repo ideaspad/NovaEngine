@@ -35,7 +35,6 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import zipfile
-import zlib
 
 _HERE = Path(__file__).resolve().parent
 _ROOT = _HERE.parents[3]
@@ -51,7 +50,8 @@ for _p in (
 
 from nova_baker import library_catalog
 from nova_builder import library_project, platform, platform_ios
-from project_fixture import BLADE, MAIN, PREVIEW, write_project
+from project_fixture import BLADE, MAIN, PREVIEW
+from prepare_content import cook_pairs, stage_baker_tools as _stage_baker_tools
 
 import check_ios_matrix as cim
 import run_device as rd
@@ -60,7 +60,6 @@ import verify_ipa as vi
 
 
 IOS_TARGET_CODE = 4
-_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
 def _sha_bytes(data: bytes) -> str:
@@ -78,29 +77,6 @@ def _write_json(path: Path, value: object) -> str:
     return _sha_bytes(raw)
 
 
-def _make_solid_rgba_png(width: int, height: int, rgba: tuple[int, int, int, int]) -> bytes:
-    """Emit a minimal valid 8-bit RGBA PNG for distinct V05 Q content revision."""
-    def chunk(tag: bytes, payload: bytes) -> bytes:
-        crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
-        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
-
-    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
-    row = b"\x00" + (bytes(rgba) * width)
-    idat = zlib.compress(row * height, level=6)
-    return _PNG_SIGNATURE + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
-
-
-def _stage_baker_tools(destination: Path) -> Path:
-    for rel, source in (
-        ("share/NovaModules/generate.py", "engine/bridges/registration/generate.py"),
-        ("share/NovaMetadata/library_metadata.py", "tools/binding_generator/library_metadata.py"),
-    ):
-        dst = destination / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(_ROOT / source, dst)
-    return destination
-
-
 def _stage_fake_ios_sdk(root: Path, *, lang_build_id: str) -> tuple[Path, str]:
     sdk = root / "sdk"
     _write_json(
@@ -115,6 +91,11 @@ def _stage_fake_ios_sdk(root: Path, *, lang_build_id: str) -> tuple[Path, str]:
     for cs in ("Nova.Language.cs", "Nova.Language.g.cs"):
         (sdk / "language/share/NovaLanguage" / cs).write_text(f"// {cs}\n", encoding="utf-8")
 
+    for prefix, stripped in (("resources", "OFF"), ("resources/ship", "ON")):
+        config = sdk / prefix / "lib/cmake/NovaResources/NovaResourcesConfig.cmake"
+        config.parent.mkdir(parents=True)
+        config.write_text(f"set_property(TARGET Nova::Resources PROPERTY NOVA_RESOURCES_SHIPPING_STRIP {stripped})\n")
+
     archives = (
         "graphics/metal/dev/lib/libnova_graphics.a",
         "graphics/metal/ship/lib/libnova_graphics.a",
@@ -123,6 +104,8 @@ def _stage_fake_ios_sdk(root: Path, *, lang_build_id: str) -> tuple[Path, str]:
         "resources/lib/libnova_world_resources.a",
         "world/lib/libnova_world.a",
         "resources/lib/libnova_resources.a",
+        "resources/ship/lib/libnova_world_resources.a",
+        "resources/ship/lib/libnova_resources.a",
         "runtime/lib/libnova_runtime.a",
     )
     for rel in archives:
@@ -214,29 +197,11 @@ class IosOfflineEndToEndTests(unittest.TestCase):
         target: str = "ios",
     ) -> dict[str, dict[str, tuple[Path, str, dict]]]:
         """Cook real V05 P and Q revisions via library_project.build_project for dev & ship."""
-        proj_p = write_project(work / f"v05_{target}_p")
-        proj_q = write_project(work / f"v05_{target}_q")
-        # Mutate art/blade.png in Q with a valid green 4x4 RGBA PNG so P and Q share
-        # identical buildId & compatibility while producing distinct contentRevision & NBL1 blocks.
-        (proj_q / "art/blade.png").write_bytes(_make_solid_rgba_png(4, 4, (0, 255, 0, 255)))
-
-        cache = work / f"baker_cache_{target}"
-        cooked: dict[str, dict[str, tuple[Path, str, dict]]] = {}
+        cooked = cook_pairs(work, tools, target=target)
         for profile, abi in (("development", 1), ("shipping", 3)):
-            cooked[profile] = {}
-            for slot, proj in (("p", proj_p), ("q", proj_q)):
-                out_dir = work / f"cooked_{target}_{profile}_{slot}"
-                receipt = library_project.build_project(
-                    proj,
-                    out_dir,
-                    target=target,
-                    tools=tools,
-                    cache=cache,
-                    profile=profile,
-                    abi=abi,
-                )
-                delivery_dir = out_dir / receipt["directory"]
-                delivery_pin = _sha_file(delivery_dir / "delivery.json")
+            self.assertEqual(set(cooked[profile]), {"p", "q"})
+            for slot in ("p", "q"):
+                delivery_dir, delivery_pin, receipt = cooked[profile][slot]
                 # Verify real library_catalog.read_catalog & NPK1 target code byte
                 cat = library_catalog.read_catalog(
                     delivery_dir,
@@ -259,7 +224,6 @@ class IosOfflineEndToEndTests(unittest.TestCase):
                 self.assertEqual(inspected["target"], target)
                 self.assertEqual(inspected["profile"], profile)
                 self.assertEqual(inspected["abi"], abi)
-                cooked[profile][slot] = (delivery_dir, delivery_pin, receipt)
             # Confirm P and Q share compatibility/buildId but differ in contentRevision
             p_rec = cooked[profile]["p"][2]
             q_rec = cooked[profile]["q"][2]
@@ -363,16 +327,22 @@ class IosOfflineEndToEndTests(unittest.TestCase):
             self.assertEqual(ipa_info["macho"]["cpuType"], "arm64")
 
             tier = "dev" if development else "ship"
+            resource_prefix = "resources" if development else "resources/ship"
             archive_rels = (
                 f"graphics/metal/{tier}/lib/libnova_graphics.a",
                 "language/lib/libnova_language.a",
                 "ship/lib/libnova_halo.a",
-                "resources/lib/libnova_world_resources.a",
+                f"{resource_prefix}/lib/libnova_world_resources.a",
                 "world/lib/libnova_world.a",
-                "resources/lib/libnova_resources.a",
+                f"{resource_prefix}/lib/libnova_resources.a",
                 "runtime/lib/libnova_runtime.a",
             )
-            archives = {rel: _sha_file(sdk / rel) for rel in archive_rels}
+            # Emit the CMake packages.txt layout, then use the production
+            # backend to qualify and hash the link inputs for the receipt.
+            (link_map.parent / "packages.txt").write_text(
+                "\n".join([lang_build_id, *(str(sdk / rel) for rel in archive_rels)]) + "\n", encoding="utf-8"
+            )
+            archives = platform_ios._packages(sdk, link_map.parent, {"buildId": lang_build_id}, development)
             return {
                 "entry": "NovaGame.ipa",
                 "backend": "metal",
@@ -501,6 +471,10 @@ class IosOfflineEndToEndTests(unittest.TestCase):
             self.assertEqual(matrix_report["deviceExecution"], "not_run")
             self.assertIs(matrix_report["releaseApproved"], False)
             self.assertEqual(matrix_report["matrix"]["verified"], 4)
+            for row in matrix_report["builds"].values():
+                prefix = "resources/ship" if row["profile"] == "shipping" else "resources"
+                for archive in ("resources", "world_resources"):
+                    self.assertIn(f"{prefix}/lib/libnova_{archive}.a", row["archives"])
             self.assertEqual(matrix_report["handoffChecklist"]["verifiedCells"], 4)
             self.assertEqual(matrix_report["handoffChecklist"]["hostContractReadiness"]["missing"], [])
 

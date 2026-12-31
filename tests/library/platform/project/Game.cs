@@ -79,7 +79,7 @@ public static unsafe class Game
         {
             if (active != null || scope == null || scope->registration == 0 || scope->frameId != 0) return Failed;
             var current = new Instance(*scope);
-            uint status = new Session(image, *scope).HaloCreate(Blade, 7UL, 1f, out current.Halo).status;
+            uint status = new Session(image, *scope).HaloCreate(Blade, 7UL, 1f, ref current.Halo).status;
             if (status == 0) active = current;
             return status;
         }
@@ -148,7 +148,7 @@ public static unsafe class Game
             ++calls;
             if (status != 0) return status;
             if (actual.opacity != TargetOpacity || actual.hasLocalId != 1) return Failed;
-            status = frame.BeginRequest(out current.Request);
+            status = frame.BeginRequest(ref current.Request);
             ++calls;
             if (status != 0) return status;
             current.PostedFrame = scope->frameId;

@@ -18,7 +18,7 @@ import time
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from coreclr.run_coreclr import (APP_FILES, LIBRARY, ROOT, SDK_FILES, Run, build_game, digest, inventory,
+from coreclr.run_coreclr import (APP_FILES, LIBRARY, ROOT, SDK_FILES, HostBuild, build_game, digest, inventory,
                                 normalized, read, require, runtime, validate_trace, write_json)
 
 
@@ -57,6 +57,8 @@ def regression(run, prefixes, packages):
     """The previous consumer remains a real, independently built regression."""
     folder = run.work / "regression"
     args = [sys.executable, "-B", str(REGRESSION)]
+    if run.vs_root is not None:
+        args.extend(["--vs-root", str(run.vs_root)])
     for name in PACKAGES:
         args.extend(["--clr" if name == "CoreClr" else "--" + name.lower(), str(prefixes[name])])
     args.extend(["--work", str(folder)])
@@ -80,8 +82,8 @@ def configure(run, source, sdk, name, *, missing=False):
         run(name, "cmake", "-S", source, "-B", build, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
             *args, expected_error="nova_language.lib")
         return
-    run(name + "-configure", "cmake", "-S", source, "-B", build, "-G", "Visual Studio 17 2022",
-        "-A", "x64", *args, f"--graphviz={build / 'links.dot'}")
+    run(name + "-configure", "cmake", "-S", source, "-B", build, *run.generator,
+        *args, f"--graphviz={build / 'links.dot'}")
     archives = {p: sdk[p] / "lib" / f"nova_{p.lower()}.lib" for p in PACKAGES}
     language = sdk["Language"]
     installed = language / "share/NovaLanguage"
@@ -96,6 +98,14 @@ def configure(run, source, sdk, name, *, missing=False):
     return build, archives
 
 
+def link_command(usage, target):
+    # Ninja quotes an absolute link.exe path under Program Files.
+    matches = [line for line in usage.splitlines()
+               if target + ".exe" in line and re.search(r'(?:^|[\s/"])link\.exe"?\s', line)]
+    require(len(matches) == 1, f"expected one link invocation for {target}")
+    return matches[0]
+
+
 def build_targets(run, source, sdk, prefixes, *, control=False):
     name = "prior" if control else "native"
     build, archives = configure(run, source, sdk, name)
@@ -108,11 +118,10 @@ def build_targets(run, source, sdk, prefixes, *, control=False):
     for target in targets:
         managed = target.endswith("_host")
         exe = build / "Release" / (target + ".exe")
-        link = [line for line in usage.splitlines() if "link.exe " in line and target + ".exe" in line]
-        require(len(link) == 1, f"expected one link invocation for {target}")
+        link = link_command(usage, target)
         for key, path in archives.items():
             required = managed or key != "CoreClr"
-            require((normalized(str(path)) in link[0]) == required, f"{target} linkage: {key}")
+            require((normalized(str(path)) in link) == required, f"{target} linkage: {key}")
         mapping = exe.with_suffix(".map").read_text(encoding="utf-8", errors="replace")
         imports = run(name + "-" + target + "-imports", "dumpbin", "/imports", exe)
         require(("Load@coreclr@nova" in mapping) == managed, f"unexpected CoreClr path: {target}")
@@ -377,6 +386,7 @@ def main():
     for key in ("runtime", "halo", "language", "clr", "work"):
         parser.add_argument("--" + key, required=True, type=Path)
     parser.add_argument("--prior-clr", type=Path, help="optional control with the retired hostfxr adapter")
+    parser.add_argument("--vs-root", type=Path, help="absolute VS 2022 installation root instead of vswhere")
     args = parser.parse_args()
     work = args.work.resolve()
     require(args.work.is_absolute() and not work.is_relative_to(ROOT), "expected an absolute external work directory")
@@ -389,7 +399,7 @@ def main():
         require((path / f"lib/cmake/Nova{name}/Nova{name}Config.cmake").is_file(), f"missing {key} package")
         require(not work.is_relative_to(path), f"output nested under {key}")
     work.mkdir(parents=True, exist_ok=False)
-    run = Run(work)
+    run = HostBuild(work, vs_root=args.vs_root)
     source, sdk, packages, inputs = stage(run, prefixes)
     previous = regression(run, prefixes, packages)
     run("cmake-version", "cmake", "--version")

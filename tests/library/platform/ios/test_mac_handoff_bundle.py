@@ -11,6 +11,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -86,6 +87,8 @@ class MacHandoffBundleTests(unittest.TestCase):
             m_no = cmhb.inspect_bundle(repo_no_opt, require_lbport03=False)
             self.assertFalse(m_no["summary"]["lbport03ProbePresent"])
             self.assertEqual(m_no["summary"]["optionalFilesPresent"], 0)
+            self.assertIn("LBPORT-03 inputs are incomplete", " ".join(m_no["macPreflightSteps"]))
+            self.assertNotIn("check_probe.py", " ".join(m_no["macPreflightSteps"]))
             with self.assertRaisesRegex(cmhb.HandoffBundleError, "missing .* required"):
                 cmhb.inspect_bundle(repo_no_opt, require_lbport03=True)
 
@@ -99,6 +102,39 @@ class MacHandoffBundleTests(unittest.TestCase):
             pin = cmhb.write_manifest(m_yes, out_file, repo_with_opt)
             receipt = cmhb.verify_manifest(repo_with_opt, out_file, pin)
             self.assertEqual(receipt["verifiedFiles"], len(cmhb.REQUIRED_SPECS) + len(cmhb.OPTIONAL_SPECS))
+
+    def test_preflight_routes_probe_and_signed_packages_to_their_own_tools(self) -> None:
+        steps = cmhb.inspect_bundle(REPO_ROOT, require_lbport03=True)["macPreflightSteps"]
+        probe, = (step for step in steps if "LBPORT-03" in step)
+        self.assertIn("probes/library_managed/ios/NovaIosProbe.csproj", probe)
+        self.assertIn("NOVA_LB03", probe)
+        self.assertNotIn("run_device.py", probe)
+        packages, = (step for step in steps if "check_ios_matrix.py" in step)
+        self.assertIn("signed LBSHIP-02", packages)
+        self.assertIn("receipt pins", packages)
+        capture, = (step for step in steps if "run_device.py" in step)
+        self.assertLess(steps.index(probe), steps.index(packages))
+        self.assertLess(steps.index(packages), steps.index(capture))
+        self.assertIn("LBSHIP-02", capture)
+        self.assertIn("iOS 17+ only", capture)
+        self.assertIn("iOS 15.x/16.x use signed distribution", capture)
+        self.assertIn("check_device_matrix.py", capture)
+
+        for step in steps:
+            for path in re.findall(r"[A-Za-z0-9_/]+\.(?:py|csproj|md)\b", step):
+                if "/" in path:
+                    self.assertTrue((REPO_ROOT / path).is_file(), path)
+        for step, script, flags in (
+            (probe, "tests/library/managed/ios/check_probe.py",
+             {"--metadata", "--device-log", "--emit-receipt", "--receipt", "--pin"}),
+            (capture, "tests/library/platform/ios/run_device.py", {"--logs"}),
+        ):
+            self.assertIn(script, step)
+            # Only inspect the CLI parser. Never run a device command in preflight.
+            result = subprocess.run([sys.executable, "-B", script, "--help"], cwd=REPO_ROOT,
+                                    capture_output=True, check=True)
+            self.assertEqual(set(re.findall(r"--[a-z-]+", step)), flags)
+            self.assertTrue(flags <= set(re.findall(r"--[a-z-]+", result.stdout.decode("ascii", "ignore"))))
 
     def test_03_negative_missing_required_file_and_restore(self) -> None:
         with tempfile.TemporaryDirectory(prefix="nova_mac_handoff_miss_") as tmp:

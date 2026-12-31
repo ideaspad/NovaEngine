@@ -514,6 +514,8 @@ void SetGlesBusy(bool busy) noexcept;
 uint32_t GlesResumeCalls() noexcept;
 void* GlesResumeWindow() noexcept;
 const char* GlesSurfaceLog() noexcept;
+const char* GlesContextLog() noexcept;
+uint32_t GlesContextLogCount() noexcept;
 void SetGlesRollbackBehavior(GlesRollbackMode mode) noexcept;
 
 uint32_t GlesCreateSwapchainCalls() noexcept;
@@ -545,9 +547,14 @@ struct Gles3DeviceDesc {
 };
 
 struct Gles3ContextInfo {
+    bool isRealAndroidEgl = true;
+    bool isPbuffer = false;
     bool contextLost = false;
     uint32_t surfaceWidth = 0;
     uint32_t surfaceHeight = 0;
+    char vendor[128] = "Test";
+    char renderer[256] = {'G', 'P', 'U', 34, 92, static_cast<char>(0xc3), static_cast<char>(0xa9)};
+    char version[128] = "OpenGL ES 3.2";
 };
 
 class Gles3Device final : public IDevice {
@@ -599,6 +606,7 @@ private:
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 namespace {
 uint32_t g_liveAllocs = 0;
@@ -622,6 +630,8 @@ void* g_resumeWindow = nullptr;
 nova::ErrorCode g_resumeErr = nova::ErrorCode::None;
 bool g_busy = false;
 char g_surfaceLog[256]{};
+char g_contextLog[2048]{};
+uint32_t g_contextLogCount = 0;
 
 void ReportExtent(nova::rhi::gles3::Gles3ContextInfo& info, uint32_t width, uint32_t height) noexcept {
     if (g_staleQueries) {
@@ -655,11 +665,16 @@ void StubFree(void* ptr, size_t /*bytes*/, size_t /*align*/) noexcept {
 }
 } // namespace
 
-int __android_log_print(int, const char*, const char* fmt, ...) noexcept {
+int __android_log_print(int priority, const char* tag, const char* fmt, ...) noexcept {
+    const bool context = strncmp(fmt, "NOVA_GLES3 ", 11) == 0;
     va_list args;
     va_start(args, fmt);
-    const int count = vsnprintf(g_surfaceLog, sizeof(g_surfaceLog), fmt, args);
+    const int count = context ? vsnprintf(g_contextLog, sizeof(g_contextLog), fmt, args)
+                              : vsnprintf(g_surfaceLog, sizeof(g_surfaceLog), fmt, args);
     va_end(args);
+    if (context && priority == ANDROID_LOG_INFO && tag && strcmp(tag, "NovaGraphics") == 0) {
+        ++g_contextLogCount;
+    }
     return count;
 }
 
@@ -807,6 +822,8 @@ void Reset() noexcept {
     g_resumeErr = ErrorCode::None;
     g_busy = false;
     g_surfaceLog[0] = 0;
+    g_contextLog[0] = 0;
+    g_contextLogCount = 0;
     g_chain = {};
     g_boundSurface = nullptr;
 }
@@ -827,6 +844,8 @@ void SetGlesBusy(bool busy) noexcept { g_busy = busy; }
 uint32_t GlesResumeCalls() noexcept { return g_resumeCalls; }
 void* GlesResumeWindow() noexcept { return g_resumeWindow; }
 const char* GlesSurfaceLog() noexcept { return g_surfaceLog; }
+const char* GlesContextLog() noexcept { return g_contextLog; }
+uint32_t GlesContextLogCount() noexcept { return g_contextLogCount; }
 uint32_t GlesCreateSwapchainCalls() noexcept { return g_createSwapchainCalls; }
 uint32_t GlesResizeSurfaceCalls() noexcept { return g_resizeSurfaceCalls; }
 uint32_t GlesReconfigureCalls() noexcept { return g_reconfigureCalls; }
@@ -869,6 +888,8 @@ void SetVulkanProbe(uint32_t loaderApi, uint32_t instanceAvailable, const nova::
                     nova::rhi::vulkan::PathRequest request = nova::rhi::vulkan::PathRequest::Auto) noexcept;
 void SetVulkanCreateSwapchainError(nova::ErrorCode code) noexcept;
 void SetVulkanReconfigureError(nova::ErrorCode code) noexcept;
+void SetVulkanBusy(bool busy, bool fenceBusy) noexcept;
+uint32_t VulkanAcquireCalls() noexcept;
 
 uint32_t VulkanCreateSwapchainCalls() noexcept;
 uint32_t VulkanSurfaceExtentWidth() noexcept;
@@ -908,14 +929,17 @@ public:
 
     [[nodiscard]] Result<SwapchainHandle> CreateSwapchain(const SwapchainDesc& desc) noexcept;
     [[nodiscard]] Result<void> DestroySwapchain(SwapchainHandle chain) noexcept;
-    [[nodiscard]] Result<void> ReconfigureSwapchain(SwapchainHandle chain, uint32_t width, uint32_t height) noexcept;
-    [[nodiscard]] Result<SwapchainImage> AcquireNextImage(SwapchainHandle chain) noexcept;
+    [[nodiscard]] Result<bool> TryReconfigureSwapchain(SwapchainHandle, uint32_t, uint32_t, SwapchainImage&) noexcept;
+    [[nodiscard]] Result<bool> TryAcquireNextImage(SwapchainHandle, SwapchainImage&) noexcept;
     [[nodiscard]] Result<void> Present(SwapchainHandle chain, const SwapchainImage& image,
                                        SubmissionToken token) noexcept;
     [[nodiscard]] Result<void> Readback(TextureHandle source, Span<uint8_t> bytes) noexcept;
 
 private:
     VulkanDiagnostics* m_diagnostics = nullptr;
+    SwapchainImage m_current{};
+    uint64_t m_generation = 0;
+    bool m_drained = false;
     bool m_lost = false;
     uint32_t m_epoch = 1;
     uint64_t m_submitted = 0;
@@ -952,6 +976,9 @@ uint32_t g_loaderApi = 0;
 uint32_t g_instanceAvailable = 0;
 nova::rhi::vulkan::Adapter g_adapter{};
 nova::rhi::vulkan::PathRequest g_request = nova::rhi::vulkan::PathRequest::Auto;
+bool g_busy = false;
+bool g_fenceBusy = false;
+uint32_t g_acquireCalls = 0;
 uint32_t g_imageCount = 0;
 uint32_t g_transform = 0;
 
@@ -1050,22 +1077,48 @@ Result<void> VulkanDevice::DestroySwapchain(SwapchainHandle /*chain*/) noexcept 
     return {};
 }
 
-Result<void> VulkanDevice::ReconfigureSwapchain(SwapchainHandle /*chain*/, uint32_t /*width*/,
-                                                uint32_t /*height*/) noexcept {
+Result<bool> VulkanDevice::TryReconfigureSwapchain(SwapchainHandle, uint32_t, uint32_t, SwapchainImage& held) noexcept {
+    if (held.valid != m_current.valid || (held.valid && held.texture != m_current.texture)) {
+        return Error{ErrorCode::InvalidHandle};
+    }
+    if (g_busy) {
+        return false;
+    }
+    if (held.valid && !m_drained) {
+        m_drained = true;
+        return false;
+    }
     if (g_reconfigureErr != ErrorCode::None) {
         const ErrorCode err = g_reconfigureErr;
         g_reconfigureErr = ErrorCode::None;
         return Error{err};
     }
-    return {};
+    held = m_current = {};
+    m_drained = false;
+    ++m_generation;
+    return true;
 }
 
-Result<SwapchainImage> VulkanDevice::AcquireNextImage(SwapchainHandle /*chain*/) noexcept {
-    return SwapchainImage{true, m_epoch, 0u, TextureHandle{11u}, TextureViewHandle{21u}};
+Result<bool> VulkanDevice::TryAcquireNextImage(SwapchainHandle, SwapchainImage& held) noexcept {
+    if (held.valid != m_current.valid || (held.valid && held.texture != m_current.texture)) {
+        return Error{ErrorCode::InvalidHandle};
+    }
+    if (g_busy) {
+        return false;
+    }
+    if (!held.valid) {
+        ++g_acquireCalls;
+        held = m_current = {true, m_epoch, 0u, TextureHandle{11u + m_generation}, TextureViewHandle{21u + m_generation}};
+    }
+    return !g_fenceBusy;
 }
 
-Result<void> VulkanDevice::Present(SwapchainHandle /*chain*/, const SwapchainImage& /*image*/,
-                                   SubmissionToken token) noexcept {
+Result<void> VulkanDevice::Present(SwapchainHandle, const SwapchainImage& image, SubmissionToken token) noexcept {
+    if (!m_current.valid || image.texture != m_current.texture || g_fenceBusy) {
+        return Error{ErrorCode::InvalidHandle};
+    }
+    m_current = {};
+    m_drained = false;
     m_submitted = token.value;
     return {};
 }
@@ -1086,6 +1139,9 @@ void Reset() noexcept {
     g_instanceAvailable = 0;
     g_adapter = {};
     g_request = rhi::vulkan::PathRequest::Auto;
+    g_busy = false;
+    g_fenceBusy = false;
+    g_acquireCalls = 0;
     g_imageCount = 0;
     g_transform = 0;
     g_createSwapchainErr = ErrorCode::None;
@@ -1116,6 +1172,8 @@ void SetVulkanProbe(uint32_t loaderApi, uint32_t instanceAvailable, const rhi::v
 
 void SetVulkanCreateSwapchainError(ErrorCode code) noexcept { g_createSwapchainErr = code; }
 void SetVulkanReconfigureError(ErrorCode code) noexcept { g_reconfigureErr = code; }
+void SetVulkanBusy(bool busy, bool fenceBusy) noexcept { g_busy = busy; g_fenceBusy = fenceBusy; }
+uint32_t VulkanAcquireCalls() noexcept { return g_acquireCalls; }
 uint32_t VulkanCreateSwapchainCalls() noexcept { return g_createSwapchainCalls; }
 uint32_t VulkanSurfaceExtentWidth() noexcept { return g_boundSurface ? g_boundSurface->Extent().width : 0u; }
 uint32_t VulkanSurfaceExtentHeight() noexcept { return g_boundSurface ? g_boundSurface->Extent().height : 0u; }

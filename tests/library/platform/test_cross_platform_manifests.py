@@ -625,7 +625,7 @@ def _fake_lstat_for(target_path: Path, *, mode: int, file_attrs: int = 0):
     return fake_lstat
 
 
-def _fake_os_lstat_for(target_path: Path, *, mode: int, file_attrs: int = 0):
+def _fake_os_lstat_for(target_path: Path, *, mode: int, file_attrs: int = 0, reparse_tag: int = 0):
     real_os_lstat = os.lstat
     target_norm = os.path.normcase(str(target_path))
 
@@ -634,6 +634,7 @@ def _fake_os_lstat_for(target_path: Path, *, mode: int, file_attrs: int = 0):
             return types.SimpleNamespace(
                 st_mode=mode,
                 st_file_attributes=file_attrs,
+                st_reparse_tag=reparse_tag,
                 st_size=0,
             )
         return real_os_lstat(path, *args, **kwargs)
@@ -1106,10 +1107,14 @@ class PreResolveSymlinkAndReparsePointTests(unittest.TestCase):
 
         # Intermediate directory junction/reparse rejected even when target stays inside root
         if hasattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT"):
-            with patch.object(
-                os, "lstat", _fake_os_lstat_for(sub, mode=stat.S_IFDIR | 0o755, file_attrs=self.reparse_flag)
-            ), self.assertRaisesRegex(path_safety.PathTraversalError, "Symlink or junction rejected"):
-                path_safety.safe_join(root_dir, "sub/item.json")
+            # Python 3.12+ checks the junction tag before the generic reparse attribute.
+            tags = (0, stat.IO_REPARSE_TAG_MOUNT_POINT) if hasattr(stat, "IO_REPARSE_TAG_MOUNT_POINT") else (0,)
+            for tag in tags:
+                fake = _fake_os_lstat_for(sub, mode=stat.S_IFDIR | 0o755,
+                                          file_attrs=self.reparse_flag, reparse_tag=tag)
+                with self.subTest(tag=tag), patch.object(os, "lstat", fake), \
+                        self.assertRaisesRegex(path_safety.PathTraversalError, "Symlink or junction rejected"):
+                    path_safety.safe_join(root_dir, "sub/item.json")
 
         # Leaf symlink rejected
         with patch.object(Path, "is_symlink", lambda self_p: os.path.normcase(str(self_p)) == os.path.normcase(str(leaf))), \

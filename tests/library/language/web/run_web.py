@@ -5,12 +5,15 @@ ILLink package feed. Reuse the same Game.cs and V04 inputs as the CoreCLR test.
 Only publish and offline link checks run here. Use verify.py for CPU execution.
 """
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
+import tempfile
 
 from signatures import audit
 from verify import digest, inventory, require
@@ -18,6 +21,38 @@ from verify import digest, inventory, require
 
 HERE = Path(__file__).resolve().parent
 SOURCE = ("Browser.cs", "Browser.csproj", "CMakeLists.txt", "web_host.cpp", "wwwroot/index.html", "wwwroot/main.js")
+
+
+@contextmanager
+def cmake_work(work, *, cache):
+    # A detached consumer with explicit --game and --vectors is also supported.
+    # Do not require or search for an engine checkout when running that copy.
+    if HERE.parts[-4:] == ("tests", "library", "language", "web"):
+        builder = HERE.parents[3] / "tools/project_builder"
+        if (builder / "nova_builder/cmake_work.py").is_file():
+            sys.path.insert(0, str(builder))
+            try:
+                from nova_builder.cmake_work import cmake_work as checkout_work
+            finally:
+                sys.path.pop(0)
+            with checkout_work(work, cache=cache) as scratch:
+                yield scratch
+            return
+    if os.name != "nt" or str(work).isascii():
+        yield work
+        return
+    # In detached mode EM_CACHE is copied below this same scratch directory.
+    for base in (Path(tempfile.gettempdir()).resolve(), *work.parents):
+        if not str(base).isascii() or base.is_relative_to(cache):
+            continue
+        try:
+            temp = tempfile.TemporaryDirectory(prefix="nova-web-", dir=base)
+        except OSError:
+            continue
+        with temp as scratch:
+            yield Path(scratch)
+        return
+    raise OSError("No writable temporary directory usable by Windows CMake")
 
 
 def write(path, data):
@@ -29,7 +64,7 @@ def parse():
     for key in ("runtime", "halo", "language", "emscripten", "build-node", "cache", "feed", "work"):
         parser.add_argument("--" + key, type=Path, required=True)
     parser.add_argument("--game", type=Path, default=HERE.parent / "coreclr/Game.cs")
-    parser.add_argument("--vectors", type=Path, default=HERE.parents[1] / "embed/contract")
+    parser.add_argument("--vectors", type=Path, default=HERE.parent.parent / "embed/contract")
     parser.add_argument("--strict", action="store_true", help="fail on publish warnings and missing managed lines")
     args = parser.parse_args()
     for key, value in vars(args).items():
@@ -41,19 +76,21 @@ def parse():
     return args
 
 
-def setup(args):
+def setup(args, scratch):
     work, em = args.work, args.emscripten
     home, temp = work / "home", work / "temp"
     home.mkdir()
     temp.mkdir()
-    shutil.copytree(args.cache, work / "cache")
+    cache = scratch / "cache"
+    require(not cache.resolve().is_relative_to(args.cache.resolve()), "cache copy would overlap its input")
+    shutil.copytree(args.cache, cache)
     env = os.environ.copy()
     for key in ("CMAKE_PREFIX_PATH", "CMAKE_TOOLCHAIN_FILE", "CXXFLAGS", "LDFLAGS", "EMCC_CFLAGS",
                 "CPLUS_INCLUDE_PATH", "CPATH", "LIBRARY_PATH", "NODE_OPTIONS", "NODE_PATH"):
         env.pop(key, None)
     env.update(HOME=str(home), USERPROFILE=str(home), APPDATA=str(home), LOCALAPPDATA=str(home),
                TEMP=str(temp), TMP=str(temp), TMPDIR=str(temp), PYTHONDONTWRITEBYTECODE="1",
-               EM_CACHE=str(work / "cache"), EMCC_CORES="1", BINARYEN_CORES="1", DOTNET_PROCESSOR_COUNT="1",
+               EM_CACHE=str(cache), EMCC_CORES="1", BINARYEN_CORES="1", DOTNET_PROCESSOR_COUNT="1",
                DOTNET_CLI_HOME=str(home), DOTNET_NOLOGO="1", DOTNET_CLI_TELEMETRY_OPTOUT="1",
                DOTNET_GENERATE_ASPNET_CERTIFICATE="false", DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE="1",
                DOTNET_CLI_USE_MSBUILD_SERVER="0", MSBUILDDISABLENODEREUSE="1", UseSharedCompilation="false",
@@ -71,14 +108,21 @@ def setup(args):
 
 def main():
     args = parse()
+    args.work.mkdir(parents=True)
+    with cmake_work(args.work, cache=args.cache) as scratch:
+        return build_consumer(args, scratch)
+
+
+def build_consumer(args, scratch):
     work = args.work
-    work.mkdir(parents=True)
-    env = setup(args)
+    env = setup(args, scratch)
     logs = work / "logs"
     logs.mkdir()
 
     def run(label, *args, cwd=work, reject=None):
         cmd = list(map(str, args))
+        if cmd[0] == "cmake":
+            cwd = scratch
         result = subprocess.run(cmd, cwd=cwd, env=env, timeout=1800, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         log = logs / (label + ".log")
         log.write_bytes(result.stdout)

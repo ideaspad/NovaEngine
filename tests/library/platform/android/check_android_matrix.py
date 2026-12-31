@@ -42,6 +42,7 @@ REQUIRED_VARIANTS = tuple(
 )
 COMMON_NATIVE_TOOL_KEYS = ("cmake", "ninja", "ndkToolchain", "aapt2")
 _RESOURCE_ROLES = ("resources", "world_resources")
+_HALO_ARCHIVE = "sdk/ship/lib/libnova_halo.a"
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
 _GLES_LIBS = ("libGLESv3.so", "libGLESv2.so", "libGLESv1_CM.so", "libEGL.so")
@@ -122,9 +123,19 @@ def kit_input(folder: Path, pin: str, *, check_templates: bool = True) -> dict:
     require(isinstance(files, dict), f"missing files map in {folder / 'kit.json'}")
     builder._match(builder._files(folder, exclude="kit.json"), files, folder)
 
+    language_path = "sdk/language/share/NovaLanguage/manifest.json"
+    require(language_path in files, "Android kit missing Language manifest")
+    manifest = _unique_json_loads((folder / language_path).read_bytes(), language_path)
+    require(
+        manifest.get("platform") == "android" and manifest.get("buildId") == kit["languageBuildId"],
+        "Android kit Language manifest mismatch",
+    )
+    require(
+        (_HALO_ARCHIVE in files) == builder._has_halo(manifest),
+        "Android kit Halo archive disagrees with Language manifest",
+    )
     common_archives = (
         "sdk/runtime/lib/libnova_runtime.a",
-        "sdk/ship/lib/libnova_halo.a",
         "sdk/language/lib/libnova_language.a",
         "sdk/world/lib/libnova_world.a",
         "sdk/resources/lib/libnova_resources.a",
@@ -196,13 +207,15 @@ def check_libraries(backend: str, profile: str, language: str, libraries: dict, 
     resources = "resources" if profile == "development" else shipping_resources
     roles = (
         ("runtime", "runtime"),
-        ("ship", "halo"),
         ("language", "language"),
         ("world", "world"),
         *((resources, role) for role in _RESOURCE_ROLES),
         (f"graphics/{backend}/{tier}", "graphics"),
     )
     expected = {f"{directory}/lib/libnova_{role}.a" for directory, role in roles}
+    # kit_input already bound this archive to the pinned Language profile.
+    if _HALO_ARCHIVE in installed:
+        expected.add(_HALO_ARCHIVE.removeprefix("sdk/"))
     require(libraries.keys() == expected, f"wrong Android archive set for {backend}/{profile}/{language}: {sorted(libraries.keys())}")
     for name, digest in libraries.items():
         require(

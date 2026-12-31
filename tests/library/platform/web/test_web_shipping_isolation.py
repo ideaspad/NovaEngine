@@ -34,10 +34,10 @@ if str(_BUILDER_DIR) not in sys.path:
 
 import check_shipping_isolation as csi
 from nova_builder import platform_web as web
+from historical_inputs import web_inputs
 
-_FROZEN_B3_DIR = Path("F:/NovaRuns/SHIP27/desktop-w2-b3")
-_FROZEN_B3_MATRIX = _FROZEN_B3_DIR / "matrix.json"
-_FROZEN_B3_MATRIX_PIN = "7d3c6ee8517a18310e8a46843c12a6c97a6f18ee3d431930c8c1130b2f632ec1"
+_FROZEN_B3_MATRIX, _FROZEN_B3_MATRIX_PIN = web_inputs()
+_FROZEN_B3_DIR = _FROZEN_B3_MATRIX.parent
 
 
 def _sha256_bytes(data: bytes) -> str:

@@ -615,7 +615,104 @@ void RoundRobin(Args args) noexcept {
     app.Finish();
 }
 
+void ColdTickets(Args args) noexcept {
+    App app{};
+    app.Open(args);
+    constexpr uint32_t count = 8;
+    Receiver sinks[count]{};
+    Ticket tickets[count]{};
+    for (uint32_t i = 0; i < count; ++i) {
+        sinks[i].Subscribe(app, Key{kFirst.guid + i, 0, 0, Kind::Texture});
+        tickets[i] = app.Take();
+    }
+    const uint64_t baseline = app.State().readBytes;
+    for (uint32_t i = count; i; --i) {
+        OK(RunWork(app.Data(), tickets[i - 1]));
+    }
+    const uint64_t bytes = app.files.Count(File::OnDemand).bytes;
+    printf("cold tickets=%u bytes=%llu\n", count, static_cast<unsigned long long>(bytes));
+    REQUIRE(bytes == 5304 + (count - 1) * kBlockBytes);
+    app.PumpJobs(count, count);
+    REQUIRE(app.State().readBytes == baseline + bytes && !app.State().reserved);
+    app.Tick();
+    for (const Receiver& sink : sinks) {
+        sink.Success();
+    }
+    app.Finish();
+}
+
+#if defined(_WIN32)
+void ColdWorkers(Args args) noexcept {
+    enum class Mode { Success, CancelScan, Corrupt, CancelBoth, CorruptFirst };
+    constexpr Mode modes[]{Mode::Success, Mode::CancelScan, Mode::Corrupt, Mode::CancelBoth, Mode::CorruptFirst};
+    for (Mode mode : modes) {
+        App app{};
+        app.Open(args);
+        Receiver first{}, second{}, retry{};
+        first.Subscribe(app);
+        second.Subscribe(app, kSecond);
+        Gates gates(app);
+        gates.lanes[0].Begin(app, app.Take());
+        gates.lanes[1].Begin(app, app.Take());
+        if (mode == Mode::CancelScan || mode == Mode::CancelBoth) {
+            first.CancelNow();
+            REQUIRE(!app.files.cancels);
+        }
+        if (mode == Mode::CancelBoth) {
+            second.CancelNow();
+            REQUIRE(app.files.cancels == 2);
+        }
+        if (mode != Mode::CorruptFirst) {
+            gates.lanes[1].Join();
+            // The range read has returned but the package digest is still outstanding.
+            if (mode != Mode::CancelBoth) {
+                app.PumpJobs(0, 2);
+                REQUIRE(app.State().active == 184 && app.State().reserved == 2 * kBlockBytes);
+            }
+        }
+        const bool corrupt = mode == Mode::Corrupt || mode == Mode::CorruptFirst;
+        if (corrupt) {
+            app.files.at = 5303;
+            app.files.corrupt = File::OnDemand;
+        }
+        gates.lanes[0].Join();
+        if (mode == Mode::CorruptFirst) {
+            app.PumpJobs(1);
+            gates.lanes[1].Join();
+            app.PumpJobs(1);
+        } else {
+            app.PumpJobs(2, 2);
+        }
+        REQUIRE(!app.State().reserved && !app.State().scratch);
+        REQUIRE(app.files.Count(File::OnDemand).bytes == 5304 + kBlockBytes);
+        app.Tick();
+        if (corrupt) {
+            REQUIRE(first.received.fault == Fault::Digest && second.received.fault == Fault::Digest);
+            REQUIRE(app.State().active == 184);
+            app.files.corrupt = File::None;
+            retry.Subscribe(app, kSecond);
+            app.Complete();
+            app.Tick();
+            retry.Success(1);
+            REQUIRE(app.files.Count(File::OnDemand).bytes == 2 * 5304 + kBlockBytes);
+        } else if (mode == Mode::CancelBoth) {
+            REQUIRE(app.State().late == 2 && app.State().active == 184);
+        } else {
+            if (mode == Mode::Success) {
+                first.Success();
+            }
+            second.Success();
+        }
+        app.Finish();
+    }
+}
+#endif
+
 void Overlap(Args args) noexcept {
+    ColdTickets(args);
+#if defined(_WIN32)
+    ColdWorkers(args);
+#endif
     RoundRobin(args);
     App app{};
     app.Open(args);

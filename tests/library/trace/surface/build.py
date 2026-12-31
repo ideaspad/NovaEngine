@@ -39,9 +39,12 @@ def verify(target, build):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", choices=("windows", "web"), required=True)
+    parser.add_argument("--vs-root", type=Path, help="absolute VS 2022 installation for Windows")
     for key in ("sdk", "out", "node", "emscripten", "cache"):
         parser.add_argument("--" + key, type=Path, required=key in ("sdk", "out"))
     args = parser.parse_args()
+    if args.vs_root and (args.target != "windows" or not args.vs_root.is_absolute()):
+        parser.error("--vs-root requires an absolute Windows toolchain path and cannot be used with Web")
     args.sdk = args.sdk.resolve(strict=True)
     out = args.out.resolve()
     tools = [args.node, args.emscripten, args.cache]
@@ -69,7 +72,7 @@ def main():
         run = wasm.run
         flags = wasm.flags
     else:
-        run = shared.embed.Run(out)
+        run = shared.embed.Run(out, vs_root=args.vs_root)
         flags = ["-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"]
     packages = {"NovaRuntime": "runtime", "NovaWorld": "world", "NovaResources": "resources",
                 "NovaGraphics": "graphics/dev", "NovaTrace": "trace/dev"}

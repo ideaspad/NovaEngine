@@ -19,7 +19,7 @@ HOST CONTRACT ONLY / PASSED_OFFLINE_ONLY / MAC-HANDOFF-REQUIRED:
        - All 8 LIB backend hooks + PollShutdown wiring + main-thread +
          @autoreleasepool hygiene.
        - MTLPixelFormatBGRA8Unorm + framebufferOnly=YES + logical RGBA8Unorm
-         swapchain parity + honest Status::Unsupported on Present readback.
+         framebuffer-only swapchain and synchronous offscreen capture.
        - Rejects OpenGL ES, GLKit, MoltenVK, Vulkan, runtime MSL source
          compilation, and unconditional Apple4+ / Metal 3+ / iOS 16+ APIs.
     3. Build & release .ipa / .app layout:
@@ -523,11 +523,31 @@ def audit_metal_backend(backend_text: str, *, label: str = REL_BACKEND) -> tuple
         ("MISSING_AUTORELEASEPOOL", "@autoreleasepool",
          "metal.mm must wrap Metal/Objective-C work in @autoreleasepool"),
         ("MISSING_PRESENT_READBACK_GUARD", "rhi::TextureUsage::Present",
-         "metal.mm ReadPixels must detect TextureUsage::Present drawables and return Status::Unsupported"),
+         "metal.mm must reject drawable textures as direct blit sources"),
+        ("MISSING_CAPTURE_RESET", "ReleaseMetalCapture(backend)",
+         "metal.mm must retire the old capture attachments on resize"),
     )
     for code, token, msg in required_invariants:
         if token not in stripped_keep_str:
             findings.append(Finding(code, label, 1, msg))
+
+    # The host runner records the real RHI passes. The Objective-C++ bridge
+    # itself is outside that executable, so separately guard its readback order.
+    body = stripped.partition("Status ReadPixels(")[2].partition("bool ConfirmLost(")[0]
+    capture_order = (
+        "OwnsImage(*host, image)", "ticket.MatchesEpoch(image.epoch)", "ticket != host->device->LastSubmittedToken()",
+        "source = backend.capture.texture", "source == image.texture", "rhi::TextureUsage::Present",
+        "rhi::TextureUsage::CopySrc", "return Status::Unsupported", "host->device->WaitIdle()",
+        "!host->device->IsComplete(ticket)", "host->device->Readback(source,",
+    )
+    for token in capture_order:
+        _, found, body = body.partition(token)
+        if not found:
+            findings.append(Finding("INVALID_CAPTURE_ORDER", label, 1,
+                                    f"Metal must read the completed offscreen frame before Present. Expected {token}"))
+            break
+    if re.search(r"\bReadback\s*\(\s*image\s*\.\s*texture\b", stripped):
+        findings.append(Finding("DIRECT_DRAWABLE_READBACK", label, 1, "Never blit directly from the drawable"))
 
     # Forbidden APIs (OpenGLES, MoltenVK, runtime MSL compile, Apple4+/Metal3+/iOS 16+ APIs).
     for code, pat, msg in FORBIDDEN_BACKEND_PATTERNS:

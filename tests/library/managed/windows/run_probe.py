@@ -30,7 +30,21 @@ def run(log, args, *, code=0, marker="", success=False):
     return result.stdout
 
 
-def build(log, where, sdk):
+def generator_args(ninja):
+    if not ninja:
+        return ["-G", "Visual Studio 17 2022", "-A", "x64"]
+    # Keep the existing Release/ layout and use the active x64 developer environment.
+    options = ["-G", "Ninja Multi-Config"]
+    for binary, key in (("cl.exe", "CMAKE_CXX_COMPILER"), ("ninja.exe", "CMAKE_MAKE_PROGRAM")):
+        path = shutil.which(binary)
+        if not path or ";" in path:
+            raise RuntimeError(f"--ninja requires {binary} on PATH in an MSVC x64 developer environment")
+        options.append(f"-D{key}:FILEPATH={Path(path).resolve(strict=True).as_posix()}")
+    return options
+
+
+def build(log, where, sdk, *, ninja=False):
+    generator = generator_args(ninja)
     dotnet = Path(shutil.which("dotnet") or "dotnet.exe").resolve(strict=True)
     runtimes = run(log, [dotnet, "--list-runtimes"])
     versions = re.findall(r"^Microsoft.NETCore.App (10\.0\.\d+) ", runtimes, re.MULTILINE)
@@ -47,7 +61,7 @@ def build(log, where, sdk):
     app = native / "Release"
     run(log, ["cmake", "--version"])
     run(log, [dotnet, "--version"])
-    run(log, ["cmake", "-S", PROJECT, "-B", native, "-G", "Visual Studio 17 2022", "-A", "x64",
+    run(log, ["cmake", "-S", PROJECT, "-B", native, *generator,
               f"-DNovaRuntime_DIR={sdk / 'lib/cmake/NovaRuntime'}", f"-DHOSTFXR_INCLUDE={headers}"])
     run(log, ["cmake", "--build", native, "--config", "Release", "--verbose"])
     run(log, [dotnet, "build", PROJECT / "Probe.csproj", "-c", "Release", "--artifacts-path",
@@ -92,6 +106,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sdk", required=True, type=Path, help="Installed NovaRuntime prefix")
     parser.add_argument("--run", required=True, type=Path, help="New directory outside the source tree")
+    parser.add_argument("--ninja", action="store_true",
+                        help="Use Ninja Multi-Config in a configured x64 MSVC v143 developer environment")
     args = parser.parse_args()
     where = args.run.resolve()
     if os.name != "nt" or where.is_relative_to(ROOT):
@@ -103,7 +119,7 @@ def main():
     os.environ["NUGET_PACKAGES"] = str(where / "packages")
     with (where / "probe.log").open("x", encoding="utf-8") as log:
         print(platform.platform(), platform.machine(), file=log)
-        app, hostfxr = build(log, where, args.sdk.resolve(strict=True))
+        app, hostfxr = build(log, where, args.sdk.resolve(strict=True), ninja=args.ninja)
         verify(log, app, hostfxr)
     print(f"LBPORT-01 PASS {log.name}")
 

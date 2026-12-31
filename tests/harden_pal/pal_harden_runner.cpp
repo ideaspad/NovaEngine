@@ -2715,6 +2715,48 @@ PAL_NOINLINE void RunAsyncSlots8E(TrackedAllocator& alloc, SuiteCounters& s, Asy
     }
 }
 
+PAL_NOINLINE void RunAsyncSlots8F(TrackedAllocator& alloc, SuiteCounters& s, AsyncSlotsSuiteResult& out) {
+    CallbackLedger original;
+    CallbackLedger refill;
+    pal::AsyncReadConfig cfg{};
+    cfg.maxPumpDeliveryBytes = 3;
+    pal::AsyncReadQueue queue(alloc.Context(), cfg);
+    const uint8_t bytes[] = {1, 2, 3, 4};
+    const auto submitReady = [&queue, &alloc, &bytes](CallbackLedger& ledger, size_t count) {
+        Result<pal::Ticket> ticket = queue.Submit("res://fixture", count, ledger.MakeCallback());
+        return ticket.IsOk() &&
+               queue.CompleteFromProducer(ticket.Value(), MakeBytesResult(alloc.Context(), {bytes, count}));
+    };
+    // Every Pump frees just one slot. Keep refilling it, even when the oldest
+    // waiting request is larger than the budget and must be delivered alone.
+    for (size_t i = 0; i < pal::kAsyncReadSlots; ++i) {
+        PAL_CHECK(s, submitReady(original, i + 1 == pal::kAsyncReadSlots ? 4u : 3u), "8F fill ready slots");
+    }
+    for (size_t i = 0; i <= pal::kAsyncReadSlots; ++i) {
+        const uint64_t allocs = alloc.TotalAllocs();
+        queue.Pump();
+        PAL_CHECK(s, alloc.TotalAllocs() == allocs && queue.Metrics().deliveredCount == i + 1,
+                  "8F each budgeted Pump delivers exactly one payload without allocating");
+        if (i < pal::kAsyncReadSlots) {
+            PAL_CHECK(s, submitReady(refill, 3), "8F refill freed slot");
+        }
+    }
+    PAL_CHECK(s, original.invoked == pal::kAsyncReadSlots && original.lastBytesSize == 4,
+              "8F continuous slot reuse cannot starve a waiting payload");
+    for (size_t i = 1; i < pal::kAsyncReadSlots; ++i) {
+        queue.Pump();
+    }
+    PAL_CHECK(s, queue.IsDrained() && refill.invoked == pal::kAsyncReadSlots &&
+                     original.destroyed == original.created && refill.destroyed == refill.created,
+              "8F all original and refill callbacks drain exactly once");
+    PAL_CHECK(s, submitReady(original, 4) && submitReady(refill, 0), "8F oversized followed by empty payload");
+    queue.Pump();
+    PAL_CHECK(s, queue.IsDrained() && refill.lastBytesSize == 0 && refill.invoked == pal::kAsyncReadSlots + 1,
+              "8F zero-byte completion costs no budget even after a single oversized delivery");
+    out.delivered += queue.Metrics().deliveredCount;
+    s.hash.MixU64(queue.Metrics().pumpCalls);
+}
+
 PAL_NOINLINE AsyncSlotsSuiteResult RunAsyncSlotsSuite(TrackedAllocator& alloc) {
     AsyncSlotsSuiteResult out;
     SuiteCounters& s = out.counters;
@@ -2724,6 +2766,7 @@ PAL_NOINLINE AsyncSlotsSuiteResult RunAsyncSlotsSuite(TrackedAllocator& alloc) {
     RunAsyncSlots8C(alloc, s, out);
     RunAsyncSlots8D(alloc, s, out);
     RunAsyncSlots8E(alloc, s, out);
+    RunAsyncSlots8F(alloc, s, out);
     PAL_CHECK(s, alloc.ActiveCount() == allocBefore, "Suite 8 zero allocator leak");
     return out;
 }

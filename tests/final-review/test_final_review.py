@@ -745,6 +745,16 @@ class AuditTests(unittest.TestCase):
             "tests/harden_kernel/verify_fixed_step.py": "legacy_or_manual_probe",
             "tests/reload_dascript/verify_web_reload.py": "device_or_external_blocked",
             "tests/presentation/integration/verify_property_frames.py": "legacy_or_manual_probe",
+            "ci/library/verify_host.py": "device_or_external_blocked",
+            "ci/library/verify_game.py": "device_or_external_blocked",
+            "tests/refactor/acceptance/placement/verify_intent.py": "device_or_external_blocked",
+            "tests/refactor/consumer/reopen/verify.py": "device_or_external_blocked",
+            "tests/refactor/edits/verify_merge.py": "device_or_external_blocked",
+            "tests/refactor/targets/ios/handoff/verify.py": "device_or_external_blocked",
+            "tests/refactor/targets/web/verify.py": "device_or_external_blocked",
+            "tests/refactor/targets/web/verify_mobile.py": "device_or_external_blocked",
+            "tools/authoring/verify.py": "legacy_or_manual_probe",
+            "tests/library/starfall/flight/verify.py": "device_or_external_blocked",
             "tests/library/language/desktop/verify_changes.py": "legacy_or_manual_probe",
             "tests/library/language/web/verify.py": "device_or_external_blocked",
             "tests/library/platform/android/repeat/verify_repeat.py": "device_or_external_blocked",
@@ -760,6 +770,11 @@ class AuditTests(unittest.TestCase):
         for ignored in ("tests/final-review/verify.py", "tests/harden_kernel/test_step.py"):
             frozen[ignored] = "b" * 64
         unknown = [
+            "ci/library/verify_game_extra.py",
+            "tests/refactor/targets/web/verify_future.py",
+            "tools/authoring/verify_extra.py",
+            "tests/library/starfall/flight/verify_extra.py",
+            "tests/library/starport/verify.py",
             "tests/harden_kernel/verify_fixed_step_v2.py",
             "tests/reload_dascript/new_target/verify.py",
             "tests/reload_dascript/verify_web_reload_extra.py",

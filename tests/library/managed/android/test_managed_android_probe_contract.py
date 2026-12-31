@@ -55,11 +55,13 @@ def _make_probe_build_dir(
     root: Path,
     *,
     package: str = "org.novaengine.lbport04.run0123456789ab",
-    apk_rel: str = "android/bin/Debug/net10.0-android/android-arm64/org.novaengine.lbport04-Signed.apk",
+    apk_rel: str | None = None,
     apk_bytes: bytes | None = None,
     override_sha: str | None = None,
 ) -> tuple[Path, Path, dict]:
     out = root / "probe_run"
+    if apk_rel is None:
+        apk_rel = f"android/bin/Debug/net10.0-android/android-arm64/{package}-Signed.apk"
     apk_path = out / apk_rel
     apk_path.parent.mkdir(parents=True, exist_ok=True)
     if apk_bytes is None:
@@ -74,7 +76,7 @@ def _make_probe_build_dir(
         "apk": apk_rel,
         "bytes": len(apk_bytes),
         "sha256": override_sha or _sha256_bytes(apk_bytes),
-        "native": _sha256_bytes(b"libnova_transport.so"),
+        "native": _sha256_bytes(b"\x7fELF\x02\x01" + b"\x00" * 58),
     }
     (out / "build.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return out, apk_path, manifest
@@ -145,10 +147,15 @@ class _MockProbeAdb:
 
         if args == ["version"]:
             return "Android Debug Bridge version 1.0.41\n"
+        if args == ["get-state"]:
+            return "device\n"
         if args[:2] == ["shell", "getprop"]:
             prop = args[2]
             values = {
                 "ro.product.model": "22041216C",
+                "ro.product.manufacturer": "Redmi",
+                "ro.hardware": "mt6895",
+                "ro.build.version.release": "14",
                 "ro.build.version.sdk": "34",
                 "ro.build.fingerprint": "Redmi/xaga/xaga:14/UP1A/1:user/release-keys",
                 "ro.product.cpu.abi": self.abi,
@@ -167,6 +174,10 @@ class _MockProbeAdb:
         if args[0] == "uninstall":
             self.uninstalled = True
             return "Success\n" if self.uninstall_ok else "Failure [DELETE_FAILED_INTERNAL_ERROR]\n"
+        if args[-1] == "android.intent.category.HOME":
+            self._stage = 2
+            self._emit(self.pid_initial, f"paused token={self.pause1_token}")
+            return "Status: ok\nComplete\n"
         if args[:3] == ["shell", "am", "start"]:
             if "--es" in args:
                 nonce_idx = args.index("--es") + 2
@@ -346,6 +357,7 @@ class RunAndroidVerifyMockAdbTests(unittest.TestCase):
     def _run_verify(self, out: Path, mock_adb: _MockProbeAdb, *, serial: str | None = None, port: str = "5037") -> tuple[str, str]:
         args = argparse.Namespace(
             adb=Path("adb"),
+            pin=_sha256_bytes((out / "build.json").read_bytes()), pause="keyevent",
             port=port,
             serial=serial if serial is not None else mock_adb.serial,
         )
@@ -541,7 +553,7 @@ class RunAndroidVerifyMockAdbTests(unittest.TestCase):
             [
                 sys.executable, "-B", str(_RUN_ANDROID_PY),
                 "--run", str(in_repo_dir),
-                "device", "--adb", "adb", "--serial", "PHYS01",
+                "device", "--adb", "adb", "--serial", "PHYS01", "--pin", "0" * 64,
             ],
             capture_output=True, text=True, check=False,
         )

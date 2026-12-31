@@ -1007,9 +1007,23 @@ class TestLifecycleFlagsInputAndStatusParity(unittest.TestCase):
         self.assertEqual(ios_cs_consts["StatusPending"], status["Pending"])
         self.assertEqual(ios_cs_consts["StatusCancelled"], status["Cancelled"])
 
-        # Android MainActivity.cs & native_activity.cpp drain loop checks Status::Pending (1).
-        self.assertIn(f"while (NovaAndroidStop() == {status['Pending']})", ANDROID_CS.read_text(encoding="utf-8"))
-        self.assertIn(f"while (NovaAndroidStop() == {status['Pending']})", ANDROID_NATIVE_CPP.read_text(encoding="utf-8"))
+        # Both Android hosts use named status values. Their Activity contract
+        # suites drive the Pending path across 1025 separate frame callbacks.
+        for path, parser, prefix in (
+            (ANDROID_CS, _parse_cs_consts, ""),
+            (ANDROID_NATIVE_CPP, _parse_cpp_int_constants, "k"),
+        ):
+            with self.subTest(host=path.name):
+                source = _strip_comments(path.read_text(encoding="utf-8"))
+                constants = parser(source)
+                for name in ("Pending", "Capacity", "Cancelled"):
+                    self.assertEqual(constants[prefix + name], status[name])
+                self.assertRegex(
+                    source,
+                    r"\bint\s+(\w+)\s*=\s*NovaAndroidStop\s*\(\s*\)\s*;\s*"
+                    rf"[\w.]+\s*=\s*\1\s*==\s*{prefix}Pending\s*;",
+                )
+                self.assertNotRegex(source, r"\bwhile\s*\(\s*NovaAndroidStop\s*\(")
 
         # Web main.js checks Pending (1), Capacity (6), and Cancelled (8).
         web_js = WEB_MAIN_JS.read_text(encoding="utf-8")

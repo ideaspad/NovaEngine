@@ -242,18 +242,21 @@ uint32_t FrameCallbacks() noexcept;
 const char* LogLine(uint32_t index) noexcept;
 
 nova::RuntimeToken CurrentRuntime() noexcept;
+nova::InputEdge RoutedEdge(uint32_t index) noexcept;
 uint32_t ResizeCount() noexcept;
 uint32_t RecoverCount() noexcept;
 uint32_t StopCount() noexcept;
 uint64_t LastSurfaceGeneration() noexcept;
 
 void SetNextOpenStatus(nova::Status status) noexcept;
+void FailNextAttach() noexcept;
 void SetNextRecoverStatus(nova::Status status) noexcept;
 void SetNextTickLoss(bool closedReport) noexcept;
 enum class TickFault { None, Before, Game, Submit, Present, Readback, Both, Report, Pixels };
 void SetNextTickFault(TickFault fault) noexcept;
 void SetNextTickPending() noexcept;
 void SetStopPendingCalls(uint32_t count) noexcept;
+void FailNextRelease() noexcept;
 
 void PushMotionEvent(AInputQueue& queue, int32_t action, int32_t pointerId, float x, float y) noexcept;
 
@@ -722,6 +725,8 @@ nova::graphics::Display g_display{};
 nova::app::State g_state{};
 nova::graphics::Stats g_gpu{};
 nova::RuntimeToken g_runtime{};
+nova::InputEdge g_edges[nova::kInputCapacity]{};
+uint32_t g_edgeCount = 0;
 uint64_t g_lastSurfaceGen = 0;
 uint64_t g_submission = 0;
 uint32_t g_resizeCount = 0;
@@ -729,6 +734,7 @@ uint32_t g_recoverCount = 0;
 uint32_t g_stopCount = 0;
 
 nova::Status g_nextOpenStatus = nova::Status::Ok;
+bool g_failAttach = false;
 nova::Status g_nextRecoverStatus = nova::Status::Ok;
 using nova::test_stubs::TickFault;
 TickFault g_nextTickFault = TickFault::None;
@@ -736,6 +742,7 @@ bool g_nextTickPending = false;
 bool g_nextTickLossArmed = false;
 bool g_nextTickLossClosed = false;
 uint32_t g_stopPendingCalls = 0;
+bool g_failRelease = false;
 
 ALooper g_looper{};
 AChoreographer g_scheduler{};
@@ -751,12 +758,17 @@ int64_t g_timeNs = 0;
 
 const uint8_t kStubAssetPayload[] = "nova-android-stub-asset";
 
-void RouteGameEdge(void* /*ctx*/, const nova::InputEdge& /*edge*/) noexcept {}
+void RouteGameEdge(void* /*ctx*/, const nova::InputEdge& edge) noexcept {
+    if (g_edgeCount < nova::kInputCapacity) {
+        g_edges[g_edgeCount++] = edge;
+    }
+}
 
 nova::Status StubGameCallback(void* context, const nova::FrameView& view) noexcept {
     if (*static_cast<TickFault*>(context) == TickFault::Game) {
         return nova::Status::Failed;
     }
+    g_edgeCount = 0;
     return nova::RouteInput(view.token, {nullptr, nullptr, RouteGameEdge});
 }
 
@@ -861,6 +873,10 @@ Status Open(Application& app, const Config& config) noexcept {
     app.sourceReferences = 0;
     g_lastSurfaceGen = config.surface.generation;
     g_gpu = {graphics::State::Ready, 1, 0, 0x13b5u, 0x9090u};
+    if (g_failAttach) {
+        g_failAttach = false;
+        return Status::Failed;
+    }
     return Status::Ok;
 }
 
@@ -974,6 +990,10 @@ Status Stop(Application& app) noexcept {
         --g_stopPendingCalls;
         return Status::Pending;
     }
+    if (g_failRelease) {
+        g_failRelease = false;
+        return Status::Conflict;
+    }
     if (app.runtime != RuntimeToken{}) {
         (void)RequestStop(app.runtime);
         RuntimeInfo info{};
@@ -1010,12 +1030,19 @@ void Reset() noexcept {
     g_recoverCount = 0;
     g_stopCount = 0;
     g_nextOpenStatus = Status::Ok;
+    g_failAttach = false;
     g_nextRecoverStatus = Status::Ok;
     g_nextTickLossArmed = false;
     g_nextTickPending = false;
     g_nextTickFault = TickFault::None;
     g_nextTickLossClosed = false;
     g_stopPendingCalls = 0;
+    g_failRelease = false;
+    g_edgeCount = 0;
+}
+
+InputEdge RoutedEdge(uint32_t index) noexcept {
+    return index < g_edgeCount ? g_edges[index] : InputEdge{};
 }
 
 bool RunFrameCallback() noexcept {
@@ -1066,6 +1093,10 @@ void SetNextOpenStatus(Status status) noexcept {
     g_nextOpenStatus = status;
 }
 
+void FailNextAttach() noexcept {
+    g_failAttach = true;
+}
+
 void SetNextRecoverStatus(Status status) noexcept {
     g_nextRecoverStatus = status;
 }
@@ -1085,6 +1116,10 @@ void SetNextTickLoss(bool closedReport) noexcept {
 
 void SetStopPendingCalls(uint32_t count) noexcept {
     g_stopPendingCalls = count;
+}
+
+void FailNextRelease() noexcept {
+    g_failRelease = true;
 }
 
 void PushMotionEvent(AInputQueue& queue, int32_t action, int32_t pointerId, float x, float y) noexcept {

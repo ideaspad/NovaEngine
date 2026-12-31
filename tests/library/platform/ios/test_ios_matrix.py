@@ -97,6 +97,7 @@ def _write_kit(root: Path, *, tag: str = "kit1", alias_gfx: bool = False) -> tup
         "src/shared/application.hpp": b"// shared app header\n",
         "src/ios/host.hpp": b"// ios host header\n",
         "src/ios/host.mm": b"// ios host impl\n",
+        "src/ios/native_main.mm": b"// application entry\n",
         "src/ios/CMakeLists.txt": b"# ios template cmake\n",
         "src/ios/Info.plist.in": b"<plist/>\n",
         "src/managed/NovaIos.csproj": b"<Project/>\n",
@@ -405,6 +406,63 @@ def _make_full_4cell_matrix(root: Path, *, tag: str = "m1") -> tuple[Path, Path,
 
 
 class IosMatrixOfflineTests(unittest.TestCase):
+    def test_shipping_resources_require_both_archives_and_their_own_prefix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder, legacy_pin, kit = _write_kit(Path(tmp))
+            files = kit["files"]
+            prefix = folder / "sdk/resources/ship"
+            cim.kit_input(folder, legacy_pin, check_templates=False)
+            prefix.mkdir()
+            with self.assertRaisesRegex(cim.IosMatrixError, "shipping resources"):
+                cim.kit_input(folder, legacy_pin, check_templates=False)
+
+            def repin_and_check():
+                kit["files"] = cim._collect_files(folder, exclude="kit.json")
+                raw = _canonical(kit) + b"\n"
+                (folder / "kit.json").write_bytes(raw)
+                return cim.kit_input(folder, _sha(raw), check_templates=False)["files"]
+
+            config = prefix / "lib/cmake/NovaResources/NovaResourcesConfig.cmake"
+            config.parent.mkdir(parents=True)
+            config.write_bytes(b"# shipping\n")
+            libs = [prefix / f"lib/libnova_{role}.a" for role in ("resources", "world_resources")]
+            for lib in libs:
+                with self.assertRaisesRegex(cim.IosMatrixError, "shipping resources"):
+                    repin_and_check()
+                lib.write_bytes(b"!<arch>\nshipping " + lib.name.encode())
+            split = repin_and_check()
+            for path in [config, *libs]:
+                with self.subTest(missing=path.name):
+                    raw = path.read_bytes()
+                    path.unlink()
+                    with self.assertRaisesRegex(cim.IosMatrixError, "shipping resources"):
+                        repin_and_check()
+                    if path in libs:
+                        path.touch()
+                        with self.assertRaisesRegex(cim.IosMatrixError, "empty iOS shipping resources"):
+                            repin_and_check()
+                    path.write_bytes(raw)
+                    self.assertEqual(repin_and_check(), split)
+
+            for profile in cim.PROFILES:
+                tier = "ship" if profile == "shipping" else "dev"
+                right, wrong = ("resources/ship", "resources") if tier == "ship" else ("resources", "resources/ship")
+                common = {key[4:]: value for key, value in files.items() if key.endswith(".a")
+                          and not key.startswith("sdk/resources/") and
+                          (not key.startswith("sdk/graphics/") or f"/{tier}/" in key)}
+                for language in cim.LANGUAGES:
+                    for first, second in ((wrong, wrong), (right, wrong), (wrong, right), (right, right)):
+                        with self.subTest(profile=profile, language=language, first=first, second=second):
+                            archives = dict(common)
+                            for root, lib in zip((first, second), libs):
+                                rel = f"{root}/lib/{lib.name}"
+                                archives[rel] = split["sdk/" + rel]
+                            if first == second == right:
+                                cim.check_libraries(profile, language, archives, split)
+                            else:
+                                with self.assertRaisesRegex(cim.IosMatrixError, "wrong iOS static archive set"):
+                                    cim.check_libraries(profile, language, archives, split)
+
     def test_valid_4cell_matrix_determinism_archive_and_handoff_checklist(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

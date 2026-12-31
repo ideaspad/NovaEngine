@@ -16,9 +16,9 @@ if str(_AUDIT_DIR) not in sys.path:
     sys.path.insert(0, str(_AUDIT_DIR))
 
 import check_binary_surface as surface  # noqa: E402
+from historical_inputs import android_inputs
 
-
-LIVE_ANDROID_RUNS = Path("F:/NovaRuns/LBSHIP04-android")
+LIVE_ANDROID_RUNS = android_inputs()[0]
 
 
 # ============================================================================

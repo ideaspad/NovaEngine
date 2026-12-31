@@ -11,6 +11,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sdk", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--vs-root", type=Path, help="Absolute VS 2022 installation path if absent from vswhere")
     args = parser.parse_args()
     source = Path(__file__).resolve().parent
     root = source.parents[3]
@@ -42,10 +43,10 @@ def main():
     for path in (Path(__file__).resolve(), helper):
         hashes[path.relative_to(root).as_posix()] = embed.digest(path)
     embed.write_json(output / "inputs.json", {"files": hashes, "sdk": embed.inventory(sdk)})
-    run = embed.Run(output)
+    run = embed.Run(output, vs_root=args.vs_root)
     run("configure", "cmake", "-S", app, "-B", build, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
-        "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON", f"-DNovaRuntime_DIR={sdk / 'lib/cmake/NovaRuntime'}",
-        f"-DNOVA_EXTENSION={extension}", f"-DNOVA_FIXTURES={app}")
+        "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON", f"-DNovaRuntime_DIR={(sdk / 'lib/cmake/NovaRuntime').as_posix()}",
+        f"-DNOVA_EXTENSION={extension.as_posix()}", f"-DNOVA_FIXTURES={app.as_posix()}")
     run("compile", "cmake", "--build", build, "--parallel", "2", "--verbose")
     units = json.loads((build / "compile_commands.json").read_text(encoding="utf-8"))
     embed.require({Path(unit["file"]).name for unit in units} == {"main.cpp", "services.cpp", "throwing.cpp"},

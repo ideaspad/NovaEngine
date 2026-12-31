@@ -84,6 +84,38 @@ class BudgetCliTests(unittest.TestCase):
             self.assertEqual(result["input_sha256"], hashlib.sha256(raw).hexdigest())
             self.assertEqual(result["wasm_bytes"], size)
 
+    def test_resident_sparse_trace_only_reports_observed_offline_peaks(self):
+        path = self.root / "resident.json"
+        baseline = 10_000_000
+        samples = [
+            dict(t_ms=0, phase="empty", resident_bytes=baseline + 10),
+            dict(t_ms=30_000, phase="empty", resident_bytes=baseline + 20),
+            dict(t_ms=31_000, phase="game", resident_bytes=baseline + 30),
+        ]
+        trace = dict(baseline_bytes=baseline, samples=samples)
+
+        def measure(code, **claims):
+            raw = json.dumps(trace | claims).encode()
+            path.write_bytes(raw)
+            result = self.invoke(code, "resident", path)
+            if code != 2:
+                self.assertEqual(result["input_sha256"], hashlib.sha256(raw).hexdigest())
+            return result
+
+        # The minimum historical input is valid only for offline diagnostics.
+        sparse = measure(0)
+        self.assertEqual((sparse["empty_peak_bytes"], sparse["game_peak_bytes"]), (20, 30))
+        for claim in ("hardware_gate_passed", "target_hardware_verified", "physical_mobile_verified"):
+            with self.subTest(claim=claim):
+                self.assertIn(claim, measure(2, **{claim: True}))
+
+        # Preserve both endpoints and show the effect of observing an intermediate peak.
+        samples.insert(1, dict(t_ms=15_000, phase="empty", resident_bytes=baseline + 40_000_000))
+        observed = measure(1)
+        self.assertEqual((observed["empty_peak_bytes"], observed["empty_peak_time_ms"]), (40_000_000, 15_000))
+        samples[1]["phase"] = "game"
+        self.assertIn("30 continuous seconds", measure(2))
+
     def test_missing_or_ambiguous_measurements_are_errors(self):
         path = self.root / "bad.json"
         self.invoke(2, "package", path)

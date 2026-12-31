@@ -15,6 +15,8 @@ Drives:
 
 Isolation findings fail the build after collecting the remaining offline reports.
 The final build/signature matrix is independent of the shipping checks.
+With --runtime-sources, verify the upstream inputs per managed shipping APK
+and bind both shipping checks to that APK's own isolation manifest.
 
 Also supports deterministic read-only `--compare-dir BASELINE CANDIDATE` diff
 reporting across two Android matrix runs (e.g. `sdk-3` vs `sdk-4`), comparing
@@ -51,6 +53,7 @@ import check_android_matrix as cam
 import check_assembly_store as cas
 import check_managed_footprint as cmf
 import check_shipping_isolation as csi
+from runtime_provenance import verify as provenance
 
 SCHEMA = "nova.platform.android.matrix_build.v1"
 DIFF_SCHEMA = "nova.platform.android.matrix_diff.v1"
@@ -61,7 +64,6 @@ ALL_CELLS: tuple[tuple[str, str, str], ...] = cam.REQUIRED_VARIANTS
 
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _DRIVE_REL = re.compile(r"^[A-Za-z]:(?![\\/])")
-_PROJECT_FILES = {"project.h", "project.cpp", "native.cpp", "Game.cs"}
 
 _BUILD_SDK_SCRIPT = _HERE / "build_sdk.py"
 _NOVA_PLATFORM_SCRIPT = _ROOT / "tools/project_builder/nova_platform.py"
@@ -450,6 +452,7 @@ class MatrixBuildConfig:
     skip_toolchain_verify: bool = False
     require_dev_diagnostics: bool = False
     python_exe: str = sys.executable
+    runtime_sources: tuple[Path, str] | None = None
 
 
 def _validate_output_path(out: Path, input_roots: list[Path]) -> Path:
@@ -501,6 +504,7 @@ def prepare_config(
     skip_toolchain_verify: bool = False,
     require_dev_diagnostics: bool = False,
     python_exe: str = sys.executable,
+    runtime_sources: tuple[Path, str] | None = None,
 ) -> MatrixBuildConfig:
     """Validate all inputs, pins, paths, and produce an immutable MatrixBuildConfig (strictly read-only)."""
     _require(isinstance(jobs, int) and not isinstance(jobs, bool) and jobs > 0, f"invalid --jobs: {jobs!r}")
@@ -511,10 +515,11 @@ def prepare_config(
     _require(project.is_dir(), f"missing --project directory: {project}")
     project_res = project.resolve()
     project_files = builder._files(project_res)
-    _require(
-        set(project_files.keys()) == _PROJECT_FILES,
-        f"project directory {project_res} must contain exact files {sorted(_PROJECT_FILES)}, got {sorted(project_files)}",
-    )
+    try:
+        for language in sorted({cell[2] for cell in cells}):
+            builder._check_project(project_files, language)
+    except ValueError as exc:
+        raise MatrixBuildError(f"invalid project directory {project_res}: {exc}") from exc
 
     input_roots: list[Path] = [project_res]
 
@@ -561,6 +566,18 @@ def prepare_config(
         need_vma=need_vma,
     )
     input_roots.extend([tc.ndk, tc.android_sdk, tc.java])
+    if runtime_sources is not None:
+        _require(any(c[1:] == ("shipping", "managed") for c in cells),
+                 "--runtime-sources requires a managed shipping cell")
+        _require(tc.dotnet is not None and tc.nuget_cache is not None,
+                 "--runtime-sources requires dotnet and a NuGet cache")
+        path, pin = runtime_sources
+        _reject_symlink(path, "runtime sources")
+        try:
+            provenance._source_lock(path, _require_hex64(pin, "runtime sources"))
+        except (ValueError, TypeError, csi.AuditInputError) as exc:
+            raise MatrixBuildError(f"invalid runtime sources: {exc}") from exc
+        runtime_sources = (path.resolve(), pin)
     if tc.vma is not None:
         input_roots.append(tc.vma)
     if toolchain_root is not None:
@@ -602,6 +619,7 @@ def prepare_config(
         skip_template_check=skip_template_check,
         skip_toolchain_verify=skip_toolchain_verify,
         require_dev_diagnostics=require_dev_diagnostics,
+        runtime_sources=runtime_sources,
         python_exe=python_exe,
     )
 
@@ -735,6 +753,22 @@ def build_plan(config: MatrixBuildConfig) -> dict:
         })
 
         if profile == "shipping":
+            provenance_args = []
+            if language == "managed" and config.runtime_sources is not None:
+                source, source_pin = config.runtime_sources
+                manifest = reports_dir / f"runtime-{slug}.json"
+                script = _HERE / "runtime_provenance/verify.py"
+                steps.append({
+                    "id": f"provenance-{slug}",
+                    "stage": "verify_runtime",
+                    "cell": ckey,
+                    "script": script.relative_to(_ROOT).as_posix(),
+                    "argv": [py, "-B", str(script), "--package", str(pkg_dir), "--pin", pin_token,
+                             "--sources", str(source), source_pin, "--dotnet-root", str(tc.dotnet.parent),
+                             "--package-cache", str(tc.nuget_cache), "--emit-isolation-manifest", str(manifest)],
+                    "expectedOutputs": [str(manifest), str(reports_dir / f"provenance-{slug}.json")],
+                })
+                provenance_args = ["--runtime-provenance", str(manifest), f"<RUNTIME_PIN:{ckey}>"]
             iso_out = reports_dir / f"isolation-{slug}.json"
             steps.append({
                 "id": f"isolation-{slug}",
@@ -746,7 +780,7 @@ def build_plan(config: MatrixBuildConfig) -> dict:
                     "--target", "android",
                     "--input", str(pkg_dir / "app" / "NovaGame.apk"),
                     "--out", str(iso_out),
-                    "--quiet",
+                    "--quiet", *provenance_args,
                 ],
                 "expectedOutputs": [str(iso_out)],
             })
@@ -757,7 +791,7 @@ def build_plan(config: MatrixBuildConfig) -> dict:
                     "cell": ckey,
                     "script": _CHECK_STORE_SCRIPT.relative_to(_ROOT).as_posix(),
                     "argv": [py, "-B", str(_CHECK_STORE_SCRIPT),
-                             "--package", str(pkg_dir), "--pin", pin_token],
+                             "--package", str(pkg_dir), "--pin", pin_token, *provenance_args],
                     "expectedOutputs": [str(reports_dir / f"assembly-store-{slug}.json")],
                 })
 
@@ -893,17 +927,47 @@ def _shipping_findings(doc: dict, label: str) -> list[dict]:
     return findings
 
 
-def _isolation_summary(path: Path, cell: str, apk_sha: str, code: int) -> dict:
+def _runtime_summary(doc: dict, outputs: list[str], cell: str, result: dict, sources_pin: str) -> dict:
+    manifest, report = map(Path, outputs)
+    identity = doc.get("isolationManifest")
+    _require(doc.get("schema") == "nova.platform.android.runtime_provenance.v1"
+             and doc.get("status") == "MATCHED" and doc.get("deviceExecution") == "not_run"
+             and (doc.get("backend"), doc.get("profile"), doc.get("language")) == tuple(cell.split("/"))
+             and doc.get("receiptPin") == result["receiptPin"] and doc.get("buildId") == result["buildId"]
+             and doc.get("apkSha256") == result["apkVerify"]["apkSha256"]
+             and doc.get("sourcesPin") == sources_pin and isinstance(identity, dict)
+             and identity.get("path") == str(manifest), f"{cell} runtime provenance identity mismatch")
+    pin = _require_hex64(identity.get("sha256"), f"{cell} runtime manifest")
+    emitted, _ = _load_json_strict(manifest, f"{cell} runtime manifest", expected_pin=pin)
+    try:
+        expected = provenance.build_isolation_provenance_manifest(doc)
+    except ValueError as exc:
+        raise MatrixBuildError(f"{cell} invalid runtime evidence: {exc}") from exc
+    _require(builder._canonical(emitted) == builder._canonical(expected),
+             f"{cell} runtime manifest disagrees with source verification")
+    encoded = builder._canonical(doc) + b"\n"
+    with report.open("xb") as stream:
+        stream.write(encoded)
+    return {"status": doc["status"], "sourcesPin": sources_pin, "manifestSha256": pin,
+            "manifestPath": str(manifest), "reportPath": str(report), "reportSha256": _sha_bytes(encoded)}
+
+
+def _isolation_summary(path: Path, cell: str, apk_sha: str, code: int, runtime_pin: str | None = None) -> dict:
     doc, digest = _load_json_strict(path, f"isolation report for {cell}")
     _require(doc.get("schema") == csi.SCHEMA and doc.get("target") == "android"
              and doc.get("sha256") == apk_sha, f"{cell} isolation report identity mismatch")
     findings = _shipping_findings(doc, f"{cell} isolation")
+    runtime = doc.get("runtimeProvenance")
+    _require(("runtimeProvenance" not in doc if runtime_pin is None else
+              isinstance(runtime, dict) and runtime.get("manifestSha256") == runtime_pin),
+             f"{cell} unexpected isolation provenance")
     categories = dict(Counter(f["category"] for f in findings))
     _require(code == int(bool(findings))
              and builder._canonical(doc.get("summaryByCategory")) == builder._canonical(categories),
              f"{cell} inconsistent isolation report or exit code")
     return {
         "status": doc["status"], "findings": len(findings),
+        **({"runtimeProvenance": runtime} if runtime_pin is not None else {}),
         "findingRules": sorted(f["ruleId"] for f in findings),
         "summaryByCategory": categories, "reportPath": str(path), "reportSha256": digest,
     }
@@ -921,12 +985,20 @@ def _assembly_summary(doc: dict, path: Path, cell: str, result: dict, code: int)
     raw = result["shippingIsolation"]
     expected = {"schema": csi.SCHEMA, "status": raw["status"], "findingCount": raw["findings"],
                 "summaryByCategory": raw["summaryByCategory"]}
+    if "runtimeProvenance" in raw:
+        expected["runtimeProvenance"] = raw["runtimeProvenance"]
     _require(builder._canonical(doc.get("shippingIsolation")) == builder._canonical(expected),
              f"{cell} assembly store disagrees with shipping isolation")
     store = doc.get("assemblyStore")
     _require(isinstance(store, dict) and store.get("member") == cas.STORE
              and store.get("version") == cas.VERSION, f"{cell} invalid assembly store")
     _require_hex64(store.get("sha256"), f"{cell} assembly store")
+    if "runtimeProvenance" in raw:
+        runtime = store.get("runtimeProvenance")
+        _require(isinstance(runtime, dict) and runtime.get("manifestSha256") ==
+                 raw["runtimeProvenance"]["manifestSha256"], f"{cell} assembly store provenance mismatch")
+    else:
+        _require("runtimeProvenance" not in store, f"{cell} unexpected assembly store provenance")
     assemblies = store.get("assemblies")
     _require(isinstance(assemblies, dict) and {"NovaAndroid.dll", "NovaAndroid.r2r.dll",
              "Mono.Android.Runtime.dll", "System.Private.CoreLib.dll"} <= assemblies.keys(),
@@ -1076,11 +1148,20 @@ def execute_matrix_build(
             record["apkFileBytes"] = fp_summary["apkFileBytes"]
             record["coreClrDiagnosticsBytes"] = fp_summary["coreClrDiagnosticsBytes"]
 
+        elif stage == "verify_runtime":
+            info = cell_results[cell]
+            runtime = _runtime_summary(_parse_stdout_json(proc, step_id), step["expectedOutputs"],
+                                       cell, info, config.runtime_sources[1])
+            info["runtimeProvenance"] = runtime
+            replacements[f"<RUNTIME_PIN:{cell}>"] = runtime["manifestSha256"]
+            record["status"] = runtime["status"]
+
         elif stage == "check_shipping_isolation":
             # --quiet uses the report file as the sole result channel.
             info = cell_results[cell]
             info["shippingIsolation"] = _isolation_summary(
-                Path(step["expectedOutputs"][0]), cell, info["apkVerify"]["apkSha256"], proc.returncode)
+                Path(step["expectedOutputs"][0]), cell, info["apkVerify"]["apkSha256"], proc.returncode,
+                info.get("runtimeProvenance", {}).get("manifestSha256"))
             record["status"] = info["shippingIsolation"]["status"]
 
         elif stage == "check_assembly_store":
@@ -1494,6 +1575,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     tc_group.add_argument("--java", type=Path, help="JAVA_HOME directory (JDK 21)")
     tc_group.add_argument("--dotnet", type=Path, help="path to .NET 10 dotnet executable")
     tc_group.add_argument("--nuget-cache", type=Path, help="optional offline NuGet cache directory")
+    tc_group.add_argument("--runtime-sources", nargs=2, metavar=("JSON", "SHA256"),
+                          help="verify pinned upstream inputs for each managed shipping APK before isolation")
     tc_group.add_argument("--vma", type=Path, help="directory containing vk_mem_alloc.h (required when building SDK)")
 
     sdk_group = parser.add_argument_group("sdk / kit reuse (optional)")
@@ -1531,6 +1614,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.compare_dir is not None:
+            _require(args.runtime_sources is None, "--compare-dir only supports raw APK isolation")
             baseline_dir, candidate_dir = args.compare_dir
             cells_spec = None if args.cells == "all" else args.cells
             diff = compare_matrix_dirs(
@@ -1581,6 +1665,7 @@ def main(argv: list[str] | None = None) -> int:
             skip_template_check=args.skip_template_check,
             skip_toolchain_verify=args.skip_toolchain_verify,
             require_dev_diagnostics=args.require_dev_diagnostics,
+            runtime_sources=(Path(args.runtime_sources[0]), args.runtime_sources[1]) if args.runtime_sources else None,
         )
         if args.dry_run:
             plan = build_plan(config)

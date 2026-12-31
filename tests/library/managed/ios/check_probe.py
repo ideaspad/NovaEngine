@@ -16,6 +16,9 @@ Validates:
      `callbacks=1`, distinct positive uint32 tokens), and pause/resume
      stale-callback rejection across native instances.
 
+  3. Generate a v2 receipt from --metadata and --device-log with --emit-receipt.
+     Replay v2 with --receipt and the original --device-log.
+
 Running `--probe-dir` alone performs static host-contract checks only and emits
 `status: "PASSED_OFFLINE_ONLY"`, `deviceExecution: "not_run"`, and
 `macHandoffRequired: true`. Offline validation never substitutes for Apple
@@ -27,6 +30,8 @@ import argparse
 import hashlib
 import json
 import os
+import plistlib
+from xml.parsers.expat import ExpatError
 from pathlib import Path, PurePosixPath
 import re
 import stat
@@ -36,6 +41,7 @@ import xml.etree.ElementTree as ET
 
 
 RECEIPT_SCHEMA = "nova.library.managed.ios.probe.v1"
+LOG_RECEIPT_SCHEMA = "nova.library.managed.ios.probe.v2"
 REPORT_SCHEMA = "nova.library.managed.ios.probe_check.v1"
 
 EXPECTED_TASK = "LBPORT-03"
@@ -54,6 +60,7 @@ EXPECTED_RESULT_BYTES = 12
 EXPECTED_STALE_CALLBACKS = 0
 EXPECTED_LIVE_CALLBACKS = 1
 _UINT32_MAX = 0xFFFFFFFF
+_MAX_LOG_BYTES = 16 * 1024 * 1024
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _VERSION_RE = re.compile(r"^[1-9]\d{0,4}\.(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2}))?$", re.ASCII)
@@ -68,7 +75,11 @@ _APPLE_GPU_RE = re.compile(r"^Apple([1-9]\d*)$", re.ASCII)
 _MD_LINK_RE = re.compile(r"\[[^\]\n]*\]\(([^)\s]+)\)")
 _DRIVE_REL_RE = re.compile(r"^[A-Za-z]:(?![\\/])")
 
-_FORBIDDEN_APPLE2_MODELS = frozenset({
+_PRODUCT_TYPE_RE = re.compile(r"(?:iPhone|iPad)[1-9]\d*,[1-9]\d*", re.ASCII)
+_UDID_RE = re.compile(r"(?:[0-9A-Fa-f]{40}|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{16})", re.ASCII)
+_PRE_APPLE3_MODELS = frozenset({
+    "iphone6,1", "iphone6,2",  # iPhone 5s (A7 / Apple1)
+    *(f"ipad4,{n}" for n in range(1, 10)),  # iPad Air, mini 2 and mini 3 (A7 / Apple1)
     "ipad5,1",  # iPad mini 4 Wi-Fi (A8 / Apple2)
     "ipad5,2",  # iPad mini 4 Cellular (A8 / Apple2)
     "ipad5,3",  # iPad Air 2 Wi-Fi (A8X / Apple2)
@@ -77,14 +88,6 @@ _FORBIDDEN_APPLE2_MODELS = frozenset({
     "iphone7,2",  # iPhone 6 (A8 / Apple2)
     "ipod7,1",  # iPod touch 6th gen (A8 / Apple2)
     "ipad mini 4",
-})
-_FORBIDDEN_UDID_TOKENS = frozenset({
-    "simulator",
-    "booted",
-    "00000000-0000-0000-0000-000000000000",
-    "unknown",
-    "none",
-    "emulator",
 })
 _FORBIDDEN_CSHARP_DYNAMIC_TOKENS = (
     "System.Reflection.Emit",
@@ -306,6 +309,7 @@ def _check_csproj(csproj_path: Path) -> dict[str, Any]:
     props: dict[str, str] = {}
     all_props: dict[str, list[str]] = {}
     compiles: list[str] = []
+    manifests = []
     direct_pinvokes: list[str] = []
     native_refs: list[dict[str, str]] = []
 
@@ -325,6 +329,9 @@ def _check_csproj(csproj_path: Path) -> dict[str, Any]:
                 inc = (item.attrib.get("Include") or "").strip()
                 if iname == "Compile" and inc:
                     compiles.append(inc.replace("\\", "/"))
+                elif iname == "None" and inc == "Info.plist" and not (
+                        child.attrib.get("Condition") or item.attrib.get("Condition")):
+                    manifests.append(item.attrib.get("LogicalName", inc))
                 elif iname == "DirectPInvoke" and inc:
                     direct_pinvokes.append(inc)
                 elif iname in ("NativeReference", "NativeFileReference"):
@@ -336,6 +343,7 @@ def _check_csproj(csproj_path: Path) -> dict[str, Any]:
                     meta["Tag"] = iname
                     native_refs.append(meta)
 
+    _require(manifests == ["Info.plist"], "NovaIosProbe.csproj: expected one unconditional Info.plist")
     _require(
         props.get("TargetFramework") == EXPECTED_TFM,
         f"NovaIosProbe.csproj: TargetFramework must be {EXPECTED_TFM!r}, got {props.get('TargetFramework')!r}",
@@ -390,7 +398,7 @@ def _check_csproj(csproj_path: Path) -> dict[str, Any]:
         f"NovaIosProbe.csproj: missing shared Transport.cs compile item; found {compiles}",
     )
     _require(
-        bool(direct_pinvokes) and any(d in ("nova_transport", "__Internal") for d in direct_pinvokes),
+        {"nova_transport", "__Internal"}.issubset(direct_pinvokes),
         f"NovaIosProbe.csproj: missing static <DirectPInvoke> for nova_transport/__Internal; found {direct_pinvokes}",
     )
     _require(bool(native_refs), "NovaIosProbe.csproj: missing static <NativeReference>/<NativeFileReference>")
@@ -429,6 +437,12 @@ def _check_program_cs(program_path: Path) -> dict[str, Any]:
         raise IosProbeCheckError(f"Program.cs: invalid UTF-8: {exc}") from exc
 
     code = _strip_csharp_comments(text)
+    for token in ('[Register("ProbeSceneDelegate")]', "typeof(ProbeSceneDelegate)",
+                  "class ProbeSceneDelegate : UIWindowSceneDelegate", "new UIWindow(windowScene)",
+                  "WillConnect(", "DidBecomeActive(", "WillResignActive(", "DidDisconnect(",
+                  "DidEnterBackground(", "OnBackground(", 'Report("scene background")',
+                  "new UILongPressGestureRecognizer(", "AddGestureRecognizer("):
+        _require(token in code, f"Program.cs: missing scene lifecycle binding {token!r}")
     _require("Transport.Run()" in code, "Program.cs: must invoke shared Transport.Run() for 22 V04 vectors")
     _require(
         "[UnmanagedCallersOnly" in code,
@@ -495,6 +509,21 @@ def _check_readme_md(readme_path: Path) -> dict[str, Any]:
     return {"sha256": _sha_bytes(raw), "relativeLinksChecked": links_checked}
 
 
+def _check_scene(path: Path) -> dict[str, str]:
+    _require(path.is_file(), "probe-dir: missing required file Info.plist")
+    raw = path.read_bytes()
+    try:
+        manifest = plistlib.loads(raw)["UIApplicationSceneManifest"]
+        configs = manifest["UISceneConfigurations"]["UIWindowSceneSessionRoleApplication"]
+        _require(manifest["UIApplicationSupportsMultipleScenes"] is False
+                 and isinstance(configs, list) and len(configs) == 1
+                 and configs[0]["UISceneDelegateClassName"] == "ProbeSceneDelegate",
+                 "Info.plist: expected one ProbeSceneDelegate application scene")
+    except (KeyError, IndexError, TypeError, ValueError, ExpatError, plistlib.InvalidFileException) as exc:
+        raise IosProbeCheckError(f"Info.plist: invalid application scene: {exc}") from exc
+    return {"sha256": _sha_bytes(raw), "delegate": "ProbeSceneDelegate"}
+
+
 def check_probe_dir(probe_dir: Path | str) -> dict[str, Any]:
     """Validate an LBPORT-03 iOS managed probe source directory offline."""
     resolved = check_safe_path(probe_dir, label="probe-dir")
@@ -517,6 +546,7 @@ def check_probe_dir(probe_dir: Path | str) -> dict[str, Any]:
     return {
         "probeDir": resolved.name,
         "csproj": _check_csproj(csproj_path),
+        "scene": _check_scene(check_safe_path(resolved / "Info.plist", label="Info.plist")),
         "program": _check_program_cs(program_path),
         "readme": _check_readme_md(readme_path),
     }
@@ -569,14 +599,98 @@ def parse_v04_line(line: str) -> dict[str, Any]:
     }
 
 
-def check_probe_receipt(receipt_path: Path | str, *, pin: str | None = None) -> dict[str, Any]:
-    """Validate an LBPORT-03 iOS managed probe receipt (`nova.library.managed.ios.probe.v1`)."""
-    doc, receipt_sha = _load_strict_json(Path(receipt_path), label="receipt", pin=pin)
+def read_device_log(path: Path | str, application_id: str) -> dict[str, Any]:
+    """Read one complete foreground / pause / resume / shutdown capture from Program.cs."""
+    _require(isinstance(application_id, str) and re.fullmatch(r"[A-Za-z0-9.-]+", application_id) is not None,
+             "build.applicationId must identify the signed probe")
+    resolved = check_safe_path(path, label="device-log")
+    _require(resolved.is_file(), "device-log must be a regular file")
+    with resolved.open("rb") as stream:
+        raw = stream.read(_MAX_LOG_BYTES + 1)
+    _require(len(raw) <= _MAX_LOG_BYTES, "device-log exceeds 16 MiB")
+    messages = []
+    pid = None
+    for number, line in enumerate(raw.decode("utf-8-sig").splitlines(), 1):
+        if "NOVA_LB03" not in line:
+            continue
+        match = re.search(r"\bNOVA_LB03 (\S+) ([1-9][0-9]{0,9}) (.+)$", line)
+        _require(match is not None and line.count("NOVA_LB03") == 1, f"device-log:{number}: malformed probe line")
+        bundle, process, message = match.groups()
+        _require(bundle == application_id, f"device-log:{number}: unexpected application ID")
+        _require(int(process) <= 0x7fffffff and pid in (None, int(process)),
+                 f"device-log:{number}: invalid or changed process ID")
+        pid = int(process)
+        _require(not message.startswith("FAIL"), f"device-log:{number}: probe reported failure")
+        _require(len(messages) < 9, f"device-log:{number}: extra probe record")
+        messages.append(message)
 
+    _require(len(messages) == 9 and messages[4] == "scene background",
+             "device-log: expected a scene background event between pause and resume in one process")
+    _require(re.fullmatch(r"create \.NET 10\.0\.[0-9]+(?:[-+]\S+)? Arm64 ptrBits=64", messages[0]) is not None,
+             "device-log: expected .NET 10.0 arm64 create")
+    observed = parse_lifecycle(messages[1:4] + messages[5:])
+    return {
+        "transport": observed["transport"],
+        "lifecycle": observed["lifecycle"],
+        "capture": {"pid": pid, "logSha256": _sha_bytes(raw), "resumedTransport": observed["resumedTransport"]},
+    }
+
+
+def parse_lifecycle(messages: list[str]) -> dict[str, Any]:
+    """Validate the seven shared events after creation without asserting a platform or device."""
+    _require(len(messages) == 7, "expected two transport passes and a complete lifecycle")
+    first, ready, pause, second, resume, close, destroy = messages
+    _require(destroy == "destroyed", "device-log: missing clean termination")
+    start = re.fullmatch(r"ready V04 token=(\S+)", ready)
+    end = re.fullmatch(r"resumed V04 token=(\S+) stale=0 callbacks=1 attempted=2 rejected=2", resume)
+    _require(start is not None and end is not None, "device-log: invalid ready or resumed callback counts")
+    initial, resumed = start.group(1), end.group(1)
+    _require(pause == f"paused token={initial}" and close == f"paused token={resumed}",
+             "device-log: pause token does not match the active instance")
+
+    # Each Transport.Run opens and closes two instances before the controller opens its own.
+    transport = dict(parse_v04_line(first), outputLine=first)
+    restored = dict(parse_v04_line(second), outputLine=second)
+    tokens = {_parse_token(initial, "ready"), _parse_token(resumed, "resumed")}
+    for run in (transport, restored):
+        tokens.update((tuple(run["oldToken"]), tuple(run["newToken"])))
+    _require(len(tokens) == 6, "device-log: runtime token reused across V04 or lifecycle stages")
+    return {
+        "transport": transport,
+        "lifecycle": {
+            "paused": True, "resumed": True, "destroyed": True, "sameProcess": True,
+            "initialToken": initial, "resumedToken": resumed,
+            "staleReplaysAttempted": 2, "staleReplaysRejected": 2,
+            "staleCallbacksDelivered": 0, "liveCallbacksDelivered": 1,
+        },
+        "resumedTransport": restored,
+    }
+
+
+def check_probe_receipt(receipt_path: Path | str, *, pin: str | None = None,
+                        device_log: Path | str | None = None) -> dict[str, Any]:
+    """Validate a legacy receipt or independently replay a log-backed receipt."""
+    doc, receipt_sha = _load_strict_json(Path(receipt_path), label="receipt", pin=pin)
+    _require((doc.get("schema") == LOG_RECEIPT_SCHEMA) == (device_log is not None),
+             "v2 receipts require --device-log and only v2 receipts support log replay")
+    if device_log is not None:
+        build = doc.get("build")
+        _require(isinstance(build, dict), "receipt.build must be an object")
+        observed = read_device_log(device_log, build.get("applicationId"))
+        for key, value in observed.items():
+            # Python equality alone would allow true in place of 1.
+            _require(json.dumps(doc.get(key), sort_keys=True) == json.dumps(value, sort_keys=True),
+                     f"receipt.{key} disagrees with device-log")
+    return _validate_receipt(doc, receipt_sha)
+
+
+def _validate_receipt(doc: dict[str, Any], receipt_sha: str) -> dict[str, Any]:
     _require(
-        doc.get("schema") == RECEIPT_SCHEMA,
-        f"receipt: expected schema {RECEIPT_SCHEMA!r}, got {doc.get('schema')!r}",
+        doc.get("schema") in (RECEIPT_SCHEMA, LOG_RECEIPT_SCHEMA),
+        f"receipt: unsupported schema {doc.get('schema')!r}",
     )
+    _require(doc["schema"] == LOG_RECEIPT_SCHEMA or "capture" not in doc,
+             "receipt.capture requires a v2 log-backed receipt")
     _require(doc.get("task") == EXPECTED_TASK, f"receipt: expected task {EXPECTED_TASK!r}, got {doc.get('task')!r}")
     _require(
         doc.get("target") == EXPECTED_TARGET,
@@ -631,19 +745,19 @@ def check_probe_receipt(receipt_path: Path | str, *, pin: str | None = None) -> 
     model_low = model.strip().lower()
     _require("simulator" not in model_low and "x86" not in model_low,
              f"receipt.device.modelIdentifier indicates simulator: {model!r}")
-    _require(model_low not in _FORBIDDEN_APPLE2_MODELS,
+    _require(model_low not in _PRE_APPLE3_MODELS,
              f"receipt.device.modelIdentifier {model!r} is a pre-Apple3 / Apple2 device rejected by ADR-0031")
+    _require(_PRODUCT_TYPE_RE.fullmatch(model) is not None,
+             "receipt.device.modelIdentifier must be the iPhone/iPad product type")
     gpu_family = device.get("gpuFamily")
     _require(isinstance(gpu_family, str), f"receipt.device.gpuFamily must be string, got {gpu_family!r}")
     gpu_match = _APPLE_GPU_RE.fullmatch(gpu_family.strip())
     _require(gpu_match is not None and int(gpu_match.group(1)) >= 3,
              f"receipt.device.gpuFamily must be Apple3 or later per ADR-0031, got {gpu_family!r}")
     udid = device.get("udid")
-    _require(isinstance(udid, str) and len(udid.strip()) >= 8, "receipt.device.udid must be a physical UDID")
-    udid_low = udid.strip().lower()
     _require(
-        udid_low not in _FORBIDDEN_UDID_TOKENS and "simulator" not in udid_low,
-        f"receipt.device.udid is not a physical device identifier: {udid!r}",
+        isinstance(udid, str) and _UDID_RE.fullmatch(udid) is not None and udid.strip("0-"),
+        "receipt.device.udid must be a nonzero physical UDID (40 hex or 8-16 hex)",
     )
 
     # 3. V04 transport-vector numeric parity
@@ -696,7 +810,8 @@ def check_probe_receipt(receipt_path: Path | str, *, pin: str | None = None) -> 
              f"receipt.lifecycle.liveCallbacksDelivered must be 1, got {live_delivered!r}")
 
     return {
-        "schema": RECEIPT_SCHEMA,
+        "schema": doc["schema"],
+        **({"logSha256": doc["capture"]["logSha256"]} if doc["schema"] == LOG_RECEIPT_SCHEMA else {}),
         "receiptSha256": receipt_sha,
         "xcodeVersion": build["xcodeVersion"],
         "devicePlatform": plat,
@@ -714,14 +829,34 @@ def run_check(
     probe_dir: Path | str | None = None,
     receipt: Path | str | None = None,
     pin: str | None = None,
+    device_log: Path | str | None = None,
+    metadata: Path | str | None = None,
+    emit_receipt: Path | str | None = None,
 ) -> dict[str, Any]:
     """Run offline LBPORT-03 probe-dir and/or receipt checks and emit deterministic report."""
-    _require(probe_dir is not None or receipt is not None, "specify --probe-dir and/or --receipt")
+    _require(probe_dir is not None or receipt is not None or emit_receipt is not None,
+             "specify --probe-dir, --receipt or --emit-receipt")
+    _require((metadata is None) == (emit_receipt is None), "--metadata and --emit-receipt must be paired")
+    _require(device_log is None or receipt is not None or emit_receipt is not None,
+             "--device-log requires --receipt or --emit-receipt")
     if pin is not None:
         _require(receipt is not None, "--pin requires --receipt")
 
     probe_summary = check_probe_dir(probe_dir) if probe_dir is not None else None
-    receipt_summary = check_probe_receipt(receipt, pin=pin) if receipt is not None else None
+    receipt_summary = None
+    if emit_receipt is not None:
+        _require(receipt is None and device_log is not None,
+                 "--emit-receipt requires --device-log and cannot be combined with --receipt")
+        info, _ = _load_strict_json(Path(metadata), label="metadata")
+        _require(set(info) == {"build", "device"} and isinstance(info["build"], dict),
+                 "metadata must contain only build and device")
+        observed = read_device_log(device_log, info["build"].get("applicationId"))
+        doc = {"schema": LOG_RECEIPT_SCHEMA, "task": EXPECTED_TASK, "target": EXPECTED_TARGET,
+               **info, **observed}
+        receipt_summary = _validate_receipt(doc, _sha_bytes(_encode_json(doc)))
+        _write_exclusive_json(emit_receipt, doc)
+    elif receipt is not None:
+        receipt_summary = check_probe_receipt(receipt, pin=pin, device_log=device_log)
 
     return {
         "schema": REPORT_SCHEMA,
@@ -735,10 +870,14 @@ def run_check(
     }
 
 
+def _encode_json(payload: dict[str, Any]) -> bytes:
+    return (json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
+
+
 def _write_exclusive_json(out_path: Path | str, payload: dict[str, Any]) -> Path:
     resolved = check_safe_path(out_path, label="out", allow_missing_leaf=True)
     resolved.parent.mkdir(parents=True, exist_ok=True)
-    encoded = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    encoded = _encode_json(payload)
     with resolved.open("xb") as stream:
         stream.write(encoded)
     return resolved
@@ -747,13 +886,18 @@ def _write_exclusive_json(out_path: Path | str, payload: dict[str, Any]) -> Path
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--probe-dir", type=Path, help="Path to probes/library_managed/ios directory")
-    parser.add_argument("--receipt", type=Path, help="Path to nova.library.managed.ios.probe.v1 receipt JSON")
+    parser.add_argument("--receipt", type=Path, help="Path to an existing v1 or v2 receipt JSON")
+    parser.add_argument("--device-log", type=Path, help="Single-process NOVA_LB03 device console log")
+    parser.add_argument("--metadata", type=Path, help="Build and physical device metadata for a new receipt")
+    parser.add_argument("--emit-receipt", type=Path, help="Exclusive output path for a new v2 receipt")
     parser.add_argument("--pin", help="Expected 64-hex SHA-256 digest of --receipt")
     parser.add_argument("--out", type=Path, help="Exclusive output path for JSON verification report")
     parser.add_argument("--json", action="store_true", help="Emit JSON output to stdout")
     args = parser.parse_args(argv)
     try:
-        report = run_check(probe_dir=args.probe_dir, receipt=args.receipt, pin=args.pin)
+        _require(args.emit_receipt is None or args.out is None, "use --out during replay, not receipt generation")
+        report = run_check(probe_dir=args.probe_dir, receipt=args.receipt, pin=args.pin,
+                           device_log=args.device_log, metadata=args.metadata, emit_receipt=args.emit_receipt)
         if args.out is not None:
             _write_exclusive_json(args.out, report)
     except (IosProbeCheckError, OSError, ValueError) as exc:

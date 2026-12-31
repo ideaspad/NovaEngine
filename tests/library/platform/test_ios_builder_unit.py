@@ -424,6 +424,20 @@ class IosPlatformExportAndFailClosedTests(unittest.TestCase):
         self.assertEqual(err["operation"], "build")
         self.assertIn("MAC-HANDOFF-REQUIRED", err["error"])
 
+        # Explicit Metal and the default must reach exactly the same host check.
+        metal = io.StringIO()
+        with patch.object(platform, "_HERE", kit), patch.object(platform_ios.sys, "platform", "win32"), \
+                contextlib.redirect_stderr(metal):
+            rc = platform.main([
+                "build", "--kit-pin", exported["kit"], "--project", str(self.root),
+                "--base", str(self.root), "--base-pin", "0" * 64,
+                "--alternate", str(self.root), "--alternate-pin", "1" * 64,
+                "--profile", "shipping", "--language", "native",
+                "--backend", "metal", "--out", str(self.root / "cli-out"),
+            ])
+        self.assertEqual(rc, 1)
+        self.assertEqual(json.loads(metal.getvalue()), err)
+
         # Passing an Android backend (--backend vulkan) to an iOS kit is rejected immediately
         err_buf2 = io.StringIO()
         with patch.object(platform, "_HERE", kit), contextlib.redirect_stderr(err_buf2):
@@ -534,6 +548,62 @@ class IosLinkedImageAndDeploymentTests(unittest.TestCase):
                     verified = platform.verify(package=pkg, pin=pin)
                     self.assertEqual(verified["entry"], "NovaGame.ipa")
                     self.assertEqual(verified["buildId"], receipt["buildId"])
+
+    def test_ipa_and_receipt_agree_on_managed_evidence(self):
+        for name, language, marker, reason in (
+            ("common", "managed", b"_NovaIosStart\0NovaIos audio", "missing managed runtime"),
+            ("native", "native", b"_NovaIosStart\0NovaIos audio", None),
+            ("managed", "managed", b"NovaMetalView", None),
+            ("mixed", "native", b"NovaMetalView", "must not embed managed"),
+        ):
+            package, app, receipt, pin = _build_ios_deployment(
+                self.root, name, language=language, include_managed_marker=False, extra_markers=[marker],
+            )
+            checks = [
+                lambda: platform.verify(package=package, pin=pin),
+                lambda: platform_ios.check_ipa_archive(
+                    app / "NovaGame.ipa", build_id=receipt["buildId"], content_dir=app,
+                    development=True, managed=language == "managed",
+                ),
+            ]
+            for index, check in enumerate(checks):
+                with self.subTest(name=name, check=index):
+                    if reason:
+                        with self.assertRaisesRegex(ValueError, reason):
+                            check()
+                    else:
+                        check()
+
+    def test_ipa_rejects_duplicate_member_and_conflicting_plist_fields(self):
+        _, app, receipt, _ = _build_ios_deployment(self.root, "base")
+        for field, value in (("NovaProfile", "shipping"), ("NovaLanguage", "managed")):
+            raw = _make_info_plist(build_id=receipt["buildId"], extra={field: value})
+            _, other, rec, _ = _build_ios_deployment(self.root, field, plist_bytes=raw)
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
+                platform._linked_image(other, rec)
+        with zipfile.ZipFile(app / "NovaGame.ipa", "a") as archive:
+            archive.writestr("Payload/NovaGame.app/INFO.PLIST", b"ambiguous")
+        with self.assertRaisesRegex(ValueError, "duplicate package member"):
+            platform._linked_image(app, receipt)
+
+    def test_macho_requires_executable_and_complete_load_commands(self):
+        base = _make_arm64_macho([b"spare bytes"])
+        for offset, value, reason in (
+            (12, 6, "MH_EXECUTE"),
+            (16, 1, "sizeofcmds"),
+            (52, 1, "tool count"),
+        ):
+            data = bytearray(base)
+            struct.pack_into("<I", data, offset, value)
+            with self.subTest(offset=offset), self.assertRaisesRegex(ValueError, reason):
+                platform_ios.inspect_macho_binary(data)
+        legacy = struct.pack("<4I", platform_ios.MACHO_LC_VERSION_MIN_IPHONEOS, 16,
+                             platform_ios.IOS_MIN_VERSION_PACKED, 0x001B0000)
+        data = bytearray(base[:32] + legacy * 2 + base[32:])
+        count, size = struct.unpack_from("<II", data, 16)
+        struct.pack_into("<II", data, 16, count + 2, size + len(legacy) * 2)
+        with self.assertRaisesRegex(ValueError, "duplicate LC_VERSION_MIN_IPHONEOS"):
+            platform_ios.inspect_macho_binary(data)
 
     def test_linked_image_rejects_macho_and_plist_violations(self):
         # Fat binary

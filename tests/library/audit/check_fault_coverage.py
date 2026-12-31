@@ -274,16 +274,24 @@ def parse_ios_app_delegate_statuses(path: Path) -> dict[str, int]:
 
 
 def parse_android_activity_statuses(path: Path) -> dict[str, int | None]:
-    """Extract literal status checks on NovaAndroidStart / NovaAndroidStop in MainActivity.cs."""
+    """Follow Start's early failure return and the Stop pump's Pending branch."""
     code = _strip_c_style_comments_and_strings(path.read_text(encoding="utf-8"), strip_strings=True)
-    stop_match = re.search(r"\bNovaAndroidStop\s*\(\s*\)\s*==\s*(-?\d+)\b", code)
+    pending = re.search(r"\bconst\s+int\s+Pending\s*=\s*(-?\d+)\s*;", code)
+    stop_match = re.search(
+        r"\bint\s+(\w+)\s*=\s*NovaAndroidStop\s*\(\s*\)\s*;\s*"
+        r"_stopPending\s*=\s*\1\s*==\s*Pending\s*;\s*_stopPosted\s*=\s*false\s*;\s*"
+        r"if\s*\(\s*_stopPending\s*\)\s*\{[^;]*_stopPosted\s*=\s*true\s*;\s*"
+        r"\w+\.PostFrameCallback\s*\(\s*StopFrame\s*\)",
+        code,
+    )
     start_match = re.search(
-        r"\bint\s+(\w+)\s*=\s*NovaAndroidStart\s*\([^;]*;\s*if\s*\(\s*\1\s*==\s*(-?\d+)\s*\)",
+        r"\bint\s+(\w+)\s*=\s*NovaAndroidStart\s*\([^;]*;\s*if\s*\(\s*\1\s*!=\s*(-?\d+)\s*\)"
+        r"\s*\{\s*Fail\s*\([^;]*;\s*return\s*;\s*\}\s*_started\s*=\s*true\s*;",
         code,
         re.DOTALL,
     )
     return {
-        "stop_pending_code": int(stop_match.group(1)) if stop_match else None,
+        "stop_pending_code": int(pending.group(1)) if stop_match and pending else None,
         "start_ok_code": int(start_match.group(2)) if start_match else None,
     }
 
@@ -674,7 +682,7 @@ def _check_csharp_status_binding_parity(
                 "android_start_status_check_missing",
                 "csharp_status_binding_parity",
                 (REQUIRED_FILES["android_main_activity_cs"], REQUIRED_FILES["runtime_hpp"]),
-                "MainActivity.cs missing NovaAndroidStart status == Ok check",
+                "MainActivity.cs missing NovaAndroidStart failure guard before marking started",
             )
         )
     elif android_checks["start_ok_code"] != rt_map.get("Ok"):
@@ -683,7 +691,7 @@ def _check_csharp_status_binding_parity(
                 "android_start_ok_drift",
                 "csharp_status_binding_parity",
                 (REQUIRED_FILES["android_main_activity_cs"], REQUIRED_FILES["runtime_hpp"]),
-                f"MainActivity.cs checks NovaAndroidStart status=={android_checks['start_ok_code']}, expected Status::Ok ({rt_map.get('Ok')})",
+                f"MainActivity.cs uses NovaAndroidStart success code {android_checks['start_ok_code']}, expected Status::Ok ({rt_map.get('Ok')})",
             )
         )
 
@@ -693,7 +701,7 @@ def _check_csharp_status_binding_parity(
                 "android_stop_pending_check_missing",
                 "csharp_status_binding_parity",
                 (REQUIRED_FILES["android_main_activity_cs"], REQUIRED_FILES["runtime_hpp"]),
-                "MainActivity.cs missing NovaAndroidStop() == Pending check",
+                "MainActivity.cs missing Pending check or frame retry for NovaAndroidStop",
             )
         )
     elif android_checks["stop_pending_code"] != rt_map.get("Pending"):

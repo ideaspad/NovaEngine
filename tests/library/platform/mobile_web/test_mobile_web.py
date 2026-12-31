@@ -11,14 +11,15 @@ import unittest
 import urllib.request
 
 _HERE = Path(__file__).resolve().parent
-if str(_HERE) not in sys.path:
-    sys.path.insert(0, str(_HERE))
+for _path in (_HERE, _HERE.parents[1] / "audit"):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
 
 import run_android_chrome
 import verify_mobile as vm
+from historical_inputs import web_inputs
 
-_REAL_MATRIX = Path("F:/NovaRuns/SHIP27/desktop-w2-b3/matrix.json")
-_REAL_MATRIX_PIN = "7d3c6ee8517a18310e8a46843c12a6c97a6f18ee3d431930c8c1130b2f632ec1"
+_REAL_MATRIX, _REAL_MATRIX_PIN = web_inputs()
 
 
 def _sha(data: bytes) -> str:
@@ -116,7 +117,7 @@ def _make_valid_session(matrix_pin: str, pkg_key: str, build: dict, target: str)
             "platform": "iPhone",
             "maxTouchPoints": 5,
             "deviceModel": "iPhone 15",
-            "deviceId": "ios-udid-01",
+            "deviceId": "00008130-0011223344556601",
             "osVersion": "iOS 18.2",
             "browserVersion": "Safari 18.2",
             "webglVendor": "Apple Inc.",
@@ -447,6 +448,21 @@ class MobileWebVerificationTests(unittest.TestCase):
             for key in vm.REQUIRED_PACKAGES:
                 original = _make_valid_session(pin, key, builds[key], "ios-safari")
                 self.assertEqual(verify(original)["status"], "PASSED")
+                lazy = copy.deepcopy(original)
+                lazy["httpResponses"] = [row for row in lazy["httpResponses"] if row["path"] != "p/onDemand.pack"]
+                with self.assertRaises(vm.MobileWebError):
+                    verify(lazy)  # Legacy hosts fetched both packs.
+                next(e for e in lazy["events"] if e["event"] == "startup")["content"] = "on-request"
+                lazy["events"][-1]["requestedPacks"] = ["q/onDemand.pack"]
+                self.assertEqual(verify(lazy)["status"], "PASSED")
+                lazy["httpResponses"] = [row for row in lazy["httpResponses"] if row["path"] != "q/onDemand.pack"]
+                with self.assertRaises(vm.MobileWebError):
+                    verify(lazy)
+                lazy["events"][-1]["requestedPacks"] = []
+                self.assertEqual(verify(lazy)["status"], "PASSED")
+                lazy["httpResponses"] = [row for row in lazy["httpResponses"] if row["path"] != "q/startup.pack"]
+                with self.assertRaises(vm.MobileWebError):
+                    verify(lazy)
                 for name, edit in (
                     ("synthetic", lambda r: r.update(syntheticControlOnly=True)),
                     ("wrong marker type", lambda r: r.update(syntheticControlOnly=0)),
@@ -500,6 +516,9 @@ class MobileWebVerificationTests(unittest.TestCase):
             check_rejects("swiftshader", lambda s: s["environment"].update(webglRenderer="ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device))"))
             check_rejects("zero_touch", lambda s: s["environment"].update(maxTouchPoints=0))
             check_rejects("emulator_serial", lambda s: s["environment"].update(deviceId="emulator-5554"))
+            check_rejects("sdk_model", lambda s: s["environment"].update(deviceModel="sdk_gphone64_arm64"))
+            check_rejects("incompatible_abi", lambda s: s["environment"].update(abi="x86_64"))
+            check_rejects("empty_abi", lambda s: s["environment"].update(abi=""))
             check_rejects("swapped_file_digest", lambda s: s["httpResponses"][0].update(sha256="0" * 64))
             check_rejects("extra_unpinned_file", lambda s: s["httpResponses"].append({"path": "hack.js", "status": 200, "bytes": 1, "sha256": "1" * 64}))
             check_rejects("shipping_sources_served", lambda s: s["httpResponses"].append({"path": "p/sources.json", "status": 200, "bytes": 1, "sha256": "1" * 64}))

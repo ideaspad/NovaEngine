@@ -18,6 +18,12 @@ if str(_HERE) not in sys.path:
 import run_device as rd
 
 
+def _check_adb(condition: bool, cmd: list[str]) -> None:
+    # The host runner also executes this suite with -O.
+    if not condition:
+        raise AssertionError(f"unexpected ADB command or device state: {cmd!r}")
+
+
 def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -395,9 +401,9 @@ class MockAdbDevice:
         # Verify explicit -s <serial> (and -P <port> if configured) on EVERY invocation.
         idx = 1
         if self.adb_port is not None:
-            assert cmd[idx : idx + 2] == ["-P", str(self.adb_port)], f"missing -P port in {cmd}"
+            _check_adb(cmd[idx : idx + 2] == ["-P", str(self.adb_port)], cmd)
             idx += 2
-        assert cmd[idx : idx + 2] == ["-s", self.serial], f"missing explicit -s {self.serial} in {cmd}"
+        _check_adb(cmd[idx : idx + 2] == ["-s", self.serial], cmd)
         args = cmd[idx + 2 :]
 
         if args == ["get-state"]:
@@ -405,18 +411,18 @@ class MockAdbDevice:
 
         pkg = rd.PACKAGE_MANAGED if self.receipt["language"] == "managed" else rd.PACKAGE_NATIVE
         if args[:2] == ["logcat", "-d"]:
-            assert args[2:] == ["-v", "threadtime", "-T", "1798434000.123456789", "--uid=10177",
-                                "-s", "NovaAndroid:I", "NovaAndroidNative:I", "NovaGraphics:I",
-                                "AndroidRuntime:E", "libc:F"]
+            _check_adb(args[2:] == ["-v", "threadtime", "-T", "1798434000.123456789", "--uid=10177",
+                                    "-s", "NovaAndroid:I", "NovaAndroidNative:I", "NovaGraphics:I",
+                                    "AndroidRuntime:E", "libc:F"], cmd)
             return subprocess.CompletedProcess(cmd, 0, stdout="\n".join(self.logcat_lines) + "\n", stderr="")
 
         if args[0] == "install":
-            assert args[1:5] == ["-R", "-t", "--user", "0"] and pkg not in self.installed
+            _check_adb(args[1:5] == ["-R", "-t", "--user", "0"] and pkg not in self.installed, cmd)
             self.installed.add(pkg)
             return subprocess.CompletedProcess(cmd, 0, stdout="Success\n", stderr="")
 
         if args[0] == "uninstall":
-            assert args[1:] == [pkg] and pkg in self.installed
+            _check_adb(args[1:] == [pkg] and pkg in self.installed, cmd)
             self.uninstalled_packages.append(pkg)
             self.installed.discard(pkg)
             if self.fail_uninstall:
@@ -446,8 +452,8 @@ class MockAdbDevice:
                 self.settings.pop(sh[3], None)
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
             if "NOVA_FOCUS_1" in sh[0]:
-                assert f"grep -F ' {pkg}/' >/dev/null" in sh[0]
-                assert "dumpsys input | grep -E" in sh[0] and "Splash Screen " in sh[0]
+                _check_adb(f"grep -F ' {pkg}/' >/dev/null" in sh[0], cmd)
+                _check_adb("dumpsys input | grep -E" in sh[0] and "Splash Screen " in sh[0], cmd)
                 title = rd.ACTIVITY_MANAGED if pkg == rd.PACKAGE_MANAGED else rd.ACTIVITY_NATIVE
                 rect = f"[0,0][{self._width},{self._height}]"
                 body = ("NOVA_FOCUS_1\n1798434001.123456789\n"
@@ -456,7 +462,7 @@ class MockAdbDevice:
                         f"touchableRegion={rect}, ownerPid={self._pid}, ownerUid=10177\n")
                 return subprocess.CompletedProcess(cmd, 0, stdout=body, stderr="")
             if "NOVA_INPUT_BEGIN" in sh[0]:
-                assert sh[0].count(f"grep -F ' {pkg}/' >/dev/null") == 2
+                _check_adb(sh[0].count(f"grep -F ' {pkg}/' >/dev/null") == 2, cmd)
                 args = sh[0].split(" && input ")[-1].split(";", 1)[0].split()
                 inner = self(cmd[:idx + 2] + ["shell", "input"] + args, timeout=timeout)
                 self.commands.pop()
@@ -483,7 +489,7 @@ class MockAdbDevice:
                     self._emit_present()
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
             if sh[:2] == ["am", "force-stop"]:
-                assert sh[2:] == ["--user", "0", pkg] and self._running is False
+                _check_adb(sh[2:] == ["--user", "0", pkg] and self._running is False, cmd)
                 self._running = False
                 self._paused = False
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
@@ -570,7 +576,7 @@ class MockAdbDevice:
                     self._emit_present()
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
             if sh[:2] == ["am", "start"] and sh[-1] == "android.intent.category.HOME" and self._running:
-                assert sh[-4:] == ["-a", "android.intent.action.MAIN", "-c", "android.intent.category.HOME"]
+                _check_adb(sh[-4:] == ["-a", "android.intent.action.MAIN", "-c", "android.intent.category.HOME"], cmd)
                 self._paused = True
                 self._input_gen += 1
                 if not self.skip_pause_resume:
@@ -615,8 +621,8 @@ class DroppedTap:
     def __call__(self, device, args):
         if args[:4] == ["logcat", "-d", "-v", "epoch"]:
             self.lookups += 1
-            assert args[4:] == ["-T", "1798434001.123456789", "--uid=1000", "-s",
-                                "MIUIInput:W", "InputDispatcher:I", "InputManager:W"]
+            _check_adb(args[4:] == ["-T", "1798434001.123456789", "--uid=1000", "-s",
+                                    "MIUIInput:W", "InputDispatcher:I", "InputManager:W"], args)
             if self.change == "system failure":
                 return 1, self.system, "sensitive diagnostic"
             if self.change == "late state":
@@ -671,6 +677,32 @@ class DroppedTap:
 
 
 class AndroidDeviceRunnerTests(unittest.TestCase):
+    def test_bad_adb_commands_rejected_even_under_optimization(self):
+        device = MockAdbDevice({"language": "native"}, serial="PHONE", adb_port=5111)
+        prefix = ["adb", "-P", "5111", "-s", "PHONE"]
+        pkg = rd.PACKAGE_NATIVE
+        self.assertEqual(device([*prefix, "get-state"]).stdout, "device\n")
+        for command in (
+            ["adb", "-P", "5110", "-s", "PHONE", "get-state"],
+            ["adb", "-P", "5111", "-s", "OTHER", "get-state"],
+            [*prefix, "logcat", "-d", "-v", "threadtime"],
+            [*prefix, "install", "-r", "-t", "--user", "0", "test.apk"],
+            [*prefix, "uninstall", pkg],
+            [*prefix, "shell", "NOVA_FOCUS_1"],
+            [*prefix, "shell", f"NOVA_FOCUS_1 grep -F ' {pkg}/' >/dev/null"],
+            [*prefix, "shell", f"NOVA_INPUT_BEGIN grep -F ' {pkg}/' >/dev/null"],
+            [*prefix, "shell", "am", "force-stop", "--user", "1", pkg],
+        ):
+            with self.subTest(command=command), self.assertRaisesRegex(AssertionError, "unexpected ADB"):
+                device(command)
+        self.assertFalse(device.installed)
+        self.assertFalse(device.uninstalled_packages)
+        device._running = True
+        with self.assertRaisesRegex(AssertionError, "unexpected ADB"):
+            device([*prefix, "shell", "am", "start", "android.intent.category.HOME"])
+        with self.assertRaisesRegex(AssertionError, "unexpected ADB"):
+            DroppedTap()(device, ["logcat", "-d", "-v", "epoch", "--uid=10177"])
+
     def _trial(self, temp: str, intercept, *, settings=None, initial=False, delay=0.0, manual=False,
                retry=False, **overrides):
         root = Path(temp)
@@ -1412,6 +1444,41 @@ class AndroidDeviceRunnerTests(unittest.TestCase):
             )
             self.assertEqual(report["status"], "PASSED")
 
+    def test_missing_device_metadata_stops_before_install(self):
+        for prop in ("ro.hardware", "ro.product.manufacturer", "ro.build.fingerprint", "ro.build.version.release"):
+            with self.subTest(prop=prop), tempfile.TemporaryDirectory() as tmp:
+                device, evidence, run = self._trial(tmp, lambda *_: None)
+                device.props[prop] = "  "
+                with self.assertRaisesRegex(rd.AndroidDeviceRunError, prop):
+                    run()
+                self.assertNotIn("device", evidence)
+                self.assertFalse(any("install" in cmd for cmd in device.commands))
+
+    def test_unavailable_display_size_never_becomes_a_measured_value(self):
+        for code, output in ((0, ""), (0, "wm: permission denied"), (0, "Physical size: 0x2400"),
+                             (0, "Physical size: 1220x2712\nOverride size: invalid"),
+                             (1, "Physical size: 1220x2712")):
+            with self.subTest(code=code, output=output), tempfile.TemporaryDirectory() as tmp:
+                def intercept(device, args):
+                    if args == ["shell", "wm", "size"]:
+                        return code, output, ""
+
+                device, evidence, run = self._trial(tmp, intercept)
+                with self.assertRaisesRegex(rd.AndroidDeviceRunError, "wm size"):
+                    run()
+                self.assertNotIn("device", evidence)
+                self.assertFalse(any("install" in cmd for cmd in device.commands))
+
+    def test_report_uses_observed_display_size_with_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def intercept(device, args):
+                if args == ["shell", "wm", "size"]:
+                    return 0, "Physical size: 1220x2712\nOverride size: 1200x2700\n", ""
+
+            _, _, run = self._trial(tmp, intercept)
+            report, _ = run()
+            self.assertEqual(report["device"]["displaySize"], [1200, 2700])
+
     def test_refuses_emulators_and_non_arm64_before_install(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1432,7 +1499,7 @@ class AndroidDeviceRunnerTests(unittest.TestCase):
             self.assertEqual(mock_emu_serial.commands, [])
 
             # Empty / whitespace serial rejected immediately
-            for bad_serial in ("", "   ", "bad serial"):
+            for bad_serial in ("", "   ", "bad serial", "bad\x00serial", " Emulator-5554"):
                 with self.assertRaises(rd.AndroidDeviceRunError):
                     rd.AdbClient("adb", bad_serial)
 
@@ -1448,6 +1515,8 @@ class AndroidDeviceRunnerTests(unittest.TestCase):
                 ("api_28", {"sdk": "28"}),
                 ("unauthorized", {"state": "unauthorized"}),
             ]
+            bad_devices.extend((prop + "=" + value, {prop: value})
+                               for prop in ("qemu", "boot_qemu") for value in ("True", "YES", "on", "y", "2"))
             for label, kwargs in bad_devices:
                 mock = MockAdbDevice(receipt, **kwargs)
                 with self.assertRaises(rd.AndroidDeviceRunError, msg=f"expected rejection for {label}"):

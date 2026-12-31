@@ -16,14 +16,15 @@ import unittest
 from unittest import mock
 
 _HERE = Path(__file__).resolve().parent
-if str(_HERE) not in sys.path:
-    sys.path.insert(0, str(_HERE))
+for _path in (_HERE, _HERE.parents[1] / "audit"):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
 
 import check_webgl2_capabilities as wgl
 import verify_mobile as vm
+from historical_inputs import web_inputs
 
-_REAL_MATRIX = Path("F:/NovaRuns/SHIP27/desktop-w2-b3/matrix.json")
-_REAL_MATRIX_PIN = "7d3c6ee8517a18310e8a46843c12a6c97a6f18ee3d431930c8c1130b2f632ec1"
+_REAL_MATRIX, _REAL_MATRIX_PIN = web_inputs()
 
 
 def _sha(data: bytes) -> str:
@@ -112,7 +113,7 @@ def _make_valid_report(
             "platform": "iPhone",
             "maxTouchPoints": 5,
             "deviceModel": "iPhone 15",
-            "deviceId": "00008120-00AABBCCDD",
+            "deviceId": "00008120-00AABBCCDDEEFF01",
             "osVersion": "iOS 18.2",
             "browserVersion": "Safari 18.2",
             "webglVendor": "Apple Inc.",

@@ -116,7 +116,7 @@ function synthetic() {
         trusted(type, { target: 'canvas', code: 'Space', x, y });
         emit(type, code ? { x, y, pointerType: 'mouse', clientX: x, clientY: y, width, height, left: 0,
                             top: 0, cssWidth: width, cssHeight: height } : { code: 'Space' });
-        emit('input', { serial: ++serial, kind, code, generation, x, y });
+        emit('input', { serial: ++serial, kind, code, generation, x, y, hasPosition: kind >= 2 });
         if (code === 0) pressed = kind === 0 ? 1 : 0;
         else captured = kind === 2 ? 2 : 0;
         if (!(kind & 1)) { outfit ^= 1; ++mount; }
@@ -226,6 +226,8 @@ reject('wrong mode', d => event(d, 'present').managed = true);
 reject('untrusted transition', d => d.dom.at(-1).trusted = false);
 reject('incorrect keyboard receipt', d => event(d, 'receipt').result = 0);
 reject('incorrect pointer', d => event(d, 'pointerdown').x++);
+reject('missing pointer coordinates', d => d.events.find(e => e.event === 'input' && e.kind === 2).hasPosition = false);
+reject('position on key', d => event(d, 'input').hasPosition = true);
 reject('lost keyboard state', d => stage(d, 'holdBoth', 'present').pressed = 0);
 reject('lost mouse capture', d => stage(d, 'holdBoth', 'present').captured = 0);
 reject('unreleased capture', d => stage(d, 'hidden', 'state').captured = 2);
@@ -262,6 +264,26 @@ for (const [name, alter] of [
     ['wrong MIME', d => d.traffic.find(r => r.url.endsWith('.wasm')).type = 'text/plain'],
     ['wrong digest', d => d.traffic[0].sha256 = pin],
 ]) reject(name, alter, page, d => network(item, d, origin));
+
+for (const requestedPacks of [[], ['q/onDemand.pack'], ['p/onDemand.pack', 'q/onDemand.pack']]) {
+    const logRow = row => ({ text: 'NOVA_WEB ' + JSON.stringify({ frame: 1, nowMs: 1, ...row }) });
+    const lazy = { ...page, console: [logRow({ event: 'startup', content: 'on-request' }),
+                                     logRow({ event: 'stopped', requestedPacks })],
+        traffic: traffic.filter(r => !r.url.endsWith('/onDemand.pack') ||
+            requestedPacks.includes(r.url.slice(origin.length + 1))) };
+    const validate = data => network(item, data, origin);
+    assert.equal(validate(lazy).browserFiles, item.data.size - 2 + requestedPacks.length);
+    reject('missing request summary', d => d.console.pop(), lazy, validate);
+    reject('missing alternate startup', d => d.traffic = d.traffic.filter(r => !r.url.endsWith('/q/startup.pack')),
+           lazy, validate);
+    if (requestedPacks.length) {
+        reject('missing requested pack', d => d.traffic = d.traffic.filter(r => !r.url.endsWith(requestedPacks[0])),
+               lazy, validate);
+    } else {
+        reject('unreported pack', d => d.traffic = traffic, lazy, validate);
+        reject('legacy missing pack', d => delete d.console, lazy, validate);
+    }
+}
 
 // Exercise both visits and the independent replay checks. Nothing here is executable.
 const profile = path.join(out, 'playwright_chromiumdev_profile-fixture');

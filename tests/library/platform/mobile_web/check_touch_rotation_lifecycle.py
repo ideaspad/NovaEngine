@@ -784,6 +784,10 @@ def verify_touch_rotation_events(
              and not resumed_awaiting_state and not resumed_awaiting_present,
              "missing completed visibilitychange/pagehide pause->suspend->resume->present cycle")
     _require(release_seen and stopped_seen, "missing clean release/stopped teardown events")
+    try:
+        vm.verify_teardown(events)
+    except vm.MobileWebError as exc:
+        raise TouchRotationLifecycleError(str(exc)) from exc
 
     return {
         "presentCount": present_count,

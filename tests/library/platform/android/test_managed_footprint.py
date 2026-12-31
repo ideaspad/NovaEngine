@@ -18,14 +18,16 @@ _ROOT = _HERE.parents[3]
 _BUILDER = _ROOT / "tools/project_builder"
 _REAL_CSPROJ = _ROOT / "engine/modules/managed/android/NovaAndroid.csproj"
 _REAL_MANIFEST = _ROOT / "templates/library/android/AndroidManifest.xml"
-_REAL_LBSHIP04 = Path("F:/NovaRuns/LBSHIP04-android")
 
-for p in (_HERE, _BUILDER):
+for p in (_HERE, _BUILDER, _HERE.parents[1] / "audit"):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
 
 import check_managed_footprint as cmf
 from nova_builder import platform_android
+from historical_inputs import android_inputs
+
+_REAL_LBSHIP04 = android_inputs()[0]
 
 
 def _sha(data: bytes) -> str:
@@ -235,7 +237,7 @@ class PlatformAndroidWave2BugfixTests(unittest.TestCase):
             (source / "project/Game.cs").write_text("// Game\n", encoding="utf-8")
 
             for backend, development in (("vulkan", False), ("gles3", True)):
-                case = root / f"case_{backend}_{development}"
+                case = root / ("中文 工作区" if development else "case") / f"{backend}_{development}"
                 work = case / "work"
                 output = case / "out"
                 work.mkdir(parents=True)
@@ -251,6 +253,10 @@ class PlatformAndroidWave2BugfixTests(unittest.TestCase):
                 def fake_invoke(_w, env, label, cmd, cwd=None):
                     invoked.append((label, list(cmd), dict(env)))
                     if label == "dotnet-publish":
+                        self.assertEqual(cwd / "NovaAndroid.csproj", Path(cmd[2]))
+                        self.assertTrue((cwd / "AndroidManifest.xml").is_file())
+                        (cwd / "obj").mkdir()
+                        (cwd / "obj/project.assets.json").write_bytes(backend.encode())
                         (work / "managed-publish/org.novaengine.library-Signed.apk").write_bytes(b"apk-" + backend.encode())
                     return "ok"
 
@@ -264,6 +270,7 @@ class PlatformAndroidWave2BugfixTests(unittest.TestCase):
                     )
 
                 self.assertEqual(apk.read_bytes(), b"apk-" + backend.encode())
+                self.assertEqual((work / "managed-app/obj/project.assets.json").read_bytes(), backend.encode())
                 self.assertEqual([x[0] for x in invoked], ["dotnet-publish", "apksigner-verify"])
                 dotnet_cmd, dotnet_env = invoked[0][1], invoked[0][2]
                 verify_env = invoked[1][2]

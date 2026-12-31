@@ -249,17 +249,34 @@ class NegativeMutationFaultCoverageTests(unittest.TestCase):
 
     def test_android_main_activity_stop_pending_drift_detected(self) -> None:
         def mutate(root: Path) -> None:
-            _mutate_text(root, "android_main_activity_cs", "NovaAndroidStop() == 1", "NovaAndroidStop() == 8")
+            _mutate_text(root, "android_main_activity_cs", "const int Pending = 1;", "const int Pending = 8;")
 
         report = self._run_mutated(mutate)
         self._assert_has_code(report, "android_stop_pending_drift")
 
     def test_android_main_activity_start_ok_drift_detected(self) -> None:
         def mutate(root: Path) -> None:
-            _mutate_text(root, "android_main_activity_cs", "if (status == 0) _started = true;", "if (status == 1) _started = true;")
+            _mutate_text(root, "android_main_activity_cs", "if (status != 0)\n            {",
+                         "if (status != 1)\n            {")
 
         report = self._run_mutated(mutate)
         self._assert_has_code(report, "android_start_ok_drift")
+
+    def test_android_stop_retry_required(self) -> None:
+        for old, new in [
+            ("_stopPending = status == Pending;", "_stopPending = status != Pending;"),
+            ("scheduler.PostFrameCallback(StopFrame);", "PumpStop();"),
+        ]:
+            with self.subTest(old=old):
+                report = self._run_mutated(lambda root: _mutate_text(root, "android_main_activity_cs", old, new))
+                self._assert_has_code(report, "android_stop_pending_check_missing")
+
+    def test_android_start_failure_must_return(self) -> None:
+        def mutate(root: Path) -> None:
+            _mutate_text(root, "android_main_activity_cs", 'Fail("NovaAndroidStart", status);\n                return;',
+                         'Fail("NovaAndroidStart", status);')
+
+        self._assert_has_code(self._run_mutated(mutate), "android_start_status_check_missing")
 
     # --- Fault & FailurePoint coverage mutations ---
     def test_unreferenced_resources_fault_enumerator_detected(self) -> None:
