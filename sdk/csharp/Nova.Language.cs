@@ -121,11 +121,17 @@ public readonly unsafe struct Session
         }
     }
 
-    /// <summary>Missing localId differs from an explicit zero. Destroy the token before detach.</summary>
-    public NovaLangHaloResult HaloCreate(ulong textureGuid, ulong? localId, float opacity, out NovaLangHaloToken token)
+// <nova-halo>
+    /// <summary>
+    /// Pass a default token by ref. A nonempty token returns Conflict. Failure preserves it.
+    /// Destroy it before detach and reset it only after successful destruction.
+    /// Missing localId differs from an explicit zero.
+    /// </summary>
+    public NovaLangHaloResult HaloCreate(ulong textureGuid, ulong? localId, float opacity, ref NovaLangHaloToken token)
     {
-        token = default;
         if (api == null) return new() { status = Unbound };
+        if (token.owner != 0 || token.slot != 0 || token.generation != 0)
+            return new() { status = (uint)NovaLangStatus.Conflict };
         NovaLangScope scope = Scope;
         NovaLangHaloDefinition definition = new()
         {
@@ -180,11 +186,17 @@ public readonly unsafe struct Session
         result.status = api->haloDestroy(&scope, &token, &result);
         return result;
     }
+// </nova-halo>
 
-    public uint BeginRequest(out NovaLangRequest request)
+    /// <summary>
+    /// Pass a default ticket by ref. A nonempty ticket returns Conflict. Failure preserves it.
+    /// Wait for settlement before resetting the ticket for reuse.
+    /// </summary>
+    public uint BeginRequest(ref NovaLangRequest request)
     {
-        request = default;
         if (api == null) return Unbound;
+        if (request.id != 0 || request.generation != 0 || request.registration != 0 || request.serial != 0)
+            return (uint)NovaLangStatus.Conflict;
         NovaLangScope scope = Scope;
         NovaLangRequest created = default;
         uint status = api->beginRequest(&scope, &created);

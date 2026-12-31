@@ -36,7 +36,7 @@ class Reference:
     source: str
     field: str
     target: str
-    local_id: str
+    local_id: str | None  # Whole Prefab or Texture, distinct from slice "0".
 
 
 @dataclass(frozen=True)
@@ -46,6 +46,7 @@ class SourceIndex:
     references: tuple[Reference, ...]
     inputs: Mapping[str, str]  # All read files and SHA-256, including the project.
     project_bytes: bytes
+    directories: frozenset[str] = frozenset()  # Include empty asset subtrees for publication checks.
 
     @property
     def project(self) -> dict:
@@ -192,7 +193,7 @@ def _check_path(root, name):
     return path
 
 
-def _collect(root, roots, records):
+def _collect(root, roots, records, *, directories=None):
     # Group by case-sensitive relative path before pairing. The host file
     # system may allow lookups with a different spelling from the directory.
     files = {}
@@ -222,7 +223,10 @@ def _collect(root, roots, records):
             raise CookError("missing_root", path=name)
         pending.append(path)
     while pending:
-        for path in pending.pop().iterdir():
+        directory = pending.pop()
+        if directories is not None:
+            directories.add(directory.relative_to(root).as_posix())
+        for path in directory.iterdir():
             name = path.relative_to(root).as_posix()
             reserve(name)
             info = path.lstat()
@@ -254,6 +258,10 @@ def _declare(path, data, declaration, namespace):
     if not isinstance(kind, str) or not kind or not isinstance(meta.get("import", {}), dict):
         raise CookError("invalid_declaration", path=path)
     if kind == "Texture":
+        # A misplaced slice table must not silently become an unsliced texture.
+        if "slices" in meta:
+            raise CookError("unsupported_import", path=path, source=guid, field="slices",
+                            expected="import.slices")
         rows = meta.get("import", {}).get("slices", [])
     elif kind == "Prefab":
         rows = meta.get("nodes", [])
@@ -265,30 +273,55 @@ def _declare(path, data, declaration, namespace):
     return SourceAsset(guid, path, kind, key, frozenset(ids), data, declaration), rows
 
 
-def _references(assets, keys, pending):
-    # V05's image field is specifically a Texture slice, not a whole image.
+def _reference_fields(nodes):
+    """Yield mutable reference sites in the same order for scan and copy.
+
+    In v1 only Texture component fields take objects. The typed importer
+    checks the selected provider, field IDs, permissions and scalar values.
+    """
+    for i, node in enumerate(nodes):
+        prefix = f"nodes[{i}]"
+        for name in ("image", "prefab"):
+            if name in node:
+                yield f"{prefix}.{name}", node[name]
+        components = node.get("components", [])
+        if not isinstance(components, list):
+            continue
+        for j, component in enumerate(components):
+            values = component.get("fields") if isinstance(component, dict) else None
+            if isinstance(values, dict):
+                for fid in sorted(values):
+                    if isinstance(values[fid], dict):
+                        yield f"{prefix}.components[{j}].fields.{fid}", values[fid]
+
+
+def _references(assets, keys, pending, *, defer_type_errors=False):
     errors = []
     result = []
-    for source, field, image, ns in pending:
+    for source, field, value, ns in pending:
+        slot = field.partition(".")[2]
         try:
-            if not isinstance(image, dict) or set(image) not in ({"guid", "localId"}, {"key", "localId"}):
-                raise CookError("invalid_image")
-            local = _local(image["localId"], field)
-            guid = (_guid(image["guid"], field) if "guid" in image
-                    else keys.get(_key(image["key"], ns, field)))
+            if (not isinstance(value, dict) or set(value) - {"localId"} not in ({"guid"}, {"key"})
+                    or (slot == "image" and "localId" not in value)
+                    or (slot == "prefab" and "localId" in value)):
+                raise CookError("invalid_image" if slot == "image" else "invalid_reference")
+            local = _local(value["localId"], field) if "localId" in value else None
+            guid = (_guid(value["guid"], field) if "guid" in value
+                    else keys.get(_key(value["key"], ns, field)))
             if guid not in assets:
                 raise CookError("missing_target")
-            if assets[guid].kind != "Texture":
+            if assets[guid].kind != ("Prefab" if slot == "prefab" else "Texture"):
                 raise CookError("wrong_type")
-            if local not in assets[guid].local_ids:
+            if local is not None and local not in assets[guid].local_ids:
                 raise CookError("missing_slice")
             result.append(Reference(source.guid, field, guid, local))
         except CookError as error:
-            errors.append(dict(path=source.path, field=field, value=image, reason=error.diagnostic["code"]))
+            if not defer_type_errors or slot == "image":
+                errors.append(dict(path=source.path, field=field, value=value, reason=error.diagnostic["code"]))
     return tuple(result), errors
 
 
-def _scan(root):
+def _scan(root, *, defer_type_errors=False):
     inputs = {}
     remaining = [MAX_SOURCE_BYTES, MAX_METADATA_BYTES]
 
@@ -312,7 +345,8 @@ def _scan(root):
         raise CookError("invalid_project", path="nova.project.json")
     if (roots or ns is not None) and (not isinstance(ns, str) or not re.fullmatch("[a-z0-9_-]+", ns)):
         raise CookError("invalid_namespace", path="nova.project.json")
-    files, orphan, missing = _collect(root, roots, records)
+    directories = set()
+    files, orphan, missing = _collect(root, roots, records, directories=directories)
     history = History()
     for name in records:
         history.replay(document(read(root / name, True), name), name)
@@ -346,16 +380,15 @@ def _scan(root):
         if asset.kind == "Prefab":
             owner = asset.key.split(":")[0] if asset.key else ns
             start = len(pending)
-            for i, node in enumerate(rows):
-                if "image" in node:
-                    pending.append((asset, f"nodes[{i}].image", node["image"], owner))
-            if len(pending) - start > MAX_DEPS:
-                raise CookError("dependency_limit", path=name, limit=MAX_DEPS)
+            for field, value in _reference_fields(rows):
+                if len(pending) - start >= MAX_DEPS:
+                    raise CookError("dependency_limit", path=name, field=field, limit=MAX_DEPS)
+                pending.append((asset, field, value, owner))
     for asset in assets.values():
         if asset.key is not None:
             _key(asset.key, None, asset.path)
     keys.update((key, guid) for key, guid in history.redirects.items() if guid in assets)
-    refs, errors = _references(assets, keys, pending)
+    refs, errors = _references(assets, keys, pending, defer_type_errors=defer_type_errors)
     if orphan or missing:
         # Missing sources never acquire an identity from a nearby sidecar.
         # Resolve the remaining project to report all broken field paths.
@@ -364,7 +397,12 @@ def _scan(root):
     if errors:
         raise CookError("invalid_references", errors=errors)
     return SourceIndex(MappingProxyType(assets), MappingProxyType(keys), refs,
-                       MappingProxyType(inputs), project)
+                       MappingProxyType(inputs), project, frozenset(directories))
+
+
+def _scan_for_import(root) -> SourceIndex:
+    """Only for 09, which checks nested and component sites with typed diagnostics."""
+    return _scan(Path(root).resolve(), defer_type_errors=True)
 
 
 def scan_project(root) -> SourceIndex:

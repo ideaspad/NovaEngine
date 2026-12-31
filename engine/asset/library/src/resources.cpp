@@ -127,6 +127,18 @@ Result Lookup(const Directory& directory, const Key& key, uint32_t& index) noexc
     return {};
 }
 
+Serials& OwnerSerials(RuntimeToken runtime) noexcept {
+    // Only called after owner-thread Access. Release and CreateRuntime
+    // synchronize transfer of the same slot to a new owner. Workers never
+    // issue tokens. A new generation invalidates all previous token values.
+    static constinit Serials counters[kRuntimeCapacity]{};
+    Serials& serials = counters[runtime.id - 1];
+    if (serials.generation != runtime.generation) {
+        serials = {runtime.generation};
+    }
+    return serials;
+}
+
 Result Prepare(Store& store) noexcept {
     const Limits& limits = store.config.limits;
     if (!limits.readers || limits.readers > kMaxReaders || !limits.work || limits.work > kMaxWork || !limits.receipts ||

@@ -103,11 +103,14 @@ def _prefab(nodes, refs):
         rows = node["components"]
         _require(set(node) == {"localId", "components"} and isinstance(rows, list) and rows, base)
         node_table += _ROW.pack(_u64(node["localId"]), len(components) // _ROW.size, len(rows))
+        seen = set()
         for j, component in enumerate(rows):
             guid = component["typeGuid"]
             slots = component["fields"]
             _require(set(component) == {"typeGuid", "fields"} and isinstance(slots, list)
                      and (guid == _RESOURCE["Prefab"] if j == 0 else guid not in _RESOURCE.values()), base)
+            _require(guid not in seen, f"{base}.components[{j}].typeGuid")
+            seen.add(guid)
             components += _ROW.pack(int(_guid(guid, _NAME), 16), len(fields) // _FIELD.size, len(slots))
             previous = 0
             for slot in slots:
@@ -448,6 +451,12 @@ def read_catalog(directory: Path, *, startup_only=False, target=None, compatibil
             if expected is not None and expected != catalog[field]:
                 raise CookError("catalog_mismatch", path=_NAME, field=field)
         _validate_graph(catalog)
+        if not startup_only:
+            # A relocated package may overlay an older delivery that had more packs.
+            expected_files = {group + ".pack" for group in catalog["packs"]}
+            for entry in directory.iterdir():
+                if entry.name.casefold().endswith(".pack") and entry.name not in expected_files:
+                    raise CookError("unexpected_pack", path=entry.name, field="packs")
         refs = _references(catalog["graph"])
         binding = _binding(catalog)
         for group in catalog["packs"]:

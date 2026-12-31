@@ -54,6 +54,7 @@ void CollectImage(Display& display, rhi::IDevice& gpu, Image& image) noexcept {
 void Recount(Display& display) noexcept {
     Stats& stats = display.stats;
     stats.active = stats.candidate = stats.retired = stats.staging = stats.fixed = 0;
+    stats.vertexBytes = 0;
     stats.images = stats.pending = stats.deferred = stats.quarantined = 0;
     for (const Image& image : display.images) {
         if (image.pool == Pool::Free) {
@@ -81,6 +82,7 @@ void Recount(Display& display) noexcept {
     for (const Transient& item : display.transient) {
         if (item.buffer.IsValid()) {
             ++stats.pending;
+            Account(stats.vertexBytes, item.bytes);
             if (item.quarantined) {
                 ++stats.quarantined;
             }
@@ -92,6 +94,9 @@ void Recount(Display& display) noexcept {
     }
     if (stats.staging > stats.peakStaging) {
         stats.peakStaging = stats.staging;
+    }
+    if (stats.vertexBytes > stats.peakVertexBytes) {
+        stats.peakVertexBytes = stats.vertexBytes;
     }
 }
 

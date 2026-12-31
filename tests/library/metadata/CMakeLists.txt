@@ -1,4 +1,5 @@
 cmake_minimum_required(VERSION 3.23)
+include(../../../cmake/library/NovaWindowsCompiler.cmake OPTIONAL)
 project(NovaHalo LANGUAGES CXX)
 
 include(CMakePackageConfigHelpers)

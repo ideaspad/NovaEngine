@@ -1,6 +1,52 @@
 #include "changes.hpp"
 
 namespace nova::resources::detail {
+namespace {
+// Preparation keeps every baseline byte for rollback. Prefer an outstanding
+// old reader or work reservation, then a live hold, policy pin or resident.
+const Entry& PayloadOwner(const Store& store, const Entry& incoming) noexcept {
+    if (store.stats.retired) {
+        for (const Catalog* old = store.retired.Get(); old; old = old->retiredNext.Get()) {
+            for (size_t i = 0; i < old->blocks.Size(); ++i) {
+                if (old->blocks[i].data.size) {
+                    return old->directory.entries[i];
+                }
+            }
+        }
+    }
+    // Only the owner installs or clears a job's catalog and entry.
+    if (store.stats.scratch) {
+        for (const Job& job : store.jobs) {
+            if (job.catalog) {
+                return job.catalog->directory.entries[job.entry];
+            }
+        }
+    }
+    const Catalog& active = *store.active;
+    const Entry* resident = nullptr;
+    const Entry* fixed = nullptr;
+    for (size_t i = 0; i < active.blocks.Size(); ++i) {
+        const Resident& block = active.blocks[i];
+        if (!block.data.size) {
+            continue;
+        }
+        const Entry& entry = active.directory.entries[i];
+        if (block.readers || block.holds) {
+            return entry;
+        }
+        if (block.priority == Priority::Fixed && !fixed) {
+            fixed = &entry;
+        }
+        if (!resident) {
+            resident = &entry;
+        }
+    }
+    if (fixed) {
+        return *fixed;
+    }
+    return resident ? *resident : incoming;
+}
+} // namespace
 
 Result AllocateCandidate(Store& store, Candidate& candidate) noexcept {
     Catalog& image = *candidate.image;
@@ -8,6 +54,11 @@ Result AllocateCandidate(Store& store, Candidate& candidate) noexcept {
     uint64_t bytes = 0;
     uint64_t fixed = 0;
     bool demand = false;
+    const Limits& limits = store.config.limits;
+    Stats& stats = store.stats;
+    const uint64_t remaining = limits.payloadBytes - stats.active - stats.retired - stats.reserved;
+    const Entry* payloadOver = nullptr;
+    const Entry* fixedOver = nullptr;
     // PlanChange has one row per validated entry, including the complete startup set.
     // The limits on entry count and block length keep both sums within uint64_t.
     for (size_t i = 0; i < candidate.needs.Size(); ++i) {
@@ -17,8 +68,14 @@ Result AllocateCandidate(Store& store, Candidate& candidate) noexcept {
         }
         const Entry& entry = directory.entries[i];
         bytes += entry.bytes;
+        if (bytes > remaining && !payloadOver) {
+            payloadOver = &entry;
+        }
         if (need.priority == Priority::Fixed) {
             fixed += entry.bytes;
+            if (fixed > limits.fixedBytes && !fixedOver) {
+                fixedOver = &entry;
+            }
         }
         if (entry.pack == File::OnDemand) {
             demand = true;
@@ -27,15 +84,14 @@ Result AllocateCandidate(Store& store, Candidate& candidate) noexcept {
 
     // Reserve() may evict the very baseline we need for rollback. Keep all its
     // payloads charged here. Scratch is already included in reserved.
-    const Limits& limits = store.config.limits;
-    Stats& stats = store.stats;
-    const uint64_t remaining = limits.payloadBytes - stats.active - stats.retired - stats.reserved;
-    if (bytes > remaining) {
-        return Fail(Status::Capacity, Fault::PayloadBudget, File::None, 0, 0, bytes - remaining);
+    if (payloadOver) {
+        const Entry& owner = PayloadOwner(store, *payloadOver);
+        return Fail(Status::Capacity, Fault::PayloadBudget, owner.pack, owner.guid, owner.offset, bytes - remaining);
     }
     // Only the active image counts toward the fixed limit, which changes at publication.
-    if (fixed > limits.fixedBytes) {
-        return Fail(Status::Capacity, Fault::FixedBudget, File::None, 0, 0, fixed - limits.fixedBytes);
+    if (fixedOver) {
+        return Fail(Status::Capacity, Fault::FixedBudget, fixedOver->pack, fixedOver->guid, fixedOver->offset,
+                    fixed - limits.fixedBytes);
     }
 
     if (!image.blocks.Reserve(directory.entries.Size())) {

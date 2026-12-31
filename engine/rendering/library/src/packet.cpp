@@ -47,7 +47,7 @@ Status Validate(const Display& display, const world::DrawFrame& frame, const Out
         return Status::Incompatible;
     }
     const uint64_t pixels = uint64_t{display.surface.width} * display.surface.height;
-    if (frame.recordCount > display.limits.records ||
+    if (frame.recordCount > display.limits.records || frame.recordCount > UINT32_MAX / kVertices ||
         (output.readback.rgba && (pixels > output.readback.bytes / 4 || pixels > SIZE_MAX / 4))) {
         return Status::Capacity;
     }
@@ -155,7 +155,13 @@ Status Expand(Display& display, const world::DrawFrame& frame, const Output& out
     Batches batches(display.heap.Context());
     Physical physical(display.heap.Context());
     const uint32_t images = frame.recordCount < packet.mount.entries ? frame.recordCount : packet.mount.entries;
-    if (!packet.quads.Reserve(frame.recordCount) || !packet.leases.Reserve(images) || !physical.Reserve(images)) {
+    size_t vertexGroups = frame.recordCount;
+#if defined(NOVA_GRAPHICS_METAL)
+    // Keep space for a possible capture during Redraw, even if the original draw did not request one.
+    ++vertexGroups;
+#endif
+    if (!packet.quads.Reserve(frame.recordCount) || !packet.vertices.Reserve(vertexGroups) ||
+        !packet.leases.Reserve(images) || !physical.Reserve(images)) {
         return Status::Capacity;
     }
     const Status indexed = Index(frame, output, batches);
@@ -197,16 +203,18 @@ Status Expand(Display& display, const world::DrawFrame& frame, const Output& out
                 } else if (slots[row.textureSlot] != row.texture.key) {
                     return Status::Conflict;
                 }
-                if (!packet.quads.TryEmplaceBack()) {
+                if (!packet.quads.TryEmplaceBack() || !packet.vertices.TryEmplaceBack()) {
                     return Status::Capacity;
                 }
                 Quad& quad = packet.quads[next - 1];
+                quad.clip = clip;
+                quad.run = runIndex - 1;
                 Status status = Identify(display, row, v, output.batches, batches, quad);
                 if (status == Status::Ok) {
                     status = Pin(display, packet, physical, row, quad);
                 }
                 if (status == Status::Ok) {
-                    status = Vertices(surface, clip, row, quad);
+                    status = Vertices(surface, clip, row, packet.vertices[next - 1]);
                 }
                 if (status != Status::Ok) {
                     return status;
@@ -232,6 +240,7 @@ void ReleasePacket(Display& display, Packet& packet) noexcept {
         }
     }
     packet.leases.Reset();
+    packet.vertices.Reset();
     packet.quads.Reset();
     packet.frame = {};
     packet.mount = {};

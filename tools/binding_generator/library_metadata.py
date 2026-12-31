@@ -284,7 +284,17 @@ def validate_type(item, loc):
             "fields": sorted(fields, key=lambda f: f["id"]), "methods": sorted(methods, key=lambda m: m["id"])}
 
 
-def reference_impact(item, history, references, source):
+def public_field(field):
+    if field is None or field.get("development"):
+        return None
+    # Partial history may omit permissions. Keep that distinction when
+    # comparing public fields, so absent history cannot invent a change.
+    if "permissions" in field:
+        return {**field, "permissions": sorted(set(field["permissions"]) - {"inspect", "write"})}
+    return field
+
+
+def reference_impact(item, history, references, source, development=True):
     key = item["guid"]
     loc = f"{source}/{item['name']} {key}"
     fields, names = field_index(item["fields"], item["retired"], loc)
@@ -332,6 +342,15 @@ def reference_impact(item, history, references, source):
         current = fields.get(fid)
         if current is None:
             check(fid in item["retired"], loc, f"deleted field {fid} must be retired")
+        # Validate retirement, aliases and references against the complete
+        # schema first. Older history may omit the development flag entirely.
+        if not development:
+            if current and current.get("development") and prior and "development" not in prior:
+                continue
+            prior, current = public_field(prior), public_field(current)
+            if prior is None and current is None:
+                continue
+        if current is None:
             keys = ["removed"]
         elif prior is None:
             keys = ["added"]
@@ -385,11 +404,7 @@ def native_layout(item):
 def describe(project, types, plans, platform):
     public = []
     for item in types:
-        fields = []
-        for field in item["fields"]:
-            if not field.get("development"):
-                perms = sorted(set(field["permissions"]) - {"inspect", "write"})
-                fields.append({**field, "permissions": perms})
+        fields = [visible for field in item["fields"] if (visible := public_field(field)) is not None]
         public.append({**item, "fields": fields})
     for item in public:
         item["records"] = native_layout(item)
@@ -675,7 +690,7 @@ def generate(project, history, references, platform, development, source="projec
         previous[key] = old
     impact = []
     for t in types:
-        impact.extend(reference_impact(t, previous, refs, source))
+        impact.extend(reference_impact(t, previous, refs, source, development))
     descriptor = describe(project, types, plans, platform)
     canonical_text = canonical(descriptor)
     digest = checksum(canonical_text)

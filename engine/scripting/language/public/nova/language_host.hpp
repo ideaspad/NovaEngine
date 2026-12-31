@@ -25,8 +25,8 @@ struct HostHooks {
 
 // Quiesce revokes new work. Pending means unwind the callback or pump the
 // stopping Runtime, then retry. Keep settlement targets rooted until drained.
-// Release Halo tokens with the session scope before Detach. Conflict retains
-// ownership. Success clears the session. Release the Runtime afterwards.
+// Release optional extension tokens with the session scope before Detach.
+// Conflict retains ownership. Success clears the session. Release the Runtime afterwards.
 [[nodiscard]] uint32_t Quiesce(const NovaLangScope& session) noexcept;
 [[nodiscard]] uint32_t Detach(NovaLangScope& session) noexcept;
 [[nodiscard]] uint32_t FromRuntime(Status code) noexcept;

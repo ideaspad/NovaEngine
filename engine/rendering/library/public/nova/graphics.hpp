@@ -21,6 +21,8 @@ struct Limits {
     uint64_t fixed = 32ull * 1024 * 1024;
     uint32_t images = 4096;
     uint32_t records = 65536;
+    // First-use history per mount. At capacity an accepted draw may evict the
+    // oldest untracked batches. Images, components and live batches stay pinned.
     uint32_t identities = 131072;
 };
 struct Config {
@@ -73,6 +75,9 @@ struct Receipt {
     bool redrawn = false;
     Status readback = Status::Unavailable;
     Status present = Status::Unavailable;
+    // Submitted scene draws, excluding the Metal readback copy. Each world
+    // run may split further at changes of physical texture or scissor.
+    uint32_t drawCalls = 0;
 };
 enum class State : uint32_t { Offline, Ready, Lost, Quarantined, Stopping };
 struct Stats {
@@ -102,11 +107,29 @@ struct Stats {
     // Physical adapter ids when provided by this device, otherwise zero.
     uint32_t adapterVendor = 0;
     uint32_t adapterDevice = 0;
+    // Live vertex buffer sizes requested from the RHI, including quarantined
+    // buffers and capture vertices. Excludes CPU storage and driver padding.
+    uint64_t vertexBytes = 0;
+    uint64_t peakVertexBytes = 0;
 };
 // Owner only. Once at Ready after EnableChanges and before QueueChange.
 // Keep config stable until resource cleanup clears display.
 [[nodiscard]] Status Open(resources::Store&, Config&) noexcept;
+// Owner only, between frames. Each Pump or BeginFrame resets the shared
+// upload allowance for warmup, candidates and draws. A physical RGBA8 image
+// costs one task and all its pixel bytes. Cache hits are free. Both limits
+// must be positive and at most Limits::staging and Limits::images respectively
+// (the defaults). Changing them does not reset work spent since the last poll.
+// Insufficient remaining quota returns Pending. An image larger than the
+// entire byte allowance returns Capacity and sets Stats::shortage.
+[[nodiscard]] Status SetUploadBudget(Display&, uint64_t bytes, uint32_t tasks) noexcept;
 [[nodiscard]] Status Inspect(Display&, Stats&) noexcept;
+// Optional owner-thread preflight after Pump and before BeginFrame. Vulkan
+// reserves a drawable without blocking. Pending means skip this opportunity
+// before running game code. The backend keeps any held image through skipped
+// frames until presentation, successful resize or shutdown. Other backends
+// check readiness and acquire in Draw as usual.
+[[nodiscard]] Status PrepareTarget(Display&) noexcept;
 // Call from FrameWork.submit. The world matrix maps the top-left unit quad
 // into viewport-local pixels. Submission, readback, present and completion
 // are distinct outcomes. Failed submissions leave the receipt intact.
@@ -116,6 +139,7 @@ struct Stats {
 // First submission of an actual image since this mount, Unavailable if unused.
 [[nodiscard]] Status First(Display&, resources::Key, FrameToken&) noexcept;
 [[nodiscard]] Status First(Display&, world::ComponentRef, uint64_t field, resources::Key, FrameToken&) noexcept;
+// Untracking preserves history until evicted under pressure. Evicted batches return Unavailable.
 [[nodiscard]] Status First(Display&, resources::Batch, resources::Key, FrameToken&) noexcept;
 // Host resizes the same window or canvas first. Between frames, pass a
 // new Surface with the measured pixel size and a strictly newer generation.

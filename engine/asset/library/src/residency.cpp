@@ -233,12 +233,13 @@ Result Issue(Store& store, detail::Catalog& catalog, uint32_t index, const Key& 
     }
     const size_t capacity = store.readers.Size();
     if (store.stats.readers < capacity) {
-        uint64_t serial = store.nextReader;
+        uint64_t& issued = detail::OwnerSerials(store.runtime).reader;
+        uint64_t serial = issued;
         for (size_t i = 0; i < capacity && serial != UINT64_MAX; ++i) {
             detail::Reader& reader = store.readers[static_cast<size_t>(serial % capacity)];
             ++serial;
             if (!reader.catalog) {
-                store.nextReader = serial;
+                issued = serial;
                 out = {catalog.directory.info.version, key, serial};
                 reader = {out, &catalog, index};
                 ++store.stats.readers;

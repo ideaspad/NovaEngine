@@ -1,12 +1,14 @@
 """Resolve V05 and public component fields from one validated SourceIndex."""
 from decimal import Decimal, InvalidOperation
 import json
+import struct
 
 from .registry import CookError, MAX_DEPS
 from .source_index import SourceIndex, _guid, _key, _local
 
 
 _UINT64_MAX = "18446744073709551615"
+_FLOAT32_MAX = 2**128 - 2**104
 
 
 def _schema_error(code, **details):
@@ -30,9 +32,22 @@ def _component_fields(guid, desc):
         if spec["type"] == "float32":
             bounds = spec.get("range")
             if (not isinstance(bounds, list) or len(bounds) != 2 or spec.get("finite") is not True
-                    or not all(type(v) in (int, float) and -2**128 < v < 2**128 for v in bounds)
+                    or not all(type(v) in (int, float) and abs(v) <= _FLOAT32_MAX for v in bounds)
                     or bounds[0] > bounds[1]):
                 raise _schema_error("invalid_description", typeGuid=guid, stableFieldId=fid)
+            if "sourceRange" in spec:
+                # Parse once per field, without mutating the serializable build description.
+                raw = spec["sourceRange"]
+                if (not isinstance(raw, list) or len(raw) != 2
+                        or not all(isinstance(v, str) for v in raw)):
+                    raise _schema_error("invalid_description", typeGuid=guid, stableFieldId=fid)
+                try:
+                    limits = [Decimal(v) for v in raw]
+                except InvalidOperation as exc:
+                    raise _schema_error("invalid_description", typeGuid=guid, stableFieldId=fid) from exc
+                if not all(v.is_finite() for v in limits) or limits[0] > limits[1]:
+                    raise _schema_error("invalid_description", typeGuid=guid, stableFieldId=fid)
+                spec = dict(spec, sourceRange=limits)
         fields[fid] = spec
     return {fid: f for fid, f in fields.items() if "prefab" in f["permissions"]}
 
@@ -119,7 +134,7 @@ def _resolve(index, namespace, site, value, *, allow_local):
     return guid, local
 
 
-def _edge(index, site, target, local, expected):
+def _edge(index, references, site, target, local, expected):
     details = dict(target=target, localId=local, expectedType=expected)
     asset = index.assets.get(target)
     if asset is None:
@@ -128,8 +143,36 @@ def _edge(index, site, target, local, expected):
         raise _error("wrong_type", site, **details, actualType=asset.kind)
     if local is not None and local not in asset.local_ids:
         raise _error("missing_slice", site, **details)
+    ref = references.pop((site["source"], site["field"]), None)
+    if ref is None:
+        raise _error("missing_reference", site, **details)
+    if (target, local) != (ref.target, ref.local_id):
+        raise _error("reference_mismatch", site, expectedTarget=ref.target,
+                     expectedLocalId=ref.local_id, **details)
     # Source paths are diagnostics, never part of a logical edge.
     return {key: value for key, value in site.items() if key != "path"} | details
+
+
+def _rounds_into_range(value, low, high):
+    """Validation without the generator or source declaration, given public binary32 bounds."""
+    if low <= value <= high:
+        return True
+    # Compare only the violated endpoint's rounding interval. Its midpoint
+    # with the adjacent binary32 is exact in binary64, including subnormals.
+    bound = low if value < low else high
+    if not bound:
+        return False  # Nonzero values that would round to zero are invalid.
+    bits, = struct.unpack("<I", struct.pack("<f", abs(bound)))
+    outward = (value > high) == (bound > 0)
+    neighbor = bits + (1 if outward else -1)
+    adjacent = (2**128 if neighbor == 0x7f800000
+                else struct.unpack("<f", struct.pack("<I", neighbor))[0])
+    midpoint = (abs(bound) + adjacent) / 2
+    if bound < 0:
+        midpoint = -midpoint
+    if value == midpoint:
+        return bits % 2 == 0
+    return value > midpoint if value < low else value < midpoint
 
 
 def _scalar(site, value, spec, float32):
@@ -141,22 +184,27 @@ def _scalar(site, value, spec, float32):
         return value
     if type(value) not in (Decimal, int):
         raise _error("invalid_field_value", site)
-    low, high = spec["range"]
-    if not low <= value <= high:
+    # Match metadata defaults: check decimal against decimal, binary32 against binary32.
+    limits = spec.get("sourceRange")
+    if limits is not None and not limits[0] <= value <= limits[1]:
         raise _error("field_out_of_range", site, value=str(value))
+    low, high = spec["range"]
     if float32 is None:
         # Validation-only callers have no output. Half the smallest binary32
         # subnormal rounds to zero and is rejected by 04 for a nonzero input.
-        if value and Decimal(value).copy_abs() <= 2**-150:
+        if (value and Decimal(value).copy_abs() <= 2**-150) or not _rounds_into_range(value, low, high):
             raise _error("field_out_of_range", site, value=str(value))
         return value
     try:
-        return float32(value, site["field"])
+        rounded = float32(value, site["field"])
     except (ValueError, InvalidOperation) as exc:
         raise _error("field_out_of_range", site, value=str(value)) from exc
+    if not low <= rounded <= high:
+        raise _error("field_out_of_range", site, value=str(value))
+    return rounded
 
 
-def _component(index, namespace, origin, component, exact, bindings):
+def _component(index, namespace, origin, component, exact, bindings, references, seen):
     if not isinstance(component, dict):
         raise _error("invalid_component", origin)
     guid = component.get("typeGuid")
@@ -165,6 +213,10 @@ def _component(index, namespace, origin, component, exact, bindings):
     desc = bindings.types.get(guid) if isinstance(guid, str) else None
     if desc is None:
         raise _error("missing_type", site)
+    # NBL1 identifies components by node and type, with no instance ordinal.
+    if guid in seen:
+        raise _error("duplicate_component_type", site, firstField=seen[guid])
+    seen[guid] = site["field"]
     provider = bindings.providers.get(guid)
     if (not provider or provider["name"] != desc["name"] or provider["module"] != desc["provider"]
             or desc["provider"] not in bindings.modules):
@@ -189,12 +241,12 @@ def _component(index, namespace, origin, component, exact, bindings):
             continue
         if spec["type"] == "Texture":
             target, local = _resolve(index, namespace, slot, values[fid], allow_local=True)
-            yield _edge(index, slot, target, local, spec["type"])
+            yield _edge(index, references, slot, target, local, spec["type"])
         else:
             values[fid] = _scalar(slot, exact["fields"][fid], spec, bindings.float32)
 
 
-def _prefab(index, origin, rows, exact, fields, namespace, images, bindings):
+def _prefab(index, origin, rows, exact, fields, namespace, references, bindings):
     for pos, node in enumerate(rows):
         prefix = f"nodes[{pos}]"
         base = dict(origin, nodeLocalId=node["localId"])
@@ -210,25 +262,19 @@ def _prefab(index, origin, rows, exact, fields, namespace, images, bindings):
             if not spec:
                 raise _error("invalid_field", site)
             site["stableFieldId"] = spec["stableFieldId"]
-            if name == "image":
-                # Only 08 resolves this field, including namespace and explicit redirects.
-                ref = images.pop((site["source"], site["field"]), None)
-                if ref is None:
-                    raise _error("missing_reference", site)
-                target, local = ref.target, ref.local_id
-                _check_local(local, site)
-            else:
-                target, local = _resolve(index, namespace, site, node[name], allow_local=False)
+            target, local = _resolve(index, namespace, site, node[name], allow_local=name == "image")
             if spec["requireLocal"] and local is None:
                 raise _error("missing_slice", site, target=target)
-            yield _edge(index, site, target, local, spec["target"])
+            yield _edge(index, references, site, target, local, spec["target"])
 
         components = node.get("components", [])
         if not isinstance(components, list):
             raise _error("invalid_components", dict(base, field=prefix + ".components"))
+        seen = {}
         for j, component in enumerate(components):
             location = dict(base, field=f"{prefix}.components[{j}]")
-            yield from _component(index, namespace, location, component, exact[pos]["components"][j], bindings)
+            yield from _component(index, namespace, location, component, exact[pos]["components"][j],
+                                  bindings, references, seen)
 
 
 def check_resources(index: SourceIndex, tool_plan: dict, descriptions: dict, *,
@@ -236,12 +282,12 @@ def check_resources(index: SourceIndex, tool_plan: dict, descriptions: dict, *,
     """Validate selected importers and emit one strong edge per source field.
 
     tool_plan and descriptions come from the same 03/04 tool invocation. Asset
-    bytes, identities and resolved V05 images come exclusively from index. Pass
+    bytes, identities and resolved references come exclusively from index. Pass
     the generator's float32 function when requesting normalized Prefab data.
     """
     bindings = _Bindings(tool_plan, descriptions, float32)
     pending = {}
-    images = {(ref.source, ref.field): ref for ref in index.references}
+    references = {(ref.source, ref.field): ref for ref in index.references}
     namespace = index.project.get("namespace")
     edges = []
     for guid in sorted(index.assets):
@@ -273,13 +319,13 @@ def check_resources(index: SourceIndex, tool_plan: dict, descriptions: dict, *,
                 pending[guid] = metadata
         owner = asset.key.split(":")[0] if asset.key else namespace
         start = len(edges)
-        for edge in _prefab(index, origin, rows, exact, spec["fields"], owner, images, bindings):
+        for edge in _prefab(index, origin, rows, exact, spec["fields"], owner, references, bindings):
             if len(edges) - start >= MAX_DEPS:
                 site = dict(origin, field=edge["field"])
                 raise _error("dependency_limit", site, limit=MAX_DEPS)
             edges.append(edge)
-    if images:
-        source, field = next(iter(images))
+    if references:
+        source, field = next(iter(references))
         raise CookError("unexpected_reference", path=index.assets[source].path, field=field, source=source)
     if normalized is not None:
         # Replace a reused output only after the whole project passes. Removed

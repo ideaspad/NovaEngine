@@ -11,6 +11,16 @@
 namespace nova::graphics::detail {
 namespace rr = resources;
 namespace rd = resources::detail;
+#if defined(NOVA_GRAPHICS_METAL)
+// Created on the first synchronous capture. The view and its binding live
+// until resize or backend teardown, never across a device generation.
+struct MetalCapture {
+    rhi::TextureHandle texture{};
+    rhi::TextureViewHandle view{};
+    rhi::BindGroupHandle group{};
+    rhi::RenderPipelineHandle copy{};
+};
+#endif
 struct Backend {
     void* host = nullptr;
     rhi::IDevice* gpu = nullptr;
@@ -20,6 +30,9 @@ struct Backend {
     bool (*pollShutdown)(Backend&) noexcept = nullptr;
     uint32_t adapterVendor = 0;
     uint32_t adapterDevice = 0;
+#if defined(NOVA_GRAPHICS_METAL)
+    MetalCapture capture{};
+#endif
 };
 struct Pipeline {
     rhi::BindGroupLayoutHandle layout{};
@@ -37,22 +50,28 @@ struct Vertex {
     float rgba[4]{};
     float bounds[4]{}; // Inclusive texel limits for mirrored and rotated slices.
 };
+constexpr uint32_t kVertices = 6;
+struct QuadVertices {
+    Vertex data[kVertices]{};
+};
+static_assert(sizeof(QuadVertices) == sizeof(Vertex) * kVertices);
 struct Quad {
     Rect clip{};
-    Vertex vertices[6]{};
     rr::Key key{};
     rr::Digest block{};
     world::ComponentRef component{};
     uint64_t field = 0;
     rr::Batch batch{};
     uint32_t texture = UINT32_MAX;
+    uint32_t run = 0; // Frame-relative, unique even for partitions sharing one scissor.
 };
 struct Packet {
-    explicit Packet(AllocatorContext alloc) noexcept : quads(alloc), leases(alloc) {}
+    explicit Packet(AllocatorContext alloc) noexcept : quads(alloc), vertices(alloc), leases(alloc) {}
     FrameToken frame{};
     rr::MountInfo mount{};
     uint64_t submission = 0;
     Array<Quad> quads;
+    Array<QuadVertices> vertices;
     Array<rr::Lease> leases;
 };
 struct FirstUse {
@@ -82,8 +101,13 @@ struct Image {
 };
 struct Transient {
     rhi::BufferHandle buffer{};
+    uint64_t bytes = 0;
     rhi::SubmissionToken token{};
     bool quarantined = false;
+};
+struct UploadBudget {
+    uint64_t bytes = 0;
+    uint32_t tasks = 0;
 };
 } // namespace nova::graphics::detail
 
@@ -97,6 +121,8 @@ struct Display {
     Config& owner;
     Surface surface;
     Limits limits;
+    detail::UploadBudget uploadLimit{limits.staging, limits.images};
+    detail::UploadBudget uploadSpent{};
     RuntimeToken runtime{};
     HeapAllocator heap{};
     detail::Backend backend{};
@@ -132,7 +158,13 @@ void CloseBackend(Backend&) noexcept;
 Status ResizeTarget(Backend&, const Surface&) noexcept;
 Status AcquireTarget(Backend&, rhi::SwapchainImage&) noexcept;
 Status PresentTarget(Backend&, const rhi::SwapchainImage&, rhi::SubmissionToken) noexcept;
+#if defined(NOVA_GRAPHICS_METAL)
+Status PrepareMetalCapture(Display&) noexcept;
+Status ReleaseMetalCapture(Backend&) noexcept;
+Status ReadPixels(Backend&, const rhi::SwapchainImage&, Pixels, rhi::SubmissionToken) noexcept;
+#else
 Status ReadPixels(Backend&, const rhi::SwapchainImage&, Pixels) noexcept;
+#endif
 bool ConfirmLost(Backend&) noexcept;
 #if defined(NOVA_GRAPHICS_TESTS) && defined(NOVA_D3D12_LOCAL_RECOVERY_TEST)
 Status RemoveLocalDevice(Backend&) noexcept;
@@ -141,9 +173,9 @@ Status CreatePipeline(Display&) noexcept;
 void DestroyPipeline(Display&) noexcept;
 Status BuildPacket(Display&, const world::DrawFrame&, const Output&, Packet&) noexcept;
 void ReleasePacket(Display&, Packet&) noexcept;
-Status Vertices(const Surface&, const Rect&, const world::DrawRecord&, Quad&) noexcept;
-Status PrepareUses(Display&, const Packet&) noexcept;
-void CommitUses(Display&) noexcept;
+Status Vertices(const Surface&, const Rect&, const world::DrawRecord&, QuadVertices&) noexcept;
+Status PrepareUses(Display&, const Packet&, Array<uint32_t>&) noexcept;
+void CommitUses(Display&, Array<uint32_t>&) noexcept;
 rr::Result Upload(Display&, Image&, const rd::TextureImage&) noexcept;
 void PollImages(Display&) noexcept;
 void Recount(Display&) noexcept;
@@ -155,7 +187,7 @@ bool ImagesReady(Display&, rr::Change) noexcept;
 void PublishImages(Display&, rr::Change, const rr::Version&) noexcept;
 void DiscardImages(Display&, rr::Change) noexcept;
 rr::Result WarmImages(Display&, const rr::MountInfo&) noexcept;
-Status Render(Display&, const Packet&, Pixels, Receipt&) noexcept;
+Status Render(Display&, Packet&, Pixels, Receipt&) noexcept;
 void CheckLoss(Display&) noexcept;
 } // namespace detail
 } // namespace nova::graphics

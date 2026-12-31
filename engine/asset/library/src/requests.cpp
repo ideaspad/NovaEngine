@@ -3,8 +3,8 @@
 namespace nova::resources {
 namespace detail {
 namespace {
-// Only the job table is shared. The owner alone changes subscriptions, holds,
-// budgets and diagnostics. Never call into a source or the runtime under this lock.
+// Share only jobs and their per-mount verification state. The owner alone changes
+// subscriptions, holds, budgets and diagnostics. No callbacks or I/O under this lock.
 class JobLock {
 public:
     explicit JobLock(Store& store) noexcept : m_mutex(store.mutex) {
@@ -42,7 +42,8 @@ Result Attach(Store& store, Catalog& catalog, uint32_t index, Ticket& ticket) no
     }
     const Directory& directory = catalog.directory;
     const Entry& entry = directory.entries[index];
-    if (!vacant || store.nextTicket == UINT64_MAX) {
+    uint64_t& issued = OwnerSerials(store.runtime).ticket;
+    if (!vacant || issued == UINT64_MAX) {
         return Fail(Status::Capacity, Fault::WorkLimit, entry.pack, entry.guid, 0, 1);
     }
     Result result = Reserve(store, entry.bytes, true);
@@ -58,7 +59,7 @@ Result Attach(Store& store, Catalog& catalog, uint32_t index, Ticket& ticket) no
         Return(store, entry.bytes, true);
         return Fail(Status::Capacity, Fault::Memory, entry.pack, entry.guid, 0, entry.bytes);
     }
-    ticket = {store.runtime, directory.info.version.mount, ++store.nextTicket};
+    ticket = {store.runtime, directory.info.version.mount, ++issued};
     fresh.ticket = ticket;
     fresh.state = WorkState::Queued;
     fresh.catalog = &catalog;
@@ -71,32 +72,97 @@ Result Attach(Store& store, Catalog& catalog, uint32_t index, Ticket& ticket) no
     return {};
 }
 
+// Elect at execution time. Issued tickets can be run in any order, including
+// serially on the owner, so no worker may block waiting for another ticket.
+bool BeginScan(Job& job) noexcept {
+    Catalog& catalog = *job.catalog;
+    if (catalog.directory.entries[job.entry].pack != File::OnDemand || catalog.verified) {
+        return false;
+    }
+    if (!catalog.verifier) {
+        catalog.verifier = &job;
+        return true;
+    }
+    job.awaitingPack = true;
+    ++catalog.waiters;
+    return false;
+}
+
+void FinishRead(Store& store, Job& job, Result result, IoStats io) noexcept {
+    JobLock lock(store);
+    Catalog& catalog = *job.catalog;
+    if (catalog.verifier == &job) {
+        catalog.verifier = nullptr;
+        catalog.verified = result.status == Status::Ok;
+        // Resolve both already returned and still running range reads under
+        // the same lock as PumpCompleted. A failed scan is never cached.
+        for (Job& peer : store.jobs) {
+            if (!catalog.waiters) {
+                break;
+            }
+            if (peer.catalog != &catalog || !peer.awaitingPack) {
+                continue;
+            }
+            --catalog.waiters;
+            peer.awaitingPack = false;
+            if (peer.result.status == Status::Ok) {
+                peer.result = result;
+            }
+        }
+    }
+    job.io = io;
+    // A failed range read has its own more specific diagnostic. Otherwise
+    // keep any digest failure already handed off by the verifier.
+    if (result.status != Status::Ok) {
+        job.result = result;
+    }
+    job.state = WorkState::Finished;
+}
+
 void CancelJob(Store& store, Job& job, bool deferRunning = false) noexcept {
     Source source{};
     uint64_t serial = 0;
+    uint64_t scan = 0;
     Buffer discard{};
     {
         JobLock lock(store);
         // Publication cannot call the source. Leave an in-progress read for
         // maintenance, or let it finish and discard it by catalog identity.
-        if (job.state == WorkState::Empty || job.cancelled || (deferRunning && job.state == WorkState::Running)) {
+        if (job.state == WorkState::Empty || job.cancelled ||
+            (deferRunning && (job.state == WorkState::Running || job.awaitingPack))) {
             return;
         }
         job.cancelled = true;
         if (job.state == WorkState::Queued) {
             discard = std::move(job.data);
             job = {};
-        } else if (job.state == WorkState::Running) {
-            source = job.catalog->directory.source;
-            serial = job.ticket.serial;
+        } else {
+            Catalog& catalog = *job.catalog;
+            source = catalog.directory.source;
+            if (job.awaitingPack) {
+                job.awaitingPack = false;
+                --catalog.waiters;
+            }
+            if (job.state == WorkState::Running && catalog.verifier != &job) {
+                serial = job.ticket.serial;
+            }
+            // The scanner also serves other blocks. Only detach the scan
+            // when its last consumer leaves, allowing an independent retry.
+            if (catalog.verifier && catalog.verifier->cancelled && !catalog.waiters) {
+                scan = catalog.verifier->ticket.serial;
+                catalog.verifier = nullptr;
+            }
         }
     }
     if (discard.data) {
         Return(store, discard.size, true);
         --store.stats.work;
     }
-    if (source.cancel) {
+    if (source.cancel && serial) {
         source.cancel(source.context, serial);
+    }
+    if (source.cancel && scan) {
+        source.cancel(source.context, scan);
     }
 }
 
@@ -190,9 +256,6 @@ void Publish(Store& store, Job& job, bool stopped) noexcept {
     Catalog& catalog = *job.catalog;
     const bool expired = job.cancelled || stopped || store.active.Get() != &catalog;
     if (!expired && job.result.status == Status::Ok) {
-        if (catalog.directory.entries[job.entry].pack == File::OnDemand) {
-            catalog.verified = true;
-        }
         Commit(store, catalog.blocks[job.entry], std::move(job.data), true);
     } else {
         Return(store, job.data.size, true);
@@ -249,7 +312,7 @@ Result PumpCompleted(Store& store, uint32_t limit, uint32_t& processed) noexcept
         for (uint32_t n = 0; n < count && selected < limit; ++n) {
             const uint32_t index = (start + n) % count;
             Job& job = store.jobs[index];
-            if (job.state == WorkState::Finished) {
+            if (job.state == WorkState::Finished && !job.awaitingPack) {
                 job.state = WorkState::Draining;
                 store.drainCursor = (index + 1) % count;
                 ++selected;
@@ -374,8 +437,6 @@ Result TakeWork(Store& store, Ticket& out) noexcept {
         return detail::Fail(Status::Pending, Fault::None);
     }
     first->state = detail::WorkState::Issued;
-    const File pack = first->catalog->directory.entries[first->entry].pack;
-    first->verified = pack == File::Startup || first->catalog->verified;
     out = first->ticket;
     ++store.stats.readsStarted;
     return {};
@@ -394,6 +455,7 @@ Result RunWork(Store& store, Ticket ticket) noexcept {
         return detail::Expired();
     }
     detail::Job* selected = nullptr;
+    bool scan = false;
     {
         detail::JobLock lock(store);
         for (detail::Job& job : store.jobs) {
@@ -403,6 +465,7 @@ Result RunWork(Store& store, Ticket ticket) noexcept {
                     return {};
                 }
                 job.state = detail::WorkState::Running;
+                scan = detail::BeginScan(job);
                 selected = &job;
                 break;
             }
@@ -418,7 +481,7 @@ Result RunWork(Store& store, Ticket ticket) noexcept {
     const File pack = directory.entries[selected->entry].pack;
     detail::IoStats io{};
     const auto read = [&]() noexcept {
-        return detail::ReadPackage(directory, pack, ticket.serial, &output, 1, selected->verified, io);
+        return detail::ReadPackage(directory, pack, ticket.serial, &output, 1, !scan, io);
     };
     Result result{};
     if (thread == Status::Ok) {
@@ -427,12 +490,7 @@ Result RunWork(Store& store, Ticket ticket) noexcept {
     } else {
         result = read();
     }
-    {
-        detail::JobLock lock(store);
-        selected->io = io;
-        selected->result = result;
-        selected->state = detail::WorkState::Finished;
-    }
+    detail::FinishRead(store, *selected, result, io);
     return {};
 }
 

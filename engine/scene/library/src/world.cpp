@@ -332,6 +332,13 @@ Outcome StageParent(Store& store, Edit edit, EntityTarget child, EntityTarget pa
     return Append(store, edit, std::move(command));
 }
 
+Outcome StageTransform(Store& store, Edit edit, EntityTarget target, Matrix local) noexcept {
+    detail::Command command(detail::Operation::Transform);
+    command.component.entity = target;
+    command.entity.local = local;
+    return Append(store, edit, std::move(command));
+}
+
 Outcome StageField(Store& store, Edit edit, ComponentRef target, const Field& field) noexcept {
     detail::Command command(detail::Operation::Field);
     command.target = target;

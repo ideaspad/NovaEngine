@@ -2,8 +2,10 @@
 
 D3D12 consumes DXIL. WebGL2 and Android GLES3 compile embedded GLSL ES 300 at
 context creation. Android Vulkan consumes offline SPIR-V compiled via glslc.
+Both Metal stages use the same offline library and its SHA-256 identity.
 """
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -62,12 +64,19 @@ def generate(args):
         elif args.backend == "vulkan":
             vertex = spirv(args.glslc, work, "vertex", "quad_vk.vert")
             fragment = spirv(args.glslc, work, "fragment", "quad_vk.frag")
+        elif args.backend == "metal":
+            vertex = fragment = args.metallib.read_bytes()
+            if len(vertex) < 8 or not vertex.startswith(b"MTLB"):
+                raise ValueError("invalid metallib")
         else:
             vertex = glsl("quad.vert")
             fragment = glsl("quad.frag")
-        header = "\n\n".join(("#pragma once", "namespace nova::graphics::detail {",
-                               array("kVertexShader", vertex), array("kFragmentShader", fragment),
-                               "} // namespace nova::graphics::detail"))
+        sections = ["#pragma once", "namespace nova::graphics::detail {",
+                    array("kVertexShader", vertex), array("kFragmentShader", fragment)]
+        if args.backend == "metal":
+            digest = hashlib.sha256(vertex).digest()
+            sections.extend((array("kVertexShaderDigest", digest), array("kFragmentShaderDigest", digest)))
+        header = "\n\n".join([*sections, "} // namespace nova::graphics::detail"])
         # Publish the pair together only after both stages have succeeded.
         staged = work / "quad_shaders.hpp"
         staged.write_text(header + "\n", encoding="ascii", newline="\n")
@@ -76,15 +85,18 @@ def generate(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--backend", choices=("d3d12", "webgl2", "gles3", "vulkan"), required=True)
+    parser.add_argument("--backend", choices=("d3d12", "webgl2", "gles3", "vulkan", "metal"), required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--dxc", type=Path, help="DXC executable for D3D12")
     parser.add_argument("--glslc", type=Path, help="glslc executable for Vulkan SPIR-V")
+    parser.add_argument("--metallib", type=Path, help="offline iPhoneOS metallib containing both entry points")
     args = parser.parse_args()
     if (args.backend == "d3d12") != (args.dxc is not None):
         parser.error("--dxc is required for d3d12 and not used for other backends")
     if (args.backend == "vulkan") != (args.glslc is not None):
         parser.error("--glslc is required for vulkan and not used for other backends")
+    if (args.backend == "metal") != (args.metallib is not None):
+        parser.error("--metallib is required for metal and not used for other backends")
     try:
         generate(args)
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:

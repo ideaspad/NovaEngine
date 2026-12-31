@@ -1,4 +1,5 @@
 cmake_minimum_required(VERSION 3.23)
+include(../../../cmake/library/NovaWindowsCompiler.cmake OPTIONAL)
 project(NovaGraphics VERSION 1.0.0 LANGUAGES CXX)
 
 include(GNUInstallDirs)
@@ -85,16 +86,15 @@ endif()
 if(APPLE AND NOVA_GRAPHICS_METAL)
     set(_metal_air "${_generated}/quad_metal.air")
     set(_metal_lib "${_generated}/quad_metal.metallib")
-    set(_metal_emit "import hashlib,os,pathlib,sys,tempfile; p=pathlib.Path(sys.argv[1]); o=pathlib.Path(sys.argv[2]); d=p.read_bytes(); assert len(d)>4 and d[:4]==b'MTLB', 'invalid metallib'; h=hashlib.sha256(d).digest(); arr=lambda n,b: f'inline constexpr unsigned char {n}[] = {{\\n' + '\\n'.join('    ' + ', '.join(f'0x{x:02x}' for x in b[i:i+16]) + ',' for i in range(0,len(b),16)) + '\\n}};'; txt='\\n\\n'.join(('#pragma once','namespace nova::graphics::detail {',arr('kVertexShader',d),arr('kFragmentShader',d),arr('kVertexShaderDigest',h),arr('kFragmentShaderDigest',h),'} // namespace nova::graphics::detail'))+'\\n'; o.parent.mkdir(parents=True,exist_ok=True); fd,tmp=tempfile.mkstemp(dir=o.parent,suffix='.hpp'); os.write(fd,txt.encode('ascii')); os.close(fd); os.replace(tmp,o)")
     add_custom_command(OUTPUT "${_shaders}"
+        BYPRODUCTS "${_metal_air}" "${_metal_lib}"
         COMMAND "${NOVA_XCRUN}" --sdk iphoneos metal -std=ios-metal2.4
             "-mios-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET}"
             -c "${_src}/quad_metal.metal" -o "${_metal_air}"
-        COMMAND "${NOVA_XCRUN}" --sdk iphoneos metal
-            "-mios-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET}"
-            "${_metal_air}" -o "${_metal_lib}"
-        COMMAND "${Python3_EXECUTABLE}" -B -c "${_metal_emit}" "${_metal_lib}" "${_shaders}"
-        DEPENDS "${_src}/quad_metal.metal" VERBATIM)
+        COMMAND "${NOVA_XCRUN}" --sdk iphoneos metallib "${_metal_air}" -o "${_metal_lib}"
+        COMMAND "${Python3_EXECUTABLE}" -B "${_src}/build_shaders.py"
+            --backend metal --metallib "${_metal_lib}" --out "${_shaders}"
+        DEPENDS "${_src}/quad_metal.metal" "${_src}/build_shaders.py" VERBATIM)
 else()
     add_custom_command(OUTPUT "${_shaders}"
         COMMAND "${Python3_EXECUTABLE}" -B "${_src}/build_shaders.py"
@@ -152,7 +152,7 @@ else()
             OBJCXX_STANDARD_REQUIRED YES
             OBJCXX_EXTENSIONS OFF)
         target_compile_definitions(nova_graphics PRIVATE NOVA_GRAPHICS_METAL=1)
-        target_compile_options(nova_graphics PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc -fblocks>)
+        target_compile_options(nova_graphics PRIVATE "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc;-fblocks>")
         target_link_libraries(nova_graphics INTERFACE
             "-framework Metal" "-framework QuartzCore" "-framework Foundation")
     endif()
@@ -200,7 +200,7 @@ foreach(_item IN ITEMS
     "@CMAKE_INSTALL_INCLUDEDIR@/nova/graphics.hpp"
     "@CMAKE_INSTALL_INCLUDEDIR@/nova/graphics_test.hpp"
     "@CMAKE_INSTALL_INCLUDEDIR@/nova/graphics_trace.hpp")
-    cmake_path(APPEND CMAKE_INSTALL_PREFIX "${_item}" OUTPUT_VARIABLE _absolute)
+    get_filename_component(_absolute "${_item}" ABSOLUTE BASE_DIR "${CMAKE_INSTALL_PREFIX}")
     set(_prior "$ENV{DESTDIR}${_absolute}")
     if(EXISTS "${_prior}" OR IS_SYMLINK "${_prior}")
         message(FATAL_ERROR "NovaGraphics installation conflict: ${_prior}")

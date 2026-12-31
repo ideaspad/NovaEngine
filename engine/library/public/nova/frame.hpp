@@ -59,6 +59,9 @@ struct FrameReport {
 // against the intended runtime; a rejected token leaves its active frame untouched.
 // Frame boundaries and Release are not allowed from callbacks, even on a peer Runtime.
 [[nodiscard]] Status BeginFrame(RuntimeToken runtime, FrameOpportunity opportunity, FrameToken& out) noexcept;
+// Owner-thread inspection, including callbacks. Stale outside the matching
+// active frame. Does not dispatch, consume input or change frame ownership.
+[[nodiscard]] Status ValidateFrame(RuntimeToken runtime, FrameToken token) noexcept;
 [[nodiscard]] Status DispatchFrame(RuntimeToken runtime, FrameToken token, FrameWork work) noexcept;
 [[nodiscard]] Status EndFrame(RuntimeToken runtime, FrameToken token, FrameReport& report) noexcept;
 // Default host. Headless frames cannot submit graphics.
@@ -83,6 +86,11 @@ struct InputEdge {
     InputKind kind = InputKind::Press;
     uint32_t code = 0; // 0..63 in the respective key or pointer mask.
     bool injected = false;
+    // Render-target pixels from the top left at event time. Captured pointers
+    // may be outside the target. Ignore both coordinates unless hasPosition.
+    int32_t x = 0;
+    int32_t y = 0;
+    bool hasPosition = false;
 };
 
 enum class InputResult : uint32_t { Cancelled, Ui, Game, Ignored };
@@ -99,7 +107,8 @@ struct InputRoute {
 };
 
 // Change focus, suspension or input only between frames. Resume does not
-// grant focus. A suspended host cannot open a frame or accept input.
+// grant focus. A suspended host cannot open a frame or accept input. Resume
+// and focus regain reset elapsedNs at the next successful BeginFrame.
 [[nodiscard]] Status SetFocus(RuntimeToken runtime, bool focused) noexcept;
 [[nodiscard]] Status SetSuspended(RuntimeToken runtime, bool suspended) noexcept;
 [[nodiscard]] Status QueryInput(RuntimeToken runtime, InputState& out) noexcept;

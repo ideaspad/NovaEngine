@@ -1,4 +1,5 @@
 cmake_minimum_required(VERSION 3.23)
+include(../../../cmake/library/NovaWindowsCompiler.cmake OPTIONAL)
 project(NovaWorld VERSION 2.0.0 LANGUAGES CXX)
 
 include(GNUInstallDirs)
@@ -69,7 +70,7 @@ foreach(_item IN ITEMS
     "@CMAKE_INSTALL_INCLUDEDIR@/nova/world_resources.hpp"
     "@CMAKE_INSTALL_INCLUDEDIR@/nova/world_prefab.hpp"
     "@CMAKE_INSTALL_INCLUDEDIR@/nova/world_update.hpp")
-    cmake_path(APPEND CMAKE_INSTALL_PREFIX "${_item}" OUTPUT_VARIABLE _absolute)
+    get_filename_component(_absolute "${_item}" ABSOLUTE BASE_DIR "${CMAKE_INSTALL_PREFIX}")
     set(_prior "$ENV{DESTDIR}${_absolute}")
     if(EXISTS "${_prior}" OR IS_SYMLINK "${_prior}")
         message(FATAL_ERROR "NovaWorld installation conflict: ${_prior}")

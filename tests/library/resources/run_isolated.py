@@ -38,7 +38,7 @@ CASES = {
     "worlds": ("v05", "v05zero", "halo"),
     "hooks": (),
     "switching": ("v05", "v05B", "v05zero", "halo", "empty"),
-    "overlap": ("65", "65B", "onlyDemand"),
+    "overlap": ("65", "65B", "onlyDemand", "multi"),
     "late": ("65", "65B"),
     "fallback": ("v05", "v05zero", "v05B", "empty", "onlyDemand"),
     "frozen": ("v05", "v05zero", "v05B"),
@@ -482,6 +482,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("sdk", "data", "invalid", "out"):
         parser.add_argument("--" + name, required=True, type=Path)
+    parser.add_argument("--vs-root", type=Path, help="Absolute path to an unregistered VS 2022 v143 installation")
     args = parser.parse_args()
     work, origin = args.out.resolve(), args.sdk.resolve()
     data, invalid = args.data.resolve(), args.invalid.resolve()
@@ -489,7 +490,7 @@ def main():
         parser.error("use a new absolute --out outside the repository, SDK and inputs")
     work.mkdir(parents=True, exist_ok=False)
     inputs = stage(work, origin, data, invalid)
-    run = embed.Run(work)
+    run = embed.Run(work, vs_root=args.vs_root)
     run("compiler", "cl")
     run("cmake", "cmake", "--version")
     run("ninja", "ninja", "--version")

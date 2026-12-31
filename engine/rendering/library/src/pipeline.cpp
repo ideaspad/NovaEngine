@@ -44,7 +44,7 @@ Status PipelineError(ErrorCode error) noexcept {
     }
 }
 
-Result<rhi::RenderPipelineHandle> CreateRaster(rhi::IDevice& gpu, const Pipeline& pipeline) noexcept {
+Result<rhi::RenderPipelineHandle> CreateRaster(rhi::IDevice& gpu, const Pipeline& pipeline, bool blend) noexcept {
     static_assert(sizeof(Vertex) == 48 && offsetof(Vertex, bounds) == 32);
     constexpr rhi::VertexBufferLayout buffer{0, sizeof(Vertex), false};
     constexpr rhi::VertexAttribute attributes[] = {
@@ -55,7 +55,7 @@ Result<rhi::RenderPipelineHandle> CreateRaster(rhi::IDevice& gpu, const Pipeline
     };
     rhi::ColorTargetState target{};
     target.format = rhi::Format::RGBA8Unorm;
-    target.blend.enabled = true;
+    target.blend.enabled = blend;
     target.blend.color = {rhi::BlendFactor::SrcAlpha, rhi::BlendFactor::OneMinusSrcAlpha};
     target.blend.alpha = {rhi::BlendFactor::One, rhi::BlendFactor::OneMinusSrcAlpha};
 
@@ -181,7 +181,7 @@ Status BuildPipeline(rhi::IDevice& gpu, Pipeline& pipeline) noexcept {
     }
     pipeline.fragment = fragment.Value();
 #endif
-    const auto raster = CreateRaster(gpu, pipeline);
+    const auto raster = CreateRaster(gpu, pipeline, true);
     if (raster.IsErr()) {
         return PipelineError(raster.Code());
     }
@@ -211,6 +211,74 @@ void ReleasePipeline(rhi::IDevice& gpu, const Pipeline& pipeline) noexcept {
 }
 } // namespace
 
+#if defined(NOVA_GRAPHICS_METAL)
+Status PrepareMetalCapture(Display& display) noexcept {
+    auto& gpu = *display.backend.gpu;
+    auto& capture = display.backend.capture;
+    // Keep partial allocations owned. Retry from the first missing handle
+    // without reallocating or losing references on a transient failure.
+    if (!capture.copy) {
+        const auto raster = CreateRaster(gpu, display.pipeline, false);
+        if (raster.IsErr()) {
+            return PipelineError(raster.Code());
+        }
+        capture.copy = raster.Value();
+    }
+    if (!capture.texture) {
+        rhi::TextureDesc desc{};
+        desc.format = rhi::Format::RGBA8Unorm;
+        desc.extent = {display.surface.width, display.surface.height, 1};
+        desc.mipLevels = 1;
+        desc.usage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::Sampled | rhi::TextureUsage::CopySrc;
+        const auto texture = gpu.CreateTexture(desc);
+        if (texture.IsErr()) {
+            return PipelineError(texture.Code());
+        }
+        capture.texture = texture.Value();
+    }
+    if (!capture.view) {
+        const auto view = gpu.CreateTextureView(capture.texture, {});
+        if (view.IsErr()) {
+            return PipelineError(view.Code());
+        }
+        capture.view = view.Value();
+    }
+    if (!capture.group) {
+        const rhi::BindGroupEntry entry{0, rhi::BindGroupResource::FromTextureView(capture.view)};
+        const auto group = gpu.CreateBindGroup({{}, display.pipeline.layout, {&entry, 1}});
+        if (group.IsErr()) {
+            return PipelineError(group.Code());
+        }
+        capture.group = group.Value();
+    }
+    return Status::Ok;
+}
+
+Status ReleaseMetalCapture(Backend& backend) noexcept {
+    auto& gpu = *backend.gpu;
+    auto& capture = backend.capture;
+    if (capture.group) {
+        if (gpu.DestroyBindGroup(capture.group).IsErr()) {
+            return Status::Failed;
+        }
+        capture.group = {};
+    }
+    if (capture.view) {
+        if (gpu.DestroyTextureView(capture.view).IsErr()) {
+            return Status::Failed;
+        }
+        capture.view = {};
+    }
+    if (capture.texture) {
+        if (gpu.DestroyTexture(capture.texture).IsErr()) {
+            return Status::Failed;
+        }
+        capture.texture = {};
+    }
+    return Status::Ok;
+}
+#endif
+
 Status CreatePipeline(Display& display) noexcept {
     rhi::IDevice* gpu = display.backend.gpu;
     if (!gpu || gpu->IsLost()) {
@@ -234,6 +302,13 @@ Status CreatePipeline(Display& display) noexcept {
 
 void DestroyPipeline(Display& display) noexcept {
     if (display.backend.gpu) {
+#if defined(NOVA_GRAPHICS_METAL)
+        (void)ReleaseMetalCapture(display.backend);
+        if (display.backend.capture.copy) {
+            (void)display.backend.gpu->DestroyRenderPipeline(display.backend.capture.copy);
+            display.backend.capture.copy = {};
+        }
+#endif
         ReleasePipeline(*display.backend.gpu, display.pipeline);
     }
     display.pipeline = {};

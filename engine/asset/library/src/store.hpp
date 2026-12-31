@@ -15,6 +15,7 @@ struct Resident {
     uint32_t holds = 0; // accepted CPU-ready notifications or prepared work
     Priority priority = Priority::Normal;
 };
+struct Job;
 struct Catalog {
     explicit Catalog(AllocatorContext alloc) noexcept : directory(alloc), blocks(alloc) {}
     ~Catalog() noexcept {
@@ -30,7 +31,11 @@ struct Catalog {
     Array<Resident> blocks; // one per directory.entries, never resized after mount
     Unique<Catalog> retiredNext{};
     bool retained = false;
-    bool verified = false; // whole onDemand pack verified on immutable source
+    // Protected by Store::mutex once mounted. The verifier owns the whole
+    // on-demand digest. Other tickets still validate their own blocks.
+    bool verified = false;
+    Job* verifier = nullptr;
+    uint32_t waiters = 0;
 };
 enum class Role : uint32_t { Detached, Scene, Batch };
 struct Reader {
@@ -94,7 +99,7 @@ struct Job {
     Catalog* catalog = nullptr;
     uint32_t entry = kNone;
     Buffer data{};
-    bool verified = false;
+    bool awaitingPack = false; // may have finished range I/O before the verifier
     bool cancelled = false;
     IoStats io{};
     Result result{};
@@ -136,8 +141,6 @@ struct Store {
     uint64_t nextChange = 0;
     uint32_t completionLimit = 0;
     bool enabled = false;
-    uint64_t nextReader = 0;
-    uint64_t nextTicket = 0;
     uint32_t drainCursor = 0;
     uint64_t clock = 0;
     bool busy = false;
@@ -145,6 +148,16 @@ struct Store {
     bool texturesDrained = false;
 };
 namespace detail {
+// Several stores may mount the same delivery on one Runtime. Their public
+// Lease and Ticket values carry a runtime, not a store, so they must share
+// the serial namespace even when no frame maintenance hook is installed.
+struct Serials {
+    uint32_t generation = 0;
+    uint64_t reader = 0;
+    uint64_t ticket = 0;
+};
+Serials& OwnerSerials(RuntimeToken) noexcept;
+
 // QueryRuntime checks the calling thread before any owner-only state is read.
 // Read and release stay available during stop. Only technical cleanup may write
 // with draining=true. Guards cover source and type callbacks, never game delivery.

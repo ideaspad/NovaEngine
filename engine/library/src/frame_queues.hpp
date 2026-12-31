@@ -16,6 +16,11 @@ struct InputQueue {
     InputState state{0};
     InputEdge edges[kInputCapacity]{};
     InputReceipt receipts[kInputCapacity]{};
+    uint64_t edgeIds[kInputCapacity]{};
+    bool auxiliaryEdges[kInputCapacity]{};
+    bool auxiliaryReceipts[kInputCapacity]{};
+    uint64_t hostPressed = 0;
+    uint64_t auxiliaryPressed = 0;
     uint64_t serial = 0;
     uint32_t count = 0;
     uint32_t next = 0;
@@ -24,36 +29,72 @@ struct InputQueue {
     bool routed = false;
     bool resetClock = false;
 
-    Status Push(InputEdge edge, uint64_t& out) noexcept {
+    Status Push(InputEdge edge, uint64_t& out, bool auxiliary = false) noexcept {
         if (!state.focused || state.suspended) {
             return Status::Unavailable;
         }
         if (edge.generation != state.generation) {
             return Status::Stale;
         }
-        if (edge.code >= 64 || edge.kind > InputKind::Uncapture) {
+        if (edge.code >= 64 || edge.kind > InputKind::Uncapture || (auxiliary && edge.kind > InputKind::Release)) {
             return Status::Invalid;
         }
         if (size + count >= kInputCapacity || serial == UINT64_MAX) {
             return Status::Capacity;
         }
         const uint64_t bit = uint64_t{1} << edge.code;
+        uint64_t& pressed = auxiliary ? auxiliaryPressed : hostPressed;
         switch (edge.kind) {
-            case InputKind::Press: state.pressed |= bit; break;
-            case InputKind::Release: state.pressed &= ~bit; break;
+            case InputKind::Press: pressed |= bit; break;
+            case InputKind::Release: pressed &= ~bit; break;
             case InputKind::Capture: state.captured |= bit; break;
             case InputKind::Uncapture: state.captured &= ~bit; break;
         }
-        edges[count++] = edge;
+        state.pressed = hostPressed | auxiliaryPressed;
         out = ++serial;
+        edgeIds[count] = out;
+        auxiliaryEdges[count] = auxiliary;
+        edges[count++] = edge;
         return Status::Ok;
     }
 
     void Record(FrameToken frame, InputResult result) noexcept {
-        const uint64_t id = serial - count + next + 1;
-        receipts[(head + size) % kInputCapacity] = {id, frame, result};
+        const uint32_t at = (head + size) % kInputCapacity;
+        receipts[at] = {edgeIds[next], frame, result};
+        auxiliaryReceipts[at] = auxiliaryEdges[next];
         ++size;
         ++next;
+    }
+
+    // Between frames only. Return completed and cancelled auxiliary keys in
+    // serial order. Preserve both host queues, including their original ids.
+    // The combined queue budget bounds the output by kInputCapacity.
+    void CancelAuxiliaryKeys(RuntimeToken runtime, InputReceipt* out, uint32_t& used) noexcept {
+        uint32_t kept = 0;
+        for (uint32_t i = 0; i < size; ++i) {
+            const uint32_t at = (head + i) % kInputCapacity;
+            if (auxiliaryReceipts[at]) {
+                out[used++] = receipts[at];
+            } else {
+                const uint32_t to = (head + kept++) % kInputCapacity;
+                receipts[to] = receipts[at];
+                auxiliaryReceipts[to] = false;
+            }
+        }
+        size = kept;
+        kept = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (auxiliaryEdges[i]) {
+                out[used++] = {edgeIds[i], {runtime, 0}, InputResult::Cancelled};
+            } else {
+                edges[kept] = edges[i];
+                edgeIds[kept] = edgeIds[i];
+                auxiliaryEdges[kept++] = false;
+            }
+        }
+        count = kept;
+        auxiliaryPressed = 0;
+        state.pressed = hostPressed;
     }
 
     void Finish(FrameToken frame, InputResult result) noexcept {
@@ -73,6 +114,8 @@ struct InputQueue {
                 ++state.generation;
             }
         }
+        hostPressed = 0;
+        auxiliaryPressed = 0;
         state.pressed = 0;
         state.captured = 0;
         Finish({runtime, 0}, InputResult::Cancelled);

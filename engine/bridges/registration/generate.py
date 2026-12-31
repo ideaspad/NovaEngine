@@ -13,6 +13,17 @@ import re
 import sys
 
 
+# NovaModules is also installed without NovaMetadata. Only the provider
+# entry is emitted as a C++20 expression. Module labels remain plain text.
+_CPP_KEYWORDS = frozenset("""alignas alignof and and_eq asm auto bitand bitor bool break case catch char char8_t
+char16_t char32_t class compl concept const consteval constexpr constinit const_cast continue co_await co_return
+co_yield decltype default delete do double dynamic_cast else enum explicit export extern false float for
+friend goto if inline int long mutable namespace new noexcept not not_eq nullptr operator or or_eq private
+protected public register reinterpret_cast requires return short signed sizeof static static_assert static_cast
+struct switch template this thread_local throw true try typedef typeid typename union unsigned using virtual
+void volatile wchar_t while xor xor_eq""".split())
+
+
 def _text(value, pattern, location):
     if not isinstance(value, str) or not re.fullmatch(pattern, value, re.ASCII):
         raise ValueError(f"{location}: invalid value {value!r}")
@@ -21,6 +32,14 @@ def _text(value, pattern, location):
 
 def _identifier(value, location):
     return _text(value, r"[A-Za-z]\w*", location)
+
+
+def _entry(value, location):
+    entry = _text(value, r"[A-Za-z]\w*(?:::[A-Za-z]\w*)*", location)
+    for part in entry.split("::"):
+        if part in _CPP_KEYWORDS or "__" in part:
+            raise ValueError(f"{location}: reserved C++ identifier {part!r} in {entry!r}")
+    return entry
 
 
 def _path(value, location):
@@ -137,7 +156,7 @@ def resolve(manifest, roots, target, platform):
             types[guid] = {
                 "guid": guid, "module": name, "name": _identifier(decl.get("name"), source),
                 "header": _path(decl.get("header"), source),
-                "entry": _text(decl[target], r"[A-Za-z]\w*(?:::[A-Za-z]\w*)*", source),
+                "entry": _entry(decl[target], f"{source}.{target}"),
             }
 
     for i, ref in enumerate(_array(manifest.get("requires", []), "requires")):

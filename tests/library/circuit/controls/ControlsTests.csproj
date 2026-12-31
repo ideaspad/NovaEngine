@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <Sample>../../../../samples/library/Circuit</Sample>
+    <SdkSources>../../../../sdk/csharp</SdkSources>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="ControlsTests.cs;$(Sample)/Controls.cs;$(Sample)/Puzzle.cs" />
+    <Compile Include="$(SdkSources)/Nova.Game.cs;$(SdkSources)/Nova.UI.cs;$(SdkSources)/Nova.Spatial.cs" />
+    <Compile Include="$(NovaSdkDir)/Nova.Language.cs;$(NovaSdkDir)/Nova.Language.g.cs" />
+  </ItemGroup>
+</Project>

@@ -90,12 +90,6 @@ Status Create(Display& d, const Surface& target, const rr::MountInfo& info) noex
         return s;
     }
     ++d.stats.device;
-    d.stats.adapterVendor = d.backend.adapterVendor;
-    d.stats.adapterDevice = d.backend.adapterDevice;
-    if (target.width != d.surface.width || target.height != d.surface.height || target.target != d.surface.target) {
-        ReleasePacket(d, d.prior);
-    }
-    d.surface = target;
     d.stats.state = State::Ready;
     s = CreatePipeline(d);
     if (s != Status::Ok) {
@@ -103,6 +97,15 @@ Status Create(Display& d, const Surface& target, const rr::MountInfo& info) noex
         d.stats.state = State::Lost;
         return s;
     }
+    // Commit the proposed surface only once the replacement is usable.
+    // A failed attempt at another extent must leave the last accepted CPU
+    // packet and its leases available for a retry at the original extent.
+    if (target.width != d.surface.width || target.height != d.surface.height || target.target != d.surface.target) {
+        ReleasePacket(d, d.prior);
+    }
+    d.surface = target;
+    d.stats.adapterVendor = d.backend.adapterVendor;
+    d.stats.adapterDevice = d.backend.adapterDevice;
     d.warming = info;
     d.rebuilding = true;
     d.stats.lastError = Status::Ok;
@@ -112,6 +115,9 @@ Status Create(Display& d, const Surface& target, const rr::MountInfo& info) noex
 void Poll(void* context) noexcept {
     auto& d = *static_cast<Display*>(context);
     Guard guard(d);
+    // Once per Pump or BeginFrame. PollImages may also run during eviction
+    // and cannot refund work already issued in this interval.
+    d.uploadSpent = {};
     CheckLoss(d);
     if (d.stats.state != State::Ready) {
         return;
@@ -275,15 +281,16 @@ struct Submission {
             return Status::Cancelled;
         }
         Packet packet(d.heap.Context());
+        Array<uint32_t> evictions(d.heap.Context());
         Status result = BuildPacket(d, frame, self.output, packet);
         if (result == Status::Ok) {
-            result = PrepareUses(d, packet);
+            result = PrepareUses(d, packet, evictions);
         }
         if (result == Status::Ok) {
             result = Send(d, packet, self.output.readback, false, self.receipt);
         }
         if (result == Status::Ok) {
-            CommitUses(d);
+            CommitUses(d, evictions);
             ReleasePacket(d, d.prior);
             d.prior = std::move(packet);
             d.latestFrame = frame.frame;
@@ -363,6 +370,49 @@ Status Open(resources::Store& store, Config& config) noexcept {
     }
     config.display = d;
     return Status::Ok;
+}
+
+Status SetUploadBudget(Display& d, uint64_t bytes, uint32_t tasks) noexcept {
+    RuntimeInfo info{};
+    const Status checked = detail::Access(d, info);
+    if (checked != Status::Ok) {
+        return checked;
+    }
+    if (info.state != RuntimeState::Ready) {
+        return Status::Conflict;
+    }
+    if (!bytes || bytes > d.limits.staging || !tasks || tasks > d.limits.images) {
+        return Status::Invalid;
+    }
+    d.uploadLimit = {bytes, tasks};
+    return Status::Ok;
+}
+
+Status PrepareTarget(Display& d) noexcept {
+    RuntimeInfo info{};
+    const Status checked = detail::Access(d, info);
+    if (checked != Status::Ok) {
+        return checked;
+    }
+    if (info.state != RuntimeState::Ready) {
+        return Status::Conflict;
+    }
+    detail::Guard guard(d);
+    detail::CheckLoss(d);
+    if (d.stats.state != State::Ready) {
+        return Status::Unavailable;
+    }
+    if (d.rebuilding) {
+        return Status::Pending;
+    }
+#if defined(NOVA_BACKEND_VULKAN) || defined(NOVA_ANDROID_BACKEND_VULKAN)
+    rhi::SwapchainImage image{};
+    const Status acquired = detail::AcquireTarget(d.backend, image);
+    detail::CheckLoss(d);
+    return d.stats.state == State::Ready ? acquired : Status::Unavailable;
+#else
+    return Status::Ok;
+#endif
 }
 
 Status Inspect(Display& d, Stats& out) noexcept {
@@ -512,9 +562,9 @@ Status Recover(Display& d, const Surface& surface) noexcept {
     }
     detail::Guard guard(d);
     detail::CheckLoss(d);
-#if defined(NOVA_BACKEND_GLES3) || defined(NOVA_BACKEND_VULKAN)
-    // Android can replace the native surface without losing the physical
-    // device. Only the suspended owner may retire this backend generation.
+#if defined(NOVA_BACKEND_GLES3) || defined(NOVA_BACKEND_VULKAN) || (defined(__APPLE__) && defined(NOVA_GRAPHICS_METAL))
+    // Android windows and iOS Metal layers can be replaced without losing
+    // the GPU. Only the suspended owner may retire this backend generation.
     const bool replaced = surface.window && surface.window != d.surface.window;
     if (replaced && (surface.canvas || surface.target != d.surface.target ||
                      surface.generation <= d.surface.generation)) {
@@ -543,7 +593,7 @@ Status Recover(Display& d, const Surface& surface) noexcept {
     if (active.status != Status::Ok) {
         return active.status;
     }
-#if defined(NOVA_BACKEND_GLES3) || defined(NOVA_BACKEND_VULKAN)
+#if defined(NOVA_BACKEND_GLES3) || defined(NOVA_BACKEND_VULKAN) || (defined(__APPLE__) && defined(NOVA_GRAPHICS_METAL))
     if (d.stats.state != State::Lost) {
         if (d.stats.state == State::Ready) {
             if (d.preparing.serial) {
@@ -567,9 +617,6 @@ Status Recover(Display& d, const Surface& surface) noexcept {
     detail::ReleaseBackend(d);
     const Status status = detail::Create(d, surface, current);
     if (status != Status::Ok) {
-#if defined(NOVA_BACKEND_GLES3) || defined(NOVA_BACKEND_VULKAN)
-        d.surface = d.owner.surface;
-#endif
         d.stats.state = State::Lost;
         d.stats.lastError = status;
     } else {

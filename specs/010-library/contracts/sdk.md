@@ -2,12 +2,13 @@
 
 [最低公共契约](README.md) · [复核条件](first-consumer.md) · [开发与接手](../plan.md)
 
-下面的工程使用 C++20、CMake 3.23 以上和 Windows x64 的 Visual Studio 2022 工具链。命令在 NovaEngine 根目录的 PowerShell 执行，先把 `$out` 改为自己的仓外新目录。每条命令成功后再执行下一条。实际验证环境和制品见 [01](../evidence/TASK-010-01.md)、[02](../evidence/TASK-010-02.md)。
+下面的工程使用 C++20、CMake 3.23 以上和 Windows x64 的 Visual Studio 2022 工具链。在 NovaEngine 根目录的同一 PowerShell 会话中执行命令。示例在系统临时目录下创建独立的 `$out`，请确认它位于仓外。每条命令成功后再执行下一条。实际验证环境和制品见 [01](../evidence/TASK-010-01.md)、[02](../evidence/TASK-010-02.md)。
 
 ## 安装 Runtime
 
 ```powershell
-$out = 'F:/NovaRuns/LIB26-lead/guide-r1'
+$out = Join-Path ([IO.Path]::GetTempPath()) ("NovaSDK-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path "$out/game"
 cmake -S cmake/library -B "$out/core" -G "Visual Studio 17 2022" -A x64
 cmake --build "$out/core" --config Release --parallel 2
 cmake --install "$out/core" --config Release --prefix "$out/runtime"

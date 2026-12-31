@@ -1,5 +1,19 @@
 @PACKAGE_INIT@
 
+# This SDK exports a single target. Reject mandatory components before
+# importing any targets, including dependencies, into the caller's scope.
+unset(NovaLanguage_NOT_FOUND_MESSAGE)
+set(NovaLanguage_FOUND TRUE)
+foreach(_nova_part IN LISTS NovaLanguage_FIND_COMPONENTS)
+    set(NovaLanguage_${_nova_part}_FOUND FALSE)
+endforeach()
+unset(_nova_part)
+check_required_components(NovaLanguage)
+if(NOT NovaLanguage_FOUND)
+    set(NovaLanguage_NOT_FOUND_MESSAGE "Unsupported NovaLanguage components: ${NovaLanguage_FIND_COMPONENTS}")
+    return()
+endif()
+
 # Refuse a second target with the same name before replacing any consumer values.
 if(TARGET Nova::Language)
     get_target_property(_lang_origin Nova::Language NOVA_LANGUAGE_PACKAGE)
@@ -22,10 +36,8 @@ endif()
 set(_lang_prefix "${PACKAGE_PREFIX_DIR}")
 include(CMakeFindDependencyMacro)
 find_dependency(NovaRuntime 1.0.0 EXACT CONFIG)
-find_dependency(NovaHalo CONFIG)
 get_target_property(_lang_runtime Nova::Runtime IMPORTED_LOCATION_@runtime_config@)
-if(NOT EXISTS "${_lang_runtime}" OR NOT NovaHalo_DIGEST STREQUAL "@NovaHalo_DIGEST@" OR
-   NOT NovaHalo_ARCHIVE_DIGEST STREQUAL "@NovaHalo_ARCHIVE_DIGEST@")
+if(NOT EXISTS "${_lang_runtime}")
     set(NovaLanguage_FOUND FALSE)
     set(NovaLanguage_NOT_FOUND_MESSAGE "NovaLanguage dependency mismatch")
     return()
@@ -35,9 +47,8 @@ endif()
 # imported target. A subsequent find_package can change the prefix variables
 # without replacing that target. Compare contents so relocation stays valid.
 get_target_property(_lang_rt_inc Nova::Runtime INTERFACE_INCLUDE_DIRECTORIES)
-get_target_property(_lang_halo_inc Nova::Halo INTERFACE_INCLUDE_DIRECTORIES)
 string(REGEX REPLACE "^[$]<BUILD_INTERFACE:([^>]+)>$" "\\1" _lang_rt_inc "${_lang_rt_inc}")
-if(NOT IS_DIRECTORY "${_lang_rt_inc}" OR NOT IS_DIRECTORY "${_lang_halo_inc}")
+if(NOT IS_DIRECTORY "${_lang_rt_inc}")
     set(NovaLanguage_FOUND FALSE)
     set(NovaLanguage_NOT_FOUND_MESSAGE "NovaLanguage dependency include directories mismatch")
     return()
@@ -46,9 +57,28 @@ set(_lang_files
     "${_lang_prefix}/include/nova/language.h" "${_lang_prefix}/include/nova/language_host.hpp"
     "${_lang_prefix}/share/NovaLanguage/Nova.Language.g.cs" "${_lang_prefix}/share/NovaLanguage/Nova.Language.cs"
     "${_lang_prefix}/share/NovaLanguage/manifest.json"
-    "${_lang_rt_inc}/nova/runtime.hpp" "${_lang_rt_inc}/nova/frame.hpp"
-    "${_lang_halo_inc}/nova/halo.hpp" "${_lang_halo_inc}/nova/metadata.hpp"
-    "${_lang_runtime}" "${_lang_prefix}/lib/@archive@")
+    "${_lang_prefix}/share/NovaLanguage/generate.py" "${_lang_prefix}/share/NovaLanguage/abi.json")
+set(_lang_game_sources "")
+set(_lang_templates "@game_templates@")
+foreach(_lang_name IN LISTS _lang_templates)
+    list(APPEND _lang_files "${_lang_prefix}/share/NovaLanguage/${_lang_name}")
+    if(_lang_name MATCHES "[.]cs$")
+        list(APPEND _lang_game_sources "${_lang_prefix}/share/NovaLanguage/${_lang_name}")
+    endif()
+endforeach()
+list(APPEND _lang_files "${_lang_rt_inc}/nova/runtime.hpp" "${_lang_rt_inc}/nova/frame.hpp")
+if("@has_halo@" STREQUAL "ON")
+    find_dependency(NovaHalo CONFIG)
+    get_target_property(_lang_halo_inc Nova::Halo INTERFACE_INCLUDE_DIRECTORIES)
+    if(NOT IS_DIRECTORY "${_lang_halo_inc}" OR NOT NovaHalo_DIGEST STREQUAL "@NovaHalo_DIGEST@" OR
+       NOT NovaHalo_ARCHIVE_DIGEST STREQUAL "@NovaHalo_ARCHIVE_DIGEST@")
+        set(NovaLanguage_FOUND FALSE)
+        set(NovaLanguage_NOT_FOUND_MESSAGE "NovaLanguage dependency mismatch")
+        return()
+    endif()
+    list(APPEND _lang_files "${_lang_halo_inc}/nova/halo.hpp" "${_lang_halo_inc}/nova/metadata.hpp")
+endif()
+list(APPEND _lang_files "${_lang_runtime}" "${_lang_prefix}/lib/@archive@")
 file(READ "${CMAKE_CURRENT_LIST_DIR}/archive.sha256" _lang_archive_hash)
 set(_lang_hashes "@hashes@" "@dependency_hashes@" "@runtime_digest@" "${_lang_archive_hash}")
 foreach(_lang_path _lang_hash IN ZIP_LISTS _lang_files _lang_hashes)
@@ -65,10 +95,11 @@ foreach(_lang_path _lang_hash IN ZIP_LISTS _lang_files _lang_hashes)
 endforeach()
 
 set(NovaLanguage_INCLUDE_DIR "${_lang_prefix}/include")
+set(NovaLanguage_HAS_HALO @has_halo@)
+set(NovaLanguage_GAME_SOURCES "${_lang_game_sources}")
 set(NovaLanguage_CSHARP_SOURCES
     "${_lang_prefix}/share/NovaLanguage/Nova.Language.g.cs" "${_lang_prefix}/share/NovaLanguage/Nova.Language.cs")
 set(NovaLanguage_MANIFEST "${_lang_prefix}/share/NovaLanguage/manifest.json")
 set(NovaLanguage_BUILD_ID "@build_id@")
 include("${CMAKE_CURRENT_LIST_DIR}/NovaLanguageTargets.cmake")
 set_property(TARGET Nova::Language PROPERTY NOVA_LANGUAGE_PACKAGE "${CMAKE_CURRENT_LIST_FILE}|@build_id@")
-check_required_components(NovaLanguage)

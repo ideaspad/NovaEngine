@@ -1,6 +1,9 @@
 #include "world_internal.hpp"
 
+#include "hash/flat_hash_map.hpp"
 #include "math/transform2d.hpp"
+
+#include <float.h>
 
 namespace nova::world {
 namespace {
@@ -20,12 +23,54 @@ bool Finite(const Matrix& m) noexcept {
            IsFiniteFloat(m.m10) && IsFiniteFloat(m.m11) && IsFiniteFloat(m.m12);
 }
 
+// Everything below the cursor is occupied or generation-exhausted. A retire
+// reopens the search at the first newly reusable slot, preserving slot order.
+struct SlotCursor {
+    uint32_t first = 0;
+
+    template <class T> bool Claim(Array<T>& rows, uint32_t& index) noexcept {
+        while (first < rows.Size() && (rows[first].active || !rows[first].generation)) {
+            ++first;
+        }
+        if (first == rows.Size() && (!Grow(rows) || !rows.TryEmplaceBack())) {
+            return false;
+        }
+        index = first++;
+        rows[index].active = true;
+        return true;
+    }
+
+    void Retire(Slot& row, uint32_t slot) noexcept {
+        row.Retire();
+        if (row.generation && slot < first) {
+            first = slot;
+        }
+    }
+};
+
+// One candidate World per transaction. Singletons ignore localId. Anonymous
+// instances of a multiple type have no uniqueness constraint and skip the map.
+struct ComponentKey {
+    uint32_t entity;
+    uint64_t type;
+    uint64_t localId;
+    bool operator==(const ComponentKey&) const noexcept = default;
+};
+
+uint64_t HashKey(const ComponentKey& key) noexcept {
+    return Mix64(Mix64(key.entity) ^ key.type) ^ key.localId;
+}
+
+using ComponentIndex = FlatHashMap<ComponentKey, uint32_t>;
+using PatchIndex = FlatHashMap<uint32_t, uint32_t>;
+
 // Structural changes are private until the complete batch is ready. Creation
 // references can be resolved only through the edit's issued draft indices.
 struct Transaction {
     Transaction(Store& owner, World& source) noexcept
         : store(owner), world(source), prepared(owner.heap.Context()), next(owner.heap.Context()),
-          created(owner.heap.Context()), chain(owner.heap.Context()) {}
+          created(owner.heap.Context()), chain(owner.heap.Context()), components(owner.heap.Context()),
+          patches(owner.heap.Context()) {}
 
     Store& store;
     World& world;
@@ -35,20 +80,28 @@ struct Transaction {
     State next;
     Array<Published> created;
     Array<uint32_t> chain;
+    ComponentIndex components;
+    PatchIndex patches;
+    SlotCursor collectionSlots, entitySlots, componentSlots;
+    bool structural = false;
+    bool editHierarchy = false;
     uint32_t applied = 0;
 
     Outcome Execute() noexcept;
+    void Publish() noexcept;
     Outcome Apply(const Command& command) noexcept;
     Outcome Scope(ComponentRef ref) const noexcept;
     Outcome Resolve(EntityTarget target, EntityRef& out, bool optional = false) const noexcept;
     Outcome Resolve(CollectionTarget target, CollectionRef& out) const noexcept;
     Outcome Resolve(ComponentRef ref) const noexcept;
     Outcome Add(const Command& command) noexcept;
+    Outcome Index(EntityRef entity, const TypeOps& ops, uint64_t localId, uint32_t slot) noexcept;
+    void Retire(Component& row) noexcept;
     Outcome Refresh() noexcept;
     Outcome Parent(const Command& command) noexcept;
     Outcome Remove(const Command& command) noexcept;
     Outcome Prepare(const Command& command, Component& component, const TypeOps& ops) noexcept;
-    Outcome Acquire(Payload& payload, ComponentRef ref) noexcept;
+    Outcome Acquire(Payload& payload, const Component& component, const Command& command) noexcept;
     Outcome Verify() const noexcept;
     uint32_t SourceCommand(ComponentRef origin) const noexcept;
 };
@@ -82,7 +135,7 @@ Outcome Transaction::Resolve(EntityTarget target, EntityRef& out, bool optional)
         }
         out = target.ref;
     }
-    return ValidateEntity(next, out);
+    return structural ? ValidateEntity(next, out) : Outcome{};
 }
 
 Outcome Transaction::Resolve(CollectionTarget target, CollectionRef& out) const noexcept {
@@ -119,7 +172,19 @@ Outcome Transaction::Resolve(ComponentRef ref) const noexcept {
     if (result.status == Status::Ok) {
         result = ValidateComponent(world.live, ref);
     }
-    return result.status == Status::Ok ? ValidateComponent(next, ref) : result;
+    return structural && result.status == Status::Ok ? ValidateComponent(next, ref) : result;
+}
+
+Outcome Transaction::Index(EntityRef entity, const TypeOps& ops, uint64_t localId, uint32_t slot) noexcept {
+    if (ops.multiple && !localId) {
+        return {};
+    }
+    const ComponentKey key{entity.slot, ops.type, ops.multiple ? localId : 0};
+    const auto status = components.TryInsert(key, slot);
+    if (status == ComponentIndex::MapStatus::AlreadyExists) {
+        return Error(Status::Conflict, Reason::Duplicate, next.components[*components.Find(key)].ref);
+    }
+    return status == ComponentIndex::MapStatus::Ok ? Outcome{} : Full();
 }
 
 Outcome Transaction::Add(const Command& command) noexcept {
@@ -131,7 +196,7 @@ Outcome Transaction::Add(const Command& command) noexcept {
         if (!command.asset) {
             return Error(Status::Invalid, Reason::Field);
         }
-        if (!Claim(next.collections, slot)) {
+        if (!collectionSlots.Claim(next.collections, slot)) {
             return Full();
         }
         Collection& row = next.collections[slot];
@@ -151,7 +216,7 @@ Outcome Transaction::Add(const Command& command) noexcept {
         if (!Finite(command.entity.local)) {
             return Error(Status::Invalid, Reason::Field);
         }
-        if (!Claim(next.entities, slot)) {
+        if (!entitySlots.Claim(next.entities, slot)) {
             return Full();
         }
         Entity& row = next.entities[slot];
@@ -183,14 +248,12 @@ Outcome Transaction::Add(const Command& command) noexcept {
         if (!provider) {
             return Error(Status::Unsupported, Reason::Missing, {entity, desc.type});
         }
-        for (const Component& row : next.components) {
-            if (row.active && row.ref.entity == entity && row.ref.type == desc.type &&
-                (!provider->multiple || (desc.localId && row.localId == desc.localId))) {
-                return Error(Status::Conflict, Reason::Duplicate, row.ref);
-            }
-        }
-        if (!Claim(next.components, slot)) {
+        if (!componentSlots.Claim(next.components, slot)) {
             return Full();
+        }
+        result = Index(entity, *provider, desc.localId, slot);
+        if (result.status != Status::Ok) {
+            return result;
         }
         Component& row = next.components[slot];
         row.ref = {entity, desc.type, slot, row.generation};
@@ -269,11 +332,36 @@ Outcome Transaction::Parent(const Command& command) noexcept {
         if (result.status != Status::Ok) {
             return result;
         }
-        Transform2D inverse{};
-        if (parent.generation && !Transform(next.entities[parent.slot].view.world).TryInverse(inverse)) {
-            return Error(Status::Invalid, Reason::Singular, {parent});
+        if (!parent.generation) {
+            view.local = view.world;
+        } else {
+            const Matrix& basis = next.entities[parent.slot].view.world;
+            Transform2D inverse{};
+            if (!Transform(basis).TryInverse(inverse)) {
+                return Error(Status::Invalid, Reason::Singular, {parent});
+            }
+            if (parent == view.parent) {
+                // The local matrix can contain detail lost in world space.
+                return {};
+            }
+            // Subtract the parent origin before transforming the offset. Two
+            // separately rounded large inverse translations lose small offsets.
+            const double x = double(view.world.m02) - basis.m02;
+            const double y = double(view.world.m12) - basis.m12;
+            const double tx = inverse.m00 * x + inverse.m01 * y;
+            const double ty = inverse.m10 * x + inverse.m11 * y;
+            if (tx < -FLT_MAX || tx > FLT_MAX || ty < -FLT_MAX || ty > FLT_MAX) {
+                return Error(Status::Invalid, Reason::Field, {child});
+            }
+            Transform2D linear = Transform(view.world);
+            linear.m02 = linear.m12 = 0;
+            view.local = Values(inverse.Compose(linear));
+            view.local.m02 = static_cast<float>(tx);
+            view.local.m12 = static_cast<float>(ty);
+            if (!Finite(view.local)) {
+                return Error(Status::Invalid, Reason::Field, {child});
+            }
         }
-        view.local = Values(inverse.Compose(Transform(view.world)));
     } else if (command.mode != ParentMode::KeepLocal) {
         return Error(Status::Invalid, Reason::Field, {child});
     }
@@ -281,10 +369,14 @@ Outcome Transaction::Parent(const Command& command) noexcept {
     return {};
 }
 
-void Retire(State& state, Component& row) noexcept {
-    row.Retire();
+void Transaction::Retire(Component& row) noexcept {
+    const TypeOps& ops = row.payload->ops;
+    if (components.Size() && (!ops.multiple || row.localId)) {
+        (void)components.TryRemove({row.ref.entity.slot, ops.type, ops.multiple ? row.localId : 0});
+    }
+    componentSlots.Retire(row, row.ref.slot);
     row.payload = {};
-    --state.info.components;
+    --next.info.components;
 }
 
 Outcome Transaction::Remove(const Command& command) noexcept {
@@ -319,19 +411,19 @@ Outcome Transaction::Remove(const Command& command) noexcept {
     }
     for (Component& row : next.components) {
         if (row.active && removed(next.entities[row.ref.entity.slot])) {
-            Retire(next, row);
+            Retire(row);
         }
     }
     for (Entity& row : next.entities) {
         if (row.active && removed(row)) {
-            row.Retire();
+            entitySlots.Retire(row, row.view.ref.slot);
             row.sites = {};
             row.view = {};
             --next.info.entities;
         }
     }
     if (owner.generation) {
-        next.collections[owner.slot].Retire();
+        collectionSlots.Retire(next.collections[owner.slot], owner.slot);
         --next.info.collections;
     }
     return {};
@@ -374,7 +466,7 @@ Outcome Transaction::Prepare(const Command& command, Component& component, const
     if (status != Status::Ok || (fresh->count && !fresh->fields)) {
         return Error(status == Status::Ok ? Status::Invalid : status, Reason::Field, component.ref);
     }
-    Outcome result = Acquire(*fresh, component.ref);
+    Outcome result = Acquire(*fresh, component, command);
     if (result.status != Status::Ok) {
         return result;
     }
@@ -385,7 +477,31 @@ Outcome Transaction::Prepare(const Command& command, Component& component, const
     return {};
 }
 
-Outcome Transaction::Acquire(Payload& payload, ComponentRef ref) noexcept {
+// A provider copies unchanged weak links from its previous immutable object.
+// Only that exact field and generation may survive expiry. Explicit writes
+// still pass through Resolve, and a provider cannot introduce a new stale link.
+bool CarriedLink(const Field& field, const Component& component, const Command& command) noexcept {
+    if (!component.payload || command.op != Operation::Field) {
+        return false;
+    }
+    for (const Field& delta : command.fields) {
+        if (delta.id == field.id) {
+            return false;
+        }
+    }
+    const Payload& previous = *component.payload;
+    for (uint32_t i = 0; i < previous.count; ++i) {
+        const Field& old = previous.fields[i];
+        if (old.id == field.id && old.kind == FieldKind::Entity && old.target.ref == field.target.ref) {
+            return true;
+        }
+    }
+    return false;
+}
+
+Outcome Transaction::Acquire(Payload& payload, const Component& component, const Command& command) noexcept {
+    const ComponentRef ref = component.ref;
+    const State& candidates = structural ? next : world.live;
     const Resources& resources = store.resources;
     for (uint32_t i = 0; i < payload.count; ++i) {
         const Field& field = payload.fields[i];
@@ -395,7 +511,9 @@ Outcome Transaction::Acquire(Payload& payload, ComponentRef ref) noexcept {
             }
         }
         if (field.kind == FieldKind::Entity) {
-            if (field.target.draft != Draft{} || ValidateEntity(next, field.target.ref).status != Status::Ok) {
+            if (field.target.draft != Draft{} ||
+                (ValidateEntity(candidates, field.target.ref).status != Status::Ok &&
+                 !CarriedLink(field, component, command))) {
                 return Error(Status::Invalid, Reason::Field, ref, field.id);
             }
             continue;
@@ -450,6 +568,18 @@ Outcome Transaction::Apply(const Command& command) noexcept {
             return Add(command);
         case Operation::Parent:
             return Parent(command);
+        case Operation::Transform: {
+            EntityRef entity{};
+            Outcome result = Resolve(command.component.entity, entity);
+            if (result.status != Status::Ok) {
+                return result;
+            }
+            if (!Finite(command.entity.local)) {
+                return Error(Status::Invalid, Reason::Field, {entity});
+            }
+            next.entities[entity.slot].view.local = command.entity.local;
+            return {};
+        }
         case Operation::RemoveEntity:
         case Operation::Unload:
             return Remove(command);
@@ -459,11 +589,24 @@ Outcome Transaction::Apply(const Command& command) noexcept {
             if (result.status != Status::Ok) {
                 return result;
             }
-            Component& row = next.components[command.target.slot];
+            uint32_t slot = command.target.slot;
+            if (!structural) {
+                if (const uint32_t* patch = patches.Find(slot)) {
+                    slot = *patch;
+                } else {
+                    const uint32_t index = static_cast<uint32_t>(next.components.Size());
+                    if (!Grow(next.components) || !next.components.TryPushBack(world.live.components[slot]) ||
+                        !next.components[index].payload || patches.TryInsert(slot, index) != PatchIndex::MapStatus::Ok) {
+                        return Full();
+                    }
+                    slot = index;
+                }
+            }
+            Component& row = next.components[slot];
             if (command.op == Operation::Field) {
                 return Prepare(command, row, row.payload->ops);
             }
-            Retire(next, row);
+            Retire(row);
             return {};
         }
     }
@@ -483,11 +626,14 @@ Outcome Transaction::Verify() const noexcept {
     const Resources& resources = store.resources;
     Version selected{};
     bool bound = false;
-    for (const Component& row : next.components) {
+    const State& candidates = structural ? next : world.live;
+    for (const Component& row : candidates.components) {
         if (!row.active) {
             continue;
         }
-        for (const BoundField& field : row.payload->bindings) {
+        const uint32_t* patch = patches.Find(row.ref.slot);
+        const Component& current = patch ? next.components[*patch] : row;
+        for (const BoundField& field : current.payload->bindings) {
             if (!bound) {
                 const Status status = resources.current(resources.context, selected);
                 if (status != Status::Ok) {
@@ -534,8 +680,8 @@ uint32_t Transaction::SourceCommand(ComponentRef origin) const noexcept {
             if (command.op == Operation::Field && command.target == origin) {
                 return i - 1;
             }
-        } else if (command.op == Operation::Parent) {
-            // A reparent can overflow a descendant's composed transform.
+        } else if (command.op == Operation::Parent || command.op == Operation::Transform) {
+            // Moving an ancestor can overflow a descendant's composed transform.
             const EntityTarget& child = command.component.entity;
             const EntityRef moved = child.draft.kind == Kind::Entity ? created[child.draft.index].entity : child.ref;
             for (EntityRef ref = origin.entity; ref.generation; ref = next.entities[ref.slot].view.parent) {
@@ -553,10 +699,34 @@ uint32_t Transaction::SourceCommand(ComponentRef origin) const noexcept {
 Outcome Transaction::Execute() noexcept {
     const State& live = world.live;
     next.info = live.info;
-    if (next.info.revision == UINT64_MAX || !created.Reserve(world.creates) ||
-        !Copy(next.collections, live.collections.Data(), live.collections.Size()) ||
-        !Copy(next.entities, live.entities.Data(), live.entities.Size()) ||
-        !Copy(next.components, live.components.Data(), live.components.Size())) {
+    uint32_t addedComponents = 0;
+    uint32_t addedEntities = 0;
+    for (const Command& command : world.commands) {
+        if (command.op == Operation::Parent || command.op == Operation::Transform) {
+            editHierarchy = true;
+        } else if (command.op != Operation::Field) {
+            structural = true;
+            addedComponents += command.op == Operation::Component;
+            addedEntities += command.op == Operation::Entity;
+        }
+    }
+    // Structural edits own complete candidate tables. Pure value edits stage
+    // only touched components and copy the hierarchy only when it can change.
+    if (next.info.revision == UINT64_MAX || !created.Reserve(world.creates)) {
+        return Full();
+    }
+    if (addedComponents) {
+        const uint32_t estimate = addedComponents > live.info.components ? addedComponents : live.info.components;
+        if (!components.Reserve(estimate) || !next.components.Reserve(estimate) || !prepared.Reserve(addedComponents)) {
+            return Full();
+        }
+    }
+    if ((structural || editHierarchy) &&
+        (!next.entities.Reserve(addedEntities) || !Copy(next.entities, live.entities.Data(), live.entities.Size()))) {
+        return Full();
+    }
+    if (structural && (!Copy(next.collections, live.collections.Data(), live.collections.Size()) ||
+                       !Copy(next.components, live.components.Data(), live.components.Size()))) {
         return Full();
     }
     for (const Entity& row : next.entities) {
@@ -565,8 +735,16 @@ Outcome Transaction::Execute() noexcept {
         }
     }
     for (const Component& row : next.components) {
-        if (row.active && !row.payload) {
-            return Full();
+        if (row.active) {
+            if (!row.payload) {
+                return Full();
+            }
+            if (addedComponents) {
+                Outcome result = Index(row.ref.entity, row.payload->ops, row.localId, row.ref.slot);
+                if (result.status != Status::Ok) {
+                    return result;
+                }
+            }
         }
     }
     for (const Command& command : world.commands) {
@@ -582,7 +760,7 @@ Outcome Transaction::Execute() noexcept {
         }
         ++applied;
     }
-    Outcome result = Refresh();
+    Outcome result = structural || editHierarchy ? Refresh() : Outcome{};
     if (result.status == Status::Ok) {
         result = Verify();
         if (result.status != Status::Ok) {
@@ -590,6 +768,29 @@ Outcome Transaction::Execute() noexcept {
         }
     }
     return result;
+}
+
+void Transaction::Publish() noexcept {
+    State& live = world.live;
+    ++next.info.revision;
+    if (structural) {
+        State retired(std::move(live));
+        live = std::move(next);
+        next = std::move(retired);
+        return;
+    }
+    // Hold every old payload in the journal until publication and EndEdit are
+    // complete. Even a provider's retire callback must see the whole new state.
+    for (Component& patch : next.components) {
+        Component& row = live.components[patch.ref.slot];
+        auto old = std::move(row.payload);
+        row.payload = std::move(patch.payload);
+        patch.payload = std::move(old);
+    }
+    if (editHierarchy) {
+        live.entities = std::move(next.entities);
+    }
+    live.info = next.info;
 }
 
 } // namespace
@@ -633,9 +834,7 @@ Outcome Commit(Store& store, Edit edit, Published* out, uint32_t capacity, uint3
     }
     // No fallible work follows. Keep old provider objects alive until both
     // queries and callbacks can observe the entire new state.
-    ++transaction.next.info.revision;
-    detail::State retired(std::move(world->live));
-    world->live = std::move(transaction.next);
+    transaction.Publish();
     for (const Published& item : transaction.created) {
         out[item.draft.index] = item;
     }

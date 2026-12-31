@@ -1,6 +1,6 @@
 {
   "abiVersion": 1,
-  "runtimeVersion": 1,
+  "runtimeVersion": 2,
   "callConvention": "cdecl",
   "statusCodes": {
     "Ok": 0, "Incompatible": 1, "Invalid": 2, "Stale": 3,

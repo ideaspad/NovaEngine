@@ -111,7 +111,7 @@ struct State {
     Array<Component> components;
 };
 
-enum class Operation { Collection, Entity, Component, Parent, Field, RemoveComponent, RemoveEntity, Unload };
+enum class Operation { Collection, Entity, Component, Parent, Transform, Field, RemoveComponent, RemoveEntity, Unload };
 struct Command {
     explicit Command(Operation action) noexcept : op(action) {}
     Operation op;

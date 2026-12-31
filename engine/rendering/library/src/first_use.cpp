@@ -67,16 +67,16 @@ template <typename Identity> const FirstUse* Find(const Array<FirstUse>& uses, c
     return low < uses.Size() && !Before(key, uses[low]) ? &uses[low] : nullptr;
 }
 
-// Sort only indices of unseen owners. Neither the draw order nor the
+// Sort only indices. Neither the draw order nor the
 // published history can change before the device accepts the submission.
-void Sift(const Packet& packet, Array<uint32_t>& order, size_t root, size_t count) noexcept {
+template <typename Less> void Sift(const Less& less, Array<uint32_t>& order, size_t root, size_t count) noexcept {
     const uint32_t value = order[root];
     while (root < count / 2) {
         size_t child = root * 2 + 1;
-        if (child + 1 < count && Before(packet.quads[order[child]], packet.quads[order[child + 1]])) {
+        if (child + 1 < count && less(order[child], order[child + 1])) {
             ++child;
         }
-        if (!Before(packet.quads[value], packet.quads[order[child]])) {
+        if (!less(value, order[child])) {
             break;
         }
         order[root] = order[child];
@@ -85,15 +85,19 @@ void Sift(const Packet& packet, Array<uint32_t>& order, size_t root, size_t coun
     order[root] = value;
 }
 
-void Sort(const Packet& packet, Array<uint32_t>& order) noexcept {
+template <typename Less> void Heapify(const Less& less, Array<uint32_t>& order) noexcept {
     for (size_t i = order.Size() / 2; i; --i) {
-        Sift(packet, order, i - 1, order.Size());
+        Sift(less, order, i - 1, order.Size());
     }
+}
+
+template <typename Less> void Sort(const Less& less, Array<uint32_t>& order) noexcept {
+    Heapify(less, order);
     for (size_t end = order.Size(); end > 1; --end) {
         const uint32_t last = order[end - 1];
         order[end - 1] = order[0];
         order[0] = last;
-        Sift(packet, order, 0, end - 1);
+        Sift(less, order, 0, end - 1);
     }
 }
 
@@ -105,14 +109,58 @@ bool Reserve(Array<FirstUse>& rows, size_t needed, size_t limit) noexcept {
 bool Stage(Display& display, const FirstUse& row) noexcept {
     Array<FirstUse>& pending = display.additions;
     const size_t limit = display.limits.identities;
-    if (display.uses.Size() >= limit || pending.Size() >= limit - display.uses.Size()) {
+    if (pending.Size() >= limit) {
         return false;
     }
     return Reserve(pending, pending.Size() + 1, limit) && pending.TryPushBack(row);
 }
+
+// Retain untracked batches until the mount runs out of history slots.
+// Keep only the required number of oldest candidates in a max heap.
+Status PlanEvictions(Display& display, size_t count, Array<uint32_t>& evictions) noexcept {
+    if (!evictions.Reserve(count)) {
+        return Status::Capacity;
+    }
+    const auto& uses = display.uses;
+    const auto older = [&uses](uint32_t a, uint32_t b) noexcept {
+        const auto left = uses[a].frame.frameId;
+        const auto right = uses[b].frame.frameId;
+        return left != right ? left < right : uses[a].batch.serial < uses[b].batch.serial;
+    };
+    for (uint32_t i = 0; i < uses.Size(); ++i) {
+        if (!uses[i].batch.serial || (evictions.Size() == count && !older(i, evictions[0]))) {
+            continue;
+        }
+        rr::Selection selection{};
+        const rr::Result result = rr::Selected(display.assets, uses[i].batch, selection);
+        if (result.status == Status::Ok) {
+            continue;
+        }
+        if (result.status != Status::Stale || result.fault != rr::Fault::Expired) {
+            return result.status;
+        }
+        if (evictions.Size() < count) {
+            if (!evictions.TryPushBack(i)) {
+                return Status::Capacity;
+            }
+            if (evictions.Size() == count) {
+                Heapify(older, evictions);
+            }
+        } else {
+            evictions[0] = i;
+            Sift(older, evictions, 0, count);
+        }
+    }
+    if (evictions.Size() != count) {
+        return Status::Capacity;
+    }
+    Sort([](uint32_t a, uint32_t b) noexcept { return a < b; }, evictions);
+    return Status::Ok;
+}
 } // namespace
 
-Status PrepareUses(Display& display, const Packet& packet) noexcept {
+Status PrepareUses(Display& display, const Packet& packet, Array<uint32_t>& evictions) noexcept {
+    evictions.Clear();
     display.additions.Clear();
     Array<uint32_t> order(display.heap.Context());
     // Only a successful submission replaces prior. A mount change clears
@@ -143,7 +191,7 @@ Status PrepareUses(Display& display, const Packet& packet) noexcept {
         }
     }
     if (!sorted) {
-        Sort(packet, order);
+        Sort([&packet](uint32_t a, uint32_t b) noexcept { return Before(packet.quads[a], packet.quads[b]); }, order);
     }
     const Quad* previous = nullptr;
     for (const uint32_t index : order) {
@@ -164,21 +212,50 @@ Status PrepareUses(Display& display, const Packet& packet) noexcept {
         }
         previous = &quad;
     }
+    const size_t available = display.limits.identities - display.uses.Size();
+    if (display.additions.Size() > available) {
+        // The unseen-owner index buffer is no longer needed for sorting.
+        order.Clear();
+        if (order.Capacity() > evictions.Capacity()) {
+            std::swap(order, evictions);
+        }
+        const Status status = PlanEvictions(display, display.additions.Size() - available, evictions);
+        if (status != Status::Ok) {
+            evictions.Clear();
+            display.additions.Clear();
+            return status;
+        }
+    }
     // The first submission can take the staged array itself. Reserve a
     // second buffer only for a merge with existing history.
-    if (!display.uses.IsEmpty() &&
-        !Reserve(display.uses, display.uses.Size() + display.additions.Size(), display.limits.identities)) {
+    const size_t retained = display.uses.Size() - evictions.Size();
+    if (retained && !Reserve(display.uses, retained + display.additions.Size(), display.limits.identities)) {
+        evictions.Clear();
         display.additions.Clear();
         return Status::Capacity;
     }
     return Status::Ok;
 }
 
-void CommitUses(Display& display) noexcept {
+void CommitUses(Display& display, Array<uint32_t>& evictions) noexcept {
     Array<FirstUse>& uses = display.uses;
     Array<FirstUse>& pending = display.additions;
     if (pending.IsEmpty()) {
         return;
+    }
+    if (!evictions.IsEmpty()) {
+        size_t removed = 0;
+        for (size_t i = evictions[0]; i < uses.Size(); ++i) {
+            if (removed < evictions.Size() && evictions[removed] == i) {
+                ++removed;
+            } else {
+                uses[i - removed] = uses[i];
+            }
+        }
+        for (size_t i = 0; i < removed; ++i) {
+            uses.PopBack();
+        }
+        evictions.Clear();
     }
     if (uses.IsEmpty()) {
         std::swap(uses, pending);

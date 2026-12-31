@@ -3,9 +3,11 @@
 Run with Python 3.11+, CMake 3.23+, Ninja and VS 2022 C++ Build Tools.
 The argument must be a new absolute directory outside the checkout.
 All commands, logs, artifacts and the negative build are retained there.
+For an unregistered VS 2022 v143 installation pass --vs-root <absolute path>.
 """
 
 import argparse
+from contextlib import nullcontext
 import hashlib
 import json
 import os
@@ -14,6 +16,20 @@ import re
 import shutil
 import subprocess
 import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools/project_builder"))
+try:
+    from nova_builder.cmake_work import cmake_work
+finally:
+    sys.path.pop(0)
+
+
+def command_work(work, command):
+    # CMake uses absolute source, build and install paths. Other programs
+    # (including application tests) must retain their original cwd.
+    if Path(command).name.casefold() in ("cmake", "cmake.exe"):
+        return cmake_work(work)
+    return nullcontext(work)
 
 
 def require(condition, message):
@@ -34,14 +50,18 @@ def write_json(path, data):
     path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
-def toolchain(work):
+def toolchain(work, vs_root=None):
     """Use only the selected tools and the compiler's own SDK environment."""
     require(os.name == "nt", "This acceptance run requires Windows x64")
-    vswhere = Path(os.environ["ProgramFiles(x86)"]) / "Microsoft Visual Studio/Installer/vswhere.exe"
-    vs = subprocess.check_output([
-        vswhere, "-latest", "-products", "*", "-version", "[17,18)", "-utf8",
-        "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath"
-    ], encoding="utf-8").strip()
+    if vs_root is None:
+        vswhere = Path(os.environ["ProgramFiles(x86)"]) / "Microsoft Visual Studio/Installer/vswhere.exe"
+        vs = subprocess.check_output([
+            vswhere, "-latest", "-products", "*", "-version", "[17,18)", "-utf8",
+            "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath"
+        ], encoding="utf-8").strip()
+    else:
+        require(vs_root.is_absolute(), "--vs-root must be an absolute installation path")
+        vs = vs_root.resolve(strict=True)
     vcvars = Path(vs) / "VC/Auxiliary/Build/vcvars64.bat"
     require(vs and vcvars.is_file(), "VS 2022 x64 toolchain missing")
     system = Path(os.environ["SystemRoot"])
@@ -65,27 +85,33 @@ def toolchain(work):
         if name.upper() in {"PATH", "INCLUDE", "LIB", "LIBPATH", "VCTOOLSVERSION", "WINDOWSSDKVERSION"}:
             env[name.upper()] = value
     require("INCLUDE" in env and "LIB" in env, "vcvars64 failed to set include and library paths")
+    if vs_root is not None:
+        require(env.get("VCTOOLSVERSION", "").startswith(("14.3", "14.4")), "expected a VS 2022 v143 toolset")
+        cl = shutil.which("cl.exe", path=env["PATH"])
+        require(cl and Path(cl).resolve().is_relative_to(vs), "wrong compiler for --vs-root")
     write_json(work / "toolchain.json", {"vcvars": str(vcvars), "tools": tools, "python": sys.version,
                                         "environment": env})
     return env
 
 
 class Run:
-    def __init__(self, work):
+    def __init__(self, work, *, vs_root=None):
         self.work = work
-        self.env = toolchain(work)
+        self.env = toolchain(work, vs_root)
         self.logs = work / "logs"
         self.logs.mkdir()
 
     def __call__(self, name, *command, expected_error=None):
         args = [str(arg) for arg in command]
         args[0] = shutil.which(args[0], path=self.env["PATH"]) or args[0]
-        result = subprocess.run(args, cwd=self.work, env=self.env,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        with command_work(self.work, args[0]) as cwd:
+            result = subprocess.run(args, cwd=cwd, env=self.env,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         log = self.logs / (name + ".log")
         log.write_bytes(result.stdout)
         with (self.work / "commands.jsonl").open("a", encoding="utf-8") as out:
-            out.write(json.dumps({"argv": args, "exit": result.returncode, "log": log.name, "_CL_": self.env.get("_CL_"),
+            out.write(json.dumps({"argv": args, "cwd": str(cwd), "exit": result.returncode, "log": log.name,
+                                  "_CL_": self.env.get("_CL_"),
                                   "expected_error": expected_error}) + "\n")
         output = result.stdout.decode("utf-8", errors="replace")
         print(name, result.returncode, flush=True)
@@ -116,7 +142,8 @@ def audit(run, source, sdk, build, forbidden):
     # records and require one dependency record for every unit in the compilation database.
     records = [json.loads(p.read_text(encoding="utf-8-sig"))["Data"]
                for p in (build / "compiler-inputs").glob("*.json")]
-    require({Path(row["Source"]).resolve() for row in records} == translation_units, "missing compiler inputs")
+    require(len(records) == len(translation_units) and
+            {Path(row["Source"]).resolve() for row in records} == translation_units, "unexpected compiler inputs")
     inputs = {Path(name).resolve() for row in records for name in row["Includes"]}
     for path in inputs | translation_units:
         require(any(path.is_relative_to(root) for root in allowed), f"unexpected include {path}")
@@ -149,13 +176,14 @@ def audit(run, source, sdk, build, forbidden):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("workdir", type=Path)
+    parser.add_argument("--vs-root", type=Path)
     args = parser.parse_args()
     here = Path(__file__).resolve().parent
     root = here.parents[2]
     work = args.workdir.resolve()
     require(args.workdir.is_absolute() and not work.is_relative_to(root), "use an external absolute path")
     work.mkdir(parents=True, exist_ok=False)
-    run = Run(work)
+    run = Run(work, vs_root=args.vs_root)
     run("cmake-version", "cmake", "--version")
     run("ninja-version", "ninja", "--version")
     run("cl-version", "cl")
@@ -165,6 +193,9 @@ def main():
     for part in ("engine/library", "cmake/library"):
         shutil.copytree(root / part, staging / part)
         require(inventory(root / part) == inventory(staging / part), f"source changed during copy: {part}")
+    helper = Path("cmake/NovaMsvcIncludes.cmake")
+    shutil.copyfile(root / helper, staging / helper)
+    require(digest(root / helper) == digest(staging / helper), "changed MSVC dependency helper")
     private_test = staging / "tests/library/embed/internal.cpp"
     private_test.parent.mkdir(parents=True)
     shutil.copyfile(here / "internal.cpp", private_test)
@@ -188,11 +219,14 @@ def main():
     source.mkdir()
     for name in ("main.cpp", "CMakeLists.txt"):
         shutil.copyfile(here / name, source / name)
+    local_helper = source / helper.name
+    shutil.copyfile(staging / helper, local_helper)
     # Nothing outside this fresh run is renamed, removed or permission-modified.
     original.rename(work / "retired-prefix")
     provider.rename(work / "retired-build")
     staging.rename(work / "retired-source")
-    options += [f"-DCMAKE_PREFIX_PATH={sdk}", f"-DCMAKE_FIND_ROOT_PATH={sdk}",
+    options += [f"-DCMAKE_PROJECT_NovaEmbed_INCLUDE:FILEPATH={local_helper.as_posix()}",
+                f"-DCMAKE_PREFIX_PATH={sdk}", f"-DCMAKE_FIND_ROOT_PATH={sdk}",
                 "-DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=ONLY", "-DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF",
                 "-DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF", "-DCMAKE_FIND_USE_PACKAGE_ROOT_PATH=OFF",
                 "-DCMAKE_EXE_LINKER_FLAGS=/VERBOSE:LIB"]
@@ -205,13 +239,11 @@ def main():
     finally:
         omitted.rename(header)
     require(files == inventory(sdk), "relocated SDK differs after recovery")
-    run("reconfigure", "cmake", "-S", source, "-B", build, *options, "--debug-find-pkg=NovaRuntime",
-        f"--graphviz={work / 'links.dot'}")
     compiler_inputs = build / "compiler-inputs"
-    compiler_inputs.mkdir()
-    run.env["_CL_"] = f'/sourceDependencies "{compiler_inputs}"'
+    compiler_inputs.mkdir(parents=True)
+    run("reconfigure", "cmake", "-S", source, "-B", build, *options, "--debug-find-pkg=NovaRuntime",
+        f"-DNOVA_EMBED_COMPILER_INPUTS:PATH={compiler_inputs.as_posix()}", f"--graphviz={work / 'links.dot'}")
     run("rebuild", "cmake", "--build", build, "--verbose")
-    del run.env["_CL_"]
     report = audit(run, source, sdk, build, [root, original, provider, staging])
     run("test", "ctest", "--test-dir", build, "--no-tests=error", "-V")
     report.update(consumer=inventory(source), script=digest(Path(__file__)),

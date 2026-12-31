@@ -79,6 +79,9 @@ enum class ParentMode : uint32_t { KeepLocal, KeepWorld };
 enum class FieldKind : uint32_t { Float32, Texture, Entity, UInt32 };
 // The tag selects exactly one value. UInt32 uses integer throughout creation,
 // overrides and readback. It never passes through the floating-point member.
+// Entity fields are weak references. After target removal, a provider may
+// preserve the same reference in an unchanged field. Explicit writes still
+// require a live target or an entity draft from the current edit.
 struct Field {
     uint64_t id = 0;
     FieldKind kind = FieldKind::Float32;
@@ -153,6 +156,9 @@ struct SnapshotView {
 [[nodiscard]] Outcome StageEntity(Store&, Edit, const EntityDesc&, Draft&) noexcept;
 [[nodiscard]] Outcome StageComponent(Store&, Edit, const ComponentDesc&, Draft&) noexcept;
 [[nodiscard]] Outcome StageParent(Store&, Edit, EntityTarget child, EntityTarget parent, ParentMode) noexcept;
+// Replace a live or draft entity's local matrix in command order. Commit
+// rejects non-finite matrices and publishes descendant transforms atomically.
+[[nodiscard]] Outcome StageTransform(Store&, Edit, EntityTarget target, Matrix local) noexcept;
 [[nodiscard]] Outcome StageField(Store&, Edit, ComponentRef, const Field&) noexcept;
 [[nodiscard]] Outcome StageRemove(Store&, Edit, ComponentRef) noexcept;
 [[nodiscard]] Outcome StageRemove(Store&, Edit, EntityRef) noexcept;

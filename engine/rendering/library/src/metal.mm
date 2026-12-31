@@ -221,6 +221,10 @@ Status ResizeTarget(Backend& backend, const Surface& target) noexcept {
         if (!layer) {
             return Status::Unavailable;
         }
+        const Status released = ReleaseMetalCapture(backend);
+        if (released != Status::Ok) {
+            return released;
+        }
         // Invalidate cached drawable and extent before reconfiguration so a
         // failed resize can never hand out stale swapchain handles.
         host->acquired = {};
@@ -284,12 +288,14 @@ Status PresentTarget(Backend& backend, const rhi::SwapchainImage& image, rhi::Su
     }
 }
 
-Status ReadPixels(Backend& backend, const rhi::SwapchainImage& image, Pixels pixels) noexcept {
+Status ReadPixels(Backend& backend, const rhi::SwapchainImage& image, Pixels pixels,
+                  rhi::SubmissionToken ticket) noexcept {
     auto* host = static_cast<MetalHost*>(backend.host);
     if (!host || !host->device || host->device->IsLost()) {
         return Status::Unavailable;
     }
-    if (!OwnsImage(*host, image)) {
+    if (!OwnsImage(*host, image) || !ticket.MatchesEpoch(image.epoch) ||
+        ticket != host->device->LastSubmittedToken()) {
         return Status::Stale;
     }
     if (!pixels.rgba) {
@@ -303,15 +309,29 @@ Status ReadPixels(Backend& backend, const rhi::SwapchainImage& image, Pixels pix
         if (![NSThread isMainThread]) {
             return Status::Unavailable;
         }
-        // On iOS CAMetalLayer (framebufferOnly = YES), onscreen Present drawables
-        // do not permit direct CPU blit readback (MetalDevice::Readback requires an
-        // offscreen CopySrc texture). Report Unsupported honestly instead of
-        // mutating framebufferOnly.
-        const auto desc = host->device->GetTextureDesc(image.texture);
-        if (desc.IsOk() && rhi::HasUsage(desc.Value().usage, rhi::TextureUsage::Present)) {
+        // The presentation pass sampled this exact texture. Keep the drawable
+        // framebuffer-only and never submit it to MetalDevice::Readback.
+        const auto source = backend.capture.texture;
+        const auto desc = host->device->GetTextureDesc(source);
+        if (desc.IsErr() || desc.Value().extent.width != host->extent.width ||
+            desc.Value().extent.height != host->extent.height) {
+            return Status::Stale;
+        }
+        if (source == image.texture || rhi::HasUsage(desc.Value().usage, rhi::TextureUsage::Present) ||
+            !rhi::HasUsage(desc.Value().usage, rhi::TextureUsage::CopySrc) ||
+            desc.Value().format != rhi::Format::RGBA8Unorm) {
             return Status::Unsupported;
         }
-        const auto read = host->device->Readback(image.texture, {pixels.rgba, static_cast<size_t>(pixelCount * 4u)});
+        // A successful blit alone cannot certify an earlier render command.
+        // Retire its completion callback and check the exact submission first.
+        const auto waited = host->device->WaitIdle();
+        if (waited.IsErr()) {
+            return Failure(waited.GetError());
+        }
+        if (!host->device->IsComplete(ticket)) {
+            return Status::Unavailable;
+        }
+        const auto read = host->device->Readback(source, {pixels.rgba, static_cast<size_t>(pixelCount * 4u)});
         return read.IsOk() ? Status::Ok : Failure(read.GetError());
     }
 }

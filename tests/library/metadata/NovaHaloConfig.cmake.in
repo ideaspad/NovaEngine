@@ -1,5 +1,19 @@
 @PACKAGE_INIT@
 
+# This SDK exports a single target. Reject mandatory components before
+# importing any targets, including dependencies, into the caller's scope.
+unset(NovaHalo_NOT_FOUND_MESSAGE)
+set(NovaHalo_FOUND TRUE)
+foreach(_nova_part IN LISTS NovaHalo_FIND_COMPONENTS)
+    set(NovaHalo_${_nova_part}_FOUND FALSE)
+endforeach()
+unset(_nova_part)
+check_required_components(NovaHalo)
+if(NOT NovaHalo_FOUND)
+    set(NovaHalo_NOT_FOUND_MESSAGE "Unsupported NovaHalo components: ${NovaHalo_FIND_COMPONENTS}")
+    return()
+endif()
+
 # Nova::Halo is the complete sample project's static SDK. Its SelectedTypes
 # table is unique in a linked image. Combine all project type declarations
 # before generation. Do not mix separately generated registry archives.
@@ -57,4 +71,3 @@ unset(_halo_actual)
 include("${CMAKE_CURRENT_LIST_DIR}/NovaHaloTargets.cmake")
 set_property(TARGET Nova::Halo PROPERTY NOVA_HALO_PACKAGE
     "${CMAKE_CURRENT_LIST_FILE}|@NOVA_HALO_ARCHIVE_DIGEST@")
-check_required_components(NovaHalo)

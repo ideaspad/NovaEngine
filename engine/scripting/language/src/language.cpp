@@ -1,6 +1,10 @@
 #include "detail.hpp"
 
+// The generated layout selects the matching implementation even for hosts
+// compiling these sources directly, outside the NovaLanguage CMake target.
+#if defined(NOVA_LANG_HALO_VERSION)
 #include <nova/halo.hpp>
+#endif
 
 #include <atomic>
 
@@ -13,8 +17,10 @@ struct Binding {
     uint64_t activeFrame = 0;
     uint64_t lastFrame = 0;
     HostHooks hooks{};
+#if defined(NOVA_LANG_HALO_VERSION)
     const halo::Api* api = nullptr;
     halo::Context* context = nullptr;
+#endif
     bool closing = false;
 };
 
@@ -29,10 +35,6 @@ uint64_t ReserveRegistration() noexcept {
     }
     return value;
 }
-
-constexpr halo::Contract kExpectedHalo{
-    NOVA_LANG_HALO_VERSION, NOVA_LANG_HALO_SIGNATURE, NOVA_LANG_HALO_DIGEST_BYTES
-};
 
 uint32_t Lookup(const NovaLangScope& scope, Binding*& binding, RuntimeInfo& info) noexcept {
     const Status status = QueryRuntime({scope.id, scope.generation}, info);
@@ -73,6 +75,11 @@ uint32_t Resolve(const NovaLangScope* scope, Binding*& binding, bool destroying 
     }
     return Phase(*scope, *binding, info);
 }
+
+#if defined(NOVA_LANG_HALO_VERSION)
+constexpr halo::Contract kExpectedHalo{
+    NOVA_LANG_HALO_VERSION, NOVA_LANG_HALO_SIGNATURE, NOVA_LANG_HALO_DIGEST_BYTES
+};
 
 uint32_t HaloStatus(halo::Status status) noexcept {
     switch (status) {
@@ -192,10 +199,13 @@ uint32_t NOVA_LANG_CALL DestroyHalo(const NovaLangScope* scope, const NovaLangHa
     }
     return Report(*out, binding->api->destroy(*binding->context, NativeToken(*token)));
 }
+#endif
 
 constexpr NovaLangApi kApi{
     NOVA_LANG_VERSION, sizeof(NovaLangApi), detail::Batch, detail::CopyUtf8,
+#if defined(NOVA_LANG_HALO_VERSION)
     CreateHalo, SetOpacity, CommitHalo, ReadHalo, DestroyHalo,
+#endif
     detail::Begin, detail::Cancel, detail::Post, detail::Stop
 };
 
@@ -262,21 +272,27 @@ uint32_t Attach(RuntimeToken runtime, const NovaLangApi* api, const HostHooks& h
     if (binding.registration) {
         return NOVA_LANG_CONFLICT;
     }
+#if defined(NOVA_LANG_HALO_VERSION)
     const halo::Api* haloApi = nullptr;
     const halo::Result bound = halo::Bind(kExpectedHalo, haloApi);
     if (bound.status != halo::Status::Ok) {
         return HaloStatus(bound.status);
     }
+#endif
     const uint64_t registration = ReserveRegistration();
     if (!registration) {
         return NOVA_LANG_CAPACITY;
     }
+#if defined(NOVA_LANG_HALO_VERSION)
     halo::Context* context = nullptr;
     const halo::Result opened = haloApi->open(context);
     if (opened.status != halo::Status::Ok) {
         return HaloStatus(opened.status);
     }
     binding = {runtime, registration, 0, 0, hooks, haloApi, context, false};
+#else
+    binding = {runtime, registration, 0, 0, hooks, false};
+#endif
     out = {runtime.id, runtime.generation, registration, 0};
     return NOVA_LANG_OK;
 }
@@ -351,10 +367,12 @@ uint32_t Detach(NovaLangScope& session) noexcept {
         return drained;
     }
     Binding& binding = bindings[session.id - 1];
+#if defined(NOVA_LANG_HALO_VERSION)
     const halo::Result closed = binding.api->close(binding.context);
     if (closed.status != halo::Status::Ok) {
         return HaloStatus(closed.status);
     }
+#endif
     binding = {};
     session = {};
     return NOVA_LANG_OK;
@@ -441,12 +459,14 @@ extern "C" uint32_t NOVA_LANG_CALL NovaLangBind(const uint32_t* words, uint32_t 
             return NOVA_LANG_INCOMPATIBLE;
         }
     }
+#if defined(NOVA_LANG_HALO_VERSION)
     const halo::Api* native = nullptr;
     const halo::Result result = halo::Bind(kExpectedHalo, native);
     if (result.status != halo::Status::Ok || !native || !native->open || !native->close || !native->create ||
         !native->setOpacity || !native->commit || !native->read || !native->destroy) {
         return NOVA_LANG_INCOMPATIBLE;
     }
+#endif
     *outApi = &kApi;
     return NOVA_LANG_OK;
 }

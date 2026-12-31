@@ -483,8 +483,8 @@ Status BeginFrame(RuntimeToken runtime, FrameOpportunity opportunity, FrameToken
 }
 
 namespace {
-Status ResolveFrame(RuntimeToken runtime, FrameToken token, Instance*& instance) noexcept {
-    const Status status = ResolveBoundary(runtime, instance);
+Status ResolveFrame(RuntimeToken runtime, FrameToken token, Instance*& instance, bool boundary = true) noexcept {
+    const Status status = boundary ? ResolveBoundary(runtime, instance) : Resolve(runtime, instance, true);
     if (status != Status::Ok) {
         return status;
     }
@@ -494,6 +494,11 @@ Status ResolveFrame(RuntimeToken runtime, FrameToken token, Instance*& instance)
     return Status::Ok;
 }
 } // namespace
+
+Status ValidateFrame(RuntimeToken runtime, FrameToken token) noexcept {
+    Instance* instance = nullptr;
+    return ResolveFrame(runtime, token, instance, false);
+}
 
 Status DispatchFrame(RuntimeToken runtime, FrameToken token, FrameWork work) noexcept {
     Instance* instance = nullptr;
@@ -611,6 +616,12 @@ Status SetFocus(RuntimeToken runtime, bool focused) noexcept {
     } else if (state.generation == UINT64_MAX) {
         return Status::Capacity;
     } else {
+        // A host can pause frame opportunities on focus loss without a
+        // suspension. The first focus and duplicate notifications are not
+        // recoveries. Only an accepted BeginFrame consumes the pending reset.
+        if (!state.focused && state.generation > 1) {
+            instance->input.resetClock = true;
+        }
         state.focused = true;
     }
     return Status::Ok;
@@ -648,6 +659,31 @@ Status QueueInput(RuntimeToken runtime, InputEdge edge, uint64_t& serial) noexce
     return status == Status::Ok ? instance->input.Push(edge, serial) : status;
 }
 
+namespace runtime_detail {
+// A single auxiliary key source has a shorter lifetime than the host.
+// Provenance is internal, independent of the public InputEdge::injected flag.
+Status QueueAuxiliaryKey(RuntimeToken runtime, InputEdge edge, uint64_t& serial) noexcept {
+    serial = 0;
+    Instance* instance = nullptr;
+    const Status status = ResolveIdle(runtime, instance);
+    return status == Status::Ok ? instance->input.Push(edge, serial, true) : status;
+}
+
+Status CancelAuxiliaryKeys(RuntimeToken runtime, InputReceipt (&out)[kInputCapacity], uint32_t& used) noexcept {
+    used = 0;
+    Instance* instance = nullptr;
+    const Status status = Resolve(runtime, instance, true);
+    if (status != Status::Ok) {
+        return status;
+    }
+    if (instance->info.state == RuntimeState::InFrame) {
+        return Status::Reentrant;
+    }
+    instance->input.CancelAuxiliaryKeys(runtime, out, used);
+    return Status::Ok;
+}
+} // namespace runtime_detail
+
 Status TakeInputReceipt(RuntimeToken runtime, InputReceipt& out) noexcept {
     out = {};
     Instance* instance = nullptr;
@@ -657,12 +693,9 @@ Status TakeInputReceipt(RuntimeToken runtime, InputReceipt& out) noexcept {
 
 Status RouteInput(FrameToken token, InputRoute route) noexcept {
     Instance* instance = nullptr;
-    const Status status = Resolve(token.runtime, instance, true);
+    const Status status = ResolveFrame(token.runtime, token, instance, false);
     if (status != Status::Ok) {
         return status;
-    }
-    if (instance->info.state != RuntimeState::InFrame || instance->frame.token != token) {
-        return Status::Stale;
     }
     if (instance->routing || instance->inSettle || callbackDepth > 1) {
         return Status::Reentrant;

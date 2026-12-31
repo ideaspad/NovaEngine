@@ -1,5 +1,6 @@
 #include <nova/world_draw.hpp>
 
+#include "hash/flat_hash_map.hpp"
 #include "math/transform2d.hpp"
 #include "memory/capacity.hpp"
 #include "world_internal.hpp"
@@ -22,17 +23,18 @@ Status Synchronous(Status status) noexcept {
     return status == Status::Pending ? Status::Invalid : status;
 }
 
-// Records are sorted before the first resource callback. Successful retains
-// then form an owned prefix, even if the last lease fails validation.
+// Only the first record for each source binding owns a temporary reader.
+// Records are sorted before any retain, so their indices remain stable.
 struct Submission {
     explicit Submission(Store& owner) noexcept
         : resources(owner.resources), partitions(owner.heap.Context()), records(owner.heap.Context()),
-          runs(owner.heap.Context()) {}
+          runs(owner.heap.Context()), owners(owner.heap.Context()) {}
     Submission(const Submission&) = delete;
     Submission& operator=(const Submission&) = delete;
     ~Submission() {
-        while (retained) {
-            resources.release(resources.context, records[--retained].texture);
+        while (owners.Size()) {
+            resources.release(resources.context, records[owners[owners.Size() - 1]].texture);
+            owners.PopBack();
         }
     }
 
@@ -40,7 +42,7 @@ struct Submission {
     Array<DrawPartition> partitions;
     Array<DrawRecord> records;
     Array<DrawRun> runs;
-    uint32_t retained = 0;
+    Array<uint32_t> owners;
 };
 
 bool Nonzero(const uint8_t (&value)[32]) noexcept {
@@ -406,24 +408,57 @@ bool ValidImage(const TextureView& view) noexcept {
            view.sliceWidth <= view.width - view.x && view.sliceHeight <= view.height - view.y;
 }
 
-Status Pin(Submission& work, DrawRecord& record) noexcept {
+// Build has already validated the full version of every record against the
+// single selected version. Both the original reader and slice must match.
+struct SourceKey {
+    uint64_t lease;
+    TextureKey key;
+    constexpr bool operator==(const SourceKey&) const noexcept = default;
+};
+
+uint64_t HashKey(const SourceKey& source) noexcept {
+    const TextureKey& key = source.key;
+    const uint64_t identity = Mix64(Mix64(source.lease) ^ key.guid);
+    return Mix64(identity ^ key.localId) ^ (uint64_t{key.variant} << 32 | key.hasLocalId);
+}
+
+using Pins = FlatHashMap<SourceKey, uint32_t>;
+
+Outcome Pin(Submission& work, Pins& pins, uint32_t index) noexcept {
+    DrawRecord& record = work.records[index];
     const Resources& resources = work.resources;
     const Binding source = record.texture;
+    const SourceKey key{source.lease, source.key};
+    if (const uint32_t* owner = pins.Find(key)) {
+        record.texture = work.records[*owner].texture;
+        record.image = work.records[*owner].image;
+        return {};
+    }
+    if (pins.TryInsert(key, index) != Pins::MapStatus::Ok || !detail::Grow(work.owners) ||
+        !work.owners.TryPushBack(index)) {
+        return Full();
+    }
     Binding retained{};
     const Status status = Synchronous(resources.retain(resources.context, source, retained));
     if (status != Status::Ok) {
-        return status;
+        work.owners.PopBack();
+        return Error(status, Reason::Resource, record.component, record.textureField);
     }
     record.texture = retained;
-    ++work.retained;
     if (!retained.lease || retained.version != source.version || retained.key != source.key) {
-        return Status::Stale;
+        return Error(Status::Stale, Reason::Resource, record.component, record.textureField);
     }
     const Status read = Synchronous(resources.read(resources.context, retained, record.image));
-    if (read != Status::Ok) {
-        return read;
+    if (read != Status::Ok || !ValidImage(record.image)) {
+        return Error(read == Status::Ok ? Status::Invalid : read, Reason::Resource, record.component,
+                     record.textureField);
     }
-    return ValidImage(record.image) ? Status::Ok : Status::Invalid;
+    return {};
+}
+
+Outcome Check(const Resources& resources, const DrawRecord& record, const Version& version) noexcept {
+    const Status status = Synchronous(resources.check(resources.context, record.texture, version));
+    return status == Status::Ok ? Outcome{} : Error(status, Reason::Resource, record.component, record.textureField);
 }
 
 DrawResult CheckResources(Submission& work, const Version& version) noexcept {
@@ -432,19 +467,18 @@ DrawResult CheckResources(Submission& work, const Version& version) noexcept {
     if (selected.status != Status::Ok) {
         return Failure(selected);
     }
-    // Finish all reads before the final authorization pass. A later provider
-    // callback can invalidate the version selected by an earlier partition.
+    // Share reads across partitions, but authorize every record after the
+    // last read. A later callback can invalidate an earlier selection.
+    Pins pins(work.records.GetAllocator());
     constexpr bool phases[]{false, true};
     for (const bool verify : phases) {
         for (uint32_t v = 0; v < work.partitions.Size(); ++v) {
             const DrawPartition& part = work.partitions[v];
             for (uint32_t i = 0; i < part.count; ++i) {
-                DrawRecord& record = work.records[part.first + i];
-                const Status status = verify ? Synchronous(resources.check(resources.context, record.texture, version))
-                                             : Pin(work, record);
-                if (status != Status::Ok) {
-                    return Failure(Error(status, Reason::Resource, record.component, record.textureField), v,
-                                   record.span, record.item);
+                const DrawRecord& record = work.records[part.first + i];
+                const Outcome result = verify ? Check(resources, record, version) : Pin(work, pins, part.first + i);
+                if (result.status != Status::Ok) {
+                    return Failure(result, v, record.span, record.item);
                 }
             }
         }
@@ -482,7 +516,9 @@ DrawResult SubmitDraws(Store& store, FrameToken current, const DrawRequest& requ
         request.version.runtime != store.runtime) {
         return Failure(Error(Status::Invalid, Reason::WrongRuntime));
     }
-    if (!current.frameId || request.frame != current) {
+    // Both tokens originate with the caller. Equality alone cannot establish
+    // that this pair belongs to the active Runtime frame.
+    if (!current.frameId || request.frame != current || ValidateFrame(store.runtime, current) != Status::Ok) {
         return Failure(Error(Status::Stale, Reason::StaleRuntime));
     }
     if (!sink) {
@@ -512,6 +548,9 @@ DrawResult SubmitDraws(Store& store, FrameToken current, const DrawRequest& requ
     const Outcome ready = InFrame(store);
     if (ready.status != Status::Ok) {
         return Failure(ready);
+    }
+    if (ValidateFrame(store.runtime, current) != Status::Ok) {
+        return Failure(Error(Status::Stale, Reason::StaleRuntime));
     }
 
     frame.views = work.partitions.Data();

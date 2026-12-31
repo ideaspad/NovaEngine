@@ -10,6 +10,21 @@ struct FrameInput {
     uint32_t count = 0;
     InputState state{};
     uint32_t outfit = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+};
+
+// Commands retain painter order. Texture slots are zero based. Object zero
+// is transient, positive ids identify persistent World objects across frames.
+inline constexpr uint32_t kMaxSprites = 128;
+inline constexpr uint32_t kMaxTextures = 16;
+struct Sprite {
+    float m00 = 1, m01 = 0, x = 0;
+    float m10 = 0, m11 = 1, y = 0;
+    uint32_t rgba = 0xffffffffu;
+    uint32_t tag = 0;
+    uint32_t texture = 0;
+    uint32_t objectId = 0;
 };
 
 struct FrameOutput {
@@ -17,6 +32,8 @@ struct FrameOutput {
     uint32_t alpha = 255;
     uint64_t guid = 0;
     uint64_t localId = 0;
+    uint32_t count = 0; // Zero retains the original single-quad project protocol.
+    Sprite sprites[kMaxSprites]{};
 };
 
 struct Game {
@@ -39,6 +56,8 @@ struct Game {
     uint64_t singleTicks = 0;
     uint64_t callbackTicks = 0;
     uint64_t callbackFrequency = 0;
+    resources::Key textures[kMaxTextures]{};
+    uint32_t textureCount = 0; // Zero uses the original Texture() binding.
 };
 
 [[nodiscard]] bool BindNative(NovaLangGame&) noexcept;

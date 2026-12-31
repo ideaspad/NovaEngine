@@ -220,6 +220,16 @@ rr::Result Ensure(Display& display, const rr::Version& version, rr::Change ticke
         return found;
     }
     const uint64_t bytes = static_cast<uint64_t>(source.view.width) * source.view.height * 4;
+    // A cache hit never consumes scheduling quota. Check before making room
+    // so deferred work cannot evict an image or advance the caller's cursor.
+    const UploadBudget& limit = display.uploadLimit;
+    UploadBudget& spent = display.uploadSpent;
+    if (bytes > limit.bytes) {
+        return Short(display, rr::Fault::ScratchBudget, guid, bytes - limit.bytes);
+    }
+    if (spent.tasks >= limit.tasks || spent.bytes > limit.bytes - bytes) {
+        return {Status::Pending};
+    }
     if (Missing(TextureBytes(display.stats), bytes, display.limits.textures) ||
         display.stats.images >= display.limits.images ||
         (pool == Pool::Current && source.priority == rr::Priority::Fixed)) {
@@ -245,6 +255,9 @@ rr::Result Ensure(Display& display, const rr::Version& version, rr::Change ticke
     image->priority = source.priority;
     image->bytes = bytes;
     image->used = ++display.clock;
+    // Account attempts, including failed encoding and uncertain submission.
+    ++spent.tasks;
+    spent.bytes += bytes;
     const rr::Result uploaded = Upload(display, *image, source);
     if (uploaded.status == Status::Ok) {
         index = slot;

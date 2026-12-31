@@ -45,6 +45,7 @@ struct VulkanHost {
     rhi::Extent2D extent;
     rhi::VulkanDiagnostics log{};
     rhi::SwapchainImage acquired{};
+    bool drawable = false;
     Unique<rhi::VulkanDevice> device{};
     bool shutdownDrained = false;
 };
@@ -210,11 +211,19 @@ Status ResizeTarget(Backend& backend, const Surface& target) noexcept {
         target.window != host->surface.Window() || !target.width || !target.height) {
         return Status::Unavailable;
     }
-    host->acquired = {};
-    host->extent = {0, 0};
-    const auto resized = host->device->ReconfigureSwapchain(backend.chain, target.width, target.height);
+    // A pending resize may submit work to consume the acquire semaphore.
+    // Recheck queue readiness if the host cancels that resize.
+    host->drawable = false;
+    const auto resized =
+        host->device->TryReconfigureSwapchain(backend.chain, target.width, target.height, host->acquired);
     if (resized.IsErr()) {
+        // A failed creation may already have retired the old swapchain. Keep
+        // the held identity for a resize retry, but stop issuing frames.
+        host->extent = {};
         return Failure(resized.GetError());
+    }
+    if (!resized.Value()) {
+        return Status::Pending;
     }
     host->extent = {target.width, target.height};
     host->surface.UpdateExtent(host->extent);
@@ -226,25 +235,36 @@ Status AcquireTarget(Backend& backend, rhi::SwapchainImage& image) noexcept {
     if (!host || host->device->IsLost() || !host->extent.width || !host->extent.height) {
         return Status::Unavailable;
     }
-    if (!host->acquired.valid) {
-        const auto next = host->device->AcquireNextImage(backend.chain);
-        if (next.IsErr()) {
-            return Failure(next.GetError());
-        }
-        host->acquired = next.Value();
+    // A successful preflight has already checked the present fence. Uploads
+    // between BeginFrame and Draw may make the queue busy again, but cannot
+    // revoke this image. Never ask for a second one in the same frame.
+    if (host->drawable && host->acquired.valid) {
+        image = host->acquired;
+        return Status::Ok;
     }
+    // A pending acquire can already own an image while its old presentation
+    // fence is busy. Poll the same image until the RHI allows drawing.
+    const auto next = host->device->TryAcquireNextImage(backend.chain, host->acquired);
+    if (next.IsErr()) {
+        return Failure(next.GetError());
+    }
+    if (!next.Value()) {
+        return Status::Pending;
+    }
+    host->drawable = true;
     image = host->acquired;
     return Status::Ok;
 }
 
 Status PresentTarget(Backend& backend, const rhi::SwapchainImage& image, rhi::SubmissionToken token) noexcept {
     auto* host = static_cast<VulkanHost*>(backend.host);
-    if (!host || host->device->IsLost()) {
+    if (!host || host->device->IsLost() || !host->extent.width || !host->extent.height) {
         return Status::Unavailable;
     }
     if (!OwnsImage(*host, image) || !token.MatchesEpoch(image.epoch)) {
         return Status::Stale;
     }
+    host->drawable = false;
     const auto presented = host->device->Present(backend.chain, image, token);
     if (presented.IsErr()) {
         const Error& error = presented.GetError();
@@ -260,7 +280,7 @@ Status PresentTarget(Backend& backend, const rhi::SwapchainImage& image, rhi::Su
 
 Status ReadPixels(Backend& backend, const rhi::SwapchainImage& image, Pixels pixels) noexcept {
     auto* host = static_cast<VulkanHost*>(backend.host);
-    if (!host || host->device->IsLost()) {
+    if (!host || host->device->IsLost() || !host->extent.width || !host->extent.height) {
         return Status::Unavailable;
     }
     if (!OwnsImage(*host, image)) {

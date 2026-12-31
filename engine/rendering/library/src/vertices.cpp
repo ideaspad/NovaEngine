@@ -12,7 +12,7 @@ bool Fits(const Rect& rect, uint32_t width, uint32_t height) noexcept {
 }
 } // namespace
 
-Status Vertices(const Surface& surface, const Rect& area, const world::DrawRecord& record, Quad& quad) noexcept {
+Status Vertices(const Surface& surface, const Rect& area, const world::DrawRecord& record, QuadVertices& out) noexcept {
     const world::TextureView& image = record.image;
     const Rect slice{image.x, image.y, image.sliceWidth, image.sliceHeight};
     if (!Fits(area, surface.width, surface.height) || !Fits(slice, image.width, image.height) ||
@@ -55,10 +55,9 @@ Status Vertices(const Surface& surface, const Rect& area, const world::DrawRecor
                       {red, green, blue, alpha}, {minX, minY, maxX, maxY}};
     }
 
-    quad.clip = area;
-    constexpr uint32_t kIndices[]{0, 1, 2, 2, 1, 3};
-    for (uint32_t i = 0; i < 6; ++i) {
-        quad.vertices[i] = corners[kIndices[i]];
+    constexpr uint32_t kIndices[kVertices]{0, 1, 2, 2, 1, 3};
+    for (uint32_t i = 0; i < kVertices; ++i) {
+        out.data[i] = corners[kIndices[i]];
     }
     return Status::Ok;
 }

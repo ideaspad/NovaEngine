@@ -4,7 +4,7 @@
 
 namespace nova {
 
-inline constexpr uint32_t kRuntimeVersion = 1;
+inline constexpr uint32_t kRuntimeVersion = 2;
 inline constexpr uint32_t kRuntimeCapacity = 64;
 
 enum class Status : uint32_t {

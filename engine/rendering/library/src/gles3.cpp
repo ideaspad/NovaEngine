@@ -4,6 +4,7 @@
 
 #include <android/log.h>
 #include <android/native_window.h>
+#include <inttypes.h>
 
 namespace nova::graphics::detail {
 namespace {
@@ -42,6 +43,35 @@ struct Gles3Host {
     bool shutdownDrained = false;
     bool bindingFailed = false;
 };
+
+// Preserve GL's driver-provided bytes in one logcat line, including quotes and
+// backslashes. GLES exposes strings here, not numeric PCI vendor/device IDs.
+template <size_t N>
+void EncodeGlString(const char (&source)[N], char (&encoded)[2 * N]) noexcept {
+    constexpr char digits[] = "0123456789abcdef";
+    size_t i = 0;
+    for (; i + 1 < N && source[i]; ++i) {
+        const auto byte = static_cast<unsigned char>(source[i]);
+        encoded[2 * i] = digits[byte >> 4];
+        encoded[2 * i + 1] = digits[byte & 15];
+    }
+    encoded[2 * i] = 0;
+}
+
+void LogContext(const rhi::gles3::Gles3ContextInfo& info, const Surface& target) noexcept {
+    char vendor[2 * sizeof(info.vendor)];
+    char renderer[2 * sizeof(info.renderer)];
+    char version[2 * sizeof(info.version)];
+    EncodeGlString(info.vendor, vendor);
+    EncodeGlString(info.renderer, renderer);
+    EncodeGlString(info.version, version);
+    __android_log_print(ANDROID_LOG_INFO, "NovaGraphics",
+                        "NOVA_GLES3 {\"backend\":\"gles3\",\"targetGeneration\":%" PRIu64
+                        ",\"width\":%u,\"height\":%u,\"realEgl\":%s,\"pbuffer\":%s,\"vendorHex\":\"%s\","
+                        "\"rendererHex\":\"%s\",\"versionHex\":\"%s\"}",
+                        target.generation, info.surfaceWidth, info.surfaceHeight, info.isRealAndroidEgl ? "true" : "false",
+                        info.isPbuffer ? "true" : "false", vendor, renderer, version);
+}
 
 Status Failure(const Error& error) noexcept {
     switch (error.code) {
@@ -168,6 +198,7 @@ Status OpenBackend(Backend& backend, AllocatorContext allocator, const Surface& 
     backend.pollShutdown = PollShutdown;
     backend.adapterVendor = 0;
     backend.adapterDevice = 0;
+    LogContext(host->device->GetContextInfo(), target);
     backend.host = host.Release();
     return Status::Ok;
 }
