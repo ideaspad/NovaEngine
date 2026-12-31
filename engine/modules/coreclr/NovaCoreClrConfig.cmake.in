@@ -1,5 +1,19 @@
 @PACKAGE_INIT@
 
+# This SDK exports a single target. Reject mandatory components before
+# importing any targets, including dependencies, into the caller's scope.
+unset(NovaCoreClr_NOT_FOUND_MESSAGE)
+set(NovaCoreClr_FOUND TRUE)
+foreach(_nova_part IN LISTS NovaCoreClr_FIND_COMPONENTS)
+    set(NovaCoreClr_${_nova_part}_FOUND FALSE)
+endforeach()
+unset(_nova_part)
+check_required_components(NovaCoreClr)
+if(NOT NovaCoreClr_FOUND)
+    set(NovaCoreClr_NOT_FOUND_MESSAGE "Unsupported NovaCoreClr components: ${NovaCoreClr_FIND_COMPONENTS}")
+    return()
+endif()
+
 set(_clr_prefix "${PACKAGE_PREFIX_DIR}")
 set(_clr_origin "${CMAKE_CURRENT_LIST_FILE}|@NovaLanguage_BUILD_ID@")
 if(TARGET Nova::CoreClr)
@@ -26,4 +40,3 @@ if(NOT NovaLanguage_BUILD_ID STREQUAL "@NovaLanguage_BUILD_ID@" OR
 endif()
 include("${CMAKE_CURRENT_LIST_DIR}/NovaCoreClrTargets.cmake")
 set_property(TARGET Nova::CoreClr PROPERTY NOVA_CORECLR_PACKAGE "${_clr_origin}")
-check_required_components(NovaCoreClr)

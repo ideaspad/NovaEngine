@@ -9,206 +9,6 @@
 
 namespace nova {
 
-// Power-of-two size-class buckets for zero-allocation residency attribution.
-// Bucket boundaries: <=64B, <=256B, <=1KB, <=4KB, <=16KB, <=64KB, <=256KB, >256KB.
-enum class AllocationSizeBucket : uint8_t {
-    UpTo64B = 0,
-    UpTo256B = 1,
-    UpTo1KB = 2,
-    UpTo4KB = 3,
-    UpTo16KB = 4,
-    UpTo64KB = 5,
-    UpTo256KB = 6,
-    Over256KB = 7,
-    Count = 8,
-};
-
-struct AllocationSizeBucketStats {
-    uint64_t activeBytes = 0;
-    uint64_t peakActiveBytes = 0;
-    uint64_t liveAllocations = 0;
-    uint64_t peakLiveAllocations = 0;
-    uint64_t totalAllocOps = 0;
-    uint64_t totalFreeOps = 0;
-};
-
-// Fixed-capacity, zero-allocation size-class histogram.
-// Checked arithmetic rejects overflow/underflow without mutating existing state.
-// High-watermarks persist after frees until explicitly Reset().
-struct AllocationSizeHistogram {
-    static constexpr size_t kBucketCount = static_cast<size_t>(AllocationSizeBucket::Count);
-    static constexpr uint64_t kBucketUpperBounds[kBucketCount - 1] = {
-        UINT64_C(64),
-        UINT64_C(256),
-        UINT64_C(1024),
-        UINT64_C(4096),
-        UINT64_C(16384),
-        UINT64_C(65536),
-        UINT64_C(262144),
-    };
-
-    AllocationSizeBucketStats buckets[kBucketCount]{};
-
-    [[nodiscard]] static constexpr size_t BucketIndexForSize(uint64_t sizeBytes) noexcept {
-        if (sizeBytes <= UINT64_C(64)) {
-            return static_cast<size_t>(AllocationSizeBucket::UpTo64B);
-        }
-        if (sizeBytes <= UINT64_C(256)) {
-            return static_cast<size_t>(AllocationSizeBucket::UpTo256B);
-        }
-        if (sizeBytes <= UINT64_C(1024)) {
-            return static_cast<size_t>(AllocationSizeBucket::UpTo1KB);
-        }
-        if (sizeBytes <= UINT64_C(4096)) {
-            return static_cast<size_t>(AllocationSizeBucket::UpTo4KB);
-        }
-        if (sizeBytes <= UINT64_C(16384)) {
-            return static_cast<size_t>(AllocationSizeBucket::UpTo16KB);
-        }
-        if (sizeBytes <= UINT64_C(65536)) {
-            return static_cast<size_t>(AllocationSizeBucket::UpTo64KB);
-        }
-        if (sizeBytes <= UINT64_C(262144)) {
-            return static_cast<size_t>(AllocationSizeBucket::UpTo256KB);
-        }
-        return static_cast<size_t>(AllocationSizeBucket::Over256KB);
-    }
-
-    [[nodiscard]] static constexpr const char* BucketLabel(size_t index) noexcept {
-        switch (index) {
-        case 0:
-            return "<=64B";
-        case 1:
-            return "<=256B";
-        case 2:
-            return "<=1KB";
-        case 3:
-            return "<=4KB";
-        case 4:
-            return "<=16KB";
-        case 5:
-            return "<=64KB";
-        case 6:
-            return "<=256KB";
-        case 7:
-            return ">256KB";
-        default:
-            return "";
-        }
-    }
-
-    [[nodiscard]] static constexpr const char* BucketLabel(AllocationSizeBucket bucket) noexcept {
-        return BucketLabel(static_cast<size_t>(bucket));
-    }
-
-    [[nodiscard]] bool CanRecordAllocate(uint64_t sizeBytes) const noexcept {
-        const AllocationSizeBucketStats& stats = buckets[BucketIndexForSize(sizeBytes)];
-        return sizeBytes <= std::numeric_limits<uint64_t>::max() - stats.activeBytes &&
-               stats.liveAllocations != std::numeric_limits<uint64_t>::max() &&
-               stats.totalAllocOps != std::numeric_limits<uint64_t>::max();
-    }
-
-    [[nodiscard]] bool CanRecordFree(uint64_t sizeBytes) const noexcept {
-        const AllocationSizeBucketStats& stats = buckets[BucketIndexForSize(sizeBytes)];
-        return stats.activeBytes >= sizeBytes && stats.liveAllocations > 0u &&
-               stats.totalFreeOps != std::numeric_limits<uint64_t>::max();
-    }
-
-    [[nodiscard]] bool RecordAllocate(uint64_t sizeBytes) noexcept {
-        if (!CanRecordAllocate(sizeBytes)) {
-            return false;
-        }
-        AllocationSizeBucketStats& stats = buckets[BucketIndexForSize(sizeBytes)];
-        stats.activeBytes += sizeBytes;
-        ++stats.liveAllocations;
-        ++stats.totalAllocOps;
-        if (stats.activeBytes > stats.peakActiveBytes) {
-            stats.peakActiveBytes = stats.activeBytes;
-        }
-        if (stats.liveAllocations > stats.peakLiveAllocations) {
-            stats.peakLiveAllocations = stats.liveAllocations;
-        }
-        return true;
-    }
-
-    [[nodiscard]] bool RecordFree(uint64_t sizeBytes) noexcept {
-        if (!CanRecordFree(sizeBytes)) {
-            return false;
-        }
-        AllocationSizeBucketStats& stats = buckets[BucketIndexForSize(sizeBytes)];
-        stats.activeBytes -= sizeBytes;
-        --stats.liveAllocations;
-        ++stats.totalFreeOps;
-        return true;
-    }
-
-    [[nodiscard]] const AllocationSizeBucketStats& Bucket(size_t index) const noexcept {
-        static constexpr AllocationSizeBucketStats kEmpty{};
-        return index < kBucketCount ? buckets[index] : kEmpty;
-    }
-
-    [[nodiscard]] const AllocationSizeBucketStats& Bucket(AllocationSizeBucket bucket) const noexcept {
-        return Bucket(static_cast<size_t>(bucket));
-    }
-
-    [[nodiscard]] uint64_t TotalActiveBytes() const noexcept {
-        uint64_t total = 0;
-        for (size_t i = 0; i < kBucketCount; ++i) {
-            total += buckets[i].activeBytes;
-        }
-        return total;
-    }
-
-    [[nodiscard]] uint64_t TotalLiveAllocations() const noexcept {
-        uint64_t total = 0;
-        for (size_t i = 0; i < kBucketCount; ++i) {
-            total += buckets[i].liveAllocations;
-        }
-        return total;
-    }
-
-    [[nodiscard]] uint64_t TotalAllocOps() const noexcept {
-        uint64_t total = 0;
-        for (size_t i = 0; i < kBucketCount; ++i) {
-            total += buckets[i].totalAllocOps;
-        }
-        return total;
-    }
-
-    [[nodiscard]] uint64_t TotalFreeOps() const noexcept {
-        uint64_t total = 0;
-        for (size_t i = 0; i < kBucketCount; ++i) {
-            total += buckets[i].totalFreeOps;
-        }
-        return total;
-    }
-
-    void Reset() noexcept {
-        for (size_t i = 0; i < kBucketCount; ++i) {
-            buckets[i] = AllocationSizeBucketStats{};
-        }
-    }
-};
-
-static_assert(AllocationSizeHistogram::kBucketCount == 8u);
-static_assert(AllocationSizeHistogram::BucketIndexForSize(0u) == 0u);
-static_assert(AllocationSizeHistogram::BucketIndexForSize(1u) == 0u);
-static_assert(AllocationSizeHistogram::BucketIndexForSize(64u) == 0u);
-static_assert(AllocationSizeHistogram::BucketIndexForSize(65u) == 1u);
-static_assert(AllocationSizeHistogram::BucketIndexForSize(256u) == 1u);
-static_assert(AllocationSizeHistogram::BucketIndexForSize(257u) == 2u);
-static_assert(AllocationSizeHistogram::BucketIndexForSize(1024u) == 2u);
-static_assert(AllocationSizeHistogram::BucketIndexForSize(1025u) == 3u);
-static_assert(AllocationSizeHistogram::BucketIndexForSize(4096u) == 3u);
-static_assert(AllocationSizeHistogram::BucketIndexForSize(4097u) == 4u);
-static_assert(AllocationSizeHistogram::BucketIndexForSize(16384u) == 4u);
-static_assert(AllocationSizeHistogram::BucketIndexForSize(16385u) == 5u);
-static_assert(AllocationSizeHistogram::BucketIndexForSize(65536u) == 5u);
-static_assert(AllocationSizeHistogram::BucketIndexForSize(65537u) == 6u);
-static_assert(AllocationSizeHistogram::BucketIndexForSize(262144u) == 6u);
-static_assert(AllocationSizeHistogram::BucketIndexForSize(262145u) == 7u);
-static_assert(AllocationSizeHistogram::BucketIndexForSize(UINT64_MAX) == 7u);
-
 // Per-domain residency and size-class attribution record.
 struct MemoryDomainResidencyEntry {
     static constexpr size_t kMaxNameLength = MemoryAccounting::kMaxNameLength;
@@ -420,108 +220,31 @@ public:
         return true;
     }
 
-    // Populates domain definitions and aggregate byte/op/failure counters from
-    // an existing MemoryAccounting ledger (zero-allocation). Existing histogram
-    // data is cleared because MemoryAccounting does not track size buckets.
-    // Preserves monotonic peakLiveAllocationCount high-watermarks across repeated
-    // syncs from the same ledger and enforces peakLive >= 1 whenever
-    // totalAllocOps > 0 so freed allocations never report peakLive == 0.
+    // Aggregate counters and all enabled size buckets share one ledger lock.
     void SyncFromLedger(const MemoryAccounting& ledger) noexcept {
-        const size_t count = ledger.DomainCount() < kMaxDomains ? ledger.DomainCount() : kMaxDomains;
-        const MemoryGlobalStats global = ledger.Global();
-
-        const bool sameLedger = (m_lastSyncedLedger == &ledger) && (count >= static_cast<size_t>(m_domainCount));
-        bool canPreserveGlobalPeak = sameLedger;
-        const uint64_t prevGlobalPeakLive = m_globalPeakLiveAllocationCount;
-        const uint64_t prevGlobalAllocs = m_globalTotalAllocOps;
-        const uint64_t prevGlobalFrees = m_globalTotalFreeOps;
-        const uint32_t prevDomainCount = m_domainCount;
-
-        m_globalHistogram.Reset();
-        m_globalActiveBytes = global.activeBytes;
-        m_globalPeakHighWatermarkBytes = global.peakActiveBytes;
-        m_globalPendingFreeBytes = global.pendingFreeBytes;
-        m_globalAllocationFailureCount = global.failureCount;
-        m_globalRefusedFreeRetryCount = 0u;
-        m_globalRetainedBlockCount = 0u;
-        m_globalInFlightCount = 0u;
-        m_globalTrusted = true;
-
-        uint64_t totalAllocs = 0u;
-        uint64_t totalFrees = 0u;
-        uint64_t maxDomainPeakLive = 0u;
-        for (size_t i = 0; i < count; ++i) {
-            const MemoryDomainId id = static_cast<MemoryDomainId>(i);
-            const MemoryDomainStats stats = ledger.Stats(id);
-            const MemoryDomainId parent = ledger.ParentOf(id);
-            const char* name = ledger.NameOf(id);
-
-            uint64_t prevPeakLive = 0u;
-            if (sameLedger && i < prevDomainCount && m_domains[i].valid && m_domains[i].parent == parent &&
-                NamesEqual(m_domains[i].name, name) && stats.allocationCount >= m_domains[i].totalAllocOps &&
-                stats.releaseCount >= m_domains[i].totalFreeOps) {
-                prevPeakLive = m_domains[i].peakLiveAllocationCount;
-            } else if (i < prevDomainCount) {
-                canPreserveGlobalPeak = false;
-            }
-
-            const uint64_t live = stats.allocationCount >= stats.releaseCount
-                                      ? (stats.allocationCount - stats.releaseCount)
-                                      : 0u;
-            const uint64_t minPeakLive = (stats.allocationCount > 0u && live == 0u) ? UINT64_C(1) : live;
-            const uint64_t peakLive = prevPeakLive > minPeakLive ? prevPeakLive : minPeakLive;
-
-            MemoryDomainResidencyEntry& entry = m_domains[i];
-            entry = MemoryDomainResidencyEntry{};
-            entry.domain = id;
-            entry.parent = parent;
-            CopyName(entry.name, name);
-            entry.activeBytes = stats.activeBytes;
-            entry.peakHighWatermarkBytes = stats.peakActiveBytes;
-            entry.pendingFreeBytes = stats.pendingFreeBytes;
-            entry.totalAllocOps = stats.allocationCount;
-            entry.totalFreeOps = stats.releaseCount;
-            entry.liveAllocationCount = live;
-            entry.peakLiveAllocationCount = peakLive;
-            entry.allocationFailureCount = stats.failureCount;
-            entry.valid = true;
-            entry.trusted = true;
-            UpdatePeak(maxDomainPeakLive, peakLive);
-            if (entry.parent == kInvalidMemoryDomain) {
-                totalAllocs += stats.allocationCount;
-                totalFrees += stats.releaseCount;
-            }
-        }
-        for (size_t i = count; i < kMaxDomains; ++i) {
-            m_domains[i] = MemoryDomainResidencyEntry{};
-        }
-        m_domainCount = static_cast<uint32_t>(count);
-        m_globalTotalAllocOps = totalAllocs;
-        m_globalTotalFreeOps = totalFrees;
-        m_globalLiveAllocationCount = totalAllocs >= totalFrees ? (totalAllocs - totalFrees) : 0u;
-        const uint64_t minGlobalPeakLive =
-            (totalAllocs > 0u && m_globalLiveAllocationCount == 0u) ? UINT64_C(1) : m_globalLiveAllocationCount;
-        uint64_t globalPeakLive = minGlobalPeakLive > maxDomainPeakLive ? minGlobalPeakLive : maxDomainPeakLive;
-        if (canPreserveGlobalPeak && totalAllocs >= prevGlobalAllocs && totalFrees >= prevGlobalFrees) {
-            UpdatePeak(globalPeakLive, prevGlobalPeakLive);
-        }
-        m_globalPeakLiveAllocationCount = globalPeakLive;
-        m_lastSyncedLedger = &ledger;
+        MemoryAccounting::Guard guard(ledger);
+        SyncLocked(ledger, nullptr);
     }
 
-    // Populates domain residency, trust flags, retained/in-flight counts, and
-    // refused-free retry counts from a single atomic TrackedMemorySession
-    // snapshot (zero tears under concurrency). Uses ReportGlobal()/ReportDomain()
-    // so untrusted/faulted domains expose their last trusted frozen sample rather
-    // than raw post-fault zeros, and preserves monotonic peakLiveAllocationCount
-    // high-watermarks across repeated syncs from the same ledger.
-    // Caller provides scratch snapshot storage to avoid large stack frames.
+    // The caller provides scratch storage to avoid large stack frames. Never
+    // combine a different ledger's hierarchy with this session's counters.
     void SyncFromSession(const MemoryAccounting& ledger, const TrackedMemorySession& session,
                          TrackedMemorySnapshot& scratchSnapshot) noexcept {
-        session.CopySnapshot(scratchSnapshot);
-        const size_t count = scratchSnapshot.domainCount < kMaxDomains ? scratchSnapshot.domainCount : kMaxDomains;
-        const MemoryGlobalStats& global = scratchSnapshot.ReportGlobal();
+        if (&ledger != &session.m_ledger) {
+            Reset();
+            m_globalTrusted = false;
+            scratchSnapshot = {};
+            return;
+        }
+        MemoryAccounting::Guard guard(ledger);
+        session.CopySnapshotLocked(scratchSnapshot);
+        SyncLocked(ledger, &scratchSnapshot);
+    }
 
+private:
+    void SyncLocked(const MemoryAccounting& ledger, const TrackedMemorySnapshot* snapshot) noexcept {
+        const size_t count = ledger.DomainCount();
+        const MemoryGlobalStats& global = snapshot ? snapshot->ReportGlobal() : ledger.m_global;
         const bool sameLedger = (m_lastSyncedLedger == &ledger) && (count >= static_cast<size_t>(m_domainCount));
         bool canPreserveGlobalPeak = sameLedger;
         const uint64_t prevGlobalPeakLive = m_globalPeakLiveAllocationCount;
@@ -534,17 +257,22 @@ public:
         m_globalPeakHighWatermarkBytes = global.peakActiveBytes;
         m_globalPendingFreeBytes = global.pendingFreeBytes;
         m_globalAllocationFailureCount = global.failureCount;
-        m_globalTrusted = scratchSnapshot.trust.GlobalTrusted();
-        m_globalRetainedBlockCount = static_cast<uint64_t>(scratchSnapshot.retained);
-        m_globalInFlightCount = static_cast<uint64_t>(scratchSnapshot.inFlight);
-        m_globalRefusedFreeRetryCount = session.RefusedFreeRetryCount();
+        m_globalTrusted = !snapshot || snapshot->trust.GlobalTrusted();
+        m_globalRetainedBlockCount = snapshot ? snapshot->retained : 0u;
+        m_globalInFlightCount = snapshot ? snapshot->inFlight : 0u;
+        m_globalRefusedFreeRetryCount = snapshot ? snapshot->refusedFreeRetryCount : 0u;
+        // An invalidated sample exposes frozen counters. Never attach newer
+        // live buckets to that older sample.
+        if (m_globalTrusted && ledger.m_histograms) {
+            m_globalHistogram = ledger.m_histograms->global;
+        }
 
         uint64_t totalAllocs = 0u;
         uint64_t totalFrees = 0u;
         uint64_t maxDomainPeakLive = 0u;
         for (size_t i = 0; i < count; ++i) {
             const MemoryDomainId id = static_cast<MemoryDomainId>(i);
-            const MemoryDomainStats& stats = scratchSnapshot.ReportDomain(id);
+            const MemoryDomainStats& stats = snapshot ? snapshot->ReportDomain(id) : ledger.m_domains[i].stats;
             const MemoryDomainId parent = ledger.ParentOf(id);
             const char* name = ledger.NameOf(id);
 
@@ -577,12 +305,10 @@ public:
             entry.peakLiveAllocationCount = peakLive;
             entry.allocationFailureCount = stats.failureCount;
             entry.valid = true;
-            entry.trusted = scratchSnapshot.DomainTrusted(id);
-            if (m_globalRefusedFreeRetryCount > 0u) {
-                entry.refusedFreeRetryCount = session.RefusedFreeRetryCount(id);
-                if (entry.refusedFreeRetryCount > m_globalRefusedFreeRetryCount) {
-                    m_globalRefusedFreeRetryCount = entry.refusedFreeRetryCount;
-                }
+            entry.trusted = !snapshot || snapshot->DomainTrusted(id);
+            entry.refusedFreeRetryCount = snapshot ? snapshot->domainRefusedFreeRetries[i] : 0u;
+            if (entry.trusted && ledger.m_histograms) {
+                entry.histogram = ledger.m_histograms->domains[i];
             }
             UpdatePeak(maxDomainPeakLive, peakLive);
             if (entry.parent == kInvalidMemoryDomain) {
@@ -607,6 +333,7 @@ public:
         m_lastSyncedLedger = &ledger;
     }
 
+public:
     void Reset() noexcept {
         for (size_t i = 0; i < kMaxDomains; ++i) {
             m_domains[i] = MemoryDomainResidencyEntry{};

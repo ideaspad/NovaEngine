@@ -59,6 +59,10 @@ public:
     // Keep image unchanged between retries, including a held image waiting for its present fence.
     [[nodiscard]] Result<bool> TryAcquireNextImage(SwapchainHandle swapchain, SwapchainImage& image);
     [[nodiscard]] Result<bool> TryReconfigureSwapchain(SwapchainHandle swapchain, u32 width, u32 height);
+    // The suspended Android renderer cannot present an unfinished frame. Retain
+    // its image on pending/error, consuming it only on successful replacement.
+    [[nodiscard]] Result<bool> TryReconfigureSwapchain(SwapchainHandle swapchain, u32 width, u32 height,
+                                                        SwapchainImage& held);
     // A successful prepare leases a same-device output through RetireLiveVfx.
     [[nodiscard]] Result<void> PrepareLiveVfx(const VulkanVfxDesc& desc) noexcept;
     [[nodiscard]] Result<TextureHandle> DispatchLiveVfx(const VulkanVfxDesc& desc) noexcept;
@@ -85,7 +89,8 @@ private:
     ShaderCacheIdentity m_shaderIdentity{};
     Impl* m_impl = nullptr;
     [[nodiscard]] Result<SwapchainImage> AcquireWithTimeout(SwapchainHandle swapchain, u64 timeoutNs);
-    [[nodiscard]] Result<void> ReconfigureReady(SwapchainHandle swapchain, u32 width, u32 height, bool wait);
+    [[nodiscard]] Result<void> ReconfigureReady(SwapchainHandle swapchain, u32 width, u32 height, bool wait,
+                                                bool replaceHeld = false);
     void OnDeviceLostMarked(ErrorCode reason) noexcept override;
     void OnBackendDestroy(ResourceKind kind, u64 raw, u64 id) noexcept override;
     template <class HandleType, class Build>

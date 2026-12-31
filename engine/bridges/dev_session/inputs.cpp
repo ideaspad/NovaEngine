@@ -1,11 +1,34 @@
 #include "trace_internal.hpp"
 
+// Private Runtime entry points. Only a controller may own the auxiliary key
+// source. A public QueueInput from the host always belongs to the host.
+namespace nova::runtime_detail {
+Status QueueAuxiliaryKey(RuntimeToken, InputEdge, uint64_t&) noexcept;
+Status CancelAuxiliaryKeys(RuntimeToken, InputReceipt (&)[kInputCapacity], uint32_t&) noexcept;
+} // namespace nova::runtime_detail
+
 namespace nova::trace::detail {
 namespace {
-// QueueInput numbers both host and injected edges on the same Runtime. Keep
+// The Runtime numbers host and injected edges together. Keep
 // the owning generation even before delivery, when there is no frame id.
 bool SameRuntime(RuntimeToken runtime, const Inputs& inputs) noexcept {
     return !inputs.count || inputs.pending[0].receipt.frame.runtime == runtime;
+}
+
+// Both sequences are ordered, but ordinary host edges can occur anywhere
+// in between. Report gaps without assigning an unmatched receipt to a client.
+void Append(const Inputs& inputs, uint32_t& retired, const InputReceipt& receipt, Reply& reply, Status& result) noexcept {
+    while (retired < inputs.count && inputs.pending[retired].receipt.serial < receipt.serial) {
+        result = Status::Failed;
+        ++retired;
+    }
+    Delivery delivery{};
+    if (retired < inputs.count && inputs.pending[retired].receipt.serial == receipt.serial) {
+        delivery = inputs.pending[retired++];
+        delivery.queued = false;
+    }
+    delivery.receipt = receipt;
+    reply.input[reply.inputCount++] = delivery;
 }
 } // namespace
 
@@ -26,7 +49,7 @@ Status Inject(RuntimeToken runtime, Inputs& inputs, const Request& request, Repl
     InputEdge edge = request.input;
     edge.injected = true;
     uint64_t serial = 0;
-    const Status status = QueueInput(runtime, edge, serial);
+    const Status status = runtime_detail::QueueAuxiliaryKey(runtime, edge, serial);
     if (status != Status::Ok) {
         return status;
     }
@@ -52,21 +75,7 @@ Status Collect(RuntimeToken runtime, Inputs& inputs, Reply& reply) noexcept {
             result = status;
             break;
         }
-        // Both sequences are ordered, but ordinary host edges can occur
-        // anywhere in between. Never assign an unmatched receipt to a client.
-        while (retired < inputs.count && inputs.pending[retired].receipt.serial < receipt.serial) {
-            // Another consumer drained an expected receipt. Report the gap
-            // while retaining the actual results of later inputs.
-            result = Status::Failed;
-            ++retired;
-        }
-        Delivery delivery{};
-        if (retired < inputs.count && inputs.pending[retired].receipt.serial == receipt.serial) {
-            delivery = inputs.pending[retired++];
-            delivery.queued = false;
-        }
-        delivery.receipt = receipt;
-        reply.input[reply.inputCount++] = delivery;
+        Append(inputs, retired, receipt, reply, result);
     }
     if (retired) {
         inputs.count -= retired;
@@ -84,32 +93,22 @@ Status CancelInputs(RuntimeToken runtime, Inputs& inputs, Reply& reply) noexcept
     if (!SameRuntime(runtime, inputs)) {
         return Status::Stale;
     }
-    RuntimeInfo info{};
-    const Status status = QueryRuntime(runtime, info);
+    InputReceipt receipts[kInputCapacity]{};
+    uint32_t count = 0;
+    const Status status = runtime_detail::CancelAuxiliaryKeys(runtime, receipts, count);
     if (status != Status::Ok) {
         return status;
     }
-    // AdvanceStop owns focus loss and cancellation after a stop. A frame can
-    // already have produced receipts before the first shutdown pump.
-    if (info.state == RuntimeState::Stopping || info.state == RuntimeState::Stopped) {
-        return Collect(runtime, inputs, reply);
+    // Detach has its own empty reply. Do not drain the host's receipts on EOF.
+    uint32_t retired = 0;
+    Status result = Status::Ok;
+    for (uint32_t i = 0; i < count && reply.inputCount < kInputCapacity; ++i) {
+        Append(inputs, retired, receipts[i], reply, result);
     }
-    InputState state{};
-    const Status queried = QueryInput(runtime, state);
-    if (queried != Status::Ok) {
-        return queried;
+    if (retired != inputs.count || retired != count) {
+        result = Status::Failed;
     }
-    // Only the departing controller uses this path. Pending releases also
-    // need cancellation, even when the pressed and captured masks are zero.
-    if (!state.focused || (!inputs.count && !state.pressed && !state.captured)) {
-        return Collect(runtime, inputs, reply);
-    }
-    const Status lost = SetFocus(runtime, false);
-    if (lost != Status::Ok) {
-        return lost;
-    }
-    const Status collected = Collect(runtime, inputs, reply);
-    const Status restored = SetFocus(runtime, true);
-    return collected == Status::Ok ? restored : collected;
+    inputs = {};
+    return result;
 }
 } // namespace nova::trace::detail

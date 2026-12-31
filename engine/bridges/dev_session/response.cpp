@@ -179,7 +179,7 @@ struct Json {
 
 void Version(Json& j, const resources::Digest& build, const resources::Digest& revision, uint64_t mount,
              const resources::Digest& delivery, const resources::Digest& map, resources::Target platform) noexcept {
-    constexpr const char* kPlatforms[] = {nullptr, "windows", "web"};
+    constexpr const char* kPlatforms[] = {nullptr, "windows", "web", "android", "ios"};
     j.Hex("buildId", build.bytes, sizeof(build.bytes));
     j.Hex("contentRevision", revision.bytes, sizeof(revision.bytes));
     j.Id("mount", mount);
@@ -345,7 +345,7 @@ void Draw(Json& j, const Record& row) noexcept {
     j.End();
 }
 
-void Response(Json& j, const Reply& reply, const Properties* properties) noexcept {
+void Response(Json& j, const Reply& reply, const Properties* properties, const ImagePart& part) noexcept {
     constexpr const char* kStates[] = {"running", "paused", "stopping", "stopped"};
     const Snapshot& s = reply.snapshot;
     const resources::MountInfo& current = s.current;
@@ -405,7 +405,11 @@ void Response(Json& j, const Reply& reply, const Properties* properties) noexcep
     j.End(']');
     j.Number("next", reply.page.next);
     j.Bool("truncated", reply.page.truncated);
-    if (reply.image) {
+    if (reply.image && part.count) {
+        j.Number("first", part.first);
+        j.Number("count", part.count);
+        j.Hex("rgba", reply.view.pixels + uint64_t{part.first} * 4, part.count * 4);
+    } else if (reply.image) {
         j.Hex("rgba", reply.view.pixels, reply.view.bytes);
     } else {
         j.Null("rgba");
@@ -458,7 +462,7 @@ bool ValidProperties(const Properties& properties) noexcept {
     return true;
 }
 
-Status Check(const Reply& reply) noexcept {
+Status Check(const Reply& reply, const ImagePart& part) noexcept {
     const View& view = reply.view;
     if (reply.inputCount > kInputCapacity || reply.frameCount > 2 || reply.page.count > kMaxPage) {
         return Status::Invalid;
@@ -479,12 +483,12 @@ Status Check(const Reply& reply) noexcept {
         }
     }
     if (reply.image) {
-        if (view.bytes > kReplyBytes / 2) {
+        if (!part.count && view.bytes > kReplyBytes / 2) {
             return Status::Capacity;
         }
         const uint64_t pixels = uint64_t{view.frame.width} * view.frame.height;
         if (reply.page.count || view.frame.readback != Readback::Ready || !view.pixels || !pixels || view.bytes % 4 ||
-            pixels != view.bytes / 4) {
+            pixels != view.bytes / 4 || part.count > kImagePartPixels || uint64_t{part.first} + part.count > pixels) {
             return Status::Invalid;
         }
     }
@@ -492,7 +496,8 @@ Status Check(const Reply& reply) noexcept {
 }
 } // namespace
 
-Status Format(const Reply& reply, char* out, uint32_t capacity, uint32_t& used, const Properties* properties) noexcept {
+Status Format(const Reply& reply, char* out, uint32_t capacity, uint32_t& used, const Properties* properties,
+              ImagePart* part) noexcept {
     used = 0;
     if (!out) {
         return Status::Invalid;
@@ -500,7 +505,8 @@ Status Format(const Reply& reply, char* out, uint32_t capacity, uint32_t& used, 
     if (!capacity) {
         return Status::Capacity;
     }
-    const Status valid = Check(reply);
+    const ImagePart range = part ? *part : ImagePart{};
+    const Status valid = Check(reply, range);
     if (valid != Status::Ok) {
         return valid;
     }
@@ -509,12 +515,12 @@ Status Format(const Reply& reply, char* out, uint32_t capacity, uint32_t& used, 
     }
     // Caller keeps the reply, history and property names stable throughout both passes.
     Json measure{nullptr, capacity > kReplyBytes ? kReplyBytes : capacity - 1};
-    Response(measure, reply, properties);
+    Response(measure, reply, properties, range);
     if (measure.status != Status::Ok) {
         return measure.status;
     }
     Json write{out, measure.size};
-    Response(write, reply, properties);
+    Response(write, reply, properties, range);
     if (write.status != Status::Ok || write.size != measure.size) {
         out[0] = '\0';
         return Status::Failed;

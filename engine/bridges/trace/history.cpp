@@ -45,7 +45,8 @@ Status Identify(const History& history, const world::DrawFrame& draw, const grap
         !token.device || !token.epoch || !token.value || !receipt.width || !receipt.height || receipt.redrawn ||
         !version.mount || mount.buildId == resources::Digest{} || version.revision == resources::Digest{} ||
         mount.delivery == resources::Digest{} || mount.profile != resources::Profile::Development ||
-        (mount.target != resources::Target::Windows && mount.target != resources::Target::Web) ||
+        (mount.target != resources::Target::Windows && mount.target != resources::Target::Web &&
+         mount.target != resources::Target::Android && mount.target != resources::Target::Ios) ||
         draw.recordCount != receipt.records) {
         return Status::Invalid;
     }

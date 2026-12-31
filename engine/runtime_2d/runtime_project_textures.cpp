@@ -24,102 +24,11 @@ struct AssetMemSpinGuard {
     std::atomic<bool>& m_lock;
 };
 
-class HistogramDomainAllocator final : public IAllocator {
-public:
-    using ClockFn = uint64_t (*)(void*) noexcept;
-
-    HistogramDomainAllocator() noexcept : m_instanceId(NextAllocatorInstanceId()) {}
-
-    void Bind(TrackedMemorySession* session, MemoryDomainId domain, ClockFn clockFn, void* clockCtx,
-              MemoryDomainResidencyReport* report, std::atomic<bool>* reportLock) noexcept {
-        m_session = session;
-        m_domain = domain;
-        m_clockFn = clockFn;
-        m_clockCtx = clockCtx;
-        m_report = report;
-        m_reportLock = reportLock;
-    }
-
-    void DetachReport() noexcept {
-        m_report = nullptr;
-        m_reportLock = nullptr;
-    }
-
-    void Reset() noexcept {
-        m_session = nullptr;
-        m_domain = kInvalidMemoryDomain;
-        m_clockFn = nullptr;
-        m_clockCtx = nullptr;
-        m_report = nullptr;
-        m_reportLock = nullptr;
-    }
-
-    [[nodiscard]] AllocatorContext Context() noexcept { return MakeAllocatorContext(*this); }
-
-    void* Allocate(size_t sizeBytes, size_t alignment) noexcept override {
-        if (m_session == nullptr || m_domain == kInvalidMemoryDomain) {
-            return nullptr;
-        }
-        const uint64_t monotonicNs = m_clockFn != nullptr ? m_clockFn(m_clockCtx) : 0u;
-        void* ptr = m_session->AllocateOwned(m_domain, sizeBytes, alignment, monotonicNs);
-        if (m_report != nullptr && m_reportLock != nullptr) {
-            AssetMemSpinGuard guard(*m_reportLock);
-            if (ptr != nullptr) {
-                (void)m_report->RecordAllocate(m_domain, static_cast<uint64_t>(sizeBytes));
-            } else {
-                (void)m_report->RecordAllocationFailure(m_domain, 1u);
-            }
-        }
-        return ptr;
-    }
-
-    bool Deallocate(void* ptr, size_t sizeBytes, size_t alignment) noexcept override {
-        if (m_session == nullptr || m_domain == kInvalidMemoryDomain) {
-            return false;
-        }
-        const uint64_t monotonicNs = m_clockFn != nullptr ? m_clockFn(m_clockCtx) : 0u;
-        const uint64_t retriesBefore = m_session->RefusedFreeRetryCount(m_domain);
-        const bool ok = m_session->ReleaseOwned(m_domain, ptr, sizeBytes, alignment, monotonicNs);
-        const uint64_t retriesAfter = m_session->RefusedFreeRetryCount(m_domain);
-        if (m_report != nullptr && m_reportLock != nullptr) {
-            AssetMemSpinGuard guard(*m_reportLock);
-            if (retriesAfter > retriesBefore) {
-                (void)m_report->RecordRefusedFreeRetry(m_domain, retriesAfter - retriesBefore);
-            }
-            if (ok && ptr != nullptr) {
-                (void)m_report->RecordFree(m_domain, static_cast<uint64_t>(sizeBytes));
-            }
-        }
-        return ok;
-    }
-
-    uint64_t InstanceId() const noexcept override { return m_instanceId; }
-
-private:
-    uint64_t m_instanceId = 0u;
-    TrackedMemorySession* m_session = nullptr;
-    MemoryDomainId m_domain = kInvalidMemoryDomain;
-    ClockFn m_clockFn = nullptr;
-    void* m_clockCtx = nullptr;
-    MemoryDomainResidencyReport* m_report = nullptr;
-    std::atomic<bool>* m_reportLock = nullptr;
-};
-
 constexpr size_t kMaxRuntimeAssetMemorySlots = 64u;
 constexpr uint64_t kDefaultAssetTotalBudgetBytes =
     UINT64_C(2) * static_cast<uint64_t>(asset::kDefaultMaxAssetBytes);
 constexpr uint64_t kDefaultAssetMaxPinnedBytes = static_cast<uint64_t>(asset::kDefaultMaxAssetBytes);
 
-struct DomainHookSlot {
-    const void* owner = nullptr;
-    bool inUse = false;
-    HistogramDomainAllocator runtimeAlloc;
-    HistogramDomainAllocator renderAlloc;
-    HistogramDomainAllocator uiAlloc;
-    HistogramDomainAllocator jobsAlloc;
-};
-
-DomainHookSlot g_domainHookSlots[kMaxRuntimeAssetMemorySlots]{};
 std::atomic<bool> g_assetMemoryRegistryLock{false};
 
 struct RuntimeAssetMemoryState;
@@ -349,10 +258,10 @@ struct RuntimeAssetMemoryState {
     static constexpr size_t kMaxStagedReloads = 16u;
 
     Runtime2DAppImpl& owner;
-    DomainHookSlot* hookSlot = nullptr;
     std::atomic<bool> reportLock{false};
-    MemoryDomainResidencyReport residencyReport{};
+    TrackedMemorySnapshot snapshotScratch{};
     HostMemoryTrimCoordinator trimCoordinator{};
+    MemoryTrimResult lastTrim{};
 
     Unique<asset::AssetManager> assetManager;
     uint64_t nextAssetVersion = 0u;
@@ -461,18 +370,6 @@ RuntimeAssetMemorySlot g_runtimeAssetMemorySlots[kMaxRuntimeAssetMemorySlots]{};
     for (size_t i = 0u; i < kMaxRuntimeAssetMemorySlots; ++i) {
         if (g_runtimeAssetMemorySlots[i].rendererKey == key) {
             return g_runtimeAssetMemorySlots[i].state;
-        }
-    }
-    return nullptr;
-}
-
-[[nodiscard]] DomainHookSlot* AcquireDomainHookSlot(const void* owner) noexcept {
-    AssetMemSpinGuard guard(g_assetMemoryRegistryLock);
-    for (size_t i = 0u; i < kMaxRuntimeAssetMemorySlots; ++i) {
-        if (!g_domainHookSlots[i].inUse) {
-            g_domainHookSlots[i].owner = owner;
-            g_domainHookSlots[i].inUse = true;
-            return &g_domainHookSlots[i];
         }
     }
     return nullptr;
@@ -1206,7 +1103,6 @@ bool Runtime2DApp::InspectProjectTexture(uint64_t guid, uint32_t variant, Projec
 namespace internal {
 
 void DestroyRuntimeAssetMemoryState(Runtime2DAppImpl& impl) noexcept;
-void ReleaseRuntimeDomainHookSlot(const void* implRaw) noexcept;
 
 Result<void> CreateRuntimeAssetMemoryState(Runtime2DAppImpl& impl) noexcept {
     DestroyRuntimeAssetMemoryState(impl);
@@ -1214,55 +1110,13 @@ Result<void> CreateRuntimeAssetMemoryState(Runtime2DAppImpl& impl) noexcept {
         return MakeRuntimeError(ErrorCode::InvalidState, "memory domains unavailable", 41u);
     }
 
-    DomainHookSlot* hookSlot = AcquireDomainHookSlot(&impl);
-    if (hookSlot == nullptr) {
-        return MakeRuntimeError(ErrorCode::OutOfCapacity, "Runtime2D domain hook table full", 41u);
-    }
-
     AllocatorContext baseRuntimeAlloc = impl.runtimeDomainAlloc.Context();
     void* raw = baseRuntimeAlloc.AllocateRaw(sizeof(RuntimeAssetMemoryState), alignof(RuntimeAssetMemoryState));
     if (raw == nullptr) {
-        ReleaseRuntimeDomainHookSlot(&impl);
         return MakeRuntimeError(ErrorCode::OutOfMemory, "RuntimeAssetMemoryState alloc failed", 41u);
     }
 
     auto* state = new (raw) RuntimeAssetMemoryState(impl, impl.renderDomainAlloc.Context());
-    state->hookSlot = hookSlot;
-
-    // Register the exact 5 Runtime2D domains matching impl.memLedger IDs (0..4).
-    const MemoryDomainId dRoot = state->residencyReport.RegisterDomain("runtime2d_root");
-    const MemoryDomainId dRuntime = state->residencyReport.RegisterDomain("runtime2d", dRoot);
-    const MemoryDomainId dRender = state->residencyReport.RegisterDomain("render2d", dRoot);
-    const MemoryDomainId dUi = state->residencyReport.RegisterDomain("ui2d", dRoot);
-    const MemoryDomainId dJobs = state->residencyReport.RegisterDomain("jobs2d", dRoot);
-    if (dRoot != impl.domRoot || dRuntime != impl.domRuntime || dRender != impl.domRender ||
-        dUi != impl.domUi || dJobs != impl.domJobs) {
-        state->~RuntimeAssetMemoryState();
-        (void)baseRuntimeAlloc.DeallocateRaw(state, sizeof(RuntimeAssetMemoryState), alignof(RuntimeAssetMemoryState));
-        ReleaseRuntimeDomainHookSlot(&impl);
-        return MakeRuntimeError(ErrorCode::InternalError, "residency domain layout mismatch", 41u);
-    }
-
-    // Bind histogram-recording domain allocators onto impl so every subsequent subsystem allocation
-    // updates both memSession/memLedger and the 8-bucket AllocationSizeHistogram.
-    hookSlot->runtimeAlloc.Bind(&impl.memSession, impl.domRuntime, &Runtime2DAppImpl::SampleClockStatic, &impl,
-                                &state->residencyReport, &state->reportLock);
-    hookSlot->renderAlloc.Bind(&impl.memSession, impl.domRender, &Runtime2DAppImpl::SampleClockStatic, &impl,
-                               &state->residencyReport, &state->reportLock);
-    hookSlot->uiAlloc.Bind(&impl.memSession, impl.domUi, &Runtime2DAppImpl::SampleClockStatic, &impl,
-                           &state->residencyReport, &state->reportLock);
-    hookSlot->jobsAlloc.Bind(&impl.memSession, impl.domJobs, &Runtime2DAppImpl::SampleClockStatic, &impl,
-                             &state->residencyReport, &state->reportLock);
-
-    impl.allocator = hookSlot->runtimeAlloc.Context();
-    impl.renderAllocator = hookSlot->renderAlloc.Context();
-    impl.uiAllocator = hookSlot->uiAlloc.Context();
-    impl.jobsAllocator = hookSlot->jobsAlloc.Context();
-
-    // Rebind internal arrays to the tracked histogram render allocator.
-    state->nrg1PackScratch = Array<uint8_t>(impl.renderAllocator);
-    state->trackedTextures = Array<TrackedProjectTextureAsset>(impl.renderAllocator);
-    state->stagedReloads = Array<StagedProjectTextureReload>(impl.renderAllocator);
 
     asset::Limits limits{};
     limits.maxBytes = asset::kDefaultMaxAssetBytes;
@@ -1278,16 +1132,11 @@ Result<void> CreateRuntimeAssetMemoryState(Runtime2DAppImpl& impl) noexcept {
     state->assetManager = MakeUnique<asset::AssetManager>(impl.renderAllocator, impl.renderAllocator, assetDomain,
                                                           asset::ReadSource{}, limits);
     if (!state->assetManager || !state->assetManager->IsValid()) {
-        hookSlot->runtimeAlloc.DetachReport();
-        hookSlot->renderAlloc.DetachReport();
-        hookSlot->uiAlloc.DetachReport();
-        hookSlot->jobsAlloc.DetachReport();
         state->~RuntimeAssetMemoryState();
         (void)baseRuntimeAlloc.DeallocateRaw(state, sizeof(RuntimeAssetMemoryState), alignof(RuntimeAssetMemoryState));
         return MakeRuntimeError(ErrorCode::OutOfMemory, "Runtime2D AssetManager alloc failed", 41u);
     }
 
-    state->trimCoordinator.AttachResidencyReport(&state->residencyReport);
     state->scratchPoolHandle = state->trimCoordinator.RegisterPool(&state->scratchPool, kTrimPriorityCritical, false);
     state->assetCachePoolHandle = state->trimCoordinator.RegisterPool(&state->assetCachePool, kTrimPriorityHigh, false);
     state->rendererSpritePoolHandle =
@@ -1313,12 +1162,7 @@ Result<void> CreateRuntimeAssetMemoryState(Runtime2DAppImpl& impl) noexcept {
         (void)state->trimCoordinator.UnregisterPool(state->rendererSpritePoolHandle);
         (void)state->trimCoordinator.UnregisterPool(state->assetCachePoolHandle);
         (void)state->trimCoordinator.UnregisterPool(state->scratchPoolHandle);
-        state->trimCoordinator.AttachResidencyReport(nullptr);
         state->assetManager.Reset();
-        hookSlot->runtimeAlloc.DetachReport();
-        hookSlot->renderAlloc.DetachReport();
-        hookSlot->uiAlloc.DetachReport();
-        hookSlot->jobsAlloc.DetachReport();
         state->~RuntimeAssetMemoryState();
         (void)baseRuntimeAlloc.DeallocateRaw(state, sizeof(RuntimeAssetMemoryState), alignof(RuntimeAssetMemoryState));
         return MakeRuntimeError(ErrorCode::OutOfCapacity, "Runtime2D asset memory registry full", 41u);
@@ -1376,48 +1220,14 @@ void DestroyRuntimeAssetMemoryState(Runtime2DAppImpl& impl) noexcept {
     if (state->scratchPoolHandle.IsValid()) {
         (void)state->trimCoordinator.UnregisterPool(state->scratchPoolHandle);
     }
-    state->trimCoordinator.AttachResidencyReport(nullptr);
-
-    // Detach report pointers before releasing internal storage so any late destructors in
-    // ~Runtime2DAppImpl safely forward only to impl.memSession.
-    if (state->hookSlot != nullptr) {
-        state->hookSlot->runtimeAlloc.DetachReport();
-        state->hookSlot->renderAlloc.DetachReport();
-        state->hookSlot->uiAlloc.DetachReport();
-        state->hookSlot->jobsAlloc.DetachReport();
-    }
-
     state->stagedReloads.Reset();
     state->trackedTextures.Reset();
     state->nrg1PackScratch.Reset();
     state->assetManager.Reset();
 
-    impl.allocator = impl.runtimeDomainAlloc.Context();
-    impl.renderAllocator = impl.renderDomainAlloc.Context();
-    impl.uiAllocator = impl.uiDomainAlloc.Context();
-    impl.jobsAllocator = impl.jobsDomainAlloc.Context();
-
     AllocatorContext baseRuntimeAlloc = impl.runtimeDomainAlloc.Context();
     state->~RuntimeAssetMemoryState();
     (void)baseRuntimeAlloc.DeallocateRaw(state, sizeof(RuntimeAssetMemoryState), alignof(RuntimeAssetMemoryState));
-}
-
-void ReleaseRuntimeDomainHookSlot(const void* implRaw) noexcept {
-    if (implRaw == nullptr) {
-        return;
-    }
-    AssetMemSpinGuard guard(g_assetMemoryRegistryLock);
-    for (size_t i = 0u; i < kMaxRuntimeAssetMemorySlots; ++i) {
-        if (g_domainHookSlots[i].inUse && g_domainHookSlots[i].owner == implRaw) {
-            g_domainHookSlots[i].runtimeAlloc.Reset();
-            g_domainHookSlots[i].renderAlloc.Reset();
-            g_domainHookSlots[i].uiAlloc.Reset();
-            g_domainHookSlots[i].jobsAlloc.Reset();
-            g_domainHookSlots[i].owner = nullptr;
-            g_domainHookSlots[i].inUse = false;
-            break;
-        }
-    }
 }
 
 Result<void> TrackRuntimeCoreUiAsset(Runtime2DAppImpl& impl, uint64_t guid, asset::AssetType type,
@@ -1492,6 +1302,10 @@ MemoryTrimResult TrimRuntime2DHostMemory(Runtime2DApp& app, uint64_t targetBytes
         return MemoryTrimResult{};
     }
     const MemoryTrimResult result = state->trimCoordinator.TrimReclaimableMemory(targetBytes);
+    {
+        AssetMemSpinGuard guard(state->reportLock);
+        state->lastTrim = result;
+    }
     (void)app.DrainRetainedMemory();
     return result;
 }
@@ -1504,27 +1318,24 @@ asset::AssetManager::ResidencyBreakdown QueryRuntime2DAssetResidencyBreakdown(co
     return state->assetManager->QueryResidencyBreakdown();
 }
 
-bool QueryRuntime2DMemoryResidencyReport(const Runtime2DApp& app, MemoryDomainResidencyReport& outReport) noexcept {
+bool QueryRuntime2DMemoryTelemetry(const Runtime2DApp& app, MemoryDomainResidencyReport& outReport,
+                                   MemoryTrimResult& lastTrim) noexcept {
     RuntimeAssetMemoryState* state = LookupAssetMemoryStateByApp(app);
     if (state == nullptr) {
         outReport.Reset();
         return false;
     }
-    {
-        AssetMemSpinGuard guard(state->reportLock);
-        outReport = state->residencyReport;
-    }
-    TrackedMemorySnapshot snap{};
-    if (app.CopyMemorySnapshot(snap)) {
-        const size_t count = outReport.DomainCount() < snap.domainCount ? outReport.DomainCount() : snap.domainCount;
-        for (size_t i = 0u; i < count; ++i) {
-            const MemoryDomainId id = static_cast<MemoryDomainId>(i);
-            if (!snap.DomainTrusted(id)) {
-                (void)outReport.MarkDomainUntrusted(id);
-            }
-        }
-    }
+    // The ledger commits size buckets only after a successful host return,
+    // including retries. Keep the shared scratch private to this observation.
+    AssetMemSpinGuard guard(state->reportLock);
+    outReport.SyncFromSession(state->owner.memLedger, state->owner.memSession, state->snapshotScratch);
+    lastTrim = state->lastTrim;
     return true;
+}
+
+bool QueryRuntime2DMemoryResidencyReport(const Runtime2DApp& app, MemoryDomainResidencyReport& outReport) noexcept {
+    MemoryTrimResult lastTrim{};
+    return QueryRuntime2DMemoryTelemetry(app, outReport, lastTrim);
 }
 
 Result<void> ConfigureRuntime2DAssetBudget(Runtime2DApp& app, uint64_t totalBudgetBytes,

@@ -18,6 +18,10 @@ using ComboId = uint64_t;
 inline constexpr uint32_t kMaxComboPatterns = 32;
 inline constexpr uint32_t kMaxComboSteps = 8;
 inline constexpr uint32_t kMaxComboMatchesPerStep = 16;
+struct BindingProfileDef {
+    StringView name{};
+    Span<const InputBinding> bindings{};
+};
 struct Edge {
     ActionId action = 0;
     uint64_t sequence = 0;
@@ -259,7 +263,8 @@ private:
 // One player and world per router. All calls are serialized on the owner
 // thread. Screen layout is copied. Hooks are synchronous and non-reentrant.
 // Frames are borrowed until successful Step, EnterWorld or Shutdown. Copy to
-// allocator-backed storage for replay. No allocations after initialization.
+// allocator-backed storage for replay. Profile registration and replacement may
+// allocate. Switching between registered profiles and processing input do not.
 class InputRouter {
 public:
     InputRouter();
@@ -340,6 +345,9 @@ public:
     [[nodiscard]] bool IsRebindTransactionActive() const noexcept;
     // Named binding profile registry and runtime profile switching (edge-preserving).
     [[nodiscard]] Result<void> RegisterProfile(StringView name, Span<const InputBinding> bindings);
+    // Copies a non-empty registry and optionally switches to one of its profiles atomically.
+    // Without an initial name, current bindings remain installed as an unnamed mapping.
+    [[nodiscard]] Result<void> ReplaceProfiles(Span<const BindingProfileDef> profiles, StringView initial = {});
     [[nodiscard]] Result<void> UnregisterProfile(StringView name);
     [[nodiscard]] Result<void> SwitchProfile(StringView name);
     [[nodiscard]] StringView ActiveProfile() const noexcept;

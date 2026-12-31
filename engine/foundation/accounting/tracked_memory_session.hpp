@@ -44,6 +44,8 @@ struct TrackedMemorySnapshot {
     size_t inFlight = 0;
     size_t retained = 0;
     bool stopped = false;
+    uint64_t refusedFreeRetryCount = 0;
+    uint64_t domainRefusedFreeRetries[MemoryAccounting::kMaxDomains]{};
 
     [[nodiscard]] bool DomainTrusted(MemoryDomainId id) const noexcept {
         return id < domainCount && id < MemoryAccounting::kMaxDomains &&
@@ -211,6 +213,7 @@ private:
         --m_inFlight;
         if (!undone) {
             m_stopped = true;
+            RecordRefusedFreeRetryLocked(domain);
             m_retained[m_retainedCount++] = {ptr, reserved, alignment, domain};
             InvalidateLocked(MemoryFault::RollbackRejected, domain, bytes, alignment, monotonicNs);
         }
@@ -302,10 +305,19 @@ public:
     // Use a caller-owned destination. Only entries below domainCount are valid.
     void CopySnapshot(TrackedMemorySnapshot& out) const noexcept {
         MemoryAccounting::Guard guard(m_ledger);
+        CopySnapshotLocked(out);
+    }
+
+private:
+    friend class MemoryDomainResidencyReport;
+
+    void CopySnapshotLocked(TrackedMemorySnapshot& out) const noexcept {
         out.global = m_ledger.m_global;
+        out.refusedFreeRetryCount = m_refusedFreeRetryCount;
         out.domainCount = m_ledger.DomainCount();
         for (size_t i = 0; i < out.domainCount; ++i) {
             out.domains[i] = m_ledger.m_domains[i].stats;
+            out.domainRefusedFreeRetries[i] = m_domainRefusedFreeRetries[i];
         }
         out.trust = m_trust;
         out.inFlight = m_inFlight;
@@ -313,7 +325,6 @@ public:
         out.stopped = m_stopped || m_ownedCount != 0;
     }
 
-private:
     struct Block {
         void* ptr = nullptr;
         size_t bytes = 0;

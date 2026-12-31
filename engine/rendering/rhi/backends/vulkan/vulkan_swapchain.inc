@@ -779,13 +779,45 @@ Result<void> VulkanDevice::ReconfigureSwapchain(SwapchainHandle h, u32 width, u3
     return ReconfigureReady(h, width, height, true);
 }
 Result<bool> VulkanDevice::TryReconfigureSwapchain(SwapchainHandle h, u32 width, u32 height) {
+    SwapchainImage none{};
+    return TryReconfigureSwapchain(h, width, height, none);
+}
+Result<bool> VulkanDevice::TryReconfigureSwapchain(SwapchainHandle h, u32 width, u32 height, SwapchainImage& held) {
     Poll();
     const auto operational = EnsureOperational();
     if (operational.IsErr()) return Result<bool>::Failure(operational.GetError());
     Impl& p = *m_impl;
     if (h != p.swapchain || !h) return Fail<bool>("stale swapchain", ErrorCode::InvalidHandle);
     if (p.surfaceLost) return Fail<bool>("surface lost", ErrorCode::SurfaceLost);
+    if (held.valid) {
+        if (!p.current.valid || held.imageIndex != p.current.imageIndex || held.epoch != m_epoch ||
+            held.texture != p.current.texture || held.view != p.current.view) {
+            return Fail<bool>("stale held swapchain image", ErrorCode::InvalidHandle);
+        }
+        if (!width || !height || p.currentRendered) {
+            return Fail<bool>("cannot discard a rendered image or pause while acquired", ErrorCode::InvalidState);
+        }
+    }
     if (m_completedValue < m_lastSubmittedValue) return Result<bool>::Success(false);
+    if (held.valid && !p.presentValue) {
+        // An acquire may already have signalled this slot's binary semaphore,
+        // even if TryAcquireNextImage was waiting for the old present fence.
+        // Consume the wait once on the normal queue without presenting or
+        // signalling a ready semaphore. Begin's slot is already complete.
+        if (m_lastSubmittedValue == UINT64_MAX) {
+            return Fail<bool>("exhausted submit counter", ErrorCode::OutOfCapacity);
+        }
+        VkCommandBuffer drain{};
+        auto submitted = p.Begin(drain);
+        if (submitted.IsOk()) {
+            submitted = p.Send(drain, m_lastSubmittedValue + 1, false);
+        }
+        if (submitted.IsErr()) {
+            return Result<bool>::Failure(submitted.GetError());
+        }
+        m_lastSubmittedToken = {++m_lastSubmittedValue, m_epoch};
+        return Result<bool>::Success(false);
+    }
     // MakeChain normally waits on the oldest retired chain at capacity.
     // Instead leave the previous extent published and let the next Poll reap it.
     if (p.UsesPresentFences() && !p.retire.CanBeginCreateChain()) {
@@ -793,11 +825,12 @@ Result<bool> VulkanDevice::TryReconfigureSwapchain(SwapchainHandle h, u32 width,
     }
     // All rendering commands completed. ReplaceChain keeps any outstanding
     // presentation references alive until their own completion proof arrives.
-    const auto resized = ReconfigureReady(h, width, height, false);
+    const auto resized = ReconfigureReady(h, width, height, false, held.valid);
     if (resized.IsErr()) return Result<bool>::Failure(resized.GetError());
+    held = {};
     return Result<bool>::Success(true);
 }
-Result<void> VulkanDevice::ReconfigureReady(SwapchainHandle h, u32 width, u32 height, bool wait) {
+Result<void> VulkanDevice::ReconfigureReady(SwapchainHandle h, u32 width, u32 height, bool wait, bool replaceHeld) {
     auto r = EnsureOperational();
     if (r.IsErr()) {
         return r;
@@ -808,7 +841,7 @@ Result<void> VulkanDevice::ReconfigureReady(SwapchainHandle h, u32 width, u32 he
     if (!s) {
         return Fail("stale swapchain", code);
     }
-    if (s->acquired) {
+    if (s->acquired != replaceHeld || (replaceHeld && s->acquiredIndex != p.current.imageIndex)) {
         return Fail("present image before resize");
     }
     if (!width || !height) {
@@ -849,6 +882,13 @@ Result<void> VulkanDevice::ReconfigureReady(SwapchainHandle h, u32 width, u32 he
     s->extent = {width, height};
     s->nextImage = 0;
     p.ReplaceChain(next);
+    if (replaceHeld) {
+        s->acquired = false;
+        s->acquiredIndex = 0;
+        p.current = {};
+        p.presentValue = 0;
+        p.currentRendered = false;
+    }
     p.obsolete = p.paused = false;
     p.log.imageCount = next.count;
     p.log.views = u32(s->views.Size());
@@ -863,12 +903,15 @@ Result<bool> VulkanDevice::TryAcquireNextImage(SwapchainHandle h, SwapchainImage
     if (operational.IsErr()) return Result<bool>::Failure(operational.GetError());
     Impl& p = *m_impl;
     if (h != p.swapchain || !h) return Fail<bool>("stale swapchain", ErrorCode::InvalidHandle);
+    if (p.surfaceLost || p.chain.retired) {
+        return Fail<bool>("surface lost or swapchain retired", ErrorCode::SurfaceLost);
+    }
+    // Present uses a second command slot. Both must be available even
+    // when resuming a held image after a cancelled resize.
+    for (const Frame& frame : p.frames) {
+        if (frame.submitted > m_completedValue) return Result<bool>::Success(false);
+    }
     if (!image.valid) {
-        // Present uses a second command slot. Neither may still be in flight
-        // when the UI callback enters the runtime.
-        for (const Frame& frame : p.frames) {
-            if (frame.submitted > m_completedValue) return Result<bool>::Success(false);
-        }
         const auto acquired = AcquireWithTimeout(h, 0u);
         if (acquired.IsErr()) return Result<bool>::Failure(acquired.GetError());
         image = acquired.Value();

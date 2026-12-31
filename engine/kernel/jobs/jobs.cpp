@@ -203,17 +203,17 @@ unsigned ResolveWorkerCount(int32_t policy) noexcept {
 #endif
 }
 CumulativeMetrics JobSystem::TotalMetrics() const noexcept {
-    CumulativeMetrics out = m_total;
 #if NOVA_NATIVE_WORKERS
     if (m_started && m_pool) {
         std::lock_guard<std::mutex> guard(m_pool->lock);
-        out = m_total;
+        CumulativeMetrics out = m_total;
         out.sleeps = m_retiredSleeps + m_pool->sleeps;
         out.wakes = m_retiredWakes + m_pool->wakes;
         out.emptyWakes = m_retiredEmptyWakes + m_pool->emptyWakes;
         return out;
     }
 #endif
+    CumulativeMetrics out = m_total;
     out.sleeps = m_retiredSleeps;
     out.wakes = m_retiredWakes;
     out.emptyWakes = m_retiredEmptyWakes;

@@ -363,6 +363,8 @@ void AsyncReadQueue::UpdatePeaks() noexcept {
 }
 
 void AsyncReadQueue::RetireAllActive() {
+    m_budgetDeferred = false;
+    m_pumpStart = 0;
     for (size_t i = 0; i < m_slots.Size(); ++i) {
         Slot& slot = m_slots[i];
         if (slot.state == AsyncSlotState::Ready) {
@@ -585,16 +587,27 @@ void AsyncReadQueue::Pump() {
     ++m_metrics.pumpCalls;
     const uint64_t end = m_next;
     uint64_t deliveredBytesThisPump = 0;
+    const size_t start = m_pumpStart;
+    const bool previouslyDeferred = m_budgetDeferred;
+    m_budgetDeferred = false;
+    m_pumpStart = 0;
 
-    for (size_t i = 0; i < m_slots.Size(); ++i) {
+    for (size_t offset = 0; offset < m_slots.Size(); ++offset) {
+        const size_t i = (start + offset) % kAsyncReadSlots;
         Slot& slot = m_slots[i];
         if (slot.state != AsyncSlotState::Ready || slot.ticket.request > end) {
             continue;
         }
         const uint64_t itemBytes = slot.resultOk ? static_cast<uint64_t>(slot.resultBytes.Size()) : 0u;
-        if (m_config.maxPumpDeliveryBytes > 0 && deliveredBytesThisPump > 0 &&
+        if (m_config.maxPumpDeliveryBytes > 0 && deliveredBytesThisPump > 0 && itemBytes > 0 &&
             (itemBytes > m_config.maxPumpDeliveryBytes ||
              deliveredBytesThisPump > m_config.maxPumpDeliveryBytes - itemBytes)) {
+            // Preserve slot order after one deferral, including callback submissions.
+            // Under sustained pressure rotate to the first skipped slot next time.
+            if (!m_budgetDeferred && previouslyDeferred) {
+                m_pumpStart = static_cast<uint8_t>(i);
+            }
+            m_budgetDeferred = true;
             continue;
         }
 

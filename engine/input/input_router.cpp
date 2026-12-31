@@ -372,6 +372,27 @@ struct RouterState {
         }
         frame.m_touchCount = count;
     }
+    Result<void> PrepareProfile(BindingProfile& slot, StringView name, Span<const InputBinding> bindings) {
+        if (name.IsEmpty() || name.Size() >= kMaxProfileNameLength || name.ContainsEmbeddedNul()) {
+            return Bad(ErrorCode::InvalidArgument, "profile name");
+        }
+        if (map.Actions().IsEmpty()) {
+            return Bad(ErrorCode::InvalidState, "cannot register profile on empty action map");
+        }
+        ActionMap validator;
+        auto valid = validator.Load(allocator, map.Actions(), bindings);
+        if (!valid) {
+            return valid;
+        }
+        slot.nameLength = static_cast<uint32_t>(name.Size());
+        for (uint32_t i = 0; i < slot.nameLength; ++i) {
+            slot.name[i] = name.Data()[i];
+        }
+        slot.name[slot.nameLength] = '\0';
+        slot.bindings = std::move(validator.m_bindings);
+        slot.used = true;
+        return {};
+    }
     void ClearProfiles() noexcept {
         for (auto& p : profiles) {
             p.bindings.Reset();
@@ -2948,14 +2969,6 @@ Result<void> InputRouter::RegisterProfile(StringView name, Span<const InputBindi
     if (s.phase != StepPhase::Idle) {
         return Bad(ErrorCode::InvalidState, "cannot register profile during pending step");
     }
-    if (name.IsEmpty() || name.Size() >= kMaxProfileNameLength) {
-        return Bad(ErrorCode::InvalidArgument, "profile name");
-    }
-    for (size_t i = 0; i < name.Size(); ++i) {
-        if (name.Data()[i] == '\0') {
-            return Bad(ErrorCode::InvalidArgument, "profile name NUL");
-        }
-    }
     if (s.FindProfile(name) >= 0) {
         return Bad(ErrorCode::DuplicateKey, "profile already exists");
     }
@@ -2969,25 +2982,77 @@ Result<void> InputRouter::RegisterProfile(StringView name, Span<const InputBindi
     if (freeSlot < 0) {
         return Bad(ErrorCode::OutOfCapacity, "profile capacity");
     }
-    if (s.map.Actions().IsEmpty()) {
-        return Bad(ErrorCode::InvalidState, "cannot register profile on empty action map");
-    }
-    ActionMap validator;
-    auto valid = validator.Load(s.allocator, s.map.Actions(), bindings);
+    RouterState::BindingProfile candidate;
+    auto valid = s.PrepareProfile(candidate, name, bindings);
     if (!valid) {
         return valid;
     }
-    if (!s.map.m_bindings.Reserve(validator.m_bindings.Size())) {
+    if (!s.map.m_bindings.Reserve(candidate.bindings.Size())) {
         return Bad(ErrorCode::OutOfMemory, "profile binding reserve");
     }
-    auto& slot = s.profiles[freeSlot];
-    slot.nameLength = static_cast<uint32_t>(name.Size());
-    for (uint32_t i = 0; i < slot.nameLength; ++i) {
-        slot.name[i] = name.Data()[i];
+    s.profiles[freeSlot] = std::move(candidate);
+    return {};
+}
+Result<void> InputRouter::ReplaceProfiles(Span<const BindingProfileDef> profiles, StringView initial) {
+    if (!m_state || m_state->mode == InputSource::LogicalReplay) {
+        return WrongSource();
     }
-    slot.name[slot.nameLength] = '\0';
-    slot.bindings = std::move(validator.m_bindings);
-    slot.used = true;
+    auto& s = *m_state;
+    if (s.inCallback) {
+        return ReentrantError();
+    }
+    if (s.phase != StepPhase::Idle || s.rebind.Active() || s.map.IsRebindTransactionActive()) {
+        return Bad(ErrorCode::InvalidState, "cannot replace profiles during pending step or rebind");
+    }
+    if (profiles.IsEmpty() || profiles.Data() == nullptr) {
+        return Bad(ErrorCode::InvalidArgument, "empty profiles");
+    }
+    if (profiles.Size() > kMaxBindingProfiles) {
+        return Bad(ErrorCode::OutOfCapacity, "profile capacity");
+    }
+
+    RouterState::BindingProfile candidates[kMaxBindingProfiles]{};
+    int32_t target = -1;
+    size_t largest = 0;
+    for (size_t i = 0; i < profiles.Size(); ++i) {
+        const BindingProfileDef& profile = profiles[i];
+        for (size_t j = 0; j < i; ++j) {
+            if (profile.name == profiles[j].name) {
+                return Bad(ErrorCode::DuplicateKey, "duplicate profile name");
+            }
+        }
+        auto valid = s.PrepareProfile(candidates[i], profile.name, profile.bindings);
+        if (!valid) {
+            return valid;
+        }
+        if (profile.name == initial) {
+            target = static_cast<int32_t>(i);
+        }
+        if (candidates[i].bindings.Size() > largest) {
+            largest = candidates[i].bindings.Size();
+        }
+    }
+    if (!initial.IsEmpty() && target < 0) {
+        return Bad(ErrorCode::NotFound, "profile not found");
+    }
+    if (target >= 0 && s.map.Revision() == UINT64_MAX) {
+        return Bad(ErrorCode::OutOfCapacity, "map revision");
+    }
+    // Stage every binding and copy any borrowed profile names before touching the live map.
+    if (!s.map.m_bindings.Reserve(largest)) {
+        return Bad(ErrorCode::OutOfMemory, "profile binding reserve");
+    }
+    if (target >= 0) {
+        auto pumped = s.Pump();
+        if (!pumped) {
+            return pumped;
+        }
+        s.ReconcileBindingsAndUpdate(s.map.Bindings(), candidates[target].bindings.AsSpan(), false, s.queue.Sequence());
+    }
+    for (uint32_t i = 0; i < kMaxBindingProfiles; ++i) {
+        s.profiles[i] = std::move(candidates[i]);
+    }
+    s.activeProfileIndex = target;
     return {};
 }
 Result<void> InputRouter::UnregisterProfile(StringView name) {

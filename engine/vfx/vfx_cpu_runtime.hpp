@@ -219,8 +219,12 @@ struct VfxCpuRuntimeOverrides {
     uint32_t tintColorRGBA = 0xFFFFFFFFu;
     float emissionRateScale = 1.0f;
     float uniformScale = 1.0f;
-    uint32_t pendingBurstCount = 0u;
-    uint32_t burstNodeRow = UINT32_MAX; // UINT32_MAX targets all root (non-cascade-child) nodes.
+    uint32_t pendingBurstCount = 0u; // Total requested, counting each broadcast once.
+    uint32_t burstNodeRow = UINT32_MAX; // Last target. UINT32_MAX broadcasts to non-cascade roots.
+    // StageOverrides accepts a single target when these counters are zero.
+    // Committed snapshots carry the full distribution for rollback and replay.
+    FixedArray<uint32_t, kNef1MaxNodes> pendingBurstsByNode{};
+    uint32_t pendingRootBursts = 0u;
 
     [[nodiscard]] constexpr bool IsDefault() const noexcept {
         return tintColorRGBA == 0xFFFFFFFFu && emissionRateScale == 1.0f && uniformScale == 1.0f &&
@@ -507,8 +511,7 @@ private:
 
     [[nodiscard]] Result<void> ValidateOverrides(const VfxCpuRuntimeOverrides& overrides) const noexcept;
     void EnsureStagedOverridesInitialized() noexcept;
-    [[nodiscard]] bool IsNodeTargetedByExplicitBurst(const Nef1Plan& plan, uint32_t nodeRow,
-                                                     uint32_t burstNodeRow) const noexcept;
+    [[nodiscard]] uint32_t PendingBurstsForNode(const Nef1Plan& plan, uint32_t nodeRow) const noexcept;
     [[nodiscard]] Result<void> CloneNodeStates(const Array<NodeState>& src, Array<NodeState>& dst) noexcept;
     void ExecuteInitialStep0(const Nef1Plan& plan, Vec2 anchor) noexcept;
     void ExecuteSingleSubstep(const Nef1Plan& plan, Vec2 prevAnchor, Vec2 nextAnchor, uint32_t shardCount,

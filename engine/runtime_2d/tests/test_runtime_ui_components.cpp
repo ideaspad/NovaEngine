@@ -499,6 +499,106 @@ Result<void> MountStartupThemeHook(void* ctx, Runtime2DApp& app) noexcept {
     return res;
 }
 
+bool RunWindowLocaleTransaction(HeapAllocator& heap) noexcept {
+    rhi::DeviceDesc desc{};
+    desc.backend = rhi::BackendType::Null;
+    desc.uploadRingBytes = 4u * 1024u * 1024u;
+    auto device = rhi::NullDevice::Create(heap.Context(), desc);
+    CHECK(device.IsOk());
+    UiScriptTestHost host{};
+    Runtime2DApp app;
+    ProjectConfig cfg{};
+    cfg.allocator = heap.Context();
+    cfg.device = device.Value().Get();
+    cfg.scriptHost = &host;
+    cfg.gameId = StringView("window_locale");
+    cfg.initialSceneName = StringView("stage_01");
+    cfg.initialLocale = StringView("en-US");
+    cfg.enableUi = true;
+    cfg.headless = false;
+    cfg.workerThreadCount = 0u;
+    cfg.simulationMode = SimulationMode::ScriptDriven;
+    cfg.simulationModeExplicit = true;
+    cfg.driverPolicy = DriverSelectionPolicy::ExplicitRequired;
+    cfg.inputMappingPolicy = RuntimeInputMappingPolicy::ExplicitNoBindings;
+    cfg.configureHud = &ConfigureThemedHud;
+    cfg.rmlOverrideUtf8 = StringView(kThemedHudRml);
+    cfg.rcssOverrideUtf8 = StringView(kThemedHudRcss);
+    const InitialLocaleCsv tables[] = {
+        {"en-US", "key,text,args,note\nshop.title,Store,,\nshop.buy,Buy,,\n"},
+        {"fr-CA", "key,text,args,note\nshop.title,Boutique,,\n"},
+        {"fr-FR", "key,text,args,note\nshop.buy,Acheter,,\n"},
+        {"de-DE", "key,text,args,note\nshop.buy,Kaufen,,\n"},
+        {"de-AT", "key,text,args,note\nshop.cart,Warenkorb,,\n"},
+        {"de-CH", "key,text,args,note\nshop.title,Laden,,\n"},
+    };
+    const ProjectLocaleFallback edges[] = {{"de-DE", "de-AT"}, {"fr-CA", "fr-FR"}};
+    cfg.initialLocaleTables = {tables, 6u};
+    cfg.localeFallbacks = {edges, 2u};
+    g_observedStack = nullptr;
+    OK(app.Initialize(cfg));
+    CHECK(g_observedStack != nullptr);
+    auto& stack = *g_observedStack;
+    const StringView original(
+        "<rml><head></head><body><div id=\"name\" data-l10n=\"shop.title\">placeholder</div></body></rml>");
+    OK(app.PushUiWindow("shop", original, UiLayerMode::Overlay));
+    OK(stack.BindModelLocalizedText("cart", "label", "shop.buy"));
+    ui::UiFixedText<256> text{};
+    OK(stack.GetWindowElementText("shop", "name", text));
+    CHECK(text.Equals("Store"));
+    OK(stack.GetModelText("cart", "label", text));
+    CHECK(text.Equals("Buy"));
+    const uint64_t generation = app.LocaleGeneration();
+    const uint64_t epoch = stack.GetTextureInvalidationEpoch();
+    const auto stats = stack.GetStats();
+
+    // Missing in both the target and its fallback. No consumer may publish.
+    CHECK(app.SetLocale("de-DE").Code() == ErrorCode::NotFound);
+    // A valid element translation must stay staged when the subsequent model lookup fails.
+    CHECK(app.SetLocale("de-CH").Code() == ErrorCode::NotFound);
+    UiWindowLocaleReloadItem reload{};
+    reload.windowId = "shop";
+    reload.reloadDocument = true;
+    reload.rmlContent = "<rml><head></head><body><p data-i18n=\"shop.missing\">bad</p></body></rml>";
+    CHECK(app.SetLocaleWithWindowOverrides("fr-CA", {&reload, 1u}).Code() == ErrorCode::NotFound);
+    CHECK(stack.GetStats().localeRefreshFailures == stats.localeRefreshFailures + 3u);
+    // Span normalizes null data to an empty list. Translation failures still propagate.
+    CHECK(app.SetLocaleWithWindowOverrides("de-DE", {nullptr, 1u}).Code() == ErrorCode::NotFound);
+    reload.requiredHitElementIds = {nullptr, 1u};
+    CHECK(app.SetLocaleWithWindowOverrides("fr-CA", {&reload, 1u}).Code() == ErrorCode::NotFound);
+    const StringView tooManyTargets[9]{};
+    reload.requiredHitElementIds = {tooManyTargets, 9u};
+    CHECK(app.SetLocaleWithWindowOverrides("fr-CA", {&reload, 1u}).Code() == ErrorCode::OutOfCapacity);
+    reload.requiredHitElementIds = {};
+    CHECK(!stack.HasPendingLocaleRefresh() && stack.GetTextureInvalidationEpoch() == epoch);
+    CHECK(stack.GetStats().localeRefreshSuccesses == stats.localeRefreshSuccesses);
+    CHECK(app.LocaleGeneration() == generation && app.WindowStackLocaleAppliedGeneration() == generation);
+    CHECK(stack.GetActiveLocaleTag() == StringView("en-US") && stack.GetActiveLocaleGeneration() == generation);
+    CHECK(strcmp(app.Snapshot().activeLocale, "en-US") == 0);
+    CHECK(app.GetLocalizedText("shop.title") == StringView("Store"));
+    OK(stack.GetWindowElementText("shop", "name", text));
+    CHECK(text.Equals("Store"));
+    OK(stack.GetModelText("cart", "label", text));
+    CHECK(text.Equals("Buy"));
+
+    OK(app.SetLocale("fr-CA"));
+    CHECK(stack.GetStats().localeRefreshSuccesses == stats.localeRefreshSuccesses + 1u);
+    CHECK(stack.GetActiveLocaleGeneration() == app.LocaleGeneration() && app.LocaleGeneration() > generation);
+    OK(stack.GetWindowElementText("shop", "name", text));
+    CHECK(text.Equals("Boutique"));
+    OK(stack.GetModelText("cart", "label", text));
+    CHECK(text.Equals("Acheter"));
+    reload.rmlContent = original;
+    OK(app.SetLocaleWithWindowOverrides("en-US", {&reload, 1u}));
+    OK(stack.GetWindowElementText("shop", "name", text));
+    CHECK(text.Equals("Store"));
+    app.Shutdown();
+    g_observedStack = nullptr;
+    CHECK(device.Value()->WaitIdle().IsOk() && device.Value()->Stats().liveResources == 0u);
+    puts("PASS runtime_window_locale (DOM, model, override, fallback, rollback and retry)");
+    return true;
+}
+
 bool RunRuntimeUiComponentsTests(HeapAllocator& heap) noexcept {
     rhi::DeviceDesc desc{};
     desc.backend = rhi::BackendType::Null;
@@ -3570,6 +3670,9 @@ bool RunRuntimeGamepadUiCrossWireTests(HeapAllocator& heap) noexcept {
 
 int main() {
     HeapAllocator heap;
+    if (!RunWindowLocaleTransaction(heap)) {
+        return 1;
+    }
     if (!RunRuntimeUiComponentsTests(heap)) {
         return 1;
     }

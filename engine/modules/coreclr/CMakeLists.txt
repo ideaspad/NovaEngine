@@ -1,4 +1,5 @@
 cmake_minimum_required(VERSION 3.23)
+include(../../../cmake/library/NovaWindowsCompiler.cmake OPTIONAL)
 project(NovaCoreClr VERSION 1.0.0 LANGUAGES CXX)
 include(CMakePackageConfigHelpers)
 set(CMAKE_FIND_USE_PACKAGE_REGISTRY OFF)

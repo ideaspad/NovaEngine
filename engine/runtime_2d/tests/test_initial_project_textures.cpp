@@ -821,6 +821,10 @@ bool CheckProjectAtlas(ProjectConfig cfg, Span<const uint8_t> png, rhi::IDevice&
     cfg.device = &replacement;
     OK(app.RebindDevice(cfg.device));
     CHECK(!app.IsDeviceLost());
+    CHECK(app.IsHostBlocked());
+    OK(app.RenderFrame());
+    CHECK(!app.IsHostBlocked());
+    OK(cfg.device->WaitIdle());
     OK(app.StepFixedTicks(1u));
     OK(app.RenderFrame());
     OK(cfg.device->WaitIdle());
@@ -937,6 +941,10 @@ bool Run(AllocatorContext alloc, rhi::IDevice& device, rhi::IDevice& replacement
     CHECK(app.IsDeviceLost());
     OK(app.RebindDevice(&replacement));
     CHECK(!app.IsDeviceLost());
+    CHECK(app.IsHostBlocked() && host.steps == 1u);
+    OK(app.RenderFrame());
+    CHECK(!app.IsHostBlocked() && host.steps == 1u);
+    OK(replacement.WaitIdle());
     OK(app.StepFixedTicks(1u));
     host.texture = kFirst;
     OK(app.StepFixedTicks(1u));

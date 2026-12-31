@@ -36,13 +36,15 @@ void Runtime2DAppImpl::OnWindowStackExternalTextureInvalidated(void* userData,
     }
 }
 
-bool Runtime2DAppImpl::ResolveLocaleTextCallback(void* userData, StringView /*localeTag*/, StringView key,
+bool Runtime2DAppImpl::ResolveLocaleTextCallback(void* userData, StringView localeTag, StringView key,
                                                  StringView& outText) noexcept {
     auto* self = static_cast<Runtime2DAppImpl*>(userData);
     if (self == nullptr || !self->loc || key.IsEmpty()) {
         return false;
     }
-    const StringView resolved = self->loc->Get(i18n::LocKey{key});
+    const auto* candidate = self->pendingWindowLocaleSnapshot;
+    const bool useCandidate = candidate != nullptr && candidate->uiLocale.Tag() == localeTag;
+    const StringView resolved = self->loc->Get(i18n::LocKey{key}, useCandidate ? candidate : nullptr);
     if (resolved.IsEmpty()) {
         return false;
     }
@@ -98,6 +100,13 @@ Result<void> Runtime2DAppImpl::RuntimeWindowStackLocaleConsumer::BuildRefreshReq
     m_stagedWorldKey = m_app.activeWorldKey;
     m_overrideCount = 0u;
     m_app.lastLocalePrepareBoundWrites = 0u;
+    m_app.pendingWindowLocaleSnapshot = &candidate;
+    // Apply pending viewport insets before measuring candidates. A stack flush alone
+    // does not consume the pending viewport, and a failed update must abort publication.
+    const auto updated = m_stack.Update(0.0);
+    if (updated.IsErr()) {
+        return updated;
+    }
     if (m_app.prepareHudLocale != nullptr) {
         const StringView overrideRml(m_app.hudCandidateRmlOverride.Data(), m_app.hudCandidateRmlOverride.Size());
         auto prepared = m_app.prepareHudLocale(m_app.hudUserData, m_app.uiSystem, *m_app.loc, candidate, overrideRml,
@@ -224,12 +233,16 @@ Result<void> Runtime2DAppImpl::SwitchLocaleTransactional(
         return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "LocalizationServer uninitialized"));
     }
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    if (pendingWindowLocaleSnapshot != nullptr) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "window locale switch already in progress");
+    }
     pendingWindowLocaleOverrides = windowOverrides;
 #else
     (void)windowOverrides;
 #endif
     Result<void> r = loc->SetActiveLocale(nextLocale);
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    pendingWindowLocaleSnapshot = nullptr;
     pendingWindowLocaleOverrides = {};
     hudCandidateRmlOverride.Clear();
 #endif
@@ -242,9 +255,8 @@ Result<void> Runtime2DAppImpl::SwitchLocaleTransactional(
     }
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
     if (uiEnabled && uiWindowStack.IsInitialized()) {
+        // The checked consumer already published the localized DOM and model fields together.
         EnsureRuntimeUiThemesBootstrapped(*this);
-        (void)uiWindowStack.SetLocale(nextLocale, loc->Generation());
-        (void)uiWindowStack.Update(0.0);
     }
 #endif
     (void)RefreshLocalizedHudStrings();

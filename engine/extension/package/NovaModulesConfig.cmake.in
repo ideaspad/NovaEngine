@@ -1,8 +1,9 @@
 @PACKAGE_INIT@
 # Check existing imports before exporting paths or adding components.
-file(REAL_PATH "${CMAKE_CURRENT_LIST_DIR}" _nova_modules_origin)
+# Keep REALPATH resolution. file(REAL_PATH) can abort on UTF-8 paths on Windows.
+get_filename_component(_nova_modules_origin "${CMAKE_CURRENT_LIST_DIR}" REALPATH)
 # A shared lib/cmake directory need not imply a shared SDK prefix.
-file(REAL_PATH "${PACKAGE_PREFIX_DIR}" _nova_modules_prefix)
+get_filename_component(_nova_modules_prefix "${PACKAGE_PREFIX_DIR}" REALPATH)
 unset(NovaModules_NOT_FOUND_MESSAGE)
 set(NovaModules_Modules_FOUND FALSE)
 set(NovaModules_Services_FOUND FALSE)

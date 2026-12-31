@@ -886,18 +886,18 @@ void VfxCpuEffectInstance::ExecuteInitialStep0(const Nef1Plan& plan, Vec2 anchor
     }
 }
 
-bool VfxCpuEffectInstance::IsNodeTargetedByExplicitBurst(const Nef1Plan& plan, uint32_t nodeRow,
-                                                         uint32_t burstNodeRow) const noexcept {
-    if (burstNodeRow != UINT32_MAX) {
-        return nodeRow == burstNodeRow;
+uint32_t VfxCpuEffectInstance::PendingBurstsForNode(const Nef1Plan& plan, uint32_t nodeRow) const noexcept {
+    const uint32_t direct = m_committedOverrides.pendingBurstsByNode[nodeRow];
+    if (m_committedOverrides.pendingRootBursts == 0u) {
+        return direct;
     }
     const Span<const Nef1DeathEdgeRow> edges = plan.DeathEdges();
     for (size_t i = 0u; i < edges.Size(); ++i) {
         if (edges.Data()[i].childNodeRow == nodeRow) {
-            return false;
+            return direct;
         }
     }
-    return true;
+    return direct + m_committedOverrides.pendingRootBursts;
 }
 
 Result<void> VfxCpuEffectInstance::ValidateOverrides(const VfxCpuRuntimeOverrides& overrides) const noexcept {
@@ -965,7 +965,25 @@ Result<void> VfxCpuEffectInstance::StageOverrides(const VfxCpuRuntimeOverrides& 
     if (valid.IsErr()) {
         return valid;
     }
-    m_stagedOverrides = overrides;
+    uint64_t routed = overrides.pendingRootBursts;
+    for (uint32_t i = 0u; i < kNef1MaxNodes; ++i) {
+        const uint32_t count = overrides.pendingBurstsByNode[i];
+        if (count != 0u && i >= m_nodes.Size()) {
+            return Error{ErrorCode::InvalidArgument, "VFX.CpuRef", "burst target out of range", i};
+        }
+        routed += count;
+    }
+    VfxCpuRuntimeOverrides candidate = overrides;
+    if (routed == 0u && overrides.pendingBurstCount != 0u) {
+        if (overrides.burstNodeRow == UINT32_MAX) {
+            candidate.pendingRootBursts = overrides.pendingBurstCount;
+        } else {
+            candidate.pendingBurstsByNode[overrides.burstNodeRow] = overrides.pendingBurstCount;
+        }
+    } else if (routed != overrides.pendingBurstCount) {
+        return Error{ErrorCode::InvalidArgument, "VFX.CpuRef", "inconsistent burst total"};
+    }
+    m_stagedOverrides = candidate;
     m_hasStagedOverrides = true;
     return Result<void>::Success();
 }
@@ -1029,6 +1047,11 @@ Result<void> VfxCpuEffectInstance::StageExplicitBurst(uint32_t count, uint32_t n
     }
     candidate.pendingBurstCount += count;
     candidate.burstNodeRow = nodeRow;
+    if (nodeRow == UINT32_MAX) {
+        candidate.pendingRootBursts += count;
+    } else {
+        candidate.pendingBurstsByNode[nodeRow] += count;
+    }
     m_stagedOverrides = candidate;
     m_hasStagedOverrides = true;
     return Result<void>::Success();
@@ -1098,7 +1121,7 @@ VfxCpuExecutionTelemetry VfxCpuEffectInstance::QueryExecutionTelemetry() const n
         const uint32_t trailPts = static_cast<uint32_t>(ns.trail.Size());
         const bool hasPendingBurst =
             m_emitting && m_committedOverrides.pendingBurstCount > 0u &&
-            IsNodeTargetedByExplicitBurst(*m_plan, static_cast<uint32_t>(i), m_committedOverrides.burstNodeRow);
+            PendingBurstsForNode(*m_plan, static_cast<uint32_t>(i)) != 0u;
         if (alive > 0u || trailPts > 0u || hasPendingBurst || (m_emitting && !t.finished)) {
             ++t.activeEmitterCount;
         }
@@ -1122,8 +1145,7 @@ bool VfxCpuEffectInstance::IsGroupDrained(const Nef1Plan& plan, uint32_t groupRo
             return false;
         }
         if (m_emitting) {
-            if (m_committedOverrides.pendingBurstCount > 0u &&
-                IsNodeTargetedByExplicitBurst(plan, i, m_committedOverrides.burstNodeRow)) {
+            if (PendingBurstsForNode(plan, i) != 0u) {
                 return false;
             }
             for (uint32_t bi = 0u; bi < nr.bursts.count; ++bi) {
@@ -1389,11 +1411,9 @@ void VfxCpuEffectInstance::ExecuteSingleSubstep(const Nef1Plan& plan, Vec2 prevA
 
         // Committed explicit runtime burst trigger (consumed once per non-zero substep).
         if (m_committedOverrides.pendingBurstCount > 0u) {
-            const uint32_t explicitCount = m_committedOverrides.pendingBurstCount;
-            const uint32_t targetNode = m_committedOverrides.burstNodeRow;
-            m_committedOverrides.pendingBurstCount = 0u;
             for (uint32_t nIdx = 0u; nIdx < nodes.Size(); ++nIdx) {
-                if (!IsNodeTargetedByExplicitBurst(plan, nIdx, targetNode)) {
+                const uint32_t explicitCount = PendingBurstsForNode(plan, nIdx);
+                if (explicitCount == 0u) {
                     continue;
                 }
                 const Nef1NodeRow& nr = nodes.Data()[nIdx];
@@ -1424,6 +1444,9 @@ void VfxCpuEffectInstance::ExecuteSingleSubstep(const Nef1Plan& plan, Vec2 prevA
                     ns.droppedTotal = SaturatingAddU64(ns.droppedTotal, dropped);
                 }
             }
+            m_committedOverrides.pendingBurstsByNode.Fill(0u);
+            m_committedOverrides.pendingRootBursts = 0u;
+            m_committedOverrides.pendingBurstCount = 0u;
         }
     }
 
@@ -2032,6 +2055,12 @@ uint64_t VfxCpuEffectInstance::ComputeStateFingerprint(uint64_t seed) const noex
         HashF32(h, m_committedOverrides.uniformScale);
         HashU32(h, m_committedOverrides.pendingBurstCount);
         HashU32(h, m_committedOverrides.burstNodeRow);
+        if (m_committedOverrides.pendingBurstCount != 0u) {
+            HashU32(h, m_committedOverrides.pendingRootBursts);
+            for (const uint32_t count : m_committedOverrides.pendingBurstsByNode) {
+                HashU32(h, count);
+            }
+        }
         HashU64(h, m_overrideRevision);
     }
     return h;

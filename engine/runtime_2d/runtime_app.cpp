@@ -13,10 +13,8 @@
 namespace nova::runtime2d {
 
 #if NOVA_DIAG_ENABLE_HEAVY_TRACE
-[[nodiscard]] bool QueryRuntime2DMemoryResidencyReport(const Runtime2DApp& app,
-                                                       MemoryDomainResidencyReport& outReport) noexcept;
-[[nodiscard]] asset::AssetManager::ResidencyBreakdown QueryRuntime2DAssetResidencyBreakdown(
-    const Runtime2DApp& app) noexcept;
+[[nodiscard]] bool QueryRuntime2DMemoryTelemetry(const Runtime2DApp& app, MemoryDomainResidencyReport& report,
+                                                 MemoryTrimResult& lastTrim) noexcept;
 #endif
 
 using namespace internal;
@@ -32,7 +30,6 @@ void UpdateRuntimeJobPipelineConfig(Runtime2DAppImpl& impl, int32_t configuredPo
 
 [[nodiscard]] Result<void> CreateRuntimeAssetMemoryState(Runtime2DAppImpl& impl) noexcept;
 void DestroyRuntimeAssetMemoryState(Runtime2DAppImpl& impl) noexcept;
-void ReleaseRuntimeDomainHookSlot(const void* implRaw) noexcept;
 [[nodiscard]] Result<void> TrackRuntimeCoreUiAsset(Runtime2DAppImpl& impl, uint64_t guid, asset::AssetType type,
                                                    Span<const uint8_t> bytes,
                                                    asset::AssetResidencyTier tier) noexcept;
@@ -185,20 +182,8 @@ std::atomic<uint64_t> gNextRuntimeSessionId{1u};
 }
 
 #if NOVA_DIAG_ENABLE_HEAVY_TRACE
-struct TelemetryTrimSlot {
-    const Runtime2DAppImpl* owner = nullptr;
-    uint64_t observedEvictedBytes = 0u;
-    uint64_t observedEvictionCount = 0u;
-    uint64_t observedRendererTrimPasses = 0u;
-    uint64_t lastTrimReclaimedBytes = 0u;
-    uint32_t lastTrimSkippedPinnedPools = 0u;
-    bool hasTrimStats = false;
-};
-
-constexpr size_t kMaxTelemetryTrimSlots = 32u;
 std::atomic<bool> gTelemetryResidencyLock{false};
 MemoryDomainResidencyReport gTelemetryResidencyScratch{};
-TelemetryTrimSlot gTelemetryTrimSlots[kMaxTelemetryTrimSlots]{};
 
 struct TelemetrySpinGuard {
     explicit TelemetrySpinGuard(std::atomic<bool>& lock) noexcept : m_lock(lock) {
@@ -211,95 +196,6 @@ struct TelemetrySpinGuard {
 
     std::atomic<bool>& m_lock;
 };
-
-TelemetryTrimSlot* FindOrCreateTelemetryTrimSlotLocked(const Runtime2DAppImpl* owner) noexcept {
-    if (owner == nullptr) {
-        return nullptr;
-    }
-    TelemetryTrimSlot* emptySlot = nullptr;
-    for (size_t i = 0u; i < kMaxTelemetryTrimSlots; ++i) {
-        if (gTelemetryTrimSlots[i].owner == owner) {
-            return &gTelemetryTrimSlots[i];
-        }
-        if (emptySlot == nullptr && gTelemetryTrimSlots[i].owner == nullptr) {
-            emptySlot = &gTelemetryTrimSlots[i];
-        }
-    }
-    if (emptySlot != nullptr) {
-        *emptySlot = TelemetryTrimSlot{};
-        emptySlot->owner = owner;
-    }
-    return emptySlot;
-}
-
-void ReleaseTelemetryTrimSlot(const Runtime2DAppImpl* owner) noexcept {
-    if (owner == nullptr) {
-        return;
-    }
-    TelemetrySpinGuard guard(gTelemetryResidencyLock);
-    for (size_t i = 0u; i < kMaxTelemetryTrimSlots; ++i) {
-        if (gTelemetryTrimSlots[i].owner == owner) {
-            gTelemetryTrimSlots[i] = TelemetryTrimSlot{};
-            break;
-        }
-    }
-}
-
-void ObserveRuntimeTrimStats(const Runtime2DApp& app, const Runtime2DAppImpl* impl, bool invokedFromTrimDrain,
-                             MemoryTrimResult& outLastTrim, bool& outHasTrim) noexcept {
-    outLastTrim = MemoryTrimResult{};
-    outHasTrim = false;
-    if (impl == nullptr) {
-        return;
-    }
-    const asset::AssetManager::ResidencyBreakdown assetBd = QueryRuntime2DAssetResidencyBreakdown(app);
-    const AssetTrimReport& rtTrim = impl->assetTrim;
-    const uint64_t rendererTrimBytes =
-        rtTrim.releasedRenderBytes > 0u
-            ? rtTrim.releasedRenderBytes
-            : (rtTrim.evictedPayloadBytes + rtTrim.droppedUploadScratchBytes);
-
-    TelemetrySpinGuard guard(gTelemetryResidencyLock);
-    TelemetryTrimSlot* slot = FindOrCreateTelemetryTrimSlotLocked(impl);
-    if (slot == nullptr) {
-        return;
-    }
-
-    uint64_t deltaReclaimed = 0u;
-    bool newTrimObserved = false;
-    if (assetBd.totalEvictedBytes > slot->observedEvictedBytes) {
-        deltaReclaimed += (assetBd.totalEvictedBytes - slot->observedEvictedBytes);
-        slot->observedEvictedBytes = assetBd.totalEvictedBytes;
-        newTrimObserved = true;
-    }
-    if (assetBd.totalEvictionCount > slot->observedEvictionCount) {
-        slot->observedEvictionCount = assetBd.totalEvictionCount;
-        newTrimObserved = true;
-    }
-    if (rtTrim.passes > slot->observedRendererTrimPasses) {
-        deltaReclaimed = (rendererTrimBytes <= UINT64_MAX - deltaReclaimed) ? (deltaReclaimed + rendererTrimBytes)
-                                                                             : UINT64_MAX;
-        slot->observedRendererTrimPasses = rtTrim.passes;
-        newTrimObserved = true;
-    }
-
-    if (newTrimObserved) {
-        slot->lastTrimReclaimedBytes = deltaReclaimed;
-        slot->lastTrimSkippedPinnedPools = assetBd.totalTierPinnedBytes > 0u ? 1u : 0u;
-        slot->hasTrimStats = true;
-    } else if (invokedFromTrimDrain && assetBd.totalTierPinnedBytes > 0u) {
-        if (slot->lastTrimSkippedPinnedPools == 0u) {
-            slot->lastTrimSkippedPinnedPools = 1u;
-        }
-        slot->hasTrimStats = true;
-    }
-
-    if (slot->hasTrimStats) {
-        outLastTrim.reclaimedBytes = slot->lastTrimReclaimedBytes;
-        outLastTrim.skippedPinnedPools = slot->lastTrimSkippedPinnedPools;
-        outHasTrim = true;
-    }
-}
 
 static uint64_t ReadProfileClock(Runtime2DAppImpl& app) noexcept {
     return app.monotonicClockNs ? app.monotonicClockNs(app.monotonicClockContext) : 0u;
@@ -535,8 +431,10 @@ void SyncWave12HapticsLifecycle(const Runtime2DAppImpl& impl) noexcept {
     const pal::LifecycleCoordinator& lc = impl.hostServices->lifecycle;
     const bool paused = lc.ManualPaused();
     const bool focusLost = lc.HasReason(pal::SuspendReason::Blur);
-    const bool occluded =
-        lc.HasReason(pal::SuspendReason::DeviceLost) || lc.HasReason(pal::SuspendReason::SurfaceLost);
+    // Haptics follow device availability. Input also waits for a successful redraw.
+    const bool occluded = (lc.HasReason(pal::SuspendReason::DeviceLost) &&
+                           (impl.deviceLost || impl.pendingDeviceRecoveryGen == 0u)) ||
+                          lc.HasReason(pal::SuspendReason::SurfaceLost);
     const bool background = lc.HasReason(pal::SuspendReason::Hidden) ||
                             lc.HasReason(pal::SuspendReason::PageSuspend) ||
                             lc.HasReason(pal::SuspendReason::HostSuspend);
@@ -3097,9 +2995,6 @@ void Runtime2DApp::Shutdown() noexcept {
                 }
             }
             m_impl->DisableDevObservationImpl();
-#if NOVA_DIAG_ENABLE_HEAVY_TRACE
-            ReleaseTelemetryTrimSlot(m_impl);
-#endif
             m_impl->renderer.CancelPendingReadback();
             if (m_impl->hostServices) {
                 m_impl->hostServices->onReleaseKeys = nullptr;
@@ -3257,7 +3152,6 @@ void Runtime2DApp::Shutdown() noexcept {
         void* rawImpl = m_impl;
         m_impl->~Runtime2DAppImpl();
         m_impl = nullptr;
-        ReleaseRuntimeDomainHookSlot(rawImpl);
         if (!m_finalReleases.DrainDetached(m_allocator) ||
             !m_allocator.DeallocateRaw(rawImpl, sizeof(Runtime2DAppImpl), alignof(Runtime2DAppImpl))) {
             m_retainedImplStorage = rawImpl;
@@ -3292,36 +3186,59 @@ bool Runtime2DApp::CanDriveWorld() const noexcept {
            (!m_impl->scriptLevels || !m_impl->scriptLevels->dispatching);
 }
 
+namespace {
+// The kernel still holds its previous report when a frame is rejected before Frame().
+Result<void> RejectBeforeTick(Runtime2DAppImpl& app, Error error, bool realtime, uint32_t requested = 0u) noexcept {
+    FixedStepFrameReport& report = app.lastFrameReport;
+    report = {};
+    report.startTick = app.kernel->CurrentTick();
+    report.endTick = report.startTick;
+    report.fixedStepTicks = app.kernel->FixedStepTicks();
+    report.pendingBacklogSeconds = app.kernel->PendingBacklogSeconds();
+    report.droppedBacklogSeconds = app.kernel->DroppedBacklogSeconds();
+    report.requestedSteps = requested;
+    report.realtime = realtime;
+    report.worldKey = app.activeWorldKey;
+    report.hasError = true;
+    report.firstError = app.worldQuarantined ? app.lastStepError : error;
+    report.worldQuarantined = app.worldQuarantined;
+    report.hasRecoveryError = app.hasRecoveryError;
+    report.recoveryError = app.recoveryError;
+    RuntimeFrameResult& result = app.lastFrameResult;
+    result = {};
+    result.code = RuntimeFrameResultCode::Failed;
+    result.frameId = app.presentFrameId;
+    result.sessionId = app.runtimeSessionId;
+    result.worldKey = app.activeWorldKey;
+    result.simTick = app.meta.simTick;
+    result.surfaceVersion = app.screenAdapter.MetricsRevision();
+    result.deviceGeneration = app.renderer.DeviceGeneration();
+    result.firstError = error;
+    return Result<void>::Failure(error);
+}
+} // namespace
+
 Result<void> Runtime2DApp::AdvanceFrame(double realDeltaSeconds) noexcept {
     if (!CanDriveWorld()) {
         return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 20u));
     }
     if (m_impl->worldQuarantined) {
-        m_impl->SyncLastFrameReportFromKernel();
-        m_impl->lastFrameReport.committedSteps = 0u;
-        m_impl->lastFrameReport.requestedSteps = 0u;
-        m_impl->lastFrameReport.hasError = true;
-        m_impl->lastFrameReport.worldQuarantined = true;
-        m_impl->lastFrameReport.firstError = m_impl->lastStepError;
-        m_impl->lastFrameReport.hasRecoveryError = m_impl->hasRecoveryError;
-        m_impl->lastFrameReport.recoveryError = m_impl->recoveryError;
-        m_impl->lastFrameResult.code = RuntimeFrameResultCode::Failed;
-        m_impl->lastFrameResult.firstError = MakeRuntimeError(
-            ErrorCode::InvalidState, "world quarantined; explicit snapshot or level recovery required", 80u);
-        return Result<void>::Failure(m_impl->lastFrameResult.firstError);
+        return RejectBeforeTick(*m_impl, MakeRuntimeError(
+            ErrorCode::InvalidState, "world quarantined; explicit snapshot or level recovery required", 80u), true);
     }
     if (m_impl->deviceLost || m_impl->device == nullptr || m_impl->device->IsLost() || m_impl->renderer.IsDeviceLost()) {
 #if NOVA_DIAG_ENABLE_HEAVY_TRACE
         m_impl->frameProfiler.OnDeviceLost();
 #endif
-        m_impl->lastFrameResult.code = RuntimeFrameResultCode::Failed;
-        m_impl->lastFrameResult.firstError =
-            MakeRuntimeError(ErrorCode::DeviceLost, "device lost; call RebindDevice before advancing frame", 20u);
-        return Result<void>::Failure(m_impl->lastFrameResult.firstError);
+        return RejectBeforeTick(*m_impl, MakeRuntimeError(
+            ErrorCode::DeviceLost, "device lost; call RebindDevice before advancing frame", 20u), true);
+    }
+    if (!isfinite(realDeltaSeconds)) {
+        return RejectBeforeTick(*m_impl, MakeRuntimeError(ErrorCode::InvalidArgument, "invalid frame delta", 20u), true);
     }
     if (m_impl->scriptLevels) {
         DriveScriptLevels(*this, *m_impl, true);
-        if (m_impl->worldQuarantined) return m_impl->lastStepError;
+        if (m_impl->worldQuarantined) return RejectBeforeTick(*m_impl, m_impl->lastStepError, true);
     }
     m_impl->ClearTransientError();
     m_impl->lastFrameResult = RuntimeFrameResult{};
@@ -3423,24 +3340,16 @@ Result<void> Runtime2DApp::StepFixedTicks(uint32_t count) noexcept {
         return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 22u));
     }
     if (m_impl->worldQuarantined) {
-        m_impl->SyncLastFrameReportFromKernel();
-        m_impl->lastFrameReport.committedSteps = 0u;
-        m_impl->lastFrameReport.requestedSteps = count;
-        m_impl->lastFrameReport.hasError = true;
-        m_impl->lastFrameReport.worldQuarantined = true;
-        m_impl->lastFrameReport.firstError = m_impl->lastStepError;
-        m_impl->lastFrameReport.hasRecoveryError = m_impl->hasRecoveryError;
-        m_impl->lastFrameReport.recoveryError = m_impl->recoveryError;
-        return Result<void>::Failure(MakeRuntimeError(
-            ErrorCode::InvalidState, "world quarantined; explicit snapshot or level recovery required", 80u));
+        return RejectBeforeTick(*m_impl, MakeRuntimeError(
+            ErrorCode::InvalidState, "world quarantined; explicit snapshot or level recovery required", 80u), false, count);
     }
     if (m_impl->deviceLost || m_impl->device == nullptr || m_impl->device->IsLost() || m_impl->renderer.IsDeviceLost()) {
-        return Result<void>::Failure(
-            MakeRuntimeError(ErrorCode::DeviceLost, "device lost; call RebindDevice before stepping", 22u));
+        return RejectBeforeTick(*m_impl, MakeRuntimeError(
+            ErrorCode::DeviceLost, "device lost; call RebindDevice before stepping", 22u), false, count);
     }
     if (m_impl->scriptLevels) {
         DriveScriptLevels(*this, *m_impl, true);
-        if (m_impl->worldQuarantined) return m_impl->lastStepError;
+        if (m_impl->worldQuarantined) return RejectBeforeTick(*m_impl, m_impl->lastStepError, false, count);
     }
     m_impl->ClearTransientError();
     m_impl->presentingExplicitTick = true;
@@ -3541,6 +3450,14 @@ Result<void> Runtime2DApp::SetSuspendReason(HostSuspendReason reason, bool activ
         return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 23u));
     }
     const pal::SuspendReason palReason = ToPalSuspendReason(reason);
+    if (palReason == pal::SuspendReason::DeviceLost && !active &&
+        (m_impl->deviceLost || m_impl->pendingDeviceRecoveryGen != 0u)) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "device redraw pending", 23u));
+    }
+    if (palReason == pal::SuspendReason::DeviceLost && active && m_impl->pendingDeviceRecoveryGen != 0u) {
+        OnDeviceLost();
+        return m_impl->lastReleaseKeysResult;
+    }
     if (palReason == pal::SuspendReason::None) {
         return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidArgument, "invalid HostSuspendReason", 23u));
     }
@@ -3754,11 +3671,8 @@ Result<void> Runtime2DApp::RebindDevice(rhi::IDevice* newDevice, IReadbackProvid
     }
 
     m_impl->deviceLost = false;
-    if (recoveryGen != 0u && m_impl->hostServices) {
-        (void)m_impl->hostServices->lifecycle.CompleteDeviceRecovery(recoveryGen, true);
-    }
+    // StageRenderImpl releases the lifecycle barrier after the replacement's first complete frame.
     SyncWave12HapticsLifecycle(*m_impl);
-    m_impl->pendingDeviceRecoveryGen = 0u;
     m_impl->hasRenderError = false;
     m_impl->lastStepError = Error{};
     m_impl->lastFatalError[0] = '\0';
@@ -3982,13 +3896,8 @@ bool Runtime2DApp::DrainRetainedMemory() noexcept {
             return m_impl == nullptr && m_retainedImplStorage == nullptr;
         }
 #if NOVA_DIAG_ENABLE_HEAVY_TRACE
-        if (IsInitialized()) {
-            MemoryTrimResult trimSnap{};
-            bool hasTrim = false;
-            ObserveRuntimeTrimStats(*this, m_impl, true, trimSnap, hasTrim);
-            if (m_telemetryCollector != nullptr) {
-                PublishSubsystemTelemetry();
-            }
+        if (IsInitialized() && m_telemetryCollector != nullptr) {
+            PublishSubsystemTelemetry();
         }
 #endif
         return drained;
@@ -4512,6 +4421,12 @@ bool Runtime2DApp::CompleteAsyncRead(RuntimeAsyncReadTicket ticket, ErrorCode er
         return m_impl->hostServices->asyncQueue.CompleteFromProducer(
             pt, Result<Array<uint8_t>>::Failure(MakeRuntimeError(err, "async read producer error", 105u)));
     }
+    const auto valid = m_impl->hostServices->asyncQueue.ValidateProducerTicket(pt, payload.Size());
+    if (!valid) {
+        // Retired producers still owe the queue one completion to release their reservation.
+        return m_impl->hostServices->asyncQueue.CompleteFromProducer(
+            pt, Result<Array<uint8_t>>::Failure(valid.GetError()));
+    }
     Array<uint8_t> copy(m_impl->allocator);
     if (!payload.IsEmpty()) {
         if (payload.Data() == nullptr || !copy.Reserve(payload.Size())) {
@@ -4795,15 +4710,12 @@ void Runtime2DApp::PublishSubsystemTelemetry() noexcept {
 
     // 5. MemoryResidencyTelemetry (live 8-bucket allocation size histogram + host trim stats).
     MemoryTrimResult lastTrim{};
-    bool hasTrim = false;
-    ObserveRuntimeTrimStats(*this, m_impl, false, lastTrim, hasTrim);
     diag::MemoryResidencyTelemetry memSnap{};
     bool hasResidency = false;
     {
         TelemetrySpinGuard guard(gTelemetryResidencyLock);
-        if (QueryRuntime2DMemoryResidencyReport(*this, gTelemetryResidencyScratch)) {
-            lastTrim.refusedHostReturnRetries = gTelemetryResidencyScratch.GlobalRefusedFreeRetryCount();
-            memSnap = diag::BuildMemoryResidencyTelemetry(&gTelemetryResidencyScratch, hasTrim ? &lastTrim : nullptr);
+        if (QueryRuntime2DMemoryTelemetry(*this, gTelemetryResidencyScratch, lastTrim)) {
+            memSnap = diag::BuildMemoryResidencyTelemetry(&gTelemetryResidencyScratch, &lastTrim);
             hasResidency = true;
         }
     }

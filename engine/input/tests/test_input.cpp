@@ -336,6 +336,8 @@ struct Trace {
 };
 #if defined(__GNUC__) || defined(__clang__)
 #define NOVA_TEST_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define NOVA_TEST_NOINLINE __declspec(noinline)
 #else
 #define NOVA_TEST_NOINLINE
 #endif
@@ -1420,6 +1422,21 @@ void Wave9InputUpgrades(AllocatorContext a) {
         NOVA_CHECK(router.BindingCode(201) == ControlCode(PhysicalKey::Space));
         NOVA_CHECK(router.UnregisterProfile("gamepad"));
         NOVA_CHECK(router.ProfileCount() == 2u && !router.HasProfile("gamepad"));
+        BindingProfileDef replacement[] = {{"one", {altBindings, 4}}, {"one", {gamepadBindings, 4}}};
+        NOVA_CHECK(router.ReplaceProfiles({replacement, 2}, "one").Code() == ErrorCode::DuplicateKey);
+        replacement[1].name = "two";
+        NOVA_CHECK(router.ReplaceProfiles({replacement, 2}, "missing").Code() == ErrorCode::NotFound);
+        NOVA_CHECK(router.BeginRebind());
+        NOVA_CHECK(router.ReplaceProfiles({replacement, 2}, "one").Code() == ErrorCode::InvalidState);
+        router.RollbackRebind();
+        NOVA_CHECK(router.ActiveProfile() == "default" && router.HasProfile("alternate"));
+        NOVA_CHECK(router.BindingCode(201) == ControlCode(PhysicalKey::Space));
+        NOVA_CHECK(router.ReplaceProfiles({replacement, 2}, "one"));
+        NOVA_CHECK(router.ActiveProfile() == "one" && !router.HasProfile("default"));
+        NOVA_CHECK(router.BindingCode(301) == ControlCode(PhysicalKey::KeyF));
+        NOVA_CHECK(router.SwitchProfile("two") && router.BindingCode(401) == 2u);
+        NOVA_CHECK(router.ReplaceProfiles({replacement, 1}));
+        NOVA_CHECK(router.ActiveProfile().IsEmpty() && !router.HasProfile("two") && router.BindingCode(401) == 2u);
     }
 
     // 3. Radial & axial analog stick shaping (ShapeAnalogStick2D + Calibration::responseGamma).
@@ -1750,14 +1767,6 @@ void Wave9InputUpgrades(AllocatorContext a) {
 
     Pass("W9-C14");
 }
-
-#if defined(__clang__) || defined(__GNUC__)
-#define NOVA_TEST_NOINLINE __attribute__((noinline))
-#elif defined(_MSC_VER)
-#define NOVA_TEST_NOINLINE __declspec(noinline)
-#else
-#define NOVA_TEST_NOINLINE
-#endif
 
 NOVA_TEST_NOINLINE void Core02IntraStepOrderAndTimestamp(AllocatorContext a, const ActionMap& c2Map) {
     constexpr uint64_t kMs = 1000000ULL;

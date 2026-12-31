@@ -361,36 +361,17 @@ void FormatZIndex(int32_t value, char (&buf)[16]) noexcept {
     return true;
 }
 
-[[nodiscard]] bool AppendToArena(Array<char>& arena, StringView src, size_t& outOffset, size_t& outLen) noexcept {
-    outOffset = arena.Size();
-    outLen = src.Size();
-    if (outLen == 0u) {
-        return true;
-    }
-    if (src.Data() == nullptr) {
-        return false;
-    }
-    const size_t needed = outOffset + outLen;
-    if (needed < outOffset) {
-        return false;
-    }
-    if (needed > arena.Capacity()) {
-        size_t nextCap = arena.Capacity() == 0u ? 128u : arena.Capacity() * 2u;
-        while (nextCap < needed) {
-            if (nextCap > (static_cast<size_t>(-1) / 2u)) {
-                nextCap = needed;
-                break;
-            }
-            nextCap *= 2u;
+void ReplaceTextChildren(Rml::Element& element, Rml::ElementPtr text) noexcept {
+    while (element.GetNumChildren(true) > 0) {
+        Rml::Element* child = element.GetChild(element.GetNumChildren(true) - 1);
+        if (child == nullptr) {
+            break;
         }
-        if (!arena.Reserve(nextCap)) {
-            return false;
-        }
+        (void)element.RemoveChild(child);
     }
-    for (size_t i = 0u; i < outLen; ++i) {
-        (void)arena.TryPushBack(src.Data()[i]);
+    if (text) {
+        (void)element.AppendChild(std::move(text));
     }
-    return true;
 }
 
 // Injection-free plain text assignment: removes all existing child nodes and inserts a literal
@@ -405,20 +386,11 @@ void SetElementPlainText(Rml::ElementDocument* doc, Rml::Element* el, StringView
         }
         return;
     }
-    while (el->GetNumChildren(true) > 0) {
-        Rml::Element* child = el->GetChild(el->GetNumChildren(true) - 1);
-        if (child == nullptr) {
-            break;
-        }
-        Rml::ElementPtr removed = el->RemoveChild(child);
-        removed.reset();
-    }
+    Rml::ElementPtr textNode;
     if (utf8Text.Data() != nullptr && utf8Text.Size() > 0u && doc != nullptr) {
-        Rml::ElementPtr textNode = doc->CreateTextNode(MakeRmlString(utf8Text));
-        if (textNode) {
-            (void)el->AppendChild(std::move(textNode));
-        }
+        textNode = doc->CreateTextNode(MakeRmlString(utf8Text));
     }
+    ReplaceTextChildren(*el, std::move(textNode));
 }
 
 [[nodiscard]] bool ReadElementLocaleKey(const Rml::Element* el, UiFixedText<128>& outKey) noexcept {
@@ -710,18 +682,14 @@ struct StepDedupKey {
 };
 
 struct PendingElementLocaleUpdate {
-    Rml::ElementDocument* doc = nullptr;
-    Rml::Element* element = nullptr;
-    size_t textOffset = 0u;
-    size_t textLen = 0u;
-    bool isCandidateDoc = false;
+    Rml::ObserverPtr<Rml::Element> element;
+    Rml::ElementPtr text;
 };
 
 struct PendingFieldLocaleUpdate {
-    DynamicModel* model = nullptr;
-    DynamicField* field = nullptr;
-    size_t textOffset = 0u;
-    size_t textLen = 0u;
+    DynamicModel* model;
+    DynamicField* field;
+    String text;
 };
 
 // ---- Theme, Toast, Tab, and Modal Confirm Guard Internal Types (lazily allocated) ----
@@ -1175,8 +1143,6 @@ struct UiWindowStackImpl {
     uint64_t nextCloseRequestSeq = 0u;
     uint64_t nextDocumentVersion = 0u;
     uint64_t textureInvalidationEpoch = 0u;
-    bool deferBeginHitValidation = false;
-    bool suppressCommitTextureInvalidation = false;
 
     // Cross-scene transition & OS/system interruption state.
     uint64_t currentSceneEpoch = 0u;
@@ -1264,6 +1230,15 @@ struct UiWindowStackImpl {
     StagedRefreshSlot* stagedSlots = nullptr;
     uint32_t stagedCapacity = 0u;
     uint32_t stagedCount = 0u;
+    Array<PendingElementLocaleUpdate> stagedElements;
+    Array<PendingFieldLocaleUpdate> stagedFields;
+
+    [[nodiscard]] Result<void> StageLocaleText(StringView localeTag) noexcept;
+    void ApplyStagedText() noexcept;
+    void ResetStagedText() noexcept {
+        stagedElements.Reset();
+        stagedFields.Reset();
+    }
 
     // Bounded external-texture invalidation event ring (zero heap allocations during close/pop!).
     FixedArray<UiTextureInvalidationEvent, kMaxInvalidationQueue> invalidationQueue{};
@@ -1310,7 +1285,8 @@ struct UiWindowStackImpl {
     }
 
     explicit UiWindowStackImpl(AllocatorContext alloc) noexcept
-        : allocator(alloc), dynamicModels(alloc), actionQueue(alloc), stepDedup(alloc) {
+        : allocator(alloc), stagedElements(alloc), stagedFields(alloc), dynamicModels(alloc),
+          actionQueue(alloc), stepDedup(alloc) {
         for (uint32_t i = 0; i < UiWindowStack::kMaxWindowStackDepth; ++i) {
             slotPtrs[i] = nullptr;
             slotGenerations[i] = 1u;
@@ -2282,6 +2258,7 @@ struct UiWindowStackImpl {
             }
             FreeStagedSlots();
         }
+        ResetStagedText();
         stagedInvalidated = true;
         stagedValidated = false;
         ++stats.localeMidCloseInvalidations;
@@ -2693,6 +2670,7 @@ struct UiWindowStackImpl {
     }
 
     void CleanupStagedRefresh(Rml::Context* rmlCtx, bool flushUpdate) noexcept {
+        ResetStagedText();
         if (stagedSlots != nullptr) {
             for (uint32_t i = 0; i < stagedCount; ++i) {
                 if (stagedSlots[i].candidateDoc != nullptr) {
@@ -6628,10 +6606,10 @@ Result<void> UiWindowStack::BeginLocaleRefresh(const UiLocaleRefreshRequest& req
     if (rmlCtx == nullptr) {
         return Result<void>::Failure(MakeStackError(ErrorCode::InvalidHandle, "UI context is no longer alive", 3));
     }
-    if (request.localeTag.IsEmpty()) {
+    if (request.localeTag.IsEmpty() || request.localeTag.Size() >= 64u || !IsValidUtf8NoNul(request.localeTag)) {
         ++m_impl->stats.localeRefreshFailures;
         ++m_impl->stats.localeRollbacks;
-        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidArgument, "localeTag cannot be empty", 4));
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidArgument, "localeTag invalid or empty", 4));
     }
 
     // Verify all overrides refer to live Active windows and fit requiredHitElementIds cap before staging anything.
@@ -6799,7 +6777,7 @@ Result<void> UiWindowStack::BeginLocaleRefresh(const UiLocaleRefreshRequest& req
 
             // C15-01 §5.2 item 2: verify critical interactive elements with IsHitTarget semantics!
             const bool willBeVisible = static_cast<int32_t>(i) >= exclusiveBase;
-            if (!m_impl->deferBeginHitValidation && willBeVisible &&
+            if (m_impl->localeResolver.resolveText == nullptr && willBeVisible &&
                 (st.requiredHitCount > 0u || request.verifyCriticalHitTargets)) {
                 Result<void> hitValid = m_impl->ValidateCandidateHitTargets(
                     rmlCtx, st.candidateDoc, st.requiredHitIds, st.requiredHitCount, ws.defaultFocusElementId.View(),
@@ -6826,6 +6804,16 @@ Result<void> UiWindowStack::BeginLocaleRefresh(const UiLocaleRefreshRequest& req
         }
     }
 
+    // Resolve once against the requested locale, before any checked consumer is allowed to publish.
+    if (m_impl->localeResolver.resolveText != nullptr) {
+        const auto prepared = m_impl->StageLocaleText(request.localeTag);
+        if (prepared.IsErr()) {
+            m_impl->CleanupStagedRefresh(rmlCtx, true);
+            ++m_impl->stats.localeRefreshFailures;
+            ++m_impl->stats.localeRollbacks;
+            return prepared;
+        }
+    }
     m_impl->hasPendingRefresh = true;
     m_impl->stagedInvalidated = false;
     m_impl->stagedValidated = false;
@@ -6904,6 +6892,12 @@ Result<void> UiWindowStack::ValidateBeforeCommitLocaleRefresh(uint64_t expectedL
         }
     }
 
+    for (const auto& update : m_impl->stagedElements) {
+        if (!update.element) {
+            m_impl->stagedValidated = false;
+            return MakeStackError(ErrorCode::StaleLease, "localized element removed before commit", 12);
+        }
+    }
     m_impl->stagedValidated = true;
     return Result<void>::Success();
 }
@@ -6976,6 +6970,7 @@ void UiWindowStack::CommitValidatedLocaleRefreshNoFail() noexcept {
         m_impl->FreeStagedSlots();
     }
 
+    m_impl->ApplyStagedText();
     m_impl->activeLocaleTag = m_impl->stagedLocaleTag;
     m_impl->activeLocaleGeneration = m_impl->stagedLocaleGeneration;
     m_impl->stagedCount = 0u;
@@ -7003,9 +6998,7 @@ void UiWindowStack::CommitValidatedLocaleRefreshNoFail() noexcept {
         }
     }
     m_impl->UpdateResourcePeaks();
-    if (!m_impl->suppressCommitTextureInvalidation) {
-        m_impl->EmitTextureInvalidation(UiTextureInvalidationReason::LocaleChanged, UiWindowHandle{}, StringView());
-    }
+    m_impl->EmitTextureInvalidation(UiTextureInvalidationReason::LocaleChanged, UiWindowHandle{}, StringView());
 }
 
 Result<void> UiWindowStack::CommitLocaleRefresh() noexcept {
@@ -7050,281 +7043,122 @@ Result<void> UiWindowStack::SetLocale(StringView localeTag, uint64_t localeGener
     if (!IsInitialized()) {
         return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
     }
-    if (m_impl->hasPendingRefresh && !m_impl->stagedInvalidated) {
-        return Result<void>::Failure(
-            MakeStackError(ErrorCode::InvalidState, "cannot call SetLocale while locale refresh is pending", 2));
-    }
-    Rml::Context* rmlCtx = m_impl->ResolveLiveRmlContext();
-    if (rmlCtx == nullptr) {
-        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidHandle, "UI context is no longer alive", 3));
-    }
-    if (localeTag.IsEmpty() || localeTag.Size() >= 64u || !IsValidUtf8NoNul(localeTag)) {
-        ++m_impl->stats.localeRefreshFailures;
-        ++m_impl->stats.localeRollbacks;
-        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidArgument, "localeTag invalid or empty", 4));
-    }
-
     const uint64_t nextGen =
         (localeGeneration != 0u) ? localeGeneration : (m_impl->activeLocaleGeneration + 1u);
 
-    const bool hasRefresh = (optionalRefresh != nullptr);
-    UiLocaleRefreshRequest req{};
-    if (hasRefresh) {
-        req = *optionalRefresh;
-        if (req.localeTag.IsEmpty()) {
-            req.localeTag = localeTag;
-        }
-        if (req.localeGeneration == 0u) {
-            req.localeGeneration = nextGen;
-        }
-        // Defer hit-target validation until after candidate docs are localized when a resolver is active.
-        m_impl->deferBeginHitValidation = (m_impl->localeResolver.resolveText != nullptr);
-        const Result<void> beginRes = BeginLocaleRefresh(req);
-        m_impl->deferBeginHitValidation = false;
-        if (beginRes.IsErr()) {
-            return beginRes;
-        }
+    UiLocaleRefreshRequest request = optionalRefresh != nullptr ? *optionalRefresh : UiLocaleRefreshRequest{};
+    if ((!request.localeTag.IsEmpty() && request.localeTag != localeTag) ||
+        (request.localeGeneration != 0u && localeGeneration != 0u && request.localeGeneration != localeGeneration)) {
+        return MakeStackError(ErrorCode::InvalidArgument, "conflicting locale refresh identity", 5);
     }
+    request.localeTag = localeTag;
+    if (request.localeGeneration == 0u) {
+        request.localeGeneration = nextGen;
+    }
+    return RefreshLocaleAndStyles(request);
+}
 
-    auto failAndRollback = [&](const Error& err) noexcept -> Result<void> {
-        if (hasRefresh) {
-            RollbackLocaleRefresh();
-            ++m_impl->stats.localeRefreshFailures;
-        } else {
-            ++m_impl->stats.localeRefreshFailures;
-            ++m_impl->stats.localeRollbacks;
+Result<void> UiWindowStackImpl::StageLocaleText(StringView localeTag) noexcept {
+    Array<Rml::Element*> traversal(allocator);
+    for (uint32_t i = 0u; i < stagedCount; ++i) {
+        const StagedRefreshSlot& slot = stagedSlots[i];
+        Rml::ElementDocument* doc = slot.replaceDocument ? slot.candidateDoc : slotPtrs[slot.slotIndex]->document;
+        if (doc == nullptr) {
+            return MakeStackError(ErrorCode::InvalidState, "locale document missing", 4);
         }
-        return Result<void>::Failure(err);
-    };
-
-    // Phase 1: Stage & validate all element and DataModel text resolutions into an owned arena
-    // BEFORE mutating any live DOM/models! Protects against scratch-buffer UiLocaleResolver reuse.
-    Array<char> resolvedArena(m_impl->allocator);
-    Array<PendingElementLocaleUpdate> elemUpdates(m_impl->allocator);
-    Array<PendingFieldLocaleUpdate> fieldUpdates(m_impl->allocator);
-
-    if (m_impl->localeResolver.resolveText != nullptr) {
-        Array<Rml::Element*> traverseStack(m_impl->allocator);
-        for (uint32_t i = 0u; i < m_impl->count; ++i) {
-            Rml::ElementDocument* targetDoc = nullptr;
-            bool isCandidateDoc = false;
-            if (hasRefresh && m_impl->stagedSlots != nullptr && i < m_impl->stagedCount &&
-                m_impl->stagedSlots[i].active && m_impl->stagedSlots[i].replaceDocument &&
-                m_impl->stagedSlots[i].candidateDoc != nullptr) {
-                targetDoc = m_impl->stagedSlots[i].candidateDoc;
-                isCandidateDoc = true;
-            } else {
-                WindowSlot* ws = m_impl->slotPtrs[m_impl->order[i]];
-                if (ws == nullptr || ws->state != UiWindowState::Active || ws->document == nullptr) {
-                    continue;
+        if ((traversal.Capacity() == 0u && !traversal.Reserve(32u)) || !traversal.TryPushBack(doc)) {
+            return MakeStackError(ErrorCode::OutOfMemory, "relocalize traversal OOM", 5);
+        }
+        while (!traversal.IsEmpty()) {
+            Rml::Element* element = traversal.Data()[traversal.Size() - 1u];
+            traversal.PopBack();
+            UiFixedText<128> key{};
+            if (ReadElementLocaleKey(element, key)) {
+                StringView resolved{};
+                if (!localeResolver.resolveText(localeResolver.userData, localeTag, key.View(), resolved)) {
+                    return MakeStackError(ErrorCode::NotFound, "SetLocale missing translation key for element", 6);
                 }
-                targetDoc = ws->document;
+                if (!IsValidUtf8NoNul(resolved)) {
+                    return MakeStackError(ErrorCode::InvalidArgument, "SetLocale invalid element text", 12);
+                }
+                // The resolver can reuse its scratch buffer on the very next call.
+                Rml::ElementPtr text;
+                if (!resolved.IsEmpty()) {
+                    text = doc->CreateTextNode(MakeRmlString(resolved));
+                    if (!text) {
+                        return MakeStackError(ErrorCode::OutOfMemory, "relocalize text node OOM", 7);
+                    }
+                }
+                if (slot.replaceDocument) {
+                    // Hidden candidates need their final layout before hit testing.
+                    ReplaceTextChildren(*element, std::move(text));
+                } else {
+                    PendingElementLocaleUpdate update{element->GetObserverPtr(), std::move(text)};
+                    if ((stagedElements.Size() == stagedElements.Capacity() &&
+                         !stagedElements.Reserve(stagedElements.Capacity() * 2u + 16u)) ||
+                        !stagedElements.TryPushBack(std::move(update))) {
+                        return MakeStackError(ErrorCode::OutOfMemory, "relocalize element stage OOM", 7);
+                    }
+                }
+                // Plain-text replacement owns the complete subtree, including any former descendants.
+                continue;
             }
-            traverseStack.Clear();
-            if (traverseStack.Capacity() == 0u && !traverseStack.Reserve(32u)) {
-                return failAndRollback(MakeStackError(ErrorCode::OutOfMemory, "relocalize traverse OOM", 5));
-            }
-            (void)traverseStack.TryPushBack(targetDoc);
-            while (!traverseStack.IsEmpty()) {
-                Rml::Element* cur = traverseStack.Data()[traverseStack.Size() - 1u];
-                traverseStack.PopBack();
-                if (cur == nullptr) {
-                    continue;
-                }
-                UiFixedText<128> key{};
-                if (ReadElementLocaleKey(cur, key)) {
-                    StringView resolved{};
-                    if (!m_impl->localeResolver.resolveText(m_impl->localeResolver.userData, localeTag, key.View(),
-                                                            resolved)) {
-                        return failAndRollback(
-                            MakeStackError(ErrorCode::NotFound, "SetLocale missing translation key for element", 6));
-                    }
-                    if (!IsValidUtf8NoNul(resolved)) {
-                        return failAndRollback(MakeStackError(
-                            ErrorCode::InvalidArgument, "SetLocale resolver returned invalid UTF-8 for element", 12));
-                    }
-                    size_t textOff = 0u;
-                    size_t textLen = 0u;
-                    if (!AppendToArena(resolvedArena, resolved, textOff, textLen)) {
-                        return failAndRollback(
-                            MakeStackError(ErrorCode::OutOfMemory, "relocalize arena OOM for element", 7));
-                    }
-                    if (elemUpdates.Size() >= elemUpdates.Capacity()) {
-                        const size_t nextCap = elemUpdates.Capacity() == 0u ? 16u : elemUpdates.Capacity() * 2u;
-                        if (!elemUpdates.Reserve(nextCap)) {
-                            return failAndRollback(
-                                MakeStackError(ErrorCode::OutOfMemory, "relocalize element stage OOM", 7));
-                        }
-                    }
-                    (void)elemUpdates.TryPushBack(
-                        PendingElementLocaleUpdate{targetDoc, cur, textOff, textLen, isCandidateDoc});
-                }
-                const int childCount = cur->GetNumChildren(false);
-                for (int c = childCount - 1; c >= 0; --c) {
-                    Rml::Element* child = cur->GetChild(c);
-                    if (child != nullptr && child->GetTagName() != "#text") {
-                        if (traverseStack.Size() >= traverseStack.Capacity()) {
-                            if (!traverseStack.Reserve(traverseStack.Capacity() * 2u + 16u)) {
-                                return failAndRollback(
-                                    MakeStackError(ErrorCode::OutOfMemory, "relocalize traverse grow OOM", 8));
-                            }
-                        }
-                        (void)traverseStack.TryPushBack(child);
+            for (int c = element->GetNumChildren(false) - 1; c >= 0; --c) {
+                Rml::Element* child = element->GetChild(c);
+                if (child != nullptr && child->GetTagName() != "#text") {
+                    if ((traversal.Size() == traversal.Capacity() &&
+                         !traversal.Reserve(traversal.Capacity() * 2u)) || !traversal.TryPushBack(child)) {
+                        return MakeStackError(ErrorCode::OutOfMemory, "relocalize traversal grow OOM", 8);
                     }
                 }
             }
         }
-
-        for (size_t m = 0u; m < m_impl->dynamicModels.Size(); ++m) {
-            DynamicModel* model = m_impl->dynamicModels.Data()[m];
-            for (size_t f = 0u; f < model->fields.Size(); ++f) {
-                DynamicField* fld = model->fields.Data()[f];
-                if (fld->kind == UiFieldType::Text && fld->hasLocaleKey) {
-                    StringView resolved{};
-                    if (!m_impl->localeResolver.resolveText(m_impl->localeResolver.userData, localeTag,
-                                                            fld->localeKey.View(), resolved)) {
-                        return failAndRollback(MakeStackError(
-                            ErrorCode::NotFound, "SetLocale missing translation key for model field", 9));
-                    }
-                    if (!IsValidUtf8NoNul(resolved)) {
-                        return failAndRollback(MakeStackError(
-                            ErrorCode::InvalidArgument, "SetLocale resolver returned invalid UTF-8 for model field",
-                            13));
-                    }
-                    size_t textOff = 0u;
-                    size_t textLen = 0u;
-                    if (!AppendToArena(resolvedArena, resolved, textOff, textLen)) {
-                        return failAndRollback(
-                            MakeStackError(ErrorCode::OutOfMemory, "relocalize arena OOM for field", 10));
-                    }
-                    if (fieldUpdates.Size() >= fieldUpdates.Capacity()) {
-                        const size_t nextCap = fieldUpdates.Capacity() == 0u ? 16u : fieldUpdates.Capacity() * 2u;
-                        if (!fieldUpdates.Reserve(nextCap)) {
-                            return failAndRollback(
-                                MakeStackError(ErrorCode::OutOfMemory, "relocalize field stage OOM", 10));
-                        }
-                    }
-                    // Pre-reserve field String capacity so Phase 2 commit cannot fail OOM!
-                    if (fld->textValue.View() != resolved && !fld->textValue.Reserve(resolved.Size())) {
-                        return failAndRollback(
-                            MakeStackError(ErrorCode::OutOfMemory, "relocalize field buffer OOM", 11));
-                    }
-                    (void)fieldUpdates.TryPushBack(PendingFieldLocaleUpdate{model, fld, textOff, textLen});
-                }
+        if (slot.replaceDocument) {
+            doc->UpdateDocument();
+        }
+    }
+    for (DynamicModel* model : dynamicModels) {
+        for (DynamicField* field : model->fields) {
+            if (field->kind != UiFieldType::Text || !field->hasLocaleKey) {
+                continue;
+            }
+            StringView resolved{};
+            if (!localeResolver.resolveText(localeResolver.userData, localeTag, field->localeKey.View(), resolved)) {
+                return MakeStackError(ErrorCode::NotFound, "SetLocale missing translation key for model field", 9);
+            }
+            if (!IsValidUtf8NoNul(resolved)) {
+                return MakeStackError(ErrorCode::InvalidArgument, "SetLocale invalid model text", 13);
+            }
+            if (field->textValue.View() == resolved) {
+                continue;
+            }
+            PendingFieldLocaleUpdate update{model, field, String(allocator)};
+            if (!update.text.TryAssign(resolved) ||
+                (stagedFields.Size() == stagedFields.Capacity() &&
+                 !stagedFields.Reserve(stagedFields.Capacity() * 2u + 16u)) ||
+                !stagedFields.TryPushBack(std::move(update))) {
+                return MakeStackError(ErrorCode::OutOfMemory, "relocalize field stage OOM", 10);
             }
         }
     }
-
-    auto arenaSlice = [&resolvedArena](size_t off, size_t len) noexcept -> StringView {
-        if (len == 0u) {
-            return StringView();
-        }
-        return StringView(resolvedArena.Data() + off, len);
-    };
-
-    const UiFixedText<64> prevFocusedWindowId = m_impl->focusedWindowId;
-
-    if (hasRefresh) {
-        // Apply staged localization to offscreen candidate documents BEFORE hit-target validation & commit!
-        for (size_t i = 0u; i < elemUpdates.Size(); ++i) {
-            const PendingElementLocaleUpdate& u = elemUpdates.Data()[i];
-            if (u.isCandidateDoc) {
-                SetElementPlainText(u.doc, u.element, arenaSlice(u.textOffset, u.textLen));
-            }
-        }
-        if (m_impl->stagedSlots != nullptr) {
-            for (uint32_t i = 0u; i < m_impl->stagedCount; ++i) {
-                if (m_impl->stagedSlots[i].active && m_impl->stagedSlots[i].replaceDocument &&
-                    m_impl->stagedSlots[i].candidateDoc != nullptr) {
-                    m_impl->stagedSlots[i].candidateDoc->UpdateDocument();
-                }
-            }
-        }
-        const Result<void> validRes = ValidateBeforeCommitLocaleRefresh(req.localeGeneration, m_impl->surfaceVersion);
-        if (validRes.IsErr()) {
-            return failAndRollback(validRes.GetError());
-        }
-
-        // Phase 2: Atomic commit (suppress inner LocaleChanged until live docs & models are also updated).
-        m_impl->suppressCommitTextureInvalidation = true;
-        CommitValidatedLocaleRefreshNoFail();
-        m_impl->suppressCommitTextureInvalidation = false;
-
-        bool appliedPostCommit = false;
-        for (size_t i = 0u; i < elemUpdates.Size(); ++i) {
-            const PendingElementLocaleUpdate& u = elemUpdates.Data()[i];
-            if (!u.isCandidateDoc) {
-                SetElementPlainText(u.doc, u.element, arenaSlice(u.textOffset, u.textLen));
-                appliedPostCommit = true;
-            }
-        }
-        for (size_t i = 0u; i < fieldUpdates.Size(); ++i) {
-            const PendingFieldLocaleUpdate& u = fieldUpdates.Data()[i];
-            const StringView text = arenaSlice(u.textOffset, u.textLen);
-            if (u.field->textValue.View() != text) {
-                (void)u.field->textValue.TryAssign(text);
-                u.model->handle.DirtyVariable(Rml::String(u.field->name.CStr(), u.field->name.length));
-                ++m_impl->stats.dynamicModelDirtyNotifications;
-                appliedPostCommit = true;
-            }
-        }
-        ++m_impl->stats.autoRelocalizeCount;
-        if (appliedPostCommit) {
-            UiWindowStackBridge::FlushContextUpdate(*m_impl->ui, m_impl->context);
-            m_impl->SyncVisibilityAndZOrder();
-            m_impl->RestoreFocusPreservingWindow(rmlCtx, prevFocusedWindowId.View(), true);
-            for (uint32_t i = 0u; i < m_impl->count; ++i) {
-                m_impl->RestoreScrollState(*m_impl->slotPtrs[m_impl->order[i]]);
-            }
-            m_impl->SyncUiSystemContext(rmlCtx, true);
-        }
-        m_impl->UpdateResourcePeaks();
-        m_impl->EmitTextureInvalidation(UiTextureInvalidationReason::LocaleChanged, UiWindowHandle{}, StringView());
-        return Result<void>::Success();
-    }
-
-    // Phase 2 (in-place relocalization): preserve scroll/focus, cancel active capture, apply plain text & model updates!
-    for (uint32_t i = 0u; i < m_impl->count; ++i) {
-        m_impl->SaveScrollState(*m_impl->slotPtrs[m_impl->order[i]]);
-    }
-    if (m_impl->count > 0u) {
-        const int32_t focusOrderIdx = m_impl->FindOrderIndexById(prevFocusedWindowId.View());
-        if (focusOrderIdx >= 0) {
-            m_impl->SaveCurrentWindowFocus(rmlCtx,
-                                           *m_impl->slotPtrs[m_impl->order[static_cast<uint32_t>(focusOrderIdx)]]);
-        }
-    }
-    m_impl->CancelActivePointerCapture(true, true, true);
-
-    for (size_t i = 0u; i < elemUpdates.Size(); ++i) {
-        const PendingElementLocaleUpdate& u = elemUpdates.Data()[i];
-        SetElementPlainText(u.doc, u.element, arenaSlice(u.textOffset, u.textLen));
-    }
-    for (size_t i = 0u; i < fieldUpdates.Size(); ++i) {
-        const PendingFieldLocaleUpdate& u = fieldUpdates.Data()[i];
-        const StringView text = arenaSlice(u.textOffset, u.textLen);
-        if (u.field->textValue.View() != text) {
-            (void)u.field->textValue.TryAssign(text);
-            u.model->handle.DirtyVariable(Rml::String(u.field->name.CStr(), u.field->name.length));
-            ++m_impl->stats.dynamicModelDirtyNotifications;
-        }
-    }
-
-    m_impl->activeLocaleTag.Assign(localeTag);
-    m_impl->activeLocaleGeneration = nextGen;
-    ++m_impl->stats.localeRefreshSuccesses;
-    ++m_impl->stats.autoRelocalizeCount;
-
-    UiWindowStackBridge::FlushContextUpdate(*m_impl->ui, m_impl->context);
-    m_impl->SyncVisibilityAndZOrder();
-    m_impl->RestoreFocusPreservingWindow(rmlCtx, prevFocusedWindowId.View(), true);
-    for (uint32_t i = 0u; i < m_impl->count; ++i) {
-        m_impl->RestoreScrollState(*m_impl->slotPtrs[m_impl->order[i]]);
-    }
-    m_impl->SyncUiSystemContext(rmlCtx, true);
-    m_impl->UpdateResourcePeaks();
-    m_impl->EmitTextureInvalidation(UiTextureInvalidationReason::LocaleChanged, UiWindowHandle{}, StringView());
     return Result<void>::Success();
+}
+
+void UiWindowStackImpl::ApplyStagedText() noexcept {
+    for (auto& update : stagedElements) {
+        if (update.element) {
+            ReplaceTextChildren(*update.element.get(), std::move(update.text));
+        }
+    }
+    for (auto& update : stagedFields) {
+        update.field->textValue = std::move(update.text);
+        update.model->handle.DirtyVariable(MakeRmlString(update.field->name.View()));
+        ++stats.dynamicModelDirtyNotifications;
+    }
+    if (localeResolver.resolveText != nullptr) {
+        ++stats.autoRelocalizeCount;
+    }
+    ResetStagedText();
 }
 
 bool UiWindowStack::HasPendingLocaleRefresh() const noexcept { return IsInitialized() && m_impl->hasPendingRefresh; }

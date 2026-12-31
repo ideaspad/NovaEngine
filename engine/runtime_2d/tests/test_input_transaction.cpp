@@ -141,6 +141,8 @@ bool ChordIsolation(HeapAllocator& heap) noexcept {
                 app.OnDeviceLost();
                 CHECK(app.FeedKey(held, false).Code() == ErrorCode::DeviceLost);
                 CHECK(app.RebindDevice(replacement.Value().Get()));
+                CHECK(app.IsHostBlocked() && app.RenderFrame() && !app.IsHostBlocked());
+                replacement.Value()->CompleteAllSubmissions();
             }
             const bool stale = reason == Exit::Close || reason == Exit::Restart;
             if (!stale || held != left) CHECK(key(left, true, true));

@@ -45,11 +45,18 @@ Status DispatchLine(Channel& channel, const Project* project, const char* line, 
     }
     channel.busy = true;
     detail::ProjectCall call{project};
+    detail::ImagePart part{};
     Reply reply{};
     Request request{};
     if (line && size && size <= kCommandBytes &&
-        detail::Parse(line, size, request, project ? &call : nullptr) == Status::Ok) {
+        detail::Parse(line, size, request, project ? &call : nullptr, &part) == Status::Ok) {
         detail::Process(channel, request, reply, project ? &call : nullptr);
+        if (reply.image && part.count && uint64_t{part.first} + part.count > reply.view.bytes / 4) {
+            reply.image = false;
+            reply.view = {};
+            reply.result = "invalid";
+            reply.reason = "image_range";
+        }
     } else {
         reply.run = channel.host.run;
         reply.result = "invalid";
@@ -58,8 +65,8 @@ Status DispatchLine(Channel& channel, const Project* project, const char* line, 
     Properties observation{};
     const bool attached = project && reply.session;
     const bool unavailable = attached && project->observe(project->context, reply, observation) != Status::Ok;
-    Status status =
-        unavailable ? Status::Invalid : detail::Format(reply, out, capacity, used, attached ? &observation : nullptr);
+    Status status = unavailable ? Status::Invalid
+                                : detail::Format(reply, out, capacity, used, attached ? &observation : nullptr, &part);
     if (status == Status::Capacity || (attached && status == Status::Invalid)) {
         // Preserve correlation and the consumed sequence even if the project
         // cannot supply evidence. An already executed action cannot be undone.
@@ -109,7 +116,9 @@ Status Shutdown(Channel*& channel) noexcept {
         return Status::Reentrant;
     }
     channel->busy = true;
-    const Status status = detail::Disconnect(*channel);
+    // After Release the borrowed application may be gone. A reused runtime
+    // slot owns its own controller and must never receive the old detach.
+    const Status status = owner == Status::Ok ? detail::Disconnect(*channel) : owner;
     Close(channel->history);
     delete channel;
     channel = nullptr;

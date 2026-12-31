@@ -1231,7 +1231,8 @@ struct Runtime2DAppImpl {
     uint64_t (*monotonicClockNs)(void* ctx) noexcept = nullptr;
     mutable std::atomic<uint64_t> fallbackClockNs{0u};
 
-    MemoryAccounting memLedger{};
+    MemoryAccounting::HistogramStorage memHistograms{};
+    MemoryAccounting memLedger{memHistograms};
     TrackedMemorySession memSession;
     MemoryDomainId domRoot = kInvalidMemoryDomain;
     MemoryDomainId domRuntime = kInvalidMemoryDomain;
@@ -1535,6 +1536,8 @@ struct Runtime2DAppImpl {
     uint32_t lastLocalePrepareBoundWrites = 0u;
     bool windowStackLocaleAttached = false;
     Span<const UiWindowLocaleReloadItem> pendingWindowLocaleOverrides{};
+    // Borrowed only during synchronous LocalizationServer::SetActiveLocale.
+    const i18n::LocaleSnapshot* pendingWindowLocaleSnapshot = nullptr;
 
     class RuntimeWindowStackLocaleConsumer final
         : public ui::UiWindowStackLocaleConsumer<i18n::ICheckedLocaleConsumer, i18n::LocaleSnapshot> {

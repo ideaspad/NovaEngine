@@ -325,6 +325,8 @@ private:
     uint64_t m_next = 0;
     bool m_closed = false;
     bool m_pumping = false;
+    bool m_budgetDeferred = false;
+    uint8_t m_pumpStart = 0;
     AsyncReadMetrics m_metrics{};
 };
 

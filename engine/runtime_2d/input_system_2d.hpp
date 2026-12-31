@@ -289,10 +289,10 @@ private:
     static constexpr uint32_t kMaxActionAnalogCalibrations = input::kMaxActions;
     static constexpr uint64_t kDefaultStepDurationNs = 16666667ULL;
 
-    struct RegisteredProfileName {
+    struct RegisteredProfile {
         char data[input::kMaxProfileNameLength]{};
         uint32_t length = 0u;
-        bool used = false;
+        Array<RuntimeActionAnalogCalibration> calibrations{};
     };
 
     [[nodiscard]] uint64_t ResolveHostUs(uint64_t hostUs) noexcept;
@@ -300,9 +300,12 @@ private:
     [[nodiscard]] uint64_t CurrentBufferTick() const noexcept;
     [[nodiscard]] bool IsGamepadAxis2DBinding(uint32_t code) const noexcept;
     [[nodiscard]] bool FindGamepadAxis2DAction(uint32_t code, input::ActionId& outActionId) const noexcept;
-    void TrackRegisteredProfileName(StringView name) noexcept;
-    void UntrackRegisteredProfileName(StringView name) noexcept;
-    void ClearRegisteredProfileNames() noexcept;
+    [[nodiscard]] Result<void> PrepareProfile(StringView name, Span<const input::InputBinding> bindings,
+                                               RegisteredProfile& profile,
+                                               Array<input::InputBinding>& normalized) noexcept;
+    [[nodiscard]] RegisteredProfile* FindRegisteredProfile(StringView name) noexcept;
+    void ActivateProfileCalibration() noexcept;
+    void ClearRegisteredProfiles() noexcept;
     void RecordError(Error err) noexcept;
     void CountCancelEdges(const input::ActionFrame* frame) noexcept;
     void ClearTrackedPhysicalState() noexcept;
@@ -345,7 +348,7 @@ private:
     uint32_t m_actionAnalogCalibrationCount = 0u;
     RuntimeActionAnalogCalibration m_bindingAnalogCalibrations[kMaxActionAnalogCalibrations]{};
     uint32_t m_bindingAnalogCalibrationCount = 0u;
-    RegisteredProfileName m_registeredProfileNames[input::kMaxBindingProfiles]{};
+    RegisteredProfile m_registeredProfiles[input::kMaxBindingProfiles]{};
     bool m_analogStickShapingEnabled = true;
     input::ActionInputBuffer m_actionBuffer{};
     input::ActionInputBuffer m_actionBufferSnapshot{};

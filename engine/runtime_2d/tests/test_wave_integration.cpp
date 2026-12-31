@@ -1732,7 +1732,38 @@ bool VerifyWave9Painter2DProceduralShapesAndNineSlice(AllocatorContext alloc) no
     return true;
 }
 
-bool VerifyWave10LiveAssetResidencyReloadAndHostTrim(Runtime2DApp& app, AllocatorContext alloc) noexcept {
+// Refuse the first return during the targeted trim, including subsequent
+// attempts to return that same block. Other allocations remain independent.
+class TrimRefusalAllocator final : public IAllocator {
+public:
+    explicit TrimRefusalAllocator(HeapAllocator& heap) noexcept : m_heap(heap) {}
+
+    uint64_t InstanceId() const noexcept override { return m_id; }
+    void* Allocate(size_t bytes, size_t alignment) noexcept override { return m_heap.Allocate(bytes, alignment); }
+    bool Deallocate(void* ptr, size_t bytes, size_t alignment) noexcept override {
+        if (refuse.load()) {
+            void* expected = nullptr;
+            if (m_retained.compare_exchange_strong(expected, ptr) || expected == ptr) {
+                retainedBytes.store(bytes);
+                ++attempts;
+                return false;
+            }
+        }
+        return m_heap.Deallocate(ptr, bytes, alignment);
+    }
+
+    std::atomic<bool> refuse{false};
+    std::atomic<size_t> retainedBytes{0};
+    std::atomic<uint32_t> attempts{0};
+
+private:
+    HeapAllocator& m_heap;
+    const uint64_t m_id = NextAllocatorInstanceId();
+    std::atomic<void*> m_retained{nullptr};
+};
+
+bool VerifyWave10LiveAssetResidencyReloadAndHostTrim(Runtime2DApp& app, AllocatorContext alloc,
+                                                     TrimRefusalAllocator& hostAllocator) noexcept {
     // 1. Core UI/font assets MUST already be pinned at startup with 0 B budget overshoot.
     const auto initBd = QueryRuntime2DAssetResidencyBreakdown(app);
     CHECK(initBd.totalLiveCount >= 3u);
@@ -1814,6 +1845,8 @@ bool VerifyWave10LiveAssetResidencyReloadAndHostTrim(Runtime2DApp& app, Allocato
         CHECK(app.Renderer()->ResolveProjectTexture(kTexGuid) == gpuTexV1);
         const MemoryTrimResult inFlightTrim = TrimRuntime2DHostMemory(app, UINT64_MAX);
         CHECK(inFlightTrim.skippedPinnedPools >= 2u && inFlightTrim.failedPools == 0u);
+        CHECK(app.QueryTelemetryCollector()->CaptureSnapshot().memoryResidency.lastTrimSkippedPinnedPools ==
+              inFlightTrim.skippedPinnedPools);
         OK(RollbackRuntime2DProjectTextureReload(app, tx1Res.Value()));
         CHECK(QueryRuntime2DAssetResidencyBreakdown(app).pendingStagingBytes == 0u);
         CHECK(QueryRuntime2DAssetResidencyBreakdown(app).retiredLeaseBytes == 0u);
@@ -1876,6 +1909,9 @@ bool VerifyWave10LiveAssetResidencyReloadAndHostTrim(Runtime2DApp& app, Allocato
     CHECK(partialTrim.failedPools == 0u);
     CHECK(partialTrim.trimmedPools >= 1u);
     CHECK(partialTrim.reclaimedBytes >= 8192u);
+    const auto bounded = app.QueryTelemetryCollector()->CaptureSnapshot().memoryResidency;
+    CHECK(bounded.lastTrimSkippedPinnedPools == partialTrim.skippedPinnedPools);
+    CHECK(bounded.lastTrimReclaimedBytes == partialTrim.reclaimedBytes);
 
     const MemoryTrimResult fullTrim = TrimRuntime2DHostMemory(app, UINT64_MAX);
     CHECK(fullTrim.failedPools == 0u);
@@ -1894,12 +1930,42 @@ bool VerifyWave10LiveAssetResidencyReloadAndHostTrim(Runtime2DApp& app, Allocato
     OK(SetRuntime2DAssetPoolPinned(app, true));
     const MemoryTrimResult pinnedPoolTrim = TrimRuntime2DHostMemory(app, UINT64_MAX);
     CHECK(pinnedPoolTrim.skippedPinnedPools >= 2u && pinnedPoolTrim.failedPools == 0u);
+    const auto pinnedSample = app.QueryTelemetryCollector()->CaptureSnapshot().memoryResidency;
+    CHECK(pinnedSample.lastTrimSkippedPinnedPools == pinnedPoolTrim.skippedPinnedPools);
+    CHECK(pinnedSample.lastTrimReclaimedBytes == pinnedPoolTrim.reclaimedBytes);
     OK(SetRuntime2DAssetPoolPinned(app, false));
 
     // 7. QueryRuntime2DMemoryResidencyReport: real 5-domain hierarchy + 8-bucket AllocationSizeHistogram!
     auto memReport = MakeUnique<MemoryDomainResidencyReport>(alloc);
     CHECK(static_cast<bool>(memReport));
+    OK(RegisterRuntime2DCacheAsset(app, asset::AssetKey{7705u, asset::AssetType::Blob, 0u}, evictBlob.AsSpan(),
+                                   asset::AssetResidencyTier::Evictable));
+    hostAllocator.refuse.store(true);
+    const auto refusedTrim = TrimRuntime2DHostMemory(app, UINT64_MAX);
+    hostAllocator.refuse.store(false);
+    CHECK(refusedTrim.skippedPinnedPools >= 1u);
+    CHECK(hostAllocator.attempts.load() >= 2u && app.HasRetainedMemory());
     CHECK(QueryRuntime2DMemoryResidencyReport(app, *memReport));
+    CHECK(memReport->GlobalRetainedBlockCount() == 1u);
+    CHECK(memReport->GlobalRefusedFreeRetryCount() == hostAllocator.attempts.load());
+    CHECK(memReport->GlobalActiveBytes() == app.MemoryLedger()->Global().activeBytes);
+    CHECK(memReport->GlobalHistogram().TotalActiveBytes() == memReport->GlobalActiveBytes());
+    const uint64_t retainedActive = memReport->GlobalActiveBytes();
+    const uint64_t retainedFrees = memReport->GlobalTotalFreeOps();
+    const size_t refusedBytes = hostAllocator.retainedBytes.load();
+    const size_t bucket = AllocationSizeHistogram::BucketIndexForSize(refusedBytes);
+    const uint64_t retainedBucket = memReport->GlobalHistogram().Bucket(bucket).activeBytes;
+    CHECK(refusedBytes != 0u && retainedBucket >= refusedBytes);
+    CHECK(app.DrainRetainedMemory() && !app.HasRetainedMemory());
+    CHECK(app.DrainRetainedMemory());
+    CHECK(QueryRuntime2DMemoryResidencyReport(app, *memReport));
+    CHECK(memReport->GlobalRetainedBlockCount() == 0u);
+    CHECK(memReport->GlobalRefusedFreeRetryCount() == hostAllocator.attempts.load());
+    CHECK(memReport->GlobalTotalFreeOps() == retainedFrees + 1u);
+    CHECK(memReport->GlobalActiveBytes() + refusedBytes == retainedActive);
+    CHECK(memReport->GlobalHistogram().Bucket(bucket).activeBytes + refusedBytes == retainedBucket);
+    CHECK(app.QueryTelemetryCollector()->CaptureSnapshot().memoryResidency.refusedFreeRetries ==
+          hostAllocator.attempts.load());
     CHECK(memReport->DomainCount() == 5u);
     CHECK(memReport->GlobalTrusted());
     CHECK(memReport->GlobalActiveBytes() > 0u);
@@ -2131,11 +2197,12 @@ bool RunWave8FullStackIntegration(HeapAllocator& heap) noexcept {
     // ------------------------------------------------------------------------
     std::atomic<uint64_t> clockNs{1000000u};
     FullStackScriptHost host{};
+    TrimRefusalAllocator trimAllocator(heap);
     Runtime2DApp app;
     diag::TelemetryCollector collector;
 
     ProjectConfig cfg{};
-    cfg.allocator = alloc;
+    cfg.allocator = MakeAllocatorContext(trimAllocator);
     cfg.device = &dev;
     cfg.scriptHost = &host;
     cfg.gameId = StringView("wave8_full_stack");
@@ -2613,7 +2680,7 @@ bool RunWave8FullStackIntegration(HeapAllocator& heap) noexcept {
     CHECK(VerifyWave9TweenSequenceCubicBezierAndYoyo(alloc));
     CHECK(VerifyWave9InputRebindBufferAndCombo(alloc));
     CHECK(VerifyWave9Painter2DProceduralShapesAndNineSlice(alloc));
-    CHECK(VerifyWave10LiveAssetResidencyReloadAndHostTrim(app, alloc));
+    CHECK(VerifyWave10LiveAssetResidencyReloadAndHostTrim(app, alloc, trimAllocator));
     CHECK(VerifyWave11Renderer2DYSortAndBatchBreakStats(alloc));
 
     // Wave 11 live Runtime2DApp Y-sort, BatchBreakStats & post-trim LocalProbe "memoryResidency" verification.

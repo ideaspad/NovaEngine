@@ -14,13 +14,18 @@ struct Inputs {
 struct Channel {
     Host host{};
     Client clients[8]{};
-    uint64_t issued = 0;
     History* history = nullptr;
     Inputs inputs{};
     bool busy = false;
 };
 
 namespace detail {
+struct ImagePart {
+    uint32_t first = 0;
+    uint32_t count = 0;
+};
+inline constexpr uint32_t kImagePartPixels = 4096;
+
 struct ProjectCall {
     const Project* project = nullptr;
     const char* text = nullptr;
@@ -28,8 +33,9 @@ struct ProjectCall {
 };
 
 // Framing excludes LF. Invalid syntax does not consume a request sequence.
-Status Parse(const char* line, uint32_t size, Request& out, ProjectCall* = nullptr) noexcept;
-Status Format(const Reply&, char* out, uint32_t capacity, uint32_t& used, const Properties* = nullptr) noexcept;
+Status Parse(const char* line, uint32_t size, Request& out, ProjectCall* = nullptr, ImagePart* part = nullptr) noexcept;
+Status Format(const Reply&, char* out, uint32_t capacity, uint32_t& used, const Properties* = nullptr,
+              ImagePart* part = nullptr) noexcept;
 void Process(Channel&, const Request&, Reply&, const ProjectCall* = nullptr) noexcept;
 Status Disconnect(Channel&) noexcept;
 

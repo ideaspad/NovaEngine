@@ -186,8 +186,8 @@ struct LiveVfxMultiNodeStartDesc {
 };
 
 // Unified multi-node Effect instance bridge (strictly zero-STL):
-// - Combines heterogeneous outputs (Quad, velocity-aligned StretchedBillboard, Trail/Ribbon,
-//   Analytic GPU streams, and Compute GPU live images) under one stable (worldKey, instanceId, playGeneration).
+// - Combines CPU quads, stretched billboards, trails and Compute GPU live images
+//   under one stable (worldKey, instanceId, playGeneration).
 // - Supports transactional per-instance dynamic runtime parameter overrides (tint, emission rate scale,
 //   uniform scale, explicit burst trigger, local-vs-world space toggle, stretched billboard).
 // - Prepares one read-only snapshot per committed step for zero-recomputation multi-camera reuse
@@ -265,11 +265,10 @@ public:
             m_nodeConfigs[desc.nodeConfigs[i].nodeRow] = desc.nodeConfigs[i];
         }
 
-        // Route every node honestly: ComputeGpu (LiveGpuBurst) / AnalyticGpu / Cpu.
+        // Only a successfully started LiveGpuBurst supplies a GPU output in this bridge.
         // ForceGpu NEVER silently falls back to CPU.
         bool anyCpuNode = false;
         uint32_t gpuStartedCount = 0u;
-        uint32_t analyticCount = 0u;
         VfxFallbackReason firstFallback = VfxFallbackReason::None;
         auto recordFallback = [&](VfxFallbackReason r) noexcept {
             if (firstFallback == VfxFallbackReason::None && r != VfxFallbackReason::None) {
@@ -324,11 +323,9 @@ public:
                 desc.analyticCaps.supportsIntegerVertexAttributes && desc.analyticCaps.r32FloatSampleable &&
                 !desc.analyticCaps.deviceLost;
             if (analyticEligible) {
-                m_nodePaths[nr] = VfxExecutionPath::AnalyticGpu;
-                ++analyticCount;
-                // Keep CPU mirror initialized only if needed for fallback/snapshot parity.
-                anyCpuNode = true;
-                continue;
+                // The plan and uniform snapshot describe a candidate. DrawPreparedForCamera
+                // has no analytic stream submission, so try Compute before applying the CPU policy.
+                recordFallback(VfxFallbackReason::UnsupportedBackend);
             }
 
             // 2. Try verified Compute GPU live image path for eligible single-burst/timed-trail nodes.
@@ -364,7 +361,7 @@ public:
             anyCpuNode = true;
         }
 
-        // Initialize CPU runtime when any node runs on CPU (or mirrors AnalyticGpu).
+        // Initialize the CPU runtime only when needed for CPU outputs.
         if (anyCpuNode) {
             const auto cpuInit = m_cpuInstance.Initialize(allocator, m_plan, m_worldKey, m_instanceId,
                                                           m_playGeneration, vfx::Nef1SimMode::CpuOnly, desc.vfxCaps,
@@ -418,9 +415,7 @@ public:
         }
 
         m_dynamicCapacity = desc.dynamicParticleCapacity;
-        m_fallbackReason = (gpuStartedCount == m_nodeCount || analyticCount == m_nodeCount)
-                               ? VfxFallbackReason::None
-                               : firstFallback;
+        m_fallbackReason = gpuStartedCount == m_nodeCount ? VfxFallbackReason::None : firstFallback;
         m_committedOverrides = OverrideBundle{};
         m_stagedOverrides = OverrideBundle{};
         m_hasStagedOverrides = false;
@@ -1328,13 +1323,6 @@ public:
                 return dr;
             }
             ++stats.trailsDrawn;
-        }
-
-        // Count Analytic GPU nodes represented in this view.
-        for (uint32_t nr = 0u; nr < m_nodeCount; ++nr) {
-            if (m_nodePaths[nr] == VfxExecutionPath::AnalyticGpu) {
-                ++stats.analyticStreamsDrawn;
-            }
         }
 
         if (outStats != nullptr) {

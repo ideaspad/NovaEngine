@@ -188,7 +188,7 @@ bool ProjectArguments(const Word* fields, uint32_t count, ProjectCall* call) noe
     return true;
 }
 
-bool Arguments(const Word* fields, uint32_t count, Request& request, ProjectCall* call) noexcept {
+bool Arguments(const Word* fields, uint32_t count, Request& request, ProjectCall* call, ImagePart* part) noexcept {
     switch (request.op) {
         case Op::Query:
         case Op::Pause:
@@ -213,7 +213,12 @@ bool Arguments(const Word* fields, uint32_t count, Request& request, ProjectCall
             return count == kKeyWords + kRegionWords && HistoryKey(fields, request.key) &&
                    ReadRegion(fields + kKeyWords, request.region);
         case Op::Image:
-            return count == kKeyWords && HistoryKey(fields, request.key);
+            if (count == kKeyWords) {
+                return HistoryKey(fields, request.key);
+            }
+            return part && count == kKeyWords + 2 && HistoryKey(fields, request.key) &&
+                   Number(fields[kKeyWords], part->first) && Number(fields[kKeyWords + 1], part->count) &&
+                   part->count && part->count <= kImagePartPixels;
         case Op::Project:
             return ProjectArguments(fields, count, call);
         case Op::Hello:
@@ -222,7 +227,7 @@ bool Arguments(const Word* fields, uint32_t count, Request& request, ProjectCall
     return false;
 }
 
-bool Read(const Line& line, Request& request, ProjectCall* call) noexcept {
+bool Read(const Line& line, Request& request, ProjectCall* call, ImagePart* part) noexcept {
     const Word* fields = line.words;
     if (fields[0].Is("HELLO")) {
         request.op = Op::Hello;
@@ -238,15 +243,19 @@ bool Read(const Line& line, Request& request, ProjectCall* call) noexcept {
         return false;
     }
     key.token.runtime = runtime;
-    return Arguments(fields + kEnvelopeWords, line.count - kEnvelopeWords, request, call);
+    return Arguments(fields + kEnvelopeWords, line.count - kEnvelopeWords, request, call, part);
 }
 } // namespace
 
-Status Parse(const char* line, uint32_t size, Request& out, ProjectCall* call) noexcept {
+Status Parse(const char* line, uint32_t size, Request& out, ProjectCall* call, ImagePart* part) noexcept {
     Line words{};
     Request request{};
-    if (!Split(line, size, words) || !Read(words, request, call)) {
+    ImagePart parsed{};
+    if (!Split(line, size, words) || !Read(words, request, call, part ? &parsed : nullptr)) {
         return Status::Invalid;
+    }
+    if (part) {
+        *part = parsed;
     }
     out = request;
     return Status::Ok;

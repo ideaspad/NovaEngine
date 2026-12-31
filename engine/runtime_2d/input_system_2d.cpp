@@ -237,40 +237,60 @@ bool InputSystem2D::IsGamepadAxis2DBinding(uint32_t code) const noexcept {
     return FindGamepadAxis2DAction(code, actionId);
 }
 
-void InputSystem2D::TrackRegisteredProfileName(StringView name) noexcept {
-    if (name.IsEmpty() || name.Size() >= input::kMaxProfileNameLength) {
-        return;
+Result<void> InputSystem2D::PrepareProfile(StringView name, Span<const input::InputBinding> bindings,
+                                            RegisteredProfile& profile,
+                                            Array<input::InputBinding>& normalized) noexcept {
+    if (name.IsEmpty() || name.Size() >= input::kMaxProfileNameLength || name.ContainsEmbeddedNul() ||
+        bindings.IsEmpty() || bindings.Data() == nullptr) {
+        return Result<void>::Failure(MakeInputError(ErrorCode::InvalidArgument, "invalid input profile"));
     }
-    for (uint32_t i = 0u; i < input::kMaxBindingProfiles; ++i) {
-        if (m_registeredProfileNames[i].used &&
-            StringView(m_registeredProfileNames[i].data, m_registeredProfileNames[i].length) == name) {
-            return;
+    if (bindings.Size() > input::kMaxBindings) {
+        return Result<void>::Failure(MakeInputError(ErrorCode::OutOfCapacity, "profile bindings"));
+    }
+    RuntimeActionAnalogCalibration derived[kMaxActionAnalogCalibrations]{};
+    uint32_t count = 0u;
+    Result<void> result = NormalizeGamepadAxis2DBindings(m_allocator, m_actionMap.Actions(), bindings,
+                                                         normalized, derived, count, kMaxActionAnalogCalibrations);
+    if (!result) {
+        return result;
+    }
+    memcpy(profile.data, name.Data(), name.Size());
+    profile.length = static_cast<uint32_t>(name.Size());
+    profile.calibrations = Array<RuntimeActionAnalogCalibration>(m_allocator);
+    if (!profile.calibrations.Reserve(count)) {
+        return Result<void>::Failure(MakeInputError(ErrorCode::OutOfMemory, "profile calibration reserve"));
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        (void)profile.calibrations.TryPushBack(derived[i]);
+    }
+    return {};
+}
+
+InputSystem2D::RegisteredProfile* InputSystem2D::FindRegisteredProfile(StringView name) noexcept {
+    for (RegisteredProfile& profile : m_registeredProfiles) {
+        if (StringView(profile.data, profile.length) == name) {
+            return &profile;
         }
     }
-    for (uint32_t i = 0u; i < input::kMaxBindingProfiles; ++i) {
-        if (!m_registeredProfileNames[i].used) {
-            memcpy(m_registeredProfileNames[i].data, name.Data(), name.Size());
-            m_registeredProfileNames[i].data[name.Size()] = '\0';
-            m_registeredProfileNames[i].length = static_cast<uint32_t>(name.Size());
-            m_registeredProfileNames[i].used = true;
-            return;
+    return nullptr;
+}
+
+void InputSystem2D::ActivateProfileCalibration() noexcept {
+    // The router keeps the installed bindings when their profile is removed. Keep their
+    // derived calibration too, until a switch actually installs different bindings.
+    const RegisteredProfile* profile = FindRegisteredProfile(m_router.ActiveProfile());
+    m_bindingAnalogCalibrationCount = 0u;
+    if (profile != nullptr) {
+        m_bindingAnalogCalibrationCount = static_cast<uint32_t>(profile->calibrations.Size());
+        for (uint32_t i = 0; i < m_bindingAnalogCalibrationCount; ++i) {
+            m_bindingAnalogCalibrations[i] = profile->calibrations[i];
         }
     }
 }
 
-void InputSystem2D::UntrackRegisteredProfileName(StringView name) noexcept {
-    for (uint32_t i = 0u; i < input::kMaxBindingProfiles; ++i) {
-        if (m_registeredProfileNames[i].used &&
-            StringView(m_registeredProfileNames[i].data, m_registeredProfileNames[i].length) == name) {
-            m_registeredProfileNames[i] = RegisteredProfileName{};
-            return;
-        }
-    }
-}
-
-void InputSystem2D::ClearRegisteredProfileNames() noexcept {
-    for (uint32_t i = 0u; i < input::kMaxBindingProfiles; ++i) {
-        m_registeredProfileNames[i] = RegisteredProfileName{};
+void InputSystem2D::ClearRegisteredProfiles() noexcept {
+    for (RegisteredProfile& profile : m_registeredProfiles) {
+        profile = RegisteredProfile{};
     }
 }
 
@@ -422,7 +442,7 @@ Result<void> InputSystem2D::Initialize(const InputSystemConfig& config) noexcept
     for (uint32_t i = 0u; i < derivedCalCount; ++i) {
         m_bindingAnalogCalibrations[i] = derivedCals[i];
     }
-    ClearRegisteredProfileNames();
+    ClearRegisteredProfiles();
     m_analogStickShapingEnabled = true;
     m_actionBuffer = input::ActionInputBuffer(config.inputBufferConfig);
     m_actionBufferSnapshot = input::ActionInputBuffer(config.inputBufferConfig);
@@ -638,7 +658,7 @@ void InputSystem2D::Shutdown() noexcept {
     m_hasExplicitGlobalAnalogCalibration = false;
     m_actionAnalogCalibrationCount = 0u;
     m_bindingAnalogCalibrationCount = 0u;
-    ClearRegisteredProfileNames();
+    ClearRegisteredProfiles();
     m_analogStickShapingEnabled = true;
     m_actionBuffer.Clear();
     m_actionBufferSnapshot.Clear();
@@ -1102,7 +1122,7 @@ Result<void> InputSystem2D::ApplyExtendedInputConfig(
         }
     }
 
-    // 3. Validate profiles (null, capacity, names, duplicates, full ActionMap pre-validation).
+    // 3. Validate the profile list. The router validates each candidate map before replacing the registry.
     if (!inputProfiles.IsEmpty() && inputProfiles.Data() == nullptr) {
         const Error err = MakeInputError(ErrorCode::InvalidArgument, "null input profiles span", 41u);
         RecordError(err);
@@ -1137,19 +1157,6 @@ Result<void> InputSystem2D::ApplyExtendedInputConfig(
             const Error err = MakeInputError(ErrorCode::InvalidArgument, "empty input profile bindings", pos);
             RecordError(err);
             return Result<void>::Failure(err);
-        }
-        for (size_t bIdx = 0u; bIdx < prof.bindings.Size(); ++bIdx) {
-            if (!IsValidBindingCalibration(prof.bindings[bIdx].calibration)) {
-                const Error err = MakeInputError(ErrorCode::InvalidArgument, "invalid profile binding calibration", pos);
-                RecordError(err);
-                return Result<void>::Failure(err);
-            }
-        }
-        input::ActionMap validator;
-        Result<void> valid = validator.Load(m_allocator, m_actionMap.Actions(), prof.bindings);
-        if (valid.IsErr()) {
-            RecordError(valid.GetError());
-            return valid;
         }
     }
 
@@ -1200,24 +1207,37 @@ Result<void> InputSystem2D::ApplyExtendedInputConfig(
         }
     }
 
-    // 5. Commit profiles first (the only step that allocates).
+    // 5. Stage metadata alongside the router's registry. Pump and switch can still fail,
+    // so complete them before publishing any global calibration or combo changes.
     if (!inputProfiles.IsEmpty()) {
-        for (uint32_t i = 0u; i < input::kMaxBindingProfiles; ++i) {
-            if (m_registeredProfileNames[i].used) {
-                const StringView oldName(m_registeredProfileNames[i].data, m_registeredProfileNames[i].length);
-                (void)m_router.UnregisterProfile(oldName);
-                m_registeredProfileNames[i] = RegisteredProfileName{};
+        RegisteredProfile candidates[input::kMaxBindingProfiles]{};
+        Array<input::InputBinding> normalized[input::kMaxBindingProfiles]{};
+        input::BindingProfileDef definitions[input::kMaxBindingProfiles]{};
+        for (size_t i = 0; i < inputProfiles.Size(); ++i) {
+            const RuntimeInputProfileDef& profile = inputProfiles[i];
+            Result<void> prepared = PrepareProfile(profile.name, profile.bindings, candidates[i], normalized[i]);
+            if (!prepared) {
+                RecordError(prepared.GetError());
+                return prepared;
             }
+            definitions[i].name = profile.name;
+            definitions[i].bindings = normalized[i].IsEmpty() ? profile.bindings : normalized[i].AsSpan();
         }
-        for (size_t i = 0u; i < inputProfiles.Size(); ++i) {
-            Result<void> regRes = RegisterProfile(inputProfiles[i].name, inputProfiles[i].bindings);
-            if (regRes.IsErr()) {
-                for (size_t k = 0u; k < i; ++k) {
-                    (void)UnregisterProfile(inputProfiles[k].name);
-                }
-                RecordError(regRes.GetError());
-                return regRes;
-            }
+        Result<void> replaced = m_router.ReplaceProfiles({definitions, inputProfiles.Size()}, initialInputProfile);
+        if (!replaced) {
+            RecordError(replaced.GetError());
+            return replaced;
+        }
+        for (uint32_t i = 0; i < input::kMaxBindingProfiles; ++i) {
+            m_registeredProfiles[i] = std::move(candidates[i]);
+        }
+        if (!m_router.ActiveProfile().IsEmpty()) {
+            ActivateProfileCalibration();
+        }
+    } else if (!initialInputProfile.IsEmpty()) {
+        Result<void> switched = SwitchProfile(initialInputProfile);
+        if (!switched) {
+            return switched;
         }
     }
 
@@ -1244,14 +1264,6 @@ Result<void> InputSystem2D::ApplyExtendedInputConfig(
         }
     }
 
-    // 8. Activate initial profile if requested.
-    if (!initialInputProfile.IsEmpty()) {
-        Result<void> swRes = SwitchProfile(initialInputProfile);
-        if (swRes.IsErr()) {
-            RecordError(swRes.GetError());
-            return swRes;
-        }
-    }
     return Result<void>::Success();
 }
 
@@ -1354,28 +1366,33 @@ Result<void> InputSystem2D::RegisterProfile(StringView name, Span<const input::I
         RecordError(err);
         return Result<void>::Failure(err);
     }
-    Array<input::InputBinding> normalizedBindings{};
-    RuntimeActionAnalogCalibration derivedCals[kMaxActionAnalogCalibrations]{};
-    uint32_t derivedCalCount = 0u;
-    Result<void> normRes = NormalizeGamepadAxis2DBindings(
-        m_allocator, m_actionMap.Actions(), bindings, normalizedBindings, derivedCals, derivedCalCount,
-        kMaxActionAnalogCalibrations);
-    if (normRes.IsErr()) {
-        RecordError(normRes.GetError());
-        return normRes;
+    RegisteredProfile candidate{};
+    Array<input::InputBinding> normalized{};
+    Result<void> prepared = PrepareProfile(name, bindings, candidate, normalized);
+    if (!prepared) {
+        RecordError(prepared.GetError());
+        return prepared;
     }
-    const Span<const input::InputBinding> loadBindings =
-        normalizedBindings.IsEmpty() ? bindings : normalizedBindings.AsSpan();
-    Result<void> res = m_router.RegisterProfile(name, loadBindings);
-    normalizedBindings.Reset();
-    if (res.IsErr()) {
+    // Direct router access can remove a profile without going through this adapter.
+    RegisteredProfile* slot = FindRegisteredProfile(name);
+    if (slot == nullptr) {
+        for (RegisteredProfile& profile : m_registeredProfiles) {
+            if (profile.length == 0u || !m_router.HasProfile(StringView(profile.data, profile.length))) {
+                slot = &profile;
+                break;
+            }
+        }
+    }
+    if (slot == nullptr) {
+        const Error err = MakeInputError(ErrorCode::OutOfCapacity, "profile capacity");
+        RecordError(err);
+        return Result<void>::Failure(err);
+    }
+    Result<void> res = m_router.RegisterProfile(name, normalized.IsEmpty() ? bindings : normalized.AsSpan());
+    if (!res) {
         RecordError(res.GetError());
     } else {
-        TrackRegisteredProfileName(name);
-        for (uint32_t i = 0u; i < derivedCalCount; ++i) {
-            UpsertActionCalibration(m_bindingAnalogCalibrations, m_bindingAnalogCalibrationCount,
-                                    kMaxActionAnalogCalibrations, derivedCals[i].actionId, derivedCals[i].config);
-        }
+        *slot = std::move(candidate);
     }
     return res;
 }
@@ -1386,11 +1403,13 @@ Result<void> InputSystem2D::UnregisterProfile(StringView name) noexcept {
         RecordError(err);
         return Result<void>::Failure(err);
     }
+    // The caller may have borrowed the name from ActiveProfile().
+    RegisteredProfile* profile = FindRegisteredProfile(name);
     Result<void> res = m_router.UnregisterProfile(name);
     if (res.IsErr()) {
         RecordError(res.GetError());
-    } else {
-        UntrackRegisteredProfileName(name);
+    } else if (profile != nullptr) {
+        *profile = RegisteredProfile{};
     }
     return res;
 }
@@ -1404,6 +1423,8 @@ Result<void> InputSystem2D::SwitchProfile(StringView name) noexcept {
     Result<void> res = m_router.SwitchProfile(name);
     if (res.IsErr()) {
         RecordError(res.GetError());
+    } else {
+        ActivateProfileCalibration();
     }
     return res;
 }

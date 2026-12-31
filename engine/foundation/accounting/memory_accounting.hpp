@@ -6,6 +6,7 @@
 #include <limits>
 
 #include "../sequence/error.hpp"
+#include "allocation_size_histogram.hpp"
 
 namespace nova {
 
@@ -64,7 +65,20 @@ public:
     static constexpr size_t kMaxFailureRecords = 16;
     static constexpr size_t kMaxNameLength = 31;
 
+    // Optional, exclusively borrowed for the entire ledger lifetime. Keep the
+    // storage off small worker stacks. Copies never alias live statistics.
+    struct HistogramStorage {
+        AllocationSizeHistogram global{};
+        AllocationSizeHistogram domains[kMaxDomains]{};
+    };
+
     MemoryAccounting() noexcept = default;
+    explicit MemoryAccounting(HistogramStorage& storage) noexcept : m_histograms(&storage) {
+        storage.global.Reset();
+        for (auto& domain : storage.domains) {
+            domain.Reset();
+        }
+    }
     MemoryAccounting(const MemoryAccounting& other) noexcept {
         Guard guard(other);
         m_global = other.m_global;
@@ -86,6 +100,11 @@ public:
             const MemoryAccounting& second = thisFirst ? other : *this;
             Guard firstGuard(first);
             Guard secondGuard(second);
+            if (m_histograms && other.m_histograms) {
+                *m_histograms = *other.m_histograms;
+            } else {
+                m_histograms = nullptr;
+            }
             m_global = other.m_global;
             for (size_t i = 0; i < kMaxDomains; ++i) {
                 m_domains[i] = other.m_domains[i];
@@ -154,6 +173,7 @@ public:
 private:
     friend class DomainBoundAllocator;
     friend class TrackedMemorySession;
+    friend class MemoryDomainResidencyReport;
 
     // Standard C++20 TTAS atomic spinlock with bounded exponential backoff.
     // Never enter an allocator, diagnostic, or device callback while held.
@@ -221,6 +241,9 @@ private:
                 return false;
             }
         }
+        if (m_histograms) {
+            RecordSizeLocked(domain, reservedBytes, true);
+        }
         m_global.requestedBytes = newGlobalRequested;
         m_global.reservedBytes = newGlobalReserved;
         m_global.activeBytes = newGlobalActive;
@@ -272,6 +295,9 @@ private:
             } else if (!SubChecked(stats.reservedBytes, reservedBytes, probe)) {
                 return false;
             }
+        }
+        if (m_histograms) {
+            RecordSizeLocked(domain, reservedBytes, false);
         }
         m_global.requestedBytes = newGlobalRequested;
         m_global.activeBytes = newGlobalActive;
@@ -439,6 +465,25 @@ private:
         }
     }
 
+    // Aggregate-only users may split a free across allocations. In that case
+    // discard the unavailable breakdown without changing the ledger result.
+    void RecordSizeLocked(MemoryDomainId domain, uint64_t bytes, bool allocate) noexcept {
+        auto record = [bytes, allocate](AllocationSizeHistogram& histogram) noexcept {
+            return allocate ? histogram.RecordAllocate(bytes) : histogram.RecordFree(bytes);
+        };
+        if (!record(m_histograms->global)) {
+            m_histograms = nullptr;
+            return;
+        }
+        for (MemoryDomainId id = domain; id != kInvalidMemoryDomain; id = ParentOf(id)) {
+            if (!record(m_histograms->domains[id])) {
+                m_histograms = nullptr;
+                return;
+            }
+        }
+    }
+
+    HistogramStorage* m_histograms = nullptr;
     MemoryGlobalStats m_global{};
     Domain m_domains[kMaxDomains]{};
     MemoryFailureRecord m_failures[kMaxFailureRecords]{};

@@ -34,6 +34,10 @@ struct RuntimeJobPipelineState {
     int32_t configuredPolicy = 0;
     uint32_t transformJobGrain = 64u;
     uint64_t staleTicketsRejected = 0u;
+    // WorldManager requests increase across all passes. The version seed must stay independent
+    // of step count when another runtime reuses the same external session ID.
+    uint64_t lastIssuedRequest = 0u;
+    uint64_t staleThroughRequest = 0u;
     uint64_t transformPassesCommitted = 0u;
     uint64_t visibilityPassesCommitted = 0u;
     uint64_t lastTransformHash = 0u;
@@ -718,6 +722,10 @@ void Runtime2DAppImpl::PublishCandidateVisibilityForActiveWorld() noexcept {
         return;
     }
     if (RuntimeJobPipelineState* aux = LookupRuntimeJobPipelineState(this)) {
+        if (stepActive) {
+            // Rollback never enters this publication. A commit expires all outstanding snapshots.
+            aux->staleThroughRequest = aux->lastIssuedRequest;
+        }
         if (!aux->candidateTransformsValid || aux->candidateSessionId != runtimeSessionId ||
             aux->candidateTargetWorldKey != activeWorldKey ||
             aux->candidateExpectedWorldVersion != worldDataVersion) {
@@ -2737,10 +2745,16 @@ Result<RuntimeWorldTicket> Runtime2DApp::BeginWorldJobTicket() noexcept {
         return Result<RuntimeWorldTicket>::Failure(
             MakeRuntimeError(ErrorCode::InvalidState, "WorldManager uninitialized", 42u));
     }
+    RuntimeJobPipelineState* aux = LookupRuntimeJobPipelineState(m_impl);
+    if (aux == nullptr) {
+        return Result<RuntimeWorldTicket>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidState, "job pipeline state uninitialized", 42u));
+    }
     Result<WorldTicket> wt = m_impl->worldManager->BeginWorldRequest(m_impl->activeWorldKey, m_impl->worldDataVersion);
     if (wt.IsErr()) {
         return wt.GetError();
     }
+    aux->lastIssuedRequest = wt.Value().request;
     return Result<RuntimeWorldTicket>::Success(
         RuntimeWorldTicket{wt.Value().session, wt.Value().world, wt.Value().request, wt.Value().version});
 }
@@ -2770,7 +2784,7 @@ Result<void> Runtime2DApp::CompleteWorldJobTicket(const RuntimeWorldTicket& tick
         (void)m_impl->worldManager->CancelWorldTicket(wt);
         return Result<void>::Failure(MakeRuntimeError(ErrorCode::StaleLease, "world ticket worldKey expired", 42u));
     }
-    if (ticket.version != m_impl->worldDataVersion) {
+    if (ticket.version != m_impl->worldDataVersion || (aux != nullptr && ticket.request <= aux->staleThroughRequest)) {
         if (aux != nullptr) {
             ++aux->staleTicketsRejected;
         }
@@ -2814,17 +2828,17 @@ Result<void> Runtime2DApp::CommitWorldJobResults(const RuntimeWorldTicket& ticke
         (void)m_impl->worldManager->CancelWorldTicket(wt);
         return Result<void>::Failure(MakeRuntimeError(ErrorCode::StaleLease, "stale worldKey in commit ticket", 43u));
     }
-    if (ticket.version != m_impl->worldDataVersion) {
+    if (ticket.version != m_impl->worldDataVersion || ticket.request <= aux->staleThroughRequest) {
         ++aux->staleTicketsRejected;
         (void)m_impl->worldManager->CancelWorldTicket(wt);
-        return Result<void>::Failure(MakeRuntimeError(ErrorCode::StaleLease, "stale version in commit ticket", 43u));
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::StaleLease, "obsolete world job result", 43u));
     }
     Result<void> validated = m_impl->worldManager->ValidateWorldTicket(wt);
     if (validated.IsErr()) {
         ++aux->staleTicketsRejected;
         return validated;
     }
-    if (transforms.Size() != visibility.Size() ||
+    if (transforms.Size() > UINT32_MAX || transforms.Size() != visibility.Size() ||
         (!transforms.IsEmpty() && (transforms.Data() == nullptr || visibility.Data() == nullptr))) {
         return Result<void>::Failure(
             MakeRuntimeError(ErrorCode::InvalidArgument, "mismatched transform/visibility result spans", 43u));
@@ -2885,6 +2899,7 @@ Result<void> Runtime2DApp::CommitWorldJobResults(const RuntimeWorldTicket& ticke
     aux->candidateTransformsValid = true;
 
     m_impl->PublishCandidateVisibilityForActiveWorld();
+    aux->staleThroughRequest = ticket.request;
     return Result<void>::Success();
 }
 

@@ -3,6 +3,15 @@
 namespace nova::trace::detail {
 namespace {
 
+// All channels for a live Runtime execute on its owner thread. Keep session
+// numbers unique across channel restarts, without retaining any host pointers.
+struct Sessions {
+    uint32_t generation = 0;
+    uint64_t issued = 0;
+    uint64_t controller = 0;
+};
+thread_local Sessions sessions[kRuntimeCapacity]{};
+
 void Reject(Reply& reply, const char* result, const char* reason) noexcept {
     reply.result = result;
     reply.reason = reason;
@@ -64,16 +73,17 @@ void Hello(Channel& channel, const Request& request, Reply& reply) noexcept {
     if (request.control && !host.allowControl) {
         return Reject(reply, "denied", "control_disabled");
     }
+    Sessions& shared = sessions[host.runtime.id - 1];
+    if (request.control && shared.generation == host.runtime.generation && shared.controller) {
+        return Reject(reply, "conflict", "controller");
+    }
     Client* slot = nullptr;
     for (Client& client : channel.clients) {
-        if (client.session && client.control && request.control) {
-            return Reject(reply, "conflict", "controller");
-        }
         if (!client.session && !slot) {
             slot = &client;
         }
     }
-    if (!slot || channel.issued == UINT64_MAX) {
+    if (!slot) {
         return Reject(reply, "unavailable", "sessions");
     }
     Snapshot snapshot{};
@@ -84,13 +94,31 @@ void Hello(Channel& channel, const Request& request, Reply& reply) noexcept {
     if (Terminal(snapshot.state)) {
         return Reject(reply, "unavailable", "stopped");
     }
+    // Inspection may have opened a sibling channel or replaced the runtime.
+    RuntimeInfo info{};
+    const Status live = QueryRuntime(host.runtime, info);
+    if (live != Status::Ok || info.state != RuntimeState::Ready) {
+        return Report(reply, live == Status::Ok ? Status::Unavailable : live, "runtime");
+    }
+    if (shared.generation != host.runtime.generation) {
+        shared = {host.runtime.generation};
+    }
+    if (shared.issued == UINT64_MAX) {
+        return Reject(reply, "unavailable", "sessions");
+    }
     if (request.control) {
+        if (shared.controller) {
+            return Reject(reply, "conflict", "controller");
+        }
         const Status opened = Open(host.runtime, host.limits, channel.history);
         if (opened != Status::Ok) {
             return Report(reply, opened, "history");
         }
     }
-    *slot = {++channel.issued, 0, request.control};
+    *slot = {++shared.issued, 0, request.control};
+    if (request.control) {
+        shared.controller = slot->session;
+    }
     Bind(channel, *slot, reply);
     reply.snapshot = snapshot;
 }
@@ -137,6 +165,10 @@ Status Detach(Channel& channel, Client& client, const Request& request, Reply& r
     const Status cancelled = CancelInputs(host.runtime, channel.inputs, reply);
     const Status detached = host.execute(host.context, request, channel.history, reply);
     Close(channel.history);
+    Sessions& shared = sessions[host.runtime.id - 1];
+    if (shared.generation == host.runtime.generation && shared.controller == request.session) {
+        shared.controller = 0;
+    }
     return cancelled == Status::Ok ? detached : cancelled;
 }
 
@@ -146,7 +178,7 @@ void Execute(Channel& channel, const Request& request, Reply& reply, const Proje
         return Report(reply, Inject(host.runtime, channel.inputs, request, reply), "input");
     }
     if (request.op == Op::Stop) {
-        // Unlike a control handoff, shutdown never restores focus.
+        // Only shutdown or an explicit focus event should revoke host input.
         const Status lost = SetFocus(host.runtime, false);
         if (lost != Status::Ok) {
             return Report(reply, lost, "focus");

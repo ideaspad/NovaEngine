@@ -483,7 +483,12 @@ void ResidencySyncFromTrackedSessionAndHostOwnedAllocator(TestContext& context) 
     HeapAllocator storage;
     RefusingParentAllocator parent;
 
-    auto ledger = MakeUnique<MemoryAccounting>(storage.Context());
+    auto histograms = MakeUnique<MemoryAccounting::HistogramStorage>(storage.Context());
+    NOVA_CHECK(context, static_cast<bool>(histograms));
+    if (!histograms) {
+        return;
+    }
+    auto ledger = MakeUnique<MemoryAccounting>(storage.Context(), *histograms);
     auto report = MakeUnique<MemoryDomainResidencyReport>(storage.Context());
     auto snap = MakeUnique<TrackedMemorySnapshot>(storage.Context());
     NOVA_CHECK(context, ledger && report && snap);
@@ -515,6 +520,10 @@ void ResidencySyncFromTrackedSessionAndHostOwnedAllocator(TestContext& context) 
 
     report->SyncFromSession(*ledger, *session, *snap);
     NOVA_CHECK(context, report->DomainCount() == 2u);
+    NOVA_CHECK(context, snap->refusedFreeRetryCount == 3u && snap->domainRefusedFreeRetries[leaf] == 3u);
+    NOVA_CHECK(context, snap->retained == 1u && snap->stopped);
+    NOVA_CHECK(context, report->GlobalHistogram().TotalActiveBytes() == 192u);
+    NOVA_CHECK(context, report->DomainEntry(leaf).histogram.TotalLiveAllocations() == 2u);
     NOVA_CHECK(context, report->GlobalTrusted());
     NOVA_CHECK(context, report->GlobalRefusedFreeRetryCount() == 3u);
     NOVA_CHECK(context, report->DomainEntry(leaf).refusedFreeRetryCount == 3u);
@@ -525,12 +534,36 @@ void ResidencySyncFromTrackedSessionAndHostOwnedAllocator(TestContext& context) 
     // Recover parent and drain completely -> active drops to 0, high-watermark & retries persist.
     parent.refuseRelease = false;
     NOVA_CHECK(context, session->DrainRetained(60u));
+    NOVA_CHECK(context, session->DrainRetained(61u));
+    report->SyncFromSession(*ledger, *session, *snap);
+    NOVA_CHECK(context, !snap->stopped && snap->retained == 0u);
+    NOVA_CHECK(context, report->GlobalHistogram().TotalActiveBytes() == 128u);
+    NOVA_CHECK(context, report->GlobalHistogram().TotalFreeOps() == 1u);
+    NOVA_CHECK(context, report->DomainEntry(root).histogram.TotalLiveAllocations() == 1u);
     NOVA_CHECK(context, session->Release(leaf, bareBlock, 128u, 16u, 70u) == TrackedRelease::Released);
     report->SyncFromSession(*ledger, *session, *snap);
     NOVA_CHECK(context, report->GlobalActiveBytes() == 0u);
     NOVA_CHECK(context, report->GlobalPeakHighWatermarkBytes() == 128u + 64u);
     NOVA_CHECK(context, report->GlobalRefusedFreeRetryCount() == 3u);
     NOVA_CHECK(context, parent.heap.ActiveCount() == 0u);
+
+    // Owned blocks reserve link storage even for a zero-byte request. Bucket
+    // and release the actual reservation, not the zero requested size.
+    void* tiny = session->AllocateOwned(leaf, 0u, 1u, 80u);
+    NOVA_CHECK(context, tiny != nullptr);
+    report->SyncFromSession(*ledger, *session, *snap);
+    NOVA_CHECK(context, snap->global.requestedBytes == 0u && snap->global.activeBytes > 0u);
+    NOVA_CHECK(context, report->GlobalHistogram().TotalActiveBytes() == snap->global.activeBytes);
+    NOVA_CHECK(context, session->ReleaseOwned(leaf, tiny, 0u, 1u, 90u));
+    report->SyncFromLedger(*ledger);
+    NOVA_CHECK(context, report->IsAllClean() && report->GlobalHistogram().TotalFreeOps() == 3u);
+    auto unrelated = MakeUnique<MemoryAccounting>(storage.Context());
+    NOVA_CHECK(context, static_cast<bool>(unrelated));
+    if (unrelated) {
+        report->SyncFromSession(*unrelated, *session, *snap);
+        NOVA_CHECK(context, !report->GlobalTrusted() && report->DomainCount() == 0u && snap->domainCount == 0u);
+        unrelated.Reset();
+    }
 
     // Verify HostOwnedAllocator::RefusedFreeRetryCount() without regressing lifecycle.
     auto hostOwned = MakeUnique<HostOwnedAllocator<4>>(storage.Context(), parent.Context());
@@ -554,6 +587,7 @@ void ResidencySyncFromTrackedSessionAndHostOwnedAllocator(TestContext& context) 
     snap.Reset();
     report.Reset();
     ledger.Reset();
+    histograms.Reset();
     NOVA_CHECK(context, storage.ActiveCount() == 0u && parent.heap.ActiveCount() == 0u);
 }
 
@@ -1023,6 +1057,10 @@ void ResidencySyncTrustFrozenAndCleanlinessD02(TestContext& context) {
         NOVA_CHECK(context, !report->DomainEntry(root).trusted && !report->DomainEntry(leaf).trusted);
         NOVA_CHECK(context, report->DomainEntry(sibling).trusted);
         NOVA_CHECK(context, report->GlobalRetainedBlockCount() == 1u);
+        NOVA_CHECK(context, report->GlobalRefusedFreeRetryCount() == 1u);
+        NOVA_CHECK(context, report->DomainEntry(leaf).refusedFreeRetryCount == 1u);
+        NOVA_CHECK(context, report->DomainEntry(root).refusedFreeRetryCount == 1u);
+        NOVA_CHECK(context, report->DomainEntry(sibling).refusedFreeRetryCount == 0u);
         NOVA_CHECK(context, !report->IsAllClean());
 
         // Even after recovering parent and draining the retained block, trust stays permanently lost.
@@ -1132,7 +1170,8 @@ void ResidencySyncTrustFrozenAndCleanlinessD02(TestContext& context) {
 }
 
 struct ConcurrentSyncSharedState {
-    MemoryAccounting ledger{};
+    MemoryAccounting::HistogramStorage histograms{};
+    MemoryAccounting ledger{histograms};
     HeapAllocator parent{};
     TrackedMemorySession* session = nullptr;
     MemoryDomainId root = kInvalidMemoryDomain;
@@ -1150,10 +1189,14 @@ void ConcurrentSyncWorkerProc(ConcurrentSyncSharedState* state) noexcept {
         void* a = state->session->Allocate(state->left, 64u, 16u, 1u);
         void* b = state->session->Allocate(state->right, 128u, 16u, 2u);
         if (a != nullptr) {
-            (void)state->session->Release(state->left, a, 64u, 16u, 3u);
+            if (state->session->Release(state->left, a, 64u, 16u, 3u) == TrackedRelease::Rejected) {
+                (void)state->session->Release(state->left, a, 64u, 16u, 3u);
+            }
         }
         if (b != nullptr) {
-            (void)state->session->Release(state->right, b, 128u, 16u, 4u);
+            if (state->session->Release(state->right, b, 128u, 16u, 4u) == TrackedRelease::Rejected) {
+                (void)state->session->Release(state->right, b, 128u, 16u, 4u);
+            }
         }
         state->workerOps.fetch_add(1u, std::memory_order_relaxed);
     }
@@ -1175,7 +1218,27 @@ void ResidencyConcurrentSyncZeroTearsD03(TestContext& context) {
     shared->root = shared->ledger.CreateDomain("root");
     shared->left = shared->ledger.CreateDomain("left", shared->root);
     shared->right = shared->ledger.CreateDomain("right", shared->root);
-    auto session = MakeUnique<TrackedMemorySession>(storage.Context(), shared->ledger, shared->parent.Context());
+    AllocatorContext parent = shared->parent.Context();
+#if !defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__)
+    // Each worker owns its block. Refuse its first release once, independent
+    // of scheduling, without a shared retry table.
+    parent.state = &shared->parent;
+    parent.allocate = [](void* state, size_t bytes, size_t alignment) noexcept -> void* {
+        void* ptr = static_cast<HeapAllocator*>(state)->Allocate(bytes, alignment);
+        if (ptr) {
+            *static_cast<uint8_t*>(ptr) = 0u;
+        }
+        return ptr;
+    };
+    parent.deallocate = [](void* state, void* ptr, size_t bytes, size_t alignment) noexcept {
+        if (*static_cast<uint8_t*>(ptr) == 0u) {
+            *static_cast<uint8_t*>(ptr) = 1u;
+            return false;
+        }
+        return static_cast<HeapAllocator*>(state)->Deallocate(ptr, bytes, alignment);
+    };
+#endif
+    auto session = MakeUnique<TrackedMemorySession>(storage.Context(), shared->ledger, parent);
     NOVA_CHECK(context, static_cast<bool>(session));
     if (!session) {
         return;
@@ -1209,7 +1272,16 @@ void ResidencyConcurrentSyncZeroTearsD03(TestContext& context) {
         if (ga != rEntry.activeBytes || rEntry.activeBytes != lEntry.activeBytes + riEntry.activeBytes ||
             report->GlobalLiveAllocationCount() != rEntry.liveAllocationCount ||
             rEntry.liveAllocationCount != lEntry.liveAllocationCount + riEntry.liveAllocationCount ||
+            report->GlobalHistogram().TotalActiveBytes() != ga ||
+            snap->refusedFreeRetryCount != report->GlobalRefusedFreeRetryCount() ||
+            snap->refusedFreeRetryCount != rEntry.refusedFreeRetryCount ||
+            rEntry.refusedFreeRetryCount != lEntry.refusedFreeRetryCount + riEntry.refusedFreeRetryCount ||
             report->GlobalPeakHighWatermarkBytes() < ga) {
+            ++tears;
+        }
+        report->SyncFromLedger(shared->ledger);
+        if (report->GlobalActiveBytes() != report->DomainEntry(shared->root).activeBytes ||
+            report->GlobalHistogram().TotalActiveBytes() != report->GlobalActiveBytes()) {
             ++tears;
         }
     }
@@ -1225,6 +1297,7 @@ void ResidencyConcurrentSyncZeroTearsD03(TestContext& context) {
         }
     }
     NOVA_CHECK(context, shared->workerOps.load(std::memory_order_acquire) > 0u);
+    NOVA_CHECK(context, session->RefusedFreeRetryCount() == 2u * shared->workerOps.load());
 #else
     for (uint32_t i = 0; i < 256u; ++i) {
         void* a = session->Allocate(shared->left, 64u, 16u, 1u);

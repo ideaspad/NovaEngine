@@ -2092,6 +2092,13 @@ void TestDeviceLostAndRebindRecovery() noexcept {
             R2D_CHECK(app.RebindDevice(dev2.Get()).IsOk());
             R2D_CHECK(!app.IsDeviceLost());
             R2D_CHECK(!app.Snapshot().deviceLost);
+            R2D_CHECK(app.IsHostBlocked() && !app.CanAcceptUiInput() && !app.CanAcceptGameplayInput());
+            R2D_CHECK(app.SetSuspendReason(HostSuspendReason::DeviceLost, false).Code() == ErrorCode::InvalidState);
+            const uint64_t resumes = app.HostResumeTransitionCount();
+            dev2->SimulateNextSubmitFailure();
+            R2D_CHECK(app.RenderFrame().IsErr());
+            R2D_CHECK(app.IsHostBlocked() && app.HostResumeTransitionCount() == resumes);
+            R2D_CHECK(app.FeedKey(KeyJ, true, false, 20500u).IsOk());
 
             // Gameplay state, external PNG dimensions, locale, VFX asset hash, and live VFX particles must all be preserved!
             const RuntimeSnapshot afterRebind = app.Snapshot();
@@ -2107,6 +2114,8 @@ void TestDeviceLostAndRebindRecovery() noexcept {
 
             // Rendering and advancing frames on the new device must succeed cleanly with zero leaked lost-period input!
             R2D_CHECK(app.RenderFrame().IsOk());
+            R2D_CHECK(!app.IsHostBlocked() && app.CanAcceptUiInput() && app.CanAcceptGameplayInput());
+            R2D_CHECK(app.HostResumeTransitionCount() == resumes + 1u);
             dev2->CompleteSubmissionsUpTo(dev2->LastSubmittedToken().value);
             const RuntimeSnapshot afterFirstRender = app.Snapshot();
             R2D_CHECK(afterFirstRender.vfxAliveParticles == beforeLost.vfxAliveParticles);
@@ -3183,10 +3192,48 @@ void TestC2202SceneSyncJobsAndVfxIntegration() noexcept {
         (void)visHash64;
 
         // 3. Scene SyncPlanner: parent-delete-child-survive + parent-child inversion + cycle rejection!
+        const auto oldResults = app.BeginWorldJobTicket();
+        const auto oldCompletion = app.BeginWorldJobTicket();
+        R2D_CHECK(oldResults && oldCompletion);
+        ErrorCode readCode = ErrorCode::InternalError;
+        const auto receive = [](void* ctx, RuntimeAsyncReadTicket, ErrorCode code, Span<const uint8_t>) noexcept {
+            *static_cast<ErrorCode*>(ctx) = code;
+        };
+        const auto read = app.SubmitAsyncRead("res://assets/same_world.bin", 1u, &readCode, receive);
+        R2D_CHECK(read.IsOk());
         sim.mode = HierarchySim::Mode::ParentDeletedChildSurvives;
         R2D_CHECK(app.StepFixedTicks(1u).IsOk());
         dev.CompleteSubmissionsUpTo(dev.LastSubmittedToken().value);
         R2D_CHECK(app.Snapshot().activeActorCount == 1u);
+
+        // World reads survive fixed steps. Transform results do not survive a change to their source scene.
+        static constexpr uint8_t payload[65536]{};
+        R2D_CHECK(app.CompleteAsyncRead(read.Value(), ErrorCode::Ok, {payload, 1u}));
+        app.PumpAsyncReads();
+        R2D_CHECK(readCode == ErrorCode::Ok);
+        R2D_CHECK(app.CompleteWorldJobTicket(oldCompletion.Value()).Code() == ErrorCode::StaleLease);
+        const auto slow = app.BeginWorldJobTicket();
+        const auto fast = app.BeginWorldJobTicket();
+        R2D_CHECK(slow && fast && fast.Value().worldKey == oldResults.Value().worldKey);
+        R2D_CHECK(app.CommitWorldJobResults(fast.Value(), app.LastActorTransformCandidates(),
+                                            app.LastActorVisibility()).IsOk());
+        const auto current = app.LastFixedStepVisibilityStats();
+        const auto diagnostics = app.QueryJobDiagnostics();
+        R2D_CHECK(app.CommitWorldJobResults(oldResults.Value(), {}, {}).Code() == ErrorCode::StaleLease);
+        R2D_CHECK(app.CommitWorldJobResults(slow.Value(), {}, {}).Code() == ErrorCode::StaleLease);
+        R2D_CHECK(app.LastFixedStepVisibilityStats().passSeq == current.passSeq);
+        R2D_CHECK(app.QueryJobDiagnostics().lastTransformHash == diagnostics.lastTransformHash);
+        R2D_CHECK(app.Renderer()->LastVisibilityHash() == current.visibilityHash);
+
+        const auto canceled = app.SubmitAsyncRead("res://assets/canceled.bin", sizeof(payload), &readCode, receive);
+        const auto oversized = app.SubmitAsyncRead("res://assets/small.bin", 1u, &readCode, receive);
+        R2D_CHECK(canceled && oversized && app.CancelAsyncRead(canceled.Value()));
+        const uint64_t beforeDrops = counter.allocCount;
+        R2D_CHECK(!app.CompleteAsyncRead(canceled.Value(), ErrorCode::Ok, {payload, sizeof(payload)}));
+        R2D_CHECK(app.CompleteAsyncRead(oversized.Value(), ErrorCode::Ok, {payload, sizeof(payload)}));
+        R2D_CHECK(counter.allocCount == beforeDrops);
+        app.PumpAsyncReads();
+        R2D_CHECK(app.AsyncReadMetrics().drained && readCode == ErrorCode::OutOfCapacity);
 
         sim.mode = HierarchySim::Mode::Inverted;
         R2D_CHECK(app.StepFixedTicks(1u).IsOk());
@@ -3195,11 +3242,13 @@ void TestC2202SceneSyncJobsAndVfxIntegration() noexcept {
 
         const uint64_t tickBeforeCycle = app.Snapshot().simTick;
         const uint64_t hashBeforeCycle = app.ComputeWorldStateHash();
+        const auto acrossRollback = app.BeginWorldJobTicket();
         sim.mode = HierarchySim::Mode::CycleFault;
         Result<void> cycRes = app.StepFixedTicks(1u);
         R2D_CHECK(cycRes.IsErr() && cycRes.Code() == ErrorCode::CyclicDependency);
         R2D_CHECK(app.Snapshot().simTick == tickBeforeCycle);
         R2D_CHECK(app.ComputeWorldStateHash() == hashBeforeCycle);
+        R2D_CHECK(acrossRollback && app.CompleteWorldJobTicket(acrossRollback.Value()));
 
         // 4. WorldManager 64-bit WorldKey & RuntimeWorldTicket stale rejection across level switches (slot reuse).
         const uint64_t keyBefore = app.ActiveWorldKey();
@@ -3229,6 +3278,26 @@ void TestC2202SceneSyncJobsAndVfxIntegration() noexcept {
         R2D_CHECK(app.StepFixedTicks(1u).IsOk());
         dev.CompleteSubmissionsUpTo(dev.LastSubmittedToken().value);
         R2D_CHECK(app.Snapshot().vfxStepCount == vfxStepsBefore + 1u);
+
+        R2D_CHECK(app.AdvanceFrame(kDefaultFixedDt).IsOk());
+        dev.CompleteAllSubmissions();
+        R2D_CHECK(app.LastFrameResult().committedSteps == 1u);
+        R2D_CHECK(app.AdvanceFrame(NAN).Code() == ErrorCode::InvalidArgument);
+        R2D_CHECK(app.LastFrameResult().committedSteps == 0u && app.LastFrameReport().committedSteps == 0u);
+        R2D_CHECK(app.AdvanceFrame(kDefaultFixedDt).IsOk());
+        dev.CompleteAllSubmissions();
+        R2D_CHECK(app.LastFrameResult().committedSteps == 1u);
+        app.OnDeviceLost();
+        R2D_CHECK(app.AdvanceFrameWithResult(kDefaultFixedDt) == RuntimeFrameResultCode::Failed);
+        R2D_CHECK(app.LastFrameResult().committedSteps == 0u && app.LastFrameReport().committedSteps == 0u);
+        R2D_CHECK(app.LastFrameReport().hasError && app.LastFrameReport().firstError.code == ErrorCode::DeviceLost);
+        R2D_CHECK(app.StepFixedTicks(2u).Code() == ErrorCode::DeviceLost);
+        R2D_CHECK(app.LastFrameReport().requestedSteps == 2u && app.LastFrameReport().committedSteps == 0u);
+        R2D_CHECK(app.RebindDevice(&dev).IsOk());
+        R2D_CHECK(app.IsHostBlocked() && !app.CanAcceptGameplayInput());
+        R2D_CHECK(app.AdvanceFrameWithResult(kDefaultFixedDt) == RuntimeFrameResultCode::Presented);
+        R2D_CHECK(!app.IsHostBlocked() && app.LastFrameResult().committedSteps == 0u);
+        dev.CompleteAllSubmissions();
 
         app.Shutdown();
     }
@@ -7550,22 +7619,26 @@ void TestC2205EndToEndLifecycleProbeDeviceLossAndReentry() {
         R2D_CHECK(dev2->Stats().liveResources == 0u && dev2->PendingDeferredCount() == 0u);
 
         // Reopening a runtime can legitimately reuse the external session ID.
-        // Keep the first world and request sequence identical on both sides.
+        // Keep the first world and request sequence identical, then vary the older runtime's step count.
         Runtime2DConfig repeated{};
         repeated.allocator = alloc;
         repeated.device = dev2.Get();
         repeated.gameId = StringView("c22_05_reentry");
         repeated.enableUi = false;
         test::UseArena(repeated);
-        enum class Reentry { AutoToExplicit, SameInstance, NewInstance, BothLive };
+        enum class Reentry { AutoToExplicit, SameInstance, NewInstance, BothLive, UnevenSteps };
         constexpr Reentry modes[] = {Reentry::AutoToExplicit, Reentry::SameInstance, Reentry::NewInstance,
-                                     Reentry::BothLive};
+                                     Reentry::BothLive, Reentry::UnevenSteps};
         for (Reentry kind : modes) {
             Runtime2DApp other;
             AsyncProbeCbState before{}, after{};
             R2D_CHECK(app.Initialize(repeated).IsOk());
             repeated.sessionId = app.ActiveSessionId();
             repeated.buildId = StringView("r2d-reentry");
+            if (kind == Reentry::UnevenSteps) {
+                R2D_CHECK(app.StepFixedTicks(1u).IsOk());
+                dev2->CompleteAllSubmissions();
+            }
             R2D_CHECK(app.Restart().IsOk());
             auto oldJob = app.BeginWorldJobTicket();
             auto oldRead = app.SubmitAsyncRead("res://assets/reentry.bin", 4u, &before, asyncCb);
@@ -7580,6 +7653,7 @@ void TestC2205EndToEndLifecycleProbeDeviceLossAndReentry() {
             auto newRead = next.SubmitAsyncRead("res://assets/reentry.bin", 4u, &after, asyncCb);
             R2D_CHECK(newJob.IsOk() && newRead.IsOk());
             R2D_CHECK(newJob.Value().worldKey == oldJob.Value().worldKey);
+            R2D_CHECK(newRead.Value().version != oldRead.Value().version);
             R2D_CHECK(next.CompleteWorldJobTicket(oldJob.Value()).IsErr());
             R2D_CHECK(!next.CancelAsyncRead(oldRead.Value()));
             R2D_CHECK(!next.CompleteAsyncRead(oldRead.Value(), ErrorCode::Ok, {stalePayload, 4u}));

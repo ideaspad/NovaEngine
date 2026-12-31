@@ -3342,6 +3342,13 @@ Result<void> Runtime2DAppImpl::StageRenderImpl() noexcept {
         devPresentedExtract = lastExtractedSnapshot.extractSeq;
     }
 #endif
+    if (pendingDeviceRecoveryGen != 0u && hostServices && step.IsOk() &&
+        lastFrameResult.code == RuntimeFrameResultCode::Presented) {
+        const auto recovery = hostServices->lifecycle.CompleteDeviceRecovery(pendingDeviceRecoveryGen, true);
+        if (recovery.reasonChanged) {
+            pendingDeviceRecoveryGen = 0u;
+        }
+    }
     return step;
 }
 

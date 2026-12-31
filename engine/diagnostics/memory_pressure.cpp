@@ -478,7 +478,9 @@ MemoryResidencyTelemetry BuildMemoryResidencyTelemetry(const MemoryDomainResiden
     if (lastTrimResult != nullptr) {
         out.lastTrimReclaimedBytes = lastTrimResult->reclaimedBytes;
         out.lastTrimSkippedPinnedPools = lastTrimResult->skippedPinnedPools;
-        if (lastTrimResult->refusedHostReturnRetries > out.refusedFreeRetries) {
+        // The report is cumulative and sampled with the histogram. A single
+        // trim's retry count is only a fallback when no report was supplied.
+        if (report == nullptr) {
             out.refusedFreeRetries = lastTrimResult->refusedHostReturnRetries;
         }
     }
