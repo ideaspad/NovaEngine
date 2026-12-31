@@ -1,0 +1,21 @@
+{
+  "namespace": "circuit",
+  "textures": [
+    "white.png",
+    "floor.png",
+    "wall.png",
+    "target.png",
+    "hero.png",
+    "cell.png",
+    "lit.png",
+    "up.png",
+    "undo.png",
+    "reset.png",
+    "next.png",
+    "replay.png",
+    "title.png",
+    "hint.png",
+    "spark.png",
+    "backdrop.png"
+  ]
+}
