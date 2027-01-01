@@ -17,7 +17,9 @@ internal sealed class BadgePanel : IDisposable
     private readonly UiContext ui = new();
     private readonly bool realtime;
     private Task<BadgeResult>? work;
-    private Task<BadgeAccount.PreparedClaim?>? preparation;
+    private const int FirstCount = 6, LastCount = 8;
+    private readonly Task<BadgeAccount.PreparedClaim?>?[] preparations =
+        new Task<BadgeAccount.PreparedClaim?>?[LastCount - FirstCount + 1];
     private Task cleanup = Task.CompletedTask;
     private uint operation;
     private BadgeResult result;
@@ -70,21 +72,37 @@ internal sealed class BadgePanel : IDisposable
 #endif
     }
 
+    // One crystal per crossing. Every winning route reaches its final count
+    // minus two by wave six. Stagger the possible outcomes across pickups so
+    // even a last-wave miss leaves the selected draft eight seconds to flush.
+    internal void PrimeFlight(int gems, float elapsed)
+    {
+        // Crossings in the fixed course are at 2, 5, ... 20, 23 seconds.
+        const float SeventhCrossing = 20f;
+        if (elapsed < SeventhCrossing) Prime(gems + 2);
+    }
+
     // No publication, badge decision or UI transition before the actual click.
     internal void Prime(int gems)
     {
-        if (!realtime || showing || preparation != null || gems is < 6 or > 8) return;
+        if (!realtime || showing || result.Status == "claimed" || gems is < FirstCount or > LastCount)
+            return;
+        int slot = gems - FirstCount;
+        if (preparations[slot] != null) return;
         var store = account;
-        preparation = Task.Run(() => store.PrepareClaim(gems));
+        preparations[slot] = Task.Run(() => store.PrepareClaim(gems));
     }
 
     private void RetirePreparation()
     {
-        if (preparation == null) return;
-        var abandoned = preparation;
-        preparation = null;
-        var discard = Task.Run(async () => (await abandoned.ConfigureAwait(false))?.Dispose());
-        cleanup = cleanup.IsCompletedSuccessfully ? discard : Task.WhenAll(cleanup, discard);
+        for (int slot = 0; slot < preparations.Length; ++slot)
+        {
+            var abandoned = preparations[slot];
+            if (abandoned == null) continue;
+            preparations[slot] = null;
+            var discard = Task.Run(async () => (await abandoned.ConfigureAwait(false))?.Dispose());
+            cleanup = cleanup.IsCompletedSuccessfully ? discard : Task.WhenAll(cleanup, discard);
+        }
     }
 
     private void OpenVictory()
@@ -125,8 +143,10 @@ internal sealed class BadgePanel : IDisposable
             work = Task.Run(store.ReadReceipt);
             return;
         }
-        var pending = preparation;
-        preparation = null;
+        // The actual count owns exactly one slot. Other private flushes must
+        // neither delay this request nor supply files to it.
+        var pending = preparations[gems - FirstCount];
+        preparations[gems - FirstCount] = null;
         work = Task.Run(async () =>
         {
             using var draft = pending == null ? null : await pending.ConfigureAwait(false);
@@ -140,6 +160,7 @@ internal sealed class BadgePanel : IDisposable
         int before = result.Balance;
 #endif
         result = answer;
+        if (action != 0 || answer.Status == "claimed") RetirePreparation();
         denied = action != 0 && answer.Status == "rejected";
         if (answer.Credited) stars.Receive((ulong)answer.Requests);
 #if !NOVA_PACK_ONLY
