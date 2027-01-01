@@ -45,6 +45,7 @@
 /tests/play/desktop/badge_early/*.py text eol=lf
 /tests/play/desktop/badge_slow_window/*.cs text eol=lf
 /tests/play/desktop/badge_slow_window/*.py text eol=lf
+/tests/play/desktop/boot_times/route.py text eol=lf
 /tests/play/desktop/launch_phases/*.cs text eol=lf
 /tests/play/desktop/launch_phases/*.py text eol=lf
 /tests/play/desktop/parse_cost/*.cs text eol=lf
