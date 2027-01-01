@@ -21,6 +21,7 @@
 /tools/cli/verify/round/** text=auto eol=lf
 /tests/play/first/transfer/** text=auto eol=lf
 /tests/play/risks/web/** text=auto eol=lf
+/tests/play/risks/android/** text=auto eol=lf
 /tests/play/desktop/late_confirm/** text=auto eol=lf
 /tests/play/desktop/store_cut/** text=auto eol=lf
 /hosts/windows/application/boot/BusinessFormat.cs text eol=lf
