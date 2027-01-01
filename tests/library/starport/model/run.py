@@ -33,12 +33,13 @@ def main():
     fixture = hashlib.sha256((SDK / "abi.json").read_bytes()).hexdigest()
     subprocess.run([sys.executable, "-B", SDK / "generate.py", "--no-halo", "--platform", "windows",
                     "--build-id", fixture, "--out", out], cwd=out, env=env, check=True, timeout=30)
+    scripts = ROOT / "games/Starport/Scripts"
     for path in (HERE / "PortTests.cs", HERE / "Lifecycle.cs", HERE / "PortTests.csproj",
-                 ROOT / "games/Starport/Game.cs",
-                 SDK / "Nova.Game.cs", SDK / "Nova.UI.cs", SDK / "Nova.Vfx.cs"):
-        dest = out / path.name
+                 *sorted(scripts.rglob("*.cs")), SDK / "Nova.Game.cs", SDK / "Nova.UI.cs", SDK / "Nova.Vfx.cs"):
+        dest = out / (path.relative_to(scripts.parent) if path.is_relative_to(scripts) else path.name)
+        dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(path, dest)
-        print(path.name, hashlib.sha256(dest.read_bytes()).hexdigest(), flush=True)
+        print(dest.relative_to(out).as_posix(), hashlib.sha256(dest.read_bytes()).hexdigest(), flush=True)
     (out / "NuGet.Config").write_text(
         "<configuration><packageSources><clear/></packageSources></configuration>", encoding="utf-8")
     subprocess.run([dotnet, "build", "PortTests.csproj", "-c", "Release", "-o", "app",

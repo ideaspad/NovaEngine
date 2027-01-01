@@ -293,9 +293,14 @@ class WindowsBuildTest(unittest.TestCase):
             if label == "dotnet":
                 return "10.0.403\n"
             self.assertEqual(label, "managed")
+            self.assertEqual(args[args.index("--configuration") + 1], "Debug" if development else "Release")
+            for flag in ("-p:DebugType=portable", "-p:DebugSymbols=true", "-p:Optimize=false"):
+                self.assertEqual(flag in args, development)
             assemblies = work / "assemblies"
             assemblies.mkdir(parents=True, exist_ok=True)
             (assemblies / "Game.dll").write_bytes(b"game-dll")
+            # Even if a compiler left a PDB in its output, shipping must omit it.
+            (assemblies / "Game.pdb").write_bytes(b"BSJB-symbols")
             (assemblies / "Game.deps.json").write_bytes(b"{}")
             (assemblies / "Game.runtimeconfig.json").write_text(
                 json.dumps({
@@ -318,6 +323,8 @@ class WindowsBuildTest(unittest.TestCase):
         ship_out = self._run_managed(dotnet, development=False, tag="ship")
         dev_out = self._run_managed(dotnet, development=True, tag="dev")
 
+        self.assertFalse((ship_out / "Game.pdb").exists())
+        self.assertEqual((dev_out / "Game.pdb").read_bytes(), b"BSJB-symbols")
         ship_fw = ship_out / "dotnet/shared/Microsoft.NETCore.App/10.0.14"
         dev_fw = dev_out / "dotnet/shared/Microsoft.NETCore.App/10.0.14"
         excluded = (

@@ -6,11 +6,11 @@
     <Nullable>enable</Nullable>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <EnableDefaultItems>false</EnableDefaultItems>
-    <Sample>../../../../games/Starfall</Sample>
+    <Sample>../../../../games/Starfall/Scripts</Sample>
     <SdkSources>../../../../sdk/csharp</SdkSources>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="HudTests.cs;$(Sample)/Game.cs;$(Sample)/Hud.cs;$(Sample)/Simulation.cs;$(Sample)/Flight.cs" />
+    <Compile Include="HudTests.cs;$(Sample)/**/*.cs" />
     <Compile Include="$(SdkSources)/Nova.Game.cs;$(SdkSources)/Nova.UI.cs;$(SdkSources)/Nova.Vfx.cs" />
     <Compile Include="$(NovaSdkDir)/Nova.Language.cs;$(NovaSdkDir)/Nova.Language.g.cs" />
   </ItemGroup>

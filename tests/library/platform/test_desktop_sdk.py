@@ -1,4 +1,5 @@
 """SDK plan and archive member checks without requiring a compiler."""
+from importlib.util import module_from_spec, spec_from_file_location
 import json
 from pathlib import Path
 import shutil
@@ -8,10 +9,52 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-import build_desktop_sdk as producer
+
+def load_producer(path):
+    # Both files have the same name. Discovery order must not pick the wrong one.
+    spec = spec_from_file_location("desktop_sdk", path)
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+producer = load_producer(Path(__file__).with_name("build_desktop_sdk.py"))
+public = load_producer(producer.ROOT / "tools/project_builder/build_desktop_sdk.py")
 
 
 class DesktopPlanTests(unittest.TestCase):
+    def test_public_sdk_uses_only_the_production_hooks_and_omits_halo_by_default(self):
+        original = Path(producer.__file__).resolve().with_name("windows_sdk.cmake")
+        for host in (None, Path("hostfxr")):
+            with self.subTest(windows=bool(host)):
+                expected = list(producer.components(Path("sdk"), host, no_halo=True))
+                # The old script retains its forwarding hook for captured SDK builds.
+                expected = [(name, source, [flag.replace(original.as_posix(), public.WINDOWS_HOOK.as_posix())
+                                            for flag in flags]) for name, source, flags in expected]
+                plan = list(public.components(Path("sdk"), host))
+                self.assertEqual(plan, expected)
+                for _, source, flags in plan:
+                    self.assertIn(Path(source).parts[0], ("cmake", "engine"))
+                    for flag in flags:
+                        if flag.startswith("-DCMAKE_PROJECT_INCLUDE="):
+                            hook = Path(flag.split("=", 1)[1])
+                            self.assertTrue(hook.is_relative_to(public.HERE))
+                            self.assertTrue(hook.is_file())
+
+    def test_public_command_imports_with_only_production_tools(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tools = root / "tools/project_builder"
+            shutil.copytree(public.HERE / "nova_builder", tools / "nova_builder",
+                            ignore=shutil.ignore_patterns("__pycache__"))
+            entry = tools / "build_desktop_sdk.py"
+            shutil.copyfile(public.__file__, entry)
+            result = subprocess.run([sys.executable, "-I", "-B", "-S", entry, "--help"], cwd=root,
+                                    capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(b"--target", result.stdout)
+            self.assertNotIn(b"--no-halo", result.stdout)
+
     def test_generic_sdk_omits_only_halo_and_keeps_release_profiles(self):
         for host in (None, Path("hostfxr")):
             old = list(producer.components(Path("sdk"), host))

@@ -202,7 +202,11 @@ def _managed(source, sdk, work, native, output, options, env, invoke, developmen
     entry = work / "Entry.g.cs"
     entry.write_text(_ENTRY_CHECK, "utf-8")
     assemblies = work / "assemblies"
-    invoke("managed", dotnet, "build", source / "windows/Game.csproj", "--configuration", "Release",
+    # The shared template sets DebugType=none. Override it only for a development
+    # build, keeping the original document paths under the package's src/project.
+    debug_flags = ("-p:DebugType=portable", "-p:DebugSymbols=true", "-p:Optimize=false") if development else ()
+    invoke("managed", dotnet, "build", source / "windows/Game.csproj",
+           "--configuration", "Debug" if development else "Release", *debug_flags,
            "--output", assemblies, f"-p:RestoreConfigFile={config}", "--disable-build-servers", "-m:1",
            "-p:ImportDirectoryBuildProps=false", "-p:ImportDirectoryBuildTargets=false",
            "-p:UseSharedCompilation=false", f"-p:BaseIntermediateOutputPath={(work / 'obj').as_posix()}/",
@@ -222,6 +226,8 @@ def _managed(source, sdk, work, native, output, options, env, invoke, developmen
         _verify_shipping_runtime_clean(runtime)
     for name in _MANAGED_FILES:
         shutil.copyfile(assemblies / name, output / name)
+    if development:
+        shutil.copyfile(assemblies / "Game.pdb", output / "Game.pdb")
     (native / "game_identity.hpp").write_text(_game_identity(output, fxr), "utf-8")
     return {"version": version, "sdk": tool, "mode": "app-local-jit", "trimmed": False,
             "hostfxr": "dotnet/" + fxr.as_posix()}

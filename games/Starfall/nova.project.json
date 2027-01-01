@@ -1,0 +1,21 @@
+{
+  "format": "nova.managed-game.v1",
+  "namespace": "starfall",
+  "application": {
+    "language": "C#",
+    "project": "Starfall.csproj",
+    "entry": "Scripts/Game.cs",
+    "sources": "Scripts",
+    "orientation": "landscape"
+  },
+  "assetRoots": ["Assets"],
+  "textures": {
+    "slots": [
+      "white", "ship", "gem", "rock", "drone", "spark", "sky", "title",
+      "start", "won", "lost", "retry", "pause", "resume", "heart", "paused"
+    ],
+    "firstGuid": "5fa1100000000001",
+    "previewGuid": "5fa1100000000100",
+    "themes": ["p", "q"]
+  }
+}

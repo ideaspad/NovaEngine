@@ -8,6 +8,6 @@
     <EnableDefaultItems>false</EnableDefaultItems>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="PortTests.cs;Lifecycle.cs;Game.cs;Nova.Game.cs;Nova.UI.cs;Nova.Vfx.cs;Nova.Language.cs;Nova.Language.g.cs" />
+    <Compile Include="PortTests.cs;Lifecycle.cs;Scripts/**/*.cs;Nova.Game.cs;Nova.UI.cs;Nova.Vfx.cs;Nova.Language.cs;Nova.Language.g.cs" />
   </ItemGroup>
 </Project>

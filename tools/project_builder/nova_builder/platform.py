@@ -600,6 +600,12 @@ def _deployment(app: Path, receipt: dict):
     required = {receipt["entry"]}
     managed = language == "managed"
     if target == "windows":
+        # Older v1 builds have no symbol declaration. New builds bind it to
+        # the host's build ID and pin the PDB alongside the assembly.
+        if "debugSymbols" in inputs:
+            _check(managed and profile == "development" and inputs["debugSymbols"] == "portable",
+                   "invalid Windows debug symbols")
+            required.add("Game.pdb")
         if managed:
             required.update(("Game.dll", "Game.deps.json", "Game.runtimeconfig.json", receipt["runtime"]["hostfxr"]))
             paths = {name for name in paths if not name.startswith("dotnet/")}
@@ -700,6 +706,8 @@ def build(*, kit_pin: str, project: Path, base: Path, base_pin: str, alternate: 
     inputs = dict(target=target, language=language, profile=profile, abi=abi, kit=kit_pin,
                   languageBuildId=kit["languageBuildId"], sdkSha256=kit["sdkSha256"], tools=tools,
                   project=project_files, sources=expected, content=content)
+    if target == "windows" and managed and profile == "development":
+        inputs["debugSymbols"] = "portable"
     if target == "android":
         inputs["applicationId"] = options["application_id"]
     build_id = hashlib.sha256(_canonical(inputs)).hexdigest()

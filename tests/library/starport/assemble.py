@@ -1,9 +1,11 @@
-"""Build the source directory for the Starport managed platform sample."""
+"""Compatibility entry for assembling the Starport source directory."""
 import argparse
 from pathlib import Path
-import shutil
+import sys
 
 ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / "tools/project_builder"))
+from nova_builder.managed_game import assemble, load_project
 
 
 def main():
@@ -12,23 +14,14 @@ def main():
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--language", type=Path, default=ROOT / "sdk/csharp")
     args = parser.parse_args()
-    out = args.out.resolve()
-    if out.is_relative_to(ROOT) or out.exists():
-        parser.error("Choose a fresh external directory")
-    game = ROOT / "games/Starport"
-    files = {name: game / name for name in ("Game.cs",)}
-    for name in ("Nova.Game.cs", "Nova.UI.cs", "Nova.Vfx.cs"):
-        files[name] = args.language / name
-    files["project.cpp"] = args.language / "Nova.Game.cpp"
-    files["project.h"] = args.header
-    for path in files.values():
-        if not path.is_file():
-            parser.error(f"Missing input {path}")
-    out.mkdir(parents=True)
-    for name, source in files.items():
-        shutil.copyfile(source, out / name)
-    (out / "Game.Portrait.cs").write_text("// Select the portrait Android host.\n", encoding="utf8")
-    print(out)
+    try:
+        out = args.out.resolve()
+        if out.is_relative_to(ROOT) or out.exists():
+            parser.error("Choose a fresh external directory")
+        project = load_project(ROOT / "games/Starport")
+        print(assemble(project, args.header, args.language, args.out))
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
 
 
 if __name__ == "__main__":

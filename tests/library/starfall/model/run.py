@@ -28,7 +28,7 @@ def main():
                DOTNET_NOLOGO="1", DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE="1",
                NUGET_PACKAGES=str(out / "packages"), TMP=str(tmp), TEMP=str(tmp), TMPDIR=str(tmp))
     for src in [HERE / "ModelTests.csproj", HERE / "ModelTests.cs",
-                ROOT / "games/Starfall/Simulation.cs"]:
+                ROOT / "games/Starfall/Scripts/Simulation.cs"]:
         dest = out / src.name
         shutil.copyfile(src, dest)
         print(src.name, hashlib.sha256(dest.read_bytes()).hexdigest(), flush=True)

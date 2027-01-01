@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <EnableDefaultItems>false</EnableDefaultItems>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="Scripts/**/*.cs" />
+    <Compile Include="$(NovaLanguageDir)/Nova.Language.cs" Link="Nova/Nova.Language.cs" />
+    <Compile Include="$(NovaLanguageDir)/Nova.Language.g.cs" Link="Nova/Nova.Language.g.cs" />
+    <Compile Include="$(NovaLanguageDir)/Nova.Game.cs" Link="Nova/Nova.Game.cs" />
+    <Compile Include="$(NovaLanguageDir)/Nova.UI.cs" Link="Nova/Nova.UI.cs" />
+    <Compile Include="$(NovaLanguageDir)/Nova.Vfx.cs" Link="Nova/Nova.Vfx.cs" />
+    <Compile Include="$(NovaLanguageDir)/Nova.Spatial.cs" Link="Nova/Nova.Spatial.cs" />
+  </ItemGroup>
+
+  <Target Name="RequireNovaLanguage" BeforeTargets="PrepareForBuild">
+    <Error Condition="'$(NovaLanguageDir)' == ''"
+           Text="Set NovaLanguageDir to the installed SDK's language/share/NovaLanguage directory." />
+    <Error Condition="!Exists('Scripts/Game.cs')" Text="Missing game entry Scripts/Game.cs." />
+    <Error Condition="!Exists('%(Compile.FullPath)')"
+           Text="Missing source %(Compile.FullPath). Check NovaLanguageDir and reinstall the matching SDK." />
+  </Target>
+</Project>

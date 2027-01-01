@@ -33,9 +33,13 @@ def main():
     fixture = hashlib.sha256((SDK / "abi.json").read_bytes()).hexdigest()
     subprocess.run([sys.executable, "-B", SDK / "generate.py", "--no-halo", "--platform", "windows",
                     "--build-id", fixture, "--out", out], cwd=out, env=env, check=True, timeout=30)
-    for path in [HERE / "Program.cs", SDK / "Nova.Game.cs", SDK / "Nova.UI.cs", SDK / "Nova.Vfx.cs",
-                 *(ROOT / "games/Starfall").glob("*.cs")]:
+    for path in (HERE / "Program.cs", SDK / "Nova.Game.cs", SDK / "Nova.UI.cs", SDK / "Nova.Vfx.cs"):
         shutil.copyfile(path, out / path.name)
+    scripts = ROOT / "games/Starfall/Scripts"
+    for path in sorted(scripts.rglob("*.cs")):
+        dest = out / "Scripts" / path.relative_to(scripts)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, dest)
     (out / "NuGet.Config").write_text(
         "<configuration><packageSources><clear/></packageSources></configuration>", encoding="utf-8")
     (out / "FlightTest.csproj").write_text("""<Project Sdk="Microsoft.NET.Sdk">
