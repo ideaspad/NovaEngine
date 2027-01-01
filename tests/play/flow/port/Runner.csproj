@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>Nova.Desktop</AssemblyName>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <UseAppHost>false</UseAppHost>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <DefineConstants Condition="'$(Profile)' == 'pack'">$(DefineConstants);NOVA_PACK_ONLY</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Entry.cs;Program.cs" />
+    <Reference Include="Nova.Language;Nova.Scene;Nova.Assets;Nova.SceneAssets;Game.Types;Game.Factory;SceneClient">
+      <HintPath>$(TypeBin)/%(Identity).dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+    <Reference Include="Nova.Ui" HintPath="$(Presentation)/Nova.Ui.dll" Private="true" />
+  </ItemGroup>
+</Project>

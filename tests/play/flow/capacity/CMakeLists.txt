@@ -1,0 +1,26 @@
+cmake_minimum_required(VERSION 3.23)
+project(PreviewCapacity LANGUAGES CXX)
+if(NOT (WIN32 AND MSVC AND MSVC_CXX_ARCHITECTURE_ID STREQUAL "x64"))
+    message(FATAL_ERROR "Use the x64 Windows MSVC toolchain")
+endif()
+set(CMAKE_FIND_USE_PACKAGE_REGISTRY OFF)
+set(CMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY OFF)
+find_package(NovaDirectPreview 1.0.0 EXACT CONFIG REQUIRED)
+get_target_property(_deps Nova::DirectPreview INTERFACE_LINK_LIBRARIES)
+if(_deps OR TARGET Nova::Direct OR TARGET Nova::Resources OR TARGET Nova::Runtime)
+    message(FATAL_ERROR "Preview consumer must not link the backend")
+endif()
+
+string(REPLACE "/EHsc" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
+add_executable(preview_capacity capacity.cpp)
+set_target_properties(preview_capacity PROPERTIES CXX_EXTENSIONS OFF UNITY_BUILD OFF DISABLE_PRECOMPILE_HEADERS ON)
+target_compile_features(preview_capacity PRIVATE cxx_std_20)
+target_compile_options(preview_capacity PRIVATE /W4 /WX /permissive- /GR- /EHs-c- /utf-8 /Zc:__cplusplus)
+target_link_options(preview_capacity PRIVATE /MAP:preview_capacity.map)
+target_link_libraries(preview_capacity PRIVATE Nova::DirectPreview user32)
+add_custom_command(TARGET preview_capacity POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:Nova::DirectPreview>"
+        "$<TARGET_FILE_DIR:preview_capacity>" VERBATIM)
+enable_testing()
+# GPU access is reserved separately. CTest only runs the no-window checks.
+add_test(NAME preview_contract COMMAND preview_capacity)

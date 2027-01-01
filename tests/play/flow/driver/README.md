@@ -1,0 +1,35 @@
+# 开发档的真实窗口采集
+
+[宿主协议](../../../../hosts/windows/application/README.md) · [正式工程](../../../../specs/012-game/contracts/application.md) · [预先冻结的操作](../oracle/README.md) · [从命令查结果](../../../../specs/012-game/contracts/session.md)
+
+[Window](window.py) 用于 Windows x64 上已安装的 preview。设备由集成负责人单独预约。桌面需可见且无遮挡。只向本进程启动的游戏窗口同步发送消息，不移动鼠标。默认使用非激活窗口，不能据此断言已验证物理鼠标、Alt+Tab 或玩家档。采集依赖仓内[客户区读取器](../../acceptance/desktop.py)和[业务与模块核对器](../player/player_probe.py)，它们不进入 SDK 或玩家包。
+
+## 操作
+
+从仓库根执行以下命令即可复核驱动。单元测试使用 CPU，覆盖采样相位、错误边沿、取消旧按压、丢失画面、重复补图和失败记录，不启动游戏。
+
+~~~powershell
+python -I -B -S -X utf8 tests/play/flow/driver/test_window.py -v
+~~~
+
+实机脚本把本目录加入自己的 Python 模块搜索路径，传入单款开发档的安装目录或可执行文件、新建的仓外取证目录。下例只采启动帧。
+
+~~~python
+from window import Window
+
+with Window(app, work, canvas=(960, 540)) as window:
+    opening = window.frame("opening", sample=True)
+~~~
+
+- 每次启动用独立档。只有验证重启和恢复时，显式传入同一 `local` 目录。驱动仅为子进程设置 `LOCALAPPDATA`。启动后核对 HWND 持有人、画布尺寸、档案位置、宿主与业务模块的摘要。首个成功帧须匹配进程的健康回执。
+- 普通窗口容易被短暂遮挡时，可向非激活会话传入 `floating=True`，或只在采集进程的环境里设置 `NOVA_CAPTURE_FLOATING=1`。采集器先选取避开已有置顶工具的矩形，再仅将自有窗口置顶。在 `start` 中分别记录请求和实际使用的窗口层。每步仍检查用户输入是否变化、窗口归属、客户区尺寸与遮挡，失败时保留证据。
+- `frame(name, elapsed, mouse=("down", x, y))` 发送按下，下一步可用 `"up"` 释放。时间用纳秒。传 `"click"` 时，同一步按下并释放。`tap(name, (x, y))` 分两步。设置 `f5=True` 将在本次指针消息之前发送 F5。首帧和取消后的恢复帧实际时长须为零。
+- `cancel("focus")`、`cancel("cancel")`、`cancel("capture")` 分别向该 HWND 投递失焦、取消、捕获改变消息。恢复后可发送 `mouse=("late", x, y)`，此时不能出现任何指针边沿。
+- `divisor` 等分画布宽高。逻辑坐标等于客户区像素坐标乘以 `divisor` 后加 `phase`。输入不可静默移位。若需要最近的可操作位置，由调用者显式调用 `snap(x, y)`。
+- 传入 `discovery` 固定 SDK、构建、内容和源修订。以 `query(seq)` 查询同一回执。`supplement(seq)` 只在启动明确传入 `control=True` 且宿主允许时可补图。两种请求默认绑定最近一帧的会话。F5 换版后，传 `session=old["session"]` 仅可读取仍保留的历史，旧命令不得在新会话上重绘。首次成功补图查新展示号并比对画面。重复请求只能读原回执，不增加逻辑帧或命令号。
+
+## 复核材料
+
+`capture.json` 记录启动、实际进程和窗口、步骤、帧、查询、模块、健康回执、时刻、关闭结果与第一处错误。保留 `input.json`、`commands.txt`、`replies.jsonl` 和 `window.log`。核对有效运行时还需检查档位、版本、退出码、`closed` 以及是否存在错误。
+
+启用 `sample` 后，`file` 是取证目录内的客户区 P6，`screen` 为其 SHA-256。帧的 `filename` 从 `output/` 下取 RGBA，`sha256` 为其摘要。以画布相位独立换算 RGB 并逐字节比较。断线或撤去回读时可留下客户区证据，但不能用它补造原始回读。命令历史的图像保存在 `output/<会话号>/`，第一次合法重绘另留 `recovered-<帧号>.ppm`。设备画面和业务事实由各案独立校验。

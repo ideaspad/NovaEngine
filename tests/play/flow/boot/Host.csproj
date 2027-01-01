@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>Nova.Desktop</AssemblyName>
+    <UseAppHost>true</UseAppHost>
+    <AppHostDotNetSearch>AppRelative</AppHostDotNetSearch>
+    <AppHostRelativeDotNet>runtime</AppHostRelativeDotNet>
+    <RuntimeFrameworkVersion>10.0.16</RuntimeFrameworkVersion>
+    <RollForward>Disable</RollForward>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <Nullable>enable</Nullable>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <AssemblyMetadata Include="Nova.Trust" Value="$(NovaTrust)" />
+    <AssemblyMetadata Include="Nova.Project" Value="counter" />
+    <AssemblyMetadata Include="Nova.Profile" Value="$(Profile)" />
+    <Compile Include="Host.cs;boot/*.cs" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,10 @@
+<linker>
+  <!-- ActivationStore uses System.Text.Json reflection for precisely these records. -->
+  <assembly fullname="Host">
+    <type fullname="Startup.Selection" preserve="all" />
+    <type fullname="Startup.Slot" preserve="all" />
+  </assembly>
+  <assembly fullname="Binding">
+    <type fullname="Startup.IRule" preserve="all" />
+  </assembly>
+</linker>
