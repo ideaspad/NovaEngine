@@ -34,7 +34,69 @@ def save(path, data):
         json.dump(data, stream, indent=2, allow_nan=False)
 
 
-def measured(cfg, args):
+def add_visible_args(parser):
+    parser.add_argument("--visible-build", type=Path)
+    parser.add_argument("--build-pin")
+    parser.add_argument("--pixels", type=Path)
+    parser.add_argument("--pixels-pin")
+
+
+def visible_proof(args):
+    values = [getattr(args, key, None) for key in ("visible_build", "build_pin", "pixels", "pixels_pin")]
+    if all(value is None for value in values):
+        return None
+    require(all(values), "provide --visible-build, --build-pin, --pixels and --pixels-pin together")
+    return dict(build=args.visible_build.resolve(strict=True), pin=args.build_pin,
+                out=args.pixels.resolve(strict=True), pixels_pin=args.pixels_pin)
+
+
+def proof_pins(visible):
+    return dict(buildPin=visible["pin"], pixelsPin=visible["pixels_pin"])
+
+
+def check_recording(recorded, visible):
+    if visible is None:
+        require("visible" not in recorded, "missing original visible build and pixel evidence")
+    else:
+        require(recorded.get("visible") == proof_pins(visible), "different or absent recorded visible evidence")
+
+
+def check_build(game, inputs, visible, receipt=None):
+    routes.update.verify_inputs(inputs)
+    require(game == "Starport" and inputs["application"] == "starport" and inputs["profile"] == "pack",
+            "visible proof is only for Starport pack")
+    if receipt is not None:
+        entry, = [e for e in receipt["entries"] if (e["package"]["name"], e["package"]["profile"]) ==
+                  ("Starport", "pack")]
+        require(entry["build"]["pin"] == visible["pin"], "different sealed build")
+    build = routes.pinned(visible["build"] / "build.json", visible["pin"])
+    files = build["files"]
+    require(build["name"] == game and build["project"] == "starport" and build["profile"] == "pack"
+            and build["business"] == "A" and build["backend"] == "D3D12" and build["target"] == "windows-x64"
+            and all(build[k] == inputs[k] for k in ("hostPin", "sdkPin", "baselinePin"))
+            and files["Starport.exe"] == inputs["exePin"] and files["Nova.Desktop.dll"] == inputs["hostPin"]
+            and all(files["business/" + name] == inputs["A"][key] for key, name in routes.update.FILES.items()),
+            "different installed pack")
+    # Reject a wrong pixel recording before starting a player. Each window also
+    # replays the original pixel measurements after exit.
+    pixels = routes.pinned(visible["out"] / "pixels.json", visible["pixels_pin"])
+    require(pixels.get("pack") == visible["pin"] and pixels["surface"] == files["NovaSurface.dll"],
+            "different pack pixel recording")
+
+
+def check_screen(screen, observer, inputs, visible, version):
+    business, module, manifest = routes.update.expected(inputs, version)
+    proof = screen["visible"]
+    require(screen["game"] == "starport" and screen["version"] == version
+            and screen["size"] == [540, 900] and screen["divisor"] == 2
+            and observer.get("visible") == {k: v for k, v in proof.items() if k != "pixels"}
+            and all(proof[k] == v for k, v in proof_pins(visible).items())
+            and all(proof[k] == inputs[k] for k in ("hostPin", "baselinePin"))
+            and proof["business"] == dict(version=business, modulePin=module, manifestPin=manifest),
+            "different recorded display business or installation")
+
+
+def measured(cfg, args, visible=None):
     class Player(player_window.Window):
         def __enter__(self):
             super().__enter__()
@@ -44,8 +106,9 @@ def measured(cfg, args):
                 created = datetime.fromisoformat(self.trace["health"]["startUtc"])
                 self.folder = args.out / "meters" / self.work.name
                 self.meter = Counters(self.pid, self.exe, created)
-                self.display = display_timing.DisplayTiming(self, self.folder / "display", args.presentmon,
-                                                            compositor=args.game == 'Starport')
+                self.display = display_timing.DisplayTiming(
+                    self, self.folder / "display", args.presentmon, visible=visible,
+                    compositor=args.game == "Starport" and visible is None)
                 self.stack.enter_context(collect.attach(self.pid, self.exe, self.folder / "runtime",
                                                        dotnet=cfg["dotnet"], tool=args.reader))
                 self.start_sample = self.meter.snapshot()
@@ -84,13 +147,18 @@ def measured(cfg, args):
     return Player
 
 
-def counters(folder, capture):
+def counters(folder, capture, *, visible=None, inputs=None):
     trace = json.loads(capture.read_bytes())
     runtime = folder / "runtime"
     collect.verify(runtime, pin(runtime / "report.json"), capture, pin(capture))
     display = folder / "display"
-    require(display_timing.report(display, capture) == json.loads((display / "report.json").read_bytes()),
-            "display replay")
+    screen = display_timing.report(display, capture, visible=visible)
+    require(screen == collect.parse(display / "report.json"), "display replay")
+    require(("visible" in screen) == (visible is not None), "unexpected display evidence")
+    if visible is not None:
+        version = {"baseline": "A", "staged": "A", "cold": "B"}[capture.parent.name]
+        require(routes.update.health(inputs, capture.parent, version) == trace["health"], "unrelated health")
+        check_screen(screen, collect.parse(display / "observer.json"), inputs, visible, version)
     raw = json.loads((folder / "process.json").read_bytes())
     a, b = raw["ready"], raw["beforeClose"]
     step = dict(phase=capture.parent.name, health=trace["healthPin"],
@@ -123,14 +191,21 @@ def run(args):
     require(not out.is_relative_to(routes.ROOT), "separate output required")
     path = out / "report.json"
     cfg, receipt, matrix = routes.release(args.public, args.pin)
+    visible = visible_proof(args)
     if live:
-        routes.separate(out, matrix)
+        sources = (visible["build"], visible["out"]) if visible else ()
+        routes.separate(out, matrix, *sources)
         session = routes.validate(cfg, receipt, matrix, args.game, "pack")
         inputs = session.inputs
-        out.mkdir()
     else:
-        inputs = routes.pinned(path, args.report_pin)["inputs"]
+        recorded = routes.pinned(path, args.report_pin)
+        check_recording(recorded, visible)
+        inputs = recorded["inputs"]
         verify_release(inputs, cfg, receipt, matrix, args.game)
+    if visible is not None:
+        check_build(args.game, inputs, visible, receipt)
+    if live:
+        out.mkdir()
     fall = args.game == "Starfall"
     require(inputs["application"] == args.game.lower() and inputs["profile"] == "pack", "wrong game")
     suite = load("pack_pair", DESKTOP / ("fall_pack" if fall else "port_pack") / "run.py")
@@ -149,12 +224,14 @@ def run(args):
         report = exercise(driver)
         require(set(report["cases"]) == set(cases), "incomplete comparison")
         base = out / "captures" if fall else out
-        meters = {key: counters(out / "meters" / key, base / key / "capture.json") for key in cases}
+        meters = {key: counters(out / "meters" / key, base / key / "capture.json",
+                               visible=visible, inputs=inputs) for key in cases}
+        extra = dict(visible=proof_pins(visible)) if visible else {}
         return dict(schema="nova.play.player-cost.v1", inputs=inputs, publicPin=args.pin,
-                    game=args.game, route=report, meters=meters)
+                    game=args.game, route=report, meters=meters, **extra)
 
     if live:
-        with patch.object(player_window, "Window", measured(cfg, args)):
+        with patch.object(player_window, "Window", measured(cfg, args, visible)):
             result = build(session)
         session.check()
         save(path, result)
@@ -170,6 +247,7 @@ if __name__ == "__main__":
     parser.add_argument("--exclusive-desktop", action="store_true")
     parser.add_argument("--pin", required=True)
     parser.add_argument("--report-pin")
+    add_visible_args(parser)
     for arg in ("public", "out", "oracle", "reader", "presentmon"):
         parser.add_argument("--" + arg, type=Path, required=arg in ("public", "out", "oracle"))
     run(parser.parse_args())
