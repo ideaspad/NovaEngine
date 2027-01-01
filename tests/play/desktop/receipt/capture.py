@@ -10,7 +10,8 @@ import sys
 from time import monotonic, perf_counter, sleep
 from zipfile import ZipFile
 
-from receipt import PIN, PLAY, TOOLS, digest, inventory, parse, read, require, save
+from receipt import (FOCUS_WAIT, HOLD, PIN, PLAY, TOOLS, VICTORY, WAVE, digest, frame_wait,
+                     inventory, parse, read, require, save)
 
 sys.path.insert(0, str(PLAY / "acceptance"))
 from desktop import _Desktop, _bind, _environment, _ok, _ppm
@@ -200,10 +201,10 @@ class Player:
                     api.activate(self.hwnd)
                 when, mode = next(order, (99, 0))
             sleep(.04)
-        sleep(.2)
+        sleep(FOCUS_WAIT)
 
-    def capture(self, name, delay=.3):
-        sleep(delay)
+    def capture(self, name):
+        sleep(0 if name == "won" else frame_wait(name, self.phase))
         self.inspect()
         require(self.api.flush() == 0, "DWM flush")
         stamp, pixels = self.api.pixels(self.origin, self.size)
@@ -226,8 +227,9 @@ class Player:
             # Match the perf_counter_ns timestamps recorded by the screen sampler.
             stamp = perf_counter()
             self.trace(event, location=point, logical=[x, y], reply=reply.value, clock=stamp)
+            require(reply.value == 0, "unexpected player input reply")
             if event == "down":
-                sleep(.06)
+                sleep(HOLD)
         return stamp
 
     def stage(self):
@@ -248,27 +250,27 @@ class Player:
 
     def starfall(self):
         start = self.tap(480, 490)
-        self.capture("flight", .26)
+        self.capture("flight")
         if self.phase == 1:
             for wave, lane in enumerate("LRLRLRRL"):
-                sleep(max(0, start + 3 * wave - perf_counter()))
+                sleep(max(0, start + WAVE * wave - perf_counter()))
                 self.tap(336 if lane == "L" else 624, 446)
-            sleep(max(0, start + 25.6 - perf_counter()))
-            self.capture("won", 0)
+            sleep(max(0, start + VICTORY - perf_counter()))
+            self.capture("won")
             self.tap(757, 366)
-            self.capture("denied", .65)
+            self.capture("denied")
             ledger = self.session.store.parent / "badge/ledger/ledger.json"
             put(self.folder / "ledger.json", ledger.read_bytes())
 
     def starport(self):
-        for name, delay in (("air", .84), ("landed", .86), ("again", .38 if self.phase else .83)):
+        for name in ("air", "landed", "again"):
             self.tap(810, 1530)
-            self.capture(name, delay)
+            self.capture(name)
         if self.phase:
             self.tap(270, 1530)
-            self.capture("switched", .35)
+            self.capture("switched")
             self.tap(810, 1530)
-            self.capture("released", .87)
+            self.capture("released")
 
     def finish(self):
         path, = self.session.store.glob("*/selection.json")

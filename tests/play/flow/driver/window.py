@@ -11,6 +11,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 from time import monotonic, perf_counter_ns, sleep
@@ -21,6 +22,9 @@ ROOT = PLAY.parents[1]
 DISCOVERY = ("sdkId", "buildId", "contentRevision", "sourceRevision")
 CANCEL_MESSAGES = {"focus": 0x0008, "cancel": 0x001F, "capture": 0x0215}
 MAX_REPLY = 4 * 1024 * 1024
+# Observation limit for a stationary --session frame, not a game performance budget.
+RESAMPLE_NS = 100_000_000
+MAX_RESAMPLES = 2
 
 
 def _load(path):
@@ -94,18 +98,22 @@ def _receipt(f, last, dropped):
     return ticket
 
 
-def _measure(f, work, out, canvas, divisor, phase, delivered):
+def _readback(f, out, canvas, divisor, phase):
     filename = f["filename"]
-    if not delivered:
-        require(filename is None and f["sha256"] is None, "unexpected readback")
-        return
     require(type(filename) is str and filename == Path(filename).name and
             filename.endswith(".rgba") and ":" not in filename, "invalid readback path")
     path = out / filename
     require(path.resolve(strict=True).parent == out, "readback escaped output")
     raw = path.read_bytes()
     require(sha256(raw).hexdigest() == f["sha256"], "wrong readback digest")
-    require(projected(raw, canvas, divisor, phase) == (work / f["file"]).read_bytes(),
+    return projected(raw, canvas, divisor, phase)
+
+
+def _measure(f, work, out, canvas, divisor, phase, delivered):
+    if not delivered:
+        require(f["filename"] is None and f["sha256"] is None, "unexpected readback")
+        return
+    require(_readback(f, out, canvas, divisor, phase) == (work / f["file"]).read_bytes(),
             f"visible pixels differ from readback at {f['name']}")
 
 
@@ -338,6 +346,49 @@ class Window(desktop.Window):
             self._held = down
         return (kind, cx, cy), expected
 
+    def _capture_frame(self, f):
+        """The preview host waits for the next command. Never tick it to refresh the desktop."""
+        name = f["name"]
+        require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", name), "invalid capture name")
+        path = self.work / (name + ".ppm")
+        reserved = os.path.isreserved(path.name) if hasattr(os.path, "isreserved") else path.is_reserved()
+        require(not reserved, "reserved capture name")
+        with self._step("capture", file=path.name) as step:
+            samples = []
+            complete = False
+            try:
+                for attempt in range(MAX_RESAMPLES + 1):
+                    self._visible()
+                    require(self._api.flush() == 0, "DwmFlush failed")
+                    self._visible()
+                    stamp, bgra = self._api.pixels(self._origin, self.size)
+                    self._visible()
+                    data = desktop._ppm(self.size, bgra)
+                    samples.append((stamp, data))
+                    if attempt == 0:
+                        deadline = stamp + RESAMPLE_NS
+                        target = _readback(f, self.out, self.canvas, self.divisor, self.phase)
+                    else:
+                        require(stamp > samples[-2][0], "non-monotonic desktop observation")
+                    if data == target or perf_counter_ns() >= deadline:
+                        break
+                complete = True
+                require(stamp <= deadline, f"late desktop sample at {name}")
+                require(data == target, f"visible pixels differ from readback at {name}")
+            finally:
+                # Keep rejected samples even on failure. Delay disk writes until sampling ends.
+                for index, (at, image) in enumerate(samples):
+                    final = complete and index == len(samples) - 1
+                    dest = path if final else self.work / f".prior-{self.seq}-{index}.ppm"
+                    with dest.open("xb") as stream:
+                        stream.write(image)
+                    record = dict(file=dest.name, observedNs=at, sha256=sha256(image).hexdigest())
+                    if final:
+                        step.update(record)
+                        f.update(file=dest.name, screen=record["sha256"])
+                    else:
+                        step.setdefault("priorSamples", []).append(record)
+
     def frame(self, name, elapsed=0, *, mouse=None, sample=False, f5=False, drop_readback=False, disconnect=False):
         require(type(name) is str and name and name.casefold() not in self._names, "invalid or duplicate frame name")
         require(type(elapsed) is int and 0 <= elapsed <= 500_000_000, "invalid interval")
@@ -369,12 +420,14 @@ class Window(desktop.Window):
         self._cancel = False
         self.clock = f["clock"]
         self.last = _receipt(f, self.last, drop_readback)
-        if sample:
+        delivered = sample and not drop_readback and not disconnect
+        if delivered:
+            self._capture_frame(f)
+        elif sample:
             # Keep the external view even when the protocol loses the readback.
             screen = self.capture(name)
             f.update(file=screen.name, screen=_pin(screen))
-        _measure(f, self.work, self.out, self.canvas, self.divisor, self.phase,
-                 sample and not drop_readback and not disconnect)
+        _measure(f, self.work, self.out, self.canvas, self.divisor, self.phase, delivered)
         if self.seq == 1:
             self._probe()
         return deepcopy(f)

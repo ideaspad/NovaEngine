@@ -6,11 +6,13 @@ from hashlib import file_digest, sha256
 import json
 import os
 from pathlib import Path
+from runpy import run_path
 import shutil
 import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from xml.etree import ElementTree as xml
 
 
 def require(value, reason):
@@ -159,8 +161,70 @@ def images(args, work, app, windows, project, inputs):
     return dict(slots=None, compatibility=texture_pack(art, pin, project), artPin=pin)
 
 
-def assemble(ready, profile, namespace, session_pin, presentation_pin, runtime_pin):
-    """Only files from these exact two receipts may enter the application."""
+def player_template(raw):
+    """Specialize the installed reader project without its independent authoring entry."""
+    try:
+        project = xml.fromstring(raw)
+    except xml.ParseError as error:
+        raise ValueError("invalid scene reader project") from error
+    outputs = project.findall(".//OutputType")
+    sources = project.findall(".//Compile")
+    defines = project.findall(".//DefineConstants")
+    require(project.tag == "Project" and project.get("Sdk") == "Microsoft.NET.Sdk"
+            and len(outputs) == len(sources) == len(defines) == 1
+            and outputs[0].text == "Exe" and not outputs[0].attrib
+            and sources[0].attrib == {"Include": "ProjectScene.cs;Program.cs"}
+            and project.findtext("PropertyGroup/EnableDefaultCompileItems") == "false"
+            and project.findtext("PropertyGroup/TargetFramework") == "net10.0"
+            and defines[0].text == "$(DefineConstants);NOVA_PACK_ONLY"
+            and defines[0].get("Condition") == "'$(Profile)' == 'pack'"
+            and not project.findall(".//Profile") and not project.findall(".//TypeBin"),
+            "unexpected scene reader project")
+    outputs[0].text = "Library"
+    sources[0].set("Include", "ProjectScene.cs")
+    options = xml.Element("PropertyGroup")
+    xml.SubElement(options, "Profile").text = "pack"
+    xml.SubElement(options, "TypeBin").text = "refs"
+    project.insert(0, options)
+    return xml.tostring(project, encoding="utf-8")
+
+
+def player_library(args, ready, runtime, libs):
+    """Use only the checked installation and this export's six type/scene dependencies."""
+    def installed(name):
+        path = args.runtime / name
+        require(digest(path) == runtime["files"][name], "changed SDK input: " + name)
+        return path
+
+    compiler = run_path(str(installed("Authoring/ProjectSDK/tools/binding_generator/project_build.py")))
+    references = {name + ".dll": libs[name + ".dll"] for name in compiler["LIBS"]}
+    require(set(libs) == set(references) | {"SceneClient.dll", "SceneClient.runtimeconfig.json",
+                                           "SceneClient.deps.json"}, "unexpected scene dependencies")
+    with TemporaryDirectory(prefix="reader-", dir=ready.parent) as directory:
+        work = Path(directory)
+        refs = work / "refs"
+        refs.mkdir()
+        for name in references:
+            shutil.copyfile(ready / "session/client" / name, refs / name)
+        require(inventory(refs) == references, "changed scene dependencies")
+        project = work / "SceneClient.csproj"
+        project.write_bytes(player_template(installed("Authoring/SceneClient/SceneClient.csproj").read_bytes()))
+        shutil.copyfile(installed("Authoring/SceneClient/ProjectScene.cs"), work / "ProjectScene.cs")
+        (work / "NuGet.Config").write_bytes(
+            b"<configuration><packageSources><clear/></packageSources></configuration>")
+        compiler["_version"](work, args.dotnet, target=True)
+        compiler["_compile"](work, args.dotnet, project, "player_reader_failed")
+        output = work / "bin/Release/net10.0"
+        files = inventory(output)
+        reader = (output / "SceneClient.dll").read_bytes()
+        require(files == {**references, "SceneClient.dll": sha256(reader).hexdigest(),
+                          "SceneClient.deps.json": files["SceneClient.deps.json"]},
+                "unexpected player reader output")
+        return reader
+
+
+def assemble(ready, profile, namespace, session_pin, presentation_pin, runtime_pin, *, pack_reader=None):
+    """Bind the application to the verified session, presentation and installed reader sources."""
     session, shown = ready / "session", ready / "presentation"
     live = load(session / "session.json", session_pin)
     pub = load(shown / "presentation.json", presentation_pin)
@@ -172,14 +236,22 @@ def assemble(ready, profile, namespace, session_pin, presentation_pin, runtime_p
     libs = live["files"]["client"]
     require(inventory(session / "client") == libs and libs["Nova.Assets.dll"] == pub["assetsPin"]
             and libs["Nova.Scene.dll"] == pub["scenePin"], "scene reader mismatch")
-    require(inventory(shown) == {**pub["files"], "presentation.json": presentation_pin},
+    require(not libs.keys() & pub["files"].keys()
+            and inventory(shown) == {**pub["files"], "presentation.json": presentation_pin},
             "presentation changed")
     client, app = ready / "client", ready / "app"
     client.mkdir()
     app.mkdir()
-    for library in sorted((session / "client").glob("*.dll")) + sorted(shown.glob("*.dll")):
-        shutil.copyfile(library, client / library.name)
     binaries = {name: pin for name, pin in libs.items() if name.endswith(".dll")} | pub["files"]
+    for library in sorted((session / "client").glob("*.dll")) + sorted(shown.glob("*.dll")):
+        if profile == "pack" and library.name == "SceneClient.dll":
+            require(pack_reader is not None, "missing player reader builder")
+            reader = pack_reader(libs)
+            binaries[library.name] = sha256(reader).hexdigest()
+            require(reader and binaries[library.name] != libs[library.name], "player requires a separate library")
+            (client / library.name).write_bytes(reader)
+        else:
+            shutil.copyfile(library, client / library.name)
     expected = {"Game.Types", "Game.Factory", "SceneClient", "Nova.Language", "Nova.Scene",
                 "Nova.Assets", "Nova.SceneAssets", "Nova.Ui", "Nova.Effects", "Nova.Composition"}
     require(set(binaries) == {name + ".dll" for name in expected} and inventory(client) == binaries,
@@ -219,7 +291,8 @@ def scenes(args, ready, runtime, namespace, key):
     result = run(*display, "presentation", *source, "--dotnet", args.dotnet, "--out", shown)
     verified = run(*display, "check", *source, "--libraries", shown, "--libraries-pin", result["librariesPin"])
     require(verified == result, "changed presentation libraries")
-    return assemble(ready, args.profile, namespace, created["pin"], result["librariesPin"], args.runtime_pin)
+    return assemble(ready, args.profile, namespace, created["pin"], result["librariesPin"], args.runtime_pin,
+                    pack_reader=lambda libs: player_library(args, ready, runtime, libs))
 
 
 def verify_sources(project, ready, inputs, scene):

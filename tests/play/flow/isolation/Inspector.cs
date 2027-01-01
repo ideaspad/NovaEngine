@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Reflection.Metadata;
+using System.Reflection.Metadata.Ecma335;
 using System.Reflection.PortableExecutable;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -80,6 +81,28 @@ internal static class Inspector
         return rows;
     }
 
+    // A managed executable may also be shipped under a .dll name. The CLR
+    // entry token, not a method named Main or the native PE stub, decides this.
+    private static object EntryPoint(PEReader pe, MetadataReader md)
+    {
+        var header = pe.PEHeaders.CorHeader ?? throw new InvalidDataException("Missing CLR header.");
+        int token = header.EntryPointTokenOrRelativeVirtualAddress;
+        bool native = (header.Flags & CorFlags.NativeEntryPoint) != 0;
+        string? method = null;
+        if (!native && token != 0)
+        {
+            var entry = MetadataTokens.EntityHandle(token);
+            if (entry.Kind == HandleKind.MethodDefinition)
+            {
+                var definition = md.GetMethodDefinition((MethodDefinitionHandle)entry);
+                var type = md.GetTypeDefinition(definition.GetDeclaringType());
+                method = md.GetString(type.Namespace) + "." + md.GetString(type.Name)
+                    + "::" + md.GetString(definition.Name);
+            }
+        }
+        return new { token, native, method };
+    }
+
     private static object Managed(PEReader pe, string path)
     {
         var md = pe.GetMetadataReader();
@@ -95,7 +118,8 @@ internal static class Inspector
             types.Add(key);
             var entries = type.GetMethods().Select(md.GetMethodDefinition);
             if (key is "Nova.Assets.PreviewLoader" or "Nova.Assets.SourceStore" or "Nova.Application.IApplication"
-                or "Nova.Application.Surface" or "Project.Game")
+                or "Nova.Application.Surface" or "Project.Game" or "Nova.Authoring.Program"
+                or "Nova.Authoring.ProjectScene")
                 methods.Add(key, entries.Select(m => md.GetString(m.Name)).Order(StringComparer.Ordinal).ToArray());
             foreach (var method in entries)
             {
@@ -130,6 +154,7 @@ internal static class Inspector
         return new
         {
             name = md.GetString(assembly.Name),
+            entryPoint = EntryPoint(pe, md),
             refs = md.AssemblyReferences.Select(h => md.GetString(md.GetAssemblyReference(h).Name))
                 .Order(StringComparer.Ordinal).ToArray(),
             optional = md.TypeReferences.Select(md.GetTypeReference)

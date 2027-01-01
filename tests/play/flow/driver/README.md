@@ -10,6 +10,7 @@
 
 ~~~powershell
 python -I -B -S -X utf8 tests/play/flow/driver/test_window.py -v
+python -I -B -S -X utf8 tests/play/flow/driver/test_sync.py -v
 python -I -B -S -X utf8 tests/play/flow/driver/test_update.py -v
 ~~~
 
@@ -28,6 +29,16 @@ with Window(app, work, canvas=(960, 540)) as window:
 - `cancel("focus")`、`cancel("cancel")`、`cancel("capture")` 分别向该 HWND 投递失焦、取消、捕获改变消息。恢复后可发送 `mouse=("late", x, y)`，此时不能出现任何指针边沿。
 - `divisor` 等分画布宽高。逻辑坐标等于客户区像素坐标乘以 `divisor` 后加 `phase`。输入不可静默移位。若需要最近的可操作位置，由调用者显式调用 `snap(x, y)`。
 - 传入 `discovery` 固定 SDK、构建、内容和源修订。以 `query(seq)` 查询同一回执。`supplement(seq)` 只在启动明确传入 `control=True` 且宿主允许时可补图。两种请求默认绑定最近一帧的会话。F5 换版后，传 `session=old["session"]` 仅可读取仍保留的历史，旧命令不得在新会话上重绘。首次成功补图查新展示号并比对画面。重复请求只能读原回执，不增加逻辑帧或命令号。
+
+## 静止帧与桌面合成
+
+一次开发档 `step` 返回后，宿主等待下一条命令。即使设备读回已完成，第一次 `DwmFlush` 后取到的客户区仍可能是上一帧。只有在此期间，且本帧有已核验的 RGBA，才允许针对同一设备回执重采桌面。首次对齐立即结束。否则最多加采两次，从首次复制完成起计 100 ms。这个上限只限制可接受的追加观察，不设定发布预算或保证系统调用在限时内返回。
+
+每次都检查自有窗口、位置、输入干扰和遮挡。重采不重发指针、F5 或任何宿主命令，不推进帧号。持续不符、超过时限、遮挡、错误摘要均导致验收失败。实时玩家档、断线、丢失读回、历史补图不走此路径。
+
+同一采样只占 `steps` 中的一条 `capture`。发生重采时，`priorSamples` 依次保存前面各幅 P6 的文件名、SHA-256 和 `observedNs`，图片随其他日志进入 `logs`。最后一次保留常规文件名和字段。所有样本均在本步观察结束后写盘。只有整次采集成功，才可把该步的 `observedNs` 用作编辑到可见结果的终点，等待同一帧期间的时间都包括在内。
+
+独立复核成功记录时，按 `priorSamples` 和最终截图的顺序核对每个 P6 的原始摘要与采样时刻。时刻须严格递增，首尾相距不得超过 100 ms。将同一份 RGBA 投影为 P6，前面的各幅都应与投影不同，最后一幅必须逐字节相同。
 
 ## 复核材料
 

@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+from runpy import run_path
 import shutil
 import stat
 import subprocess
@@ -34,6 +35,8 @@ SYSTEM = {"gdi32.dll", "user32.dll", "kernel32.dll", "advapi32.dll", "shell32.dl
           "d3d12.dll", "dxgi.dll", "ole32.dll", "mscoree.dll"}
 OPTIONAL = {"novauibinding.dll": "Nova.Ui", "novaglyphs.dll": "Nova.Composition",
             "nova_web_bridge.dll": "Nova.Language"}
+UPDATE = REPO / "tools/cli/verify/round/update.py"
+BUSINESS = "Game.Business.dll"
 
 
 def require(test, reason):
@@ -231,7 +234,21 @@ def apphost_bytes(raw, template):
     no_work_paths(raw, "apphost", template)
 
 
-def validate_pe_images(build, images, inputs):
+def check_sources(name, included, source, candidate_roots=()):
+    """A and host are exact. A signed B may add .cs files in the sealed business roots."""
+    actual = [p for p in included if not p.startswith("obj/")]
+    if name == BUSINESS and candidate_roots:
+        require(len({p.casefold() for p in actual}) == len(actual), "duplicate B source")
+        for path in set(actual) - set(source):
+            parts = path.split("/")
+            require(len(parts) >= 4 and parts[:2] == ["game", "Application"] and
+                    parts[2] in candidate_roots and not {"", ".", ".."}.intersection(parts) and
+                    ":" not in path and path.endswith(".cs"), "unexpected B source: " + path)
+        actual = [p for p in actual if p in source]
+    require(sorted(actual) == sorted(source), f"source list differs from embedded PDB: {name}")
+
+
+def validate_pe_images(build, images, inputs, candidate_roots=()):
     preview = build["profile"] == "preview"
     a = {row["assembly"]["name"]: row["assembly"] for row in images.values() if row["assembly"]}
     require(a.keys() == LIBS | {"Nova.Desktop", "Game.Business"}, "wrong managed assembly set")
@@ -252,8 +269,7 @@ def validate_pe_images(build, images, inputs):
                     f"missing or unmapped embedded symbols: {name}")
             source = inputs["host" if name == HOST else "module"]["sources"]
             included = [p.replace("\\", "/")[3:] for p in row["documents"]]
-            require(sorted(p for p in included if not p.startswith("obj/")) == sorted(source),
-                    f"source list differs from embedded PDB: {name}")
+            check_sources(name, included, source, candidate_roots)
         else:
             require(not row["debug"] and not row["documents"], f"unexpected symbols: {name}")
 
@@ -329,6 +345,30 @@ def native_dependencies(preview, images, managed):
                 undeployedDeclarations=sorted(optional))
 
 
+def control_entries(managed):
+    """Report non-host executables and control implementations even in historical captures."""
+    findings = {}
+    for name, assembly in managed.items():
+        entry = assembly["entryPoint"]
+        controls = sorted(t for t in assembly["types"] if t in {
+            "Nova.Authoring.Program", "Nova.Application.CaptureOptions", "Nova.Application.ApplicationHistory"
+        } or t.startswith("Nova.Development."))
+        if controls or (name != "Nova.Desktop" and (entry["token"] != 0 or entry["native"])):
+            findings[name] = dict(entryPoint=entry, controlTypes=controls)
+    return findings
+
+
+def check_bytes(name, raw, profile, images):
+    if name in (HOST, MODULE) and profile == "preview":
+        check_embedded_paths(raw, name, images[Path(name).name]["embedded"])
+    else:
+        no_work_paths(raw, name)
+    if profile == "pack" and name.endswith(".dll"):
+        for flag in ("--session", "NovaDirectPreview", "ApplicationHistory", "NOVA_DEV_SESSION"):
+            require(flag.encode() not in raw and flag.encode("utf-16le") not in raw,
+                    f"developer marker: {name} {flag}")
+
+
 def check_pe(app, build, runtime, probe, inputs):
     paths = sorted(f for f in build["files"] if f not in runtime)
     targets = [name for name in paths if name.endswith((".dll", ".exe"))]
@@ -341,20 +381,35 @@ def check_pe(app, build, runtime, probe, inputs):
     for name in paths:
         if name.endswith((".sig", ".exe", ".pack", ".png")):
             continue
-        raw = (app / name).read_bytes()
-        if name in (HOST, MODULE) and build["profile"] == "preview":
-            check_embedded_paths(raw, name, images[Path(name).name]["embedded"])
-        else:
-            no_work_paths(raw, name)
-        if build["profile"] == "pack" and name.endswith(".dll"):
-            for flag in ("--session", "NovaDirectPreview", "ApplicationHistory", "NOVA_DEV_SESSION"):
-                require(flag.encode() not in raw and flag.encode("utf-16le") not in raw,
-                        f"developer marker: {name} {flag}")
+        check_bytes(name, (app / name).read_bytes(), build["profile"], images)
     deps = read(app / "Nova.Desktop.deps.json")["targets"][".NETCoreApp,Version=v10.0"]
     deployed = {p for entry in deps.values() for p in entry.get("runtime", {})}
     require(deployed == {k + ".dll" for k in LIBS | {"Nova.Desktop"}}, "invalid desktop deps graph")
-    return dict(images=images, signer=managed["Nova.Desktop"]["signer"],
+    return dict(images=images, signer=managed["Nova.Desktop"]["signer"], controls=control_entries(managed),
                 **native_dependencies(build["profile"] == "preview", images, managed))
+
+
+def check_candidate(folder, manifest_pin, app, build, pe, probe, inputs, verify):
+    """B replaces one business module. Verify its signature and use the same installed host and libraries."""
+    files = inventory(folder)
+    require(files.get("manifest.json") == manifest_pin, "wrong B manifest pin")
+    module_pin = files.get(BUSINESS)
+    require(module_pin and module_pin != build["modulePin"], "missing B module or unchanged A")
+    original = read(app / MANIFEST, build["manifestPin"])
+    require(verify(folder, original, pe["signer"], "B", module_pin) == files, "changed B input")
+    path = folder / BUSINESS
+    image, = probe.inspect([path])
+    require(image["file"] == BUSINESS and image["pin"] == module_pin, "B module changed")
+    images = pe["images"] | {BUSINESS: image}
+    declaration = "declarations/application.json"
+    roots = read(app / declaration, build["files"][declaration])["sourceRoots"]
+    managed = validate_pe_images(build, images, inputs, roots)
+    check_bytes(MODULE, path.read_bytes(), build["profile"], images)
+    dependencies = native_dependencies(build["profile"] == "preview", images, managed)
+    require(inventory(folder) == files, "B changed during audit")
+    return dict(files=files, image=image, controls=control_entries({"Game.Business": managed["Game.Business"]}),
+                **dependencies)
+
 
 def check_sample(app, build, sample, pid):
     require(type(pid) is int and pid > 0 and sample["pid"] == pid and
@@ -472,9 +527,17 @@ class Probe:
         return json.loads(self.command(self.folder / "out/Inspector.dll", *paths))
 
 
+def player_policy(cases, required):
+    players = {label: case for label, case in cases.items() if case["profile"] == "pack"}
+    require(not required or players, "--require-player-library needs at least one pack case")
+    findings = {label: case["controls"] for label, case in players.items() if case["controls"]}
+    return dict(required=required, players=len(players), findings=findings)
+
+
 def audit(args):
     count = len(args.case)
     require(0 < count <= 4 and (not args.live or len(args.live) == count), "use one live capture per case")
+    require(not args.candidate or len(args.candidate) == count, "use one signed B candidate per case")
     if args.require_four:
         require(count == 4 and len(args.live) == 4, "expected four independent installations and captures")
     out = args.out.resolve()
@@ -482,6 +545,9 @@ def audit(args):
     for src, _, app in args.case:
         require(not any(out.is_relative_to(p.resolve()) for p in (Path(src).parent, Path(app))),
                 "output must be outside build and installation")
+    for candidate, _ in args.candidate:
+        require(not out.is_relative_to(Path(candidate).resolve()), "output must be outside B candidate")
+    verify = run_path(str(UPDATE))["validate_candidate"] if args.candidate else None
     out.mkdir(parents=True)
     probe = Probe(args.dotnet.resolve(strict=True), out)
     cases, sdks, signers, projects = {}, set(), set(), {}
@@ -498,6 +564,13 @@ def audit(args):
         inputs = check_compiler(path.parent, build)
         pe = check_pe(app, build, runtime, probe, inputs)
         signers.add(pe["signer"])
+        candidate = None
+        controls = dict(pe["controls"])
+        if args.candidate:
+            folder, candidate_pin = args.candidate[index]
+            candidate = check_candidate(Path(folder).absolute(), candidate_pin, app, build, pe, probe, inputs, verify)
+            if candidate["controls"]:
+                controls["B/Game.Business"] = candidate["controls"]["Game.Business"]
         live = None
         if args.live:
             capture, capture_pin = args.live[index]
@@ -505,29 +578,47 @@ def audit(args):
         require(inventory(app) == build["files"] and digest(path) == pin, "application changed during audit")
         report = dict(build=pin, manifest=build["manifestPin"], module=build["modulePin"],
                       host=build["hostPin"], baseline=build["baselinePin"], source=build["sourceRevision"],
-                      files=len(build["files"]), runtimeFiles=len(runtime), compiler=inputs, live=live, **pe)
+                      files=len(build["files"]), runtimeFiles=len(runtime), compiler=inputs, live=live,
+                      candidate=candidate, **pe)
         detail = out / (label + ".json")
         write(detail, report)
         cases[label] = dict(detail=detail.name, sha256=digest(detail), build=pin, live=live is not None,
+                            profile=profile, controls=controls, candidate=candidate["files"] if candidate else None,
                             files=report["files"], images=len(pe["images"]), signedBy=pe["signer"])
     require(len(sdks) == 1, "expected the same SDK")
-    final = dict(ok=True, schema="nova.application.isolation.v1", sdkPin=sdks.pop(),
+    policy = player_policy(cases, args.require_player_library)
+    ok = not (policy["required"] and policy["findings"])
+    final = dict(ok=ok, schema="nova.application.isolation.v1", sdkPin=sdks.pop(), playerLibrary=policy,
                  netSdk=probe.version, runtime=FX, runtimeSet=RUNTIME_SET, issuers=len(signers),
                  fourLive=len(cases) == 4 and all(v["live"] for v in cases.values()), cases=cases,
                  tools={name: digest(HERE / name) for name in ("Inspector.cs", "Inspector.csproj", "audit.py")})
+    if args.candidate:
+        final["tools"]["update.py"] = digest(UPDATE)
+    if not ok:
+        final["reason"] = "player control entry found in " + ", ".join(sorted(policy["findings"]))
     write(out / "report.json", final)
-    return dict(ok=True, cases=count, fourLive=final["fourLive"], sha256=digest(out / "report.json"))
+    result = dict(ok=ok, cases=count, fourLive=final["fourLive"], sha256=digest(out / "report.json"),
+                  playerLibrary=policy)
+    if not ok:
+        result["reason"] = final["reason"]
+    return result
 
 
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     cli.add_argument("--case", nargs=3, action="append", metavar=("BUILD_JSON", "SHA256", "APP"), required=True)
+    cli.add_argument("--candidate", nargs=2, action="append", metavar=("SIGNED_B", "MANIFEST_SHA256"), default=[])
+    cli.add_argument("--require-player-library", action="store_true",
+                     help="reject non-host CLR entry points and development control types in pack cases")
     cli.add_argument("--live", nargs=2, action="append", metavar=("CAPTURE_JSON", "SHA256"), default=[])
     cli.add_argument("--require-four", action="store_true")
     cli.add_argument("--dotnet", type=Path, required=True)
     cli.add_argument("--out", type=Path, required=True)
     try:
-        print(json.dumps(audit(cli.parse_args())))
+        result = audit(cli.parse_args())
+        print(json.dumps(result), file=sys.stdout if result["ok"] else sys.stderr)
+        if not result["ok"]:
+            sys.exit(2)
     except (KeyError, IndexError, OSError, ValueError, TypeError, subprocess.TimeoutExpired) as exc:
         print(json.dumps(dict(ok=False, reason=str(exc)), ensure_ascii=False), file=sys.stderr)
         sys.exit(2)

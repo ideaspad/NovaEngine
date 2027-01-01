@@ -5,13 +5,16 @@ import argparse
 from hashlib import sha256
 import json
 from pathlib import Path
+from runpy import run_path
 import shutil
 import subprocess
+from xml.etree import ElementTree as xml
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[4]
 GAMES = {"Starfall": "starfall:hangar", "Starport": "starport:port"}
 PROFILES = ("preview", "pack")
+SCENE = "SceneClient.dll"
 
 
 def need(value, reason):
@@ -29,6 +32,72 @@ def data(path):
 
 def tree(path):
     return {p.relative_to(path).as_posix(): pin(p) for p in sorted(path.rglob("*")) if p.is_file()}
+
+
+def separate_reader(root, metadata, required=False):
+    """Older exports used their session CLI for both profiles. Never guess from a failed launch."""
+    session = root / "session"
+    need(pin(session / "session.json") == metadata["sessionPin"], "changed session")
+    live = data(session / "session.json")
+    need(all(live[k] == metadata[k] for k in ("profile", "namespace", "digest")), "wrong scene session")
+    files = live["files"]["client"]
+    need(tree(session / "client") == files, "changed session client")
+    client = metadata["client"]
+    need(all(client[name] == value for name, value in files.items() if name.endswith(".dll") and name != SCENE),
+         "changed scene dependencies")
+    separate = client[SCENE] != files[SCENE]
+    if metadata["profile"] == "pack":
+        need(separate or not required, "player still contains the authoring CLI")
+    else:
+        need(not separate, "preview must preserve the authoring client")
+    return separate
+
+
+def library_probe(work, base, dotnet):
+    """Compile the existing authoring entry as a test-only consumer of the delivered library."""
+    compiler = run_path(str(ROOT / "tools/binding_generator/project_build.py"))
+    source = ROOT / "sdk/packaging/authoring/SceneClient"
+    template = xml.parse(source / "SceneClient.csproj")
+    project = template.getroot()
+    sources = project.find("ItemGroup/Compile")
+    libraries = project.find("ItemGroup/Reference")
+    need(sources is not None and libraries is not None and sources.get("Include") == "ProjectScene.cs;Program.cs"
+         and project.findtext("PropertyGroup/OutputType") == "Exe"
+         and set(libraries.get("Include").split(";")) == set(compiler["LIBS"]), "unexpected probe template")
+    sources.set("Include", "Program.cs;Check.cs")
+    libraries.set("Include", libraries.get("Include") + ";SceneClient")
+    options = xml.Element("PropertyGroup")
+    xml.SubElement(options, "TypeBin").text = "refs"
+    xml.SubElement(options, "Profile").text = "pack"
+    project.insert(0, options)
+    refs = work / "refs"
+    refs.mkdir(parents=True)
+    for name in (*compiler["LIBS"], "SceneClient"):
+        shutil.copyfile(base / (name + ".dll"), refs / (name + ".dll"))
+    driver = work / "CheckScene.csproj"
+    template.write(driver, encoding="utf-8")
+    shutil.copyfile(source / "Program.cs", work / "Program.cs")
+    (work / "Check.cs").write_text("""
+internal static class Check
+{
+    [System.Runtime.CompilerServices.ModuleInitializer]
+    internal static void Verify()
+    {
+        var reader = typeof(Nova.Authoring.ProjectScene).Assembly;
+        if (reader.EntryPoint != null || reader.GetType("Nova.Authoring.Program") != null)
+            throw new System.IO.InvalidDataException("player contains a command entry");
+    }
+}
+""", encoding="utf-8")
+    (work / "NuGet.Config").write_bytes(b"<configuration><packageSources><clear/></packageSources></configuration>")
+    compiler["_version"](work, dotnet, target=True)
+    compiler["_compile"](work, dotnet, driver, "probe_build_failed")
+    output = work / "bin/Release/net10.0"
+    need(pin(output / SCENE) == pin(base / SCENE), "wrong probe dependency")
+    for suffix in (".dll", ".deps.json", ".runtimeconfig.json"):
+        name = "CheckScene" + suffix
+        shutil.copyfile(output / name, base / name)
+    return base / "CheckScene.dll"
 
 
 def verify(root, source, game, profile):
@@ -91,9 +160,14 @@ def launch(args, matrix, game, profile, record):
     base = out / "游戏 副本"
     shutil.copytree(root / "app", base)
     shutil.copytree(root / "client", base, dirs_exist_ok=True)
-    for name in ("SceneClient.deps.json", "SceneClient.runtimeconfig.json"):
-        shutil.copyfile(root / "session/client" / name, base / name)
-    command = [args.dotnet, base / "SceneClient.dll", "--key", GAMES[game]]
+    separate = separate_reader(root, record, args.require_player_library)
+    if separate:
+        entry = library_probe(out / "probe", base, args.dotnet)
+    else:
+        for name in ("SceneClient.deps.json", "SceneClient.runtimeconfig.json"):
+            shutil.copyfile(root / "session/client" / name, base / name)
+        entry = base / SCENE
+    command = [args.dotnet, entry, "--key", GAMES[game]]
     if profile == "preview":
         command += ["--project", base / "project"]
     else:
@@ -112,6 +186,8 @@ def launch(args, matrix, game, profile, record):
             need(reply["catalog"] == record["digest"] and reply["key"] == GAMES[game]
                  and reply["profile"] == profile, "wrong reader")
             check_values(reply, game, changed)
+            if separate and name == "original":
+                need(reply == data(root / "read.json"), "library differs from the session read")
         results.append(dict(name=name, pin=pin(log), exit=test.returncode, error=error))
 
     trial("original")
@@ -132,7 +208,11 @@ def launch(args, matrix, game, profile, record):
         shutil.copyfile(root / "app" / scene.relative_to(base), scene)
         trial("restored")
     need(tree(base) == original, "recovery left changed inputs")
-    return dict(contentPin=pin(root / "content.json"), trials=results)
+    proof = dict(contentPin=pin(root / "content.json"), trials=results)
+    if separate:
+        proof["player"] = dict(library=pin(base / SCENE), session=pin(root / "session/client" / SCENE),
+                               probe=pin(entry), read=pin(root / "read.json"))
+    return proof
 
 
 def released(paths, pins):
@@ -214,5 +294,7 @@ if __name__ == "__main__":
     inputs.add_argument("--matrix", type=lambda x: Path(x).resolve())
     inputs.add_argument("--builds", type=lambda x: Path(x).resolve(), nargs=4)
     parser.add_argument("--pins", nargs=4)
+    parser.add_argument("--require-player-library", action="store_true",
+                        help="reject historical player packages containing the authoring entry")
     parser.add_argument("--games", type=Path, default=ROOT / "games")
     print(json.dumps(prove(parser.parse_args())))

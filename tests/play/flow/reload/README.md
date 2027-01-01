@@ -43,6 +43,28 @@ python -I -B -S -X utf8 "$base/agent.py" --out $evidence --verify $approvalRepor
 
 `report.json` 列出操作号、观测和原件摘要。成功后保留 `$evidence/commands`、独立授权、项目与事务回执。离线复核逐文件比对摘要，重算两个源补丁与读集，核对受限命令、刷新、重开和还原结果。为节省 USN 卷空间，仅移除测试副本中与原件逐件摘要一致的冗余 `runtime/` 文件。复测始终从完整原件重新复制。
 
+## 可选计时
+
+在上述任一录制命令末尾加 `--timing`，仍用新目录并独立保管输出的报告摘要。直写版另做一对单文件 JSON 改值与撤销，原有坏图、坏值和恢复实验照常执行。Agent 版仅计两次获批的提交。两路分别从 `Path.write_bytes` 和 `subprocess.run` 调用前计到返回，后者包含 CLI 冷启与退出。原始边界存入 `save-times.json`，`report.json` 绑定其摘要和各次结果。
+
+复核时总会重算已录制的计时。追加同一开关可以查看分段结果。旧档缺少保存边界时显示 `unmeasured`，不会用文件时间或上一个画面推算。
+
+~~~powershell
+python -I -B -S -X utf8 "$base/run.py" --out $out --verify $report --timing
+python -I -B -S -X utf8 "$base/agent.py" --out $evidence --verify $approvalReport --timing
+~~~
+
+[计时复核](edit_timing.py)按 `perf_counter_ns` 核对先后次序。每个游戏各有 `edit` 和 `undo` 两条记录。
+
+| 字段 | 可复核的区间 |
+| --- | --- |
+| `callDurationNs` | 调用开始至返回。直写按文件、前后摘要和帧号绑定，Agent 按批准操作号绑定 |
+| `returnToF5Ns` | 调用返回至发出 F5。包含回读与检查，Agent 还会查回执、验证过期拒绝和确认旧画面。人工等待未单独观测 |
+| `f5ToReplyNs` | 发出 F5 至驱动收到含设备提交、读回和显示回执的帧。提交序号用于关联帧 |
+| `f5ToScreenNs`、`returnToScreenNs`、`startToScreenNs` | 分别从 F5、调用返回、调用开始计至客户区采样。终点取桌面像素复制并同步后的 `observedNs`，排除 PPM 写盘 |
+
+星潮在重载后的逻辑半秒核对三架飞船的放置、位移和驾驶舱像素平移。星港在重载帧核对中文地面按钮左右边界、绘制和命中区，后续实际点击与升空另验。两作都逐字节比较设备投影和客户区。终点是按此判据确认画面的采样时刻。逻辑步长另记为 `logicalElapsedNs`。物理屏幕显示时刻与人工反应均未测。这是 TASK-012-08 的回归工具，单轮两次采样不能给出性能分布或签收 PLROUND-03。
+
 ## CPU 自检
 
 ~~~powershell

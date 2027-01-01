@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import edit_timing
 from reload_case import (HERE, HANGAR, PORT, SHIP, VIEW, button, check_host, click, copy_app,
                          digest, hangar, inventory, original_png, pins, read, require, save, scene,
                          state, template, verify_window)
@@ -29,7 +30,7 @@ def revision(inputs, changed):
 class Session:
     """Replay uses no host. The same independently specified operations consume saved primary data."""
 
-    def __init__(self, game, work, installed, live=None):
+    def __init__(self, game, work, installed, live=None, *, timing=False):
         self.game, self.work, self.installed, self.live = game, work, installed, live
         self.app = work / "preview"
         self.inputs = read(work / "inputs.json")
@@ -49,10 +50,11 @@ class Session:
         self.sessions = {self.session}
         require(self.start["identity"]["contentRevision"] == self.revision, "initial project changed")
         self.edits, self.failures, self.samples = [], [], {}
+        self.calls = [] if timing else None
         self.data = dict(game=game, pid=self.start["pid"], inputs=digest(work / "inputs.json"),
                          edits=self.edits, rejected=self.failures, samples=self.samples)
 
-    def replace(self, name, raw):
+    def replace(self, name, raw, *, measure=False):
         old = self.changed[name]
         require(old != raw, f"no change to {name}")
         def pin(data):
@@ -67,6 +69,8 @@ class Session:
             elif old is None:
                 require((self.work / "withdrawn.json").read_bytes() == raw, "withdrawn template changed")
                 (self.work / "withdrawn.json").rename(path)
+            elif measure:
+                edit_timing.measure(self.calls, self.edits[-1], path.write_bytes, raw)
             else:
                 path.write_bytes(raw)
             require((path.read_bytes() if path.exists() else None) == raw, f"source reread {path}")
@@ -181,6 +185,25 @@ def art(s):
     identical(original, restored)
 
 
+def timed_pair(s, baseline):
+    """Measure clean single-file changes separately from the existing compound fault cases."""
+    fall = s.game == "starfall"
+    path = HANGAR if fall else PORT
+    raw = s.changed[path]
+    candidate = scene(raw, s.game, 80 if fall else 420, first=fall)
+    for action, data in zip(edit_timing.KINDS, (candidate, raw), strict=True):
+        s.replace(path, data, measure=True)
+        name = "timed-" + action
+        final = s.frame(name, f5=True, sample=True)
+        if fall:
+            for i in range(5):
+                final = s.frame(f"{name}-{i+1}", 100_000_000, sample=i == 4)
+            hangar(final, (40, 40, 80 if action == "edit" else 40), first=True)
+        else:
+            button(final, True, 420 if action == "edit" else 378)
+    identical(baseline, final)
+
+
 def flight(s):
     base = s.original[HANGAR]
     template0 = s.original[SHIP]
@@ -196,6 +219,8 @@ def flight(s):
     s.replace(HANGAR, scene(base, s.game, first=True))
     s.frame("reorder", f5=True)
     moved = half("first", first=True)
+    if s.calls is not None:
+        timed_pair(s, moved)
     # A malformed PNG and an otherwise valid scene are one rejected publication.
     s.replace(HANGAR, scene(base, s.game, 80, first=True))
     s.replace("art/sky.png", b"bad-png")
@@ -265,7 +290,10 @@ def port(s):
     button(tap("english-outside", 1010), False, 378)
     original = tap("chinese", 270, "language", True)
     button(original, True, 378)
-    button(tap("before", 1010), True, 378)
+    before = tap("before", 1010, sample=s.calls is not None)
+    button(before, True, 378)
+    if s.calls is not None:
+        timed_pair(s, before)
     s.replace(PORT, scene(base, s.game, 541))
     error = s.frame("bad-width", f5=True, sample=True, error=True)
     button(error, True, 378)
@@ -312,20 +340,27 @@ def verify(out):
     cfg = read(out / "preview/application.json")
     capture = read(out / "window/capture.json")
     verify_window(out / "window", capture)
-    result = exercise(Session(cfg["project"], out, capture))
+    timed = (out / edit_timing.FILE).exists()
+    result = exercise(Session(cfg["project"], out, capture, timing=timed))
     result["capture"] = digest(out / "window/capture.json")
+    if timed:
+        result["timing"] = edit_timing.summarize(out, result, agent=False)
     return result
 
 
-def run(app, out):
+def run(app, out, *, timing=False):
     sys.path.insert(0, str(HERE.parent / "driver"))
     from window import Window
     game, before = copy_app(app, out / "preview", out)
     size, divisor = VIEW[game]
     with Window(out / "preview", out / "window", canvas=size, divisor=divisor) as live:
-        result = exercise(Session(game, out, None, live))
+        session = Session(game, out, None, live, timing=timing)
+        result = exercise(session)
     require(inventory(app) == before, "origin changed")
     result["capture"] = digest(out / "window/capture.json")
+    if timing:
+        save(out / edit_timing.FILE, session.calls)
+        result["timing"] = edit_timing.summarize(out, result, agent=False)
     require(result == verify(out), "offline replay disagrees")
     return save(out / "report.json", result)
 
@@ -333,14 +368,18 @@ def run(app, out):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--timing", action="store_true", help="record or display save-to-screen observations")
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--app", type=Path)
     source.add_argument("--verify", metavar="REPORT_SHA256")
     args = parser.parse_args()
     output = args.out.resolve()
     if args.app:
-        print(run(args.app.resolve(strict=True), output))
+        print(run(args.app.resolve(strict=True), output, timing=args.timing))
     else:
-        require(args.verify == digest(output / "report.json") and verify(output) == read(output / "report.json"),
-                "evidence changed")
-        print(args.verify)
+        require(args.verify == digest(output / "report.json"), "evidence changed")
+        actual, expected = verify(output), read(output / "report.json")
+        require(actual == expected, "evidence changed")
+        if "timing" in actual:
+            edit_timing.equal(actual["timing"], expected["timing"])
+        print(edit_timing.output(output, args.verify, args.timing))

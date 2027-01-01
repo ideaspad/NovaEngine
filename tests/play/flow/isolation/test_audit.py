@@ -21,6 +21,67 @@ def symbol_block(payload, *, prefix=b"prefix", suffix=b"suffix", stream=None, de
 
 
 class AuditTests(unittest.TestCase):
+    def test_player_library_entry_point_and_recovery(self):
+        def assembly(token=0, method=None, types=(), native=False):
+            return dict(entryPoint=dict(token=token, native=native, method=method), types=types)
+
+        host = assembly(0x06000001, "Nova.Application.Launcher::Main")
+        library = assembly(types=["Nova.Authoring.ProjectScene", "Nova.Assets.PreviewLoader"])
+        legacy = assembly(0x06000234, "Nova.Authoring.Program::Main", ["Nova.Authoring.Program"])
+        scene = {"Nova.Desktop": host, "SceneClient": library}
+        self.assertEqual(audit.control_entries(scene), {})
+        for bad in (legacy, assembly(types=["Nova.Authoring.Program"]),
+                    assembly(0x06000123, "Renamed.Tool::Start"), assembly(123, native=True), assembly(native=True),
+                    assembly(types=["Nova.Application.CaptureOptions"]),
+                    assembly(types=["Nova.Development.LocalSession"])):
+            with self.subTest(image=bad):
+                self.assertIn("SceneClient", audit.control_entries(scene | {"SceneClient": bad}))
+                self.assertEqual(audit.control_entries(scene), {})
+        self.assertIn("Game.Business", audit.control_entries(scene | {"Game.Business": legacy}))
+
+    def test_legacy_diagnostics_player_only_and_strict_selection(self):
+        cli = {"SceneClient": {"entryPoint": {"token": 0x06000007},
+                               "controlTypes": ["Nova.Authoring.Program"]}}
+        cases = {"Starfall-preview": dict(profile="preview", controls=cli)}
+        with self.assertRaisesRegex(ValueError, "pack case"):
+            audit.player_policy(cases, True)
+        for game in ("Starfall", "Starport"):
+            cases[game + "-pack"] = dict(profile="pack", controls=cli)
+        for required in (False, True):
+            result = audit.player_policy(cases, required)
+            self.assertEqual(result["required"], required)
+            self.assertEqual(result["players"], 2)
+            self.assertEqual(result["findings"], {"Starfall-pack": cli, "Starport-pack": cli})
+        for game in ("Starfall", "Starport"):
+            cases[game + "-pack"]["controls"] = {}
+        self.assertEqual(audit.player_policy(cases, True)["findings"], {})
+
+    def test_candidate_identity_checked_before_pe(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            (folder / "manifest.json").write_bytes(b"{}")
+            (folder / audit.BUSINESS).write_bytes(b"module A")
+            files = audit.inventory(folder)
+            build = dict(modulePin=files[audit.BUSINESS])
+            for pin, reason in (("0" * 64, "wrong B manifest"), (files["manifest.json"], "unchanged A")):
+                with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                    audit.check_candidate(folder, pin, folder, build, None, None, None, None)
+
+    def test_candidate_symbols_may_add_only_declared_business_sources(self):
+        source = ["game/Application/Game/Main.cs", "game/Scripts/Actors.cs"]
+        extra = "game/Application/Badge/Hud.cs"
+        audit.check_sources(audit.BUSINESS, source + ["obj/meta.cs"], source)
+        audit.check_sources(audit.BUSINESS, source + [extra], source, ["Badge"])
+        for bad in (source[1:], source + [extra, extra.upper()], source + ["game/Scripts/New.cs"],
+                    source + ["game/Application/Badge/../Tool.cs"], source + ["game/Application/Badge/Bad.csx"],
+                    source + ["game/Application/Other/Bad.cs"]):
+            with self.subTest(documents=bad), self.assertRaises(ValueError):
+                audit.check_sources(audit.BUSINESS, bad, source, ["Badge"])
+        with self.assertRaises(ValueError):
+            audit.check_sources(audit.BUSINESS, source + [extra], source)
+        with self.assertRaises(ValueError):
+            audit.check_sources(audit.HOST, source + [extra], source, ["Badge"])
+
     def test_source_paths_and_vendor_notices(self):
         audit.no_work_paths(b"https://example.org/docs", "notices.md")
         vendor = b"C:\\public\\reference\\apphost.pdb\0"

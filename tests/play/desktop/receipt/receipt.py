@@ -16,6 +16,22 @@ TOOLS = "Nova-Update-Tools"
 PIN = "24c14968a2b8a55a85d7fb2e0085394daf816ad85aa7d9b709ea0e4a5d0418f6"
 PILOT = "9f3e2b0dc569bcca8d529956d3b1582899e0c44456bec9006954faee37db49c0"
 
+# Both the original B02 recorder and the portable recorder use this timetable.
+# Wave and victory deadlines are relative to the release of LAUNCH. Other
+# captures follow the preceding button release, or window readiness for start.
+FOCUS_WAIT = .2
+HOLD = .06
+WAVE = 3
+VICTORY = 25.6
+FRAME_WAIT = {"start": .3, "flight": .26, "denied": .65, "air": .84,
+              "landed": .86, "switched": .35, "released": .87}
+
+
+def frame_wait(name, phase):
+    if name == "again":
+        return .38 if phase else .83
+    return FRAME_WAIT[name]
+
 
 def require(ok, why):
     if not ok:
@@ -173,12 +189,13 @@ def main():
             print(json.dumps(dict(release=PIN, installations=2, windowsLaunched=0)))
             return
     rows = []
+    recorder = "pilot" if args.review_pin == PILOT else "portable"
     for game in GAMES:
         # Both existing game oracles have a module named 'review'. Isolate their imports.
         child = [sys.executable, "-I", "-B", "-S", "-X", "utf8"]
         if sys.flags.optimize:
             child.append("-O")
-        reply = subprocess.check_output([*child, HERE / "audit.py", args.release, args.pins, evidence, game])
+        reply = subprocess.check_output([*child, HERE / "audit.py", args.release, args.pins, evidence, game, recorder])
         rows.append(parse(reply))
     report = dict(release=PIN, mode=args.action, results=rows, windowsLaunched=6 if live else 0,
                   physicalDisconnectionVerified=False, independentHardwareVerified=False)

@@ -1,4 +1,6 @@
 """No device or player required. Re-run with -O to exercise the same acceptance checks."""
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import sys
@@ -8,7 +10,7 @@ import unittest
 from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from audit import actions, check_times, cli_location, route, selection
+from audit import actions, check_times, cli_location, game_report, route, selection, window_times
 from bundle import tool_bytes
 from receipt import GAMES, PIN, Release, digest, fresh, load_review, match_review, parse
 
@@ -57,6 +59,46 @@ class Receipt(unittest.TestCase):
                                 ([start, start], 0), ([dict(up, clock=float("nan"))], 0)):
             with self.subTest(trace=trace), self.assertRaises(ValueError):
                 check_times(trace, previous)
+
+    def test_bound_window_and_cold_confirm_order(self):
+        epoch = datetime(2027, 1, 1, tzinfo=timezone.utc)
+
+        def at(seconds):
+            return epoch + timedelta(seconds=seconds)
+
+        trace = [dict(utc=at(s).isoformat()) for s in (.2, .6, .9, 1.9, 2, 2.1)]
+        trace[2]["stamp"], trace[3]["stamp"] = 20_000_000_000, 21_000_000_000
+        pilot, current = (at(.05), at(.2)), (at(.2), at(.4))
+        window_times(trace, epoch)
+        window_times(trace, epoch, pilot, pilot=True)
+        window_times(trace, epoch, current)
+        for interval, legacy in ((pilot, False), (current, True), ((at(.3), at(.5)), False),
+                                 ((at(.4), at(.7)), False), ((at(.2), at(.1)), True)):
+            with self.subTest(interval=interval, legacy=legacy), self.assertRaises(ValueError):
+                window_times(trace, epoch, interval, pilot=legacy)
+        for index, instant in ((2, .61), (3, .8)):
+            changed = deepcopy(trace)
+            changed[index]["utc"] = at(instant).isoformat()
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                window_times(changed, epoch)
+
+    def test_recorder_and_hardware_claims_in_each_game_report(self):
+        report = dict(game="Starfall", baseline=PIN, steps=[{} for _ in range(3)],
+                      installationUnchanged=True, withdrawnPriorToFirstColdStart=True,
+                      physicalOfflineVerified=False, independentMachineVerified=False)
+        self.assertFalse(game_report(report, "Starfall", "portable"))
+        for key in ("physicalOfflineVerified", "independentMachineVerified"):
+            for value in (True, None, 0):
+                with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, "hardware"):
+                    game_report(dict(report, **{key: value}), "Starfall", "portable")
+        report["steps"][0]["action"] = {}
+        with self.assertRaisesRegex(ValueError, "recorder"):
+            game_report(report, "Starfall", "pilot")
+        for step in report["steps"]:
+            step["action"] = {}
+        self.assertTrue(game_report(report, "Starfall", "pilot"))
+        with self.assertRaisesRegex(ValueError, "recorder"):
+            game_report(report, "Starfall", "portable")
 
     def test_bundle_normalizes_only_text(self):
         for name in ("route.json", "receipt.py", "README.md", "picture.png"):
@@ -107,14 +149,15 @@ class Receipt(unittest.TestCase):
         self.assertEqual([p[0] for p in sequences[1][3:11]], [336, 624, 336, 624, 336, 624, 624, 336])
 
     def test_early_b_wrong_input_and_replaced_capture(self):
-        trace = [dict(action="bound"), dict(action="ready", scale=1, size=[960, 540])]
+        trace = [dict(action="bound", hwnd=7), dict(action="ready", scale=1, size=[960, 540], origin=[0, 0])]
         for name in ("start", "flight"):
             path = self.root / (name + ".ppm")
             path.write_bytes(name.encode())
-            trace.append(dict(action="capture", file=path.name, pin=digest(path.read_bytes())))
+            trace.append(dict(action="capture", file=path.name, pin=digest(path.read_bytes()),
+                              stamp=1_000_000_000 if name == "start" else 4_000_000_000))
             if name == "start":
                 trace += [dict(action="receive B"), dict(action="staged")]
-                trace += [dict(action=event, logical=[480, 490], location=[480, 490], clock=i)
+                trace += [dict(action=event, logical=[480, 490], location=[480, 490], clock=2 + i, reply=0)
                           for i, event in enumerate(("down", "up"))]
         trace += [dict(action="stored"), dict(action="closed")]
         self.assertEqual(actions(self.root, trace, "Starfall", 0)[1], 1)
@@ -125,6 +168,73 @@ class Receipt(unittest.TestCase):
         (self.root / "flight.ppm").write_bytes(b"other")
         with self.assertRaisesRegex(ValueError, "wrong capture"):
             actions(self.root, trace, "Starfall", 0)
+
+    def timed_route(self, game, phase):
+        # Spell out the waits independently of the shared recorder constants.
+        # The files are placeholders here. This checks timing, not pixels.
+        delays = dict(flight=.26, denied=.65, air=.84, landed=.86, again=.38 if phase else .83,
+                      switched=.35, released=.87)
+        size, scale = ([960, 540], 1) if game == "Starfall" else ([540, 900], 2)
+        trace = [dict(action="bound", hwnd=23), dict(action="ready", scale=scale, size=size, origin=[-200, 0])]
+        clock, taps = 10., []
+        for event in route(game, phase):
+            if isinstance(event, str):
+                if event == "won":
+                    clock = taps[0] + 25.6
+                elif event != "start":
+                    clock += delays[event]
+                path = self.root / (event + ".ppm")
+                path.write_bytes(event.encode())
+                trace.append(dict(action="capture", file=path.name, stamp=round(clock * 1e9),
+                                  pin=digest(path.read_bytes())))
+                if event == "start" and not phase:
+                    trace.extend([dict(action="receive B"), dict(action="staged")])
+                continue
+            clock += .01
+            if game == "Starfall" and 1 <= len(taps) <= 8:
+                clock = max(clock, taps[0] + 3 * (len(taps) - 1))
+            for edge in ("down", "up"):
+                if edge == "up":
+                    clock += .06
+                trace.append(dict(action=edge, clock=clock, logical=list(event), reply=0,
+                                  location=[round(x / scale) for x in event]))
+            taps.append(clock)
+        trace.extend([dict(action="stored"), dict(action="closed")])
+        return trace
+
+    def test_each_player_deadline_before_sealing(self):
+        for game in GAMES:
+            for phase in range(3):
+                trace = self.timed_route(game, phase)
+                check_times(trace, 0)
+                actions(self.root, trace, game, phase)
+                for index, row in enumerate(trace):
+                    if row["action"] != "capture" or row["file"] == "start.ppm":
+                        continue
+                    changed = deepcopy(trace)
+                    changed[index]["stamp"] = round((trace[index - 1]["clock"] + .01) * 1e9)
+                    check_times(changed, 0)
+                    with self.subTest(game=game, phase=phase, frame=row["file"]):
+                        with self.assertRaisesRegex(ValueError, "early capture"):
+                            actions(self.root, changed, game, phase)
+                actions(self.root, trace, game, phase)
+
+    def test_window_reply_hold_and_wave(self):
+        trace = self.timed_route("Starfall", 1)
+        downs = [i for i, row in enumerate(trace) if row["action"] == "down"]
+        first, wave = downs[0], downs[2]
+        for idx, key, value, reason in ((0, "hwnd", 0, "window"), (0, "hwnd", True, "window"),
+                                        (1, "origin", [], "dimensions"), (first, "reply", 1, "reply"),
+                                        (first + 1, "reply", False, "reply"),
+                                        (first, "clock", trace[first + 1]["clock"] - .0001, "interval"),
+                                        (wave, "clock", trace[wave]["clock"] - .4, "early lane")):
+            changed = deepcopy(trace)
+            changed[idx][key] = value
+            check_times(changed, 0)
+            with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, reason):
+                actions(self.root, changed, "Starfall", 1)
+        trace[first]["clock"] += .004
+        actions(self.root, trace, "Starfall", 1)
 
 
 if __name__ == "__main__":

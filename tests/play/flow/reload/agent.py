@@ -10,6 +10,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import edit_timing
 from reload_case import (HERE, ROOT, HANGAR, PORT, VIEW, button, check_host, click, copy_app,
                          digest, hangar, inventory, read, require, save, scene, verify_window)
 
@@ -80,6 +81,7 @@ class CLI:
         self.project = self.preview / "project"
         self.logs = args.out / "commands"
         self.logs.mkdir()
+        self.calls = [] if getattr(args, "timing", False) else None
 
     def call(self, label, action, request=None, *, source=None, grant=None, approve=None, error=None):
         folder = self.logs / label
@@ -97,7 +99,12 @@ class CLI:
                 cmd += ["--" + key, data[0], "--" + key + "-pin", data[1]]
         if approve:
             cmd += ["--approve", approve]
-        result = subprocess.run(cmd, cwd=folder, capture_output=True, timeout=45)
+        if self.calls is not None and action == "commit" and error is None:
+            binding = dict(command=label, operation=approve)
+            result = edit_timing.measure(self.calls, binding, subprocess.run, cmd,
+                                         cwd=folder, capture_output=True, timeout=45)
+        else:
+            result = subprocess.run(cmd, cwd=folder, capture_output=True, timeout=45)
         save(folder / "args.json", dict(argv=list(map(str, cmd)), exit=result.returncode,
                                         stderr=result.stderr.decode("utf8", "replace")))
         (folder / "reply.json").write_bytes(result.stdout)
@@ -259,6 +266,8 @@ def exercise(game, args, before):
         require(a["reloaded"] == b["image"] and a["reloadedContent"] == b["content"],
                 "fresh open differs from same-process F5")
     require(source.read_bytes() == original and inventory(args.app) == before, "undo or original changed")
+    if cli.calls is not None:
+        save(args.out / edit_timing.FILE, cli.calls)
     return dict(game=game, operations=approved, versions=versions, manifestPin=args.manifest_pin,
                 agentPin=args.agent_pin, restored=True, passed=True)
 
@@ -289,6 +298,8 @@ def run(args):
             shutil.copyfile(path, dest)
             require(digest(dest) == expected, "archive copy mismatch")
     result["artifacts"] = inventory(args.out)
+    if edit_timing.FILE in result["artifacts"]:
+        result["timing"] = edit_timing.summarize(args.out, result, agent=True)
     return save(args.out / "report.json", result)
 
 
@@ -360,6 +371,9 @@ def verify(out, expected):
                 and v["reloaded"] == versions[i + 1]["image"]
                 and v["reloadedContent"] == versions[i + 1]["content"], "unconfirmed operation")
     require(raw == original, "inverse incomplete")
+    if edit_timing.FILE in files or "timing" in report:
+        require(edit_timing.FILE in files and "timing" in report, "incomplete timing evidence")
+        edit_timing.equal(edit_timing.summarize(out, report, agent=True), report["timing"])
     return expected
 
 
@@ -367,6 +381,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--out", type=lambda p: Path(p).resolve(), required=True)
     parser.add_argument("--verify", metavar="REPORT_SHA256")
+    parser.add_argument("--timing", action="store_true", help="record or display commit-to-screen observations")
     for option in ("app", "copy", "agent"):
         parser.add_argument("--" + option, type=lambda p: Path(p).resolve())
     parser.add_argument("--agent-pin")
@@ -375,8 +390,8 @@ if __name__ == "__main__":
     setup = (args.app, args.copy, args.agent, args.agent_pin, args.manifest_pin)
     if args.verify is not None:
         if any(value is not None for value in setup):
-            parser.error("verification accepts only --out and --verify")
-        print(verify(args.out, args.verify))
+            parser.error("verification accepts only --out, --verify and optional --timing")
+        print(edit_timing.output(args.out, verify(args.out, args.verify), args.timing))
     elif not all(setup):
         parser.error("supply --app, --copy, --agent, --agent-pin and --manifest-pin")
     else:

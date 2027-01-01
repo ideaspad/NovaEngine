@@ -4,6 +4,7 @@ from hashlib import sha256
 from io import BytesIO
 import json
 from pathlib import Path, PureWindowsPath
+import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -66,14 +67,11 @@ def pack(delivery, out):
     return dict(archive=str(out), sha256=sha256(out.read_bytes()).hexdigest())
 
 
-def extract(root, tools_only=False):
+def extract(root):
     for name, pin in ARCHIVES.items():
         # Hash the bytes actually used, before extracting or executing any verifier.
         with ZipFile(BytesIO(checked(HERE / (name + ".zip"), pin))) as archive:
-            for entry in archive.namelist():
-                if tools_only and name == PLAYERS and not entry.startswith(PLAYERS + "/acceptance/"):
-                    continue
-                archive.extract(entry, root)
+            archive.extractall(root)
 
 
 def check(tool, *args):
@@ -87,6 +85,17 @@ def check(tool, *args):
     return result["result"]
 
 
+def originals(out):
+    # Use the pinned package's own file-only checks and fault generator. Never
+    # execute the scripts, packages or command lines returned by the operator.
+    files = out / "files"
+    check(out / PLAYERS / "verify.py", "--out", files)
+    log = json.loads((files / "offline.json").read_bytes(), object_pairs_hook=unique)
+    require(log["ok"] is True and log["pairVerified"] is True and log["playRequested"] is False,
+            "expected two verified original packages")
+    return log["games"]
+
+
 def prepare(out):
     out.mkdir()
     extract(out)
@@ -95,7 +104,7 @@ def prepare(out):
         base = out / REFERENCE / game
         check(tools / "play.py", "--recheck", base)
         check(tools / "frames.py", "--run", base)
-    check(out / PLAYERS / "verify.py", "--out", out / "files")
+    originals(out)
     return dict(referenceInputsAndFrames=True, files=str(out / "files" / "offline.json"),
                 playRequested=False)
 
@@ -118,46 +127,155 @@ def validate_run(log):
                         for index, item in enumerate(faults)), f"{game} rejection records")
 
 
+def regular(path, directory=False):
+    info = path.lstat()
+    require(not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            and (stat.S_ISDIR if directory else stat.S_ISREG)(info.st_mode), f"redirected or missing {path}")
+
+
+def recovered(original, returned):
+    """Compare the entire relocated recovery with the independently pinned player."""
+    regular(returned, True)
+    require({p.name for p in original.iterdir()} == {p.name for p in returned.iterdir()},
+            f"recovered package inventory at {returned}")
+    for source in original.iterdir():
+        target = returned / source.name
+        if source.is_dir():
+            recovered(source, target)
+        else:
+            regular(target)
+            require(target.stat().st_size == source.stat().st_size, f"recovered file size at {target}")
+            checked(target, sha256(source.read_bytes()).hexdigest())
+
+
+def same(left, right):
+    # JSON numbers, booleans and null are distinct evidence values.
+    return json.dumps(left, sort_keys=True, allow_nan=False) == json.dumps(right, sort_keys=True, allow_nan=False)
+
+
+def context(game, record):
+    """The recorded Windows paths are evidence only. Do not resolve them on the reviewer."""
+    package = PureWindowsPath(record["package"])
+    restored = PureWindowsPath(record["recovered"])
+    work = restored.parent
+    saved = record["play"]
+    args = saved["argv"]
+    python = PureWindowsPath(args[0])
+    windows = PureWindowsPath(saved["env"]["SystemRoot"])
+    require(all(p.is_absolute() and ".." not in p.parts for p in (package, restored, python, windows))
+            and package.name == game + "-Player" and restored.name == "恢复 玩家包" and work.name == game,
+            f"{game} wrong player or recovery path")
+    require(args[1:] == ["-I", "-B", "-S", "-X", "utf8", str(package.parent / "acceptance/play.py"),
+                        "--game", game, "--package", str(restored), "--pin", RECEIPTS[game],
+                        "--out", str(work / "play"), "--variant", "changed"]
+            and saved["cwd"] == str(work / "cwd") and saved["report"] == str(work / "play/play.json"),
+            f"{game} wrong capture command or run")
+    path = f"{windows / 'System32'};{windows}"
+    temp, home, cwd = str(work / "temp"), work / "home", str(work / "play/cwd")
+    expected = dict(SystemRoot=str(windows), WINDIR=str(windows), SystemDrive=windows.drive,
+                    ProgramData=str(work / "ProgramData"), PATH=path, TEMP=temp, TMP=temp, TMPDIR=temp,
+                    USERPROFILE=str(home), APPDATA=str(home / "Roaming"), LOCALAPPDATA=str(home / "Local"),
+                    DOTNET_MULTILEVEL_LOOKUP="0", DOTNET_CLI_TELEMETRY_OPTOUT="1")
+    require(saved["env"] == expected and saved["childEnv"] == dict(
+            PATH=path, TEMP=cwd, TMP=cwd, DOTNET_MULTILEVEL_LOOKUP="0"), f"{game} wrong run environment")
+    return package.parent, work.parent, python, windows
+
+
+def verify_pair(log, verified):
+    require(log["scope"] == "same-machine", "unexpected scope")
+    sessions = []
+    for game in RECEIPTS:
+        record = log["games"][game]
+        for key in ("identity", "rejections"):
+            require(same(record[key], verified[game][key]), f"{game} unexpected {key}")
+        sessions.append(context(game, record))
+    require(sessions[0] == sessions[1], "different recorded runs or installations")
+
+
+def sidecar(folder, file, stage, expected):
+    path = folder / file
+    regular(path)
+    require(same(json.loads(path.read_bytes(), object_pairs_hook=unique),
+                 dict(ok=True, stage=stage, result=expected)), f"{folder.name} inconsistent {file}")
+
+
 def replay(root, run, game, record):
     tools = root / PLAYERS / "acceptance"
     folder = run / game / "play"
     saved = record["play"]
+    regular(folder, True)
+    regular(folder / "play.json")
     report = json.loads(checked(folder / "play.json", saved["sha256"]), object_pairs_hook=unique)
+    for name in ("trace.json", "stdout.log", "stderr.log"):
+        regular(folder / name)
     package = PureWindowsPath(record["recovered"])
-    require(report["pid"] == saved["pid"] and saved["driverExit"] == saved["returncode"] == 0
+    require(report["pid"] == saved["pid"] and same(
+            [saved["driverExit"], saved["returncode"], report["returncode"]], [0, 0, 0])
             and report["package"] == record["recovered"] and report["quick"] is False
             and report["game"] == game and report["variant"] == "changed"
             and report["profile"] == "shipping" and report["pin"] == RECEIPTS[game],
             f"{game} expected a recovered shipping run")
-    require(report["query"] == report["queryAgain"] == saved["query"] == saved["queryAgain"] == [0]*4,
+    require(all(same(obj[key], [0]*4) for obj in (report, saved) for key in ("query", "queryAgain")),
             f"{game} development control")
+    for name, item in report["frames"].items():
+        require(name.isascii() and name.replace("_", "").isalnum() and item["file"] == name + ".ppm",
+                f"{game} invalid frame path")
+        regular(folder / item["file"])
     trace = json.loads((folder / "trace.json").read_bytes(), object_pairs_hook=unique)
     require(PureWindowsPath(trace["exe"]) == package / "app" / "NovaGame.exe"
-            and trace["pid"] == saved["pid"] and trace["childEnv"] == saved["childEnv"],
+            and trace["pid"] == saved["pid"] and trace["childEnv"] == saved["childEnv"]
+            and trace["hwnd"] == report["hwnd"] and type(saved["pid"]) is int and saved["pid"] > 0,
             f"{game} launch context")
-    for name in ("exe", "contentBuild", "gameDll", "sdkSha256", "hostBuild", "kit", "runtime"):
-        require(record["identity"][name] == report["identity"][name], f"{game} wrong {name}")
+    identity = {k: v for k, v in record["identity"].items() if k not in ("game", "variant")}
+    identity["licenses"] = {k.removeprefix("licenses/"): v for k, v in identity["licenses"].items()}
+    require(same(report["identity"], identity), f"{game} wrong captured identity")
+    original = root / PLAYERS / (game + "-Player")
+    recovered(original, folder.parent / "恢复 玩家包")
+    files = json.loads(checked(original / "receipt.json", RECEIPTS[game]), object_pairs_hook=unique)["files"]
+    modules = report["modules"]
+    local = {key: str(package / "app" / name) for name in files
+             if (key := PureWindowsPath(name).name.lower()) in modules}
+    require({"novagame.exe", "coreclr.dll"} <= local.keys() and {"dxgi.dll", "d3d12.dll"} <= modules.keys()
+            and modules.keys() - local.keys() <= {"d3d12.dll", "d3d12core.dll", "dxgi.dll"}
+            and saved["modules"] == local and all(modules[k] == v for k, v in local.items()),
+            f"{game} wrong application modules")
+    regular(folder.parent / "play.stderr")
+    require(not (folder.parent / "play.stderr").stat().st_size, f"{game} driver error output")
+    sidecar(folder.parent, "play.stdout", "play", dict(game=game, variant="changed", quick=False,
+            profile="shipping", pin=RECEIPTS[game], returncode=0, report=saved["report"]))
     inputs = check(tools / "play.py", "--recheck", folder)
     pixels = check(tools / "frames.py", "--run", folder, "--reference", root / REFERENCE / game)
     require(inputs["playSha256"] == pixels["playSha256"] == saved["sha256"]
             and inputs["inputs"] == saved["inputs"] and inputs["frames"] == saved["frames"],
             f"{game} inconsistent capture")
+    sidecar(folder.parent, "input-review.json", "recheck", dict(inputs, report=saved["report"]))
+    sidecar(folder.parent, "frames.json", "frames", {k: v for k, v in pixels.items() if k != "comparison"})
+    if (folder.parent / "comparison.json").exists():
+        sidecar(folder.parent, "comparison.json", "frames", pixels)
     capture = next(step for step in trace["steps"] if step["action"] == "capture")
-    require(trace["launchNs"] <= trace["firstPresentObservedNs"] <= capture["observedNs"],
-            f"{game} first frame timing")
+    times = (report["originNs"], trace["launchNs"], trace["firstPresentObservedNs"], trace["readyNs"],
+             capture["observedNs"], trace["closeNs"], trace["endNs"], report["originNs"] + report["durationNs"])
+    require(all(type(t) is int and t > 0 for t in times) and list(times) == sorted(times),
+            f"{game} player timing")
     return dict(receipt=report["pin"], playSha256=saved["sha256"], inputs=inputs["inputs"],
                 frames=inputs["frames"], host=inputs["host"], comparison=pixels["comparison"],
                 launchNs=trace["launchNs"], firstPresentObservedNs=trace["firstPresentObservedNs"],
-                firstCaptureObservedNs=capture["observedNs"])
+                firstCaptureObservedNs=capture["observedNs"], endNs=trace["endNs"])
 
 
 def review(run, pin):
+    regular(run / "offline.json")
     log = json.loads(checked(run / "offline.json", pin), object_pairs_hook=unique)
     validate_run(log)
     with TemporaryDirectory() as temp:
         root = Path(temp)
-        extract(root, tools_only=True)
-        games = {game: replay(root, run, game, record) for game, record in log["games"].items()}
+        extract(root)
+        verify_pair(log, originals(root))
+        games = {}
+        for game in RECEIPTS:
+            regular(run / game, True)
+            games[game] = replay(root, run, game, log["games"][game])
+        require(games["Starfall"]["endNs"] < games["Starport"]["launchNs"], "wrong session order")
     return dict(offlineSha256=pin, games=games, independentMachineVerified=False,
                 networkDisconnectionVerified=False, physicalReview="pending")
 

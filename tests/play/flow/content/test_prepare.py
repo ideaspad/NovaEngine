@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from xml.etree import ElementTree as xml
 
 
 TOOL = Path(__file__).resolve().parents[4] / "sdk/packaging/application/content/prepare.py"
@@ -119,6 +120,85 @@ class ContentTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "profile mismatch"):
                     content.assemble(self.root, profile, project, tag, libraries, runtime)
                 self.assertFalse((self.root / "app").exists())
+
+    def test_player_project_reuses_reader_references_without_the_cli(self):
+        template = TOOL.parents[2] / "authoring/SceneClient/SceneClient.csproj"
+        raw = template.read_bytes()
+        player = xml.fromstring(content.player_template(raw))
+        self.assertEqual(player.findtext("PropertyGroup/OutputType"), "Library")
+        self.assertEqual(player.findtext("PropertyGroup/Profile"), "pack")
+        self.assertEqual([row.attrib for row in player.iter("Compile")], [{"Include": "ProjectScene.cs"}])
+        self.assertEqual(xml.tostring(player.find("ItemGroup/Reference")),
+                         xml.tostring(xml.fromstring(raw).find("ItemGroup/Reference")))
+        self.assertNotIn(b"Program.cs", xml.tostring(player))
+        self.assertEqual(template.read_bytes(), raw)
+
+    def test_player_template_fails_closed_on_ambiguous_inputs(self):
+        template = TOOL.parents[2] / "authoring/SceneClient/SceneClient.csproj"
+        raw = template.read_bytes()
+        for bad in (b"<bad", raw.replace(b"Program.cs", b"Other.cs"),
+                    raw.replace(b"Program.cs", b"Program.cs;More.cs"),
+                    raw.replace(b"<Compile ", b'<Compile Include="Other.cs" /><Compile '),
+                    raw.replace(b"== 'pack'", b"== 'preview'"),
+                    raw.replace(b">Exe<", b">Library<"),
+                    raw.replace(b"<OutputType>", b"<Profile>preview</Profile><OutputType>")):
+            with self.subTest(raw=bad[:80]), self.assertRaisesRegex(ValueError, "scene reader project"):
+                content.player_template(bad)
+
+    def player_session(self):
+        session = self.root / "session"
+        shown = self.root / "presentation"
+        for folder in (session / "client", session / "delivery", shown):
+            folder.mkdir(parents=True)
+        for key in ("Game.Types", "Game.Factory", "SceneClient", "Nova.Language", "Nova.Scene",
+                    "Nova.Assets", "Nova.SceneAssets"):
+            (session / "client" / (key + ".dll")).write_text(key)
+        for key in ("Nova.Ui", "Nova.Effects", "Nova.Composition"):
+            (shown / (key + ".dll")).write_text(key)
+        for suffix in ("deps", "runtimeconfig"):
+            save(session / "client" / f"SceneClient.{suffix}.json", {})
+        libs = content.inventory(session / "client")
+        common = dict(profile="pack", namespace="fixture", digest="schema")
+        build = libs["Game.Factory.dll"]
+        revision = save(session / "delivery/catalog.json", dict(profile="shipping", namespace="fixture",
+                        target="windows", declarations=dict(sha256="schema"), buildId=build))
+        live = save(session / "session.json", dict(schema="nova.scene.client.v1", **common,
+                    files=dict(client=libs, delivery=content.inventory(session / "delivery")),
+                    contentRevision=revision, buildId=build))
+        pub = save(shown / "presentation.json", dict(schema="nova.presentation.v1", **common, runtimePin="sdk",
+                   sessionPin=live, assetsPin=libs["Nova.Assets.dll"], scenePin=libs["Nova.Scene.dll"],
+                   files=content.inventory(shown)))
+        return (self.root, "pack", "fixture", live, pub, "sdk"), common, libs
+
+    def test_only_pack_client_differs_from_the_original_session(self):
+        args, common, libs = self.player_session()
+        original = content.inventory(self.root / "session")
+        result = content.assemble(*args, pack_reader=lambda checked: b"reader" if checked == libs else None)
+        self.assertEqual(content.inventory(self.root / "session"), original)
+        self.assertEqual(result["client"], content.inventory(self.root / "client"))
+        self.assertEqual(len(result["client"]), 10)
+        self.assertEqual((self.root / "client/SceneClient.dll").read_bytes(), b"reader")
+        metadata = {**common, **result}
+        self.assertTrue(proof.separate_reader(self.root, metadata, required=True))
+        metadata["client"]["SceneClient.dll"] = libs["SceneClient.dll"]
+        self.assertFalse(proof.separate_reader(self.root, metadata))
+        with self.assertRaisesRegex(ValueError, "authoring CLI"):
+            proof.separate_reader(self.root, metadata, required=True)
+        metadata["client"]["Game.Factory.dll"] = "wrong"
+        with self.assertRaisesRegex(ValueError, "scene dependencies"):
+            proof.separate_reader(self.root, metadata)
+
+    def test_pack_never_falls_back_to_the_cli(self):
+        args, _, _ = self.player_session()
+        with self.assertRaisesRegex(ValueError, "separate library"):
+            content.assemble(*args, pack_reader=lambda checked: b"SceneClient")
+        self.assertFalse((self.root / "client/SceneClient.dll").exists())
+
+    def test_changed_session_rejected_before_player_compilation(self):
+        args, _, _ = self.player_session()
+        (self.root / "session/client/Game.Types.dll").write_bytes(b"another game")
+        with self.assertRaisesRegex(ValueError, "scene reader mismatch"):
+            content.assemble(*args, pack_reader=lambda checked: self.fail("compiled an unverified session"))
 
     def test_preview_keeps_only_the_generated_declaration_difference(self):
         source = self.root / "Application/Project"
