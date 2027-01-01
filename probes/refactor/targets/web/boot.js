@@ -45,7 +45,7 @@ async function reconnect() {
 }
 
 async function refused(action) {
-    try { await action(); } catch (error) { return error.message; }
+    try { await action(); } catch (error) { return error?.message ?? String(error); }
     throw new Error("fault accepted");
 }
 
@@ -63,7 +63,7 @@ async function coldStart() {
     const app = (await runtime.getAssemblyExports(assembly)).WebProbe.App;
     const store = await openStore(app);
     const selected = await store.select();
-    const {id, generation, attempt, reason, meta} = selected;
+    const {id, generation, attempt, reason, meta, fault} = selected;
     app.Start(...selected.images);
     function step() {
         const started = performance.now();
@@ -74,7 +74,7 @@ async function coldStart() {
     await new Promise(requestAnimationFrame);
     const result = step();
     const health = {id, generation, attempt, frame: result.frame};
-    const receipt = {id, generation, attempt, reason, version: meta.version, result,
+    const receipt = {id, generation, attempt, reason, fault, version: meta.version, result,
         host: meta.host, site: pin, startMs: performance.now() - started, wallMs: Date.now(),
         navigationMs: performance.timeOrigin,
         heap: runtime.localHeapViewU8().byteLength,
@@ -228,7 +228,7 @@ async function main() {
 
 main().catch(async error => {
     const failedAt = Date.now();
-    status.textContent = String(error.stack || error);
+    status.textContent = String(error?.stack || error);
     if (phase === "offline" || phase === "valid") await reconnect();
-    await send("error", {error: status.textContent, failedAt, probes, activation});
+    await send("error", {error: status.textContent, fault: error?.fault, failedAt, probes, activation});
 });
