@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "guid": "c222000000000002",
+  "key": "launch",
+  "type": "Prefab",
+  "children": [
+    {
+      "localId": "9",
+      "name": "动作按钮",
+      "components": [
+        {
+          "localId": "11",
+          "type": "LaunchButton",
+          "fields": {
+            "width": 378
+          }
+        }
+      ]
+    }
+  ]
+}

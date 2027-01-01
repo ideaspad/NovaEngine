@@ -1,0 +1,15 @@
+{
+  "namespace": "starfall",
+  "assetRoots": [
+    "Assets"
+  ],
+  "identityFiles": [
+    "assets.ids.json"
+  ],
+  "groups": {
+    "startup": [
+      "starfall:hangar"
+    ],
+    "onDemand": []
+  }
+}

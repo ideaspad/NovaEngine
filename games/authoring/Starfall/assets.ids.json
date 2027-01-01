@@ -1,0 +1,20 @@
+{
+  "events": [
+    {
+      "allocate": "c211000000000001",
+      "key": "starfall:hangar",
+      "locals": [
+        "16",
+        "17"
+      ]
+    },
+    {
+      "allocate": "c211000000000002",
+      "key": "starfall:ship",
+      "locals": [
+        "9",
+        "11"
+      ]
+    }
+  ]
+}
