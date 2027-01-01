@@ -1,0 +1,143 @@
+{
+  "task": "PLRISK-05",
+  "historicalReview": "2026-12-30",
+  "games": {
+    "Starfall": "星潮",
+    "Starport": "星港"
+  },
+  "unresolved": {
+    "region": null, "team": null, "deliveryOwner": null, "submitter": null, "reviewDate": null,
+    "actualChannel": null, "account": null, "appId": null, "currentRules": null,
+    "userAcquisition": null, "submission": null, "authorization": null, "infeasibilityProof": null
+  },
+  "responsibility": "平台负责人交实测，发行负责人逐游戏、地区和渠道复核条款并提交。产品负责人确定候选及复核点，裁决未补齐的硬条件。",
+  "review": "补证后重评，实际提交当日重查适用规则与版本。约定复核日仍缺硬条件则暂停依赖该承诺的新投入。",
+  "sources": {
+    "mandate": ["docs/rfc/0023-second-game.md", "负责人没有指定商业项目"],
+    "history": ["specs/011-refactor/evidence/TASK-011-13.md", "2026-12-30 UTC，按[冷启动契约]"],
+    "conditions": ["specs/012-game/contracts/targets.md", "各端登记交付人"],
+    "distribution": ["specs/012-game/contracts/targets.md", "发行负责人逐游戏、地区和渠道"],
+    "windows": ["specs/011-refactor/evidence/TASK-011-13.md", "Windows 游戏，经 Microsoft Store 分发"],
+    "android": ["specs/011-refactor/evidence/TASK-011-13.md", "Android 游戏，经 Google Play 分发"],
+    "apple": ["specs/011-refactor/evidence/TASK-011-13.md", "iOS 和 iPadOS 游戏，经 App Store 分发"],
+    "web": ["specs/011-refactor/evidence/TASK-011-13.md", "区分本机测试和 HTTPS 部署"],
+    "audit": ["docs/operations/DEPLOYMENT.md", "许可内容类型、签名和回退条件"],
+    "local": ["hosts/windows/application/boot/README.md", "这里只做 Windows 本地试验签发"],
+    "Starfall": ["specs/012-game/evidence/TASK-012-12.md", "**星潮。** [开发档]"],
+    "Starport": ["specs/012-game/evidence/TASK-012-12.md", "**星港。** [开发档]"],
+    "hand": ["specs/012-game/evidence/TASK-012-12.md", "6 个进程共 25 次点击、24 张实窗画面"],
+    "winTarget": ["specs/012-game/contracts/targets.md", "PLPORT-01 Windows x64"],
+    "signing": ["reports/handoff-mac-device-signing.md", "Windows Authenticode Signing & Formal"],
+    "toolchain": ["reports/handoff-mac-device-signing.md", "Approved Toolchain Locks & Windows"],
+    "glesTarget": ["specs/012-game/contracts/targets.md", "PLPORT-02 Android arm64 真机"],
+    "vulkanTarget": ["specs/012-game/contracts/targets.md", "PLPORT-03 Android arm64 真机"],
+    "offline": ["specs/012-game/evidence/TASK-012-12.md", "离源冷启时已移开候选来源"],
+    "field": ["specs/012-game/evidence/TASK-012-11.md", "现场 460 次定向操作"],
+    "graphics": ["specs/012-game/evidence/TASK-012-11.md", "原版验收器通过 2/12"],
+    "iosBuild": ["specs/011-refactor/evidence/TASK-011-13.md", "实际 ios-arm64 发布还原报 NETSDK1147"],
+    "iosTarget": ["specs/012-game/contracts/targets.md", "PLPORT-04 iPhone 与 iPad 真机"],
+    "browser": ["specs/012-game/contracts/targets.md", "三端共用整站 A 和单独签发的业务 B"],
+    "desktop": ["specs/011-refactor/evidence/TASK-011-13.md", "在桌面 Chrome 159 独立签发"],
+    "chrome": ["specs/011-refactor/evidence/TASK-011-13.md", "回环源停服 20.1001384 秒"],
+    "safari": ["specs/011-refactor/evidence/TASK-011-13.md", "没有真实 Safari 通过结论"]
+  },
+  "channels": {
+    "internal": {
+      "candidate": "本机手递试验",
+      "missing": "只在本机交接签发物，不面向玩家。",
+      "next": "补确认后的物理断网冷启、真实输入及异机复核。"
+    },
+    "store": {
+      "candidate": "Microsoft Store",
+      "missing": "未指定商店产品、发行合同、代码签名或获准的更新通道。",
+      "next": "核验 Authenticode 与时间戳、最低系统及工具链，再查适用规则、商店包与玩家收件。"
+    },
+    "direct": {
+      "candidate": "Windows 自行分发",
+      "missing": "发行主体、签名和实际下载源未定，商店判断不能沿用。",
+      "next": "核验 Authenticode 与时间戳、最低系统及工具链，另核授权、客户端交付、玩家取得与回退。"
+    },
+    "play": {
+      "candidate": "Google Play",
+      "missing": "调试安装和本地送件不覆盖发行签包、后端、API 可达范围和玩家下载路径。",
+      "next": "逐后端实测签名 APK、AAB 派生包，另核渠道条款及实际收件。其他商店另审。"
+    },
+    "appStore": {
+      "candidate": "App Store",
+      "missing": "缺签发及渠道依据，解释执行与签名检查均不能代替许可。",
+      "next": "按设备核签原安装，实测后制业务、恢复及离线重启，再按功能变化另核提审与实际收件。"
+    },
+    "site": {
+      "candidate": "独立 HTTPS 站点",
+      "missing": "实际域名、证书、缓存策略、部署授权和玩家接收未核，内嵌容器另审。",
+      "next": "每作每档三端共用同一整站 A 和业务 B。各机先跑 A 再收 B，断网冷启并复验混版、回收及恢复。"
+    }
+  },
+  "targets": {
+    "win": {
+      "device": "Windows x64 D3D12",
+      "channels": ["internal", "store", "direct"],
+      "scope": "local_games",
+      "observed": "两作本机开发及玩家档 A01 安装后另制 B02，实窗验证冷启。玩家档在同机手递，完整 C、D 故障实窗限开发档。",
+      "failure": null, "deviceGap": "异机安装与物理断网环境待验。",
+      "sources": ["windows", "local", "offline", "hand", "winTarget", "signing", "toolchain"]
+    },
+    "gles": {
+      "device": "Android arm64 GLES3",
+      "channels": ["play"],
+      "scope": "probe_only",
+      "observed": "Android 14 通用积分 APK 原安装接收后制 B，故障回 A、另签 B2 成功。独立 LIB 原生 GLES3 双档通过。",
+      "failure": "LIB 托管 GLES3 双档触点偏移，诊断回放不替原验收。", "deviceGap": null,
+      "sources": ["android", "field", "graphics", "glesTarget"]
+    },
+    "vulkan": {
+      "device": "Android arm64 Vulkan",
+      "channels": ["play"],
+      "scope": "probe_only",
+      "observed": "Android 14 通用积分 APK 无 INTERNET 权限，原安装换业务已验，未覆盖图形后端。",
+      "failure": "LIB Vulkan 1.1 四档恢复重报活动状态。", "deviceGap": "缺 Vulkan 1.3 增强档设备和同摘要跨机复验。",
+      "sources": ["android", "field", "graphics", "vulkanTarget"]
+    },
+    "iphone": {
+      "device": "iPhone arm64 Metal",
+      "channels": ["appStore"],
+      "scope": "preparation_only",
+      "observed": "仅 Windows 引用编译和回放。NETSDK1147 是构建环境缺件，原安装换业务未知。",
+      "failure": null, "deviceGap": "缺 Mac、Xcode 27+、签名与获准的 iPhone 实测。",
+      "sources": ["apple", "iosBuild", "iosTarget"]
+    },
+    "ipad": {
+      "device": "iPad arm64 Metal",
+      "channels": ["appStore"],
+      "scope": "preparation_only",
+      "observed": "仅 Windows 引用编译和回放。iPad 原安装及恢复待验。",
+      "failure": null, "deviceGap": "缺 Mac、Xcode 27+、签名与获准的 iPad 实测。",
+      "sources": ["apple", "iosBuild", "iosTarget"]
+    },
+    "desktop": {
+      "device": "桌面浏览器 WASM + WebGL2",
+      "channels": ["site"],
+      "scope": "probe_only",
+      "observed": "Chrome 159 的 prod01 积分样例在回环源停服后重载。PLRISK-02 的桌面事务与补件另批。",
+      "failure": null, "deviceGap": null,
+      "sources": ["web", "browser", "desktop"]
+    },
+    "chrome": {
+      "device": "Android Chrome",
+      "channels": ["site"],
+      "scope": "probe_only",
+      "observed": "Android 11 Chrome 151 复用桌面 prod01，回环源停服重载及迟到确认已验。缓存破坏修复与真实配额待测。",
+      "failure": null, "deviceGap": null,
+      "sources": ["web", "browser", "chrome"]
+    },
+    "safari": {
+      "device": "iOS Safari",
+      "channels": ["site"],
+      "scope": "preparation_only",
+      "observed": "仅备妥 prod01 接收包，尚无同批 Safari 业务回执。",
+      "failure": null, "deviceGap": "缺获准独立安全测试源、配对 Mac 与 Safari 真机复验。",
+      "sources": ["web", "browser", "safari"]
+    }
+  },
+  "pending": []
+}

@@ -1,0 +1,27 @@
+{
+  "protocol": "PLVALUE-01@96b4899",
+  "kind": "external",
+  "team": "未定",
+  "release_goal": "未定",
+  "project": "未定",
+  "gameplay": "未定",
+  "independent_external_author": "未定",
+  "unseen_original": "未定",
+  "independent_reviewer": "未定",
+  "independence_ref": "未定",
+  "targets": [
+    {"device": "未定", "region": "未定", "channel": "未定", "target_ref": "未定"}
+  ],
+  "start": "未定",
+  "first_delivery": "未定",
+  "revisions": [
+    {"change": "未定", "due": "未定"},
+    {"change": "未定", "due": "未定"}
+  ],
+  "review_date": "未定",
+  "hours_per_solution": "未定",
+  "hard_requirements": "未定",
+  "mature_solution": "未定",
+  "agreement_ref": "未定",
+  "blind": {"cases": 12, "rounds": 5, "arms": ["base", "plus"], "pairs": 60, "runs": 120}
+}
