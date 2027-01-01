@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <UseAppHost>false</UseAppHost>
+    <DebugType>none</DebugType>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <DefineConstants Condition="'$(NovaPackOnly)' == 'true'">$(DefineConstants);NOVA_PACK_ONLY</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Program.cs" />
+    <Reference Include="$(TypeBin)/Game.Types.dll" Private="true" />
+    <Reference Include="$(TypeBin)/Nova.Assets.dll" Private="true" />
+    <Reference Include="$(TypeBin)/Nova.Language.dll" Private="true" />
+    <Reference Include="$(TypeBin)/Nova.Scene.dll" Private="true" />
+  </ItemGroup>
+  <Import Project="$(NovaEffectsDir)/Nova.Effects.props" />
+</Project>

@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'sha256-@@CSS_HASH@@'; script-src 'sha256-@@JS_HASH@@'; base-uri 'none'; form-action 'none'">
+<title>实机帧回看 · NovaEngine</title>
+<style>@@CSS@@</style>
+</head>
+<body>
+<main>
+  <header class="bar">
+    <div class="intro"><div class="brand">NOVAENGINE &nbsp; / &nbsp; PLAY</div><h1>实机帧回看</h1></div>
+    <div class="row" id="stats"></div>
+  </header>
+  <noscript>请启用本地 JavaScript，读取内嵌的 P6 原件与观测记录。</noscript>
+  <nav class="bar" aria-label="筛选记录">
+    <div class="row" id="games"></div>
+    <div class="row filters">
+      <select id="session" aria-label="选择运行"></select>
+      <select id="viewport" aria-label="视口尺寸"></select>
+      <select id="status" aria-label="证据类型"></select>
+      <button id="reset">重置</button>
+    </div>
+  </nav>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="bar"><strong>采集顺序</strong><span id="count"></span></div>
+      <input id="query" type="search" aria-label="查找帧或观测值" placeholder="查找帧、操作或来源">
+      <div id="steps" role="group" aria-label="记录列表"></div>
+    </aside>
+    <section class="stage">
+      <div class="bar toolbar">
+        <div class="row">
+          <button id="prev" aria-label="上一条">←</button><button id="next" aria-label="下一条">→</button>
+          <span id="index"></span>
+        </div>
+        <div class="row">
+          <button id="pair" hidden>查看关联帧</button>
+          <button id="pin">固定此帧对照</button>
+        </div>
+      </div>
+      <p id="notice" aria-live="polite"></p>
+      <p id="error" role="alert"></p>
+      <div id="cards"></div>
+      <p class="guide">单击画面查看原始尺寸。按 ← → 切换记录，固定一帧后可跨视口对照。在大图中按 ← → 切换 A、B。</p>
+    </section>
+  </div>
+  <footer>离线复核 · 页面只展示清单中的记录。GPU 读回只说明已取得像素。失败记录中的前一帧会标明来源。业务结果以原始回执为准，异机与断网验收另列。</footer>
+</main>
+<template id="card">
+  <article>
+    <div class="bar top">
+      <div><p class="origin"></p><h2></h2></div><span class="badge"></span>
+    </div>
+    <div class="body">
+      <section class="media">
+        <div class="condition" hidden></div>
+        <button class="image"><canvas></canvas></button>
+        <div class="empty" hidden>此条记录未附画面</div>
+        <div class="bar beneath"><span class="size"></span><a hidden>保存 PPM 原件</a></div>
+      </section>
+      <section class="evidence">
+        <p class="note"></p>
+        <div class="facts"></div>
+      </section>
+    </div>
+    <details>
+      <summary>观测原文与文件摘要</summary>
+      <pre></pre>
+    </details>
+  </article>
+</template>
+<dialog id="zoom">
+  <div class="bar">
+    <div class="row">
+      <button id="showA">A</button><button id="showB">B</button>
+      <strong id="fullTitle"></strong>
+    </div>
+    <button id="close">关闭　Esc</button>
+  </div>
+  <div class="native"><canvas id="full"></canvas></div>
+</dialog>
+<script type="application/json" id="data">@@DATA@@</script>
+@@PPM@@
+<script>@@JS@@</script>
+</body>
+</html>

@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <UseAppHost>false</UseAppHost>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../../../games/Starfall/Scripts/Simulation.cs" />
+    <Compile Include="../../view/feedback/BadgeFeedback.cs" />
+    <Compile Include="../starfall/StarfallClaims.cs" />
+    <Reference Include="$(Client)/Nova.Language.dll;$(Client)/Nova.Scene.dll;$(Client)/Nova.Assets.dll;$(Client)/Game.Types.dll" />
+    <Reference Include="$(Client)/Nova.Effects.dll" />
+    <None Include="$(Client)/NovaEffects.dll" Link="NovaEffects.dll" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

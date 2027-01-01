@@ -1,0 +1,49 @@
+"""Replay S1 from this directory. Without --play this only verifies private copies."""
+import argparse
+from pathlib import Path
+import subprocess
+import sys
+from uuid import uuid4
+
+HERE = Path(__file__).resolve().parent
+GAMES = {"Starfall": "@Starfall@",
+         "Starport": "@Starport@"}
+
+
+def check(script, *args, result=None):
+    run = subprocess.run([sys.executable, "-I", "-S", "-B", "-X", "utf8", str(HERE / script), *args],
+                         stdin=subprocess.DEVNULL, capture_output=True)
+    if result is not None:
+        result.write_bytes(run.stdout)
+    if run.returncode:
+        print(run.stdout.decode("utf-8", "replace"))
+        print(run.stderr.decode("utf-8", "replace"), file=sys.stderr)
+        raise SystemExit(run.returncode)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--play", action="store_true", help="Open each game and collect full input and frame evidence")
+    parser.add_argument("--out", type=Path, default=HERE / ("results-" + uuid4().hex[:12]))
+    args = parser.parse_args()
+    target = args.out.resolve()
+    if target.exists():
+        parser.error("Select a new output directory")
+    params = []
+    for game, pin in GAMES.items():
+        params.extend(["--" + game.lower(), HERE / (game + "-Player"), "--" + game.lower() + "-pin", pin])
+    print("Results:", target, flush=True)
+    check("first/offline.py", *params, "--variant", "changed", "--out", target, *(["--play"] if args.play else []))
+    print("Both packages verified. 12 bad copies rejected. Both restored copies verified.", flush=True)
+    if args.play:
+        for game in GAMES:
+            folder = target / game
+            check("acceptance/play.py", "--recheck", folder / "play", result=folder / "input-review.json")
+            check("acceptance/frames.py", "--run", folder / "play", result=folder / "frames.json")
+            print(game, "input and frames passed")
+    else:
+        print("File checks only. Add --play for actual Windows desktop input and frame checks.")
+
+
+if __name__ == "__main__":
+    main()

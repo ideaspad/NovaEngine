@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <UseAppHost>false</UseAppHost>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <NuGetAudit>false</NuGetAudit>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <DefineConstants Condition="'$(Profile)' == 'pack'">$(DefineConstants);NOVA_PACK_ONLY</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Condition="'$(SceneClient)' != ''" Include="$(SceneClient)" Link="ProjectScene.cs" />
+    <Reference Condition="'$(SceneClient)' == ''" Include="SceneClient" HintPath="$(TypeBin)/SceneClient.dll" />
+    <Reference Include="Nova.Scene" HintPath="$(SceneBin)/Nova.Scene.dll" />
+    <Reference Include="Nova.Language;Nova.Assets;Nova.SceneAssets;Game.Types;Game.Factory">
+      <HintPath>$(TypeBin)/%(Identity).dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+  </ItemGroup>
+</Project>

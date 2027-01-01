@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <UseAppHost>false</UseAppHost>
+    <DebugType>none</DebugType>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <DefineConstants Condition="Exists('Flight')">$(DefineConstants);PLAY_FLIGHT</DefineConstants>
+    <DefineConstants Condition="'$(Profile)' == 'pack'">$(DefineConstants);NOVA_PACK_ONLY</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Program.cs;BadgeFeedback.cs;Starfall/*.cs" />
+    <Reference Include="lib/Game.Types.dll;lib/Nova.Language.dll;lib/Nova.Scene.dll;lib/Nova.Assets.dll"
+               Private="true" />
+    <Reference Include="lib/Nova.Effects.dll" Private="true" Condition="Exists('lib/Nova.Effects.dll')" />
+  </ItemGroup>
+  <ItemGroup Condition="Exists('Flight')">
+    <Compile Include="Flight/*.cs" />
+    <Reference Include="lib/Game.Factory.dll;lib/Nova.SceneAssets.dll" Private="true" />
+  </ItemGroup>
+  <Import Project="effects/Nova.Effects.props" Condition="!Exists('lib/Nova.Effects.dll')" />
+</Project>

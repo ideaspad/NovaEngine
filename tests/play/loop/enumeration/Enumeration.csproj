@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <UseAppHost>false</UseAppHost>
+    <OutputType Condition="'$(AssemblyName)' != 'Nova.Scene'">Exe</OutputType>
+    <DefineConstants Condition="'$(Baseline)' == 'true'">$(DefineConstants);BASELINE</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="Nova.Language" HintPath="lib/Nova.Language.dll" />
+  </ItemGroup>
+  <Import Condition="'$(AssemblyName)' == 'Nova.Scene'" Project="sdk/share/NovaScene/Nova.Scene.props" />
+  <ItemGroup Condition="'$(AssemblyName)' != 'Nova.Scene'">
+    <Reference Include="Nova.Scene" HintPath="lib/Nova.Scene.dll" />
+    <Compile Include="Program.cs" />
+  </ItemGroup>
+</Project>

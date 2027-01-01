@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <UseAppHost>false</UseAppHost>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <NuGetAudit>false</NuGetAudit>
+    <DefineConstants Condition="'$(Game)' == 'Starfall'">$(DefineConstants);STARFALL</DefineConstants>
+    <DefineConstants Condition="'$(Profile)' == 'pack'">$(DefineConstants);NOVA_PACK_ONLY</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="*.cs" />
+    <Reference Include="Nova.Language;Nova.Scene;Nova.Assets;Nova.SceneAssets;Game.Types;Game.Factory">
+      <HintPath>$(TypeBin)/%(Identity).dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+  </ItemGroup>
+  <Target Name="Check" BeforeTargets="ResolveAssemblyReferences">
+    <Error Condition="'$(Game)' != 'Starfall' And '$(Game)' != 'Starport'" Text="Select one game." />
+    <Error Condition="'$(Profile)' != 'preview' And '$(Profile)' != 'pack'" Text="Select one profile." />
+    <Error Condition="!Exists('$(TypeBin)/Game.Factory.dll')" Text="Supply the corresponding six libraries." />
+  </Target>
+</Project>

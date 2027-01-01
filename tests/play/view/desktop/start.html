@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' file:; style-src 'unsafe-inline'">
+<title>星潮与星港 · NovaEngine S3</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:dark;--bg:#080f20;--line:#2a3a55;--text:#f0f6ff;--sub:#b2c4de;--mint:#6cedd0;--peach:#ffc597}
+body{margin:0;min-height:100vh;color:var(--text);background:radial-gradient(ellipse at 85% 0%,#142e50,transparent 42%),var(--bg);
+ font:16px/1.65 system-ui,"Microsoft YaHei",sans-serif}
+main{max-width:1210px;margin:auto;padding:24px clamp(16px,4vw,46px) 44px}
+h1,h2,h3,p,figure{margin:0}h1{font-size:clamp(33px,5vw,51px);line-height:1.27;letter-spacing:.015em}
+h2{font-size:25px}h3{font-size:19px}p,small{color:var(--sub)}small{font-size:13px}
+a{color:var(--mint);font-weight:600;text-underline-offset:.25em}
+a:focus-visible{outline:3px solid #fff;outline-offset:4px}a:hover{color:white}
+header,.bar,.links,.action,footer{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
+header{padding-bottom:15px;border-bottom:1px solid var(--line)}
+.brand,code,.eyebrow{font:600 13px/1.5 "Cascadia Code",Consolas,monospace}
+.brand{letter-spacing:.13em;color:var(--mint)}
+.bar{margin:28px 0 24px}.bar p{margin-top:7px}
+.cta{display:inline-flex;align-items:center;justify-content:center;padding:11px 20px;border-radius:9px;
+ color:#0a2430;background:var(--mint);text-decoration:none;line-height:1.55}
+.cta:hover{background:#a9ffe8;color:#061a22}
+.games,.tools{display:grid;gap:18px;grid-template-columns:1fr 1fr}
+article,.tools{border-radius:15px;border:1px solid var(--line);background:#101d33;overflow:hidden}
+figure{height:clamp(224px,25vw,306px);display:flex;background:#091527;align-items:center;justify-content:center}
+figure img{width:100%;height:100%;object-fit:contain}
+.port figure{background:radial-gradient(ellipse at 50% 62%,#5b384e,#15172e 78%)}
+.copy{padding:16px 22px 21px}.eyebrow{color:var(--mint);letter-spacing:.12em}.port .eyebrow{color:var(--peach)}
+.copy p{margin:8px 0 17px}.action{justify-content:flex-start;gap:10px 22px}
+.action a:first-child{color:var(--text);border:1px solid #597598;padding:7px 14px;border-radius:8px;text-decoration:none}
+.action a:first-child:hover{border-color:#fff;background:#1e3658}
+.tools{margin-top:18px;padding:21px 22px;grid-template-columns:1.2fr 1fr;background:#101a2d}
+.tools p{font-size:15px;margin:8px 0}
+.lab{border-left:1px solid var(--line);padding-left:22px}
+.lab a{margin-right:15px}.lab h3{color:var(--peach)}
+pre{overflow:auto;background:#080f20;padding:11px 13px;margin:11px 0;border-radius:8px}
+code{color:#d3eaff;overflow-wrap:anywhere}pre code{white-space:pre-wrap}
+footer{margin-top:21px;font-size:14px;align-items:flex-start}footer p{max-width:72ch}
+.links{gap:16px;justify-content:flex-start}
+@media(max-width:810px){.games,.tools{grid-template-columns:1fr}.bar{align-items:flex-start}
+ .lab{border-left:0;border-top:1px solid var(--line);padding:18px 0 0}figure{height:auto;aspect-ratio:16/9}
+ .port figure{height:300px;aspect-ratio:auto}.bar p{font-size:15px}.copy,.tools{padding:17px}header{gap:5px}}
+</style>
+</head>
+<body>
+<main>
+<header><span class="brand">NOVAENGINE　/　PLAY S3</span><small>本机开发验收　·　Windows x64　·　D3D12</small></header>
+<section class="bar">
+<div><h1>星潮与星港</h1><p>下图来自源工程预览。试玩时把相应 ZIP 完整解压到新目录，运行同名 exe。</p></div>
+<a class="cta" href="Showcase.html">回看 208 组实机画面　↗</a>
+</section>
+<div class="games">
+<article>
+<figure><img src="Starfall/edited/screen.png" alt="星潮的三个机位，紫色的 18 号在最下方" width="960" height="540"></figure>
+<div class="copy"><span class="eyebrow">01　STARFALL</span>
+<h2>星潮 · 从机库到战斗</h2>
+<p>打开 Starfall.exe，点 LAUNCH 出发。点左右半屏换道，存活 25 秒并收集至少 6 颗水晶。试试重玩或回库。</p>
+<div class="action"><a href="Starfall-S3-win-x64.zip" download>星潮试玩包 ↓</a><a href="Starfall/index.html">对照 18 号飞船的速度 ↗</a></div></div>
+</article>
+<article class="port">
+<figure><img src="Starport/edited/screen.png" alt="星港的中文地面预览，右侧是加宽的升空键" width="432" height="720"></figure>
+<div class="copy"><span class="eyebrow">02　STARPORT</span>
+<h2>星港 · 双语按钮与喷焰</h2>
+<p>打开 Starport.exe。用鼠标左键点左侧按钮切成中文，再点右侧升空。观察双侧喷焰，空中换语，落稳后再次起飞。</p>
+<div class="action"><a href="Starport-S3-win-x64.zip" download>星港试玩包 ↓</a><a href="Starport/index.html">对照中文地面键的宽度 ↗</a></div></div>
+</article>
+</div>
+<section class="tools">
+<div><h3>查到源字段，改一个值再看</h3>
+<p>解压<a href="Nova-S3-Inspect.zip" download>独立开发示例包 ↓</a>，在含 README.md 的目录使用 Python 3.11 或更高版本。加 <code>--show</code> 可用空闲桌面核对画面。</p>
+<pre><code>python -I -B -S -X utf8 inspect_scene.py Starfall</code></pre>
+<small>程序只查询。按包内说明另存一份场景 JSON，改值后用 <code>--scene</code> 读取，无需重新编译。</small></div>
+<div class="lab"><h3>实测边界 · 点到了，画出来了吗</h3>
+<p>在 432 × 720 预览中，按钮收窄后，整数坐标 (324,612) 仍会命中。检查同一帧的像素中心，前两次只看到背景，第三次出现了按钮颜色。</p>
+<a href="Width-1/index.html">宽度 1</a><a href="Width-2/index.html">宽度 2</a><a href="Width-3/index.html">宽度 3</a></div>
+</section>
+<footer><p>试玩包已带运行时。Esc、失焦或最小化会结束试玩。星潮的星光由固定事件触发，不会写入账户。这批开发包含测试入口，尚未完成正式发行与异机验收。</p>
+<div class="links"><a href="SHA256SUMS.txt">文件校验值</a><a href="handoff.json">Agent 清单</a></div></footer>
+</main>
+</body>
+</html>

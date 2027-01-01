@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <UseAppHost>false</UseAppHost>
+    <PlatformTarget>x64</PlatformTarget>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <EnableDefaultItems>false</EnableDefaultItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="$(TypeBin)/Game.Types.dll" />
+    <Reference Include="$(TypeBin)/Nova.Language.dll" />
+    <Reference Include="$(TypeBin)/Nova.Scene.dll" />
+    <Reference Include="$(TypeBin)/Nova.Assets.dll" />
+    <Reference Include="$(Kit)/sdk/Nova.Effects.dll" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(Baseline)' == 'true'">
+    <Compile Include="$(Repo)/reports/architecture-639675f/probes/TextProbe.cs" />
+    <Reference Include="$(Kit)/sdk/Nova.Ui.dll" />
+    <Reference Include="$(Kit)/sdk/Nova.Composition.dll" />
+  </ItemGroup>
+  <ImportGroup Condition="'$(Baseline)' != 'true'">
+    <Import Project="$(Repo)/sdk/presentation/ui/Nova.Ui.props" />
+    <Import Project="$(Repo)/sdk/presentation/ui/Nova.Ui.Controls.props" />
+    <Import Project="$(Repo)/sdk/presentation/vfx/compose/Nova.Composition.props" />
+  </ImportGroup>
+  <ItemGroup Condition="'$(Baseline)' != 'true'">
+    <Compile Include="$(Repo)/tests/play/view/text/TextCase.cs" />
+    <Compile Include="$(Repo)/tests/play/view/text/Program.cs" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <DefineConstants>$(DefineConstants);PLAY_VIEW</DefineConstants>
+    <DefineConstants Condition="'$(Profile)' == 'pack'">$(DefineConstants);NOVA_PACK_ONLY</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="Nova.Language;Nova.Scene;Nova.Assets;Nova.SceneAssets;Game.Types;Game.Factory">
+      <HintPath>$(TypeBin)/%(Identity).dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+  </ItemGroup>
+  <ItemGroup Condition="'$(Presentation)' != ''">
+    <Reference Include="SceneClient" HintPath="$(TypeBin)/SceneClient.dll" Private="true" />
+    <Reference Include="Nova.Ui" HintPath="$(Presentation)/Nova.Ui.dll" Private="true" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,345 @@
+{
+  "game": "starport",
+  "revision": "1dcaa0d6ac3a3a33dbe3c6c2b8cea1e5b75a9eaf",
+  "origin": {
+    "firstCommit": "31d5afe9fc96ed9be5e19df3a3e2a36b746e3dcc",
+    "firstCommitBy": "ideaspad",
+    "firstSourceRoot": "samples/library/Starport",
+    "firstArtworkRoot": "samples/library/StarportArt",
+    "baselineRoot": "games/Starport",
+    "migration": "TASK-012-18 moved the C# files to Scripts/ and added the project manifests. The README changed with the workflow.",
+    "readmeUpdate": {
+      "change": "Only README.md changed to document standalone Windows SDK startup, the portrait window, the entry breakpoint and use of the portrait marker on Windows.",
+      "previousRun": "PLCASE-01-03",
+      "previousReadmeLfSha256": "40df5bf2f8b456125d79019e70e216279826133ff186d13fae2136823568e43a",
+      "previousFixtureLfSha256": "05c6afa497c5305cba1a7ad9776dabc88eabb1e7abd645fa0e25fe2f868987bf",
+      "previousProjectSha256": "c19ea7bd96018face436956867bed1edf940dc19385cea306f8cb1f63e47e026"
+    },
+    "logic": "Nova C# interaction rebuilt from the phone behavior with new motion and particle parameters. The original APK code was not used.",
+    "artwork": "Nova projects org.novaengine.p129dockdev and org.novaengine.p129dockship. 9 images and 21 glyph slices documented in R02. Labels composed from alphabet. Neither APK is needed or included.",
+    "recordsAtRevisionSha256": {
+      "games/README.md": "3852e7f655ff6559dda79b5f6b229f762737284b62d5fd0a560338acdf5010c6",
+      "games/Starport/README.md": "63e87299d2497b91fc36f63bb55e1bd72a40e7b97c9f4b55b606f10f35456536",
+      "samples/library/cook_starport.py": "bc9f2e5183079ee106220143d9754f255d87529e2e6a63348a29e640ca64a29b",
+      "samples/library/cook_themes.py": "c5c851508425fa7fe138b65ac6c2e85b508d78de2f55b4f7399a4d24f2289da1",
+      "reports/library-integration-r02.md": "7c3dd42d4a34c60af16c62ac20906cb6dddb514b98ac5f2aa8268fdf4c1b78c8",
+      "tests/library/starport/extract.py": "e7f63a12bc2efdcc577e7edc74306bce60edcb1f6a28154a38ca6665e3ea3ce8",
+      "samples/library/starport_art.py": "5263c5476c10e694e4f4c1518ca04a767454dfa9024dfb77a4de81012057b78e"
+    }
+  },
+  "permission": {
+    "scope": "offline project development, builds and engine regression",
+    "basis": "games/README.md at the baseline revision lists both projects for editing, builds and engine regression.",
+    "artworkBasis": "games/Starport/README.md and reports/library-integration-r02.md at the baseline revision identify both source packages as Nova-owned.",
+    "externalDistribution": "not assessed"
+  },
+  "offlineInputs": {
+    "entry": "Scripts/Game.cs",
+    "project": "Starport.csproj",
+    "orientation": "portrait",
+    "language": "C#",
+    "themes": [
+      "p",
+      "q"
+    ],
+    "previewGuid": "57a2700000000100"
+  },
+  "sourceLfSha256": {
+    "Scripts/Game.cs": "bebba0c1713f85f7e6ee8b61a94f875a42deb3c7816ee599e7c9c489647d6d25"
+  },
+  "projectLfSha256": {
+    "nova.project.json": "0685485dce9923f5cc6295812fb7631ad9e945f494297053b877ebb9a2d580b6",
+    "Starport.csproj": "94788fed11ece675286d3a2e3f0ae6d3e6910dbc3cfc22dee1e7061c55f337b3",
+    "README.md": "7dea1668ca085585ef45fb5700c50a4c4f279a717e90da07fdff46588197d0db"
+  },
+  "textures": [
+    {
+      "slot": 0,
+      "name": "00",
+      "guid": "57a2700000000001",
+      "artwork": "white pixel",
+      "size": [
+        1,
+        1
+      ],
+      "p": {
+        "pngSha256": "d5a51b6aed15684ec8c123e30fe5703155359d6543b6d7b47cb5766ef44939de",
+        "rgbaSha256": "ad95131bc0b799c0b1af477fb14fcf26a6a9f76079e48bf090acb7e8367bfd0e"
+      },
+      "q": {
+        "pngSha256": "d5a51b6aed15684ec8c123e30fe5703155359d6543b6d7b47cb5766ef44939de",
+        "rgbaSha256": "ad95131bc0b799c0b1af477fb14fcf26a6a9f76079e48bf090acb7e8367bfd0e"
+      }
+    },
+    {
+      "slot": 1,
+      "name": "01",
+      "guid": "57a2700000000002",
+      "artwork": "dusk",
+      "size": [
+        320,
+        180
+      ],
+      "p": {
+        "pngSha256": "bb0c345ad68404b72e3863a151e0bf03f5ecaf306c53b81ed2c298ec2e3ed38d",
+        "rgbaSha256": "e509351ebd78b699b0b5a8aeba6a0e5623d22d24f9d6a4689f8fdf1846ba7701"
+      },
+      "q": {
+        "pngSha256": "bb0c345ad68404b72e3863a151e0bf03f5ecaf306c53b81ed2c298ec2e3ed38d",
+        "rgbaSha256": "e509351ebd78b699b0b5a8aeba6a0e5623d22d24f9d6a4689f8fdf1846ba7701"
+      }
+    },
+    {
+      "slot": 2,
+      "name": "02",
+      "guid": "57a2700000000003",
+      "artwork": "planet",
+      "size": [
+        48,
+        32
+      ],
+      "p": {
+        "pngSha256": "85f7df048f10445167c647184d0c56c79efd0d6a0b1a78648a20c79fceb2029b",
+        "rgbaSha256": "d82dca869b5b7c5490b5a27320d9b8447fb3cc0036db901dca2ff13358f48f42"
+      },
+      "q": {
+        "pngSha256": "85f7df048f10445167c647184d0c56c79efd0d6a0b1a78648a20c79fceb2029b",
+        "rgbaSha256": "d82dca869b5b7c5490b5a27320d9b8447fb3cc0036db901dca2ff13358f48f42"
+      }
+    },
+    {
+      "slot": 3,
+      "name": "03",
+      "guid": "57a2700000000004",
+      "artwork": "runway",
+      "size": [
+        100,
+        14
+      ],
+      "p": {
+        "pngSha256": "3095ebb5bef6828294746c02afc836ae64fd97bb9e68405721f64c2c3a23bf26",
+        "rgbaSha256": "c47f17078f56fe9655746d8173c3866e420018d298586e114c6518db46f01882"
+      },
+      "q": {
+        "pngSha256": "3095ebb5bef6828294746c02afc836ae64fd97bb9e68405721f64c2c3a23bf26",
+        "rgbaSha256": "c47f17078f56fe9655746d8173c3866e420018d298586e114c6518db46f01882"
+      }
+    },
+    {
+      "slot": 4,
+      "name": "04",
+      "guid": "57a2700000000005",
+      "artwork": "rocket",
+      "size": [
+        40,
+        48
+      ],
+      "p": {
+        "pngSha256": "c22f14bc9db54d6e9b88706a7d0f10eb5e8b5ad7accbb3e337683a73ae69784b",
+        "rgbaSha256": "8047b5ca5d2efff4038139ce5101c6a0a944aa2514e5c5a52eb0eae7c8e2666e"
+      },
+      "q": {
+        "pngSha256": "c22f14bc9db54d6e9b88706a7d0f10eb5e8b5ad7accbb3e337683a73ae69784b",
+        "rgbaSha256": "8047b5ca5d2efff4038139ce5101c6a0a944aa2514e5c5a52eb0eae7c8e2666e"
+      }
+    },
+    {
+      "slot": 5,
+      "name": "05",
+      "guid": "57a2700000000006",
+      "artwork": "jet",
+      "size": [
+        12,
+        18
+      ],
+      "p": {
+        "pngSha256": "19b59335f4facfdff2a033686566cbb10e13c3fc222e7bc1038b749bc2537d28",
+        "rgbaSha256": "ab9c3434cc8731d6de0f4987172e29c82be9ca423ee8fe50643559b8cb467e5b"
+      },
+      "q": {
+        "pngSha256": "19b59335f4facfdff2a033686566cbb10e13c3fc222e7bc1038b749bc2537d28",
+        "rgbaSha256": "ab9c3434cc8731d6de0f4987172e29c82be9ca423ee8fe50643559b8cb467e5b"
+      }
+    },
+    {
+      "slot": 6,
+      "name": "06",
+      "guid": "57a2700000000007",
+      "artwork": "spark",
+      "size": [
+        7,
+        7
+      ],
+      "p": {
+        "pngSha256": "192495674a9d2f15532d2492d889237a9d6255b3bbfb100c8787bdbde47a1a0e",
+        "rgbaSha256": "a3927f6524fd60ed8d0da614b191a94c0e7b5804edc044f8bb86d389fb6c1294"
+      },
+      "q": {
+        "pngSha256": "192495674a9d2f15532d2492d889237a9d6255b3bbfb100c8787bdbde47a1a0e",
+        "rgbaSha256": "a3927f6524fd60ed8d0da614b191a94c0e7b5804edc044f8bb86d389fb6c1294"
+      }
+    },
+    {
+      "slot": 7,
+      "name": "07",
+      "guid": "57a2700000000008",
+      "artwork": "alphabet: STARPORT",
+      "size": [
+        648,
+        109
+      ],
+      "p": {
+        "pngSha256": "b8cfcb6008253ca12d20805962d4fae37e95e84d55ef126f72ff19669fa8f59c",
+        "rgbaSha256": "d3eefc9e8bb987127ec37cb92912f3562c9a6d0a168d03e5ddddc17dbbab23ab"
+      },
+      "q": {
+        "pngSha256": "b8cfcb6008253ca12d20805962d4fae37e95e84d55ef126f72ff19669fa8f59c",
+        "rgbaSha256": "d3eefc9e8bb987127ec37cb92912f3562c9a6d0a168d03e5ddddc17dbbab23ab"
+      }
+    },
+    {
+      "slot": 8,
+      "name": "08",
+      "guid": "57a2700000000009",
+      "artwork": "alphabet: 星港",
+      "size": [
+        262,
+        140
+      ],
+      "p": {
+        "pngSha256": "1682e4ef8dff92db925223ca84ef27d5d02045f8fcffe010fbb5910b0442924d",
+        "rgbaSha256": "f6f73ca5565e767dd55334e0028996e7f7426813ff213ffa18c1eff66398ab58"
+      },
+      "q": {
+        "pngSha256": "1682e4ef8dff92db925223ca84ef27d5d02045f8fcffe010fbb5910b0442924d",
+        "rgbaSha256": "f6f73ca5565e767dd55334e0028996e7f7426813ff213ffa18c1eff66398ab58"
+      }
+    },
+    {
+      "slot": 9,
+      "name": "09",
+      "guid": "57a270000000000a",
+      "artwork": "purple + 中文",
+      "size": [
+        378,
+        152
+      ],
+      "p": {
+        "pngSha256": "c1b23e90b7233ad836b2b0a07eba4ff0ab3809a247778859a8a73c42f6e0243c",
+        "rgbaSha256": "afeb7b30757e1d0b61cefd4d4f4a047466360cfad1b39869a1f87f266fbc5f58"
+      },
+      "q": {
+        "pngSha256": "c1b23e90b7233ad836b2b0a07eba4ff0ab3809a247778859a8a73c42f6e0243c",
+        "rgbaSha256": "afeb7b30757e1d0b61cefd4d4f4a047466360cfad1b39869a1f87f266fbc5f58"
+      }
+    },
+    {
+      "slot": 10,
+      "name": "10",
+      "guid": "57a270000000000b",
+      "artwork": "purple + EN",
+      "size": [
+        378,
+        152
+      ],
+      "p": {
+        "pngSha256": "8977281772565cf35fb21965376cd79e4137ec114e79595e0e0471dd0c48e528",
+        "rgbaSha256": "0837d43b782241c2dad21520d29e75a96f92befc77c2e79591e0df5ec9afd857"
+      },
+      "q": {
+        "pngSha256": "8977281772565cf35fb21965376cd79e4137ec114e79595e0e0471dd0c48e528",
+        "rgbaSha256": "0837d43b782241c2dad21520d29e75a96f92befc77c2e79591e0df5ec9afd857"
+      }
+    },
+    {
+      "slot": 11,
+      "name": "11",
+      "guid": "57a270000000000c",
+      "artwork": "green + LAUNCH",
+      "size": [
+        378,
+        152
+      ],
+      "p": {
+        "pngSha256": "d8d923390ada2ec30ddd8b4b27c93a6cd57ca9d70906a7ca5b49e365207674b9",
+        "rgbaSha256": "cfa3ff7f34cda279dbea46e8c0947fa07c8b76c0ebd2b802d859d9449fb9f986"
+      },
+      "q": {
+        "pngSha256": "d8d923390ada2ec30ddd8b4b27c93a6cd57ca9d70906a7ca5b49e365207674b9",
+        "rgbaSha256": "cfa3ff7f34cda279dbea46e8c0947fa07c8b76c0ebd2b802d859d9449fb9f986"
+      }
+    },
+    {
+      "slot": 12,
+      "name": "12",
+      "guid": "57a270000000000d",
+      "artwork": "green + LAND",
+      "size": [
+        378,
+        152
+      ],
+      "p": {
+        "pngSha256": "378da8ed71bd8cc8500afcf71ce6bcf7156109d788ad78c4609461a55d1925a8",
+        "rgbaSha256": "53f7ec2fb7facbd6e6939023d2eebec829b6c30952a23d6a5f7b85a7addf9b9d"
+      },
+      "q": {
+        "pngSha256": "378da8ed71bd8cc8500afcf71ce6bcf7156109d788ad78c4609461a55d1925a8",
+        "rgbaSha256": "53f7ec2fb7facbd6e6939023d2eebec829b6c30952a23d6a5f7b85a7addf9b9d"
+      }
+    },
+    {
+      "slot": 13,
+      "name": "13",
+      "guid": "57a270000000000e",
+      "artwork": "green + 升空",
+      "size": [
+        378,
+        152
+      ],
+      "p": {
+        "pngSha256": "467162acb37bb781aa13f7ddf4a564b85d75970760d54dfa7b01035f5a932323",
+        "rgbaSha256": "fbee1059755a8b2702c40cc48f70048b61108d245b1fad801ce419a780bc5f6a"
+      },
+      "q": {
+        "pngSha256": "467162acb37bb781aa13f7ddf4a564b85d75970760d54dfa7b01035f5a932323",
+        "rgbaSha256": "fbee1059755a8b2702c40cc48f70048b61108d245b1fad801ce419a780bc5f6a"
+      }
+    },
+    {
+      "slot": 14,
+      "name": "14",
+      "guid": "57a270000000000f",
+      "artwork": "green + 降落",
+      "size": [
+        378,
+        152
+      ],
+      "p": {
+        "pngSha256": "62c9dfcf42a01829e1d0d8e262bffe0e9adb0b9966b80fa8314d908fa7b5587e",
+        "rgbaSha256": "9ba2a9a04686803f8323467974841f5bcd8d45a8cf5a2bc81a65c1fbe69724d8"
+      },
+      "q": {
+        "pngSha256": "62c9dfcf42a01829e1d0d8e262bffe0e9adb0b9966b80fa8314d908fa7b5587e",
+        "rgbaSha256": "9ba2a9a04686803f8323467974841f5bcd8d45a8cf5a2bc81a65c1fbe69724d8"
+      }
+    },
+    {
+      "slot": 15,
+      "name": "15",
+      "guid": "57a2700000000010",
+      "artwork": "green (p), purple (q)",
+      "size": [
+        96,
+        24
+      ],
+      "p": {
+        "pngSha256": "4091ce92c878206f7b693bbf73f1e2a28c936ef233d0bb37d47ffabbbf46ec8a",
+        "rgbaSha256": "381dc04b78ee8781d419d21fcad5c410d8d21394b4375b5806f9e7873b121ef9"
+      },
+      "q": {
+        "pngSha256": "c13dfd5f37b533e2f163c1dca536bff28929fd76c9e9268c0d8842602ec59fbd",
+        "rgbaSha256": "ebc8d4c27306d99b2183068ac8d406cceaf0ad461d938456d106de309c478a9c"
+      }
+    }
+  ]
+}

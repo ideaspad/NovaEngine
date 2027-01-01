@@ -1,0 +1,331 @@
+{
+  "game": "starfall",
+  "revision": "1dcaa0d6ac3a3a33dbe3c6c2b8cea1e5b75a9eaf",
+  "origin": {
+    "firstCommit": "31d5afe9fc96ed9be5e19df3a3e2a36b746e3dcc",
+    "firstCommitBy": "ideaspad",
+    "firstSourceRoot": "samples/library/Starfall",
+    "firstArtworkRoot": "samples/library/StarfallArt",
+    "baselineRoot": "games/Starfall",
+    "migration": "TASK-012-18 moved the C# files to Scripts/ and added the project manifests. The README changed with the workflow.",
+    "readmeUpdate": {
+      "change": "Only README.md changed to document standalone Windows SDK startup, the landscape window and the entry breakpoint.",
+      "previousRun": "PLCASE-01-03",
+      "previousReadmeLfSha256": "d043993ece379d153b20f76baabcdba80488bc0672c086f376cf18a97115dbed",
+      "previousFixtureLfSha256": "7b727be8c83cac6e4816c15de5daa8af32380565c1171b930b2c19573a1e6893",
+      "previousProjectSha256": "49a75faa97a07721ef8686448243a70352bfcde05081097bfb9fd83ae9f6d914"
+    },
+    "logic": "Nova C# flight, HUD and simulation.",
+    "artwork": "Assets/StarArt.cs, StarArt.Run, System.Drawing, seed 601. Text rasterized with Arial and Consolas. No font files included.",
+    "recordsAtRevisionSha256": {
+      "games/README.md": "3852e7f655ff6559dda79b5f6b229f762737284b62d5fd0a560338acdf5010c6",
+      "games/Starfall/README.md": "3e906dee6c60ffa7857df72d8f255775db371171eb9a25c381340008cdc04fea",
+      "samples/library/cook_starfall.py": "11bd71f5afec100a6bfb2d996ff11f4629ca4f481d6a3bca4413387de563cd7e",
+      "samples/library/cook_themes.py": "c5c851508425fa7fe138b65ac6c2e85b508d78de2f55b4f7399a4d24f2289da1",
+      "games/Starfall/Assets/StarArt.cs": "2f3c7fb25f5d2cb564f9af4f8cc793b49467fc7f8003e88f77aa4caffb2b479f"
+    }
+  },
+  "permission": {
+    "scope": "offline project development, builds and engine regression",
+    "basis": "games/README.md at the baseline revision lists both projects for editing, builds and engine regression.",
+    "artworkBasis": "games/Starfall/README.md and Assets/StarArt.cs at the baseline revision document the project drawing source.",
+    "externalDistribution": "not assessed"
+  },
+  "offlineInputs": {
+    "entry": "Scripts/Game.cs",
+    "project": "Starfall.csproj",
+    "orientation": "landscape",
+    "language": "C#",
+    "themes": [
+      "p",
+      "q"
+    ],
+    "previewGuid": "5fa1100000000100"
+  },
+  "sourceLfSha256": {
+    "Scripts/Game.cs": "c5dd322712cc84e770aebcae56bc78d383e81b511fa0f242ea85f5217f1d214b",
+    "Scripts/Flight.cs": "64e189064452be3774da52582fd77358bd4e0823fde7675329a3a5e1d32d32df",
+    "Scripts/Hud.cs": "a9d12bec0bae07e807bee427f0a0dd21adbd25d527f102941c73d6179512ed56",
+    "Scripts/Simulation.cs": "90a0bcd68e831850cc54344052671d00ce2126a66b65a540d9898154463433b7"
+  },
+  "projectLfSha256": {
+    "nova.project.json": "d8f53d5746694bbc5e9ccf7f2d919e92c98211652dd89a8534a76ada55b3018d",
+    "Starfall.csproj": "94788fed11ece675286d3a2e3f0ae6d3e6910dbc3cfc22dee1e7061c55f337b3",
+    "README.md": "3931ef4aa8ade483697558559bb09962ba7334fe46eafd62be1843d2106aa274",
+    "Assets/StarArt.cs": "2f3c7fb25f5d2cb564f9af4f8cc793b49467fc7f8003e88f77aa4caffb2b479f"
+  },
+  "textures": [
+    {
+      "slot": 0,
+      "name": "white",
+      "guid": "5fa1100000000001",
+      "size": [
+        1,
+        1
+      ],
+      "p": {
+        "pngSha256": "8d6a5297038c59e6e1243a7f7614a6bee5ef2d3525775761dacbfde3f39bd4db",
+        "rgbaSha256": "ad95131bc0b799c0b1af477fb14fcf26a6a9f76079e48bf090acb7e8367bfd0e"
+      },
+      "q": {
+        "pngSha256": "8d6a5297038c59e6e1243a7f7614a6bee5ef2d3525775761dacbfde3f39bd4db",
+        "rgbaSha256": "ad95131bc0b799c0b1af477fb14fcf26a6a9f76079e48bf090acb7e8367bfd0e"
+      }
+    },
+    {
+      "slot": 1,
+      "name": "ship",
+      "guid": "5fa1100000000002",
+      "size": [
+        96,
+        96
+      ],
+      "p": {
+        "pngSha256": "3cc4c75f76a8f097becdcfa3f77fd00532b4fbabc9551bfa550d5e7bcf4980b2",
+        "rgbaSha256": "836a75ed7a692f321e85a71524ccec654cf76ede20cf022cf45a17733d1758c1"
+      },
+      "q": {
+        "pngSha256": "3cc4c75f76a8f097becdcfa3f77fd00532b4fbabc9551bfa550d5e7bcf4980b2",
+        "rgbaSha256": "836a75ed7a692f321e85a71524ccec654cf76ede20cf022cf45a17733d1758c1"
+      }
+    },
+    {
+      "slot": 2,
+      "name": "gem",
+      "guid": "5fa1100000000003",
+      "size": [
+        96,
+        96
+      ],
+      "p": {
+        "pngSha256": "ce1445d7fa3e84d7a29e97f23038c810f21c8621b23b798ca7fcb9f753decd5b",
+        "rgbaSha256": "153bb81582656431d61c7974776db68d62af82f9472c990339c62426c93bddbc"
+      },
+      "q": {
+        "pngSha256": "ce1445d7fa3e84d7a29e97f23038c810f21c8621b23b798ca7fcb9f753decd5b",
+        "rgbaSha256": "153bb81582656431d61c7974776db68d62af82f9472c990339c62426c93bddbc"
+      }
+    },
+    {
+      "slot": 3,
+      "name": "rock",
+      "guid": "5fa1100000000004",
+      "size": [
+        96,
+        96
+      ],
+      "p": {
+        "pngSha256": "5a853782f0c08d77601c3750d88261e53c2b9676c08261203f6fe27f33f0110d",
+        "rgbaSha256": "44be2426cd3b8cd6b7bc6da15925129d7a60ffb2972383d7757553aa3f680bc9"
+      },
+      "q": {
+        "pngSha256": "5a853782f0c08d77601c3750d88261e53c2b9676c08261203f6fe27f33f0110d",
+        "rgbaSha256": "44be2426cd3b8cd6b7bc6da15925129d7a60ffb2972383d7757553aa3f680bc9"
+      }
+    },
+    {
+      "slot": 4,
+      "name": "drone",
+      "guid": "5fa1100000000005",
+      "size": [
+        96,
+        96
+      ],
+      "p": {
+        "pngSha256": "75dcb6a10bc0918f486c12880cdab08122de8c76c88a0e5d21dce62bdd44588c",
+        "rgbaSha256": "8a2aad44f9dafe6972b5275abf876008ad49a0b221ba04b23b888f74005ec5ab"
+      },
+      "q": {
+        "pngSha256": "75dcb6a10bc0918f486c12880cdab08122de8c76c88a0e5d21dce62bdd44588c",
+        "rgbaSha256": "8a2aad44f9dafe6972b5275abf876008ad49a0b221ba04b23b888f74005ec5ab"
+      }
+    },
+    {
+      "slot": 5,
+      "name": "spark",
+      "guid": "5fa1100000000006",
+      "size": [
+        96,
+        96
+      ],
+      "p": {
+        "pngSha256": "fc28d0f6fc1cedb5ad81fe01a70ce8a28623599fc5bad4017b482d01e9850ec0",
+        "rgbaSha256": "17be0884e040331491734c4b2dc0f9ceb5291ed9b8e1f0299cc711c3bac11f11"
+      },
+      "q": {
+        "pngSha256": "fc28d0f6fc1cedb5ad81fe01a70ce8a28623599fc5bad4017b482d01e9850ec0",
+        "rgbaSha256": "17be0884e040331491734c4b2dc0f9ceb5291ed9b8e1f0299cc711c3bac11f11"
+      }
+    },
+    {
+      "slot": 6,
+      "name": "sky",
+      "guid": "5fa1100000000007",
+      "size": [
+        960,
+        540
+      ],
+      "p": {
+        "pngSha256": "1b605000346455606c68ea7b5dc755f97ca2c01999631376fc4219854218bf75",
+        "rgbaSha256": "1c9d715c2bb4ca62ce1ae4f991815369b7060ea43c6b81ed9c9e167e1a225a65"
+      },
+      "q": {
+        "pngSha256": "6ee7f3ffbdfef7c6686ba7a3ab529efe3c923785d46b12b18fcb9197cd9642c7",
+        "rgbaSha256": "248392c0c72c03fdd1c426c6a18bf8635fa4c0a0ff7af269049de5463e8f35b3"
+      }
+    },
+    {
+      "slot": 7,
+      "name": "title",
+      "guid": "5fa1100000000008",
+      "size": [
+        576,
+        224
+      ],
+      "p": {
+        "pngSha256": "c9c826a587998dbccbc28f66e7f67c1ac8e306bce040e2f600c791c36a233b3c",
+        "rgbaSha256": "6d4d50b274b150da47d19692f9eb7000eb1c3a242d88575ed5c187dea68f40bd"
+      },
+      "q": {
+        "pngSha256": "c9c826a587998dbccbc28f66e7f67c1ac8e306bce040e2f600c791c36a233b3c",
+        "rgbaSha256": "6d4d50b274b150da47d19692f9eb7000eb1c3a242d88575ed5c187dea68f40bd"
+      }
+    },
+    {
+      "slot": 8,
+      "name": "start",
+      "guid": "5fa1100000000009",
+      "size": [
+        240,
+        72
+      ],
+      "p": {
+        "pngSha256": "56f398c579959e4647bac825a4415409febb12ad89351ec8bdcb9f6f1b24b063",
+        "rgbaSha256": "8a1d4c030c36d5aee1d274b0447abe76bd555beb7883e6a5159274e2dfe6689e"
+      },
+      "q": {
+        "pngSha256": "56f398c579959e4647bac825a4415409febb12ad89351ec8bdcb9f6f1b24b063",
+        "rgbaSha256": "8a1d4c030c36d5aee1d274b0447abe76bd555beb7883e6a5159274e2dfe6689e"
+      }
+    },
+    {
+      "slot": 9,
+      "name": "won",
+      "guid": "5fa110000000000a",
+      "size": [
+        576,
+        224
+      ],
+      "p": {
+        "pngSha256": "827c38fa03c4398de07957b627e38e1a92e4969d46090d55070f734b9c5249ab",
+        "rgbaSha256": "697ba89ad78f191de9da35ef69fa2fa6ff0fe2ad5a0ce3bda6c86f6b4c512763"
+      },
+      "q": {
+        "pngSha256": "827c38fa03c4398de07957b627e38e1a92e4969d46090d55070f734b9c5249ab",
+        "rgbaSha256": "697ba89ad78f191de9da35ef69fa2fa6ff0fe2ad5a0ce3bda6c86f6b4c512763"
+      }
+    },
+    {
+      "slot": 10,
+      "name": "lost",
+      "guid": "5fa110000000000b",
+      "size": [
+        576,
+        224
+      ],
+      "p": {
+        "pngSha256": "65bbcb2d8007a07b426acc9e68635eaa77a4841b01a89de2c26b2f77b4866e66",
+        "rgbaSha256": "2babee17e6b5aabf558e98cdb880ef8c4ad3aa25dd16467e27c8ae9aa5acddda"
+      },
+      "q": {
+        "pngSha256": "65bbcb2d8007a07b426acc9e68635eaa77a4841b01a89de2c26b2f77b4866e66",
+        "rgbaSha256": "2babee17e6b5aabf558e98cdb880ef8c4ad3aa25dd16467e27c8ae9aa5acddda"
+      }
+    },
+    {
+      "slot": 11,
+      "name": "retry",
+      "guid": "5fa110000000000c",
+      "size": [
+        240,
+        72
+      ],
+      "p": {
+        "pngSha256": "a7de0bb1c5ed1d2bba9e8a408d194317f9278ad4f552ffdef735880bbf07566c",
+        "rgbaSha256": "8a770ff18fbf361877bf2e4146ac1f4d859395fec2d73ef09be3ebd57bff9c68"
+      },
+      "q": {
+        "pngSha256": "a7de0bb1c5ed1d2bba9e8a408d194317f9278ad4f552ffdef735880bbf07566c",
+        "rgbaSha256": "8a770ff18fbf361877bf2e4146ac1f4d859395fec2d73ef09be3ebd57bff9c68"
+      }
+    },
+    {
+      "slot": 12,
+      "name": "pause",
+      "guid": "5fa110000000000d",
+      "size": [
+        96,
+        96
+      ],
+      "p": {
+        "pngSha256": "83e1be7de69c4a10d5a75c75fba884646a908e981e9416b17f1b83901e19feb9",
+        "rgbaSha256": "d3b9f76a2559fcfc9389d410ce736b2414eba57fcddbadb1cb8c79e0c1840c95"
+      },
+      "q": {
+        "pngSha256": "83e1be7de69c4a10d5a75c75fba884646a908e981e9416b17f1b83901e19feb9",
+        "rgbaSha256": "d3b9f76a2559fcfc9389d410ce736b2414eba57fcddbadb1cb8c79e0c1840c95"
+      }
+    },
+    {
+      "slot": 13,
+      "name": "resume",
+      "guid": "5fa110000000000e",
+      "size": [
+        240,
+        72
+      ],
+      "p": {
+        "pngSha256": "5d88d34b27725c34f1f690662359ebf5c99e78cffa760ddeb9447924b38a4ed9",
+        "rgbaSha256": "a17846a5f9f788dfbf504903ec5fd5e41df4e40008cb7750458d42fd6c377004"
+      },
+      "q": {
+        "pngSha256": "5d88d34b27725c34f1f690662359ebf5c99e78cffa760ddeb9447924b38a4ed9",
+        "rgbaSha256": "a17846a5f9f788dfbf504903ec5fd5e41df4e40008cb7750458d42fd6c377004"
+      }
+    },
+    {
+      "slot": 14,
+      "name": "heart",
+      "guid": "5fa110000000000f",
+      "size": [
+        96,
+        96
+      ],
+      "p": {
+        "pngSha256": "86bfaa916ed4a765a26a9f311410ad20a7b8d2862e72e349d5eef2480069a3a6",
+        "rgbaSha256": "3ff8877fccb78781cd5cb467543bab564ac627abc41f0df212f8905ae185e73f"
+      },
+      "q": {
+        "pngSha256": "86bfaa916ed4a765a26a9f311410ad20a7b8d2862e72e349d5eef2480069a3a6",
+        "rgbaSha256": "3ff8877fccb78781cd5cb467543bab564ac627abc41f0df212f8905ae185e73f"
+      }
+    },
+    {
+      "slot": 15,
+      "name": "paused",
+      "guid": "5fa1100000000010",
+      "size": [
+        576,
+        224
+      ],
+      "p": {
+        "pngSha256": "372203496c2ee05d1075aa3a312881a3e828a0b26b994cf33136541b4c49d0b4",
+        "rgbaSha256": "07e88c84374ed4fdb3dc5ae798ac23c5c9f538927362aa6aaf8eae2ca1fbd0a0"
+      },
+      "q": {
+        "pngSha256": "372203496c2ee05d1075aa3a312881a3e828a0b26b994cf33136541b4c49d0b4",
+        "rgbaSha256": "07e88c84374ed4fdb3dc5ae798ac23c5c9f538927362aa6aaf8eae2ca1fbd0a0"
+      }
+    }
+  ]
+}

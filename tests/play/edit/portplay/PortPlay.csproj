@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <UseAppHost>false</UseAppHost>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <DefineConstants Condition="'$(Profile)' == 'pack'">$(DefineConstants);NOVA_PACK_ONLY</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Game.cs;Buttons.cs;Playback.cs" />
+    <Compile Include="$(SceneClient)" Link="ProjectScene.cs" />
+    <Reference Include="Nova.Language;Nova.Scene;Nova.Assets;Nova.SceneAssets;Game.Types;Game.Factory">
+      <HintPath>$(TypeBin)/%(Identity).dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+  </ItemGroup>
+  <Target Name="CheckInputs" BeforeTargets="ResolveAssemblyReferences">
+    <Error Condition="'$(Profile)' != 'preview' And '$(Profile)' != 'pack'" Text="Profile must be preview or pack." />
+    <Error Condition="!Exists('$(TypeBin)/Game.Factory.dll')" Text="Provide the generated project bin." />
+    <Error Condition="!Exists('$(SceneClient)')" Text="Provide SceneClient/ProjectScene.cs." />
+  </Target>
+</Project>
