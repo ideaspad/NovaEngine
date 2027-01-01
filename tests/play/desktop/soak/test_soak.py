@@ -1,7 +1,9 @@
-"""The recording cannot supply its own trust anchors for the scaled screen."""
+"""Check screen evidence, workload duration and observer cleanup."""
+from contextlib import ExitStack
 from pathlib import Path
 from runpy import run_path
 import unittest
+from unittest.mock import Mock
 
 
 run = run_path(str(Path(__file__).with_name("run.py")))
@@ -9,6 +11,38 @@ proof = run["visible_proof"]
 check = run["check_proof"]
 business = run["check_visible_business"]
 coverage = run["coverage"]
+finish_observer = run["finish_observer"]
+
+
+class Cleanup(unittest.TestCase):
+    def test_interrupted_player_retains_both_cleanup_errors(self):
+        display, output = Mock(), Mock()
+        display.finish.side_effect = ValueError("invalid player capture")
+        output.finish.side_effect = OSError("missing output")
+        original = ValueError("external desktop input detected")
+        with self.assertRaises(ValueError) as raised, ExitStack() as stack:
+            stack.push(finish_observer(display))
+            stack.push(finish_observer(output))
+            raise original
+        self.assertIs(raised.exception, original)
+        self.assertEqual(original.__notes__, ["Mock.finish: OSError: missing output",
+                                              "Mock.finish: ValueError: invalid player capture"])
+        display.finish.assert_called_once_with()
+        output.finish.assert_called_once_with()
+
+    def test_cleanup_failure_alone_still_fails_the_trial(self):
+        display = Mock()
+        display.finish.side_effect = ValueError("invalid player capture")
+        with self.assertRaisesRegex(ValueError, "invalid player capture"), ExitStack() as stack:
+            stack.push(finish_observer(display))
+
+    def test_successful_observer_result_cannot_suppress_error(self):
+        display = Mock()
+        display.finish.return_value = {"ok": True}
+        with self.assertRaisesRegex(ValueError, "lost focus"), ExitStack() as stack:
+            stack.push(finish_observer(display))
+            raise ValueError("lost focus")
+        display.finish.assert_called_once_with()
 
 
 class Screen(unittest.TestCase):

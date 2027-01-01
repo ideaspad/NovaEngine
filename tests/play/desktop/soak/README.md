@@ -16,3 +16,4 @@ python -I -B -S -X utf8 $run replay --out $out --pin $reportPin --oracle $cards
 - 已切换到可见缩放窗口的星港版本可在录制和复算时同时附加 `--visible-build $build --build-pin $buildPin --pixels $pixels --pixels-pin $pixelsPin`。使用封存 A 对应的构建目录、[真实像素对照](../scaled_player/README.md)目录和两份独立摘要。A 和 B 均核对安装、实际业务、加载模块及系统显示时间。玩家包与零参数开发档分别提供各自的证据。诊断档不能借用此证明。报告只记录摘要，回放路径由复核方提供。缺少证据的旧报告仍按原口径回读。
 - 发行档短测可显式传 `--probe` 和 `--probe-pin` 使用[详细诊断版](../performance/README.md)。该记录使用独立身份，不计入正式制品长稳。
 - 回放只读取证据与冻结卡。使用交接方独立提供的 `report.json` 摘要。成功代表本轮原件、动作、画面和计量区间复算一致。性能门槛、跨轮可比性、真机异地与物理断网另行验收。
+- 实玩中断后仍按逆序结束输出观测和 PresentMon。若结束观测时又因无效录制报错，主异常保留中断原因，附注列出各观测器错误。仅在结束观测时失败也不能计入通过组。排查旧记录时请同时检查原始错误栈和 `play/capture.json` 的 `error`。

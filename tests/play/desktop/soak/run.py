@@ -146,6 +146,19 @@ def identity(out, plan, visible=None):
     return files, (config["width"], config["height"])
 
 
+def finish_observer(observer):
+    """Run after the player exits, preserving an earlier workload failure."""
+    def finish(_kind, error, _traceback):
+        try:
+            observer.finish()
+        except Exception as problem:
+            if error is None:
+                raise
+            error.add_note(f"{type(observer).__name__}.finish: {type(problem).__name__}: {problem}")
+
+    return finish
+
+
 def record(args, out, visible):
     require(not out.exists() and not out.is_relative_to(update.ROOT), "fresh external output required")
     cfg, client, plan, canvas = prepare(args, out, visible)
@@ -169,11 +182,11 @@ def record(args, out, visible):
         with player, ExitStack() as sample:
             display = display_timing.DisplayTiming(player, out / "display", args.presentmon,
                                                    profile=profile, visible=visible)
-            finish.callback(display.finish)
+            finish.push(finish_observer(display))
             sample.callback(display.stop_sampling)
             if plan["output"]:
                 output = output_timing.OutputTiming(player, out / "output", profile=profile)
-                finish.callback(output.finish)
+                finish.push(finish_observer(output))
                 sample.callback(output.stop_sampling)
             session = sample.enter_context(resources.monitor(player._child, player.exe, out / "resources"))
             sample.enter_context(collect.attach(player.pid, player.exe, out / "runtime",
