@@ -29,6 +29,8 @@
 /tests/play/risks/android/** text=auto eol=lf
 /tests/play/desktop/late_confirm/** text=auto eol=lf
 /tests/play/desktop/store_cut/** text=auto eol=lf
+/tests/play/desktop/commit_outcome/** text=auto eol=lf
+/hosts/windows/application/boot/BusinessBoot.cs text eol=lf
 /hosts/windows/application/boot/BusinessFormat.cs text eol=lf
 /hosts/windows/application/boot/BusinessStore.cs text eol=lf
 
