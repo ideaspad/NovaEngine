@@ -50,6 +50,7 @@ internal sealed class FrameLoop(Surface window, IApplication game, BusinessBoot 
 
     private bool Pump()
     {
+        boot.CheckDiagnostic();
         var edges = window.Pump();
         if (window.Closed)
         {
@@ -117,7 +118,11 @@ internal sealed class FrameLoop(Surface window, IApplication game, BusinessBoot 
         if (receipt.Presented != 1) return default;
         if (realtime != null) timing.Mark(realtime.Elapsed.Ticks);
         game.Presented(receipt.Completion);
-        if (++Frames == 1) boot.Confirm(receipt.Completion);
+        if (++Frames == 1)
+        {
+            if (realtime == null) boot.Confirm(receipt.Completion);
+            else boot.ConfirmRealtime(receipt.Completion);
+        }
         return receipt;
     }
 

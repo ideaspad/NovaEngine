@@ -40,6 +40,9 @@
 /tests/play/desktop/badge_prepared/check.py text eol=lf
 /tests/play/desktop/badge_async/*.cs text eol=lf
 /tests/play/desktop/badge_async/check.py text eol=lf
+/tests/play/desktop/health_async/Health.csproj text eol=lf
+/tests/play/desktop/health_async/Probe.cs text eol=lf
+/tests/play/desktop/health_async/run.py text eol=lf
 /hosts/windows/application/boot/BusinessBoot.cs text eol=lf
 /hosts/windows/application/boot/BusinessFormat.cs text eol=lf
 /hosts/windows/application/boot/BusinessStore.cs text eol=lf
@@ -47,6 +50,7 @@
 /tests/play/targets/windows/reopen/Reopen.cs text eol=lf
 /tests/play/targets/windows/reopen/Reopen.csproj text eol=lf
 /hosts/windows/application/Entry.cs text eol=lf
+/hosts/windows/application/FrameLoop.cs text eol=lf
 /hosts/windows/application/window/*.cs text eol=lf
 
 # Preserve the Windows files used by the recorded samples.

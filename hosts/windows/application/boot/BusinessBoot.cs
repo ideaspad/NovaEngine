@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.Loader;
+using System.Threading.Tasks;
 using static Nova.Application.BusinessFormat;
 
 namespace Nova.Application;
@@ -16,6 +17,7 @@ internal sealed class BusinessBoot : IDisposable
     private readonly BusinessStore store;
     private readonly BusinessStore.Launch launch;
     private bool created, started, finished;
+    private Task? diagnostic;
     private BusinessManifest Manifest => launch.Image.Manifest;
 
     internal string Application => Manifest.Baseline.Application;
@@ -61,14 +63,14 @@ internal sealed class BusinessBoot : IDisposable
         return game;
     }
 
-    internal void Confirm(ulong firstPresentedSubmission)
+    private byte[] ConfirmSelection(ulong firstPresentedSubmission)
     {
         Require(started && !finished && firstPresentedSubmission != 0, "health_invalid");
         finished = true;
         store.Confirm(launch);
         // A local diagnostic receipt, not an authorization or a command channel.
         using var process = Process.GetCurrentProcess();
-        byte[] receipt = Serialize(new
+        return Serialize(new
         {
             schema = "nova.business.health.v1", pid = process.Id, startUtc = process.StartTime.ToUniversalTime(),
             confirmUtc = DateTime.UtcNow, application = Application, profile = Profile,
@@ -76,7 +78,33 @@ internal sealed class BusinessBoot : IDisposable
             version = Version, submission = firstPresentedSubmission, entry = Entry,
             generation = launch.Generation, attempt = launch.Attempt, recovery = Recovery
         });
-        Record(receipt);
+    }
+
+    internal void Confirm(ulong firstPresentedSubmission)
+    {
+        Record(ConfirmSelection(firstPresentedSubmission));
+    }
+
+    internal void ConfirmRealtime(ulong firstPresentedSubmission)
+    {
+        // The first frame commits the selection on the window thread. Only the
+        // diagnostic file and its rotation cursor can wait for the disk elsewhere.
+        byte[] receipt = ConfirmSelection(firstPresentedSubmission);
+        diagnostic = Task.Run(() => Record(receipt));
+    }
+
+    internal void CheckDiagnostic()
+    {
+        if (diagnostic is { IsCompleted: true }) FinishDiagnostic();
+    }
+
+    private void FinishDiagnostic()
+    {
+        // Only the window thread consumes the task. Detach it before propagating
+        // an error so disposal during unwinding cannot throw the same error again.
+        var pending = diagnostic;
+        diagnostic = null;
+        pending?.GetAwaiter().GetResult();
     }
 
     private void Record(byte[] receipt)
@@ -101,5 +129,9 @@ internal sealed class BusinessBoot : IDisposable
         writer.Flush(flushToDisk: true);
     }
 
-    public void Dispose() => finished = true;
+    public void Dispose()
+    {
+        finished = true;
+        FinishDiagnostic();
+    }
 }
