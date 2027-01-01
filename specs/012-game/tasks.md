@@ -16,8 +16,8 @@
 | TASK-012-08 | FR-012-08 | TASK-012-05,TASK-012-06,TASK-012-07 | 两款游戏团队与集成测试 | games/Starfall/,games/Starport/,hosts/windows/application/,sdk/packaging/application/,engine/library/direct_preview/,tests/refactor/consumer/native.py,tests/play/acceptance/origins/,tests/play/flow/ | Done | 1bc89d64-3e71-48d1-ad1f-04f800f0e8ad | [本包证据](evidence/TASK-012-08.md) |
 | TASK-012-09 | FR-012-09 | TASK-011-10,TASK-011-11,TASK-011-14 | 开发工具与独立核验 | engine/bridges/dev_session/,engine/bridges/trace/,tools/qa_cli/,tests/play/session/ | Done | 1bc89d64-3e71-48d1-ad1f-04f800f0e8ad | [本包证据](evidence/TASK-012-09.md) |
 | TASK-012-10 | FR-012-10 | TASK-012-01,TASK-011-12 | 项目业务与故障测试 | tests/play/settlement/ | Done | 1bc89d64-3e71-48d1-ad1f-04f800f0e8ad | [本包证据](evidence/TASK-012-10.md) |
-| TASK-012-11 | FR-012-11 | TASK-011-12 | 平台负责人和独立复核 | tests/play/risks/ | Active | 1bc89d64-3e71-48d1-ad1f-04f800f0e8ad | [本包证据](evidence/TASK-012-11.md) |
-| TASK-012-12 | FR-012-12 | TASK-012-08,TASK-012-09,TASK-012-10 | 双工程桌面集成与发行验证 | tests/play/desktop/,tools/cli/verify/ | Active | 1bc89d64-3e71-48d1-ad1f-04f800f0e8ad | [本包证据](evidence/TASK-012-12.md) |
+| TASK-012-11 | FR-012-11 | TASK-011-12 | 平台负责人和独立复核 | tests/play/risks/ | Active | 34c66c61-a3e5-4957-9805-672358909789 | [本包证据](evidence/TASK-012-11.md) |
+| TASK-012-12 | FR-012-12 | TASK-012-08,TASK-012-09,TASK-012-10 | 双工程桌面集成与发行验证 | tests/play/desktop/,tools/cli/verify/,games/updates/,tests/play/flow/driver/,tests/play/flow/player/ | Active | 34c66c61-a3e5-4957-9805-672358909789 | [本包证据](evidence/TASK-012-12.md) |
 | TASK-012-13 | FR-012-13 | TASK-012-12 | 非实现者与工具评测 | tests/play/handoff/ | Planned | - | - |
 | TASK-012-14 | FR-012-14 | TASK-012-12 | 平台集成与设备验证 | tests/play/targets/ | Planned | - | - |
 | TASK-012-15 | FR-012-15 | TASK-012-11,TASK-012-13,TASK-012-14,TASK-010-14,TASK-011-13 | 集成与独立发行复核 | tests/play/delivery/ | Planned | - | - |
