@@ -17,6 +17,8 @@ internal sealed class BadgePanel : IDisposable
     private readonly UiContext ui = new();
     private readonly bool realtime;
     private Task<BadgeResult>? work;
+    private Task<BadgeAccount.PreparedClaim?>? preparation;
+    private Task cleanup = Task.CompletedTask;
     private uint operation;
     private BadgeResult result;
     private bool visible, showing, held, denied;
@@ -56,6 +58,7 @@ internal sealed class BadgePanel : IDisposable
 
     internal void Reset()
     {
+        RetirePreparation();
         CancelInput();
         visible = showing = denied = false;
         button = 0;
@@ -65,6 +68,23 @@ internal sealed class BadgePanel : IDisposable
 #if !NOVA_PACK_ONLY
         Decision = null;
 #endif
+    }
+
+    // No publication, badge decision or UI transition before the actual click.
+    internal void Prime(int gems)
+    {
+        if (!realtime || showing || preparation != null || gems is < 6 or > 8) return;
+        var store = account;
+        preparation = Task.Run(() => store.PrepareClaim(gems));
+    }
+
+    private void RetirePreparation()
+    {
+        if (preparation == null) return;
+        var abandoned = preparation;
+        preparation = null;
+        var discard = Task.Run(async () => (await abandoned.ConfigureAwait(false))?.Dispose());
+        cleanup = cleanup.IsCompletedSuccessfully ? discard : Task.WhenAll(cleanup, discard);
     }
 
     private void OpenVictory()
@@ -99,7 +119,19 @@ internal sealed class BadgePanel : IDisposable
         // Never pass a borrowed frame, UI state or effects to the worker.
         var store = account;
         operation = action;
-        work = Task.Run(() => action == Check ? store.ReadReceipt() : store.Claim(gems));
+        if (action == Check)
+        {
+            RetirePreparation();
+            work = Task.Run(store.ReadReceipt);
+            return;
+        }
+        var pending = preparation;
+        preparation = null;
+        work = Task.Run(async () =>
+        {
+            using var draft = pending == null ? null : await pending.ConfigureAwait(false);
+            return store.Claim(gems, draft);
+        });
     }
 
     private void Resolve(uint action, BadgeResult answer)
@@ -180,7 +212,8 @@ internal sealed class BadgePanel : IDisposable
     public void Dispose()
     {
         // Finish accepted work before the host releases the installation lock.
-        try { work?.GetAwaiter().GetResult(); }
+        RetirePreparation();
+        try { Task.WhenAll(work ?? Task.CompletedTask, cleanup).GetAwaiter().GetResult(); }
         finally { stars.Dispose(); }
     }
 }

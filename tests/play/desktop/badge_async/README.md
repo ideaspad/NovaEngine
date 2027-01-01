@@ -18,9 +18,9 @@ Windows x64 CPU 回归，覆盖开发档和玩家档、A 与 B。读取[徽章�
 回归目录，`--out` 须未占用。更换参考库时须使用对应批次的独立摘要。
 
 ~~~powershell
-$env:TEMP = $env:TMP = 'E:/Nova91-badge'
+$env:TEMP = $env:TMP = 'E:/Nova93-async'
 python -I -B -S -X utf8 tests/play/desktop/badge_async/check.py `
-    --dotnet C:/NovaRFFlowRun/private/dotnet.exe --out E:/Nova91-badge/recheck01 `
+    --dotnet C:/NovaRFFlowRun/private/dotnet.exe --out E:/Nova93-async/recheck01 `
     --libraries E:/NovaFix90-badge/badge01 `
     --pin 995c92d1808bedd709ada3f2396fe944bdd3f6193940460c62c7bf2613a75b94
 ~~~
@@ -29,6 +29,10 @@ python -I -B -S -X utf8 tests/play/desktop/badge_async/check.py `
 [测试](TestAsync.cs)在受阻期间继续投递按下、释放及取消，核对按钮颜色与位移、星光、
 原账本字节、请求次数和最终余额。另测启动后外部到账、写进度受阻后 CHECK 补记、
 切场景和快速关闭。每次重新编译独立的规则和档位，不跨档加载。
+
+## 未提前准备的对照组
+
+保留原来的 10 次请求和查账用例。在该组直接进入胜局，未调用 `Prime`，用来观察完整刷盘耗时。
 
 | 每组合 | 判据 |
 | --- | --- |
@@ -43,6 +47,43 @@ python -I -B -S -X utf8 tests/play/desktop/badge_async/check.py `
 普通组及 150 ms 组超过 750 ms 即失败。800 ms 反例必须明确记录 `within750=false`。
 真实玩家的 [OWNED](../../flow/player_fall/pixels.py) 和 [DENIED](../fall_pack/battle.py)
 仍需分别核对窗口像素与首次展示时间。断点和重启另见[持久化回归](../badge_latency/README.md)。
+
+## 提前刷盘组
+
+[准备阶段测试](TestPrime.cs)使用单独的进程和新档。面板按固定逻辑步长推进，另以
+`Stopwatch` 量取阻塞和响应时长。测试的临时文件只位于本组的仓外存档中。
+复用组和坏件组用原战斗模拟执行 2,500 个 10 ms 逻辑步，按游戏入口的条件，在最后一次
+穿越后、结算前的 200 个步长逐次调用 `Prime`。每组仍只能制备一批五件。模拟加速执行，
+不把游戏的逻辑秒数算入墙钟观测。
+
+| 用例 | 验收内容 |
+| --- | --- |
+| `ready-6/7/8` | 五份临时记录完成真实刷盘。松开前正式记录逐字节不变，松开后按原序发布同五份文件，新增刷盘为零。 |
+| `ready-8` | 追加 800 ms 人为预刷阻塞，检查等待期间画面继续推进、无提前反馈。待预刷完成才按下领取。 |
+| `corrupt` | 点击前等长破坏进度临时件，整批回退并重新刷盘，核对原候选均未发布。 |
+| `reset/exit/cancel` | 取消按下、离场、关闭、重开和预刷途中重置。核对正式记录仍为空、无临时件残留。 |
+| `click/close` | 预刷尚未完成时点击并连续重复操作。解除阻塞后仅提交一次，显示星光或在关闭返回前完成全部发布。 |
+| `external/changed` | 另一账户先到账时，保持原账且没有新星光。准备和实际领取的水晶数不同则重新制作记录。 |
+| B 的 `retry` | 先以 6 颗被拒，再以 8 颗领取，两个不同请求号，余额只增加一枚。 |
+
+报告的 `prime.prepared` 包含候选文件名与原始字节、实际发布的源文件名、额外刷写次数、
+准备耗时及点击到终态的耗时。Python 根据观察到的请求号重算记录、历史、余额及全部校验和。
+准备阶段耗时包括战斗模拟和检测五份文件均可读的时间。`primeCallMs` 是最慢一次 `Prime` 调用。
+该组不能证明实际游戏最后一波与点击之间
+一定留出了足够的时间，仍需实窗验证。两个组的 750 ms 判据分开保留。
+
+## 2027-01-02 提前刷盘回归
+
+`E:/Nova93-async/trial03/summary.json` 的 SHA-256 为
+`05661d1c4795a326c61516ec46d6ad334dab1cd6d713b1025eeebb7c014d28f1`。四组合合计 2,632 个面板帧、
+9,725 次检查。12 个有效复用样本在松开后没有额外刷盘，最后一次发布为 0.59–3.66 ms，
+最终绘制指令为 10.64–21.50 ms。预刷阻塞 800 ms 期间各推进 51–52 帧。预刷中直接点击为
+109.31–157.09 ms。立即关闭的测试包含人为延迟 80 ms 放行，四次均在退出前完成持久写入。
+四个损坏样本均重新刷写五件。原对照组的人为 800 ms 阻塞均如实超过 750 ms。
+
+首轮 `trial01/preview-A-run.log` 的未预刷对照组 7 颗加 150 ms 样本耗时 1,140.21 ms。
+第二轮 `trial02/preview-B-run.log` 的未预刷对照组 6 颗加 150 ms 样本耗时 895.31 ms。
+两次分别在 1,128.02 ms 和 886.41 ms 观测到最后一次刷盘返回，均保留失败判定。
 
 ## 2027-01-01 本机记录
 

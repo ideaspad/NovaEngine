@@ -13,7 +13,7 @@ using Project;
 
 // The two latches are inserted only in the external test copy of BadgeAccount.
 // No fake answers: every accepted result goes through the real disk and lock.
-internal static class TestAsync
+internal static partial class TestAsync
 {
     private const uint Claim = 0xffd16bff, Owned = 0x83f7bbff, Check = 0xafdaffff, Denied = 0xff98abff;
     private static readonly ManualResetEventSlim entered = new(), resume = new(true);
@@ -34,7 +34,11 @@ internal static class TestAsync
             firstFlush = lastFlush = lastMove = 0;
         }
         if (step == "flush") Interlocked.CompareExchange(ref firstFlush, Stopwatch.GetTimestamp(), 0);
-        if (step == "flushed") Interlocked.Exchange(ref lastFlush, Stopwatch.GetTimestamp());
+        if (step == "flushed")
+        {
+            Interlocked.Exchange(ref lastFlush, Stopwatch.GetTimestamp());
+            Interlocked.Increment(ref flushed);
+        }
         if (step == "moved") lastMove = Stopwatch.GetTimestamp();
         if (step == "read") Interlocked.Increment(ref reads);
         if (step != gate) return;
@@ -249,6 +253,11 @@ internal static class TestAsync
     private static void Main(string[] args)
     {
         root = args[0];
+        if (args.Length == 3 && args[2] == "prime")
+        {
+            PrimeCases(int.Parse(args[1]));
+            return;
+        }
         using (var sync = new BadgePanel(Path.Combine(root, "command"), () => 10_000_000))
         {
             Require(Draw(sync, 8).Face == Claim, "unexpected command lookup frame");

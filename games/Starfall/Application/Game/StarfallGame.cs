@@ -170,6 +170,10 @@ public sealed partial class Game : IApplication
         else if (mission != null) mission.Draw(ref frame);
         else DrawRecovery(ref frame);
         DrawNavigation(ref frame);
+        // No more crystals can be collected after the final crossing. Recheck
+        // the actual count at CLAIM even if this flight prepared private files.
+        if (!changing && mission is { Screen: Screen.Playing } flight && flight.Sim.SafeLane < 0)
+            badge.Prime(flight.Sim.Gems);
         if (Victory && !changing) badge.Update(ref frame, true, mission!.Sim.Gems);
         awaitingPresentation = true;
         interactive = false;

@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace Project;
@@ -17,6 +18,7 @@ internal sealed class BadgeAccount
     private const int MaxBytes = 1 << 20;
     private readonly string root;
     private bool opened;
+    private volatile Book? snapshot;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
     private sealed record Ticket(string RequestId, bool Won, int Crystals, int Minimum, string State)
@@ -93,9 +95,10 @@ internal sealed class BadgeAccount
 
     // Only private, immutable images are flushed in parallel. Readers never
     // open these names. Publication stays ordered under the writer lock.
-    private sealed class Replacement(string target, byte[] bytes, Action? after)
+    internal sealed class Replacement(string target, byte[] bytes, Action? after)
     {
-        private readonly string temp = target + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        private string temp = target + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        private string Target => target;
         private bool staged;
 
         internal void Prepare()
@@ -105,6 +108,24 @@ internal sealed class BadgeAccount
             staged = true;
             stream.Write(bytes);
             stream.Flush(flushToDisk: true);
+        }
+
+        internal bool Matches(Replacement candidate)
+        {
+            if (!candidate.staged || candidate.Target != target) return false;
+            using var file = File.OpenRead(candidate.temp);
+            if (file.Length != bytes.Length || bytes.Length > MaxBytes) return false;
+            byte[] actual = new byte[bytes.Length];
+            file.ReadExactly(actual);
+            return actual.AsSpan().SequenceEqual(bytes);
+        }
+
+        internal void Adopt(Replacement candidate)
+        {
+            // Take only the verified file, never the old snapshot or callback.
+            temp = candidate.temp;
+            candidate.staged = false;
+            staged = true;
         }
 
         internal void Publish()
@@ -117,7 +138,7 @@ internal sealed class BadgeAccount
         internal void Discard()
         {
             if (!staged) return;
-            try { File.Delete(temp); }
+            try { File.Delete(temp); staged = false; }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
         }
@@ -126,13 +147,46 @@ internal sealed class BadgeAccount
     private static Replacement Stage<T>(string directory, string kind, T data, Action? after = null) =>
         new(Location(directory, kind), Encode(kind, data), after);
 
-    private static void Persist(params Replacement[] writes)
+    private static void Prepare(Replacement[] writes)
+    {
+        if (writes.Length == 1) writes[0].Prepare();
+        else Task.WhenAll(Array.ConvertAll(writes, file => Task.Run(file.Prepare))).GetAwaiter().GetResult();
+    }
+
+    internal sealed class PreparedClaim(BadgeAccount owner, int gems, string id, Replacement[] writes) : IDisposable
+    {
+        private Replacement[]? files = writes;
+        internal string Id => id;
+
+        internal Replacement[]? Take(BadgeAccount account, int count) =>
+            account == owner && count == gems ? Interlocked.Exchange(ref files, null) : null;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref files, null) is { } remaining)
+                foreach (var file in remaining) file.Discard();
+        }
+    }
+
+    private static bool Reuse(Replacement[] writes, Replacement[]? candidates)
+    {
+        if (candidates == null || candidates.Length != writes.Length) return false;
+        try
+        {
+            for (int i = 0; i < writes.Length; i++)
+                if (!writes[i].Matches(candidates[i])) return false;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return false; }
+        for (int i = 0; i < writes.Length; i++) writes[i].Adopt(candidates[i]);
+        return true;
+    }
+
+    private static void Persist(Replacement[] writes, Replacement[]? candidates = null)
     {
         if (writes.Length == 0) return;
         try
         {
-            if (writes.Length == 1) writes[0].Prepare();
-            else Task.WhenAll(Array.ConvertAll(writes, file => Task.Run(file.Prepare))).GetAwaiter().GetResult();
+            if (!Reuse(writes, candidates)) Prepare(writes);
             foreach (var file in writes) file.Publish();
         }
         finally
@@ -153,25 +207,83 @@ internal sealed class BadgeAccount
             Directory.CreateDirectory(Path.Combine(stage, "client"));
             Directory.CreateDirectory(Path.Combine(stage, "ledger"));
             using (File.Create(Path.Combine(stage, ".writer"))) { }
-            Persist(Stage(stage, "ledger", new Book(0, [])),
+            Persist([Stage(stage, "ledger", new Book(0, [])),
                     Stage(stage, "credential", Ticket.Empty),
-                    Stage(stage, "progress", Ticket.Empty));
+                    Stage(stage, "progress", Ticket.Empty)]);
             try { Directory.Move(stage, root); }
             catch (IOException) when (Directory.Exists(root)) { Directory.Delete(stage, recursive: true); }
         }
         opened = true;
     }
 
+    // Build a fresh plan for the locked state, including its own ledger check.
+    // A speculative image can only donate a file to this plan.
+    private (Ticket, Replacement[]) Images(Book book, Ticket credential, Ticket progress,
+                                            Ticket? send, Action<Book>? verified)
+    {
+        var writes = new List<Replacement>(5);
+        if (send != null)
+        {
+            credential = send;
+            writes.Add(Stage(root, "credential", send));
+            book = book with { Requests = [.. book.Requests, send] };
+            writes.Add(Stage(root, "ledger", book));
+        }
+
+        var answer = book.Last;
+        if (answer.State == "pending")
+        {
+            answer = answer with { State = answer.Outcome };
+            book.Requests[^1] = answer;
+            var settled = book with { Balance = answer.State == "claimed" ? 1 : 0 };
+            writes.Add(Stage(root, "ledger", settled, () =>
+            {
+                var committed = Read<Book>("ledger");
+                committed.Check(answer, progress);
+                if (committed.Last != answer) throw new InvalidDataException("Missing badge decision.");
+                verified?.Invoke(committed);
+            }));
+        }
+        if (progress != answer) writes.Add(Stage(root, "progress", answer));
+        if (credential != answer) writes.Add(Stage(root, "credential", answer));
+        return (answer, writes.ToArray());
+    }
+
+    internal PreparedClaim? PrepareClaim(int gems)
+    {
+        var book = snapshot;
+        if (gems is < 6 or > 8 || book == null || book.Last.State is not ("unclaimed" or "rejected"))
+            return null;
+        var draft = new Ticket(Guid.NewGuid().ToString("N"), true, gems, Minimum, "pending");
+        var (_, files) = Images(book, book.Last, book.Last, draft, null);
+        try
+        {
+            Prepare(files);
+            return new PreparedClaim(this, gems, draft.RequestId, files);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            foreach (var file in files) file.Discard();
+            return null;
+        }
+    }
+
     internal BadgeResult ReadReceipt() => Resolve(null);
-    internal BadgeResult Claim(int gems)
+    internal BadgeResult Claim(int gems, PreparedClaim? draft = null)
     {
         if (gems is < 6 or > 8) throw new ArgumentOutOfRangeException(nameof(gems));
-        return Resolve(gems);
+        var candidates = draft?.Take(this, gems);
+        try { return Resolve(gems, candidates, candidates == null ? null : draft!.Id); }
+        finally
+        {
+            if (candidates != null)
+                foreach (var file in candidates) file.Discard();
+        }
     }
 
     // A release on CLAIM can open one request. CHECK and startup can only
     // reconcile a previous delivery. Never retry a failed write as a new claim.
-    private BadgeResult Resolve(int? gems)
+    private BadgeResult Resolve(int? gems, Replacement[]? candidates = null, string? id = null)
     {
         string request = "";
         try
@@ -191,46 +303,29 @@ internal sealed class BadgeAccount
 
             bool sent = gems.HasValue && credential.State != "pending" && book.Last.State is "unclaimed" or "rejected";
             if (!sent && book.Last.State != "pending" && credential == book.Last && progress == book.Last)
+            {
+                snapshot = book;
                 return new(book.Last.State, request, book.Balance, book.Requests.Length, false);
+            }
 
-            var writes = new List<Replacement>(5);
+            Ticket? pending = null;
             if (sent)
             {
-                request = Guid.NewGuid().ToString("N");
-                var ticket = new Ticket(request, true, gems!.Value, Minimum, "pending");
-                writes.Add(Stage(root, "credential", ticket));
-                credential = ticket;
-                book = book with { Requests = [.. book.Requests, ticket] };
-                // Encode the pending image before changing the last ticket.
-                writes.Add(Stage(root, "ledger", book));
+                request = id != null && !Array.Exists(book.Requests, t => t.RequestId == id)
+                    ? id : Guid.NewGuid().ToString("N");
+                pending = new Ticket(request, true, gems!.Value, Minimum, "pending");
             }
-
-            // With the local inbox locked, absence is conclusive. An
-            // interrupted, undelivered credential rolls back to Last. A
-            // delivered request settles under its original conditions.
-            var answer = book.Last;
+            // Unsent credentials roll back to Last. Delivered requests settle
+            // with the terms recorded when they entered the ledger.
+            var (answer, writes) = Images(book, credential, progress, pending, value => book = value);
             request = answer.RequestId;
-            if (answer.State == "pending")
-            {
-                answer = answer with { State = answer.Outcome };
-                book.Requests[^1] = answer;
-                var settled = book with { Balance = answer.State == "claimed" ? 1 : 0 };
-                writes.Add(Stage(root, "ledger", settled, () =>
-                {
-                    // Never publish client state or feedback before verifying the
-                    // committed ledger. A failed replacement remains recoverable.
-                    book = Read<Book>("ledger");
-                    book.Check(answer, progress);
-                    if (book.Last != answer) throw new InvalidDataException("Missing badge decision.");
-                }));
-            }
-            if (progress != answer) writes.Add(Stage(root, "progress", answer));
-            if (credential != answer) writes.Add(Stage(root, "credential", answer));
-            Persist(writes.ToArray());
+            Persist(writes, sent ? candidates : null);
+            snapshot = book;
             return new(answer.State, request, book.Balance, book.Requests.Length, sent && book.Balance == 1);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException or JsonException)
         {
+            snapshot = null;
             return new("pending", request, -1, -1, false);
         }
     }
