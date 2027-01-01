@@ -6,6 +6,11 @@
 /sdk/presentation/** text=auto eol=lf
 
 # Both A builds and signed updates compare the exact bytes of the game sources.
+/games/Starfall/Assets/StarArt.cs text eol=lf
+/games/Starfall/README.md text eol=lf
+/games/Starfall/Application/README.md text eol=lf
+/games/Starport/README.md text eol=lf
+/games/Starport/Application/README.md text eol=lf
 /games/Starfall/Scripts/**/*.cs text eol=lf
 /games/Starfall/Application/**/*.cs text eol=lf
 /games/Starfall/**/*.csproj text eol=lf
