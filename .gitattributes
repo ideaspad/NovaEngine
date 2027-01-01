@@ -45,6 +45,10 @@
 /tests/play/desktop/badge_early/*.py text eol=lf
 /tests/play/desktop/badge_slow_window/*.cs text eol=lf
 /tests/play/desktop/badge_slow_window/*.py text eol=lf
+/tests/play/desktop/performance/FrameMeter.cs text eol=lf
+/tests/play/desktop/performance/build_probe.py text eol=lf
+/tests/play/desktop/performance/pair.py text eol=lf
+/tests/play/desktop/performance/summarize.py text eol=lf
 /tests/play/desktop/health_async/Health.csproj text eol=lf
 /tests/play/desktop/health_async/Probe.cs text eol=lf
 /tests/play/desktop/health_async/run.py text eol=lf
