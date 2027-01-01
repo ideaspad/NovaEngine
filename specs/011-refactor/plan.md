@@ -1,6 +1,6 @@
 # SPEC-011 引擎重构执行计划
 
-**与下一阶段的交接。** [SPEC-012 PLAY](../012-game/plan.md) 用[星潮和星港](../../games/README.md)验证这些能力能否组合。星辉保留原对照和失败输入。双工程复建、独立安装候选、内容迭代和接手可以先验证。RFPORT-04 保留 [Web 尝试记录中止反例](../../reports/architecture-639675f/evidence.md#e7)并在原写集修复，按[恢复条件](../012-game/contracts/recovery.md)补验。RFPORT-03、04、05 与 RFCUT-01、02、03 的前置和写权均不变。
+**与下一阶段的交接。** [SPEC-012 PLAY](../012-game/plan.md) 用[星潮和星港](../../games/README.md)验证这些能力能否组合。星辉保留原对照和失败输入。双工程复建、独立安装候选、内容迭代和接手可以先验证。RFPORT-04 保留 [Web 尝试记录中止反例](../../reports/architecture-639675f/evidence.md#e7)，已在原写集修复并完成[桌面事务复验](../012-game/evidence/TASK-012-11.md)。Android Chrome 已复验原签发站点，iOS Safari 仍须按[恢复条件](../012-game/contracts/recovery.md)交同批实测。RFPORT-03、04、05 与 RFCUT-01、02、03 的前置和写权均不变。
 
 PLAY 的[分端及切换复核](../012-game/plan.md#legacy)消费原包结果。只有满足原 TEST-011-15 才能推进默认迁移，星辉通过或两款游戏能玩均不授予切换权。独立工具对照和发布审批仍分别判断。
 
@@ -23,7 +23,7 @@ PLAY 的[分端及切换复核](../012-game/plan.md#legacy)消费原包结果。
 2026-12-31 UTC，基线 `22c2d9210b00ccef98041f6439591b8ba08c12de` 加共享工作区差异。已验收 13/15 个工作包、39/45 个执行子项。当前可以在安装版 SDK 的开发副本上改 JSON，验证实例、输入、业务和画面。日常改值不需要 Builder。开发时 F5 更新右卡透明度并保留进度，F6 重开并重置进度。可用[独立 C# 工程](../../tests/refactor/consumer/sourcekit/README.md)在 SDK 外改规则。玩家端更新另在固定宿主重启后验证。
 
 - **工具暂不切换。** [14 包正式对照](evidence/TASK-011-14.md#正式一次对照的结果)两组各 0/60，55 次误报完成。这个包签收的是工程、交互及测量，工具提效没有成立。后续的[公开候选](evidence/TASK-011-14.md#只改变候选顺序会发生什么)只能提议，不能自行确定权限。修改前还应预先列出[允许影响的画面](evidence/TASK-011-14.md#一个字段影响两处画面)。
-- **业务更新按平台保留缺口。** [13 包](evidence/TASK-011-13.md)的 Windows 与 Android 执行通过。Redmi 临时时段和端口已归还，Android System WebView 的结果独立保留。[iOS 验证源码包](evidence/TASK-011-13.md#在没有仓库的机器上重建-ios-验证工程)已在脱离仓库的 Windows 副本重建。iOS 还需要 Mac、对应 SDK、签名和 iPhone、iPad 的同宿主实测。Web 要在 Android Chrome 和 iOS Safari 运行同一签发版。设备交接前两项保留 Planned。RFPORT-05 待两端证据和具体发行渠道。
+- **业务更新按平台保留缺口。** [13 包](evidence/TASK-011-13.md)的 Windows 与 Android 执行通过。Redmi 临时时段和端口已归还，Android System WebView 的结果独立保留。[iOS 验证源码包](evidence/TASK-011-13.md#在没有仓库的机器上重建-ios-验证工程)已在脱离仓库的 Windows 副本重建。iOS 还需要 Mac、对应 SDK、签名和 iPhone、iPad 的同宿主实测。[Android Chrome 实测](evidence/TASK-011-13.md)通过同版重载、停站与双页竞争。补测手机宿主缓存损坏和恢复，并在 iOS Safari 运行同一签发版。RFPORT-03、04 仍列 Planned。RFPORT-05 待两端证据和具体发行渠道。
 - **默认迁移仍等前置。** [LIB 交接](../010-library/plan.md)与本阶段分别验收。TASK-011-15 仍等 TASK-011-13 和 TASK-010-14。不得将工具对照的失败样例、未核实的移动浏览器和发行条件报成默认切换通过。
 
 ## 从这里接手
