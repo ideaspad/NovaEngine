@@ -68,13 +68,38 @@ def _platform_jar(android_sdk: Path) -> Path:
     return jars[-1]
 
 
+_PASSWORD_OPTION = re.compile(
+    r"-(?:storepass|keypass)(?::env|:file)?|--(?:ks|key)-pass|"
+    r"[-/](?:p|property):AndroidSigning(?:Store|Key)Pass", re.IGNORECASE)
+
+
+def _logged_command(command: list[str]) -> tuple[list[str], bool]:
+    argv = list(command)
+    sensitive = False
+    for index, arg in enumerate(command):
+        option, equals, _ = arg.partition("=")
+        if not _PASSWORD_OPTION.fullmatch(option):
+            continue
+        sensitive = True
+        if equals:
+            argv[index] = option + "=<redacted>"
+        elif index + 1 < len(argv):
+            argv[index + 1] = "<redacted>"
+    return argv, sensitive
+
+
 def _invoke(work: Path, env: dict, label: str, command: list[str], cwd: Path | None = None) -> str:
     log = work / f"{label}.log"
+    argv, sensitive = _logged_command(command)
     with log.open("xb") as out:
-        proc = subprocess.run(command, cwd=cwd or work, env=env, stdout=out, stderr=subprocess.STDOUT)
+        # A signing tool can echo its arguments on either stream, even on failure.
+        proc = subprocess.run(command, cwd=cwd or work, env=env,
+                              stdout=subprocess.DEVNULL if sensitive else out, stderr=subprocess.STDOUT)
+        if sensitive:
+            out.write(f"Signing output withheld (exit {proc.returncode})\n".encode("ascii"))
     with (work / "commands.jsonl").open("a", encoding="utf-8") as stream:
         stream.write(json.dumps({
-            "argv": command,
+            "argv": argv,
             "cwd": str(cwd or work),
             "log": log.name,
             "returncode": proc.returncode,
