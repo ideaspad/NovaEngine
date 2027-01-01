@@ -11,10 +11,10 @@
 namespace nova::graphics::detail {
 namespace rr = resources;
 namespace rd = resources::detail;
-#if defined(NOVA_GRAPHICS_METAL)
-// Created on the first synchronous capture. The view and its binding live
+#if defined(NOVA_GRAPHICS_METAL) || defined(NOVA_GRAPHICS_DIRECT)
+// Created on the first capture or scaled draw. The view and its binding live
 // until resize or backend teardown, never across a device generation.
-struct MetalCapture {
+struct CopyTarget {
     rhi::TextureHandle texture{};
     rhi::TextureViewHandle view{};
     rhi::BindGroupHandle group{};
@@ -30,8 +30,12 @@ struct Backend {
     bool (*pollShutdown)(Backend&) noexcept = nullptr;
     uint32_t adapterVendor = 0;
     uint32_t adapterDevice = 0;
-#if defined(NOVA_GRAPHICS_METAL)
-    MetalCapture capture{};
+#if defined(NOVA_GRAPHICS_METAL) || defined(NOVA_GRAPHICS_DIRECT)
+    CopyTarget capture{};
+#endif
+#if defined(NOVA_GRAPHICS_DIRECT)
+    uint32_t clientDivisor = 1;
+    bool fixedIntegerClient = false;
 #endif
 };
 struct Pipeline {
@@ -158,8 +162,10 @@ void CloseBackend(Backend&) noexcept;
 Status ResizeTarget(Backend&, const Surface&) noexcept;
 Status AcquireTarget(Backend&, rhi::SwapchainImage&) noexcept;
 Status PresentTarget(Backend&, const rhi::SwapchainImage&, rhi::SubmissionToken) noexcept;
+#if defined(NOVA_GRAPHICS_METAL) || defined(NOVA_GRAPHICS_DIRECT)
+Status PrepareCopyTarget(Display&) noexcept;
+#endif
 #if defined(NOVA_GRAPHICS_METAL)
-Status PrepareMetalCapture(Display&) noexcept;
 Status ReleaseMetalCapture(Backend&) noexcept;
 Status ReadPixels(Backend&, const rhi::SwapchainImage&, Pixels, rhi::SubmissionToken) noexcept;
 #else

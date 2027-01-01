@@ -54,12 +54,17 @@ Status BufferStatus(ErrorCode code) noexcept {
 
 Status UploadVertices(Display& display, Packet& packet, const Transient& slot) noexcept {
     auto& data = packet.vertices;
-#if defined(NOVA_GRAPHICS_METAL)
+#if defined(NOVA_GRAPHICS_METAL) || defined(NOVA_GRAPHICS_DIRECT)
     const bool capture = slot.bytes > data.Size() * sizeof(QuadVertices);
     if (capture) {
         // Include the capture copy in the same direct write. Never keep it for Redraw.
         const float width = static_cast<float>(display.surface.width);
         const float height = static_cast<float>(display.surface.height);
+#if defined(NOVA_GRAPHICS_DIRECT)
+        // At client pixel x the unshifted coordinate is (x + 0.5) * divisor.
+        // Centre it on the first texel of the cell before the shader floors it.
+        const float offset = (1.f - static_cast<float>(display.backend.clientDivisor)) * 0.5f;
+#endif
         constexpr uint32_t corners[kVertices]{0, 1, 2, 2, 1, 3};
         QuadVertices copy{};
         for (uint32_t i = 0; i < kVertices; ++i) {
@@ -68,6 +73,10 @@ Status UploadVertices(Display& display, Packet& packet, const Transient& slot) n
             const bool bottom = (index & 2u) != 0;
             copy.data[i] = {right ? 1.f : -1.f, bottom ? -1.f : 1.f, right ? width : 0.f,
                             bottom ? height : 0.f, {1, 1, 1, 1}, {0, 0, width - 1, height - 1}};
+#if defined(NOVA_GRAPHICS_DIRECT)
+            copy.data[i].u += offset;
+            copy.data[i].v += offset;
+#endif
         }
         if (!data.TryPushBack(copy)) {
             return Status::Capacity;
@@ -77,7 +86,7 @@ Status UploadVertices(Display& display, Packet& packet, const Transient& slot) n
     const size_t bytes = data.Size() * sizeof(QuadVertices);
     const Span<const uint8_t> span(reinterpret_cast<const uint8_t*>(data.Data()), bytes);
     const auto status = BufferStatus(display.backend.gpu->WriteBuffer(slot.buffer, 0, span).Code());
-#if defined(NOVA_GRAPHICS_METAL)
+#if defined(NOVA_GRAPHICS_METAL) || defined(NOVA_GRAPHICS_DIRECT)
     if (capture) {
         data.PopBack();
     }
@@ -118,7 +127,7 @@ Status Encode(Display& display, Packet& packet, Transient* slot, uint32_t batche
     rhi::CommandEncoderDescriptor desc{};
     desc.arenaCapacityBytes = kPassBytes + batches * kBatchBytes;
     desc.commandLimit = 5 + 3 * batches;
-#if defined(NOVA_GRAPHICS_METAL)
+#if defined(NOVA_GRAPHICS_METAL) || defined(NOVA_GRAPHICS_DIRECT)
     if (capture) {
         desc.arenaCapacityBytes += kPassBytes + kBatchBytes;
         desc.commandLimit += 8;
@@ -152,7 +161,7 @@ Status Encode(Display& display, Packet& packet, Transient* slot, uint32_t batche
     }
     rhi::RenderPassColorAttachment color{};
     color.view = target.view;
-#if defined(NOVA_GRAPHICS_METAL)
+#if defined(NOVA_GRAPHICS_METAL) || defined(NOVA_GRAPHICS_DIRECT)
     if (capture) {
         color.view = display.backend.capture.view;
     }
@@ -164,13 +173,17 @@ Status Encode(Display& display, Packet& packet, Transient* slot, uint32_t batche
         encoder.EndRenderPass().IsErr()) {
         return Status::Failed;
     }
-#if defined(NOVA_GRAPHICS_METAL)
+#if defined(NOVA_GRAPHICS_METAL) || defined(NOVA_GRAPHICS_DIRECT)
     if (capture) {
         // One submission. End the offscreen pass before sampling its stored
-        // RGBA8 color into the framebuffer-only BGRA8 drawable without blending.
+        // RGBA8 color into the drawable without blending.
         const auto& source = display.backend.capture;
-        const auto width = display.surface.width;
-        const auto height = display.surface.height;
+        auto width = display.surface.width;
+        auto height = display.surface.height;
+#if defined(NOVA_GRAPHICS_DIRECT)
+        width /= display.backend.clientDivisor;
+        height /= display.backend.clientDivisor;
+#endif
         const auto first = static_cast<uint32_t>(vertexCount - kVertices);
         color.view = target.view;
         if (encoder.BeginRenderPass(pass).IsErr() || encoder.SetPipeline(source.copy).IsErr() ||
@@ -212,14 +225,18 @@ Status Render(Display& display, Packet& packet, Pixels pixels, Receipt& receipt)
             ++batches;
         }
     }
-#if defined(NOVA_GRAPHICS_METAL)
+#if defined(NOVA_GRAPHICS_METAL) || defined(NOVA_GRAPHICS_DIRECT)
+#if defined(NOVA_GRAPHICS_DIRECT)
+    const bool capture = display.backend.clientDivisor > 1;
+#else
     const bool capture = pixels.rgba != nullptr;
+#endif
     if (capture) {
         if (quads.Size() >= UINT32_MAX / kVertices || quads.Size() >= SIZE_MAX / (sizeof(Vertex) * kVertices) ||
             quads.Size() >= (SIZE_MAX - 2 * kPassBytes) / kBatchBytes) {
             return Status::Capacity;
         }
-        const Status prepared = PrepareMetalCapture(display);
+        const Status prepared = PrepareCopyTarget(display);
         if (prepared != Status::Ok) {
             return prepared;
         }

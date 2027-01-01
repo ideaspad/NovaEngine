@@ -20,11 +20,13 @@ struct Batch {
 // The direct-only producer is the sole creator of the underlying graphics
 // configuration. Its resource hook returns ownership on final device cleanup.
 struct Display final : graphics::Config {
-    explicit Display(direct::Config& config) noexcept : owner(config) {
+    explicit Display(direct::Config& config, bool fixedClient = false) noexcept
+        : owner(config), fixedIntegerClient(fixedClient) {
         surface = {config.window, nullptr, config.width, config.height};
     }
 
     direct::Config& owner;
+    const bool fixedIntegerClient;
     // The graphics device is destroyed before this frontend. Its heap cannot
     // own the retained arrays. Destroy scratch before its own allocator.
     HeapAllocator scratchHeap{};

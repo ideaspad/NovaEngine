@@ -1,5 +1,6 @@
 #include <nova/direct.hpp>
 
+#include "application_port.hpp"
 #include "direct_internal.hpp"
 
 #include <new>
@@ -91,13 +92,12 @@ struct BatchUse {
     Batch candidate;
     Batch* batch = nullptr;
 };
-} // namespace
 
-Status Open(resources::Store& assets, Config& config) noexcept {
+Status OpenImpl(resources::Store& assets, Config& config, bool fixedIntegerClient) noexcept {
     if (config.display) {
         return Status::Conflict;
     }
-    auto* frontend = new (std::nothrow) Display(config);
+    auto* frontend = new (std::nothrow) Display(config, fixedIntegerClient);
     if (!frontend) {
         return Status::Capacity;
     }
@@ -108,6 +108,15 @@ Status Open(resources::Store& assets, Config& config) noexcept {
     }
     config.display = frontend;
     return Status::Ok;
+}
+} // namespace
+
+Status Open(resources::Store& assets, Config& config) noexcept {
+    return OpenImpl(assets, config, false);
+}
+
+Status detail::OpenApplicationV1(resources::Store& assets, Config& config) noexcept {
+    return OpenImpl(assets, config, true);
 }
 
 Status Draw(Display& display, FrameToken frame, const Sprite* sprites, uint32_t count, Pixels pixels,

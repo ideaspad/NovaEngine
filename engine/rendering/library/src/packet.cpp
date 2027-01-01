@@ -159,6 +159,10 @@ Status Expand(Display& display, const world::DrawFrame& frame, const Output& out
 #if defined(NOVA_GRAPHICS_METAL)
     // Keep space for a possible capture during Redraw, even if the original draw did not request one.
     ++vertexGroups;
+#elif defined(NOVA_GRAPHICS_DIRECT)
+    if (display.backend.clientDivisor > 1) {
+        ++vertexGroups;
+    }
 #endif
     if (!packet.quads.Reserve(frame.recordCount) || !packet.vertices.Reserve(vertexGroups) ||
         !packet.leases.Reserve(images) || !physical.Reserve(images)) {

@@ -211,8 +211,8 @@ void ReleasePipeline(rhi::IDevice& gpu, const Pipeline& pipeline) noexcept {
 }
 } // namespace
 
-#if defined(NOVA_GRAPHICS_METAL)
-Status PrepareMetalCapture(Display& display) noexcept {
+#if defined(NOVA_GRAPHICS_METAL) || defined(NOVA_GRAPHICS_DIRECT)
+Status PrepareCopyTarget(Display& display) noexcept {
     auto& gpu = *display.backend.gpu;
     auto& capture = display.backend.capture;
     // Keep partial allocations owned. Retry from the first missing handle
@@ -254,7 +254,8 @@ Status PrepareMetalCapture(Display& display) noexcept {
     return Status::Ok;
 }
 
-Status ReleaseMetalCapture(Backend& backend) noexcept {
+namespace {
+Status ReleaseCopyTarget(Backend& backend) noexcept {
     auto& gpu = *backend.gpu;
     auto& capture = backend.capture;
     if (capture.group) {
@@ -276,6 +277,13 @@ Status ReleaseMetalCapture(Backend& backend) noexcept {
         capture.texture = {};
     }
     return Status::Ok;
+}
+} // namespace
+#endif
+
+#if defined(NOVA_GRAPHICS_METAL)
+Status ReleaseMetalCapture(Backend& backend) noexcept {
+    return ReleaseCopyTarget(backend);
 }
 #endif
 
@@ -302,8 +310,8 @@ Status CreatePipeline(Display& display) noexcept {
 
 void DestroyPipeline(Display& display) noexcept {
     if (display.backend.gpu) {
-#if defined(NOVA_GRAPHICS_METAL)
-        (void)ReleaseMetalCapture(display.backend);
+#if defined(NOVA_GRAPHICS_METAL) || defined(NOVA_GRAPHICS_DIRECT)
+        (void)ReleaseCopyTarget(display.backend);
         if (display.backend.capture.copy) {
             (void)display.backend.gpu->DestroyRenderPipeline(display.backend.capture.copy);
             display.backend.capture.copy = {};

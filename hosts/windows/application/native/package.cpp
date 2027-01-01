@@ -1,6 +1,6 @@
 #include "surface.hpp"
 
-#include <nova/direct.hpp>
+#include "application_port.hpp"
 
 #include <wchar.h>
 
@@ -149,7 +149,7 @@ uint32_t Start(const wchar_t* root, const Digest& compatibilityPin, const Digest
     if (status != Status::Ok) {
         return Error(Step::Enable, status);
     }
-    status = draw::Open(store, app.surface);
+    status = draw::detail::OpenApplicationV1(store, app.surface);
     if (status != Status::Ok) {
         return Error(Step::Display, status);
     }

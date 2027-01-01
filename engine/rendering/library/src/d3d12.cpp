@@ -114,6 +114,17 @@ Status OpenBackend(Backend& backend, AllocatorContext allocator, const Surface& 
     if (!host) {
         return Status::Capacity;
     }
+#if defined(NOVA_GRAPHICS_DIRECT)
+    if (backend.fixedIntegerClient) {
+        const auto client = host->surface.Extent();
+        if (!client.width || !client.height || target.width % client.width || target.height % client.height ||
+            target.width / client.width != target.height / client.height) {
+            return Status::Unavailable;
+        }
+        backend.clientDivisor = target.width / client.width;
+        host->extent = client;
+    }
+#endif
     if (!ReadySurface(*host)) {
         return Status::Unavailable;
     }
@@ -127,8 +138,8 @@ Status OpenBackend(Backend& backend, AllocatorContext allocator, const Surface& 
     }
     rhi::SwapchainDesc desc{};
     desc.surface = &host->surface;
-    desc.width = target.width;
-    desc.height = target.height;
+    desc.width = host->extent.width;
+    desc.height = host->extent.height;
     desc.format = rhi::Format::RGBA8Unorm;
     desc.imageCount = 3;
     desc.vsync = false;
@@ -161,6 +172,12 @@ void CloseBackend(Backend& backend) noexcept {
 }
 
 Status ResizeTarget(Backend& backend, const Surface& target) noexcept {
+#if defined(NOVA_GRAPHICS_DIRECT)
+    // A player canvas and its client grid stay paired until the window closes.
+    if (backend.fixedIntegerClient) {
+        return Status::Unsupported;
+    }
+#endif
     auto* host = static_cast<WindowsHost*>(backend.host);
     if (!host || !backend.chain || host->device->IsLost() || host->surface.State() != rhi::SurfaceState::Active) {
         return Status::Unavailable;
@@ -248,11 +265,19 @@ Status ReadPixels(Backend& backend, const rhi::SwapchainImage& image, Pixels pix
     if (!pixels.rgba) {
         return pixels.bytes ? Status::Invalid : Status::Unavailable;
     }
-    const uint64_t bytes = uint64_t(host->extent.width) * host->extent.height * 4;
+    auto texture = image.texture;
+    uint64_t bytes = uint64_t(host->extent.width) * host->extent.height * 4;
+#if defined(NOVA_GRAPHICS_DIRECT)
+    // The caller always supplies a full logical canvas, even for a reduced client.
+    if (backend.clientDivisor > 1) {
+        texture = backend.capture.texture;
+        bytes *= uint64_t(backend.clientDivisor) * backend.clientDivisor;
+    }
+#endif
     if (pixels.bytes < bytes) {
         return Status::Capacity;
     }
-    const auto read = host->device->Readback(image.texture, {pixels.rgba, static_cast<size_t>(bytes)});
+    const auto read = host->device->Readback(texture, {pixels.rgba, static_cast<size_t>(bytes)});
     return read.IsOk() ? Status::Ok : Failure(read.GetError());
 }
 

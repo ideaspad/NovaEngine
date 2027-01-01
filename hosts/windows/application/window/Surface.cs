@@ -13,8 +13,7 @@ namespace Nova.Application;
 internal readonly record struct Receipt(ulong Frame, ulong Device, ulong Epoch, ulong Completion,
     uint Vendor, uint Adapter, uint Records, uint DrawCalls, uint Submitted, uint Readback, uint Presented);
 
-// Only the visible window receives input. A scaled client has a separate,
-// full-size DXGI backing window owned by the same thread.
+// Only the visible window receives input. Preview can use a separate full-size GPU target.
 internal sealed partial class Surface : IDisposable
 {
     private const string ClassName = "Nova.Application.Surface";
@@ -102,7 +101,7 @@ internal sealed partial class Surface : IDisposable
         string art = Path.GetFullPath(artDirectory);
         if (!Directory.Exists(art)) throw new DirectoryNotFoundException(art);
 #if NOVA_PACK_ONLY
-        if (passive || separate || slots != null)
+        if (passive || separate || slots != null || phaseX != 0 || phaseY != 0)
             throw new ArgumentException("Unexpected player window options.");
 #else
         Passive = passive;
@@ -123,7 +122,12 @@ internal sealed partial class Surface : IDisposable
             viewport = new Viewport(width, height, availableWidth, availableHeight, divisor, phaseX, phaseY);
             int x = area.Left + (availableWidth - ClientWidth) / 2;
             int y = area.Top + (availableHeight - ClientHeight) / 2;
+#if NOVA_PACK_ONLY
+            // Present directly to the client. The player adapter samples phase (0, 0).
+            preview = null;
+#else
             preview = CreatePreview(viewport, separate);
+#endif
             module = GetModuleHandleW(0);
             if (module == 0) throw Error(nameof(GetModuleHandleW));
             nint arrow = LoadCursorW(0, 32512);

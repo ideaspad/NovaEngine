@@ -68,7 +68,7 @@ if(CMAKE_GENERATOR MATCHES "Ninja")
         "${_foundation}/*.hpp" "${_rhi}/*.hpp" "${_rhi}/backends/d3d12/*.inc" "${_world}/*.hpp")
     list(APPEND _layout "${_src}/graphics_internal.hpp" "${_port}/texture_port.hpp"
         "${_graphics}/public/nova/graphics.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/public/nova/direct.hpp"
-        "${CMAKE_CURRENT_SOURCE_DIR}/direct_internal.hpp")
+        "${CMAKE_CURRENT_SOURCE_DIR}/direct_internal.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/application_port.hpp")
     foreach(_owner IN ITEMS Nova::Runtime Nova::Resources)
         get_target_property(_headers ${_owner} HEADER_SET)
         if(_headers)

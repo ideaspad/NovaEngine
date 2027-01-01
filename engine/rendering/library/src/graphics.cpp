@@ -88,6 +88,10 @@ Status Create(Display& d, const Surface& target, const rr::MountInfo& info) noex
     if (d.stats.device == UINT64_MAX) {
         return Status::Capacity;
     }
+#if defined(NOVA_GRAPHICS_DIRECT)
+    // The frontend outlives the backend, including device recreation.
+    d.backend.fixedIntegerClient = static_cast<const direct::Display&>(d.owner).fixedIntegerClient;
+#endif
     Status s = OpenBackend(d.backend, d.heap.Context(), target);
     if (s != Status::Ok) {
         return s;
