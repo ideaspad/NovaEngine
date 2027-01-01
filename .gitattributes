@@ -5,6 +5,27 @@
 /sdk/scene/** text=auto eol=lf
 /sdk/presentation/** text=auto eol=lf
 
+# Both A builds and signed updates compare the exact bytes of the game sources.
+/games/Starfall/Scripts/**/*.cs text eol=lf
+/games/Starfall/Application/**/*.cs text eol=lf
+/games/Starfall/**/*.csproj text eol=lf
+/games/Starfall/**/*.json text eol=lf
+/games/Starport/**/*.cs text eol=lf
+/games/Starport/**/*.csproj text eol=lf
+/games/Starport/**/*.json text eol=lf
+/games/updates/**/*.cs text eol=lf
+# The two CRLF lines in the original Flight.cs are part of both sealed A builds.
+/games/Starfall/Scripts/Flight.cs -text !eol diff=csharp whitespace=cr-at-eol
+
+# Keep the local release tools and replay inputs identical on Windows.
+/tools/cli/verify/round/** text=auto eol=lf
+/tests/play/first/transfer/** text=auto eol=lf
+/tests/play/risks/web/** text=auto eol=lf
+/tests/play/desktop/late_confirm/** text=auto eol=lf
+/tests/play/desktop/store_cut/** text=auto eol=lf
+/hosts/windows/application/boot/BusinessFormat.cs text eol=lf
+/hosts/windows/application/boot/BusinessStore.cs text eol=lf
+
 # Preserve the Windows files used by the recorded samples.
 /tests/refactor/consumer/lab/Start.txt text eol=crlf
 /tests/refactor/consumer/portable/Play.cmd text eol=crlf
