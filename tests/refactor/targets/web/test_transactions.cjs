@@ -116,6 +116,15 @@ async function fixture() {
 
 const frame = ({id, generation, attempt}) => ({id, generation, attempt, frame: 1});
 
+async function confirmVersion(open, version) {
+    const app = await open();
+    const {id} = await app.stage(packet(version));
+    const choice = await app.select();
+    assert.equal(choice.id, id);
+    await app.confirm(frame(choice));
+    return id;
+}
+
 test("failed readiness publishes neither a permit nor the pending combination", async () => {
     const {open, db, state} = await fixture();
     const app = await open();
@@ -222,6 +231,152 @@ test("failed confirmation ends that attempt and the next launch isolates it", as
     assert.equal(selected.reason, "unconfirmed");
 });
 
+for (const mode of ["replayed", "concurrent"]) {
+    test(`a confirmation read abort invalidates a ${mode} first-frame receipt`, async () => {
+        const {open, db, state} = await fixture();
+        const app = await open();
+        const {id} = await app.stage(packet("B"));
+        const health = frame(await app.select());
+        const before = structuredClone(db.data);
+        db.faults.push({op: "read"});
+        const first = assert.rejects(app.confirm(health), /read_aborted/);
+        if (mode === "replayed") await first;
+        await Promise.all([first, assert.rejects(app.confirm(health), /stale_health/)]);
+        assert.deepEqual(db.data, before);
+        const restart = await (await open()).select();
+        assert.equal(restart.meta.version, "A");
+        assert.equal(restart.reason, "unconfirmed");
+        assert.deepEqual(state().quarantined, [id]);
+    });
+}
+
+test("a damaged current version cannot displace a valid previous one at confirmation", async () => {
+    const {open, state, files} = await fixture();
+    const stable = await confirmVersion(open, "B");
+    await confirmVersion(open, "B2");
+    const app = await open();
+    const {id} = await app.stage(packet("B3"));
+    const health = frame(await app.select());
+    await app.replaceHelper("current", null);
+    assert.equal(await app.confirm(health), health.generation + 1);
+    assert.equal(state().current.id, id);
+    assert.equal(state().previous.id, stable);
+    await app.replaceHelper("current", null);
+    files.delete("baseline/Rule.dll");
+    const restart = await (await open()).select();
+    assert.equal(restart.id, stable);
+    assert.equal(restart.attempt, null);
+});
+
+test("an aborted confirmation preserves the history even when current is damaged", async () => {
+    const {open, db} = await fixture();
+    const stable = await confirmVersion(open, "B");
+    await confirmVersion(open, "B2");
+    const app = await open();
+    await app.stage(packet("B3"));
+    const health = frame(await app.select());
+    await app.replaceHelper("current", null);
+    const before = structuredClone(db.data);
+    db.faults.push({op: "write"});
+    await assert.rejects(app.confirm(health), /confirm_aborted/);
+    assert.deepEqual(db.data, before);
+    await assert.rejects(app.confirm(health), /stale_health/);
+    assert.equal((await (await open()).select()).id, stable);
+});
+
+async function restagePrevious(open) {
+    const original = packet("B"), first = await open();
+    const {id} = await first.stage(original);
+    await first.confirm(frame(await first.select()));
+    const current = await confirmVersion(open, "B2");
+    const app = await open();
+    assert.equal((await app.stage(original)).id, id);
+    return {app, id, current};
+}
+
+for (const mode of ["damaged current", "quarantine abort", "later damage"]) {
+    test(`an unconfirmed B cannot run from previous after restaging it: ${mode}`, async () => {
+        const {open, state, db} = await fixture();
+        const {app, id, current} = await restagePrevious(open);
+        const health = frame(await app.select());
+        assert.equal(health.id, id);
+        if (mode === "later damage") assert.equal((await (await open()).select()).id, current);
+        await app.replaceHelper("current", null);
+        if (mode === "quarantine abort") db.faults.push({op: "write"});
+        const choice = await (await open()).select();
+        assert.equal(choice.meta.version, "A");
+        assert.equal(choice.attempt, null);
+        if (mode === "quarantine abort") assert.equal(choice.fault.phase, "quarantine");
+        await assert.rejects(app.confirm(health), /stale_health/);
+        assert.equal((await (await open()).select()).meta.version, "A");
+        assert.ok(state().quarantined.includes(id));
+    });
+}
+
+for (const damaged of [false, true]) {
+    test(`a confirmed B must be unique and usable when old B is ${damaged ? "damaged" : "intact"}`, async () => {
+        const {open, state} = await fixture();
+        const {app, id} = await restagePrevious(open);
+        const health = frame(await app.select());
+        await app.replaceHelper("current", null);
+        if (damaged) await app.replaceHelper("previous", null);
+        await app.confirm(health);
+        assert.equal(state().current.id, id);
+        assert.equal(state().previous, null);
+        assert.ok(!state().quarantined.includes(id));
+        assert.equal((await (await open()).select()).id, id);
+    });
+}
+
+test("missing query cannot start a pending B through its previous copy", async () => {
+    const {open, db} = await fixture();
+    const {app, id} = await restagePrevious(open);
+    await app.replaceHelper("current", null);
+    const before = structuredClone(db.data), query = navigator.locks.query;
+    delete navigator.locks.query;
+    const choice = await (await open()).select();
+    assert.equal(choice.meta.version, "A");
+    assert.equal(choice.reason, "lock_query_required");
+    assert.deepEqual(db.data, before);
+    navigator.locks.query = query;
+    const next = await open();
+    const pending = await next.select();
+    assert.equal(pending.id, id);
+    await next.confirm(frame(pending));
+});
+
+test("a legacy journal listing current in quarantine must recover the usable previous version", async () => {
+    const {open, db} = await fixture();
+    const stable = await confirmVersion(open, "B");
+    const blocked = await confirmVersion(open, "B2");
+    db.data.get("state").quarantined.push(blocked);
+    assert.equal((await (await open()).select()).id, stable);
+    assert.equal((await (await open()).select()).id, stable);
+});
+
+test("the installed baseline cannot be staged as its own replacement", async () => {
+    const {open, db} = await fixture();
+    const {download} = await modulePromise;
+    const app = await open();
+    await assert.rejects(app.stage(await download("baseline")), /busy/);
+    assert.equal(db.data.size, 0);
+    assert.equal((await app.select()).meta.version, "A");
+    assert.equal(db.writes.length, 0);
+});
+
+test("a legacy unconfirmed attempt at the installed baseline cannot fall back to itself", async () => {
+    const {open, db, state} = await fixture();
+    const baseline = await (await modulePromise).download("baseline");
+    const id = digest(baseline.manifest), permit = crypto.randomUUID();
+    db.data.set("state", {generation: 2, pending: {id, packet: baseline, permit}, attempt: crypto.randomUUID(),
+        current: null, previous: null, quarantined: []});
+    db.data.set("permit", permit);
+    await assert.rejects((await open()).select(), /quarantined/);
+    assert.deepEqual(state().quarantined, [id]);
+    assert.equal(db.data.has("permit"), false);
+    await assert.rejects((await open()).select(), /quarantined/);
+});
+
 test("the previous holder cannot confirm even if the quarantine write failed", async () => {
     const {open, state, db} = await fixture();
     const old = await open(), rival = await open();
@@ -270,6 +425,27 @@ test("two failed writes never leave a granted pending combination for automatic 
     assert.equal(db.writes.filter(row => row.attempt).length, 1);
 });
 
+test("an aborted pending quarantine cannot trigger a second quarantine for damaged current", async () => {
+    const {open, db, state} = await fixture();
+    const stable = await confirmVersion(open, "B");
+    const damaged = await confirmVersion(open, "B2");
+    const app = await open();
+    const {id, generation} = await app.stage(packet("B3"));
+    await app.replaceHelper("current", null);
+    const before = state(), writes = db.writes.length;
+    db.faults.push({op: "write"}, {op: "write"});
+    const choice = await app.select();
+    assert.equal(choice.id, stable);
+    assert.equal(choice.generation, generation);
+    assert.equal(choice.attempt, null);
+    assert.equal(choice.fault.phase, "attempt");
+    assert.deepEqual(state(), before);
+    assert.equal(db.data.has("permit"), false);
+    assert.equal(db.writes.length, writes + 2);
+    assert.equal((await (await open()).select()).id, stable);
+    assert.deepEqual(state().quarantined, [id, damaged]);
+});
+
 test("a revoked permit and indeterminate quarantine stop the launch without another write", async () => {
     const {open, db} = await fixture();
     const first = await open(), rival = await open();
@@ -311,6 +487,55 @@ test("a bad fallback cannot be started", async () => {
     files.delete("baseline/Rule.dll");
     await assert.rejects(app.select(), /missing baseline/);
 });
+
+for (const fallback of ["B", "A"]) {
+    test(`a verified quarantine abort on damaged B2 allows a read-only fallback to ${fallback}`, async () => {
+        const {open, db, state} = await fixture();
+        await confirmVersion(open, "B");
+        const id = await confirmVersion(open, "B2");
+        const app = await open();
+        await app.replaceHelper("current", null);
+        if (fallback === "A") await app.replaceHelper("previous", null);
+        const before = structuredClone(db.data), writes = db.writes.length;
+        const generation = state().generation;
+        db.faults.push({op: "write"});
+        const choice = await (await open()).select();
+        assert.equal(choice.meta.version, fallback);
+        assert.equal(choice.attempt, null);
+        assert.equal(choice.generation, generation);
+        assert.equal(choice.reason, "missing_dependency");
+        assert.deepEqual(choice.fault, {phase: "quarantine", generation: generation + 1, id,
+            event: "abort", error: null});
+        assert.deepEqual(db.data, before);
+        assert.equal(db.writes.length, writes + 1);
+        assert.equal((await (await open()).select()).meta.version, fallback);
+        assert.ok(state().quarantined.includes(id));
+    });
+}
+
+for (const [reason, change] of [
+    ["failed read", null],
+    ["changed generation", data => ++data.get("state").generation],
+    ["changed previous bytes", data => data.get("state").previous.packet.rule[0] ^= 1]
+]) {
+    test(`quarantine abort with ${reason} stops without a fallback or another write`, async () => {
+        const {open, db} = await fixture();
+        await confirmVersion(open, "B");
+        const id = await confirmVersion(open, "B2");
+        await (await open()).replaceHelper("current", null);
+        const writes = db.writes.length;
+        db.faults.push({op: "write", after: change});
+        if (!change) db.faults.push({op: "read"});
+        await assert.rejects((await open()).select(), error => {
+            assert.match(error.message, /commit_unknown/);
+            assert.equal(error.fault.phase, "quarantine");
+            assert.equal(error.fault.id, id);
+            return true;
+        });
+        assert.equal(db.faults.length, 0);
+        assert.equal(db.writes.length, writes + 1);
+    });
+}
 
 test("attempt and revoke both abort: use the verified fallback without starting this candidate", async () => {
     for (const fallback of ["A", "B"]) {
@@ -405,6 +630,39 @@ test("missing query preserves pending bytes and runs only the verified prior sel
         assert.equal(next.generation, generation + 1);
     }
 });
+
+for (const fallback of ["B", "A", null]) {
+    test(`missing query with damaged B2 and pending B3 allows only ${fallback ?? "a stop"}`, async () => {
+        const {open, db, files} = await fixture();
+        await confirmVersion(open, "B");
+        await confirmVersion(open, "B2");
+        const app = await open();
+        const {id, generation} = await app.stage(packet("B3"));
+        await app.replaceHelper("current", null);
+        if (fallback !== "B") await app.replaceHelper("previous", null);
+        if (!fallback) files.delete("baseline/Rule.dll");
+        const before = structuredClone(db.data), writes = db.writes.length;
+        const query = navigator.locks.query;
+        delete navigator.locks.query;
+        const selection = (await open()).select();
+        if (fallback) {
+            const choice = await selection;
+            assert.equal(choice.meta.version, fallback);
+            assert.equal(choice.attempt, null);
+            assert.equal(choice.generation, generation);
+            assert.equal(choice.reason, "lock_query_required");
+            assert.deepEqual(choice.fault, {phase: "attempt", generation, id, event: "unavailable",
+                error: "lock_query_required"});
+        } else await assert.rejects(selection, /missing baseline/);
+        assert.deepEqual(db.data, before);
+        assert.equal(db.writes.length, writes);
+        navigator.locks.query = query;
+        const next = await open();
+        const selected = await next.select();
+        assert.equal(selected.id, id);
+        assert.equal(await next.confirm(frame(selected)), generation + 2);
+    });
+}
 
 test("losing query after selection cannot confirm or start a rival", async () => {
     const {open, state} = await fixture();

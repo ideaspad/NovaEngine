@@ -187,22 +187,54 @@ export async function openStore(app) {
     function quarantine(state, slot, change) {
         return commit("quarantine", state, {...change, quarantined: [...state.quarantined, slot.id]}, slot.id);
     }
+    function available(state, id) {
+        return id !== state.pending?.id && !state.quarantined.includes(id);
+    }
+    async function baseline(state) {
+        const choice = await verify(await download("baseline"));
+        check(available(state, choice.id), "quarantined");
+        return choice;
+    }
+    function history(state, expected) {
+        // Explicitly restaging an older package can put the same digest in
+        // two slots. Neither an active candidate nor an isolated version can
+        // become its own fallback through an old copy.
+        return [state.current, state.previous].filter((slot, index) =>
+            slot && available(state, slot.id) && (!expected || expected[index] === slot.id) &&
+            (index === 0 || slot.id !== state.current?.id));
+    }
+    // A new confirmation must not displace a usable older copy with a broken one.
+    async function verifiedHistory(slots) {
+        const invalid = [];
+        for (const slot of slots) {
+            try { return {slot, choice: await open(slot), invalid}; }
+            catch { invalid.push(slot.id); }
+        }
+        return {slot: null, invalid};
+    }
+    async function readOnlyFallback(state, reason, fault, slots = history(state)) {
+        const {choice} = await verifiedHistory(slots);
+        const selected = choice ?? await baseline(state);
+        return {...selected, generation: state.generation, attempt: null, reason, fault};
+    }
     // A receipt copied to another tab is not authority to confirm this launch.
-    let activeAttempt = null;
-    let releaseLease;
+    let owner = null;
     return {
         stage: packet => locked(async ({state}) => {
             check(canCheckLease(), "lock_query_required");
-            const {id} = await verify(packet);
+            const {id, meta} = await verify(packet);
             check(!state.pending && !state.attempt && state.current?.id !== id, "busy");
             check(!state.quarantined.includes(id), "quarantined");
+            // The installed baseline has no helper. Never grant a new attempt
+            // for those same bytes or a failed trial could isolate the baseline.
+            if (!meta.eligibility) check(id !== await hash(await bytes("baseline/manifest.json")), "busy");
             const pending = {packet, id, permit: crypto.randomUUID()};
             const next = await commit("ready", state, {pending}, id);
             return {generation: next.generation, id};
         }),
         select: () => locked(async ({state, permit}) => {
-            releaseLease?.();
-            activeAttempt = null;
+            owner?.release();
+            owner = null;
             let reason = null;
             let choice, fault;
             if (state.pending) {
@@ -211,10 +243,8 @@ export async function openStore(app) {
                     // Never enter an attempt that cannot be fenced. A ready
                     // packet may still be used later by a capable document.
                     check(!state.attempt, "lock_query_required");
-                    const previous = state.current ? await open(state.current) : await verify(await download("baseline"));
-                    const generation = state.generation;
-                    return {...previous, generation, attempt: null, reason: "lock_query_required",
-                        fault: {phase: "attempt", generation, id, event: "unavailable", error: "lock_query_required"}};
+                    return readOnlyFallback(state, "lock_query_required", {phase: "attempt",
+                        generation: state.generation, id, event: "unavailable", error: "lock_query_required"});
                 }
                 if (state.attempt || !permit || permit !== state.pending.permit) reason = "unconfirmed";
                 else {
@@ -231,8 +261,9 @@ export async function openStore(app) {
                         choice = null;
                     }
                     if (choice) {
-                        releaseLease = await holdLease(attempt);
-                        activeAttempt = attempt;
+                        owner = {id, generation: state.generation, attempt, permit,
+                            history: [state.current?.id, state.previous?.id],
+                            release: await holdLease(attempt)};
                     }
                 }
                 if (!choice) {
@@ -258,38 +289,55 @@ export async function openStore(app) {
                     }
                     try {
                         state = await quarantine(state, state.pending, {pending: null, attempt: null});
+                        permit = undefined;
                     } catch (error) {
                         const denied = await rollback(error, state, permit);
-                        fault ??= denied;
-                        // If a separate permit was revoked, the next launch
-                        // can retry quarantine without executing the candidate.
+                        // Preserve the pending journal exactly. In particular,
+                        // do not use a bad current image to trigger a second write.
+                        return readOnlyFallback(state, reason, fault ?? denied);
                     }
                 }
             }
-            while (!choice && state.current) {
-                try { choice = await open(state.current); }
+            const slots = history(state);
+            while (!choice && slots.length) {
+                const current = slots.shift();
+                try { choice = await open(current); }
                 catch (err) {
                     reason = err.message;
-                    state = await quarantine(state, state.current, {current: state.previous, previous: null});
+                    try {
+                        state = await quarantine(state, current, {current: slots[0] ?? null, previous: null});
+                        permit = undefined;
+                    } catch (error) {
+                        const denied = await rollback(error, state, permit);
+                        return readOnlyFallback(state, reason, fault ?? denied, slots);
+                    }
                 }
             }
-            choice ??= await verify(await download("baseline"));
-            return {...choice, generation: state.generation, attempt: activeAttempt, reason, fault};
+            choice ??= await baseline(state);
+            return {...choice, generation: state.generation, attempt: owner?.attempt ?? null, reason, fault};
         }),
-        confirm: health => locked(async ({state, permit}) => {
-            check(state.pending && permit && permit === state.pending.permit && activeAttempt &&
-                state.attempt === activeAttempt && state.attempt === health?.attempt &&
-                state.generation === health.generation && health.frame === 1 &&
-                health.id === state.pending.id, "stale_health");
-            const attempt = activeAttempt;
-            activeAttempt = null;
-            try { await requireLease(attempt, "stale_health"); }
-            finally { releaseLease(); }
-            await open(state.pending);
-            const next = await commit("confirm", state, {previous: state.current,
-                current: state.pending, attempt: null, pending: null}, health.id);
-            return next.generation;
-        }),
+        confirm: async health => {
+            // Consume a matching receipt before the first await. A failed lock
+            // request or journal read must end this instance's one opportunity.
+            const {id, generation, attempt, frame} = health ?? {};
+            const claim = owner;
+            check(claim && claim.id === id && claim.generation === generation &&
+                claim.attempt === attempt && frame === 1, "stale_health");
+            owner = null;
+            try {
+                return await locked(async ({state, permit}) => {
+                    check(permit && permit === claim.permit && permit === state.pending?.permit &&
+                        state.pending.id === id && state.attempt === attempt && state.generation === generation,
+                        "stale_health");
+                    await open(state.pending);
+                    const {slot, invalid} = await verifiedHistory(history(state, claim.history));
+                    await requireLease(attempt, "stale_health");
+                    const next = await commit("confirm", state, {previous: slot, current: state.pending,
+                        quarantined: [...state.quarantined, ...invalid], attempt: null, pending: null}, id);
+                    return next.generation;
+                });
+            } finally { claim.release(); }
+        },
         // Fault injection mutates only persisted bytes. The selectors, trust
         // root and launch receipts are exactly the same as on the happy path.
         replaceHelper: (slot, bytes) => locked(async ({state}) => {
