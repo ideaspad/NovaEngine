@@ -30,6 +30,7 @@
 /tests/play/desktop/late_confirm/** text=auto eol=lf
 /tests/play/desktop/store_cut/** text=auto eol=lf
 /tests/play/desktop/commit_outcome/** text=auto eol=lf
+/tests/play/desktop/confirm_prepared/** text=auto eol=lf
 # Scaled-window captures and badge fault traces bind these source bytes.
 /tests/play/acceptance/desktop.py text eol=lf
 /tests/play/flow/render/gpu.py text eol=lf
@@ -51,6 +52,7 @@
 /tests/play/targets/windows/reopen/Reopen.csproj text eol=lf
 /hosts/windows/application/Entry.cs text eol=lf
 /hosts/windows/application/FrameLoop.cs text eol=lf
+/hosts/windows/application/Launcher.cs text eol=lf
 /hosts/windows/application/window/*.cs text eol=lf
 
 # Preserve the Windows files used by the recorded samples.

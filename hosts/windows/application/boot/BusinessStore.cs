@@ -19,6 +19,8 @@ internal sealed class BusinessStore
 
     private readonly string root;
     private readonly BusinessImage installed;
+    private State? selectedAttempt;
+    private string? confirmationDraft;
     private string Journal => Path.Combine(root, "selection.json");
     private string SlotPath(Guid id) => Path.Combine(root, id.ToString("N"));
 
@@ -68,13 +70,87 @@ internal sealed class BusinessStore
         return state;
     }
 
-    private State Commit(State change, string step)
+    private static State Advance(State change)
     {
         var next = change with { Generation = checked(change.Generation + 1) };
         Require(next.Quarantined.Length <= 4096, "quarantine_full");
+        return next;
+    }
+
+    private static State Confirmed(State state) =>
+        state with { Previous = state.Current, Current = state.Ready, Ready = null, Attempt = null };
+
+    private string DraftPath(string step) => Path.Combine(root, step + "-" + Guid.NewGuid().ToString("N") + ".next");
+
+    // Only the realtime launcher requests this work, after the attempt is durable.
+    // This private file has no authority. No writer lock or shared state is changed.
+    internal void PrepareConfirmation(Launch launch)
+    {
+        if (launch.Attempt is not { } attempt || selectedAttempt is not { } state ||
+            state.Attempt != attempt || state.Generation != launch.Generation ||
+            state.Ready?.Manifest != launch.Image.Digest || confirmationDraft != null) return;
+
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(Advance(Confirmed(state)));
+        string path = DraftPath("confirm");
+        try
+        {
+            using var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            confirmationDraft = path;
+            file.Write(bytes);
+            file.Flush(flushToDisk: true);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            DiscardConfirmation();
+        }
+    }
+
+    internal void DiscardConfirmation()
+    {
+        if (confirmationDraft is not { } path) return;
+        confirmationDraft = null;
+        try
+        {
+            Plain(path);
+            File.Delete(path);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            // A leftover .next is never a selection. Do not mask the launch error.
+        }
+    }
+
+    private string? TakeConfirmation(byte[] expected)
+    {
+        if (confirmationDraft is not { } path) return null;
+        try
+        {
+            if (Read(path, 1 << 20).AsSpan().SequenceEqual(expected))
+            {
+                // Once the rename is attempted its outcome may be unknown. Never
+                // retry it, or clean up a path that has already been handed off.
+                confirmationDraft = null;
+                return path;
+            }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            // A missing or unreadable draft falls back to the ordinary durable write.
+        }
+        DiscardConfirmation();
+        return null;
+    }
+
+    private State Commit(State change, string step)
+    {
+        var next = Advance(change);
         var bytes = JsonSerializer.SerializeToUtf8Bytes(next);
-        string temp = Path.Combine(root, step + "-" + Guid.NewGuid().ToString("N") + ".next");
-        Write(temp, bytes);
+        string? temp = step == "confirm" ? TakeConfirmation(bytes) : null;
+        if (temp == null)
+        {
+            temp = DraftPath(step);
+            Write(temp, bytes);
+        }
         File.Move(temp, Journal, overwrite: true);
         return next;
     }
@@ -149,6 +225,7 @@ internal sealed class BusinessStore
                     var attempt = Guid.NewGuid();
                     Permit(writer, attempt);
                     var committed = Commit(state with { Attempt = attempt }, "attempt");
+                    selectedAttempt = committed;
                     return new Launch(next, committed.Generation, attempt, null);
                 }
                 catch (Exception error) when (error is IOException or UnauthorizedAccessException)
@@ -180,6 +257,6 @@ internal sealed class BusinessStore
         Require(state.Ready != null && state.Attempt == attempt && Permit(writer) == attempt &&
                 state.Generation == launch.Generation && state.Ready.Manifest == launch.Image.Digest, "stale_health");
         Require(TryOpen(state.Ready) != null, "candidate_changed");
-        Commit(state with { Previous = state.Current, Current = state.Ready, Ready = null, Attempt = null }, "confirm");
+        Commit(Confirmed(state), "confirm");
     }
 }

@@ -24,13 +24,25 @@ def instrument(raw):
     write = b"        Write(temp, bytes);"
     move = b"        File.Move(temp, Journal, overwrite: true);"
     nl = b"\r\n" if b"\r\n" in raw else b"\n"
-    require(raw.count(write) == raw.count(move) == raw.count(write + nl + move) == 1, "ambiguous journal commit")
+    require(raw.count(write) == raw.count(move) == 1, "ambiguous journal commit")
 
     def hook(point):
         return b'        Outcome.Fault(step, "' + point + b'", Journal, next.Attempt);'
 
-    return raw.replace(write + nl + move, nl.join((hook(b"before-write"), write, hook(b"before-move"),
-                                                 move, hook(b"after-move"))))
+    old = write + nl + move
+    legacy_temp = b'        string temp = Path.Combine(root, step + "-" + Guid.NewGuid().ToString("N") + ".next");'
+    if b"TakeConfirmation" not in raw and raw.count(legacy_temp + nl + old) == 1:
+        return raw.replace(old, nl.join((hook(b"before-write"), write, hook(b"before-move"),
+                                        move, hook(b"after-move"))))
+    # The optional draft skips the write, never the move. Keep before-write
+    # inside the braced fallback so instrumentation cannot change control flow.
+    prefix = (b'        string? temp = step == "confirm" ? TakeConfirmation(bytes) : null;',
+              b"        if (temp == null)", b"        {", b"            temp = DraftPath(step);")
+    fallback = (*prefix, b"    " + write, b"        }")
+    region = nl.join((*fallback, move))
+    require(raw.count(region) == 1, "ambiguous journal commit")
+    return raw.replace(region, nl.join((*prefix, b"    " + hook(b"before-write"), *fallback[-2:],
+                                        hook(b"before-move"), move, hook(b"after-move"))))
 
 
 def inputs(public, pin, builds):

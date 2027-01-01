@@ -20,15 +20,41 @@ class Contracts(unittest.TestCase):
     def test_only_one_pair_of_operations_can_be_instrumented(self):
         write = b"        Write(temp, bytes);"
         move = b"        File.Move(temp, Journal, overwrite: true);"
+        temp = b'        string temp = Path.Combine(root, step + "-" + Guid.NewGuid().ToString("N") + ".next");'
         for nl in (b"\n", b"\r\n"):
-            original = nl.join((b"before", write, move, b"after"))
+            original = nl.join((temp, write, move, b"after"))
             edited = run.instrument(original).splitlines(keepends=True)
             self.assertEqual(b"".join(edited[::2]), original)
             for hook, point in zip(edited[1::2], (b"before-write", b"before-move", b"after-move"), strict=True):
                 self.assertIn(point, hook)
-            for raw in [original * 2, move, write, nl.join((move, write))]:
+            for raw in [original * 2, move, write, nl.join((move, write)),
+                        nl.join((temp, b"        if (temp == null)", write, move)),
+                        nl.join((b"        if (TakeConfirmation(bytes) == null)", write, move))]:
                 with self.assertRaisesRegex(ValueError, "ambiguous"):
                     run.instrument(raw)
+
+    def test_draft_fallback_preserves_braces_and_has_one_common_move(self):
+        source = (run.BOOT / "BusinessStore.cs").read_bytes().replace(b"\r\n", b"\n")
+        for nl in (b"\n", b"\r\n"):
+            raw = source.replace(b"\n", nl)
+            lines = run.instrument(raw).splitlines(keepends=True)
+            hooks = [i for i, line in enumerate(lines) if b"Outcome.Fault(" in line]
+            self.assertEqual(len(hooks), 3)
+            pre, before, after = hooks
+            self.assertIn(b"before-write", lines[pre])
+            self.assertEqual(lines[pre + 1].strip(), b"Write(temp, bytes);")
+            self.assertEqual(lines[pre + 2].strip(), b"}")
+            self.assertEqual(before, pre + 3)
+            self.assertIn(b"before-move", lines[before])
+            self.assertIn(b"File.Move(temp, Journal", lines[before + 1])
+            self.assertEqual(after, before + 2)
+            self.assertIn(b"after-move", lines[after])
+            self.assertEqual(b"".join(line for i, line in enumerate(lines) if i not in hooks), raw)
+            for changed in (raw * 2, raw.replace(b"if (temp == null)", b"if (temp != null)"),
+                            raw.replace(b"Write(temp, bytes);", b"Write(temp, bytes); return;"),
+                            raw.replace(b"TakeConfirmation(bytes)", b"null")):
+                with self.assertRaisesRegex(ValueError, "ambiguous"):
+                    run.instrument(changed)
 
     def test_unknown_attempt_forbids_same_process_fallback(self):
         event = dict(pid=9, cpuOnly=True, hostPin=PINS["host"], mode="attempt-after-move",

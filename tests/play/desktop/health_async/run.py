@@ -16,7 +16,7 @@ finally:
     del sys.path[0]
 
 CASES = {"command": None, "live": None, "close": None, "command-move": "confirm",
-         "poll-move": "poll", "close-move": "dispose", "store-failure": "confirm"}
+         "poll-move": "poll", "close-move": "dispose", "store-failure": "confirm", "abort-startup": None}
 
 
 def instrument(source):
@@ -33,6 +33,13 @@ def instrument(source):
 
 
 def sources():
+    launcher = (HOST / "Launcher.cs").read_text(encoding="utf-8")
+    boundaries = ["using var boot = BusinessBoot.Open(Config.Root, saveRoot);",
+                  "#if !NOVA_PACK_ONLY\n            if (session == null)\n#endif\n                boot.PrepareRealtime();",
+                  "using var game = boot.Create();", "game.Start(info);", "boot.FinishPreparation();",
+                  "using (var window = new Surface("]
+    require(all(launcher.count(token) == 1 for token in boundaries)
+            and sorted(boundaries, key=launcher.index) == boundaries, "review preparation boundary")
     loop = (HOST / "FrameLoop.cs").read_text(encoding="utf-8")
     sequence = ["game.Presented(receipt.Completion);", "if (++Frames == 1)",
                 "if (realtime == null) boot.Confirm(receipt.Completion);",
@@ -42,6 +49,7 @@ def sources():
             "review FrameLoop integration")
     boot = (HOST / "boot/BusinessBoot.cs").read_bytes()
     return {"BusinessBoot.original": boot, "BusinessBoot.cs": instrument(boot),
+            "Launcher.original": (HOST / "Launcher.cs").read_bytes(),
             "FrameLoop.original": (HOST / "FrameLoop.cs").read_bytes(),
             "BusinessFormat.cs": (HOST / "boot/BusinessFormat.cs").read_bytes(),
             **{name: (HERE / name).read_bytes() for name in ("Probe.cs", "Health.csproj", "run.py")}}
@@ -50,8 +58,16 @@ def sources():
 def verify(out, name):
     row = json.loads((out / (name + ".log")).read_bytes())
     root = out / "cases" / name / "business"
+    if name == "abort-startup":
+        require(row["mode"] == name and row["commits"] == 0 and row["discarded"] == 1
+                and row["preparer"] > 0 and row["preparer"] != row["caller"] and row["blockedMs"] >= 200
+                and not any(root.iterdir()) and not row["writes"] and row["surfaced"] is None,
+                "startup cleanup missing or premature")
+        return row
     require(row["mode"] == name and row["surfaced"] == CASES[name] and row["commits"] == 1,
             "missing or repeated confirmation")
+    require(row["preparer"] == 0 if name.startswith("command") else
+            row["preparer"] > 0 and row["preparer"] != row["caller"], "wrong preparation thread")
     if name == "store-failure":
         require(not row["writes"] and not any(root.iterdir()) and row["returnedMs"] is None, "late store")
         return row

@@ -17,6 +17,8 @@ internal sealed class BusinessStore
     internal sealed record Launch(BusinessImage Image, long Generation, Guid? Attempt, string? Reason);
     internal BusinessStore(string root, BusinessImage image) { }
     internal Launch Select() => throw new NotSupportedException();
+    internal void PrepareConfirmation(Launch launch) => Probe.Prepare(launch);
+    internal void DiscardConfirmation() => Probe.Discard();
     internal void Confirm(Launch launch) => Probe.Commit(launch);
 }
 
@@ -24,10 +26,13 @@ internal static class Probe
 {
     private const BindingFlags Hidden = BindingFlags.Instance | BindingFlags.NonPublic;
     private static readonly ManualResetEventSlim entered = new(), release = new(), ready = new();
+    private static readonly ManualResetEventSlim preparing = new(), allowPreparation = new();
     private static readonly List<string> writes = [];
     private static readonly IOException rejected = new("store_failure");
     private static readonly Guid attempt = Guid.NewGuid();
-    private static int caller, recorder, commits, polls;
+    private static int caller, preparer, recorder, commits, polls;
+    private static int discarded;
+    private static string draft = "";
     private static long? returnedMs;
     private static long blockedMs;
     private static DateTime confirmed;
@@ -37,11 +42,31 @@ internal static class Probe
     private static bool Command => mode.StartsWith("command", StringComparison.Ordinal);
     private static bool BlockMove => mode.EndsWith("-move", StringComparison.Ordinal);
     private static bool Closing => mode.StartsWith("close", StringComparison.Ordinal);
+    private static bool Aborting => mode == "abort-startup";
+
+    internal static void Prepare(BusinessStore.Launch launch)
+    {
+        Require(!Command && preparer == 0 && launch.Attempt == attempt &&
+                Environment.CurrentManagedThreadId != caller, "wrong_preparation");
+        preparer = Environment.CurrentManagedThreadId;
+        preparing.Set();
+        Require(allowPreparation.Wait(5000), "stuck_preparation");
+        if (Aborting) File.WriteAllBytes(draft, [1]);
+    }
+
+    internal static void Discard()
+    {
+        if (!Aborting || preparer == 0) return;
+        Require(Environment.CurrentManagedThreadId == caller && allowPreparation.IsSet &&
+                File.Exists(draft) && ++discarded == 1, "discard_before_preparation");
+        File.Delete(draft);
+    }
 
     internal static void Commit(BusinessStore.Launch launch)
     {
         Require(Environment.CurrentManagedThreadId == caller && ++commits == 1 &&
-                launch.Attempt == attempt && launch.Generation == 2, "wrong_commit");
+                launch.Attempt == attempt && launch.Generation == 2 &&
+                (Command ? preparer == 0 : preparer != 0 && allowPreparation.IsSet), "wrong_commit");
         if (mode == "store-failure") throw rejected;
         confirmed = DateTime.UtcNow;
     }
@@ -68,10 +93,30 @@ internal static class Probe
         var manifest = new BusinessManifest(Schema, "B", Entry, Hash([1]), Hash([2]), baseline);
         var image = new BusinessImage(manifest, [1], [3], []);
         var launch = new BusinessStore.Launch(image, 2, attempt, null);
+        using (var stable = (BusinessBoot)Activator.CreateInstance(typeof(BusinessBoot), Hidden, null,
+            [save, new BusinessStore(save, image), launch with { Attempt = null }], null)!)
+        {
+            stable.PrepareRealtime();
+            stable.FinishPreparation();
+            Require(preparer == 0 && commits == 0, "prepared_stable_version");
+        }
         var boot = (BusinessBoot)Activator.CreateInstance(typeof(BusinessBoot), Hidden, null,
             [save, new BusinessStore(save, image), launch], null)!;
         Invalid(() => boot.ConfirmRealtime(1));
+        if (!Command)
+        {
+            boot.PrepareRealtime();
+            Require(preparing.Wait(5000) && commits == 0, "preparation_missed");
+            Invalid(boot.PrepareRealtime);
+            if (Aborting) return boot;
+        }
         typeof(BusinessBoot).GetField("started", Hidden)!.SetValue(boot, true);
+        if (!Command)
+        {
+            Invalid(() => boot.ConfirmRealtime(17));
+            allowPreparation.Set();
+        }
+        boot.FinishPreparation();
         Invalid(() => boot.ConfirmRealtime(0));
         return boot;
     }
@@ -122,6 +167,15 @@ internal static class Probe
     {
         caller = Environment.CurrentManagedThreadId;
         var boot = Fixture(save);
+        if (Aborting)
+        {
+            var clock = Stopwatch.StartNew();
+            ready.Set();
+            boot.Dispose();
+            blockedMs = clock.ElapsedMilliseconds;
+            Require(discarded == 1 && !File.Exists(draft) && commits == 0, "abandoned_draft");
+            return;
+        }
         boot.CheckDiagnostic();
         try { Confirm(boot); }
         catch (Exception e) when (ReferenceEquals(e, rejected) && mode == "store-failure") { surfaced = stage; }
@@ -140,6 +194,13 @@ internal static class Probe
         try
         {
             if (mode == "store-failure") return;
+            if (Aborting)
+            {
+                Require(ready.Wait(5000), "did_not_start_cleanup");
+                Thread.Sleep(250);
+                Require(!window.IsCompleted && discarded == 0 && commits == 0, "cleanup_did_not_wait");
+                return;
+            }
             Require(entered.Wait(5000), "did_not_enter_record");
             if (!Command) Require(ready.Wait(2000), "poll_or_confirmation_blocked");
             Thread.Sleep(1000);
@@ -148,6 +209,7 @@ internal static class Probe
         }
         finally
         {
+            if (Aborting) allowPreparation.Set();
             release.Set();
             window.GetAwaiter().GetResult();
         }
@@ -158,6 +220,7 @@ internal static class Probe
         mode = args[0];
         string root = Directory.CreateDirectory(Path.Combine(args[1], "business")).FullName;
         string target = Path.Combine(root, "health-00.json");
+        draft = Path.Combine(root, "fixture.next");
         // Observe the original OS error across the Task boundary, including object identity.
         AppDomain.CurrentDomain.FirstChanceException += (_, e) =>
         {
@@ -168,6 +231,14 @@ internal static class Probe
         using (var blocker = BlockMove
             ? File.Open(target, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None) : null)
             Watch(args[1], target);
+        if (Aborting)
+        {
+            Require(blockedMs >= 200 && writes.Count == 0 && Directory.GetFiles(root).Length == 0,
+                    "aborted_startup_wrote_diagnostics");
+            Console.WriteLine(JsonSerializer.Serialize(new { mode, commits, caller, preparer, discarded,
+                blockedMs, surfaced, writes, pid = Environment.ProcessId }));
+            return;
+        }
         string? expected = mode switch
         {
             "command-move" or "store-failure" => "confirm", "poll-move" => "poll",
@@ -187,7 +258,7 @@ internal static class Probe
             Require(row.GetProperty("attempt").GetGuid() == attempt &&
                     row.GetProperty("confirmUtc").GetDateTime() >= confirmed, "receipt_before_confirmation");
         }
-        Console.WriteLine(JsonSerializer.Serialize(new { mode, commits, caller, recorder, polls, blockedMs,
+        Console.WriteLine(JsonSerializer.Serialize(new { mode, commits, caller, preparer, recorder, polls, blockedMs,
             returnedMs, surfaced, writes, attempt, pid = Environment.ProcessId, error = originalError?.HResult }));
     }
 }

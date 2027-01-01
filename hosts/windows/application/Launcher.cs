@@ -45,6 +45,10 @@ internal static class Launcher
             stage = "installation";
             string saveRoot = Config.UserDirectory();
             using var boot = BusinessBoot.Open(Config.Root, saveRoot);
+#if !NOVA_PACK_ONLY
+            if (session == null)
+#endif
+                boot.PrepareRealtime();
             var app = Config.Read(boot);
             stage = "business";
             using var game = boot.Create();
@@ -55,6 +59,9 @@ internal static class Launcher
 #endif
                 info = info with { SincePresentationNs = timing.Read };
             game.Start(info);
+            // Overlap a new candidate's private journal flush with loading. Never
+            // wait for that task between two visible frames.
+            boot.FinishPreparation();
             stage = "window";
             int width = app.Width, height = app.Height, divisor = 0, phaseX = 0, phaseY = 0;
             bool passive = false;

@@ -17,6 +17,7 @@ internal sealed class BusinessBoot : IDisposable
     private readonly BusinessStore store;
     private readonly BusinessStore.Launch launch;
     private bool created, started, finished;
+    private Task? preparation;
     private Task? diagnostic;
     private BusinessManifest Manifest => launch.Image.Manifest;
 
@@ -48,6 +49,20 @@ internal sealed class BusinessBoot : IDisposable
         return new BusinessBoot(saveRoot, store, store.Select());
     }
 
+    internal void PrepareRealtime()
+    {
+        Require(!created && !finished && preparation == null, "health_invalid");
+        if (launch.Attempt != null)
+            preparation = Task.Run(() => store.PrepareConfirmation(launch));
+    }
+
+    internal void FinishPreparation()
+    {
+        var pending = preparation;
+        preparation = null;
+        pending?.GetAwaiter().GetResult();
+    }
+
     internal IApplication Create()
     {
         Require(!created && !finished, "entry_already_called");
@@ -65,7 +80,7 @@ internal sealed class BusinessBoot : IDisposable
 
     private byte[] ConfirmSelection(ulong firstPresentedSubmission)
     {
-        Require(started && !finished && firstPresentedSubmission != 0, "health_invalid");
+        Require(started && !finished && preparation == null && firstPresentedSubmission != 0, "health_invalid");
         finished = true;
         store.Confirm(launch);
         // A local diagnostic receipt, not an authorization or a command channel.
@@ -132,6 +147,8 @@ internal sealed class BusinessBoot : IDisposable
     public void Dispose()
     {
         finished = true;
+        try { FinishPreparation(); }
+        finally { store.DiscardConfirmation(); }
         FinishDiagnostic();
     }
 }
