@@ -129,7 +129,7 @@ class _RealtimeWindow:
     _profile: str
     _schema: str
 
-    def __init__(self, app, work, canvas=(960, 540), *, local=None):
+    def __init__(self, app, work, canvas=(960, 540), *, local=None, expected_business=None):
         self.exe = _executable(app)
         self.app, self.work = self.exe.parent, Path(work).resolve()
         self.local = Path(local).resolve() if local is not None else self.work / "local"
@@ -146,6 +146,9 @@ class _RealtimeWindow:
                 and namespace == self.exe.stem.lower() and config["profile"] == self._profile
                 and (config["width"], config["height"]) == self.canvas, "unexpected application profile or canvas")
         self.save_root = self.local / "Nova" / namespace / self._profile
+        self.expected_business = expected_business
+        if expected_business is not None:
+            probe.business_identity(self.app, expected_business)
         self.trace = dict(schema=self._schema, profile=self._profile, app=str(self.app), argv=[str(self.exe)],
                           local=str(self.local), saveRoot=str(self.save_root), canvas=self.canvas,
                           exePin=probe.digest(self.exe), manifestPin=probe.digest(self.app / "business/manifest.json"),
@@ -300,7 +303,8 @@ class _RealtimeWindow:
             self._alive()
             require(api.foreground() == self.hwnd, "player lost foreground before first frame")
             try:
-                self.trace.update(probe.health(self._child, self.save_root, self.work))
+                self.trace.update(probe.health(self._child, self.save_root, self.work,
+                                              expected_business=self.expected_business))
                 break
             except FileNotFoundError:
                 require(monotonic() < deadline, "no matching health receipt in isolated save")

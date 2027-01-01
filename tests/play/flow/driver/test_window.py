@@ -254,23 +254,76 @@ class CaptureTests(unittest.TestCase):
         self.assertFalse(saved["closed"])
         self.assertEqual(saved["logs"]["replies.jsonl"], sha256(b"failed\n").hexdigest())
 
-    def test_redirected_child_raw_transcript_and_exit(self):
-        # Test actual stdio with a CPU-only echo process. No window, GPU,
-        # game or test signing key is required.
+    def hello(self, pid):
         zero = sha256(b"").hexdigest()
-        files = ("Nova.Desktop.dll", "business/Game.Business.dll", "business/manifest.json")
+        files = ("Nova.Desktop.dll", "business/Game.Business.dll")
         for name in files:
             path = self.app / name
             path.parent.mkdir(exist_ok=True)
             path.write_bytes(b"")
-        hello = dict(ok=True, hwnd=1, passive=True, width=4, height=2,
-                     logicalWidth=8, logicalHeight=4, phaseX=1, phaseY=0, divisor=2,
-                     host=dict(sha256=zero, moduleSha256=zero, manifestSha256=zero))
+        manifest = dict(version="A", entry="Project.Game", baselineSha256="f"*64, moduleSha256=zero,
+                        baseline=dict(profile="preview", application="demo"))
+        source = self.app / "business/manifest.json"
+        source.write_bytes(json.dumps(manifest).encode())
+        pin = sha256(source.read_bytes()).hexdigest()
+        return dict(ok=True, hwnd=1, passive=True, width=4, height=2,
+                    logicalWidth=8, logicalHeight=4, phaseX=1, phaseY=0, divisor=2,
+                    version="A", profile="preview", application="demo", session="first", pid=pid, recovery=None,
+                    identity=dict(session="first", buildId=pin, runtimeId=pid),
+                    host=dict(sha256=zero, moduleSha256=zero, manifestSha256=pin, baselineSha256="f"*64))
+
+    def test_updated_start_keeps_host_and_must_match_the_session(self):
+        self.w.pid = 43
+        self.w.start = self.hello(43)
+        self.w._check_business()
+        old = self.w.start["host"]["manifestSha256"]
+        update = ("B", "a"*64, "b"*64)
+        self.w.expected_business = update
+        with self.assertRaisesRegex(ValueError, "loaded host"):
+            self.w._check_business()
+        self.w.start.update(version="B")
+        self.w.start["host"].update(moduleSha256=update[1], manifestSha256=update[2])
+        with self.assertRaisesRegex(ValueError, "session"):
+            self.w._check_business()
+        self.w.start["identity"]["buildId"] = update[2]
+        self.w._check_business()
+        for obj, key, value in ((self.w.start["host"], "sha256", "e"*64),
+                                (self.w.start["host"], "baselineSha256", "d"*64),
+                                (self.w.start, "version", "A"),
+                                (self.w.start, "profile", "pack"),
+                                (self.w.start["identity"], "buildId", old),
+                                (self.w.start["identity"], "runtimeId", 42),
+                                (self.w.start["identity"], "session", "retired")):
+            with patch.dict(obj, {key: value}), self.assertRaises(ValueError):
+                self.w._check_business()
+        self.w.expected_business = None
+        with self.assertRaises(ValueError):
+            self.w._check_business()
+
+    def test_receipt_must_match_first_display_and_active_session(self):
+        hello = self.w.start = dict(self.hello(61), saveRoot=str(self.work))
+        self.w.last = 123
+        record = {k: hello[k] for k in ("version", "recovery", "application", "profile", "pid")}
+        record.update(submission=123, **hello["host"])
+        with patch.object(driver.probe, "observe", return_value={}), \
+                patch.object(driver.probe, "health", return_value={"health": record}):
+            driver.Window._probe(self.w)
+            for change in (dict(submission=122), dict(pid=17), dict(recovery="unconfirmed"),
+                           dict(moduleSha256="f"*64), dict(profile="pack"), dict(version="B")):
+                with patch.dict(record, change), self.assertRaisesRegex(ValueError, "health receipt"):
+                    driver.Window._probe(self.w)
+
+    def test_redirected_child_raw_transcript_and_exit(self):
+        # Test actual stdio with a CPU-only echo process. No window, GPU,
+        # game or test signing key is required.
+        hello = self.hello(0)
         code = f"""
 import json, os, sys
 config = json.load(open(sys.argv[1], encoding="utf-8"))
 assert config["passive"] and not config["control"] and not os.listdir(config["out"])
-print(json.dumps(dict({hello!r}, pid=os.getpid(), saveRoot=os.environ["LOCALAPPDATA"])), flush=True)
+hello = dict({hello!r}, pid=os.getpid(), saveRoot=os.path.join(os.environ["LOCALAPPDATA"], "Nova", "demo", "preview"))
+hello["identity"]["runtimeId"] = hello["pid"]
+print(json.dumps(hello), flush=True)
 assert json.loads(input())["number"] == 1
 print(json.dumps({reply(1)!r}), flush=True)
 assert input() == "stop"
@@ -295,7 +348,7 @@ print(json.dumps(dict(ok=True, closed=True, frames=1)), flush=True)
         raw = [json.loads(line) for line in (self.work / "replies.jsonl").read_bytes().splitlines()]
         self.assertEqual(raw, [log["start"], reply(1), log["exit"]])
         self.assertEqual(log["pid"], raw[0]["pid"])
-        self.assertEqual(log["local"], raw[0]["saveRoot"])
+        self.assertEqual(Path(log["local"]) / "Nova/demo/preview", Path(raw[0]["saveRoot"]))
         self.assertTrue(log["closed"])
         self.assertEqual(log["returncode"], 0)
 

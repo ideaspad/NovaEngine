@@ -32,6 +32,7 @@ def _load(path):
 
 
 desktop = _load(PLAY / "acceptance/desktop.py")
+probe = _load(PLAY / "flow/player/player_probe.py")
 require, _ok = desktop._require, desktop._ok
 
 
@@ -116,16 +117,19 @@ class Window(desktop.Window):
     """
 
     def __init__(self, app, work, canvas=(960, 540), divisor=1, phase=(0, 0), discovery=None, *,
-                 local=None, passive=True, control=False, floating=None):
+                 local=None, passive=True, control=False, floating=None, expected_business=None):
         app = Path(app).resolve(strict=True)
         if app.is_dir():
             entries = list(app.glob("*.exe"))
             require(len(entries) == 1, "expected one installed apphost")
             app = entries[0].resolve(strict=True)
         self.exe, self.app = app, app.parent
+        self.expected_business = expected_business
         require(app.is_file() and app.suffix.lower() == ".exe", "expected an installed apphost")
         require(json.loads((self.app / "application.json").read_bytes())["profile"] == "preview",
                 "only a preview can open a development session")
+        if expected_business is not None:
+            probe.business_identity(self.app, expected_business)
         self.work = Path(work).resolve()
         self.out = self.work / "output"
         self.local = Path(local).resolve() if local is not None else self.work / "local"
@@ -258,16 +262,26 @@ class Window(desktop.Window):
                 (self.start["logicalWidth"], self.start["logicalHeight"]) == self.canvas and
                 (self.start["phaseX"], self.start["phaseY"]) == self.phase and
                 self.start["divisor"] == self.divisor, "unexpected presentation transform")
-        require(Path(self.start["saveRoot"]).resolve().is_relative_to(self.local), "wrong user data location")
-        host = self.start["host"]
-        require(host["sha256"] == _pin(self.app / "Nova.Desktop.dll") and
-                host["moduleSha256"] == _pin(self.app / "business/Game.Business.dll") and
-                host["manifestSha256"] == _pin(self.app / "business/manifest.json"),
-                "loaded host or business differs from installed A")
+        require(Path(self.start["saveRoot"]).resolve() == self.local / "Nova" / self.exe.stem.lower() / "preview",
+                "wrong user data location")
+        self._check_business()
         if self.discovery is not None:
             actual = self.start["discovery"]
             require(actual == self.discovery, "changed version")
         self._place(before)
+
+    def _check_business(self):
+        manifest, expected = probe.business_identity(self.app, self.expected_business)
+        host, identity = self.start["host"], self.start["identity"]
+        require(host["sha256"] == _pin(self.app / "Nova.Desktop.dll")
+                and host["baselineSha256"] == manifest["baselineSha256"]
+                and self.start["application"] == manifest["baseline"]["application"]
+                and self.start["profile"] == manifest["baseline"]["profile"] == "preview"
+                and (self.start["version"], host["moduleSha256"], host["manifestSha256"]) == expected,
+                "loaded host or business differs from expectation")
+        require(identity["session"] == self.start["session"] and self.start["session"]
+                and identity["runtimeId"] == self.pid and identity["buildId"] == expected[2],
+                "unexpected business session")
 
     def __enter__(self):
         require(self._child is None, "use a new Window for each launch")
@@ -366,10 +380,15 @@ class Window(desktop.Window):
         return deepcopy(f)
 
     def _probe(self):
-        probe = _load(PLAY / "flow/player/player_probe.py")
         self.trace.update(probe=probe.observe(self._child, self.exe, profile="preview"))
-        self.trace.update(probe.health(self._child, Path(self.start["saveRoot"]), self.work))
-        require(self.trace["health"]["submission"] == self.last, "health receipt is not from first presentation")
+        self.trace.update(probe.health(self._child, Path(self.start["saveRoot"]), self.work,
+                                       expected_business=self.expected_business))
+        health = self.trace["health"]
+        require(health["submission"] == self.last, "health receipt is not from first presentation")
+        require(all(health[k] == self.start[k] for k in ("version", "recovery", "application", "profile", "pid"))
+                and all(health[k] == self.start["host"][k] for k in
+                        ("moduleSha256", "manifestSha256", "baselineSha256")),
+                "health receipt does not match the launched session")
 
     def tap(self, name, point, *, sample=True, **kwargs):
         down = self.frame(name + "-down", mouse=("down", *point))
@@ -442,7 +461,6 @@ class Window(desktop.Window):
             if child.poll() is None:
                 if "probe" in self.trace:
                     # Effects may be loaded lazily after the first decision.
-                    probe = _load(PLAY / "flow/player/player_probe.py")
                     self.trace["probeEnd"] = probe.observe(child, self.exe, profile="preview")
                 self._write(b"stop\n")
                 child.stdin.close()

@@ -351,6 +351,58 @@ class BindingAndReplay(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unexpected module"):
             pins(self.loaded)
 
+    def test_update_requires_explicit_independent_business_identity(self):
+        expected = ("B", "1"*64, "2"*64)
+        original = ("A", self.receipt["moduleSha256"], self.receipt["manifestSha256"])
+        def receipt(wanted):
+            return probe._receipt(self.receipts, self.app, 59, self.birth, expected_business=wanted)[0]
+        self.assertEqual(receipt(original), self.receipt)
+        with self.assertRaisesRegex(ValueError, "receipt"):
+            receipt(expected)
+        update = dict(self.receipt, version="B", moduleSha256=expected[1], manifestSha256=expected[2])
+        self.slot.write_bytes(json.dumps(update).encode())
+        self.assertEqual(receipt(expected), update)
+        for wrong in (None, original, list(expected), ("B",), ("B", "1"*64, None),
+                      ("B", original[1], expected[2]), ("B", expected[1], original[2]),
+                      ("B", "1"*64, "E"*64), ("C", *expected[1:]), ("A", *expected[1:])):
+            with self.assertRaises(ValueError):
+                receipt(wrong)
+        self.slot.write_bytes(json.dumps(dict(update, baselineSha256="f"*64)).encode())
+        with self.assertRaisesRegex(ValueError, "receipt"):
+            receipt(expected)
+        self.slot.write_bytes(json.dumps(update).encode())
+        (self.app / "business/Game.Business.dll").write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "bundled"):
+            receipt(expected)
+
+    def test_update_replay_and_explicit_interrupt_are_separate_cases(self):
+        run = self.trace()
+        expected = ("B", "a"*64, "f"*64)
+        run["health"].update(version="B", moduleSha256=expected[1], manifestSha256=expected[2])
+        health = self.work / "health.json"
+        health.write_bytes(json.dumps(run["health"]).encode())
+        run["healthPin"] = probe.digest(health)
+        def verify(wanted=expected, forced=False):
+            (self.work / "capture.json").write_bytes(json.dumps(run).encode())
+            return replay.verify(self.work, self.app, expected_business=wanted, expected_forced_stop=forced)
+        self.assertEqual(verify()["modulePin"], run["modulePin"])
+        for wrong in (None, ("B", "3"*64, expected[2]), ("B", expected[1], "4"*64), ("A", *expected[1:])):
+            with self.assertRaises(ValueError):
+                verify(wrong)
+        with self.assertRaises(ValueError):
+            verify(forced=True)
+        run.update(forcedStop=True, closeRequested=False, exitCode=1)
+        self.assertEqual(verify(forced=True)["frames"], 1)
+        with self.assertRaises(ValueError):
+            verify()
+        for change in (dict(exitCode=0), dict(exitCode=True), dict(closeRequested=True),
+                       dict(error="not intentional"), dict(forcedStop=False), dict(ok=False)):
+            with patch.dict(run, change), self.assertRaises(ValueError):
+                verify(forced=True)
+        (self.app / "business/Game.Business.dll").write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "digest"):
+            verify(forced=True)
+
     def trace(self):
         def emit(name, data):
             (self.work / name).write_bytes(data)

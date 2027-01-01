@@ -10,6 +10,7 @@
 
 ~~~powershell
 python -I -B -S -X utf8 tests/play/flow/driver/test_window.py -v
+python -I -B -S -X utf8 tests/play/flow/driver/test_update.py -v
 ~~~
 
 实机脚本把本目录加入自己的 Python 模块搜索路径，传入单款开发档的安装目录或可执行文件、新建的仓外取证目录。下例只采启动帧。
@@ -33,3 +34,12 @@ with Window(app, work, canvas=(960, 540)) as window:
 `capture.json` 记录启动、实际进程和窗口、步骤、帧、查询、模块、健康回执、时刻、关闭结果与第一处错误。保留 `input.json`、`commands.txt`、`replies.jsonl` 和 `window.log`。核对有效运行时还需检查档位、版本、退出码、`closed` 以及是否存在错误。
 
 启用 `sample` 后，`file` 是取证目录内的客户区 P6，`screen` 为其 SHA-256。帧的 `filename` 从 `output/` 下取 RGBA，`sha256` 为其摘要。以画布相位独立换算 RGB 并逐字节比较。断线或撤去回读时可留下客户区证据，但不能用它补造原始回读。命令历史的图像保存在 `output/<会话号>/`，第一次合法重绘另留 `recovered-<帧号>.ppm`。设备画面和业务事实由各案独立校验。
+
+## PLROUND-02 同一安装的业务更新
+
+[更新与恢复契约](../../../../specs/012-game/contracts/recovery.md)要求先取得四档 A 的独立收据，再另行编译和签发候选。[更新驱动](update.py)只调用签发工具的 `verify` 和 `stage`，不需要私钥。向 `Live(app, candidate, dotnet, issuer, trust, sdk_pin)` 传入单档安装目录、已签发的三文件目录、.NET 主程序、Nova.Issuer.dll、另行留存的 SPKI 公钥 Base64 和 SDK 清单摘要。首次验签后，`live.check()` 复查全部安装文件与候选摘要。请单独保管验收报告的摘要。
+
+1. 新建独立的 LOCALAPPDATA 目录。每次启动给 `Window` 同一个 `local` 和新的 `work`。默认只认 A。预期 B 时传 `expected_business=update.expected(live.inputs, "B")`。此三元组固定版本、程序集摘要、清单摘要。开发会话同时核对宿主、应用、档位、PID、会话和本次构建。首帧展示号须与健康回执相同。
+2. 在 A 有效展示后调用 `publish(inputs, save_root, folder, live)`。传入该游戏的实际存档根，勿使用日常用户档。工具从独立的 `delivery` 目录暂存更新，随即将来源改名为 `delivery-retained` 供复核。核对版本仍为 A 的后续操作。整机是否断网须单独记录。
+3. 冷启 B 前后使用 `snapshot(inputs, save_root, folder, label, live)`，标签为 `before` 和 `after`。开发会话首帧之前应已提交尝试，玩家档在进程启动前取样。复核 `selection.json` 和实际槽位的签名及三份文件。首次就绪、尝试、确认的代次依次为 1、2、3。调用 `verify_chain(inputs, ready, before, after, first)` 和 `health(inputs, work, version, first)`。再次冷启已确认的 B 时，`first=False`，代次仍为 3。每次换新的取证目录。
+4. 回放时先比对独立获得的报告摘要。向 `publish`、`snapshot` 传入 `save_root=None`、`live=None`，从保留的候选副本、原始选择记录和回执复算。驱动仅覆盖正常更新，故障后的隔离、回退、账本与可见行为须按各游戏的独立用例复核。

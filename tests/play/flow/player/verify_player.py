@@ -40,14 +40,26 @@ def _file(work, name, pin=None):
     return data
 
 
-def _identity(run, work, exe):
+def _identity(run, work, exe, expected_business, expected_forced_stop):
     _check(run["schema"] == "nova.play.player.v1" and run["profile"] == "pack" and run["ok"] is True
-           and run["closeRequested"] is True and run["exitCode"] == 0
-           and all(field not in run for field in ("forcedStop", "error", "closeError")), "unfinished player run")
+           and type(expected_forced_stop) is bool and type(run["exitCode"]) is int
+           and all(field not in run for field in ("error", "closeError")), "unfinished player run")
     _check(type(run["pid"]) is int and run["pid"] > 0 and type(run["hwnd"]) is int and run["hwnd"] > 0
            and len(run["argv"]) == 1 and exe.suffix.lower() == ".exe" and exe.is_absolute()
            and exe.parent == PureWindowsPath(run["app"]), "invalid process")
     _check(all(_pin(run[key]) for key in ("exePin", "manifestPin", "modulePin", "healthPin")), "missing pin")
+    original = ("A", run["modulePin"], run["manifestPin"])
+    expected = original if expected_business is None else expected_business
+    _check(type(expected) is tuple and len(expected) == 3 and type(expected[0]) is str
+           and re.fullmatch(r"[A-Za-z0-9]{1,64}", expected[0]) and all(_pin(pin) for pin in expected[1:])
+           and (expected == original if expected[0] == "A" else
+                expected[1] != original[1] and expected[2] != original[2]), "invalid business expectation")
+    if expected_forced_stop:
+        _check(expected[0] == "B" and run.get("forcedStop") is True and run["closeRequested"] is False
+               and run["exitCode"] == 1, "missing intentional B shutdown")
+    else:
+        _check("forcedStop" not in run and run["closeRequested"] is True and run["exitCode"] == 0,
+               "unfinished player run")
     env = run["childEnv"]
     local = PureWindowsPath(run["local"])
     save = PureWindowsPath(run["saveRoot"])
@@ -58,11 +70,12 @@ def _identity(run, work, exe):
     _check(run["healthFile"] == "health.json", "unexpected receipt name")
     health = _read(_file(work, run["healthFile"], run["healthPin"]))
     _check(health == run["health"] and health["schema"] == "nova.business.health.v1"
-           and health["pid"] == run["pid"] and health["entry"] == "Project.Game" and health["version"] == "A"
+           and health["pid"] == run["pid"] and health["entry"] == "Project.Game"
            and health["application"] == exe.stem.lower() and health["profile"] == "pack"
            and type(health["submission"]) is int and health["submission"] > 0
-           and _pin(health["baselineSha256"]) and health["manifestSha256"] == run["manifestPin"]
-           and health["moduleSha256"] == run["modulePin"], "wrong business receipt")
+           and _pin(health["baselineSha256"])
+           and (health["version"], health["moduleSha256"], health["manifestSha256"]) == expected,
+           "wrong business receipt")
     _check(datetime.fromisoformat(run["startedUtc"]) <= datetime.fromisoformat(health["startUtc"])
            <= datetime.fromisoformat(health["confirmUtc"]) <= datetime.fromisoformat(run["endedUtc"]),
            "health outside process lifetime")
@@ -197,13 +210,13 @@ def _steps(run, work):
     return len(files), edges
 
 
-def verify(work, app=None):
+def verify(work, app=None, *, expected_business=None, expected_forced_stop=False):
     """The optional app argument compares on-disk files to their observed hashes."""
     work = Path(work).resolve(strict=True)
     data = _file(work, "capture.json")
     run = _read(data)
     exe = PureWindowsPath(run["argv"][0])
-    _identity(run, work, exe)
+    _identity(run, work, exe, expected_business, expected_forced_stop)
     _check(all(_time(run[key]) for key in ("start", "ready", "closeTime", "end")) and
            run["start"] <= run["ready"] <= run["closeTime"] <= run["end"], "bad lifetime")
     _observations(run, exe, app)

@@ -1,4 +1,4 @@
-"""PLRACE, PLROUND-01. Point-in-time observations of our own Windows child only."""
+"""PLRACE, PLROUND. Point-in-time observations of our own Windows child only."""
 from __future__ import annotations
 
 import ctypes as c
@@ -8,6 +8,7 @@ from hashlib import file_digest
 import json
 import os
 from pathlib import Path
+import re
 import struct
 import subprocess
 from time import monotonic
@@ -154,7 +155,27 @@ def _birth(child):
     return datetime(1601, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=ticks // 10)
 
 
-def _receipt(folder, app, pid, birth):
+def business_identity(app, expected_business=None):
+    """Keep the bundled A intact even when the executing code is an update."""
+    business = app / "business"
+    manifest = json.loads((business / "manifest.json").read_bytes())
+    installed = ("A", digest(business / "Game.Business.dll"), digest(business / "manifest.json"))
+    _check(manifest["version"] == "A" and manifest["moduleSha256"] == installed[1]
+           and manifest["entry"] == "Project.Game", "invalid bundled business A")
+    if expected_business is None:
+        return manifest, installed
+    _check(type(expected_business) is tuple and len(expected_business) == 3
+           and all(type(value) is str for value in expected_business)
+           and re.fullmatch(r"[A-Za-z0-9]{1,64}", expected_business[0])
+           and all(re.fullmatch(r"[a-f0-9]{64}", pin) for pin in expected_business[1:]),
+           "invalid expected business")
+    _check(expected_business == installed if expected_business[0] == "A" else
+           all(left != right for left, right in zip(expected_business[1:], installed[1:])),
+           "expected business disagrees with bundled A")
+    return manifest, expected_business
+
+
+def _receipt(folder, app, pid, birth, *, expected_business=None):
     matches = []
     for candidate in folder.glob("health-[0-9][0-9].json"):
         _check(candidate.resolve(strict=True) == candidate and candidate.stat().st_size <= 8192,
@@ -167,29 +188,27 @@ def _receipt(folder, app, pid, birth):
         raise FileNotFoundError("first business frame not yet confirmed for this process")
     _check(len(matches) == 1, "ambiguous process receipt")
     entry, data = matches[0]
-    manifest_path = app / "business/manifest.json"
-    manifest = json.loads(manifest_path.read_bytes())
+    manifest, expected = business_identity(app, expected_business)
     _check(entry["schema"] == "nova.business.health.v1"
            and datetime.fromisoformat(entry["confirmUtc"]) >= birth
            and type(entry["submission"]) is int and entry["submission"] > 0
            and entry["application"] == manifest["baseline"]["application"]
            and entry["profile"] == manifest["baseline"]["profile"]
            and entry["entry"] == manifest["entry"] == "Project.Game"
-           and entry["version"] == manifest["version"] == "A"
-           and entry["manifestSha256"] == digest(manifest_path)
            and entry["baselineSha256"] == manifest["baselineSha256"]
-           and entry["moduleSha256"] == manifest["moduleSha256"] == digest(app / "business/Game.Business.dll"),
-           "receipt does not bind to installed business A")
+           and (entry["version"], entry["moduleSha256"], entry["manifestSha256"]) == expected,
+           "receipt does not bind to the expected business")
     return entry, data
 
 
-def health(child: subprocess.Popen, save_root: Path, work: Path) -> dict:
+def health(child: subprocess.Popen, save_root: Path, work: Path, *, expected_business=None) -> dict:
     """Keep the original health bytes for this exact process, even after the slot rolls over."""
     _check(isinstance(child, subprocess.Popen) and isinstance(child.args, (list, tuple)) and child.args
            and child.poll() is None, "expected the live apphost child")
     app = Path(child.args[0]).resolve(strict=True).parent
-    item, raw = _receipt(Path(save_root).resolve() / "business", app, child.pid, _birth(child))
-    _check(child.poll() is None, "game exited while confirming business A")
+    item, raw = _receipt(Path(save_root).resolve() / "business", app, child.pid, _birth(child),
+                         expected_business=expected_business)
+    _check(child.poll() is None, "game exited while confirming business")
     copy = Path(work) / "health.json"
     with copy.open("xb") as file:
         file.write(raw)
