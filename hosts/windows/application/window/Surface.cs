@@ -91,6 +91,9 @@ internal sealed partial class Surface : IDisposable
     internal Surface(int width, int height, string title, string artDirectory, string compatibility,
                      string deliverySha256, ulong firstGuid,
                      int divisor = 0, int phaseX = 0, int phaseY = 0, bool passive = false, bool separate = false,
+#if !NOVA_PACK_ONLY
+                     bool realtimePreview = false,
+#endif
                      string[]? slots = null)
     {
         if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
@@ -126,7 +129,9 @@ internal sealed partial class Surface : IDisposable
             // Present directly to the client. The player adapter samples phase (0, 0).
             preview = null;
 #else
-            preview = CreatePreview(viewport, separate);
+            // An explicit session still owns its projection, even with default sampling options.
+            bool direct = realtimePreview && !passive && !separate && phaseX == 0 && phaseY == 0;
+            preview = direct ? null : CreatePreview(viewport, separate);
 #endif
             module = GetModuleHandleW(0);
             if (module == 0) throw Error(nameof(GetModuleHandleW));

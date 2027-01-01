@@ -73,7 +73,11 @@ internal static class Launcher
             ulong count;
             using (var window = new Surface(width, height, app.Title,
                 Path.Combine(Config.Root, app.Art), app.Compatibility, app.ArtPin, app.TextureId,
-                divisor, phaseX, phaseY, passive, false, app.Slots))
+                divisor, phaseX, phaseY, passive, false,
+#if !NOVA_PACK_ONLY
+                realtimePreview: session == null,
+#endif
+                slots: app.Slots))
             {
                 var loop = new FrameLoop(window, game, boot, timing);
                 stage = "run";

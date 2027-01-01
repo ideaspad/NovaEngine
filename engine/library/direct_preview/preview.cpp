@@ -98,6 +98,10 @@ Status Start(Session& owner, void* window, uint32_t width, uint32_t height) noex
             return Status::Capacity;
         }
     }
+#if defined(NOVA_DIRECT_PREVIEW_APPLICATION)
+    // The application host supplies a full canvas even for a reduced visible client.
+    d.backend.fixedIntegerClient = true;
+#endif
     const Result opened = gd::OpenBackend(d.backend, d.heap.Context(), d.surface);
     if (opened != Result::Ok) {
         return Map(opened);
@@ -253,7 +257,9 @@ uint32_t Find(const Session& owner, Texture id) noexcept {
 Status Prepare(Session& owner, const Quad* quads, uint32_t count, gd::Packet& packet) noexcept {
     auto& d = *owner.device;
     const graphics::Rect area{0, 0, d.surface.width, d.surface.height};
-    if (!packet.quads.Reserve(count) || !packet.vertices.Reserve(count)) {
+    // Preview builds its own packet. Reserve the final copy quad just as BuildPacket does.
+    const uint32_t vertexGroups = count + (d.backend.clientDivisor > 1 ? 1u : 0u);
+    if (!packet.quads.Reserve(count) || !packet.vertices.Reserve(vertexGroups)) {
         return Status::Capacity;
     }
     bool white = false;

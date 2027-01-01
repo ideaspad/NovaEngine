@@ -7,6 +7,7 @@ include(CMakePackageConfigHelpers)
 set(CMAKE_FIND_USE_PACKAGE_REGISTRY OFF)
 set(CMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY OFF)
 option(NOVA_SHIPPING "Use the stripped Direct backend inside the development DLL" ON)
+option(NOVA_DIRECT_PREVIEW_APPLICATION "Allow fixed integer clients in the Windows application SDK" OFF)
 if(NOT (WIN32 AND CMAKE_SYSTEM_NAME STREQUAL "Windows" AND MSVC AND
         MSVC_CXX_ARCHITECTURE_ID STREQUAL "x64" AND NOVA_SHIPPING))
     message(FATAL_ERROR "NovaDirectPreview requires the Windows x64 MSVC stripped Direct backend")
@@ -25,6 +26,7 @@ target_compile_features(nova_direct_preview PUBLIC cxx_std_20)
 target_sources(nova_direct_preview PUBLIC FILE_SET HEADERS BASE_DIRS public FILES public/nova/direct_preview.hpp)
 target_link_libraries(nova_direct_preview PRIVATE nova_direct user32)
 target_compile_definitions(nova_direct_preview PRIVATE NOVA_DIRECT_PREVIEW_BUILD=1
+    "$<$<BOOL:${NOVA_DIRECT_PREVIEW_APPLICATION}>:NOVA_DIRECT_PREVIEW_APPLICATION=1>"
     "$<TARGET_PROPERTY:nova_direct,COMPILE_DEFINITIONS>")
 target_compile_options(nova_direct_preview PRIVATE "$<TARGET_PROPERTY:nova_direct,COMPILE_OPTIONS>" /WX)
 target_include_directories(nova_direct_preview PRIVATE "$<TARGET_PROPERTY:nova_direct,INCLUDE_DIRECTORIES>")

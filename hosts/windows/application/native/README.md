@@ -23,7 +23,7 @@ Windows x64，C 调用约定。每个进程同时只有一个活动的窗口适�
 
 ## 单独构建
 
-在项目根以 Windows x64、Visual Studio 2026 Build Tools 和 CMake 运行。下方的 `$sdk` 为包含 `native-sdk` 的已装 SDK，`$preview` 为[独立预览安装前缀](../../../../engine/library/direct_preview/README.md)，`$out` 为全新仓外目录。
+在项目根以 Windows x64、Visual Studio 2026 Build Tools 和 CMake 运行。下方的 `$sdk` 为包含 `native-sdk` 的已装 SDK，`$preview` 为[应用专用预览安装前缀](../../../../engine/library/direct_preview/README.md)，`$out` 为全新仓外目录。先配置预览库工程并传入 `-DNOVA_DIRECT_PREVIEW_APPLICATION=ON`，再用该前缀构建下方的开发档适配器。零参数预览直接使用可见窗口，受控会话的独立客户区继续调用 `ViewBlit`。
 
 ```powershell
 cmake -S hosts/windows/application/native -B "$out/pack" -G "Visual Studio 18 2026" -A x64 -DNovaSurfaceProfile=pack "-DNovaSdkRoot=$sdk"

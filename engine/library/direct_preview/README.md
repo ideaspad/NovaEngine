@@ -12,6 +12,23 @@ Windows x64 开发宿主可单独安装 `Nova::DirectPreview`。项目按自己�
 
 新版开发宿主与公开头、导入库和 DLL 一起重建、核对安装清单后部署。公开结构布局、旧入口和玩家包依赖保持原状。缺少新入口的安装物不能运行新版消费者。回退时恢复整份匹配的开发安装。[独立消费验收](../../../tests/play/flow/capacity/README.md)覆盖默认三槽、明确的单槽和 32 槽、满载拒绝、旧句柄失效与回收后再上传。
 
+## 应用 SDK 的整数缩放与迁移
+
+PLPORT-01 仅在构建 Windows 应用 SDK 专用的预览 DLL 时传入
+`-DNOVA_DIRECT_PREVIEW_APPLICATION=ON`。默认关闭，独立安装的 `Open` 和 `OpenWithCapacity`
+仍要求固定窗口客户区与传入尺寸相等。开关只作用于本工程的私有实现，保留原有七个导出、公共头、
+槽位限制和依赖。两种 DLL 使用不同的仓外安装前缀并分别记录摘要。
+
+应用专用 DLL 接受两个轴按相同正整数缩小的固定客户区。绘制坐标与同步回读保持画布尺寸，
+缩小呈现额外使用一张完整 RGBA8 纹理和一个复制四边形，按每格左上角采样。
+[窗口宿主](../../../hosts/windows/application/window/README.md)仅在零参数实时预览中直接使用缩小的可见窗口。
+受控会话按原采样参数显示。窗口尺寸或设备变化时仍须关闭并重开。
+
+迁移时重建应用专用预览库和两档窗口适配器，按[同帧对照](../../../tests/play/flow/render/README.md)
+复验，再用同源宿主重新[组装应用 SDK](../../../sdk/packaging/application/kit/README.md)。
+脱仓游戏工程无须改动。新 SDK 的应用、基线和更新件分别重新构建并验证，回退时恢复成套安装。
+等大客户区的独立消费测试与缩小客户区的应用像素测试分别留证。
+
 ## 安装与消费
 
 在已配置 MSVC x64、Windows SDK、Ninja、DXC 和 Python 3.11+ 的环境执行。以下示例中 `$root` 是独立仓外目录，`$runtime` 和 `$resources` 是同版 Runtime 和 Resources 安装前缀。Resources 需关闭 World，开启 `NOVA_RESOURCES_SHIPPING_STRIP`。
