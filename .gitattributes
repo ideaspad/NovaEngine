@@ -41,6 +41,8 @@
 /tests/play/desktop/badge_prepared/check.py text eol=lf
 /tests/play/desktop/badge_async/*.cs text eol=lf
 /tests/play/desktop/badge_async/check.py text eol=lf
+/tests/play/desktop/badge_early/*.cs text eol=lf
+/tests/play/desktop/badge_early/*.py text eol=lf
 /tests/play/desktop/health_async/Health.csproj text eol=lf
 /tests/play/desktop/health_async/Probe.cs text eol=lf
 /tests/play/desktop/health_async/run.py text eol=lf
