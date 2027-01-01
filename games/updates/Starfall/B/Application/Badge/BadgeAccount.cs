@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Threading.Tasks;
 
 namespace Project;
 
@@ -90,18 +91,55 @@ internal sealed class BadgeAccount
         return data;
     }
 
-    private static void Write<T>(string directory, string kind, T data)
+    // Only private, immutable images are flushed in parallel. Readers never
+    // open these names. Publication stays ordered under the writer lock.
+    private sealed class Replacement(string target, byte[] bytes, Action? after)
     {
-        var bytes = Encode(kind, data);
-        if (bytes.Length > MaxBytes) throw new InvalidDataException("Badge history full.");
-        string path = Location(directory, kind);
-        string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-        using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        private readonly string temp = target + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        private bool staged;
+
+        internal void Prepare()
         {
+            if (bytes.Length > MaxBytes) throw new InvalidDataException("Badge history full.");
+            using var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            staged = true;
             stream.Write(bytes);
             stream.Flush(flushToDisk: true);
         }
-        File.Move(temp, path, overwrite: true);
+
+        internal void Publish()
+        {
+            File.Move(temp, target, overwrite: true);
+            staged = false;
+            after?.Invoke();
+        }
+
+        internal void Discard()
+        {
+            if (!staged) return;
+            try { File.Delete(temp); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+    }
+
+    private static Replacement Stage<T>(string directory, string kind, T data, Action? after = null) =>
+        new(Location(directory, kind), Encode(kind, data), after);
+
+    private static void Persist(params Replacement[] writes)
+    {
+        if (writes.Length == 0) return;
+        try
+        {
+            if (writes.Length == 1) writes[0].Prepare();
+            else Task.WhenAll(Array.ConvertAll(writes, file => Task.Run(file.Prepare))).GetAwaiter().GetResult();
+            foreach (var file in writes) file.Publish();
+        }
+        finally
+        {
+            // WhenAll waits for every handle to close, even if one flush failed.
+            foreach (var file in writes) file.Discard();
+        }
     }
 
     private void EnsureCreated()
@@ -115,9 +153,9 @@ internal sealed class BadgeAccount
             Directory.CreateDirectory(Path.Combine(stage, "client"));
             Directory.CreateDirectory(Path.Combine(stage, "ledger"));
             using (File.Create(Path.Combine(stage, ".writer"))) { }
-            Write(stage, "ledger", new Book(0, []));
-            Write(stage, "credential", Ticket.Empty);
-            Write(stage, "progress", Ticket.Empty);
+            Persist(Stage(stage, "ledger", new Book(0, [])),
+                    Stage(stage, "credential", Ticket.Empty),
+                    Stage(stage, "progress", Ticket.Empty));
             try { Directory.Move(stage, root); }
             catch (IOException) when (Directory.Exists(root)) { Directory.Delete(stage, recursive: true); }
         }
@@ -152,14 +190,19 @@ internal sealed class BadgeAccount
             book.Check(credential, progress);
 
             bool sent = gems.HasValue && credential.State != "pending" && book.Last.State is "unclaimed" or "rejected";
+            if (!sent && book.Last.State != "pending" && credential == book.Last && progress == book.Last)
+                return new(book.Last.State, request, book.Balance, book.Requests.Length, false);
+
+            var writes = new List<Replacement>(5);
             if (sent)
             {
                 request = Guid.NewGuid().ToString("N");
                 var ticket = new Ticket(request, true, gems!.Value, Minimum, "pending");
-                Write(root, "credential", ticket);
+                writes.Add(Stage(root, "credential", ticket));
                 credential = ticket;
                 book = book with { Requests = [.. book.Requests, ticket] };
-                Write(root, "ledger", book);
+                // Encode the pending image before changing the last ticket.
+                writes.Add(Stage(root, "ledger", book));
             }
 
             // With the local inbox locked, absence is conclusive. An
@@ -171,12 +214,19 @@ internal sealed class BadgeAccount
             {
                 answer = answer with { State = answer.Outcome };
                 book.Requests[^1] = answer;
-                Write(root, "ledger", book with { Balance = answer.State == "claimed" ? 1 : 0 });
-                book = Read<Book>("ledger");
-                book.Check(answer, progress);
+                var settled = book with { Balance = answer.State == "claimed" ? 1 : 0 };
+                writes.Add(Stage(root, "ledger", settled, () =>
+                {
+                    // Never publish client state or feedback before verifying the
+                    // committed ledger. A failed replacement remains recoverable.
+                    book = Read<Book>("ledger");
+                    book.Check(answer, progress);
+                    if (book.Last != answer) throw new InvalidDataException("Missing badge decision.");
+                }));
             }
-            if (progress != answer) Write(root, "progress", answer);
-            if (credential != answer) Write(root, "credential", answer);
+            if (progress != answer) writes.Add(Stage(root, "progress", answer));
+            if (credential != answer) writes.Add(Stage(root, "credential", answer));
+            Persist(writes.ToArray());
             return new(answer.State, request, book.Balance, book.Requests.Length, sent && book.Balance == 1);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException or JsonException)

@@ -13,6 +13,7 @@ import hashlib
 import json
 from pathlib import Path
 import platform
+import re
 import stat
 import sys
 from time import perf_counter_ns, sleep
@@ -30,6 +31,48 @@ TRIAL = "Features/TrialChange.cs"
 MS = 1_000_000
 
 
+def launch_timing(rows):
+    """Observe the host frame that consumed LAUNCH up, not the title or the down frame."""
+    receipts = select(rows, "RECEIPT", serial=2)
+    if not receipts:
+        return None
+    receipt = one(rows, "RECEIPT", serial=2)
+    require(receipt["result"] == "game" and one(rows, "INPUT", serial=2)["action"] == "uncapture",
+            "missing launch release")
+    frame = num(receipt, "frame")
+    if not select(rows, "PRESENT", frame=frame):
+        return None
+    present = one(rows, "PRESENT", frame=frame)
+    tick = num(present, "doneNs") - num(present, "nowNs")
+    require(tick >= 0, "reversed launch clock")
+    # The transition discards its own delta. The next update can consume at most
+    # 150 ms of this tick. Only compensate the known excess, never the time
+    # spent polling or sending clicks. Actual step acceptance uses WIN_SAMPLE.
+    return dict(frame=frame, tickNs=tick, offsetNs=max(0, tick - 150 * MS))
+
+
+def wait_for_launch(path):
+    # WIN_PRESENT is flushed during play. The complete WIN_SAMPLE series is
+    # available only at shutdown, when check_log independently checks every lane.
+    deadline = perf_counter_ns() + 2_000 * MS
+    rows = []
+    with path.open("rb") as log:
+        while perf_counter_ns() < deadline:
+            offset = log.tell()
+            line = log.readline()
+            if not line.endswith(b"\n"):
+                log.seek(offset)
+                sleep(.002)
+                continue
+            if line.startswith(b"WIN_"):
+                rows.append(parse(line.decode("utf-8")))
+                if rows[-1]["_tag"] == "PRESENT":
+                    timing = launch_timing(rows)
+                    if timing is not None:
+                        return timing
+    raise TimeoutError("no displayed LAUNCH release within two seconds")
+
+
 def regular(path, directory):
     info = path.lstat()
     require(not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
@@ -37,7 +80,20 @@ def regular(path, directory):
             f"expected unlinked {'directory' if directory else 'file'} {path}")
 
 
-def verify_package(package, pin, game, variant):
+def check_scripts(project, game, variant, startup_pin):
+    scripts = {"Game.cs", "Nova.Game.cs", "Nova.UI.cs", "Nova.Vfx.cs"}
+    scripts.update({"Flight.cs", "Hud.cs", "Simulation.cs", "Game.Landscape.cs"}
+                   if game == "Starfall" else {"Game.Portrait.cs"})
+    if variant == "changed":
+        scripts.add(TRIAL)
+    if startup_pin is not None:
+        require(game == "Starfall" and re.fullmatch("[0-9a-f]{64}", startup_pin)
+                and project.get("FlightStartup.cs") == startup_pin, "wrong FlightStartup.cs pin")
+        scripts.add("FlightStartup.cs")
+    require({k for k in project if k.endswith(".cs")} == scripts, f"wrong game or variant for {game} {variant}")
+
+
+def verify_package(package, pin, game, variant, *, startup_pin=None):
     """Also check the supplied root, inputs and two themes, independently of the launch cwd."""
     regular(package, True)
     entries = {file.name for file in package.iterdir()}
@@ -80,12 +136,7 @@ def verify_package(package, pin, game, variant):
     project = inputs["project"]
     require(project == {k.removeprefix("project/"): v for k, v in inputs["sources"].items()
                         if k.startswith("project/")}, "project snapshot mismatch")
-    scripts = {"Game.cs", "Nova.Game.cs", "Nova.UI.cs", "Nova.Vfx.cs"}
-    scripts.update({"Flight.cs", "Hud.cs", "Simulation.cs", "Game.Landscape.cs"}
-                   if game == "Starfall" else {"Game.Portrait.cs"})
-    if variant == "changed":
-        scripts.add(TRIAL)
-    require({k for k in project if k.endswith(".cs")} == scripts, f"wrong game or variant for {game} {variant}")
+    check_scripts(project, game, variant, startup_pin)
     require(set(receipt["content"]) == {"p", "q"}, "two deployed themes required")
     for theme in ("p", "q"):
         assets = load(app / theme / "catalog.json")["assets"]
@@ -137,6 +188,9 @@ class Session:
         # Absolute deadlines avoid accumulating screen-copy and input latency across waves.
         self.capture("title", "LAUNCH and " + ("mint" if self.report["variant"] == "original" else "coral"))
         start = self.click("launch", 480, 366)
+        timing = wait_for_launch(self.window.work / "stdout.log")
+        self.report["launchTiming"] = timing
+        start += timing["offsetNs"]
         for wave, lane in enumerate("LRLRLRLR"):
             offset = wave * 3000
             self.wait(start, offset + 150)
@@ -307,6 +361,9 @@ def check_log(out, report, *, legacy_first_size=None):
     require(all(num(p, "edges") == consumed[p["frame"]] for p in presents), "unmatched displayed input")
     if report["game"] == "Starfall":
         battle_steps(samples, clicks)
+        if "launchTiming" in report:
+            timing = launch_timing(rows)
+            require(timing is not None and report["launchTiming"] == timing, "changed launch timing")
     host = dict(gpuVendor=gpu[0], gpuDevice=gpu[1], samples=len(samples), edges=len(inputs),
                 theme="p", stdout=digest(out / "stdout.log"), stderr=digest(out / "stderr.log"),
                 trace=digest(out / "trace.json"))
@@ -377,13 +434,14 @@ def main():
     parser.add_argument("--game", choices=SIZES)
     parser.add_argument("--package", type=Path)
     parser.add_argument("--pin", help="independently retained SHA-256 of receipt.json")
+    parser.add_argument("--startup-pin", help="Starfall only: independent SHA-256 of the new FlightStartup.cs")
     parser.add_argument("--out", type=Path, help="new external capture directory")
     parser.add_argument("--variant", choices=("original", "changed"))
     parser.add_argument("--quick", action="store_true", help="stop Starfall after pause and resume")
     args = parser.parse_args()
     capture = (args.game, args.package, args.pin, args.out, args.variant)
     if args.recheck is not None:
-        if any(v is not None for v in capture) or args.quick:
+        if any(v is not None for v in capture) or args.quick or args.startup_pin is not None:
             parser.error("--recheck cannot be combined with capture arguments")
         try:
             result = recheck(args.recheck, (640, 360) if args.legacy_first_size else None)
@@ -410,7 +468,8 @@ def main():
         target = out / "play.json"
         stage = "package"
         report["package"] = str(package)
-        identity = report["identity"] = verify_package(package, args.pin, args.game, args.variant)
+        identity = report["identity"] = verify_package(package, args.pin, args.game, args.variant,
+                                                       startup_pin=args.startup_pin)
         report["profile"] = identity["profile"]
         stage = "session"
         try:
@@ -418,7 +477,8 @@ def main():
         finally:
             # Preserve the original failure if both playback and the post-check failed.
             try:
-                report["postVerified"] = verify_package(package, args.pin, args.game, args.variant) == identity
+                report["postVerified"] = verify_package(package, args.pin, args.game, args.variant,
+                                                        startup_pin=args.startup_pin) == identity
             except Exception as exc:
                 report["postError"] = str(exc)
         stage = "postcheck"

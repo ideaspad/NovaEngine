@@ -59,7 +59,9 @@ public sealed partial class Game : IApplication
             prepared = ReadHangar();
             world.Create("Navigation", obj => director = obj.AddComponent<Navigation>());
             hangar = new(prepared.Load(world));
-            badge = new(info.SaveRoot, info.SincePresentationNs);
+            // Only zero-argument play has the host's presentation clock.
+            // Controlled sessions resolve each gesture in its input step.
+            badge = new(info.SaveRoot, info.SincePresentationNs, realtime: info.SincePresentationNs != null);
         }
         catch
         {

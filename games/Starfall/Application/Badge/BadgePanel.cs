@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Threading.Tasks;
 using Desktop;
 using Nova.Gameplay;
 #if !NOVA_PACK_ONLY
@@ -14,14 +15,19 @@ internal sealed class BadgePanel : IDisposable
     private readonly BadgeAccount account;
     private readonly BadgeStars stars;
     private readonly UiContext ui = new();
+    private readonly bool realtime;
+    private Task<BadgeResult>? work;
+    private uint operation;
     private BadgeResult result;
     private bool visible, showing, held, denied;
     private uint button;
     private const uint Claim = 1, Check = 2;
 
-    internal BadgePanel(string saveRoot, Func<ulong>? sincePresentationNs = null)
+    internal BadgePanel(string saveRoot, Func<ulong>? sincePresentationNs = null, bool realtime = false)
     {
+        this.realtime = realtime;
         account = new BadgeAccount(saveRoot);
+        // Reconcile before the first input, even when the first scene is the hangar.
         result = account.ReadReceipt();
         stars = new(sincePresentationNs);
     }
@@ -53,10 +59,62 @@ internal sealed class BadgePanel : IDisposable
         CancelInput();
         visible = showing = denied = false;
         button = 0;
+        operation = 0;
         result = result with { Credited = false };
         stars.Reset();
 #if !NOVA_PACK_ONLY
         Decision = null;
+#endif
+    }
+
+    private void OpenVictory()
+    {
+        showing = true;
+        if (!realtime)
+        {
+            result = account.ReadReceipt();
+            return;
+        }
+
+        // The ledger can change during flight. An earlier victory may still
+        // own a write. Observe it, then read again without playing its effects.
+        var prior = work;
+        var store = account;
+        result = new("pending", "", -1, -1, false);
+        operation = 0;
+        work = Task.Run(async () =>
+        {
+            if (prior != null) await prior.ConfigureAwait(false);
+            return store.ReadReceipt();
+        });
+    }
+
+    private void Submit(uint action, int gems)
+    {
+        if (!realtime)
+        {
+            Resolve(action, action == Check ? account.ReadReceipt() : account.Claim(gems));
+            return;
+        }
+        // Never pass a borrowed frame, UI state or effects to the worker.
+        var store = account;
+        operation = action;
+        work = Task.Run(() => action == Check ? store.ReadReceipt() : store.Claim(gems));
+    }
+
+    private void Resolve(uint action, BadgeResult answer)
+    {
+#if !NOVA_PACK_ONLY
+        int before = result.Balance;
+#endif
+        result = answer;
+        denied = action != 0 && answer.Status == "rejected";
+        if (answer.Credited) stars.Receive((ulong)answer.Requests);
+#if !NOVA_PACK_ONLY
+        // A failed write is inconclusive. A CHECK never issues a new credit.
+        if (action == Claim && answer.Status is "claimed" or "rejected")
+            Decision = new("badge", "claim", answer.Credited, answer.Status, answer.RequestId,
+                           "balance", before, answer.Balance, false);
 #endif
     }
 
@@ -68,12 +126,14 @@ internal sealed class BadgePanel : IDisposable
         if (!won) { Reset(); return; }
         Viewport view = new(frame.Width, frame.Height);
         var bounds = BadgeArtwork.Bounds;
-        if (!showing)
-        {
-            result = account.ReadReceipt();
-            showing = true;
-        }
+        if (!showing) OpenVictory();
         else result = result with { Credited = false };
+        if (work is { IsCompleted: true })
+        {
+            Resolve(operation, work.GetAwaiter().GetResult());
+            work = null;
+            operation = 0;
+        }
 
         // Only a previously presented button can own the gesture. Arm neither
         // the victory transition nor a press that survived a lost capture.
@@ -83,24 +143,12 @@ internal sealed class BadgePanel : IDisposable
             held = ui.Held(button);
             if (ui.Clicked(button))
             {
-#if !NOVA_PACK_ONLY
-                int before = result.Balance;
-#endif
-                result = button == Check ? account.ReadReceipt() : account.Claim(gems);
-                denied = result.Status == "rejected";
-                if (result.Credited) stars.Receive((ulong)result.Requests);
-#if !NOVA_PACK_ONLY
-                // An unresolved write is not proof of a rejection. CHECK
-                // only reconciles past work and never claims a new credit.
-                if (button == Claim && result.Status is "claimed" or "rejected")
-                    Decision = new("badge", Action, result.Credited, result.Status, result.RequestId,
-                                   "balance", before, result.Balance, false);
-#endif
+                Submit(button, gems);
                 CancelInput();
             }
         }
 
-        uint next = result.Status switch
+        uint next = work != null ? 0 : result.Status switch
         {
             "pending" => Check,
             "claimed" => 0,
@@ -111,7 +159,9 @@ internal sealed class BadgePanel : IDisposable
         if (button != next) ++generation;
 #endif
         button = next;
-        BadgeArtwork.Draw(ref frame, view, result.Status, held, denied);
+        // Keep the pressed face until the durable answer arrives. The
+        // disabled button cannot capture another press while the store is busy.
+        BadgeArtwork.Draw(ref frame, view, result.Status, held || operation != 0, denied);
         stars.Draw(ref frame, view);
 #if !NOVA_PACK_ONLY
         area = view.Rect(bounds.X, bounds.Y, bounds.Width, bounds.Height);
@@ -127,5 +177,10 @@ internal sealed class BadgePanel : IDisposable
         stars.Presented();
     }
 
-    public void Dispose() => stars.Dispose();
+    public void Dispose()
+    {
+        // Finish accepted work before the host releases the installation lock.
+        try { work?.GetAwaiter().GetResult(); }
+        finally { stars.Dispose(); }
+    }
 }

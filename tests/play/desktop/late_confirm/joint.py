@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from base64 import b64decode
+from base64 import b64decode, b64encode
 import json
 import os
 from pathlib import Path
@@ -26,7 +26,8 @@ EMPTY = dict(requestId="", won=False, crystals=0, minimum=0, state="unclaimed")
 CLAIM, CHECK, OWNED, DENIED = 0xffd16bff, 0xafdaffff, 0x83f7bbff, 0xff98abff
 STEPS = ("hold", "offline", "recover", "repeat")
 CUTS = ("before", "credential", "delivery", "received", "progress", "complete")
-LEGACY, CURRENT = "nova.late-confirm.cpu.v1", "nova.late-confirm.cpu.v2"
+LEGACY, SERIAL, CURRENT = "nova.late-confirm.cpu.v1", "nova.late-confirm.cpu.v2", "nova.late-confirm.cpu.v3"
+BLOCKED = ("credential", "delivery", "received", "progress")
 
 
 def pins(folder):
@@ -66,16 +67,19 @@ def build(live, out, env):
     require(not any((out / "bin").glob("Nova*.dll")), "do not copy host assemblies")
 
 
-def records(save, store):
+def records(save, store, *, blocked=False):
     # Read the real user store without taking the application's writer lock.
     folder = save / "badge"
     files = {name: folder / rel for name, rel in BADGE["KINDS"].items()}
     drafts = list(folder.rglob("*.tmp"))
+    require(not list((save / "business").glob("health-*.json")), "unexpected health receipt")
+    files["selection"] = store / "selection.json"
+    if blocked:
+        return ({k: p.read_bytes() for k, p in files.items()},
+                {p.relative_to(folder).as_posix(): p.read_bytes() for p in drafts})
     require(len(drafts) <= 1, "multiple uncommitted files")
     if drafts:
         files["draft"] = drafts[0]
-    require(not list((save / "business").glob("health-*.json")), "unexpected health receipt")
-    files["selection"] = store / "selection.json"
     return ({k: p.read_bytes() for k, p in files.items() if p.exists()},
             drafts[0].relative_to(folder).as_posix() if drafts else None)
 
@@ -100,7 +104,8 @@ def saved(folder, expected):
 
 class Boundary:
     """Derive the exact expected bytes from the observed id, never write them into a game save."""
-    def __init__(self, folder, gems, cut):
+    def __init__(self, folder, gems, cut, parallel=False):
+        self.parallel = parallel
         self.gems, self.mode = gems, cut or "hold"  # v1 recorded only the blocked progress replacement.
         cut = cut or "progress"
         require(cut in CUTS, "unexpected cut")
@@ -129,6 +134,9 @@ class Boundary:
             self.files["ledger"] = settled["ledger"]
         self.draft_kind = "ledger" if cut in ("delivery", "received") else cut
         self.draft = (received if cut in ("credential", "delivery") else settled)[self.draft_kind]
+        writes = [received["credential"], received["ledger"], settled["ledger"],
+                  settled["progress"], settled["credential"]]
+        self.unpublished = writes[BLOCKED.index(cut):]
 
     @property
     def granted(self):
@@ -140,6 +148,45 @@ class Boundary:
         else:
             prefix = re.escape(BADGE["KINDS"][self.draft_kind])
             require(name and re.fullmatch(prefix + r"\.[0-9a-f]{32}\.tmp", name), "wrong draft path")
+
+    def check_failure(self, folder, event, draft_name):
+        snapshot = UPDATE["_parse"]((folder / "failure.json").read_bytes())
+        require(snapshot["pid"] == event["pid"] and snapshot["error"] in ("80070020", "80070005")
+                and event["beginNs"] < snapshot["atNs"] < event["observedNs"], "wrong replacement failure")
+        require(snapshot["published"] == {name: sha((folder / (name + ".json")).read_bytes())
+                                          for name in (*BADGE["KINDS"], "selection")},
+                "publication changed during cleanup")
+        drafts = {name: b64decode(data, validate=True) for name, data in snapshot["drafts"].items()}
+        require(sorted(drafts.values()) == sorted(self.unpublished), "wrong unpublished bytes")
+        for name, data in drafts.items():
+            prefix = re.escape(BADGE["KINDS"][UPDATE["_parse"](data)["kind"]])
+            require(re.fullmatch(prefix + r"\.[0-9a-f]{32}\.tmp", name), "wrong unpublished path")
+        require(drafts.get(draft_name) == self.draft, "wrong blocked draft")
+
+
+def pause(child, line, save, store, target, cut):
+    """Copy the live, closed temporary files before the game's finally unwinds."""
+    match = re.fullmatch(rb"REPLACE ([0-9]+) (80070020|80070005)\r?\n", line)
+    require(match and int(match[1]) == child.pid, "no replacement failure")
+    published, drafts = records(save, store, blocked=True)
+    write(target / "failure.json", dict(pid=child.pid, atNs=perf_counter_ns(), error=match[2].decode(),
+                                        published={name: sha(raw) for name, raw in published.items()},
+                                        drafts={name: b64encode(raw).decode() for name, raw in drafts.items()}))
+    kind = "ledger" if cut in ("delivery", "received") else cut
+    candidates = []
+    for name, raw in drafts.items():
+        doc = UPDATE["_parse"](raw)
+        if doc["kind"] != kind:
+            continue
+        item = doc["data"]["requests"][0] if kind == "ledger" else doc["data"]
+        if (item["state"] == "pending") == (cut in ("credential", "delivery")):
+            candidates.append(name)
+    require(len(candidates) == 1, "missing or ambiguous blocked draft")
+    name = candidates[0]
+    (target / "draft.json").write_bytes(drafts[name])
+    child.stdin.write(b"\n")
+    child.stdin.flush()
+    return name
 
 
 def check_draws(encoded, count, face, stars):
@@ -175,7 +222,8 @@ def inspect_step(folder, inputs, step, boundary, history, attempt, previous, dra
             and event["terminated"] is hold and event["exit"] == int(hold), "wrong process boundary")
     if boundary.mode != "hold":
         require(frame["blocked"] is (hold and boundary.blocked), "wrong read barrier")
-        require(event["draftFile"] == draft_name, "draft replaced during restart")
+        expected_name = draft_name if hold or not boundary.parallel else None
+        require(event["draftFile"] == expected_name, "draft replaced during restart")
     count = boundary.gems if hold else 6
     require(frame["route"] == ROUTES[count] and frame["Gems"] == count
             and frame["Frames"] == (2503 if mode == "before" else 2505 if hold else 2507),
@@ -198,7 +246,13 @@ def inspect_step(folder, inputs, step, boundary, history, attempt, previous, dra
     require(frame["start"] == {k: sha(v) if v is not None else None for k, v in start.items()},
             "startup did not reconcile the original request")
     final = boundary.files if hold else disconnected if offline else documents(history)
-    saved(folder, dict(final, draft=boundary.draft))
+    saved(folder, dict(final, draft=boundary.draft if hold or not boundary.parallel else None))
+    if boundary.parallel:
+        require(event["remaining"] == [], "unpublished files survived cleanup")
+        if hold and boundary.blocked:
+            boundary.check_failure(folder, event, draft_name)
+        else:
+            require(not (folder / "failure.json").exists(), "unexpected replacement failure")
     selection = UPDATE["_parse"]((folder / "selection.json").read_bytes())
     quarantine = dict(Generation=3, Current=None, Previous=None, Ready=None, Attempt=None,
                       Quarantined=[inputs["B"]["manifestPin"]])
@@ -206,12 +260,12 @@ def inspect_step(folder, inputs, step, boundary, history, attempt, previous, dra
     return event["endNs"]
 
 
-def examine(folder, inputs, gems, cut=None):
+def examine(folder, inputs, gems, cut=None, parallel=False):
     ready = UPDATE["publish"](inputs, None, folder)
     pending = UPDATE["snapshot"](inputs, None, folder, "before")
     require(pending["generation"] == 2 and pending["journal"]["Ready"] == ready["journal"]["Ready"],
             "candidate was not attempted exactly once")
-    boundary = Boundary(folder / "hold", gems, cut)
+    boundary = Boundary(folder / "hold", gems, cut, parallel)
     draft_name = None
     if cut is not None:
         draft_name = UPDATE["_parse"]((folder / "hold/process.json").read_bytes())["draftFile"]
@@ -236,7 +290,7 @@ def examine(folder, inputs, gems, cut=None):
     return result
 
 
-def launch(live, out, env, save, folder, step, gems, cut):
+def launch(live, out, env, save, folder, step, gems, cut, parallel):
     hold = step == "hold"
     mode = cut if hold else "offline" if step == "offline" else "play"
     version = "B" if hold else "A"
@@ -244,6 +298,9 @@ def launch(live, out, env, save, folder, step, gems, cut):
     target.mkdir()
     cmd = [live.dotnet, out / "bin/Joint.dll", live.app, save, ROUTES[gems if hold else 6],
            mode, live.inputs[version]["manifestPin"]]
+    observe = parallel and hold and cut in BLOCKED
+    if observe:
+        cmd.append("observe")
     store = save / "business" / live.inputs["baselinePin"]
     begin = perf_counter_ns()
     with (target / "error.log").open("xb") as log, subprocess.Popen(
@@ -252,26 +309,36 @@ def launch(live, out, env, save, folder, step, gems, cut):
         guard.start()
         try:
             line = child.stdout.readline()
+            if observe:
+                blocked_name = pause(child, line, save, store, target, cut)
+                line = child.stdout.readline()
             (target / "frame.json").write_bytes(line)
             require(line and json.loads(line)["pid"] == child.pid, f"no child receipt, see {log.name}")
             if not hold:
                 require(child.wait(timeout=10) == 0, f"bad recovery, see {log.name}")
             state, draft = records(save, store)
+            if parallel:
+                require(draft is None, "unpublished files survived cleanup")
+            draft_name = blocked_name if observe else draft
             for name, raw in state.items():
                 (target / (name + ".json")).write_bytes(raw)
             if hold:
                 observed = UPDATE["snapshot"](live.inputs, save, folder, "before", live)
-                boundary = Boundary(target, gems, cut)
+                boundary = Boundary(target, gems, cut, parallel)
                 require(observed["generation"] == 2, "not at the attempted generation")
-                boundary.validate_draft(draft)
+                boundary.validate_draft(draft_name)
                 saved(target, dict(boundary.files, draft=boundary.draft))
             stamp = perf_counter_ns()
+            event = dict(pid=child.pid, terminated=hold, draftFile=draft_name, beginNs=begin, observedNs=stamp)
+            if parallel:
+                event["remaining"] = [] if draft is None else [draft]
+            if observe:
+                boundary.check_failure(target, event, draft_name)
             if hold:
                 require(child.poll() is None, "child did not survive to fault boundary")
                 child.kill()
                 require(child.wait(timeout=10) == 1 and records(save, store) == (state, draft), "unexpected termination")
-            write(target / "process.json", dict(pid=child.pid, exit=child.returncode, terminated=hold,
-                                               draftFile=draft, beginNs=begin, observedNs=stamp, endNs=perf_counter_ns()))
+            write(target / "process.json", dict(event, exit=child.returncode, endNs=perf_counter_ns()))
         finally:
             guard.cancel()
             if child.poll() is None:
@@ -279,28 +346,28 @@ def launch(live, out, env, save, folder, step, gems, cut):
                 child.wait(timeout=10)
 
 
-def exercise(live, out, env, cut, gems):
+def exercise(live, out, env, cut, gems, parallel):
     folder = out / "trace" / cut / str(gems)
     save = out / "storage" / cut / str(gems) / "Nova/starfall" / live.inputs["profile"]
     save.mkdir(parents=True)
     UPDATE["publish"](live.inputs, save, folder, live)
-    launch(live, out, env, save, folder, "hold", gems, cut)
+    launch(live, out, env, save, folder, "hold", gems, cut, parallel)
     local = save / "badge/ledger/ledger.json"
     away = save.parent / "disconnected.json"
     local.rename(away)
     try:
-        launch(live, out, env, save, folder, "offline", gems, cut)
+        launch(live, out, env, save, folder, "offline", gems, cut, parallel)
     finally:
         require(not local.exists(), "missing ledger was recreated")
         away.rename(local)
     for step in ("recover", "repeat"):
-        launch(live, out, env, save, folder, step, gems, cut)
-    result = examine(folder, live.inputs, gems, cut)
+        launch(live, out, env, save, folder, step, gems, cut, parallel)
+    result = examine(folder, live.inputs, gems, cut, parallel)
     live.check()
     return result
 
 
-def capture(live, out):
+def capture(live, out, parallel):
     require(os.name == "nt" and not out.exists() and not any(out.is_relative_to(p)
             for p in [ROOT, live.app, live.candidate, live.dotnet.parent, live.issuer.parent,
                       Path(os.environ["LOCALAPPDATA"]).resolve()]),
@@ -308,8 +375,8 @@ def capture(live, out):
     out.mkdir(parents=True)
     env = environment(live.dotnet, out)
     build(live, out, env)
-    cases = {cut: {str(n): exercise(live, out, env, cut, n) for n in ROUTES} for cut in CUTS}
-    report = dict(schema=CURRENT, inputs=live.inputs, cases=cases,
+    cases = {cut: {str(n): exercise(live, out, env, cut, n, parallel) for n in ROUTES} for cut in CUTS}
+    report = dict(schema=CURRENT if parallel else SERIAL, inputs=live.inputs, cases=cases,
                   evidence=pins(out / "trace"), source=pins(out / "source"), binaries=pins(out / "bin"))
     write(out / "report.json", report)
     return sha((out / "report.json").read_bytes())
@@ -321,13 +388,13 @@ def replay(out, pin):
     report = UPDATE["_parse"](raw)
     inputs = report["inputs"]
     UPDATE["verify_inputs"](inputs)
-    require(report["schema"] in (LEGACY, CURRENT) and inputs["application"] == "starfall"
+    require(report["schema"] in (LEGACY, SERIAL, CURRENT) and inputs["application"] == "starfall"
             and report["source"] == pins(out / "source") and report["binaries"] == pins(out / "bin")
             and report["evidence"] == pins(out / "trace"), "changed test inputs or results")
     if report["schema"] == LEGACY:
         expected = {str(n): examine(out / "trace" / str(n), inputs, n) for n in ROUTES}
     else:
-        expected = {cut: {str(n): examine(out / "trace" / cut / str(n), inputs, n, cut)
+        expected = {cut: {str(n): examine(out / "trace" / cut / str(n), inputs, n, cut, report["schema"] == CURRENT)
                           for n in ROUTES} for cut in CUTS}
     require(report["cases"] == expected, "wrong result")
     return report["cases"]
@@ -337,20 +404,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--verify", help="original SHA-256 of report.json")
+    parser.add_argument("--serial", action="store_true", help="capture older B with one persistent draft (v2)")
     for key in ("app", "candidate", "dotnet", "issuer", "trust", "sdk-pin", "a-pin", "b-pin"):
         parser.add_argument("--" + key)
     args = parser.parse_args()
     out = args.out.resolve()
-    rest = [value for key, value in vars(args).items() if key not in ("verify", "out")]
+    rest = [value for key, value in vars(args).items() if key not in ("verify", "out", "serial")]
     if args.verify is not None:
-        require(not any(x is not None for x in rest), "do not mix verification and live arguments")
+        require(not args.serial and not any(x is not None for x in rest), "do not mix verification and live arguments")
         pin = args.verify
     else:
         require(all(rest), "supply the app, B, SDK, issuer, trust, dotnet and original manifest digests")
         live = UPDATE["Live"](args.app, args.candidate, args.dotnet, args.issuer, args.trust, args.sdk_pin)
         require(live.inputs["application"] == "starfall" and live.inputs["A"]["manifestPin"] == args.a_pin
                 and live.inputs["B"]["manifestPin"] == args.b_pin, "wrong input")
-        pin = capture(live, out)
+        pin = capture(live, out, not args.serial)
     print(json.dumps(dict(ok=True, cpuOnly=True, pin=pin, cases=replay(out, pin))))
 
 

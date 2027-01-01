@@ -13,7 +13,8 @@ def challenge(out, pin):
     JOINT["replay"](out, pin)
     report = json.loads((out / "report.json").read_bytes())
     inputs = report["inputs"]
-    progress = "progress" if report["schema"] == JOINT["CURRENT"] else None
+    progress = None if report["schema"] == JOINT["LEGACY"] else "progress"
+    parallel = report["schema"] == JOINT["CURRENT"]
     trace = out / "trace"
     original_case = trace / (progress or "")
     original = Path.read_bytes
@@ -31,7 +32,7 @@ def challenge(out, pin):
         # Exercise semantic checks past the outer file hashes without modifying evidence.
         with patch.object(Path, "read_bytes", read):
             try:
-                JOINT["examine"](folder, inputs, gems, cut)
+                JOINT["examine"](folder, inputs, gems, cut, parallel)
             except ValueError as error:
                 if reason != str(error):
                     raise
@@ -73,6 +74,32 @@ def challenge(out, pin):
                lambda _: json.loads((trace / "progress/8/hold/progress.json").read_bytes()), "complete")
         reject(6, "hold/frame.json", "wrong entitlement button",
                lambda row: dict(row, after=row["before"]), "complete")
+    if parallel:
+        reject(8, "hold/failure.json", "wrong replacement failure",
+               lambda row: dict(row, error="80070002"), "delivery")
+        reject(8, "hold/failure.json", "wrong replacement failure",
+               lambda row: dict(row, pid=row["pid"] + 1), "credential")
+        reject(6, "hold/failure.json", "wrong replacement failure",
+               lambda row: dict(row, atNs=0), "received")
+        reject(6, "hold/failure.json", "publication changed during cleanup",
+               lambda row: dict(row, published=dict(row["published"], ledger="0" * 64)), "delivery")
+        reject(8, "hold/failure.json", "wrong unpublished bytes",
+               lambda row: dict(row, drafts=dict(list(row["drafts"].items())[1:])), "credential")
+        reject(6, "hold/failure.json", "wrong unpublished bytes",
+               lambda row: dict(row, drafts=dict(row["drafts"], extra=next(iter(row["drafts"].values())))))
+        reject(8, "hold/failure.json", "wrong unpublished path",
+               lambda row: dict(row, drafts={k.replace("ledger", "client"): v
+                                             for k, v in row["drafts"].items()}), "received")
+        def swap(row):
+            first, second = [k for k in row["drafts"] if k.startswith("client/credential.")]
+            drafts = row["drafts"]
+            drafts[first], drafts[second] = drafts[second], drafts[first]
+            return row
+        reject(8, "hold/failure.json", "wrong blocked draft", swap, "credential")
+        reject(6, "hold/process.json", "unpublished files survived cleanup",
+               lambda row: dict(row, remaining=[row["draftFile"]]), "credential")
+        reject(8, "offline/process.json", "draft replaced during restart",
+               lambda row: dict(row, draftFile="client/progress.json"))
     JOINT["replay"](out, pin)
     return count
 

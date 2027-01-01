@@ -2,7 +2,7 @@
 
 [双游戏更新与恢复](../../../../specs/012-game/contracts/recovery.md) · [航道与战果](../../../../specs/012-game/contracts/game.md#starfall) · [随包 A 的封存](../../../../specs/012-game/evidence/TASK-012-12.md) · [徽章绘制与本地记录](../../flow/badge/README.md)
 
-PLROUND-02 从已封存的 [A](../../../../games/Starfall/Application/Badge/BadgeAccount.cs) 出发。独立制作的 [B](../../../../games/updates/Starfall/B/Application/Badge/BadgeAccount.cs) 只替换 `Application/Badge/BadgeAccount.cs`。组装下一版时把变更放入仓外工程副本的同名路径。原工程、宿主、声明、胜负判定和素材均保留。两个版本各自编译，业务不读取选版参数。
+PLROUND-02 从已封存的 [A](../../../../games/Starfall/Application/Badge/BadgeAccount.cs) 出发。本页的徽章 CPU 对照只替换 [B 的 BadgeAccount.cs](../../../../games/updates/Starfall/B/Application/Badge/BadgeAccount.cs)。两个版本各自编译，业务不读取选版参数。完整的 B 另含[首次入战预热](../launch_latency/README.md)，组装时按[业务更新手册](../../../../tools/cli/verify/round/README.md)使用全部变更。原工程、宿主、声明、胜负判定和素材均保留。
 
 ## 玩家能看到什么
 
