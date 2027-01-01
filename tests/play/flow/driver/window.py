@@ -356,32 +356,62 @@ class Window(desktop.Window):
         with self._step("capture", file=path.name) as step:
             samples = []
             complete = False
+            phases = step["sampleTiming"] = []
+            read = step["readbackTiming"] = {}
+
+            def target_pixels():
+                read["startNs"] = perf_counter_ns()
+                try:
+                    return _readback(f, self.out, self.canvas, self.divisor, self.phase)
+                finally:
+                    read["endNs"] = perf_counter_ns()
+
+            # _reply has joined the stdout reader. Only the file and projection
+            # run there. All visibility guards and GDI calls stay on this thread.
+            pending = self._reader.submit(target_pixels) if self._reader is not None else None
             try:
                 for attempt in range(MAX_RESAMPLES + 1):
+                    phase = dict(startNs=perf_counter_ns())
+                    phases.append(phase)
                     self._visible()
+                    phase["flushStartNs"] = perf_counter_ns()
                     require(self._api.flush() == 0, "DwmFlush failed")
+                    phase["flushEndNs"] = perf_counter_ns()
                     self._visible()
+                    phase["pixelsStartNs"] = perf_counter_ns()
                     stamp, bgra = self._api.pixels(self._origin, self.size)
+                    phase["observedNs"] = stamp
+                    phase["pixelsEndNs"] = perf_counter_ns()
                     self._visible()
+                    phase["ppmStartNs"] = perf_counter_ns()
                     data = desktop._ppm(self.size, bgra)
+                    phase["ppmEndNs"] = perf_counter_ns()
                     samples.append((stamp, data))
                     if attempt == 0:
                         deadline = stamp + RESAMPLE_NS
-                        target = _readback(f, self.out, self.canvas, self.divisor, self.phase)
+                        target = pending.result() if pending is not None else target_pixels()
                     else:
                         require(stamp > samples[-2][0], "non-monotonic desktop observation")
-                    if data == target or perf_counter_ns() >= deadline:
+                    phase["compareStartNs"] = perf_counter_ns()
+                    matches = data == target
+                    phase["compareEndNs"] = perf_counter_ns()
+                    if matches or perf_counter_ns() >= deadline:
                         break
                 complete = True
                 require(stamp <= deadline, f"late desktop sample at {name}")
                 require(data == target, f"visible pixels differ from readback at {name}")
             finally:
+                if pending is not None and not pending.done():
+                    # Even a failed visibility guard must not leave work in flight.
+                    pending.exception()
                 # Keep rejected samples even on failure. Delay disk writes until sampling ends.
                 for index, (at, image) in enumerate(samples):
                     final = complete and index == len(samples) - 1
                     dest = path if final else self.work / f".prior-{self.seq}-{index}.ppm"
+                    phases[index]["writeStartNs"] = perf_counter_ns()
                     with dest.open("xb") as stream:
                         stream.write(image)
+                    phases[index]["writeEndNs"] = perf_counter_ns()
                     record = dict(file=dest.name, observedNs=at, sha256=sha256(image).hexdigest())
                     if final:
                         step.update(record)

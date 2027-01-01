@@ -40,6 +40,23 @@ with Window(app, work, canvas=(960, 540)) as window:
 
 独立复核成功记录时，按 `priorSamples` 和最终截图的顺序核对每个 P6 的原始摘要与采样时刻。时刻须严格递增，首尾相距不得超过 100 ms。将同一份 RGBA 投影为 P6，前面的各幅都应与投影不同，最后一幅必须逐字节相同。
 
+### 桌面采样分段计时
+
+收到完整的宿主应答后，驱动复用已空闲的应答读取线程，并行读取本帧 RGBA、核对路径与 SHA-256、执行整数相位投影。窗口归属与遮挡检查、`DwmFlush`、GDI 取像、像素比对始终由采集线程完成。首次取像后如仍须等待投影，等待会占用原有重采时限。不得在拿到投影后重新起算 100 ms。所有图片写完后仍要独立重读 RGBA 和最终 P6，逐字节复核。
+
+新录制的这类 `capture` 步骤用同一单调时钟 `perf_counter_ns` 记下以下诊断字段。旧录制缺少这些字段时，只能使用原有的整段时间。某一步抛错时可能只有该段的开始时间。
+
+| 字段 | 时间范围 |
+| --- | --- |
+| `readbackTiming.startNs/endNs` | 工作线程实际执行读回文件验证及投影的起止，可能与首拍重叠。 |
+| `sampleTiming[]` | 从首次观察到末次观察，每次一项。按顺序对应 `priorSamples` 和最终图。 |
+| `startNs`、`flushStartNs/flushEndNs` | 当次可见性检查开始，以及桌面同步调用的起止。 |
+| `pixelsStartNs`、`observedNs`、`pixelsEndNs` | 进入 GDI 取像、完成复制与同步、返回 Python。原始采样时刻是中间的 `observedNs`。 |
+| `ppmStartNs/ppmEndNs`、`compareStartNs/compareEndNs` | 转换 P6 和比较原始字节的起止。首拍两段之间可能等待工作线程。 |
+| `writeStartNs/writeEndNs` | 观察全部结束之后，每张 P6 的创建、写入和关闭。 |
+
+以相邻时间戳的差值排查延迟，避免把并行区间求和。整步 `endNs - beginNs` 包含归档时间。宿主逻辑时钟仍按命令的 `elapsed` 推进。即使迟到的图像与读回完全一致，超过上限仍然失败。针对这种情况的[单测](test_sync.py)使用虚拟时钟复现全黑首图及迟到约 467 ms 的正确重拍。
+
 ## 复核材料
 
 `capture.json` 记录启动、实际进程和窗口、步骤、帧、查询、模块、健康回执、时刻、关闭结果与第一处错误。保留 `input.json`、`commands.txt`、`replies.jsonl` 和 `window.log`。核对有效运行时还需检查档位、版本、退出码、`closed` 以及是否存在错误。

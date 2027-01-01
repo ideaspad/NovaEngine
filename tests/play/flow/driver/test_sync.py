@@ -1,9 +1,11 @@
 """CPU-only tests for a stationary preview request with a delayed desktop image."""
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import importlib.util
 import json
 from pathlib import Path
 import tempfile
+from threading import Event, get_ident
 import unittest
 from unittest.mock import Mock, patch
 
@@ -22,6 +24,7 @@ class DesktopSync(unittest.TestCase):
         (app / "demo.exe").write_bytes(b"unused")
         (app / "application.json").write_bytes(b'{"profile":"preview"}')
         self.w = w = driver.Window(app, base / "images", (4, 2), divisor=2, phase=(1, 0))
+        w._reader = self.enterContext(ThreadPoolExecutor(max_workers=1))
         w.out.mkdir(parents=True)
         w._child = Mock(pid=7)
         w._child.poll.return_value = None
@@ -149,6 +152,101 @@ class DesktopSync(unittest.TestCase):
         self.reply["sha256"] = "0" * 64
         with self.assertRaisesRegex(ValueError, "wrong readback digest"):
             self.capture(self.old, self.current)
+        self.w._api.pixels.assert_called_once()
+
+    def test_capture_overlaps_only_the_readback(self):
+        started, released = Event(), Event()
+        original, caller = driver._readback, get_ident()
+        threads = []
+
+        def readback(*args):
+            threads.append(get_ident())
+            if len(threads) == 1:
+                started.set()
+                self.assertTrue(released.wait(5), "worker blocked the desktop thread")
+            return original(*args)
+
+        def flush():
+            self.assertEqual(get_ident(), caller)
+            self.assertTrue(started.wait(5), "readback not submitted")
+            released.set()
+            return 0
+
+        self.w._api.flush.side_effect = flush
+        with patch.object(driver, "_readback", readback):
+            self.capture(self.old, self.current)
+        worker, recheck = threads
+        self.assertNotEqual(worker, caller)
+        self.assertEqual(recheck, caller)
+        step = self.w.trace["steps"][-1]
+        read = step["readbackTiming"]
+        first, last = step["sampleTiming"]
+        self.assertLessEqual(step["beginNs"], read["startNs"])
+        self.assertLessEqual(read["endNs"], first["compareStartNs"])
+        self.assertEqual(first["observedNs"], step["priorSamples"][0]["observedNs"])
+        self.assertEqual(last["observedNs"], step["observedNs"])
+        for phase in (first, last):
+            stamps = [phase[key] for key in (
+                "startNs", "flushStartNs", "flushEndNs", "pixelsStartNs", "observedNs",
+                "pixelsEndNs", "ppmStartNs", "ppmEndNs", "compareStartNs", "compareEndNs",
+                "writeStartNs", "writeEndNs")]
+            self.assertEqual(stamps, sorted(stamps))
+            self.assertGreaterEqual(phase["writeStartNs"], last["compareEndNs"])
+            self.assertLessEqual(phase["writeEndNs"], step["endNs"])
+
+    def test_pending_read_does_not_reset_the_first_stamp(self):
+        copied = Event()
+        original = driver._readback
+
+        def readback(*args):
+            self.assertTrue(copied.wait(5))
+            self.now += driver.RESAMPLE_NS + 1
+            return original(*args)
+
+        def pixels(*args):
+            stamp = self.tick()
+            copied.set()
+            return stamp, self.old
+
+        self.w._api.pixels.side_effect = pixels
+        with patch.object(driver, "_readback", readback), self.assertRaisesRegex(ValueError, "pixels differ"):
+            self.w.frame("hit", 100, mouse=("click", 1, 0), sample=True)
+        self.w._api.pixels.assert_called_once()
+        self.assertIn("error", self.w.trace["steps"][-1])
+
+    def test_black_then_correct_but_467ms_late_is_rejected(self):
+        images = iter([bytes(len(self.current)), self.current])
+
+        def pixels(*args):
+            return self.tick(), next(images)
+
+        def flush():
+            if self.w._api.flush.call_count == 2:
+                self.now += 466_999_200
+            return 0
+
+        self.w._api.pixels.side_effect = pixels
+        self.w._api.flush.side_effect = flush
+        with self.assertRaisesRegex(ValueError, "late desktop sample"):
+            self.w.frame("hit", 100, mouse=("click", 1, 0), sample=True)
+        step = self.w.trace["steps"][-1]
+        first, last = step["sampleTiming"]
+        self.assertGreater(last["observedNs"] - first["observedNs"], driver.RESAMPLE_NS)
+        self.assertGreaterEqual(last["flushEndNs"] - last["flushStartNs"], 466_999_200)
+        self.assertEqual((self.w.work / step["file"]).read_bytes(), driver.desktop._ppm(self.w.size, self.current))
+        self.assertEqual(len(step["priorSamples"]), 1)
+
+    def test_independent_file_recheck_after_worker_projection(self):
+        original, caller = driver._readback, get_ident()
+
+        def readback(*args):
+            target = original(*args)
+            if get_ident() != caller:
+                (self.w.out / "2.rgba").write_bytes(bytes(len(self.rgba)))
+            return target
+
+        with patch.object(driver, "_readback", readback), self.assertRaisesRegex(ValueError, "wrong readback"):
+            self.capture(self.current)
         self.w._api.pixels.assert_called_once()
 
 
