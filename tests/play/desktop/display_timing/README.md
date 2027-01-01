@@ -42,6 +42,42 @@ python -I -B -S -X utf8 -m unittest discover -s $test -v
 python -I -B -S -O -X utf8 "$test/display_timing.py" --out $timingDir --capture $captureFile --pin $pin
 ~~~
 
+## 星港玩家包的可见缩放链
+
+仅在已核验的 Windows x64 D3D12 星港玩家包上启用此项。先用[整数缩放验证](../scaled_player/README.md)对同一套 A 安装运行像素实测，独立保管构建和像素记录的 SHA-256。构建目录含 `build.json` 和 `app`，像素目录含 `pixels.json` 与三组原件。采集和离线复验都需要显式传入这四项。以下路径采用 Python 的 `Path`。
+
+~~~python
+visible = dict(build=build_dir, pin=build_pin, out=pixels_dir, pixels_pin=pixels_pin)
+observer = DisplayTiming(player, timing_dir, presentmon_exe, visible=visible)
+~~~
+
+采集时使用原路线传入 `Window` 的 `expected_business`。A 对应原装业务，B 仍从 A 安装启动，由更新链提供预期的 B 模块和清单摘要。观察记录固定这对摘要和业务版本，外层验收还要对照已核验的发布输入和更新记录。此模式直接观察单 PID 的 PresentMon 输出，不启动额外的客户区采样线程，也不能与 `compositor=True` 混用。两个档位分别准备构建目录、像素原件及独立摘要。
+
+关窗后和离线复算时，`report(timing_dir, capture_file, visible=visible)` 重新读取构建和像素原件，调用 `pixels.replay` 校验全部应用文件、窗口尺寸、三帧像素及错相位负例。再核对健康回执、A 安装、业务版本、进程和各次模块观测中的宿主及 NovaSurface 摘要。用独立保管的显示报告摘要核验本次输出。
+
+~~~powershell
+python -I -B -S -O -X utf8 "$test/display_timing.py" --out $timingDir --capture $captureFile --pin $pin --visible-build $buildDir --build-pin $buildPin --pixels $pixelsDir --pixels-pin $pixelsPin
+~~~
+
+`visible` 只说明所核验的缩放链身份。单一 PID、单一交换链、有效递增的 QPC、无未知显示戳且至少两帧显示时，才可使用无错误报告中的 `presentMon.osDisplay`。正常丢弃的帧仍单列。显示戳倒序或未知时保留有效的提交分布，禁止跨缺口推算显示间隔。新观察记录缺少独立摘要会被拒绝。旧记录默认沿用原报告口径，即使另有可核验的同构建 A 像素证据，也须将显式重算结果与原报告分开保管。
+
+## 星港零参数预览的可见缩放链
+
+仅适用于启用了应用私有缩放支持、零参数启动时直接向可见窗口呈现的星港预览构建。先用同一套 A 预览安装和[预览像素脚本](../scaled_player/preview_pixels.py)确认 1080 × 1800 画布投影到 540 × 900 客户区时的像素。采集、复算分别使用以下接口，`preview` 中四项均来自该预览批次。
+
+~~~python
+preview = dict(build=preview_dir, pin=preview_pin, out=pixels_dir, pixels_pin=pixels_pin)
+observer = DisplayTiming(preview_window, timing_dir, presentmon_exe, profile="preview", visible=preview)
+# 在 stop_sampling 和 finish 后独立复验
+result = report(timing_dir, capture_file, profile="preview", visible=preview)
+~~~
+
+~~~powershell
+python -I -B -S -O -X utf8 "$test/display_timing.py" --profile preview --out $timingDir --capture $captureFile --pin $pin --visible-build $previewDir --build-pin $previewPin --pixels $pixelsDir --pixels-pin $pixelsPin
+~~~
+
+只接受 `PreviewWindow` 的 `nova.play.realtime-preview.v1`、同一进程的预览健康回执与加载记录。除 A 安装、实际 A 或 B 业务、宿主和 NovaSurface 外，还核对 `NovaDirectPreview.dll` 的安装文件、像素记录和本次进程摘要，写入 `visible.directPreviewPin`。预览像素复算使用 `preview_pixels.replay`。必须在采集时就绑定证据，旧预览客户区采样记录不能事后改标。受控 `--session`、自定义采样相位、隐藏交换链和玩家包的像素记录均不纳入此项。显示时戳沿用前述单链和 QPC 判据。
+
 ## 单窗口合成时钟
 
 在 Windows 10 1903 或更高版本的 64 位 Python 环境中，用 `DisplayTiming(player, timing_dir, presentmon_exe, compositor=True)` 开启 Windows.Graphics.Capture。此模式需要系统 WinRT 和 D3D11 硬件设备。它可能触发系统捕获边框，需重新确认原有无遮挡与截图判据。两组对比应统一使用相同的采集方式。
@@ -58,5 +94,5 @@ python -I -B -S -O -X utf8 "$test/display_timing.py" --out $timingDir --capture 
 
 - `observer.json` 绑定本次玩家的进程号、窗口、程序和健康摘要、尺寸、计数频率及采集命令。PresentMon 按 PID、独立会话名、v1 指标和 QPC 计数采集，保留丢弃帧。进程未就绪时段、采集初始化和关窗后的尾部不能推算为实玩帧。进程不匹配、多交换链、迟到或倒序等异常需查原 CSV、返回码和错误日志。`presentMonError` 有值时不能使用该次输出判定达标。
 - `presentCall` 使用 DXGI Present 调用时刻的相邻差值。[PresentMon 指标](https://github.com/GameTechDev/PresentMon/blob/v2.6.1/README-ConsoleApplication.md)中，v1 的 QPCTime 对应该调用，msUntilDisplayed 是从调用到系统观测到显示的间隔。在单一可见 DXGI 交换链上，`osDisplay` 以该两项之和为时间戳，仅计算已显示帧的相邻间隔。已报告的丢弃帧不产生新时间戳，间隔保留到下一次实际显示，无法判定的显示戳不补值。没有足够数据时返回 null。
-- [Surface.cs](../../../../hosts/windows/application/window/Surface.cs) 在缩放时使用隐藏 DXGI 窗口并通过 [ViewBlit](../../../../hosts/windows/application/native/surface.cpp) 向可见客户区写入 GDI 图像。此时 `osDisplay` 始终为 null。额外线程在 DwmFlush 后仅对本游戏 HWND 读取客户区并即时计算摘要，不存像素。`sampling` 是相邻取样时间差，`changeObservation` 是先后观测到不同内容的间隔。静止画面、相同画面重复呈现和采样漏帧都会影响该值。中断或错误应单列，不得用它代替真实显示频率。
+- 旧版缩放链使用隐藏 DXGI 窗口，通过 GDI 向可见客户区写图。该路径和未显式核验的缩放档一律保持 `osDisplay` 为 null。默认采样线程在 DwmFlush 后仅对本游戏 HWND 读取客户区并即时计算摘要，不存像素。`sampling` 是相邻取样时间差，`changeObservation` 是先后观测到不同内容的间隔。静止画面、相同画面重复呈现和采样漏帧都会影响该值。中断或错误应单列，不得用它代替真实显示频率。
 - 各组按最近秩报告 P50、P95、P99 和最大值，单位毫秒。16.67 和 33.33 ms 只作候选分界。此处未测宿主的逻辑帧起点、显示器扫描和物理出光。即使系统已经观测显示，`physicalDisplay` 也保持 null。Windows 8.1 起 [DwmGetCompositionTimingInfo](https://learn.microsoft.com/windows/win32/api/dwmapi/nf-dwmapi-dwmgetcompositiontiminginfo) 要求 HWND 为 NULL，因此本工具不使用全局桌面合成频率替代玩家成绩。

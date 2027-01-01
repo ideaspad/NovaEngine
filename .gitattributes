@@ -30,6 +30,16 @@
 /tests/play/desktop/late_confirm/** text=auto eol=lf
 /tests/play/desktop/store_cut/** text=auto eol=lf
 /tests/play/desktop/commit_outcome/** text=auto eol=lf
+# Scaled-window captures and badge fault traces bind these source bytes.
+/tests/play/acceptance/desktop.py text eol=lf
+/tests/play/flow/render/gpu.py text eol=lf
+/tests/play/flow/render/verify.py text eol=lf
+/tests/play/desktop/scaled_player/pixels.py text eol=lf
+/tests/play/desktop/scaled_player/preview_pixels.py text eol=lf
+/tests/play/desktop/badge_prepared/Probe.cs text eol=lf
+/tests/play/desktop/badge_prepared/check.py text eol=lf
+/tests/play/desktop/badge_async/*.cs text eol=lf
+/tests/play/desktop/badge_async/check.py text eol=lf
 /hosts/windows/application/boot/BusinessBoot.cs text eol=lf
 /hosts/windows/application/boot/BusinessFormat.cs text eol=lf
 /hosts/windows/application/boot/BusinessStore.cs text eol=lf

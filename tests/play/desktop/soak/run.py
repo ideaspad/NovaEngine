@@ -31,6 +31,33 @@ def workload(route):
     return run_path(str(DESKTOP / ("soak_" + route.split("_")[0]) / "workload.py"))
 
 
+def visible_proof(build, build_pin, pixels, pixels_pin):
+    """Never let the recording choose paths to external files."""
+    supplied = [build is not None, bool(build_pin), pixels is not None, bool(pixels_pin)]
+    if not any(supplied):
+        return None
+    require(all(supplied), "provide a build and pixel recording with both independent pins")
+    return dict(build=build.resolve(strict=True), pin=build_pin, out=pixels.resolve(strict=True),
+                pixels_pin=pixels_pin)
+
+
+def check_proof(plan, visible, entry):
+    expected = plan.get("visible")
+    if visible is None:
+        require(expected is None, "missing original screen evidence")
+        return
+    require(plan["route"] in ("port_pack", "port_play") and plan["kind"] == "release"
+            and entry["package"]["profile"] == ROUTES[plan["route"]][1]
+            and expected == dict(buildPin=visible["pin"], pixelsPin=visible["pixels_pin"])
+            and visible["pin"] == entry["build"]["pin"], "wrong visible player or screen evidence")
+
+
+def check_visible_business(counters, inputs, version):
+    active, module, manifest = update.expected(inputs, version)
+    require(counters["visible"]["business"] ==
+            dict(version=active, modulePin=module, manifestPin=manifest), "unrelated display business")
+
+
 def check_plan(plan):
     name, profile = ROUTES[plan["route"]]
     require(plan["schema"] == SCHEMA and plan["version"] in ("A", "B")
@@ -45,11 +72,13 @@ def check_plan(plan):
     return name, profile
 
 
-def prepare(args, out):
+def prepare(args, out, visible):
     name, profile = ROUTES[args.route]
     public = args.public.resolve(strict=True)
     cfg, receipt, matrix = release["release"](public, args.pin)
     release["separate"](out, matrix, public.parent, args.probe, args.oracle)
+    if visible is not None:
+        release["separate"](out, matrix, visible["build"], visible["out"])
     original = release["validate"](cfg, receipt, matrix, name, profile)
     client = original
     kind = "release"
@@ -68,6 +97,8 @@ def prepare(args, out):
     plan = dict(schema=SCHEMA, route=args.route, version=args.version, window=args.window, kind=kind,
                 publicPin=args.pin, probePin=args.probe_pin, app=str(client.app), inputs=client.inputs,
                 original=original.inputs, oracle=boot["course"].PINS, output=args.output)
+    if visible is not None:
+        plan["visible"] = dict(buildPin=visible["pin"], pixelsPin=visible["pixels_pin"])
     check_plan(plan)
     copies.update({"manifest.json": client.app / "business/manifest.json",
                    "application.json": client.app / "application.json"})
@@ -75,18 +106,20 @@ def prepare(args, out):
     for dest, source in copies.items():
         (out / dest).write_bytes(source.read_bytes())
     save(out / "plan.json", plan)
-    identity(out, plan)
-    return cfg, client, plan
+    _, canvas = identity(out, plan, visible)
+    return cfg, client, plan, canvas
 
 
-def identity(out, plan):
+def identity(out, plan, visible=None):
     name, profile = check_plan(plan)
     cfg = pinned(out / "public.json", plan["publicPin"])
     receipt = pinned(out / "receipt.json", cfg["receiptPin"])
     matrix = pinned(out / "matrix.json", cfg["matrixPin"])
     row = matrix[name][profile]
-    ref, = [e["package"] for e in receipt["entries"]
-            if (e["package"]["name"], e["package"]["profile"]) == (name, profile)]
+    entry, = [e for e in receipt["entries"]
+              if (e["package"]["name"], e["package"]["profile"]) == (name, profile)]
+    check_proof(plan, visible, entry)
+    ref = entry["package"]
     original, inputs = plan["original"], plan["inputs"]
     update.verify_inputs(original)
     require(cfg["sealUtc"] == receipt["sealedUtc"]
@@ -100,6 +133,7 @@ def identity(out, plan):
     if plan["kind"] == "diagnostic":
         meta = pinned(out / "diagnostic.json", plan["probePin"])
         require(meta["schema"] == "nova.frameprobe.build.v1" and inputs == meta["inputs"]
+                and meta["original"] == entry["build"]["pin"]
                 and inputs["sdkPin"] == original["sdkPin"] and inputs["hostPin"] != original["hostPin"]
                 and inputs["trustPin"] != original["trustPin"], "wrong probe or SDK")
     else:
@@ -112,11 +146,10 @@ def identity(out, plan):
     return files, (config["width"], config["height"])
 
 
-def record(args, out):
+def record(args, out, visible):
     require(not out.exists() and not out.is_relative_to(update.ROOT), "fresh external output required")
-    cfg, client, plan = prepare(args, out)
+    cfg, client, plan, canvas = prepare(args, out, visible)
     _, profile = ROUTES[plan["route"]]
-    _, canvas = identity(out, plan)
     os.environ.update(NOVA_CAPTURE_FLOATING="1", NOVA_TEST_PLAYER_FOCUS="restore")
     player_type = Window if profile == "pack" else PreviewWindow
     player = player_type(client.app, out / "play", canvas, local=out / "local",
@@ -134,7 +167,8 @@ def record(args, out):
     # the player exits, even when workload or validation errors propagate.
     with ExitStack() as finish:
         with player, ExitStack() as sample:
-            display = display_timing.DisplayTiming(player, out / "display", args.presentmon, profile=profile)
+            display = display_timing.DisplayTiming(player, out / "display", args.presentmon,
+                                                   profile=profile, visible=visible)
             finish.callback(display.finish)
             sample.callback(display.stop_sampling)
             if plan["output"]:
@@ -167,9 +201,9 @@ def coverage(trace, interval, window, activity):
     return dict(start=start, warmup=warmup, duration=seconds, end=end)
 
 
-def evaluate(out, oracle):
+def evaluate(out, oracle, visible=None):
     plan = read(out / "plan.json")
-    files, canvas = identity(out, plan)
+    files, canvas = identity(out, plan, visible)
     game, profile = ROUTES[plan["route"]]
     inputs, version = plan["inputs"], plan["version"]
     play, data = out / "play", out / "resources"
@@ -193,7 +227,10 @@ def evaluate(out, oracle):
     period = coverage(trace, read(out / "interval.json"), plan["window"], activity)
     require((out / "output").is_dir() == plan["output"], "unexpected output observer")
     analyzer = run_path(str(DESKTOP / "soak_metrics/budget.py"))["analyze"]
-    counters = analyzer(out, period["start"], period["warmup"], period["duration"], activity["foreground"])
+    counters = analyzer(out, period["start"], period["warmup"], period["duration"], activity["foreground"],
+                        visible=visible)
+    if visible is not None:
+        check_visible_business(counters, inputs, version)
     result = resources.verify_exit(data, pin(data / "report.json"), pin(data / "exit.json"))
     require(result["exitCode"] == trace["exitCode"] == 0 and result["pid"] == health["pid"], "unclean exit")
     frame = play / "tmp/frame-meter.json"
@@ -207,10 +244,10 @@ def evaluate(out, oracle):
                 performance=counters, detailed=detail)
 
 
-def replay(out, expected_pin, oracle):
+def replay(out, expected_pin, oracle, visible=None):
     stored = pinned(out / "report.json", expected_pin)
     require(boot["inventory"](out) == stored["inventory"], "changed evidence")
-    rebuilt = evaluate(out, oracle)
+    rebuilt = evaluate(out, oracle, visible)
     require(json.loads(json.dumps(rebuilt, allow_nan=False)) == stored["result"], "different replay")
     return stored["result"]
 
@@ -224,6 +261,10 @@ def main():
         cmd.add_argument("--pin", required=True)
         cmd.add_argument("--out", type=Path, required=True)
         cmd.add_argument("--oracle", type=Path, required=True)
+        cmd.add_argument("--visible-build", type=Path)
+        cmd.add_argument("--build-pin")
+        cmd.add_argument("--pixels", type=Path)
+        cmd.add_argument("--pixels-pin")
     for name in ("public", "presentmon", "reader"):
         live.add_argument("--" + name, type=Path, required=True)
     live.add_argument("--route", choices=ROUTES, required=True)
@@ -235,15 +276,16 @@ def main():
     live.add_argument("--exclusive-desktop", action="store_true", required=True)
     args = parser.parse_args()
     out = args.out.resolve()
+    visible = visible_proof(args.visible_build, args.build_pin, args.pixels, args.pixels_pin)
     if args.action == "live":
         require(bool(args.probe) == bool(args.probe_pin), "probe path and pin must be supplied together")
-        record(args, out)
-        value = evaluate(out, args.oracle)
+        record(args, out, visible)
+        value = evaluate(out, args.oracle, visible)
         save(out / "report.json", dict(result=value, inventory=boot["inventory"](out)))
         expected = pin(out / "report.json")
     else:
         expected = args.pin
-    result = replay(out, expected, args.oracle)
+    result = replay(out, expected, args.oracle, visible)
     print(json.dumps(dict(verified=True, pin=expected, route=result["plan"]["route"],
                           kind=result["plan"]["kind"], version=result["plan"]["version"],
                           period=result["period"], cycles=result["workload"]["cycles"],

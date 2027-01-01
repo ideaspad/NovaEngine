@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import budget
@@ -130,6 +131,91 @@ class Soak(unittest.TestCase):
             self.assertEqual(report[which]["output"]["over50ms"], 0)
         self.assertEqual(report["wall"]["output"]["breakMs"], 1470)
         self.assertEqual(report["foreground"]["output"]["breakMs"], 0)
+        self.assertNotIn("visible", report)
+
+    def measure_visible(self, binding=None):
+        folder = self.root / "display"
+        capture = self.root / "play/capture.json"
+        # Stub the build/pixel proof only. Run the actual CSV checks at both stages.
+        binding = binding or {"test": "verified display report"}
+        proof = dict(build=self.root / "build", pin="x", out=self.root / "pixels", pixels_pin="y")
+        profile = collect.parse(capture)["profile"]
+        with patch.object(display_timing, "_verify_visible", return_value=binding) as verify:
+            screen = display_timing.report(folder, capture, profile=profile, visible=proof)
+            (folder / "report.json").write_text(json.dumps(screen), encoding="utf8")
+            verify.reset_mock()
+            result = budget.analyze(self.root, 1, 1, 2, self.active, visible=proof)
+            verify.assert_called_once_with(collect.parse(capture), capture,
+                                           collect.parse(folder / "observer.json"), proof)
+        self.assertEqual(result["visible"], binding)
+        return result
+
+    def test_visible_preview_requires_its_own_adapter_and_pixels(self):
+        self.recording(divisor=2, profile="preview", suspend=True)
+        pixels = dict(pin="y", preview="x", directPreview="direct", surface="surface")
+        binding = dict(buildPin="x", pixelsPin="y", surfacePin="surface", directPreviewPin="direct", pixels=pixels)
+        report = self.measure_visible(binding)
+        self.assertEqual(report["profile"], "preview")
+        self.assertEqual(report["foreground"]["osDisplay"]["intervals"], 2)
+        self.assertEqual(report["visible"]["directPreviewPin"], "direct")
+        self.assertIsNone(report["physicalDisplay"])
+        with self.assertRaises(ValueError):
+            self.measured()
+        for wrong in (dict(pack="x"), dict(preview="pack-build"), dict(pin="pack-pixels"),
+                      dict(surface="other"), dict(directPreview="other")):
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(ValueError, "inconsistent preview"):
+                self.measure_visible(dict(binding, pixels=pixels | wrong))
+        del binding["directPreviewPin"]
+        with self.assertRaisesRegex(ValueError, "inconsistent preview"):
+            self.measure_visible(binding)
+
+    def test_missing_last_display_time_outside_window_still_blocks_display(self):
+        self.recording(divisor=2)
+        csv = self.root / "display/present.csv"
+        csv.write_bytes(csv.read_bytes().replace(b"Flip,4200,10", b"Flip,4200,0"))
+        report = self.measure_visible()
+        self.assertTrue(report["presentMonError"])
+        for key in ("wall", "foreground"):
+            self.assertIsNone(report[key]["osDisplay"])
+            self.assertEqual(report[key]["presentCall"]["unknown"], 0)
+        self.assertEqual(collect.parse(csv.parent / "report.json")["presentMon"]["unknown"], 1)
+
+    def test_explicit_visible_report_crops_by_display_time(self):
+        self.recording(divisor=2, suspend=True)
+        self.assertIsNone(self.measured()["wall"]["osDisplay"])
+        result = self.measure_visible()
+        self.assertIsNone(result["physicalDisplay"])
+        # The 1995 ms submission is displayed at 2005 ms. The 4000 ms one lands outside.
+        wall = result["wall"]
+        self.assertEqual(wall["presentCall"]["dropped"], 1)
+        self.assertEqual(wall["osDisplay"]["samples"], 5)
+        self.assertEqual(wall["osDisplay"]["edgeMs"], 495)
+        foreground = result["foreground"]["osDisplay"]
+        self.assertEqual(foreground["samples"], 4)
+        self.assertEqual(foreground["intervals"], 2)
+        self.assertEqual(foreground["excludedPairs"], 1)
+        self.assertEqual(foreground["maxMs"], 490)
+        with self.assertRaises(ValueError):
+            self.measured()
+
+    def test_no_display_when_report_withholds_timing(self):
+        self.recording(divisor=2)
+        folder = self.root / "display"
+        csv = folder / "present.csv"
+        screen = collect.parse(folder / "report.json")
+        trace = collect.parse(self.root / "play/capture.json")
+        # Out-of-order display times stay diagnostic. Never sort or retime them.
+        csv.write_bytes(csv.read_bytes().replace(b",1995,10", b",1995,50"))
+        with self.assertRaisesRegex(ValueError, "changed present CSV"):
+            budget.present(csv, trace, 1000, screen)
+        measured = self.measure_visible()
+        self.assertTrue(measured["presentMonError"])
+        self.assertEqual(measured["wall"]["presentCall"]["samples"], 6)
+        self.assertIsNone(measured["wall"]["osDisplay"])
+        screen = collect.parse(folder / "report.json")
+        screen["presentMon"]["osDisplay"] = {"intervals": 6}
+        with self.assertRaisesRegex(ValueError, "inconsistent display sequence"):
+            budget.present(csv, trace, 1000, screen)
 
     def test_unknown_display_and_no_foreground(self):
         self.recording(unknown=True)
@@ -141,6 +227,34 @@ class Soak(unittest.TestCase):
         self.assertIsNone(active["presentCall"]["fps"])
         self.assertIsNone(active["runtime"]["pauseMs"])
         self.assertIsNone(active["process"]["cpuNs"])
+
+    def test_unknown_in_warmup_and_dropped_without_delay(self):
+        self.recording()
+        folder = self.root / "display"
+        csv = folder / "present.csv"
+        raw = csv.read_bytes().replace(b"Flip,1995,10", b"Unknown,1995,0")
+        csv.write_bytes(raw.replace(b"Flip,2030,10", b"Unknown,2030,NA"))
+        screen = display_timing.report(folder, self.root / "play/capture.json")
+        (folder / "report.json").write_text(json.dumps(screen), encoding="utf8")
+        self.assertEqual(screen["presentMon"]["unknown"], 1)
+        measured = self.measured()
+        for key in ("wall", "foreground"):
+            self.assertEqual(measured[key]["presentCall"]["unknown"], 0)
+            self.assertEqual(measured[key]["presentCall"]["dropped"], 1)
+            self.assertIsNone(measured[key]["osDisplay"])
+
+    def test_presentmon_error_keeps_independent_observations(self):
+        self.recording(divisor=2, output=True)
+        folder = self.root / "display"
+        (folder / "stderr.log").write_text("collector error", encoding="utf8")
+        screen = display_timing.report(folder, self.root / "play/capture.json")
+        (folder / "report.json").write_text(json.dumps(screen), encoding="utf8")
+        measured = self.measured()
+        self.assertTrue(measured["presentMonError"])
+        self.assertIsNone(measured["wall"]["presentCall"])
+        self.assertIsNone(measured["foreground"]["osDisplay"])
+        self.assertEqual(measured["wall"]["output"]["samples"], 4)
+        self.assertEqual(measured["foreground"]["runtime"]["allocatedBytes"], 960)
 
     def test_output_interrupted_even_if_group_was_unchanged(self):
         self.recording(output=True, suspend=True)

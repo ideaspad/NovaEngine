@@ -5,11 +5,13 @@ import argparse
 from contextlib import ExitStack
 import csv
 import ctypes as c
+from datetime import datetime
 from hashlib import sha256
 from io import StringIO
 import json
 import math
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+from runpy import run_path
 import struct
 import subprocess
 import sys
@@ -94,8 +96,25 @@ def interrupted(samples, pauses, close_ns):
                    for t in samples.get("focusLostNs", [])))
 
 
+def display_stamp(row, stamp):
+    """PresentMon v1 QPC nanoseconds plus display latency. Never interpolate."""
+    require(row["Dropped"] in ("0", "1"), "unknown presentation")
+    if row["Dropped"] == "1":
+        return None
+    wait = float(row["msUntilDisplayed"])
+    require(math.isfinite(wait * 1e6) and wait >= 0, "invalid display latency")
+    mode = row["PresentMode"].strip()
+    if wait == 0 or not mode or "unknown" in mode.lower():
+        return None
+    return stamp + round(wait * 1e6)
+
+
 def read_csv(raw, trace, frequency, start_ns):
     """PresentMon 2.6.1 --v1_metrics --qpc_time. One visible swap chain only."""
+    return _read_csv(raw, trace, frequency, start_ns, scaled_proof=None)
+
+
+def _read_csv(raw, trace, frequency, start_ns, scaled_proof):
     reader = csv.DictReader(StringIO(raw.decode("utf-8-sig")))
     fields = reader.fieldnames or []
     needed = {"Application", "ProcessID", "SwapChainAddress", "Runtime", "Dropped", "QPCTime",
@@ -106,34 +125,39 @@ def read_csv(raw, trace, frequency, start_ns):
     calls, displays = [], []
     dropped = unknown = tail = 0
     close_ns = round(trace["closeTime"] * 1e9)
+    previous = None
     for row in reader:
         require(None not in row and None not in row.values() and int(row["ProcessID"]) == trace["pid"]
                 and row["Application"].lower() == exe, "row from another process or partial CSV")
         require(row["Runtime"] == "DXGI" and row["Dropped"] in ("0", "1"), "unknown presentation")
         stamp = int(row["QPCTime"]) * 1_000_000_000 // frequency
         require(start_ns <= stamp <= round(trace["end"] * 1e9), "row outside process interval")
+        if scaled_proof or stamp < close_ns:
+            chains.add(int(row["SwapChainAddress"], 16))
+            require(len(chains) == 1 and min(chains) > 0, "multiple or missing swap chains")
+        if scaled_proof:
+            require(previous is None or previous < stamp, "non-increasing Present QPC")
+            previous = stamp
         if stamp >= close_ns:
             tail += 1
             continue
-        chains.add(int(row["SwapChainAddress"], 16))
-        require(len(chains) == 1 and 0 not in chains, "multiple or missing swap chains")
         calls.append(stamp)
         mode = row["PresentMode"]
         modes[mode] = modes.get(mode, 0) + 1
         if row["Dropped"] == "1":
             dropped += 1
             continue
-        wait = float(row["msUntilDisplayed"])
-        require(math.isfinite(wait) and wait >= 0, "invalid display latency")
-        if wait == 0 or not mode or "unknown" in mode.lower():
+        shown = display_stamp(row, stamp)
+        if shown is None:
             unknown += 1
             continue
-        displays.append(stamp + round(wait * 1e6))
+        displays.append(shown)
     require(len(calls) >= 2, "no complete Present interval")
-    # A scaled Nova client uses a hidden DXGI window and SetDIBitsToDevice.
-    # Its backing swap chain is never proof of the visible game's timing.
+    # Never infer a visible swap chain from the divisor or the presence of DXGI rows.
     display = None
-    if trace["divisor"] == 1 and not unknown:
+    invalid = scaled_proof and (any(a >= b for a, b in zip(displays, displays[1:]))
+                                or any(d > round(trace["end"] * 1e9) for d in displays))
+    if (trace["divisor"] == 1 or scaled_proof) and not unknown and not invalid:
         display = distribution(intervals(displays))
     extra = {}
     if pauses := suspensions(trace):
@@ -246,7 +270,131 @@ def command(exe, pid, session, out):
             "--terminate_on_proc_exit", "--output_file", str(out / "present.csv")]
 
 
-def report(out, capture, *, profile="pack"):
+def _preview_identity(trace, capture, files):
+    """Verify a normal zero-argument preview without assuming a pack save path or module set."""
+    player = run_path(str(Path(__file__).resolve().parents[2] / "flow/player/verify_player.py"))
+    folder = Path(capture).resolve().parent
+    exe = PureWindowsPath(trace["argv"][0])
+    local = PureWindowsPath(trace["local"])
+    env = trace["childEnv"]
+    require(trace["ok"] is True and trace["closeRequested"] is True and type(trace["exitCode"]) is int
+            and not {"error", "closeError", "forcedStop", "session"}.intersection(trace)
+            and all(type(trace[k]) is int and trace[k] > 0 for k in ("pid", "hwnd"))
+            and exe.is_absolute() and exe.parent == PureWindowsPath(trace["app"])
+            and local.is_absolute() and not local.is_relative_to(exe.parent)
+            and env["LOCALAPPDATA"] == trace["local"] and env["DOTNET_MULTILEVEL_LOOKUP"] == "0"
+            and PureWindowsPath(trace["saveRoot"]) == local / "Nova/starport/preview"
+            and not PureWindowsPath(trace["cwd"]).is_relative_to(exe.parent), "unexpected preview launch")
+    require(trace["healthFile"] == "health.json", "wrong preview receipt file")
+    health = player["_read"](player["_file"](folder, "health.json", trace["healthPin"]))
+    require(health == trace["health"] and health["schema"] == "nova.business.health.v1"
+            and health["entry"] == "Project.Game" and type(health["submission"]) is int and health["submission"] > 0
+            and all(player["_pin"](health[k]) for k in ("moduleSha256", "manifestSha256", "baselineSha256"))
+            and datetime.fromisoformat(trace["startedUtc"]) <= datetime.fromisoformat(health["startUtc"])
+            <= datetime.fromisoformat(health["confirmUtc"]) <= datetime.fromisoformat(trace["endedUtc"]),
+            "invalid preview health")
+    require(not player["_file"](folder, "stderr.log", trace["stderr.log"]), "preview error output")
+    player["_file"](folder, "stdout.log", trace["stdout.log"])
+    require(len(trace["observations"]) >= 2 and 0 <= trace["start"] <= trace["ready"], "missing preview scope")
+    previous = trace["ready"]
+    runtime = {"coreclr.dll", "clrjit.dll", "hostfxr.dll", "hostpolicy.dll"}
+    for row in trace["observations"]:
+        paths = {k: PureWindowsPath(v) for k, v in row["modules"].items()}
+        pins = {k: files.get(path.relative_to(exe.parent).as_posix())
+                for k, path in paths.items() if path.is_relative_to(exe.parent)}
+        require(row["pid"] == trace["pid"] and row["profile"] == "preview"
+                and previous <= row["start"] <= row["time"] <= trace["closeTime"]
+                and row["ports"] == dict(tcp4=0, tcp6=0, udp4=0, udp6=0)
+                and all(p.is_absolute() and ".." not in p.parts and k == p.name.lower() for k, p in paths.items())
+                and paths.get("starport.exe") == exe and "clr.dll" not in paths
+                and {"dxgi.dll", "d3d12.dll"} <= paths.keys() - pins.keys()
+                and runtime <= pins.keys() and all(paths[k].is_relative_to(exe.parent / "runtime") for k in runtime)
+                and pins == row["modulePins"] and all(player["_pin"](pin) for pin in pins.values()),
+                "unexpected preview modules or endpoints")
+        previous = row["time"]
+
+
+def _visible_binding(trace, visible, expected, *, capture=None):
+    """Bind the installed A host separately from the selected business version."""
+    require(isinstance(visible, dict) and set(visible) == {"build", "pin", "out", "pixels_pin"},
+            "expected independently pinned build and pixels")
+    health = trace["health"]
+    profile = trace["profile"]
+    verify_profile(trace, profile)
+    require(health["application"] == "starport"
+            and tuple(trace["canvas"]) == (1080, 1800) and tuple(trace["size"]) == (540, 900)
+            and trace["divisor"] == 2, "expected scaled Starport")
+    raw = (Path(visible["build"]) / "build.json").read_bytes()
+    pixels = (Path(visible["out"]) / "pixels.json").read_bytes()
+    require(digest(raw) == visible["pin"] and digest(pixels) == visible["pixels_pin"],
+            "different build or pixels")
+    build = json.loads(raw)
+    evidence = json.loads(pixels)
+    files = build["files"]
+    require(build["schema"] == "nova.application.build.v1" and build["name"] == "Starport"
+            and build["project"] == "starport" and build["profile"] == profile
+            and build["target"] == "windows-x64" and build["backend"] == "D3D12"
+            and build["business"] == "A" and evidence.get(profile) == visible["pin"]
+            and set(evidence).intersection(PLAYER_SCHEMA) == {profile}, f"different Starport {profile}")
+    require(trace["exePin"] == files["Starport.exe"]
+            and build["hostPin"] == files["Nova.Desktop.dll"]
+            and trace["modulePin"] == build["modulePin"] == files["business/Game.Business.dll"]
+            and trace["manifestPin"] == build["manifestPin"] == files["business/manifest.json"]
+            and health["baselineSha256"] == build["baselinePin"], "different A installation")
+    modules = {name.lower(): files[name] for name in ("Starport.exe", "Nova.Desktop.dll", "NovaSurface.dll")}
+    extra = {}
+    if profile == "preview":
+        direct = files.get("NovaDirectPreview.dll")
+        require(direct and evidence.get("directPreview") == direct
+                and evidence.get("surface") == files["NovaSurface.dll"], "different preview adapters")
+        modules["novadirectpreview.dll"] = direct
+        extra["directPreviewPin"] = direct
+        if capture is not None:
+            _preview_identity(trace, capture, files)
+    require(trace["observations"] and all(record["modulePins"].get(k) == pin
+            for record in trace["observations"] for k, pin in modules.items()), "wrong loaded player modules")
+    original = ("A", trace["modulePin"], trace["manifestPin"])
+    version, module, manifest = original if expected is None else expected
+    require((version, module, manifest) == (health["version"], health["moduleSha256"], health["manifestSha256"])
+            and type(health["generation"]) is int
+            and ((version == "A" and (version, module, manifest) == original and health["generation"] == 0)
+                 or (version == "B" and module != original[1] and manifest != original[2]
+                     and health["generation"] > 0)), "different active business")
+    return dict(buildPin=visible["pin"], pixelsPin=visible["pixels_pin"], hostPin=build["hostPin"],
+                surfacePin=files["NovaSurface.dll"], baselinePin=build["baselinePin"],
+                business=dict(version=version, modulePin=module, manifestPin=manifest), **extra)
+
+
+def _verify_visible(trace, capture, meta, visible):
+    require(not meta.get("compositor") and not meta.get("clientFallback"), "mixed display observers")
+    preview = trace["profile"] == "preview"
+    require(not preview or "visible" in meta, "missing visible preview observer")
+    require(type(meta["frequency"]) is int and type(meta["startNs"]) is int, "invalid QPC clock")
+    cmd = meta["command"]
+    require(len(cmd) >= 5 and cmd[4].startswith("Nova-PM-")
+            and cmd == command(cmd[0], trace["pid"], cmd[4], PureWindowsPath(cmd[-1]).parent),
+            "expected per-player PresentMon command")
+    expected = None
+    if "visible" in meta:
+        chosen = meta["visible"]["business"]
+        expected = (chosen["version"], chosen["modulePin"], chosen["manifestPin"])
+    binding = _visible_binding(trace, visible, expected, capture=capture)
+    require("visible" not in meta or meta["visible"] == binding, "changed visible identity")
+    desktop = Path(__file__).resolve().parents[1]
+    # The player may be a diagnostic without any game screenshots. Only validate
+    # the process and loaded modules here. The route verifies its own inputs.
+    if not preview:
+        player = run_path(str(desktop.parent / "flow/player/verify_player.py"))
+        exe = PureWindowsPath(trace["argv"][0])
+        player["_identity"](trace, Path(capture).resolve().parent, exe, expected, False)
+        player["_observations"](trace, exe, None)
+    args = argparse.Namespace(build=Path(visible["build"]), pin=visible["pin"], out=Path(visible["out"]))
+    script = "preview_pixels.py" if preview else "pixels.py"
+    pixels = run_path(str(desktop / "scaled_player" / script))["replay"](args, visible["pixels_pin"])
+    return dict(binding, pixels=pixels)
+
+
+def report(out, capture, *, profile="pack", visible=None):
     raw = Path(capture).read_bytes()
     trace = json.loads(raw)
     pins = {"capture.json": digest(raw)}
@@ -257,6 +405,7 @@ def report(out, capture, *, profile="pack"):
 
     meta = json.loads(read("observer.json"))
     verify_profile(trace, profile, meta)
+    require("visible" not in meta or visible is not None, "visible observer requires independent pins")
     require(trace["ok"] and trace["exitCode"] == 0 and trace["closeRequested"] and
             trace["pid"] == trace["health"]["pid"] and
             trace["health"]["application"] in ("starfall", "starport"), "invalid player capture")
@@ -266,6 +415,7 @@ def report(out, capture, *, profile="pack"):
             trace["ready"] <= meta["startNs"] / 1e9 < trace["closeTime"] <= trace["end"] and
             all(v == s * trace["divisor"] for s, v in zip(trace["size"], trace["canvas"], strict=True)),
             "observer identity or timing mismatch")
+    proof = _verify_visible(trace, capture, meta, visible) if visible is not None else None
     pm, observations, problem = None, None, None
     errors = read("stderr.log")
     encoding = "utf-16" if errors.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
@@ -277,17 +427,21 @@ def report(out, capture, *, profile="pack"):
         problem = "no PresentMon CSV"
     else:
         try:
-            pm = read_csv(read("present.csv"), trace, meta["frequency"], meta["startNs"])
+            pm = _read_csv(read("present.csv"), trace, meta["frequency"], meta["startNs"], proof)
         except (ValueError, csv.Error) as exc:
             problem = str(exc)
     pauses = suspensions(trace)
     extra = dict(suspensionsNs=pauses) if pauses else {}
+    if proof:
+        extra["visible"] = proof
+        if pm and not pm["osDisplay"]:
+            problem = "incomplete or invalid display timing"
     if profile == "preview":
         extra.update(profile=profile, playerSchema=trace["schema"])
     if meta.get("compositor"):
         extra["compositor"] = summarize_compositor(json.loads(read("compositor.json")), meta["startNs"],
                                                    round(trace["closeTime"] * 1e9), pauses)
-    if meta.get("clientFallback") or (trace["divisor"] != 1 and not meta.get("compositor")):
+    if meta.get("clientFallback") or (trace["divisor"] != 1 and not meta.get("compositor") and "visible" not in meta):
         observations = summarize_observations(json.loads(read("client.json")), meta["startNs"],
                                              round(trace["closeTime"] * 1e9), pauses)
     return dict(schema="nova.player.display.v1", game=trace["health"]["application"],
@@ -361,8 +515,13 @@ class Compositor:
 
 class DisplayTiming:
     """Create after Window.__enter__ and finish after the same Window.__exit__."""
-    def __init__(self, window, out, exe, *, compositor=False, profile="pack"):
+    def __init__(self, window, out, exe, *, compositor=False, profile="pack", visible=None):
         verify_profile(window.trace, profile)
+        require(visible is None or not compositor, "mixed display observers")
+        self.visible = None
+        if visible is not None:
+            binding = _visible_binding(window.trace, visible, window.expected_business)
+            self.visible = dict(visible)
         self.profile = profile
         self.window = window
         self.out = Path(out).resolve()
@@ -379,6 +538,8 @@ class DisplayTiming:
         self.meta = {k: window.trace[k] for k in ("pid", "hwnd", "exePin", "healthPin", "canvas", "size", "divisor")}
         if profile == "preview":
             self.meta["profile"] = profile
+        if self.visible is not None:
+            self.meta["visible"] = binding
         args = command(self.exe, window.pid, self.name, self.out)
         self.meta.update(frequency=frequency.value, presentMon=PRESENTMON, command=args, startNs=perf_counter_ns())
         self.stop = Event()
@@ -399,7 +560,7 @@ class DisplayTiming:
                 self.helper.close()
                 save(self.out / "compositor.json", self.helper.samples)
             raise
-        if self.meta.get("clientFallback") or (not compositor and window.divisor != 1):
+        if self.meta.get("clientFallback") or (not compositor and window.divisor != 1 and self.visible is None):
             self.samples = {"frames": []}
             self.thread = Thread(target=observe_scaled, args=(window, self.stop, self.samples), daemon=True)
             self.thread.start()
@@ -438,7 +599,7 @@ class DisplayTiming:
                                            error="client observer stalled", stack=diagnostic))
                 raise ValueError("client observer stalled")
             save(self.out / name, self.samples)
-        value = report(self.out, self.window.work / "capture.json", profile=self.profile)
+        value = report(self.out, self.window.work / "capture.json", profile=self.profile, visible=self.visible)
         save(self.out / "report.json", value)
         return {**value, "pin": digest((self.out / "report.json").read_bytes())}
 
@@ -449,9 +610,19 @@ if __name__ == "__main__":
     parser.add_argument("--capture", type=Path, required=True)
     parser.add_argument("--pin", required=True)
     parser.add_argument("--profile", choices=PLAYER_SCHEMA, default="pack")
+    parser.add_argument("--visible-build", type=Path)
+    parser.add_argument("--build-pin")
+    parser.add_argument("--pixels", type=Path)
+    parser.add_argument("--pixels-pin")
     options = parser.parse_args()
+    proof = dict(build=options.visible_build, pin=options.build_pin, out=options.pixels,
+                 pixels_pin=options.pixels_pin)
+    if all(v is None for v in proof.values()):
+        proof = None
+    elif not all(proof.values()):
+        parser.error("supply --visible-build, --build-pin, --pixels and --pixels-pin together")
     stored = (options.out / "report.json").read_bytes()
     require(digest(stored) == options.pin, "wrong display report")
-    computed = report(options.out, options.capture, profile=options.profile)
+    computed = report(options.out, options.capture, profile=options.profile, visible=proof)
     require(computed == json.loads(stored), "changed evidence")
     print(json.dumps(computed, indent=2))

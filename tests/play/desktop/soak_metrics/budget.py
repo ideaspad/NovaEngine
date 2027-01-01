@@ -2,6 +2,7 @@
 from bisect import bisect_left, bisect_right
 import csv
 from datetime import datetime
+from io import StringIO
 import math
 from pathlib import Path
 import sys
@@ -81,26 +82,35 @@ def select(rows, ranges, *, frames=False):
     return stats, selected, pairs
 
 
-def present(path, trace, frequency, pm):
+def present(path, trace, frequency, screen):
+    pm = screen["presentMon"]
     if pm is None:
         return None, None
+    raw = path.read_bytes()
+    require(display_timing.digest(raw) == screen["files"]["present.csv"], "changed present CSV")
     calls = []
-    displays = [] if trace["divisor"] == 1 and pm["unknown"] == 0 else None
+    # The display report verifies the visible path for the recorded player profile.
+    displays = [] if pm["osDisplay"] is not None and pm["unknown"] == 0 else None
     close = ns(trace["closeTime"])
-    with path.open(encoding="utf-8-sig", newline="") as stream:
+    drops = missing = 0
+    with StringIO(raw.decode("utf-8-sig")) as stream:
         for row in csv.DictReader(stream):
             t = int(row["QPCTime"]) * SECOND // frequency
             if t >= close:
                 continue
             dropped = row["Dropped"] == "1"
-            delay = 0 if dropped else float(row["msUntilDisplayed"])
-            mode = row["PresentMode"].lower()
-            unknown = not dropped and (not delay or not mode or "unknown" in mode)
+            stamp = display_timing.display_stamp(row, t)
+            unknown = not dropped and stamp is None
+            drops += dropped
+            missing += unknown
             calls.append((t, t, 0, (dropped, unknown)))
-            if displays is not None and not dropped:
-                stamp = t + round(delay * 1e6)
+            if displays is not None and stamp is not None:
                 displays.append((stamp, stamp, 0, None))
-    require(len(calls) == pm["rows"], "changed present count")
+    require(len(calls) == pm["rows"] and drops == pm["dropped"] and missing == pm["unknown"],
+            "inconsistent presentation counts")
+    if displays is not None:
+        require(len(displays) == pm["osDisplay"]["intervals"] + 1
+                and all(a[0] < b[0] for a, b in zip(displays, displays[1:])), "inconsistent display sequence")
     return calls, displays
 
 
@@ -164,7 +174,7 @@ def measurements(ranges, calls, displays, output, process, gpu, failed, runtime)
     return result
 
 
-def analyze(out, start, warmup, duration, foreground):
+def analyze(out, start, warmup, duration, foreground, *, visible=None):
     """Recompute one recording. Times and foreground boundaries are monotonic seconds."""
     out = Path(out)
     wall, active = windows(start, warmup, duration, foreground)
@@ -174,8 +184,18 @@ def analyze(out, start, warmup, duration, foreground):
     display, runtime, resource, output = (out / k for k in ("display", "runtime", "resources", "output"))
     pins = {name: pin(out / name) for name in ("play/capture.json", "play/health.json", "display/report.json",
                                               "runtime/report.json", "resources/report.json")}
-    screen = display_timing.report(display, capture, profile=profile)
+    screen = display_timing.report(display, capture, profile=profile, visible=visible)
     require(screen == parse(display / "report.json"), "changed display evidence")
+    require((visible is not None) == ("visible" in screen), "unexpected visibility evidence")
+    if visible is not None and profile == "preview":
+        binding = screen["visible"]
+        pixels = binding["pixels"]
+        require(binding.get("directPreviewPin") and pixels.get("directPreview") == binding["directPreviewPin"]
+                and pixels.get("surface") == binding["surfacePin"]
+                and pixels.get("preview") == binding["buildPin"] == visible["pin"]
+                and pixels.get("pin") == binding["pixelsPin"] == visible["pixels_pin"] and "pack" not in pixels,
+                "inconsistent preview display evidence")
+    extra = {"visible": screen["visible"]} if visible is not None else {}
     pauses = screen.get("suspensionsNs", [])
     require(all(b <= x or a >= y for a, b in active for x, y in pauses), "foreground overlaps suspension")
     paused = sum(max(0, min(wall[1], y) - max(wall[0], x)) for x, y in pauses)
@@ -192,7 +212,7 @@ def analyze(out, start, warmup, duration, foreground):
     require(observer["startNs"] <= wall[0] < wall[1] <= ns(trace["closeTime"])
             and all(record["beginNs"] <= wall[0] and wall[1] <= record["endNs"]
                     for record in (system, managed["workload"])), "window outside observation")
-    calls, displays = present(display / "present.csv", trace, hz, screen["presentMon"])
+    calls, displays = present(display / "present.csv", trace, hz, screen)
     frames = output_meta = None
     if output.exists():
         replay = output_timing.report(output, capture, profile=profile)
@@ -233,4 +253,4 @@ def analyze(out, start, warmup, duration, foreground):
                 windowNs=wall, foregroundNs=active, nonForegroundMs=(span([wall])-span(active))/1e6,
                 suspensionMs=paused/1e6, board={k: system["gpu"][k] for k in ("bus", "driver", "name")},
                 presentMonError=screen["presentMonError"], outputObserver=output_meta, physicalDisplay=None,
-                wall=measurements([wall], *sources), foreground=measurements(active, *sources))
+                wall=measurements([wall], *sources), foreground=measurements(active, *sources), **extra)

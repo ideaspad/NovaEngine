@@ -259,6 +259,273 @@ class Checks(unittest.TestCase):
         self.assertNotIn("--stop_existing_session", args)
 
 
+class VisibleChecks(unittest.TestCase):
+    """Synthetic capture. Only the independent pixel replay is stubbed."""
+    summary = Checks.summary
+
+    def setUp(self):
+        Checks.setUp(self)
+        self.raw = self.raw.replace(b"Starfall", b"Starport")
+        (self.out / "present.csv").write_bytes(self.raw)
+        app = r"C:\test\app"
+        local = r"C:\test\local"
+        files = {name: index * 64 for index, name in zip("abcde", (
+            "Starport.exe", "Nova.Desktop.dll", "NovaSurface.dll", "business/Game.Business.dll",
+            "business/manifest.json"), strict=True)}
+        build = dict(schema="nova.application.build.v1", project="starport", name="Starport", profile="pack",
+                     target="windows-x64", business="A", backend="D3D12", files=files, hostPin="b"*64,
+                     modulePin="d"*64, manifestPin="e"*64, baselinePin="f"*64)
+        dt.save(self.folder / "build.json", build)
+        pin = dt.digest((self.folder / "build.json").read_bytes())
+        dt.save(self.folder / "pixels.json", dict(pack=pin))
+        self.proof = dict(build=self.folder, pin=pin, out=self.folder,
+                          pixels_pin=dt.digest((self.folder / "pixels.json").read_bytes()))
+        self.replay = Mock(return_value=dict(pin=self.proof["pixels_pin"], pack=pin))
+        def run(path):
+            if Path(path).name == "preview_pixels.py":
+                return dict(replay=self.preview_replay)
+            if Path(path).name == "pixels.py":
+                return dict(replay=self.replay)
+            return real(path)
+        real = dt.run_path
+        self.enterContext(patch.object(dt, "run_path", run))
+        paths = {k.lower(): app + "\\" + k for k in files if "/" not in k}
+        paths.update({k: app + "\\runtime\\" + k for k in ("coreclr.dll", "clrjit.dll", "hostfxr.dll", "hostpolicy.dll")})
+        pins = {k: files.get(v.split("\\")[-1], "1"*64) for k, v in paths.items()}
+        paths.update({k: "C:\\Windows\\" + k for k in ("dxgi.dll", "d3d12.dll")})
+        obs = dict(pid=51, profile="pack", ports=dict(tcp4=0, tcp6=0, udp4=0, udp6=0),
+                   modules=paths, modulePins=pins)
+        self.trace.update(app=app, argv=[paths["starport.exe"]], local=local, exePin="a"*64, healthFile="health.json",
+                          modulePin="d"*64, manifestPin="e"*64, size=[540, 900], canvas=[1080, 1800], divisor=2,
+                          saveRoot=local + r"\Nova\starport\pack", cwd=local, startedUtc="2026-01-01T00:00:00Z",
+                          endedUtc="2026-01-01T00:00:09Z", childEnv=dict(LOCALAPPDATA=local, DOTNET_MULTILEVEL_LOOKUP="0"),
+                          observations=[dict(deepcopy(obs), start=t, time=t) for t in (5, 5.99)])
+        for name in ("stdout.log", "stderr.log"):
+            (self.folder / name).touch()
+            self.trace[name] = dt.digest(b"")
+        self.trace["health"].update(application="starport", schema="nova.business.health.v1",
+                                    entry="Project.Game", submission=17, baselineSha256="f"*64,
+                                    startUtc="2026-01-01T00:00:01Z", confirmUtc="2026-01-01T00:00:02Z")
+        self.meta["command"] = dt.command("pm.exe", 51, "Nova-PM-1", dt.PureWindowsPath(r"C:\test\out"))
+        self.choose("A", "d"*64, "e"*64)
+
+    def choose(self, version, module, manifest):
+        self.trace["health"].update(version=version, moduleSha256=module, manifestSha256=manifest,
+                                    generation=2 if version == "B" else 0)
+        raw = json.dumps(self.trace["health"]).encode()
+        (self.folder / "health.json").write_bytes(raw)
+        self.trace["healthPin"] = dt.digest(raw)
+        self.meta.update({k:self.trace[k] for k in ("healthPin", "size", "canvas", "exePin", "divisor")})
+        self.meta["visible"] = dt._visible_binding(self.trace, self.proof, (version, module, manifest))
+
+    def test_installed_a_and_updated_b(self):
+        for version, module, manifest in (("A", "d"*64, "e"*64), ("B", "1"*64, "2"*64)):
+            self.choose(version, module, manifest)
+            report = self.summary(visible=self.proof)
+            self.assertEqual(report["visible"]["business"], dict(version=version, modulePin=module, manifestPin=manifest))
+            self.assertEqual(report["visible"]["surfacePin"], "c"*64)
+            self.assertEqual(report["presentMon"]["osDisplay"]["intervals"], 2)
+            self.assertEqual(report["presentMon"]["dropped"], 1)
+            self.assertIsNone(report["clientObservations"])
+            self.assertIsNone(report["physicalDisplay"])
+            self.assertIsNone(report["presentMonError"])
+        self.assertEqual(self.replay.call_count, 2)
+        args, pin = self.replay.call_args.args
+        self.assertEqual((args.pin, pin), (self.proof["pin"], self.proof["pixels_pin"]))
+        with self.assertRaises(ValueError):
+            self.summary()
+        self.meta.pop("visible")
+        with self.assertRaisesRegex(ValueError, "active business"):
+            self.summary(visible=self.proof)
+
+    def test_explicit_observer_does_not_start_client_sampler(self):
+        self.check_observer("pack", self.replay)
+
+    def test_preview_observer_uses_single_pid_without_client_sampler(self):
+        self.make_preview()
+        self.check_observer("preview", self.preview_replay)
+
+    def check_observer(self, profile, replay):
+        exe = self.folder / "stub.exe"
+        exe.write_bytes(b"test only")
+        window = Mock(work=self.folder / "play", app=self.folder / "app", trace=self.trace,
+                      pid=51, divisor=2, expected_business=("A", "d"*64, "e"*64))
+        kernel = Mock()
+        def frequency(ptr):
+            c.cast(ptr, c.POINTER(c.c_longlong))[0] = 1000
+            return 1
+        kernel.QueryPerformanceFrequency.side_effect = frequency
+        out = self.folder / "live"
+        with patch.object(dt, "PRESENTMON", dt.digest(exe.read_bytes())), \
+                patch.object(c, "WinDLL", return_value=kernel, create=True), \
+                patch.object(dt.subprocess, "CREATE_NO_WINDOW", 0, create=True), \
+                patch.object(dt.subprocess, "Popen", return_value=Mock(returncode=0)) as launch, \
+                patch.object(dt, "Thread") as thread:
+            with self.assertRaisesRegex(ValueError, "mixed"):
+                dt.DisplayTiming(window, out, exe, visible=self.proof, profile=profile, compositor=True)
+            observer = dt.DisplayTiming(window, out, exe, visible=self.proof, profile=profile)
+            self.assertEqual(observer.meta["visible"], self.meta["visible"])
+            self.assertEqual(observer.meta.get("profile", "pack"), profile)
+            self.assertEqual(observer.meta["command"][1:3], ["--process_id", "51"])
+            observer.stop_sampling()
+            thread.assert_not_called()
+            launch.assert_called_once()
+            replay.assert_not_called()
+            self.assertEqual(observer.meta["frequency"], 1000)
+
+    def test_legacy_capture_requires_matching_independent_player_evidence(self):
+        self.meta.pop("visible")
+        dt.save(self.out / "client.json", dict(frames=[]))
+        report = self.summary()
+        self.assertNotIn("visible", report)
+        self.assertIsNone(report["presentMon"]["osDisplay"])
+        self.assertIsNotNone(self.summary(visible=self.proof)["presentMon"]["osDisplay"])
+        with patch.dict(self.trace["observations"][0]["modulePins"], {"novasurface.dll": "9"*64}), \
+                self.assertRaisesRegex(ValueError, "loaded player"):
+            self.summary(visible=self.proof)
+        self.trace.update(profile="preview", schema="nova.play.realtime-preview.v1")
+        self.trace["health"]["profile"] = self.meta["profile"] = "preview"
+        with self.assertRaisesRegex(ValueError, "visible preview observer"):
+            self.summary(profile="preview", visible=self.proof)
+
+    def make_preview(self):
+        self.trace.update(profile="preview", schema="nova.play.realtime-preview.v1", start=4.5,
+                          saveRoot=self.trace["local"] + r"\Nova\starport\preview")
+        self.trace["health"]["profile"] = self.meta["profile"] = "preview"
+        build = json.loads((self.folder / "build.json").read_bytes())
+        build["profile"] = "preview"
+        direct = "9"*64
+        build["files"]["NovaDirectPreview.dll"] = direct
+        for row in self.trace["observations"]:
+            row["profile"] = "preview"
+            row["modules"]["novadirectpreview.dll"] = self.trace["app"] + r"\NovaDirectPreview.dll"
+            row["modulePins"]["novadirectpreview.dll"] = direct
+            for k, pin in row["modulePins"].items():
+                if r"\runtime" in row["modules"][k]:
+                    build["files"]["runtime/" + k] = pin
+        folder = self.folder / "preview"
+        folder.mkdir()
+        dt.save(folder / "build.json", build)
+        pin = dt.digest((folder / "build.json").read_bytes())
+        pixels = dict(preview=pin, directPreview=direct, surface="c"*64)
+        dt.save(folder / "pixels.json", pixels)
+        self.proof = dict(build=folder, pin=pin, out=folder, pixels_pin=dt.digest((folder / "pixels.json").read_bytes()))
+        self.preview_replay = Mock(return_value=dict(pixels, pin=self.proof["pixels_pin"]))
+        self.choose("A", "d"*64, "e"*64)
+
+    def test_visible_preview_a_and_b(self):
+        pack = self.proof
+        self.make_preview()
+        with self.assertRaisesRegex(ValueError, "different Starport"):
+            self.summary(profile="preview", visible=pack)
+        for version, module, manifest in (("A", "d"*64, "e"*64), ("B", "1"*64, "2"*64)):
+            self.choose(version, module, manifest)
+            report = self.summary(profile="preview", visible=self.proof)
+            self.assertEqual(report["profile"], "preview")
+            self.assertEqual(report["visible"]["directPreviewPin"], "9"*64)
+            self.assertEqual(report["visible"]["business"]["version"], version)
+            self.assertEqual(report["presentMon"]["osDisplay"]["intervals"], 2)
+            self.assertIsNone(report["clientObservations"])
+            self.assertIsNone(report["physicalDisplay"])
+        self.replay.assert_not_called()
+        self.assertEqual(self.preview_replay.call_count, 2)
+        args, pin = self.preview_replay.call_args.args
+        self.assertEqual((args.pin, pin), (self.proof["pin"], self.proof["pixels_pin"]))
+        self.preview_replay.side_effect = ValueError("preview pixel mismatch")
+        with self.assertRaisesRegex(ValueError, "preview pixel mismatch"):
+            self.summary(profile="preview", visible=self.proof)
+
+    def test_preview_reject_session_wrong_dll_or_health(self):
+        self.make_preview()
+        def check():
+            return self.summary(profile="preview", visible=self.proof)
+        with self.assertRaises(ValueError):
+            self.summary(visible=self.proof)
+        with self.assertRaises(ValueError):
+            self.summary(profile="preview")
+        for updates in (dict(argv=self.trace["argv"] + ["--session"]), dict(session=True),
+                        dict(schema="nova.play.player.v1"), dict(saveRoot=self.trace["local"] + r"\Nova\starport\pack"),
+                        dict(observations=self.trace["observations"][:1])):
+            with patch.dict(self.trace, updates), self.assertRaises(ValueError):
+                check()
+        with patch.dict(self.meta["visible"], directPreviewPin="0"*64), self.assertRaises(ValueError):
+            check()
+        row = self.trace["observations"][-1]
+        for key in ("nova.desktop.dll", "novasurface.dll", "novadirectpreview.dll"):
+            with patch.dict(row["modulePins"], {key:"0"*64}), self.assertRaises(ValueError):
+                check()
+            with patch.dict(row["modules"], {key:r"C:\other" + "\\" + key}), self.assertRaises(ValueError):
+                check()
+        with patch.dict(row["ports"], tcp4=1), self.assertRaises(ValueError):
+            check()
+        with patch.dict(self.trace["health"], version="B"), self.assertRaises(ValueError):
+            check()
+        (self.folder / "health.json").write_bytes(b"{}")
+        with self.assertRaisesRegex(ValueError, "health.json"):
+            check()
+        self.preview_replay.assert_not_called()
+
+    def test_visible_preview_unknown_or_multi_chain(self):
+        self.make_preview()
+        (self.out / "present.csv").write_bytes(self.raw.replace(b"Composed: Flip", b"Unknown", 1))
+        pm = self.summary(profile="preview", visible=self.proof)["presentMon"]
+        self.assertEqual(pm["unknown"], 1)
+        self.assertIsNone(pm["osDisplay"])
+        (self.out / "present.csv").write_bytes(self.raw.replace(b"0x23", b"0x33", 1))
+        self.assertIsNone(self.summary(profile="preview", visible=self.proof)["presentMon"])
+
+    def test_reject_unrelated_identity(self):
+        for bad in ({}, dict(self.proof, pin="0"*64), dict(self.proof, pixels_pin="1"*64)):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.summary(visible=bad)
+        for field in ("hostPin", "surfacePin", "buildPin", "pixelsPin"):
+            with patch.dict(self.meta["visible"], {field: "0"*64}), self.assertRaises(ValueError):
+                self.summary(visible=self.proof)
+        for field in ("starport.exe", "nova.desktop.dll", "novasurface.dll"):
+            with patch.dict(self.trace["observations"][-1]["modulePins"], {field: "0"*64}), self.assertRaises(ValueError):
+                self.summary(visible=self.proof)
+        for updates in (dict(size=[360, 600], divisor=3), dict(modulePin="1"*64), dict(manifestPin="1"*64),
+                        dict(observations=self.trace["observations"][:1])):
+            with patch.dict(self.trace, updates), self.assertRaises(ValueError):
+                self.summary(visible=self.proof)
+        with patch.dict(self.meta, compositor=True), self.assertRaisesRegex(ValueError, "mixed"):
+            self.summary(visible=self.proof)
+        with patch.dict(self.trace["health"], baselineSha256="1"*64), self.assertRaises(ValueError):
+            self.summary(visible=self.proof)
+        self.choose("B", "1"*64, "2"*64)
+        with patch.dict(self.meta["visible"]["business"], modulePin="3"*64), self.assertRaises(ValueError):
+            self.summary(visible=self.proof)
+        self.replay.side_effect = ValueError("different pixels")
+        with self.assertRaisesRegex(ValueError, "different pixels"):
+            self.summary(visible=self.proof)
+        (self.folder / "health.json").write_bytes(b"{}")
+        with self.assertRaisesRegex(ValueError, "health.json"):
+            self.summary(visible=self.proof)
+
+    def test_no_unproven_display_intervals(self):
+        for delay in (b"0", b"80", b"9900"):
+            (self.out / "present.csv").write_bytes(self.raw.replace(b",15\n", b"," + delay + b"\n"))
+            report = self.summary(visible=self.proof)
+            self.assertTrue(report["presentMonError"])
+            self.assertEqual(report["presentMon"]["presentCall"]["intervals"], 3)
+            self.assertIsNone(report["presentMon"]["osDisplay"])
+        for bad in (self.raw.replace(b"6020", b"5030"), self.raw.replace(b"5010", b""),
+                    self.raw.replace(b",51,", b",53,"), self.raw + row(6030, 1, chain="0x13").replace(b"Starfall", b"Starport")):
+            (self.out / "present.csv").write_bytes(bad)
+            report = self.summary(visible=self.proof)
+            self.assertTrue(report["presentMonError"])
+            self.assertIsNone(report["presentMon"])
+
+    def test_display_stamp(self):
+        record = dict(Dropped="0", PresentMode="Composed: Flip", msUntilDisplayed="3.01")
+        self.assertEqual(dt.display_stamp(record, 99), 3010099)
+        for bad in (dict(Dropped="1"), dict(PresentMode="Unknown"), dict(msUntilDisplayed="0")):
+            self.assertIsNone(dt.display_stamp(dict(record, **bad), 99))
+        for wait in ("inf", "-1", "NaN", ""):
+            with self.assertRaises(ValueError):
+                dt.display_stamp(dict(record, msUntilDisplayed=wait), 99)
+
+
 @unittest.skipUnless(hasattr(c, "WINFUNCTYPE"), "Windows calling convention")
 class ComAbi(unittest.TestCase):
     def test_capture_frame_and_cleanup(self):
