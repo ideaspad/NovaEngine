@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 1,
+  "guid": "c222000000000001",
+  "key": "port",
+  "type": "Scene",
+  "children": [
+    {
+      "localId": "16",
+      "name": "升空与降落",
+      "prefab": {
+        "key": "launch"
+      }
+    },
+    {
+      "localId": "17",
+      "name": "独立按钮",
+      "prefab": {
+        "key": "launch"
+      },
+      "overrides": [
+        {
+          "placements": [],
+          "node": "9",
+          "component": "11",
+          "field": "state",
+          "value": 2
+        }
+      ]
+    },
+    {
+      "localId": "18",
+      "name": "中文地面升空",
+      "prefab": {
+        "key": "launch"
+      },
+      "overrides": [
+        {
+          "placements": [],
+          "node": "9",
+          "component": "11",
+          "field": "state",
+          "value": 1
+        },
+        {
+          "placements": [],
+          "node": "9",
+          "component": "11",
+          "field": "width",
+          "value": 378
+        }
+      ]
+    }
+  ]
+}

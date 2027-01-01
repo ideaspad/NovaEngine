@@ -1,0 +1,24 @@
+{
+  "events": [
+    {
+      "allocate": "c222000000000001",
+      "key": "starport:port",
+      "locals": [
+        "16",
+        "17"
+      ]
+    },
+    {
+      "allocate": "c222000000000002",
+      "key": "starport:launch",
+      "locals": [
+        "9",
+        "11"
+      ]
+    },
+    {
+      "addLocal": "c222000000000001",
+      "localId": "18"
+    }
+  ]
+}

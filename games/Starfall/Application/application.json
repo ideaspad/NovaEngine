@@ -1,0 +1,22 @@
+{
+  "format": "nova.application.v1",
+  "name": "Starfall",
+  "title": "星潮 Starfall",
+  "namespace": "starfall",
+  "width": 960,
+  "height": 540,
+  "entry": "Project.Game",
+  "business": "A",
+  "module": "Game.Business.dll",
+  "project": "Business.csproj",
+  "sourceRoots": ["Game", "Badge"],
+  "content": "Project",
+  "startup": "starfall:hangar",
+  "permissions": {
+    "read": true,
+    "drive": false,
+    "writeSource": false,
+    "build": false,
+    "publish": false
+  }
+}

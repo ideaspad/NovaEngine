@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "guid": "c211000000000001",
+  "key": "hangar",
+  "type": "Scene",
+  "children": [
+    {
+      "localId": "16",
+      "name": "一号机",
+      "prefab": {
+        "key": "ship"
+      }
+    },
+    {
+      "localId": "17",
+      "name": "二号机",
+      "prefab": {
+        "key": "ship"
+      }
+    },
+    {
+      "localId": "18",
+      "name": "三号机",
+      "prefab": {
+        "key": "ship"
+      }
+    }
+  ]
+}

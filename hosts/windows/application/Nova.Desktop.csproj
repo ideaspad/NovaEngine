@@ -1,0 +1,43 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>Nova.Desktop</AssemblyName>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <NuGetAudit>false</NuGetAudit>
+    <UseAppHost>true</UseAppHost>
+    <AppHostDotNetSearch>AppRelative</AppHostDotNetSearch>
+    <AppHostRelativeDotNet>runtime</AppHostRelativeDotNet>
+    <RuntimeFrameworkVersion>10.0.16</RuntimeFrameworkVersion>
+    <RollForward>Disable</RollForward>
+    <NovaPackOnly Condition="'$(Profile)' == 'pack'">true</NovaPackOnly>
+    <NovaPackOnly Condition="'$(Profile)' == 'preview'">false</NovaPackOnly>
+    <DefineConstants Condition="'$(NovaPackOnly)' == 'true'">$(DefineConstants);NOVA_PACK_ONLY;NOVA_SHIPPING</DefineConstants>
+    <DefineConstants Condition="'$(NovaPackOnly)' == 'false'">$(DefineConstants);NOVA_DEV_SESSION</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <AssemblyMetadata Include="Nova.Trust" Value="$(NovaTrust)" />
+    <AssemblyMetadata Include="Nova.Project" Value="$(NovaProject)" />
+    <AssemblyMetadata Include="Nova.Profile" Value="$(Profile)" />
+    <Compile Include="*.cs;window/*.cs;boot/*.cs" />
+    <Compile Include="dev/*.cs" Condition="'$(NovaPackOnly)' == 'false'" />
+    <Reference Include="Nova.Language;Nova.Scene;Nova.Assets;Nova.SceneAssets;Game.Types;Game.Factory;SceneClient">
+      <HintPath>$(TypeBin)/%(Identity).dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+    <Reference Include="Nova.Effects;Nova.Ui;Nova.Composition">
+      <HintPath>$(Presentation)/%(Identity).dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+  </ItemGroup>
+  <Target Name="CheckApplication" BeforeTargets="ResolveAssemblyReferences">
+    <Error Condition="!('$(Profile)' == 'preview' And '$(NovaPackOnly)' == 'false') And !('$(Profile)' == 'pack' And '$(NovaPackOnly)' == 'true')"
+           Text="Select preview or pack with matching NovaPackOnly." />
+    <Error Condition="'$(NovaTrust)' == '' Or '$(NovaProject)' == ''"
+           Text="Supply the project identifier and the issuer public key." />
+    <Error Condition="'%(Reference.HintPath)' != '' And !Exists('%(Reference.HintPath)')"
+           Text="Missing SDK input %(Reference.HintPath)." />
+  </Target>
+</Project>

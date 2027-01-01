@@ -17,6 +17,15 @@ debug.log
 
 # Build directories and CMake / Ninja outputs (all builds must stay out-of-repo)
 build/
+# These two directories hold the SDK build command and its tests.
+!/sdk/packaging/application/build/
+/sdk/packaging/application/build/*
+!/sdk/packaging/application/build/*.py
+!/sdk/packaging/application/build/*.md
+!/tests/play/flow/build/
+/tests/play/flow/build/*
+!/tests/play/flow/build/*.py
+!/tests/play/flow/build/*.md
 out/
 CMakeFiles/
 CMakeCache.txt

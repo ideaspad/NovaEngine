@@ -1,0 +1,15 @@
+{
+  "namespace": "starport",
+  "assetRoots": [
+    "Assets"
+  ],
+  "identityFiles": [
+    "assets.ids.json"
+  ],
+  "groups": {
+    "startup": [
+      "starport:port"
+    ],
+    "onDemand": []
+  }
+}

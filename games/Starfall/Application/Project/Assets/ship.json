@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "guid": "c211000000000002",
+  "key": "ship",
+  "type": "Prefab",
+  "children": [
+    {
+      "localId": "9",
+      "name": "飞船",
+      "components": [
+        {
+          "localId": "11",
+          "type": "Thruster",
+          "fields": {
+            "speed": 40
+          }
+        }
+      ]
+    }
+  ]
+}

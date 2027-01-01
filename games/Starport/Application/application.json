@@ -1,0 +1,22 @@
+{
+  "format": "nova.application.v1",
+  "name": "Starport",
+  "title": "星港 Starport",
+  "namespace": "starport",
+  "width": 1080,
+  "height": 1800,
+  "entry": "Project.Game",
+  "business": "A",
+  "module": "Game.Business.dll",
+  "project": "Business.csproj",
+  "sourceRoots": ["Game"],
+  "content": "Project",
+  "startup": "starport:port",
+  "permissions": {
+    "read": true,
+    "drive": false,
+    "writeSource": false,
+    "build": false,
+    "publish": false
+  }
+}
