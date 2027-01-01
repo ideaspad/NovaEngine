@@ -12,7 +12,9 @@ namespace nova::preview {
 using Display = uint64_t;
 using Texture = uint64_t;
 inline constexpr Texture kWhite = 0;
+// Open keeps the three original slots. Explicit limits exclude kWhite.
 inline constexpr uint32_t kMaxTextures = 3;
+inline constexpr uint32_t kMaxTextureCapacity = 32;
 inline constexpr uint32_t kMaxQuads = 65536;
 
 enum class Status : uint32_t { Ok, Invalid, Capacity, Stale, Busy, Unavailable, Failed };
@@ -73,6 +75,11 @@ struct Stats {
 // One display per thread. Start with a zero output handle.
 [[nodiscard]] NOVA_DIRECT_PREVIEW_API Status Open(void* window, uint32_t width, uint32_t height,
                                                   Display& display) noexcept;
+
+// 1..kMaxTextureCapacity slots shared by active, candidate and retiring images.
+// The upload and resident byte limits are independent of this count.
+[[nodiscard]] NOVA_DIRECT_PREVIEW_API Status OpenWithCapacity(void* window, uint32_t width, uint32_t height,
+                                                              uint32_t textureCapacity, Display& display) noexcept;
 
 // Copies the image before returning. Start with a zero output handle. Each
 // success grants one independent owner. Never release the built-in white brush.

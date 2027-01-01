@@ -150,7 +150,7 @@ def glyphs(work, vs_root, inputs):
     require(files.keys() == FILES and files[HEADER] == digest(src / "public/nova/glyphs.h"), "wrong glyph package")
     provider.rename(work / "retired")
     prefix.rename(sdk)
-    names = exports(run, "glyphs", sdk / DLL, {"NovaGlyphRasterize"})
+    names = exports(run, "glyphs", sdk / DLL, {"NovaGlyphRasterize", "NovaGlyphRasterizeLayout"})
     _, deps = imports(run, "glyphs", sdk / DLL, {"kernel32.dll", "dwrite.dll"})
     consumer = work / "consumer"
     consumer.mkdir()

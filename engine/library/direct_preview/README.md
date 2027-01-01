@@ -4,6 +4,14 @@
 
 Windows x64 开发宿主可单独安装 `Nova::DirectPreview`。项目按自己的读取集解码源图，传入内存中的 RGBA8。显示库不访问工程，不解析 PNG 或源资产。改普通字段或图像只需重载。交付程序继续使用 [Direct](../direct/public/nova/direct.hpp) 和已挂载的内容包，发行目录不带预览 DLL、导入库或源图访问入口。
 
+## 多图预览的影响与迁移
+
+[PLRACE 的源图验收](../../../specs/012-game/contracts/install.md)要求同时显示一组纹理，并在准备替换时保留原画面。现有 `Open` 使用三个图像槽，加载第四张将返回 `Capacity`。原有消费者继续使用 `Open` 和 `kMaxTextures`，保持这个行为。
+
+需要更多图像的开发宿主改用 `OpenWithCapacity(window, width, height, textureCapacity, display)`。容量由调用方在开窗时指定，范围为 1 到 `kMaxTextureCapacity`（32）。白刷单独保留。候选、在用和等待回收的图像共用该额度。两组各 16 张图可以同时占用 32 个槽，图像字节与上传预算仍按原限制检查。越界容量返回 `Invalid`，不写入输出句柄。运行中需要更改容量时先关闭再重开。
+
+新版开发宿主与公开头、导入库和 DLL 一起重建、核对安装清单后部署。公开结构布局、旧入口和玩家包依赖保持原状。缺少新入口的安装物不能运行新版消费者。回退时恢复整份匹配的开发安装。[独立消费验收](../../../tests/play/flow/capacity/README.md)覆盖默认三槽、明确的单槽和 32 槽、满载拒绝、旧句柄失效与回收后再上传。
+
 ## 安装与消费
 
 在已配置 MSVC x64、Windows SDK、Ninja、DXC 和 Python 3.11+ 的环境执行。以下示例中 `$root` 是独立仓外目录，`$runtime` 和 `$resources` 是同版 Runtime 和 Resources 安装前缀。Resources 需关闭 World，开启 `NOVA_RESOURCES_SHIPPING_STRIP`。

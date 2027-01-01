@@ -201,7 +201,7 @@ public sealed class SceneBuilder
 }
 
 /// <summary>One load in one world. Parenting and template identity do not change ownership.</summary>
-public sealed class Scene
+public sealed partial class Scene
 {
     private readonly CancellationTokenSource lifetime = new();
 
@@ -220,6 +220,7 @@ public sealed class Scene
     // cancellations. Publish liveness independently of callback ordering.
     private volatile bool loaded;
     public bool IsLoaded { get => loaded; internal set => loaded = value; }
+    /// <summary>Each access allocates a sorted membership snapshot. Capture it once or reuse a list via GetObjects.</summary>
     public IReadOnlyList<GameObject> Objects => World.Owned(this, rootsOnly: false).AsReadOnly();
     public IReadOnlyList<GameObject> Roots => World.Owned(this, rootsOnly: true).AsReadOnly();
 
@@ -242,14 +243,29 @@ public sealed class Scene
     }
 }
 
+/// <summary>One request in this world. Completion reports errors from both preparation and activation.</summary>
+public sealed class SceneLoadRequest
+{
+    private volatile Scene? committed;
+
+    internal SceneLoadRequest(ulong id, Task<Scene> completion) => (Id, Completion) = (id, completion);
+    /// <summary>Monotonic within one world, independent of the scene instance ID.</summary>
+    public ulong Id { get; }
+    public Task<Scene> Completion { get; }
+    /// <summary>Published before activation. Retained even if a callback fails or the scene is later unloaded.</summary>
+    public Scene? CommittedScene => committed;
+    internal void Publish(Scene scene) => committed = scene;
+}
+
 public sealed class SceneManager
 {
     private readonly World world;
     private readonly List<Scene> loaded = new();
     private readonly List<PendingLoad> loads = new();
+    private readonly List<(PendingLoad Load, Func<CancellationToken, Task<SceneDefinition>> Loader)> posted = new();
     private readonly List<Exception> cleanupFailures = new();
-    private PendingLoad? replacing;
-    private ulong nextId;
+    private PendingLoad? replacing, postedReplacement;
+    private ulong nextId, nextRequestId;
     private ulong mainGeneration;
 
     internal SceneManager(World world) => this.world = world;
@@ -303,12 +319,24 @@ public sealed class SceneManager
         private Task<SceneDefinition>? source;
         private CancellationTokenRegistration external;
         private int state, observing;
+        internal bool Primary => mode == LoadSceneMode.Single;
+        internal SceneLoadRequest? Receipt { get; private set; }
         internal Task<Scene> Result => result.Task;
+
+        internal SceneLoadRequest Post(ulong id) => Receipt = new(id, Result);
+        internal void Register() => external = caller.Register(Cancel);
+
+        internal bool CanStart()
+        {
+            // An earlier token callback may be blocking ours. An already cancelled
+            // post must not displace a running provider when the queue drains.
+            if (caller.IsCancellationRequested) Cancel();
+            return Volatile.Read(ref state) == Waiting;
+        }
 
         internal void Start(Func<CancellationToken, Task<SceneDefinition>> loader)
         {
-            external = caller.Register(Cancel);
-            if (Volatile.Read(ref state) == Canceled) return;
+            if (!CanStart()) return;
             Task<SceneDefinition>? work = null;
             try
             {
@@ -377,7 +405,7 @@ public sealed class SceneManager
             {
                 if (Volatile.Read(ref state) == Canceled) return;
                 var definition = work.GetAwaiter().GetResult();
-                var scene = manager.Install(definition, mode, null, Claim);
+                var scene = manager.Install(definition, mode, null, Claim, Receipt);
                 result.TrySetResult(scene);
             }
             catch (Exception error) { Fail(error); }
@@ -397,18 +425,74 @@ public sealed class SceneManager
         Validate(mode);
         if (cancellationToken.IsCancellationRequested) return Task.FromCanceled<Scene>(cancellationToken);
         var request = new PendingLoad(this, mode, cancellationToken, release);
-        if (mode == LoadSceneMode.Single)
+        request.Register();
+        StartLoad(request, loader);
+        return request.Result;
+    }
+
+    /// <summary>Post from Update or a world boundary. A successful Advance starts providers after
+    /// traversal. EndFrame also starts queued requests in paused frames and alone publishes results.</summary>
+    public SceneLoadRequest RequestLoadScene(Func<CancellationToken, Task<SceneDefinition>> loader,
+                                             LoadSceneMode mode = LoadSceneMode.Single,
+                                             CancellationToken cancellationToken = default,
+                                             Action<SceneDefinition>? release = null)
+    {
+        ArgumentNullException.ThrowIfNull(loader);
+        Validate(mode, allowUpdate: true);
+        ulong id = checked(++nextRequestId);
+        if (cancellationToken.IsCancellationRequested)
+            return new(id, Task.FromCanceled<Scene>(cancellationToken));
+        var request = new PendingLoad(this, mode, cancellationToken, release);
+        var receipt = request.Post(id);
+        request.Register();
+        posted.Add((request, loader));
+        if (request.Primary)
         {
+            // Supersede queued work now. A running provider's cancellation callbacks
+            // must wait until the entire Update traversal has finished.
+            postedReplacement?.Cancel();
+            postedReplacement = request;
+        }
+        return receipt;
+    }
+
+    private void StartLoad(PendingLoad request, Func<CancellationToken, Task<SceneDefinition>> loader)
+    {
+        if (!request.CanStart())
+        {
+            request.Forget();
+            return;
+        }
+        if (request.Primary)
+        {
+            // A direct boundary load can supersede work queued since the last frame.
+            if (request != postedReplacement) postedReplacement?.Cancel();
             replacing?.Cancel();
             replacing = request;
         }
         loads.Add(request);
         request.Start(loader);
-        return request.Result;
+    }
+
+    internal void DrainPosted(bool cancel = false)
+    {
+        if (posted.Count == 0) return;
+        foreach (var (request, loader) in posted)
+        {
+            if (cancel)
+            {
+                request.Cancel();
+                request.Forget();
+            }
+            else StartLoad(request, loader);
+        }
+        posted.Clear();
+        postedReplacement = null;
     }
 
     internal void Poll()
     {
+        DrainPosted();
         for (int i = 0; i < loads.Count;)
         {
             var load = loads[i];
@@ -423,11 +507,11 @@ public sealed class SceneManager
         }
     }
 
-    private void Validate(LoadSceneMode mode)
+    private void Validate(LoadSceneMode mode, bool allowUpdate = false)
     {
         if (mode is not (LoadSceneMode.Single or LoadSceneMode.Additive))
             throw new ArgumentOutOfRangeException(nameof(mode));
-        world.RequireBoundary();
+        world.RequireBoundary(allowUpdate);
     }
 
     public Scene LoadScene(SceneDefinition definition, LoadSceneMode mode = LoadSceneMode.Single,
@@ -438,12 +522,12 @@ public sealed class SceneManager
     }
 
     private Scene Install(SceneDefinition definition, LoadSceneMode mode, Action<IReadOnlyList<GameObject>>? configure,
-                          Action? claim)
+                          Action? claim, SceneLoadRequest? request = null)
     {
         ArgumentNullException.ThrowIfNull(definition);
         var scene = new Scene(world, checked(++nextId), definition.Guid);
         loaded.EnsureCapacity(checked(loaded.Count + 1));
-        try { world.Expand(scene, definition, configure, mode, claim); }
+        try { world.Expand(scene, definition, configure, mode, claim, request); }
         catch
         {
             if (!scene.IsLoaded) Cleanup(scene.Cancel);
@@ -458,6 +542,19 @@ public sealed class SceneManager
         scene.IsLoaded = false;
         loaded.Remove(scene);
         if (Main == scene) Main = null;
+    }
+
+    /// <summary>Change only this object's unload owner. Null keeps it in the world until destruction
+    /// or disposal. Parent, children, placement source and activation are unchanged.</summary>
+    public void MoveGameObjectToScene(GameObject item, Scene? target)
+    {
+        ArgumentNullException.ThrowIfNull(item);
+        world.RequireBoundary();
+        if (item.World != world || !item.Published || !item.IsAlive)
+            throw new InvalidOperationException("The object must be live in this world.");
+        if (target != null && (target.World != world || !target.IsLoaded))
+            throw new InvalidOperationException("The target scene must be loaded in this world.");
+        item.Scene = target;
     }
 
     public void UnloadScene(Scene scene)
@@ -492,6 +589,7 @@ public sealed class SceneManager
     {
         if (primary)
         {
+            postedReplacement?.Cancel();
             replacing?.Cancel();
             replacing = null;
         }
@@ -505,6 +603,7 @@ public sealed class SceneManager
         loaded.Clear();
         Main = null;
         replacing = null;
+        DrainPosted(cancel: true);
         foreach (var request in loads)
         {
             request.Cancel();
@@ -521,7 +620,7 @@ public sealed partial class GameObject
     private ulong nextComponent;
     internal bool Published { get; private set; }
     public World World { get; }
-    public Scene? Scene { get; internal init; }
+    public Scene? Scene { get; internal set; }
     public ObjectSource? Source { get; internal init; }
     public Transform Transform { get; }
     public string Name { get; }
@@ -674,7 +773,8 @@ public sealed partial class World : IDisposable
     private readonly Queue<(Behaviour Script, Behaviour.Hook Phase, float Dt)> callbacks = new();
     private GameObject? candidate;
     private SceneBuilder? preparing;
-    private bool dispatching, constructing, disposed;
+    private Behaviour.Hook? dispatching;
+    private bool constructing, disposed;
     private ulong nextId;
 
     public World() => Scenes = new SceneManager(this);
@@ -704,10 +804,11 @@ public sealed partial class World : IDisposable
             throw new InvalidOperationException("Only the private candidate can change during configuration.");
     }
 
-    internal void RequireBoundary()
+    internal void RequireBoundary(bool allowUpdate = false)
     {
         RequireWrite();
-        if (dispatching) throw new InvalidOperationException("Cannot reenter a world boundary from a callback.");
+        if (dispatching is { } phase && !(allowUpdate && phase == Behaviour.Hook.Update))
+            throw new InvalidOperationException("Cannot reenter a world boundary from a callback.");
     }
 
     /// <summary>Configure privately, then publish and activate. A rejected candidate never receives callbacks.</summary>
@@ -746,9 +847,10 @@ public sealed partial class World : IDisposable
         return obj;
     }
 
-    internal List<GameObject> Owned(Scene ownerScene, bool rootsOnly)
+    internal List<GameObject> Owned(Scene ownerScene, bool rootsOnly, List<GameObject>? destination = null)
     {
-        var items = new List<GameObject>();
+        var items = destination ?? new List<GameObject>();
+        items.Clear();
         foreach (var obj in live.Values)
             if (obj.Scene == ownerScene && (!rootsOnly || obj.Transform.Parent?.GameObject.Scene != ownerScene))
                 items.Add(obj);
@@ -758,7 +860,7 @@ public sealed partial class World : IDisposable
 
     internal IReadOnlyList<GameObject> Expand(Scene scene, ObjectDefinition definition,
                                               Action<IReadOnlyList<GameObject>>? configure, LoadSceneMode? mode,
-                                              Action? claim = null)
+                                              Action? claim = null, SceneLoadRequest? request = null)
     {
         var batch = new SceneBuilder(scene);
         var roots = batch.Roots.AsReadOnly();
@@ -795,6 +897,7 @@ public sealed partial class World : IDisposable
         if (mode.HasValue)
         {
             scene.IsLoaded = true;
+            request?.Publish(scene);
             Scenes.Retired(previous, mode == LoadSceneMode.Single);
         }
         Flush();
@@ -862,9 +965,8 @@ public sealed partial class World : IDisposable
     // Capture errors without retrying the callback or dropping later cleanup.
     internal void Flush(bool commit = false)
     {
-        if (dispatching || (callbacks.Count == 0 && (!commit || retired.Count == 0))) return;
+        if (dispatching.HasValue || (callbacks.Count == 0 && (!commit || retired.Count == 0))) return;
         List<CallbackFailure>? errors = null;
-        dispatching = true;
         try
         {
             do
@@ -876,6 +978,7 @@ public sealed partial class World : IDisposable
                 }
                 while (callbacks.TryDequeue(out var call))
                 {
+                    dispatching = call.Phase;
                     try { call.Script.Invoke(call.Phase, call.Dt); }
                     catch (Exception error)
                     {
@@ -886,17 +989,27 @@ public sealed partial class World : IDisposable
             } while (commit && retired.Count > 0);
             if (commit) scripts.RemoveAll(static script => !script.IsAlive);
         }
-        finally { dispatching = false; }
+        finally { dispatching = null; }
         if (errors != null) throw new LifecycleException(errors);
     }
 
-    /// <summary>Advance once. New components wait for the next step.</summary>
+    /// <summary>Advance once. New components wait for the next step. A failed
+    /// traversal cancels unstarted scene requests before returning the error.</summary>
     public void Advance(float dt)
     {
         RequireBoundary();
         if (!float.IsFinite(dt) || dt < 0) throw new ArgumentOutOfRangeException(nameof(dt));
         int count = scripts.Count;
-        for (int index = 0; index < count; ++index) scripts[index].Step(dt);
+        try
+        {
+            for (int index = 0; index < count; ++index) scripts[index].Step(dt);
+        }
+        catch
+        {
+            Scenes.DrainPosted(cancel: true);
+            throw;
+        }
+        Scenes.DrainPosted();
     }
 
     /// <summary>Commit pending removals even in paused frames.</summary>

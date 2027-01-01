@@ -37,7 +37,29 @@ public readonly record struct EffectState(ulong LocalId, uint Requested, uint Ac
 public readonly record struct EffectParticle(ulong LocalId, float X, float Y, float Width,
                                               float Height, float Age, uint Rgba);
 
-public readonly record struct EffectReport(ulong Generation, ulong Tick, ulong ClockUs, uint Live, bool Duplicate);
+/// <summary>Comparable simulation values. Pass the original Step result to Read, not a reconstructed value.</summary>
+public readonly record struct EffectReport(ulong Generation, ulong Tick, ulong ClockUs, uint Live, bool Duplicate)
+{
+    // Keep reports detached from the player and its native handle. Copies retain their
+    // origin, but a deserialized report or a "with" edit of an old tick cannot read it.
+    private readonly ulong owner;
+    private readonly ulong issuedTick;
+
+    internal EffectReport(EffectNative.Report row, ulong owner)
+        : this(row.Generation, row.Tick, row.ClockUs, row.Live, row.Duplicate != 0)
+    {
+        this.owner = owner;
+        issuedTick = row.Tick;
+    }
+
+    internal bool IssuedBy(ulong player) => owner == player && issuedTick == Tick;
+
+    // Recorded timelines compare the same five public values across runs.
+    public bool Equals(EffectReport other) => Generation == other.Generation && Tick == other.Tick
+        && ClockUs == other.ClockUs && Live == other.Live && Duplicate == other.Duplicate;
+
+    public override int GetHashCode() => HashCode.Combine(Generation, Tick, ClockUs, Live, Duplicate);
+}
 
 /// <summary>Rows are in execution order. Each state's Live rows are contiguous in Particles.</summary>
 public sealed record EffectSnapshot(EffectReport Report, ReadOnlyMemory<EffectState> States,
@@ -111,17 +133,28 @@ public sealed class EffectPlan
 /// <summary>One native simulation per generation. Only Step advances the selected game clock.</summary>
 public sealed class EffectPlayer : IDisposable
 {
+    private static readonly object allocationLock = new();
+    private static ulong lastOwner;
+    private readonly ulong owner;
     private readonly EffectNative.Handle handle;
     private readonly int emitterCount;
-    private readonly ulong generation;
     private EffectReport latest;
 
-    public EffectPlayer(EffectPlan plan, ulong generation)
+    public ulong Generation { get; }
+
+    /// <summary>Use a fresh SDK generation for every instance, including seed-only replacements.</summary>
+    public EffectPlayer(EffectPlan plan) : this(plan, null) { }
+
+    /// <summary>Choose a generation for an externally numbered timeline. Reports still belong to one player.</summary>
+    public EffectPlayer(EffectPlan plan, ulong generation) : this(plan, (ulong?)generation) { }
+
+    private EffectPlayer(EffectPlan plan, ulong? generation)
     {
         ArgumentNullException.ThrowIfNull(plan);
-        this.generation = generation;
+        lock (allocationLock) owner = checked(++lastOwner);
+        Generation = generation ?? owner;
         emitterCount = plan.Emitters.Count;
-        handle = plan.Create(generation);
+        handle = plan.Create(Generation);
     }
 
     /// <summary>Ticks strictly increase. Pause with zero time and event. Only new nonzero events emit.</summary>
@@ -130,9 +163,9 @@ public sealed class EffectPlayer : IDisposable
         lock (handle)
         {
             ObjectDisposedException.ThrowIf(handle.IsClosed, this);
-            var input = new EffectNative.Input(generation, tick, eventId, deltaUs, paused ? 1u : 0u, x, y);
+            var input = new EffectNative.Input(Generation, tick, eventId, deltaUs, paused ? 1u : 0u, x, y);
             EffectNative.Check(EffectNative.Step(handle, in input, out var result));
-            latest = new EffectReport(result.Generation, result.Tick, result.ClockUs, result.Live, result.Duplicate != 0);
+            latest = new EffectReport(result, owner);
             return latest;
         }
     }
@@ -140,7 +173,7 @@ public sealed class EffectPlayer : IDisposable
     private void RequireCurrent(EffectReport report)
     {
         ObjectDisposedException.ThrowIf(handle.IsClosed, this);
-        if (report.Tick == 0 || latest != report) throw new EffectException(EffectStatus.Stale);
+        if (!report.IssuedBy(owner) || latest != report) throw new EffectException(EffectStatus.Stale);
     }
 
     /// <summary>Copy the published tick into new storage, independent of subsequent simulation and disposal.</summary>
@@ -169,7 +202,7 @@ public sealed class EffectPlayer : IDisposable
     }
 
     private void Copy(EffectReport report, EffectState[] states, EffectParticle[] particles) =>
-        EffectNative.Check(EffectNative.Read(handle, generation, report.Tick, states, (uint)states.Length,
+        EffectNative.Check(EffectNative.Read(handle, Generation, report.Tick, states, (uint)states.Length,
                                              particles, (uint)particles.Length));
 
     public void Dispose()

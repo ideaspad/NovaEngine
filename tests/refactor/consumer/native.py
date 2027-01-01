@@ -43,6 +43,14 @@ def binary(run, label, image, required):
     return info, symbols, embed.normalized(link)
 
 
+def preview_exports(exports):
+    names = re.findall(r"^\s*\d+\s+[\da-f]+\s+[\da-f]+\s+(\S+)", exports, re.I | re.M)
+    methods = {s[1:].split("@", 1)[0] for s in names if s.startswith("?") and "@preview@nova@@" in s}
+    expected = {"Open", "OpenWithCapacity", "Stage", "Release", "Draw", "Query", "Close"}
+    require(len(names) == len(expected) and methods == expected, f"unexpected preview exports: {names}")
+    return methods
+
+
 def preview(run, compiler, direct):
     """Build a sibling package against the same staged Direct implementation."""
     work = run.work
@@ -70,11 +78,7 @@ def preview(run, compiler, direct):
     image = build / PREVIEW
     info, symbols, _ = binary(run, "preview", image, {"kernel32.dll", "user32.dll", "d3d12.dll", "dxgi.dll"})
     require("__imp_D3D12CreateDevice" in symbols, "missing Direct implementation")
-    exports = run("preview-exports", "dumpbin", "/exports", image)
-    names = re.findall(r"^\s*\d+\s+[\da-f]+\s+[\da-f]+\s+(\S+)", exports, re.I | re.M)
-    methods = {s[1:].split("@", 1)[0] for s in names if s.startswith("?") and "@preview@nova@@" in s}
-    require(len(names) == 6 and methods == {"Open", "Stage", "Release", "Draw", "Query", "Close"},
-            f"unexpected preview exports: {names}")
+    methods = preview_exports(run("preview-exports", "dumpbin", "/exports", image))
     prefix = work / "initial-preview"
     run("preview-install", "cmake", "--install", build, "--prefix", prefix)
     files = inventory(prefix)

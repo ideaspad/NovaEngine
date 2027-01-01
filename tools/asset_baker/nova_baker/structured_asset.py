@@ -200,9 +200,13 @@ class _Reader:
             self.register(value, path, "emitter", None)
             for name in numbers:
                 number = value[name]
+                field = path + (name,)
                 minimum = 1 if name in ("lifetimeMs", "capacity") else 0
-                if type(number) is not int or not minimum <= number < 2**32:
-                    self.fail("invalid_emitter_parameter", path + (name,))
+                # int("-0") loses the sign that the effect reader sees in the packed token.
+                start, _ = self.doc.spans[field]
+                if (type(number) is not int or not minimum <= number < 2**32
+                        or self.doc.raw[start] == ord("-")):
+                    self.fail("invalid_emitter_parameter", field)
             if "texture" in value:
                 self.reference(value["texture"], path + ("texture",), "Texture")
             for local, at in self.items(value, path, "dependencies"):

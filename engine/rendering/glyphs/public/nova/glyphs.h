@@ -41,7 +41,8 @@ typedef struct NovaGlyphUtf8 {
     uint32_t size;
 } NovaGlyphUtf8;
 
-// One unwrapped line. The family must exist. DirectWrite may substitute
+// One text box. NovaGlyphRasterize accepts a single unwrapped line.
+// The family must exist. DirectWrite may substitute
 // individual runs. A missing family or unresolved glyph returns MISSING.
 // fontSize is in scaled target pixels, weight is 1..999. Positive width
 // and height specify the pixel rectangle clipped from the top left.
@@ -73,6 +74,32 @@ NOVA_GLYPH_API uint32_t NOVA_GLYPH_CALL NovaGlyphRasterize(uint32_t abi, const N
                                                            uint32_t count, uint8_t* alpha, uint32_t alphaCapacity,
                                                            NovaGlyphMetrics* metrics,
                                                            uint32_t metricsCapacity) NOVA_GLYPH_NOEXCEPT;
+
+// Preserve the exact measurement width (target pixels) separately from the
+// rounded, clipped bitmap size. wrap is 0 or 1. lineCount must match layout.
+typedef struct NovaGlyphLayout {
+    float maxWidth;
+    uint32_t wrap;
+    uint32_t lineCount;
+} NovaGlyphLayout;
+
+// UTF-16 code units, including newlineLength units at the end of this line.
+// Baseline is relative to this line's top, both metrics in target pixels.
+typedef struct NovaGlyphLine {
+    uint32_t length;
+    uint32_t newlineLength;
+    float height;
+    float baseline;
+} NovaGlyphLine;
+
+// Same storage and publication contract. Supply count layouts, one per
+// request. Provide the sum of lineCount records for lines, in request order.
+// Each mask covers one paragraph. Metrics contain its maximum line width,
+// total height, first baseline and total fallback runs before clipping.
+NOVA_GLYPH_API uint32_t NOVA_GLYPH_CALL NovaGlyphRasterizeLayout(
+    uint32_t abi, const NovaGlyphRequest* requests, const NovaGlyphLayout* layouts, uint32_t count, uint8_t* alpha,
+    uint32_t alphaCapacity, NovaGlyphMetrics* metrics, uint32_t metricsCapacity, NovaGlyphLine* lines,
+    uint32_t lineCapacity) NOVA_GLYPH_NOEXCEPT;
 
 #ifdef __cplusplus
 }

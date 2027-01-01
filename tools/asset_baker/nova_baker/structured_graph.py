@@ -5,10 +5,12 @@ outer placement is writable through edit_override. A candidate is revalidated
 in isolation and never writes files or changes the previous graph.
 """
 from collections import deque
+from copy import copy
 from dataclasses import dataclass
 import json
 
 from .asset_identity import check_identities, IdentityError
+from .registry import MAX_SOURCE_BYTES
 from .source_json import SourceError
 from .structured_asset import read_asset, TokenPath
 
@@ -27,7 +29,10 @@ class GraphError(SourceError):
         self.file, self.chain = file, chain
 
     def __str__(self):
-        return f"{self.file}: {super().__str__()}"
+        location = ""
+        if self.code == "invalid_emitter_parameter":
+            location = " /" + "/".join(map(str, self.path))
+        return f"{self.file}: {super().__str__()}{location}"
 
 
 @dataclass(frozen=True)
@@ -136,25 +141,59 @@ def _insert(doc, placement, override, raw_value):
     return candidate.replace(key + (index, "value"), raw_value).raw
 
 
+def _decode(file, raw, catalog, trace):
+    if trace:
+        trace("parsed", file)
+    try:
+        return read_asset(raw, catalog)
+    except SourceError as exc:
+        raise GraphError(exc.code, file, exc.path, exc.offset) from exc
+
+
+def _same_links(old, new):
+    """Prove the identity table, incoming placements and all graph edges still apply."""
+    a, b = old.document.value, new.document.value
+    if (any(a.get(k) != b.get(k) for k in ("guid", "key", "type", "dataType"))
+            or old.entries != new.entries or old.references != new.references):
+        return False
+    for ref in old.references:
+        if old.at(ref.path) != new.at(ref.path):
+            return False
+    for entry in old.entries.values():
+        if entry.kind == "component" and old.at(entry.path)["type"] != new.at(entry.path)["type"]:
+            return False  # May invalidate an override in a different owner.
+        if entry.kind == "emitter":
+            if old.at(entry.path).get("dependencies", []) != new.at(entry.path).get("dependencies", []):
+                return False
+    return True
+
+
 class Graph:
     def __init__(self, sources, metadata, history, catalog, namespace):
+        self._load(sources, metadata, history, catalog, namespace)
+
+    @classmethod
+    def _traced(cls, sources, metadata, history, catalog, namespace, trace):
+        graph = cls.__new__(cls)
+        graph._load(sources, metadata, history, catalog, namespace, trace)
+        return graph
+
+    def _load(self, sources, metadata, history, catalog, namespace, trace=None):
         self._catalog, self._namespace = catalog, namespace
         self._metadata, self._history = dict(metadata), history
-        by_path = {}
         if any(not isinstance(path, str) for path in sources):
             raise GraphError("invalid_path", "", (), 0)
-        for file in sorted(sources):
-            try:
-                by_path[file] = read_asset(sources[file], catalog)
-            except SourceError as exc:
-                raise GraphError(exc.code, file, exc.path, exc.offset) from exc
+        by_path = {file: _decode(file, sources[file], catalog, trace) for file in sorted(sources)}
         self.identities = check_identities(by_path, self._metadata, history, namespace)
         self.assets = {a.document.value["guid"]: a for a in by_path.values()}
+        self._source_bytes = sum(len(asset.document.raw) for asset in self.assets.values())
         self.targets, self._placements, self._overrides = {}, {}, {}
         self.emitter_order = {}
         edges = {g: [] for g in sorted(self.identities.paths)}
         failure = None
         for guid, asset in self.assets.items():
+            if trace:
+                trace("linked", self.identities.paths[guid])
             for ref in asset.references:
                 try:
                     target = self.identities.resolve(asset.at(ref.path), ref.kind, owner=guid)
@@ -177,6 +216,43 @@ class Graph:
         for guid, local in self._placements:
             self._index_overrides(guid, local)
         self._override_owners = {key[0] for key in self._overrides}
+
+    def _with_values(self, updates, trace=None):
+        """Replace changed definitions in a private snapshot, or request a full load.
+
+        Callers must first verify the same project, catalog, history, sidecars
+        and inventory. No shared object, including a previously returned layer,
+        is mutated here. A new byte span is needed even for a same-value edit.
+        """
+        if not updates:
+            return self
+        changed, placements = {}, []
+        size = self._source_bytes
+        for guid in sorted(updates, key=self.identities.paths.__getitem__):
+            file, old = self.identities.paths[guid], self.assets[guid]
+            new = _decode(file, updates[guid], self._catalog, trace)
+            if not _same_links(old, new):
+                return None
+            changed[guid] = new
+            size += len(new.document.raw) - len(old.document.raw)
+            for ref in new.references:
+                if ref.kind == "Prefab":
+                    placements.append((guid, new.at(ref.path[:-1])["localId"]))
+        if size > MAX_SOURCE_BYTES:
+            return None
+        candidate = copy(self)
+        candidate.assets = self.assets | changed
+        candidate._source_bytes = size
+        if placements:
+            candidate._overrides = {k: v for k, v in self._overrides.items() if k[0] not in changed}
+            previous = None
+            for guid, local in placements:
+                if trace and previous != guid:
+                    trace("linked", self.identities.paths[guid])
+                previous = guid
+                candidate._index_overrides(guid, local)
+            candidate._override_owners = {key[0] for key in candidate._overrides}
+        return candidate
 
     def _location(self, guid, path):
         return Location(guid, self.identities.paths[guid], path, self.assets[guid].document.spans[path])
@@ -294,6 +370,9 @@ class Graph:
         else:
             override = dict(placements=ids[1:], node=node, component=component, field=current.name, value=0)
             updated = _insert(doc, placement, override, raw_value)
+        candidate = self._with_values({root: updated})
+        if candidate is not None:
+            return candidate
         sources = {self.identities.paths[g]: a.document.raw for g, a in self.assets.items()}
         sources[self.identities.paths[root]] = updated
         return build_graph(sources, self._metadata, self._history, self._catalog, self._namespace)

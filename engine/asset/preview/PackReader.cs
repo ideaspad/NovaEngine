@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Globalization;
@@ -355,6 +356,37 @@ public sealed class PackReader
         catch (IOException) { throw new AssetFault("pack_io", pack.Name, at); }
     }
 
+    private ReadOnlyMemory<byte> Manifest(bool complete)
+    {
+        var buffer = new ArrayBufferWriter<byte>();
+        using var writer = new Utf8JsonWriter(buffer);
+        writer.WriteStartObject();
+        writer.WriteString("namespace", ns);
+        writer.WriteStartArray("assetRoots");
+        writer.WriteStringValue("assets");
+        writer.WriteEndArray();
+        writer.WriteStartArray("identityFiles");
+        writer.WriteStringValue("assets.ids.json");
+        writer.WriteEndArray();
+        writer.WriteStartObject("declarations");
+        writer.WriteString("path", "types.json");
+        writer.WriteNumber("version", Catalog.Version);
+        writer.WriteString("sha256", Catalog.Digest);
+        writer.WriteEndObject();
+        writer.WriteStartObject("groups");
+        writer.WriteStartArray(First);
+        foreach (string id in startup) writer.WriteStringValue(assets[id].Key);
+        writer.WriteEndArray();
+        writer.WriteStartArray(Later);
+        if (complete)
+            foreach (string id in onDemand) writer.WriteStringValue(assets[id].Key);
+        writer.WriteEndArray();
+        writer.WriteEndObject();
+        writer.WriteEndObject();
+        writer.Flush();
+        return buffer.WrittenMemory;
+    }
+
     private IReadOnlyDictionary<string, ReadOnlyMemory<byte>> Materialize(bool complete)
     {
         var files = new Dictionary<string, ReadOnlyMemory<byte>>(StringComparer.Ordinal);
@@ -368,7 +400,11 @@ public sealed class PackReader
         // The shared graph consumes logical names. Project only the active
         // identities and aliases from this delivery, with no authoring paths,
         // retired identifiers, tool configuration or source lookups.
-        var events = new List<object>();
+        // Spell out the wire format so full trimming needs no anonymous type metadata.
+        var ledger = new ArrayBufferWriter<byte>();
+        using var writer = new Utf8JsonWriter(ledger);
+        writer.WriteStartObject();
+        writer.WriteStartArray("events");
         int metadata = files["types.json"].Length;
         foreach (Entry entry in assets.Values)
         {
@@ -381,23 +417,29 @@ public sealed class PackReader
                 metadata += files[entry.Document].Length;
             }
             string? initial = entry.Aliases.FirstOrDefault() ?? entry.Key;
-            if (initial == null) events.Add(new { allocate = entry.Guid, locals = entry.Locals });
-            else events.Add(new { allocate = entry.Guid, key = initial, locals = entry.Locals });
+            writer.WriteStartObject();
+            writer.WriteString("allocate", entry.Guid);
+            if (initial != null) writer.WriteString("key", initial);
+            writer.WriteStartArray("locals");
+            foreach (string id in entry.Locals) writer.WriteStringValue(id);
+            writer.WriteEndArray();
+            writer.WriteEndObject();
             for (int i = 0; i < entry.Aliases.Length; ++i)
             {
                 string? next = i + 1 == entry.Aliases.Length ? entry.Key : entry.Aliases[i + 1];
-                events.Add(new { rename = entry.Guid, old = entry.Aliases[i], @new = next, redirect = true });
+                writer.WriteStartObject();
+                writer.WriteString("rename", entry.Guid);
+                writer.WriteString("old", entry.Aliases[i]);
+                writer.WriteString("new", next);
+                writer.WriteBoolean("redirect", true);
+                writer.WriteEndObject();
             }
         }
-        string[] Keys(string[] roots) => roots.Select(id => assets[id].Key!).ToArray();
-        var manifest = new
-        {
-            @namespace = ns, assetRoots = new[] { "assets" }, identityFiles = new[] { "assets.ids.json" },
-            declarations = new { path = "types.json", version = Catalog.Version, sha256 = Catalog.Digest },
-            groups = new { startup = Keys(startup), onDemand = complete ? Keys(onDemand) : Array.Empty<string>() }
-        };
-        files["nova.project.json"] = JsonSerializer.SerializeToUtf8Bytes(manifest);
-        files["assets.ids.json"] = JsonSerializer.SerializeToUtf8Bytes(new { events });
+        writer.WriteEndArray();
+        writer.WriteEndObject();
+        writer.Flush();
+        files["nova.project.json"] = Manifest(complete);
+        files["assets.ids.json"] = ledger.WrittenMemory;
         if (metadata + files["nova.project.json"].Length + files["assets.ids.json"].Length > MetadataLimit)
             throw new AssetFault("metadata_budget", Index);
         return new ReadOnlyDictionary<string, ReadOnlyMemory<byte>>(files);
@@ -423,6 +465,20 @@ public sealed class PackReader
                 throw new AssetFault("pack_graph_mismatch", Index, path + "/dependencies");
         }
         if (count != graph.Assets.Count) throw new AssetFault("pack_graph_mismatch", Index, "/assets");
+        // Identical asset documents can still hide different redirects, group
+        // order or image bytes. Compare the same projection the graph decoded.
+        if (graph.ManifestDigest != Digest(current["nova.project.json"].Span))
+            throw new AssetFault("pack_graph_mismatch", Index, "/groups");
+        if (graph.LedgerDigest != Digest(current["assets.ids.json"].Span))
+            throw new AssetFault("pack_graph_mismatch", Index, "/assets");
+        foreach (var (group, pack) in packs)
+        {
+            if (full == null && group != First) continue;
+            foreach (Block block in pack.Blocks)
+                if (block.Name.EndsWith(".png", StringComparison.Ordinal) &&
+                    (!graph.ImageDigests.TryGetValue(block.Name, out string? digest) || digest != block.Digest))
+                    throw new AssetFault("pack_graph_mismatch", Index, block.Path);
+        }
     }
 
     public void Verify()

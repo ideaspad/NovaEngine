@@ -175,4 +175,15 @@ Status Draw(Display& display, FrameToken frame, const Sprite* sprites, uint32_t 
     }
     return submitted;
 }
+
+Status Completed(Display& display, const Receipt& receipt, bool& complete) noexcept {
+    if (!receipt.frame.frameId) {
+        return Status::Invalid;
+    }
+    if (receipt.frame.runtime != receipt.version.runtime) {
+        return Status::Stale;
+    }
+    const graphics::Token token{receipt.frame.runtime, receipt.device, receipt.epoch, receipt.completion};
+    return graphics::Completed(*display.display, token, complete);
+}
 } // namespace nova::direct

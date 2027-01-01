@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -13,6 +14,69 @@ public readonly record struct UiImage(ulong Key, ulong Generation, ulong Resourc
 public readonly record struct UiKeyboard(ulong Token, uint Row, bool Requested, UiRect Area);
 public sealed record UiControlState(UiKeyboard Keyboard, UiImage Image, float Offset, string Text, string Preedit);
 public readonly record struct UiResult(UiStatus Status, UiHit Hit, UiImageTicket Ticket);
+
+/// <summary>Indices in the logical data set. Bind Count slots starting at First,
+/// then scroll to Top. Key is a requested focus, not a presentation receipt.</summary>
+public readonly record struct UiListWindow(int First, int Count, int Top, ulong Key);
+
+/// <summary>Immutable business order for a fixed-stride virtual list. Rebuild on
+/// data changes. Preparing the next window has no effect on input or focus.</summary>
+public sealed class UiListIndex
+{
+    private readonly ulong[] keys;
+    private readonly Dictionary<ulong, int> indices;
+    private readonly int slots, visible;
+
+    public UiListIndex(IReadOnlyList<ulong> keys, int slots, int visible)
+    {
+        ArgumentNullException.ThrowIfNull(keys);
+        if (slots < 1) throw new ArgumentOutOfRangeException(nameof(slots));
+        if (visible < 1 || visible > slots) throw new ArgumentOutOfRangeException(nameof(visible));
+        this.slots = slots;
+        this.visible = visible;
+        this.keys = new ulong[keys.Count];
+        indices = new(this.keys.Length);
+        for (int i = 0; i < this.keys.Length; ++i)
+        {
+            ulong key = keys[i];
+            if (key == 0 || !indices.TryAdd(key, i)) throw new UiException(UiStatus.InvalidTree);
+            this.keys[i] = key;
+        }
+    }
+
+    public int Count => keys.Length;
+    public ulong this[int index] => keys[index];
+    public int IndexOf(ulong key) => indices.GetValueOrDefault(key, -1);
+
+    /// <summary>Reveal the requested key with the smallest scroll from the displayed top.</summary>
+    public UiListWindow Locate(ulong key, int top)
+    {
+        int index = IndexOf(key);
+        if (index < 0) throw new UiException(UiStatus.Unavailable);
+        int last = Math.Max(0, Count - visible);
+        top = Math.Clamp(top, Math.Max(0, index - visible + 1), Math.Min(index, last));
+        // Keep a slot page while it contains the viewport. At a page boundary
+        // move just enough slots to cover both sides of the boundary.
+        int first = Math.Clamp(top / slots * slots, Math.Max(0, top - (slots - visible)),
+                               Math.Max(0, Count - slots));
+        return new(first, Math.Min(Count, slots), top, key);
+    }
+
+    /// <summary>Resolve adjacent business keys, including those without a bound control.
+    /// Stop at the first and last items instead of wrapping within the visible rows.</summary>
+    public UiListWindow Move(ulong key, UiKey direction, int top)
+    {
+        int index = IndexOf(key);
+        if (index < 0) throw new UiException(UiStatus.Unavailable);
+        int next = direction switch
+        {
+            UiKey.Next => Math.Min(index + 1, Count - 1),
+            UiKey.Previous => Math.Max(index - 1, 0),
+            _ => throw new ArgumentOutOfRangeException(nameof(direction))
+        };
+        return Locate(keys[next], top);
+    }
+}
 
 internal enum Operation : uint
 {
@@ -77,6 +141,23 @@ public sealed unsafe partial class UiSession
 {
     private static readonly UTF8Encoding Utf8 = new(false, true);
     private bool dispatching;
+
+    /// <summary>Resolve a business key against the last confirmed layout only. Call after
+    /// the corresponding presentation succeeds. An offscreen key cannot acquire focus.</summary>
+    public UiStatus FocusListItem(ulong listLocalId, ulong key)
+    {
+        var layout = Shown;
+        if (layout == null) return UiStatus.NotPresented;
+        for (int i = 0; i < layout.Rows.Count; ++i)
+        {
+            var row = layout.Rows[i];
+            if (row.Payload != key || row.Parent >= layout.Rows.Count) continue;
+            var parent = layout.Rows[(int)row.Parent];
+            if (parent.Kind != UiKind.List || parent.LocalId != listLocalId) continue;
+            return Focus((uint)i);
+        }
+        return UiStatus.Unavailable;
+    }
 
     /// <summary>Read from the native service on the owning thread. The default row
     /// requests just the current keyboard token, visibility and target area.</summary>

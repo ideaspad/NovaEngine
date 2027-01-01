@@ -18,6 +18,8 @@ static_assert(sizeof(NovaGlyphUtf8) == (sizeof(void*) == 8 ? 16 : 8));
 static_assert(sizeof(NovaGlyphRequest) == 3 * sizeof(NovaGlyphUtf8) + 16);
 static_assert(offsetof(NovaGlyphRequest, fontSize) == 3 * sizeof(NovaGlyphUtf8));
 static_assert(sizeof(NovaGlyphMetrics) == 16);
+static_assert(sizeof(NovaGlyphLayout) == 12);
+static_assert(sizeof(NovaGlyphLine) == 16);
 
 namespace {
 template <class T> struct ComOwner {
@@ -82,6 +84,7 @@ struct Batch {
     Buffer<wchar_t> text;
     Buffer<wchar_t> familyName;
     Buffer<uint8_t> coverage;
+    Buffer<DWRITE_LINE_METRICS> lines;
 };
 
 // Resolve a shaped run through the same system collection as the UI measurement.
@@ -247,8 +250,8 @@ private:
     ULONG m_refs = 1;
 };
 
-[[nodiscard]] uint32_t Render(Batch& batch, const NovaGlyphRequest& request, uint8_t* alpha,
-                              NovaGlyphMetrics& metrics) noexcept {
+[[nodiscard]] uint32_t Render(Batch& batch, const NovaGlyphRequest& request, const NovaGlyphLayout& spec,
+                              uint8_t* alpha, NovaGlyphMetrics& metrics, NovaGlyphLine* lines) noexcept {
     wchar_t* text = batch.text.Reserve(request.text.size + 1u);
     if (!text) {
         return NOVA_GLYPH_CAPACITY;
@@ -270,27 +273,47 @@ private:
 
     ComOwner<IDWriteTextFormat> format;
     ComOwner<IDWriteTextLayout> layout;
-    const float width = static_cast<float>(request.width);
+    const DWRITE_WORD_WRAPPING wrap = spec.wrap ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP;
     if (FAILED(batch.factory.value->CreateTextFormat(
             family, batch.fonts.value, static_cast<DWRITE_FONT_WEIGHT>(request.weight), DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL, request.fontSize, language, &format.value)) ||
-        FAILED(format.value->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)) ||
-        FAILED(batch.factory.value->CreateTextLayout(text, length, format.value, width, FLT_MAX, &layout.value))) {
+        FAILED(format.value->SetWordWrapping(wrap)) ||
+        FAILED(batch.factory.value->CreateTextLayout(text, length, format.value, spec.maxWidth, FLT_MAX,
+                                                     &layout.value))) {
         return NOVA_GLYPH_FAILED;
     }
     DWRITE_TEXT_METRICS bounds{};
     if (FAILED(layout.value->GetMetrics(&bounds))) {
         return NOVA_GLYPH_FAILED;
     }
-    if (bounds.lineCount != 1) {
+    if (bounds.lineCount != spec.lineCount) {
         return NOVA_GLYPH_INVALID;
     }
     UINT32 written = 0;
-    DWRITE_LINE_METRICS line{};
-    if (FAILED(layout.value->GetLineMetrics(&line, 1, &written)) || written != 1 ||
-        !(line.baseline > 0 && line.baseline <= bounds.height && bounds.height <= FLT_MAX) ||
+    DWRITE_LINE_METRICS single{};
+    DWRITE_LINE_METRICS* rows = spec.lineCount == 1 ? &single : batch.lines.Reserve(spec.lineCount);
+    if (!rows) {
+        return NOVA_GLYPH_CAPACITY;
+    }
+    if (FAILED(layout.value->GetLineMetrics(rows, spec.lineCount, &written)) || written != spec.lineCount ||
+        !(rows[0].baseline > 0 && rows[0].baseline <= bounds.height && bounds.height <= FLT_MAX) ||
         !(bounds.widthIncludingTrailingWhitespace >= 0 && bounds.widthIncludingTrailingWhitespace <= FLT_MAX)) {
         return NOVA_GLYPH_FAILED;
+    }
+    if (lines) {
+        uint32_t remaining = length;
+        for (uint32_t i = 0; i < written; ++i) {
+            const DWRITE_LINE_METRICS& line = rows[i];
+            if (line.length > remaining || line.newlineLength > line.length ||
+                !(line.baseline > 0 && line.baseline <= line.height && line.height <= FLT_MAX)) {
+                return NOVA_GLYPH_FAILED;
+            }
+            lines[i] = {line.length, line.newlineLength, line.height, line.baseline};
+            remaining -= line.length;
+        }
+        if (remaining) {
+            return NOVA_GLYPH_FAILED;
+        }
     }
     Renderer renderer(batch, primary, {alpha, request.width, request.height});
     const HRESULT drawn = layout.value->Draw(nullptr, &renderer, 0, 0);
@@ -300,13 +323,13 @@ private:
     if (FAILED(drawn)) {
         return NOVA_GLYPH_FAILED;
     }
-    metrics = {bounds.widthIncludingTrailingWhitespace, bounds.height, line.baseline, renderer.fallbacks};
+    metrics = {bounds.widthIncludingTrailingWhitespace, bounds.height, rows[0].baseline, renderer.fallbacks};
     return NOVA_GLYPH_OK;
 }
-} // namespace
 
-uint32_t NovaGlyphRasterize(uint32_t abi, const NovaGlyphRequest* requests, uint32_t count, uint8_t* alpha,
-                            uint32_t alphaCapacity, NovaGlyphMetrics* metrics, uint32_t metricsCapacity) noexcept {
+[[nodiscard]] uint32_t Rasterize(uint32_t abi, const NovaGlyphRequest* requests, const NovaGlyphLayout* layouts,
+                                 uint32_t count, uint8_t* alpha, uint32_t alphaCapacity, NovaGlyphMetrics* metrics,
+                                 uint32_t metricsCapacity, NovaGlyphLine* lines, uint32_t lineCapacity) noexcept {
     if (abi != NOVA_GLYPH_ABI) {
         return NOVA_GLYPH_VERSION;
     }
@@ -320,6 +343,7 @@ uint32_t NovaGlyphRasterize(uint32_t abi, const NovaGlyphRequest* requests, uint
         return NOVA_GLYPH_INVALID;
     }
     uint32_t total = 0;
+    uint32_t totalLines = 0;
     for (uint32_t i = 0; i < count; ++i) {
         const NovaGlyphRequest& item = requests[i];
         if (!item.width || !item.height || !(item.fontSize > 0 && item.fontSize <= FLT_MAX) || !item.weight ||
@@ -331,18 +355,31 @@ uint32_t NovaGlyphRasterize(uint32_t abi, const NovaGlyphRequest* requests, uint
             return NOVA_GLYPH_CAPACITY;
         }
         total += item.width * item.height;
+        if (layouts) {
+            const NovaGlyphLayout& spec = layouts[i];
+            if (!(spec.maxWidth > 0 && spec.maxWidth <= FLT_MAX) || spec.wrap > 1 || !spec.lineCount ||
+                spec.lineCount > item.text.size + 1u) {
+                return NOVA_GLYPH_INVALID;
+            }
+            if (spec.lineCount > lineCapacity - totalLines) {
+                return NOVA_GLYPH_CAPACITY;
+            }
+            totalLines += spec.lineCount;
+        }
     }
     if (!alpha || !metrics) {
         return NOVA_GLYPH_INVALID;
     }
 
     // DirectWrite can reject a later run after drawing earlier ones. Stage
-    // both outputs locally so failures leave the entire previous batch intact.
+    // all outputs locally so failures leave the entire previous batch intact.
     Buffer<uint8_t> masks;
     Buffer<NovaGlyphMetrics> records;
+    Buffer<NovaGlyphLine> lineRecords;
     uint8_t* pixels = masks.Reserve(total);
     NovaGlyphMetrics* rows = records.Reserve(count);
-    if (!pixels || !rows) {
+    NovaGlyphLine* stagedLines = lineRecords.Reserve(totalLines);
+    if (!pixels || !rows || (totalLines && !stagedLines)) {
         return NOVA_GLYPH_CAPACITY;
     }
     memset(pixels, 0, total);
@@ -353,14 +390,39 @@ uint32_t NovaGlyphRasterize(uint32_t abi, const NovaGlyphRequest* requests, uint
         return NOVA_GLYPH_FAILED;
     }
     uint32_t offset = 0;
+    uint32_t lineOffset = 0;
     for (uint32_t i = 0; i < count; ++i) {
-        const uint32_t status = Render(batch, requests[i], pixels + offset, rows[i]);
+        const NovaGlyphLayout spec = layouts ? layouts[i] : NovaGlyphLayout{static_cast<float>(requests[i].width), 0, 1};
+        const uint32_t status = Render(batch, requests[i], spec, pixels + offset, rows[i],
+                                       stagedLines ? stagedLines + lineOffset : nullptr);
         if (status != NOVA_GLYPH_OK) {
             return status;
         }
         offset += requests[i].width * requests[i].height;
+        lineOffset += spec.lineCount;
     }
     memcpy(alpha, pixels, total);
     memcpy(metrics, rows, count * sizeof(*metrics));
+    if (totalLines) {
+        memcpy(lines, stagedLines, totalLines * sizeof(*lines));
+    }
     return NOVA_GLYPH_OK;
+}
+} // namespace
+
+uint32_t NovaGlyphRasterize(uint32_t abi, const NovaGlyphRequest* requests, uint32_t count, uint8_t* alpha,
+                            uint32_t alphaCapacity, NovaGlyphMetrics* metrics, uint32_t metricsCapacity) noexcept {
+    return Rasterize(abi, requests, nullptr, count, alpha, alphaCapacity, metrics, metricsCapacity, nullptr, 0);
+}
+
+uint32_t NovaGlyphRasterizeLayout(uint32_t abi, const NovaGlyphRequest* requests, const NovaGlyphLayout* layouts,
+                                  uint32_t count, uint8_t* alpha, uint32_t alphaCapacity, NovaGlyphMetrics* metrics,
+                                  uint32_t metricsCapacity, NovaGlyphLine* lines, uint32_t lineCapacity) noexcept {
+    if (abi != NOVA_GLYPH_ABI) {
+        return NOVA_GLYPH_VERSION;
+    }
+    if (count && (!layouts || !lines)) {
+        return NOVA_GLYPH_INVALID;
+    }
+    return Rasterize(abi, requests, layouts, count, alpha, alphaCapacity, metrics, metricsCapacity, lines, lineCapacity);
 }

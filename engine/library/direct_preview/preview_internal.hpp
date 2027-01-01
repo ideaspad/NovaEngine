@@ -25,7 +25,8 @@ struct Session {
     bool closing = false;
     graphics::Config config{};
     graphics::Display* device = nullptr;
-    Slot slots[kMaxTextures + 1]{};
+    uint32_t capacity = 0;
+    Slot slots[kMaxTextureCapacity + 1]{};
     uint64_t lastSequence = 0;
     uint64_t clock = 0;
 };

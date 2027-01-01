@@ -20,7 +20,7 @@ from .registry import (Asset, CookError, MAX_MANIFEST_BYTES, MAX_METADATA_BYTES,
                        _read_bounded, canonical, digest)
 from .source_index import _check_path, _collect, _key, _qualify
 from .source_json import SourceError, parse
-from .structured_graph import build_graph
+from .structured_graph import Graph, build_graph
 
 
 PROJECT, HISTORY = "nova.project.json", "assets.ids.json"
@@ -44,7 +44,16 @@ def _parse(raw, name):
         raise CookError(error.code, path=name, field=error.path, offset=error.offset) from error
 
 
-def _capture(root, expected=None):
+def _project_root(root):
+    """Use the same direct, non-reparse project path for preview and delivery."""
+    for parent in (root, *root.parents):
+        info = parent.lstat()
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise CookError("invalid_path", path=str(parent))
+    return root.resolve(strict=True)
+
+
+def _capture(root, expected=None, *, read=None, directories=None):
     """Freeze only declared inputs. Repeat the inventory before publication."""
     files = {}
     budgets = {False: MAX_SOURCE_BYTES, True: MAX_METADATA_BYTES}
@@ -52,8 +61,9 @@ def _capture(root, expected=None):
     def take(name, path, meta):
         if not path.is_file():
             raise CookError("missing_input", path=name)
-        raw = _read_bounded(path, budgets[meta], MAX_METADATA_BYTES if meta else MAX_SOURCE_BYTES,
-                            "metadata_budget" if meta else "source_budget", name)
+        reader = _read_bounded if read is None else read
+        raw = reader(path, budgets[meta], MAX_METADATA_BYTES if meta else MAX_SOURCE_BYTES,
+                     "metadata_budget" if meta else "source_budget", name)
         budgets[meta] -= len(raw)
         if expected is not None and expected.get(name) != raw:
             raise CookError("source_changed", path=name)
@@ -70,7 +80,7 @@ def _capture(root, expected=None):
     _require(isinstance(decl, dict) and decl.keys() == {"version", "path", "sha256"}, "declarations")
     types = decl["path"]
     _require(isinstance(types, str) and types.endswith(".json"), "declarations.path")
-    members, orphan, missing = _collect(root, roots, [HISTORY, types])
+    members, orphan, missing = _collect(root, roots, [HISTORY, types], directories=directories)
     if orphan or missing:
         raise CookError("unpaired_source", orphan=orphan, missing=missing)
     for name in (HISTORY, types):
@@ -83,14 +93,15 @@ def _capture(root, expected=None):
     return project, files
 
 
-def _validate(project, files, types_sha256):
+def _validate(project, files, types_sha256, *, trace=None):
     decl = project["declarations"]
     _require(decl["sha256"] == types_sha256, "declarations.sha256", "catalog_digest_mismatch")
     catalog = Catalog.from_bytes(files[decl["path"]], digest=types_sha256, version=decl["version"])
     sources = {name: raw for name, raw in files.items()
                if name.endswith(".json") and name not in (PROJECT, HISTORY, decl["path"])}
     metadata = {name: raw for name, raw in files.items() if name.endswith(".meta")}
-    graph = build_graph(sources, metadata, files[HISTORY], catalog, project["namespace"])
+    args = sources, metadata, files[HISTORY], catalog, project["namespace"]
+    graph = build_graph(*args) if trace is None else Graph._traced(*args, trace)
     docs = {guid: asset.document for guid, asset in graph.assets.items()}
     for name, raw in metadata.items():
         doc = _parse(raw, name)
@@ -116,7 +127,11 @@ def _groups(project, graph):
         ids = []
         for i, value in enumerate(values):
             field = f"groups.{group}[{i}]"
-            key = _key(value, project["namespace"], field)
+            _require(isinstance(value, str), field, "invalid_key")
+            try:
+                key = _key(value, project["namespace"], field)
+            except CookError as exc:
+                raise CookError("invalid_key", path=PROJECT, field=field) from exc
             guid = graph.identities.keys.get(key)
             _require(guid is not None, field, "missing_target")
             ids.append(guid)
@@ -229,11 +244,7 @@ def build_delivery(project: Path, out: Path, *, target: str, build_id: str, abi:
     root, out = Path(project).absolute(), Path(out).absolute()
     if out.exists() or out.is_symlink():
         raise FileExistsError(out)
-    for parent in (root, *root.parents):
-        info = parent.lstat()
-        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-            raise CookError("invalid_path", path=str(parent))
-    root, out = root.resolve(strict=True), out.resolve()
+    root, out = _project_root(root), out.resolve()
     _require(not out.is_relative_to(root), "out", "invalid_destination")
     _require(target == "windows", "target", "unsupported_target")
     _require(_pin(build_id) and _pin(types_sha256) and type(abi) is int and 0 < abi < 2**32,

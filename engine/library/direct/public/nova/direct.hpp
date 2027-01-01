@@ -57,4 +57,10 @@ struct Receipt {
 // On Ok inspect readback and present separately. Do not resubmit an accepted frame.
 [[nodiscard]] Status Draw(Display& display, FrameToken frame, const Sprite* sprites, uint32_t count, Pixels pixels,
                           Receipt& receipt) noexcept;
+
+// Owner only, after Draw has returned. Reports the last observed progress
+// without waiting. Use Runtime Pump or BeginFrame to poll the device. Only Ok
+// writes complete. A stale runtime, device or epoch is not evidence of
+// completion. Presentation and readback have independent results.
+[[nodiscard]] Status Completed(Display& display, const Receipt& receipt, bool& complete) noexcept;
 } // namespace nova::direct

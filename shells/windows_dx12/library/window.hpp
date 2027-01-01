@@ -11,8 +11,13 @@
 #include <windows.h>
 
 namespace nova::win32 {
+#if defined(NOVA_GAME_PORTRAIT)
+inline constexpr uint32_t kWidth = 432;
+inline constexpr uint32_t kHeight = 720;
+#else
 inline constexpr uint32_t kWidth = 640;
 inline constexpr uint32_t kHeight = 360;
+#endif
 
 class Clock {
 public:

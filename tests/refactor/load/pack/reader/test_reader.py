@@ -227,7 +227,7 @@ def exercise(call, put, fixtures, build):
     check((again["generation"], again["revision"], again["active"]) == (3, rev_a, 80), "stale A generation")
 
 
-def run(dotnet, types, out):
+def run(dotnet, types, out, *, extra_cases=None):
     dotnet, types, out = dotnet.resolve(strict=True), types.resolve(strict=True), out.resolve()
     check(not any(out.is_relative_to(root) for root in (ROOT, dotnet.parent, types.parent)), "use external output")
     out.mkdir(parents=True)
@@ -275,6 +275,8 @@ def run(dotnet, types, out):
 
         try:
             exercise(call, put, fixtures, summary["build"])
+            if extra_cases is not None:
+                extra_cases(call, put, fixtures, summary["build"])
         finally:
             proc.stdin.close()
             check(proc.wait(timeout=20) == 0, "reader process failed")

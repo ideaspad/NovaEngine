@@ -90,10 +90,10 @@ Status Start(Session& owner, void* window, uint32_t width, uint32_t height) noex
     owner.config.display = &d;
     d.runtime = owner.runtime;
     d.stats.device = owner.id;
-    if (!d.images.Reserve(kMaxTextures + 1)) {
+    if (!d.images.Reserve(owner.capacity + 1)) {
         return Status::Capacity;
     }
-    for (uint32_t i = 0; i <= kMaxTextures; ++i) {
+    for (uint32_t i = 0; i <= owner.capacity; ++i) {
         if (!d.images.TryEmplaceBack()) {
             return Status::Capacity;
         }
@@ -242,7 +242,7 @@ uint32_t Find(const Session& owner, Texture id) noexcept {
     if (id == kWhite) {
         return 0;
     }
-    for (uint32_t i = 1; i <= kMaxTextures; ++i) {
+    for (uint32_t i = 1; i <= owner.capacity; ++i) {
         if (owner.slots[i].id == id) {
             return i;
         }
@@ -300,10 +300,16 @@ Result Submit(void* context, FrameToken frame) noexcept {
 } // namespace
 
 Status Open(void* window, uint32_t width, uint32_t height, Display& display) noexcept {
+    return OpenWithCapacity(window, width, height, kMaxTextures, display);
+}
+
+Status OpenWithCapacity(void* window, uint32_t width, uint32_t height, uint32_t textureCapacity,
+                        Display& display) noexcept {
     if (busy || current) {
         return Status::Busy;
     }
-    if (display || !window || !width || !height || uint64_t{width} * height > UINT32_MAX / 4 ||
+    if (!textureCapacity || textureCapacity > kMaxTextureCapacity || display || !window || !width || !height ||
+        uint64_t{width} * height > UINT32_MAX / 4 ||
         GetWindowThreadProcessId(static_cast<HWND>(window), nullptr) != GetCurrentThreadId()) {
         return Status::Invalid;
     }
@@ -317,6 +323,7 @@ Status Open(void* window, uint32_t width, uint32_t height, Display& display) noe
         return Status::Capacity;
     }
     current->id = id;
+    current->capacity = textureCapacity;
     const Status status = Start(*current, window, width, height);
     if (status != Status::Ok) {
         const Status cleanup = Stop(*current);
@@ -349,7 +356,7 @@ Status Stage(Display display, const Image& image, Texture& texture) noexcept {
         d.stats.staging > d.limits.staging - image.bytes) {
         return Status::Capacity;
     }
-    for (uint32_t index = 1; index <= kMaxTextures; ++index) {
+    for (uint32_t index = 1; index <= current->capacity; ++index) {
         if (d.images[index].pool == gd::Pool::Free) {
             const auto id = NextId();
             if (!id) {
@@ -451,7 +458,7 @@ Status Query(Display display, Stats& stats) noexcept {
     auto& d = *current->device;
     gd::PollImages(d);
     Stats next{d.stats.device, d.stats.submitted, d.stats.presented, current->lastSequence};
-    for (uint32_t i = 1; i <= kMaxTextures; ++i) {
+    for (uint32_t i = 1; i <= current->capacity; ++i) {
         const auto& native = d.images[i];
         if (native.pool == gd::Pool::Current) {
             ++next.live;

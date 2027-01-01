@@ -238,3 +238,20 @@ public sealed class Transform
         local = WorldMatrix;
     }
 }
+
+public sealed partial class Scene
+{
+    /// <summary>
+    /// Replace the caller's list with this scene's live objects, including inactive
+    /// ones, in ascending ID order. Call on the world thread. Preallocate capacity
+    /// for repeated scans. Membership stays fixed until you refill or edit the list.
+    /// Check IsAlive before using references retained across scene changes.
+    /// </summary>
+    public void GetObjects(List<GameObject> destination)
+    {
+        ArgumentNullException.ThrowIfNull(destination);
+        if (!World.OnOwnerThread)
+            throw new InvalidOperationException("Scene enumeration requires the owning thread.");
+        World.Owned(this, rootsOnly: false, destination);
+    }
+}

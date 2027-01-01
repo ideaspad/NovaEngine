@@ -5,9 +5,11 @@ using System.Collections.ObjectModel;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using Microsoft.Win32.SafeHandles;
 
 namespace Nova.Assets;
 
@@ -42,20 +44,77 @@ public sealed class SourceStore
     private const int AssetLimit = 16384;
     private readonly string root;
     private readonly List<string> reads = new();
+    private readonly List<(string[] Paths, long Count)> checks = new();
+    private long bytesRead;
+    private int inventoryCount;
     private readonly object session = new();
     private object latest = new();
-    public IReadOnlyList<string> Reads { get { lock (session) return reads.ToArray(); } }
+    public IReadOnlyList<string> Reads
+    {
+        get
+        {
+            lock (session)
+            {
+                if (checks.Count == 0) return reads.ToArray();
+                int length = checked((int)(reads.Count + checks.Sum(c => checked(c.Paths.Length * c.Count))));
+                var result = new string[length];
+                reads.CopyTo(result);
+                int offset = reads.Count;
+                foreach (var (paths, count) in checks)
+                    for (long i = 0; i < count; ++i)
+                    {
+                        paths.CopyTo(result, offset);
+                        offset += paths.Length;
+                    }
+                return result;
+            }
+        }
+    }
+
+    internal long BytesRead { get { lock (session) return bytesRead; } }
+    internal int InventoryCount { get { lock (session) return inventoryCount; } }
+
+    // Directory entries are invalidation hints only. Selected sources and the
+    // three pins are always reopened, even for equal times and lengths.
+    private readonly record struct Stamp(long Length, DateTime Write, DateTime Creation, long Change);
+
+    [StructLayout(LayoutKind.Explicit, Size = 40)]
+    private struct FileBasicInfo
+    {
+        [FieldOffset(24)] internal long ChangeTime;
+    }
+
+    [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern SafeFileHandle OpenMetadata(string path, uint access, uint share, IntPtr security,
+                                                      uint disposition, uint flags, IntPtr template);
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int kind,
+                                                           out FileBasicInfo info, int size);
+
+    private static long ChangeTime(string path)
+    {
+        if (!OperatingSystem.IsWindows()) return 0;
+        // A writer can restore LastWriteTime after a same-length edit. Ask
+        // only for FILE_READ_ATTRIBUTES, without following a reparse point.
+        using var handle = OpenMetadata(path, 0x80, 7, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero);
+        return !handle.IsInvalid && GetFileInformationByHandleEx(handle, 0, out var info,
+            Marshal.SizeOf<FileBasicInfo>()) ? info.ChangeTime : 0;
+    }
 
     // A candidate retains bytes and path membership, never a chain of previous
     // snapshots. The session token prevents using a foreign index to open files.
     private sealed class Snapshot(Dictionary<string, ReadOnlyMemory<byte>> files, string catalog,
-                                  object owner, object request, string[]? selection)
+                                  object owner, object request, string[]? selection,
+                                  Dictionary<string, Stamp> inventory, bool trackInventory = false)
         : ReadOnlyDictionary<string, ReadOnlyMemory<byte>>(files)
     {
         public readonly string Catalog = catalog;
         public readonly object Owner = owner;
         public readonly object Request = request;
         public readonly string[]? Selection = selection;
+        public readonly Dictionary<string, Stamp> Inventory = inventory;
+        public readonly bool TrackInventory = trackInventory;
     }
 
     public SourceStore(string root)
@@ -64,18 +123,32 @@ public sealed class SourceStore
         this.root = Path.GetFullPath(root);
     }
 
-    public IReadOnlyDictionary<string, ReadOnlyMemory<byte>> Capture()
+    private void Begin(bool append = false)
+    {
+        if (!append)
+        {
+            reads.Clear();
+            checks.Clear();
+            bytesRead = 0;
+            inventoryCount = 0;
+        }
+        latest = new object();
+    }
+
+    public IReadOnlyDictionary<string, ReadOnlyMemory<byte>> Capture() => CaptureAll(false);
+
+    internal IReadOnlyDictionary<string, ReadOnlyMemory<byte>> CaptureAll(bool append)
     {
         lock (session)
         {
-            reads.Clear();
-            latest = new object();
+            Begin(append);
             var result = new Dictionary<string, ReadOnlyMemory<byte>>(StringComparer.Ordinal);
-            string catalog = Scan((file, bytes) => result.Add(file, bytes));
+            var inventory = new Dictionary<string, Stamp>(StringComparer.Ordinal);
+            string catalog = Scan((file, bytes) => result.Add(file, bytes), inventory);
             foreach (var (file, bytes) in result)
                 if (file.EndsWith(".png", StringComparison.Ordinal))
                     ValidateImage(file, bytes, result[file + ".meta"]);
-            return new Snapshot(result, catalog, session, latest, null);
+            return new Snapshot(result, catalog, session, latest, null, inventory);
         }
     }
 
@@ -105,18 +178,24 @@ public sealed class SourceStore
 
     public IReadOnlyDictionary<string, ReadOnlyMemory<byte>> Capture(
         IReadOnlyDictionary<string, ReadOnlyMemory<byte>> previous, IEnumerable<string> paths)
+        => Capture(previous, () => paths, false, out _);
+
+    internal IReadOnlyDictionary<string, ReadOnlyMemory<byte>> Capture(
+        IReadOnlyDictionary<string, ReadOnlyMemory<byte>> previous, Func<IEnumerable<string>> paths,
+        bool trackInventory, out List<string> changed)
     {
         lock (session)
         {
-            reads.Clear();
-            latest = new object();
+            Begin();
+            changed = [];
             var baseline = Owned(previous);
-            var selection = Select(baseline, paths);
+            var selection = Select(baseline, paths());
             CheckRoot();
             var result = new Dictionary<string, ReadOnlyMemory<byte>>(baseline, StringComparer.Ordinal);
             // Account for retained bytes before allocating new buffers. The
             // project, ledger and declarations must match the original pins.
             var selected = new HashSet<string>(selection, StringComparer.Ordinal);
+            var inventory = trackInventory ? CheckInventory(baseline, selected) : baseline.Inventory;
             int sources = SourceLimit, metadata = MetadataLimit;
             foreach (var (file, bytes) in baseline)
             {
@@ -129,18 +208,35 @@ public sealed class SourceStore
                 bool pin = file is Manifest or History || file == baseline.Catalog;
                 bool meta = pin || file.EndsWith(".meta", StringComparison.Ordinal);
                 ref int budget = ref (meta ? ref metadata : ref sources);
-                var bytes = Read(file, budget, meta ? "metadata_budget" : "source_budget");
+                var bytes = Read(file, budget, meta ? "metadata_budget" : "source_budget", pin);
                 budget -= bytes.Length;
                 if (SameBytes(baseline[file], bytes)) continue;
                 if (pin) throw new AssetFault("baseline_changed", file);
                 result[file] = bytes;
+                changed.Add(file);
             }
             foreach (string file in selection)
                 if (file.EndsWith(".png", StringComparison.Ordinal) &&
                     (!result[file].Equals(baseline[file]) || !result[file + ".meta"].Equals(baseline[file + ".meta"])))
                     ValidateImage(file, result[file], result[file + ".meta"]);
-            return new Snapshot(result, baseline.Catalog, session, latest, selection);
+            return new Snapshot(result, baseline.Catalog, session, latest, selection, inventory, trackInventory);
         }
+    }
+
+    // A shared definition verifies the same snapshot on every load. Compress
+    // adjacent identical read sequences, including partial reads on failure.
+    // Keep the capture prefix intact and expand only if a caller requests Reads.
+    private void RecordCheck(int start)
+    {
+        var paths = CollectionsMarshal.AsSpan(reads)[start..];
+        if (paths.IsEmpty) return;
+        if (checks.Count != 0 && paths.SequenceEqual(checks[^1].Paths))
+        {
+            var last = checks[^1];
+            checks[^1] = (last.Paths, last.Count + 1);
+        }
+        else checks.Add((paths.ToArray(), 1));
+        reads.RemoveRange(start, paths.Length);
     }
 
     public void Verify(IReadOnlyDictionary<string, ReadOnlyMemory<byte>> snapshot) => Verify(snapshot, null);
@@ -156,21 +252,28 @@ public sealed class SourceStore
             var selection = candidate.Selection;
             if (paths != null && (selection == null || !Select(candidate, paths).SequenceEqual(selection)))
                 throw new AssetFault("read_set_mismatch", Manifest);
-            if (selection != null)
+            int start = reads.Count;
+            try
             {
-                CheckRoot();
-                foreach (string file in selection)
-                    if (!SameBytes(candidate[file], Read(file, candidate[file].Length, "source_changed")))
+                if (selection != null)
+                {
+                    CheckRoot();
+                    if (candidate.TrackInventory) CheckInventory(candidate, new(selection, StringComparer.Ordinal));
+                    foreach (string file in selection)
+                        if (!SameBytes(candidate[file], Read(file, candidate[file].Length, "source_changed",
+                                                            file is Manifest or History || file == candidate.Catalog)))
+                            throw new AssetFault("source_changed", file);
+                    return;
+                }
+                var remaining = new HashSet<string>(snapshot.Keys, StringComparer.Ordinal);
+                Scan((file, bytes) =>
+                {
+                    if (!remaining.Remove(file) || !SameBytes(snapshot[file], bytes))
                         throw new AssetFault("source_changed", file);
-                return;
+                });
+                if (remaining.Count > 0) throw new AssetFault("source_changed", remaining.First());
             }
-            var remaining = new HashSet<string>(snapshot.Keys, StringComparer.Ordinal);
-            Scan((file, bytes) =>
-            {
-                if (!remaining.Remove(file) || !SameBytes(snapshot[file], bytes))
-                    throw new AssetFault("source_changed", file);
-            });
-            if (remaining.Count > 0) throw new AssetFault("source_changed", remaining.First());
+            finally { RecordCheck(start); }
         }
     }
 
@@ -188,13 +291,43 @@ public sealed class SourceStore
         }
     }
 
-    private string Scan(Action<string, ReadOnlyMemory<byte>> accept)
+    private Dictionary<string, Stamp> CheckInventory(Snapshot baseline, HashSet<string> selected)
+    {
+        try
+        {
+            using var manifest = Parse(baseline[Manifest], Manifest);
+            var reserved = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { Manifest, History, baseline.Catalog };
+            var current = new Dictionary<string, Stamp>(StringComparer.Ordinal);
+            Inventory(manifest.RootElement.GetProperty("assetRoots"), reserved, current);
+            foreach (var (file, stamp) in current)
+            {
+                if (!baseline.Inventory.TryGetValue(file, out var old))
+                    throw new AssetFault("source_changed", file);
+                if (selected.Contains(file)) continue;
+                if (stamp != old) throw new AssetFault("source_changed", file);
+                // Without a reliable change time, compare the actual bytes
+                // rather than trusting a cached inactive dependency.
+                if (stamp.Change == 0 && !SameBytes(baseline[file],
+                    Read(file, baseline[file].Length, "source_changed", false)))
+                    throw new AssetFault("source_changed", file);
+            }
+            if (current.Count != baseline.Inventory.Count)
+                throw new AssetFault("source_changed", baseline.Inventory.Keys.First(k => !current.ContainsKey(k)));
+            return current;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            throw new AssetFault("source_io", Manifest);
+        }
+    }
+
+    private string Scan(Action<string, ReadOnlyMemory<byte>> accept, Dictionary<string, Stamp>? inventory = null)
     {
         int sources = SourceLimit, metadata = MetadataLimit;
-        ReadOnlyMemory<byte> Take(string file, bool meta)
+        ReadOnlyMemory<byte> Take(string file, bool meta, bool pin = false)
         {
             ref int budget = ref (meta ? ref metadata : ref sources);
-            var bytes = Read(file, budget, meta ? "metadata_budget" : "source_budget");
+            var bytes = Read(file, budget, meta ? "metadata_budget" : "source_budget", pin);
             budget -= bytes.Length;
             accept(file, bytes);
             return bytes;
@@ -203,7 +336,7 @@ public sealed class SourceStore
         try
         {
             CheckRoot();
-            using var manifest = Parse(Take(Manifest, true), Manifest);
+            using var manifest = Parse(Take(Manifest, true, true), Manifest);
             JsonElement project = manifest.RootElement;
             if (project.ValueKind != JsonValueKind.Object ||
                 !project.TryGetProperty("assetRoots", out var roots) || roots.ValueKind != JsonValueKind.Array ||
@@ -218,9 +351,9 @@ public sealed class SourceStore
             if (!reserved.Add(catalog)) throw new AssetFault("duplicate_path", catalog);
             if (!catalog.EndsWith(".json", StringComparison.Ordinal))
                 throw new AssetFault("invalid_path", Manifest, "/declarations/path");
-            var files = Inventory(roots, reserved);
-            Take(History, true);
-            Take(catalog, true);
+            var files = Inventory(roots, reserved, inventory);
+            Take(History, true, true);
+            Take(catalog, true, true);
             foreach (string file in files)
                 Take(file, file.EndsWith(".meta", StringComparison.Ordinal));
             return catalog;
@@ -286,7 +419,8 @@ public sealed class SourceStore
         return current;
     }
 
-    private SortedSet<string> Inventory(JsonElement roots, HashSet<string> reserved)
+    private SortedSet<string> Inventory(JsonElement roots, HashSet<string> reserved,
+                                        Dictionary<string, Stamp>? inventory)
     {
         var files = new SortedSet<string>(StringComparer.Ordinal);
         var pending = new Stack<string>();
@@ -301,12 +435,12 @@ public sealed class SourceStore
         while (pending.TryPop(out string? name))
         {
             string directory = Locate(name, true);
-            foreach (string path in Directory.EnumerateFileSystemEntries(directory))
+            foreach (var entry in new DirectoryInfo(directory).EnumerateFileSystemInfos())
             {
-                string file = name + "/" + Path.GetFileName(path);
+                string file = name + "/" + entry.Name;
                 CheckName(file);
                 if (!reserved.Add(file)) throw new AssetFault("duplicate_path", file);
-                var attrs = File.GetAttributes(path);
+                var attrs = entry.Attributes;
                 if (attrs.HasFlag(FileAttributes.ReparsePoint)) throw new AssetFault("invalid_path", file);
                 if (attrs.HasFlag(FileAttributes.Directory)) { pending.Push(file); continue; }
                 bool meta = file.EndsWith(".png.meta", StringComparison.Ordinal);
@@ -315,6 +449,10 @@ public sealed class SourceStore
                 if ((!meta && ++count > AssetLimit) || files.Count >= AssetLimit * 2)
                     throw new AssetFault("asset_limit", file);
                 files.Add(file);
+                inventoryCount++;
+                if (inventory != null)
+                    inventory.Add(file, new(((FileInfo)entry).Length, entry.LastWriteTimeUtc,
+                                            entry.CreationTimeUtc, ChangeTime(entry.FullName)));
             }
         }
         foreach (string file in files)
@@ -324,18 +462,23 @@ public sealed class SourceStore
         return files;
     }
 
-    private ReadOnlyMemory<byte> Read(string name, int remaining, string budgetCode)
+    private ReadOnlyMemory<byte> Read(string name, int remaining, string budgetCode, bool pin)
     {
         try
         {
             using var input = File.Open(Locate(name, false), FileMode.Open, FileAccess.Read, FileShare.Read);
             reads.Add(name);
+            if (pin) inventoryCount++;
             long size = input.Length;
             if (size > FileLimit) throw new AssetFault("source_too_large", name);
             if (size > remaining) throw new AssetFault(budgetCode, name);
             var result = new byte[size];
-            input.ReadExactly(result);
-            if (input.ReadByte() != -1) throw new AssetFault("source_changed", name);
+            try
+            {
+                input.ReadExactly(result);
+                if (input.ReadByte() != -1) throw new AssetFault("source_changed", name);
+            }
+            finally { bytesRead += input.Position; }
             return result;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)

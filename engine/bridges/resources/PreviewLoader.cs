@@ -58,25 +58,74 @@ public static class PreviewLoader
 public sealed class PreviewLoader(string projectRoot)
 {
     private readonly SourceStore store = new(projectRoot);
-    public string[] Reads => store.Reads.ToArray();
+    private readonly object session = new();
+    private readonly List<string> decoded = [];
+    private bool expanded;
 
-    public PreviewSnapshot Prepare()
-    {
-        var files = store.Capture();
-        return new PreviewSnapshot(files, Decode(files));
-    }
+    // Per prepare request. Repeated reads (including Verify) and failed
+    // definition parses count. Directories, pins and PNGs are not definitions.
+    public string[] Reads { get { lock (session) return store.Reads.ToArray(); } }
+    public long BytesRead { get { lock (session) return store.BytesRead; } }
+    public int InventoryCount { get { lock (session) return store.InventoryCount; } }
+    public string[] Decoded { get { lock (session) return decoded.ToArray(); } }
+    public bool Expanded { get { lock (session) return expanded; } }
+
+    public PreviewSnapshot Prepare() => PrepareIncremental(null);
 
     // Re-read existing definitions and their dependency closure. Unrelated
     // assets stay at the versions pinned by the original open.
     public PreviewSnapshot Prepare(PreviewSnapshot previous, params string[] roots)
+        => Refresh(previous, roots, false);
+
+    /// <summary>
+    /// Refresh the requested roots against a checked source index. A missing
+    /// index, membership, pin or binding change requires a complete candidate.
+    /// Verify the result before publishing. Failed requests never edit previous.
+    /// </summary>
+    public PreviewSnapshot PrepareIncremental(PreviewSnapshot? previous, params string[] roots)
+        => Refresh(previous, roots, true);
+
+    private AssetGraph DecodeTraced(IReadOnlyDictionary<string, ReadOnlyMemory<byte>> files) =>
+        new(files, Catalog(files), decoded.Add);
+
+    private PreviewSnapshot Refresh(PreviewSnapshot? previous, string[] roots, bool allowFull)
     {
-        var selected = Closure(previous.Graph, roots);
-        var files = store.Capture(previous.Files, selected);
-        var graph = Decode(files);
-        // A changed edge must never silently bind an old, unchecked dependency.
-        foreach (string path in Closure(graph, roots))
-            if (!selected.Contains(path)) throw new AssetFault("expanded_scope", path);
-        return new PreviewSnapshot(files, graph, previous);
+        lock (session)
+        {
+            decoded.Clear();
+            expanded = false;
+            if (previous != null)
+            {
+                try
+                {
+                    HashSet<string>? selected = null;
+                    var files = store.Capture(previous.Files, () => selected = Closure(previous.Graph, roots),
+                                              allowFull, out var changed);
+                    var graph = previous.Graph.UpdateValues(files, changed, decoded.Add);
+                    if (graph != null) return new PreviewSnapshot(files, graph, previous);
+                    if (!allowFull)
+                    {
+                        // The strict REF contract cannot expand its read set.
+                        graph = DecodeTraced(files);
+                        foreach (string path in Closure(graph, roots))
+                            if (!selected!.Contains(path)) throw new AssetFault("expanded_scope", path);
+                        return new PreviewSnapshot(files, graph, previous);
+                    }
+                }
+                catch (AssetFault error) when (allowFull && error.Code is not
+                        ("foreign_snapshot" or "empty_scope" or "field_out_of_range" or
+                         "invalid_field_value" or "invalid_layout" or "invalid_emitter_parameter"))
+                {
+                    // Report structural/reference faults from the complete
+                    // graph, including the same diagnostic chain as a cold open.
+                }
+            }
+            expanded = true;
+            var all = store.CaptureAll(append: previous != null);
+            var complete = DecodeTraced(all);
+            if (roots.Length != 0) Closure(complete, roots);
+            return new PreviewSnapshot(all, complete);
+        }
     }
 
     private static HashSet<string> Closure(AssetGraph graph, string[] roots)
@@ -94,12 +143,20 @@ public sealed class PreviewLoader(string projectRoot)
         return paths;
     }
 
-    public void Verify(PreviewSnapshot candidate) => store.Verify(candidate.Files);
+    public void Verify(PreviewSnapshot candidate)
+    {
+        lock (session) store.Verify(candidate.Files);
+    }
 #endif
 
     // All field and graph checks run over bytes, independently of physical
     // files and the development control channel.
     public static AssetGraph Decode(IReadOnlyDictionary<string, ReadOnlyMemory<byte>> files)
+#if !NOVA_PACK_ONLY
+        => new(files, Catalog(files));
+
+    private static FieldCatalog Catalog(IReadOnlyDictionary<string, ReadOnlyMemory<byte>> files)
+#endif
     {
         const string project = "nova.project.json";
         if (!files.TryGetValue(project, out var manifest))
@@ -111,6 +168,11 @@ public sealed class PreviewLoader(string projectRoot)
         if (!decl.TryGetProperty("path", out var path) || path.ValueKind != JsonValueKind.String ||
             !files.TryGetValue(path.GetString()!, out var types))
             throw new AssetFault("invalid_declarations", project, "/declarations/path");
-        return new AssetGraph(files, new FieldCatalog(types, decl));
+        var catalog = new FieldCatalog(types, decl);
+#if NOVA_PACK_ONLY
+        return new AssetGraph(files, catalog);
+#else
+        return catalog;
+#endif
     }
 }

@@ -17,7 +17,11 @@ public readonly record struct PaintQuad(ulong Guid, ulong Slice, int X, int Y, i
 
 public sealed record ImageSlot(ulong Payload, ulong Guid, ulong Slice);
 public sealed record EffectSlot(ulong Payload, EffectPlan Plan, EffectSnapshot Snapshot);
-public sealed record GlyphMask(uint Row, int X, int Y, int Width, int Height, byte[] Coverage);
+public sealed record GlyphMask(uint Row, int X, int Y, int Width, int Height, byte[] Coverage)
+{
+    /// <summary>Full paragraph metrics, including lines cut by the text box or parent clip.</summary>
+    public IReadOnlyList<GlyphLine> Lines { get; init; } = [];
+}
 
 // A particle can contribute no pixels. Keep that fact separate from the live count.
 public readonly record struct ParticleDraw(uint Row, ulong Generation, ulong Tick, ulong Emitter,
@@ -49,7 +53,7 @@ public sealed class PaintFrame
 
 /// <summary>
 /// Compose the viewport's ordered UI and effect snapshots. No simulation, GPU access or input dispatch.
-/// This path supports axis-aligned unit texels, straight alpha and single-line text.
+/// This path supports axis-aligned unit texels, straight alpha and shaped text paragraphs.
 /// </summary>
 public static class Composer
 {
@@ -189,11 +193,39 @@ public static class Composer
         string family = origin.InstanceFamily ?? origin.LocalFamily ?? layout.ThemeFamily ?? "Segoe UI";
         bounds = Pixels(row.Transform, row.Padding, row.Padding,
                         row.Bounds.Width - 2 * row.Padding, row.Bounds.Height - 2 * row.Padding);
-        if (bounds.Width <= 0 || bounds.Height <= 0 || row.Lines != 1)
-            throw new NotSupportedException($"Expected one line in a nonempty text box at row {index}.");
+        if (bounds.Width <= 0 || bounds.Height <= 0 || row.Lines == 0)
+            throw new NotSupportedException($"Expected measured text in a nonempty text box at row {index}.");
 
         return new GlyphRequest(origin.Text, family, layout.Language, row.FontSize * row.Transform.M00,
                                 row.Weight, bounds.Width, bounds.Height);
+    }
+
+    private static IReadOnlyList<GlyphLine> TextLines(UiRow row, UiOrigin origin, GlyphRaster.Metrics metrics,
+                                                       GlyphRaster.Line[] lines, ref int cursor)
+    {
+        if (origin.MeasureWidth != 0 && (metrics.Width != row.TextWidth || metrics.Height != row.TextHeight ||
+            metrics.Baseline != row.Baseline || metrics.Fallbacks != row.Fallbacks))
+            throw new ArgumentException($"Text layout changed while painting {origin.File} {origin.Path}.");
+
+        var result = new GlyphLine[row.Lines];
+        if (lines.Length == 0)
+        {
+            // A batch of single lines still works with the original v1 library.
+            result[0] = new(0, origin.Text.Length, 0, 0, metrics.Height, metrics.Baseline);
+        }
+        else
+        {
+            int start = 0;
+            float top = 0;
+            for (int i = 0; i < result.Length; ++i)
+            {
+                var line = lines[cursor++];
+                result[i] = new(start, (int)line.Length, (int)line.NewlineLength, top, line.Height, line.Baseline);
+                start += (int)line.Length;
+                top += line.Height;
+            }
+        }
+        return Array.AsReadOnly(result);
     }
 
     /// <summary>
@@ -220,6 +252,8 @@ public static class Composer
         // Flattened leaf opacity is already in the row.
         var requests = new List<GlyphRequest>();
         var boxes = new List<Box>();
+        var layouts = new List<GlyphRaster.Layout>();
+        bool multiline = false;
         for (int i = 0; i < layout.Rows.Count; ++i)
         {
             UiRow row = layout.Rows[i];
@@ -236,12 +270,18 @@ public static class Composer
             {
                 requests.Add(TextRequest(layout, i, out var box));
                 boxes.Add(box);
+                var origin = layout.Origins[i];
+                multiline |= row.Lines > 1;
+                layouts.Add(new(origin.MeasureWidth == 0 && row.Lines == 1 ? box.Width : origin.MeasureWidth,
+                                origin.Wrap ? 1u : 0u, row.Lines));
             }
             else if (layout.Origins[i].Text.Length != 0)
                 throw new NotSupportedException($"Use an explicit text row for the label at row {i}.");
         }
 
-        byte[][] coverage = requests.Count == 0 ? [] : GlyphRaster.Render(requests.ToArray());
+        byte[][] coverage = GlyphRaster.Render(requests.ToArray(), multiline ? layouts.ToArray() : null,
+                                                out var metrics, out var lines);
+        int cursor = 0;
         var viewport = new Box(0, 0, width, height);
         using var output = new CommandBuffer();
         var glyphs = new List<GlyphMask>();
@@ -274,7 +314,10 @@ public static class Composer
                 case UiKind.Text:
                     if (layout.Origins[i].Text.Length == 0) break;
                     Box box = boxes[glyphs.Count];
-                    var mask = new GlyphMask(index, box.Left, box.Top, box.Width, box.Height, coverage[glyphs.Count]);
+                    var mask = new GlyphMask(index, box.Left, box.Top, box.Width, box.Height, coverage[glyphs.Count])
+                    {
+                        Lines = TextLines(row, layout.Origins[i], metrics[glyphs.Count], lines, ref cursor)
+                    };
                     glyphs.Add(mask);
                     DrawText(output, mask, clip, color);
                     break;

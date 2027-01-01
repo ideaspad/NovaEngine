@@ -56,7 +56,11 @@ public sealed record UiAction(string Name, ulong Id, Delegate Handler)
 }
 
 public sealed record UiOrigin(ulong LocalId, string File, string Path, string Text, string? Action,
-                              EffectiveValue? Opacity, string? LocalFamily, string? InstanceFamily);
+                              EffectiveValue? Opacity, string? LocalFamily, string? InstanceFamily)
+{
+    public bool Wrap { get; init; }
+    public float MeasureWidth { get; init; }
+}
 public readonly record struct UiRect(float X, float Y, float Width, float Height);
 public readonly record struct UiTransform(float M00, float M01, float M02, float M10, float M11, float M12);
 public readonly record struct UiHit(UiInput Input, uint Row, ulong Action);
@@ -233,6 +237,7 @@ public sealed unsafe partial class UiSession : IDisposable
     private readonly Native.Handle handle;
     private Routes? pending, shown;
     private WeakReference<UiSnapshot>? candidateIdentity;
+    internal ulong ActiveVersion { get; private set; }
 
     public UiSession()
     {
@@ -256,6 +261,7 @@ public sealed unsafe partial class UiSession : IDisposable
         if (handle.IsClosed) return;
         Verify();
         handle.Dispose();
+        ActiveVersion = 0;
         decoded = null;
         pending = shown = null;
         candidateIdentity = null;
@@ -295,6 +301,7 @@ public sealed unsafe partial class UiSession : IDisposable
         using var strings = new BatchStrings();
         var nodes = new List<Native.Node>(source?.Length ?? 0);
         var origins = new List<UiOrigin>(source?.Length ?? 0);
+        var limits = new List<float>(source?.Length ?? 0);
         void Bind(in SourceRow item)
         {
             ulong local = item.Local;
@@ -327,8 +334,18 @@ public sealed unsafe partial class UiSession : IDisposable
                 Text = strings.Encode(item.Text), Payload = binding.Payload, Action = actionId,
                 Signature = actionId == 0 ? 0u : 1u
             });
+            // BindRows measures against the available content width before
+            // arranging auto-sized and stretched rows. Keep that input for paint.
+            float available = item.Parent == uint.MaxValue
+                ? (frame.Width - frame.Safe.Left - frame.Safe.Right) / frame.Scale : limits[(int)item.Parent];
+            float width = MathF.Min(binding.MaxWidth, MathF.Max(binding.MinWidth,
+                item.Bounds.Width == -1 ? available : item.Bounds.Width));
+            float padding = binding.InstanceStyle?.Padding ?? binding.Local?.Padding ?? frame.Theme?.Padding ?? 0;
+            float limit = MathF.Max(0, width - 2 * padding);
+            limits.Add(limit);
             origins.Add(new UiOrigin(local, file, item.Path, item.Text, item.Action, projection,
-                                     binding.Local?.Family, binding.InstanceStyle?.Family));
+                                     binding.Local?.Family, binding.InstanceStyle?.Family)
+                { Wrap = binding.Wrap, MeasureWidth = MathF.Max(1, limit * frame.Scale) });
         }
 
         if (source != null)
@@ -397,19 +414,36 @@ public sealed unsafe partial class UiSession : IDisposable
         }
     }
 
-    /// <summary>Report the actual display result. A stale receipt cannot publish routes.</summary>
-    public UiStatus Present(UiSnapshot candidate, ulong submission, bool presented)
+    internal bool Issued(UiSnapshot candidate)
     {
         Verify();
         // Two sessions can have identical frame/target counters. Accept only
         // the actual candidate object issued by this Prepare, even for an empty UI.
-        if (pending == null || candidateIdentity == null || !candidateIdentity.TryGetTarget(out var issued) ||
-            !ReferenceEquals(issued, candidate))
-            return UiStatus.Stale;
+        return pending != null && candidateIdentity != null && candidateIdentity.TryGetTarget(out var issued) &&
+               ReferenceEquals(issued, candidate);
+    }
+
+    internal void Discard(UiSnapshot candidate)
+    {
+        if (!handle.IsClosed && Issued(candidate))
+        {
+            pending = null;
+            candidateIdentity = null;
+        }
+    }
+
+    /// <summary>Report the actual display result. A stale receipt cannot publish routes.</summary>
+    public UiStatus Present(UiSnapshot candidate, ulong submission, bool presented)
+    {
+        if (!Issued(candidate)) return UiStatus.Stale;
         var receipt = new Native.Receipt(candidate.Frame, candidate.Version, candidate.Target,
                                          candidate.TargetGeneration, submission, presented ? 1u : 0u);
         var status = Native.Present(handle, in receipt);
-        if (status == UiStatus.Ok) shown = pending;
+        if (status == UiStatus.Ok)
+        {
+            shown = pending;
+            ActiveVersion = candidate.Version;
+        }
         if (status is UiStatus.Ok or UiStatus.NotPresented)
         {
             pending = null;
@@ -456,8 +490,450 @@ public sealed unsafe partial class UiSession : IDisposable
     {
         Verify();
         Check(Native.Invalidate(handle));
+        ActiveVersion = 0;
         pending = null;
         candidateIdentity = null;
         shown?.Actions.Clear();
+    }
+}
+
+/// <summary>Skin parts are ordered within each control. No slot spans two controls.</summary>
+public enum UiPaintSlot { Background, Content, Effect, Foreground }
+
+/// <summary>Key identifies the item occupying a reusable control, independent of its position.</summary>
+public sealed record UiOwner(ulong World, ulong Instance, ulong LocalId, ulong Generation, ulong Key,
+                             FloatSlot? Source = null);
+
+/// <summary>Texture zero is the solid brush. Rgba uses straight channels with alpha in the low byte.</summary>
+public readonly record struct UiPart(UiPaintSlot Slot, UiRect Bounds, uint Texture = 0, uint Rgba = 0xffffffff,
+                                     bool Decorative = false);
+
+/// <summary>Bounds and parts share local coordinates. Transform maps them to target pixels.
+/// Both clips are already in target pixels. Unspecified input passes through and is marked unknown.</summary>
+public sealed record UiControl(UiOwner Owner, UiRect Bounds, IReadOnlyList<UiPart> Parts,
+                               UiInput? Input = null, ulong Action = 0, bool Enabled = true,
+                               UiTransform? Transform = null, UiRect? Clip = null, UiRect? InnerClip = null,
+                               float Opacity = 1, UiBlend Blend = UiBlend.Alpha)
+{
+    internal UiSnapshot? Layout { get; init; }
+
+    /// <summary>Use a resolved native layout row. Set targetPixels for already composed glyph runs.</summary>
+    public static UiControl FromRow(UiSnapshot layout, int index, UiOwner owner, IReadOnlyList<UiPart> parts,
+                                    bool targetPixels = false)
+    {
+        UiRow row = layout.Rows[index];
+        UiRect bounds = row.Bounds;
+        UiTransform transform = row.Transform;
+        if (targetPixels)
+        {
+            bounds = UiGeometry.Map(bounds, transform);
+            transform = UiGeometry.Identity;
+        }
+        return new(owner, bounds, parts, row.Input, row.Action, row.Enabled, transform, row.Clip,
+                   Opacity: targetPixels ? 1 : row.Opacity, Blend: row.Blend) { Layout = layout };
+    }
+}
+
+/// <summary>Pixels and UV are the clipped destination and normalized texture rectangle.</summary>
+public readonly record struct UiCommand(UiOwner Owner, UiPart Part, UiRect Pixels, UiRect UV, UiRect Clip,
+                                        UiTransform Transform, UiInput Input, ulong Action, float Opacity,
+                                        UiBlend Blend, ulong Target, ulong TargetGeneration, bool Known);
+
+/// <summary>Only an activated release authorizes the game to dispatch an action.</summary>
+public readonly record struct UiPointer(UiStatus Status, UiInput Input, UiOwner? Owner, ulong Action,
+                                        bool Consumed, bool Activated, bool Known)
+{
+    /// <summary>Pass this ticket back when pointer events may arrive out of order.</summary>
+    public ulong Gesture { get; init; }
+}
+
+internal static class UiGeometry
+{
+    internal static readonly UiTransform Identity = new(1, 0, 0, 0, 1, 0);
+
+    internal static void Check(bool condition, UiStatus error = UiStatus.InvalidArgument)
+    {
+        if (!condition) throw new UiException(error);
+    }
+
+    internal static UiRect Rect(UiRect r)
+    {
+        Check(r.Width >= 0 && r.Height >= 0 && float.IsFinite(r.X) && float.IsFinite(r.Y) &&
+              float.IsFinite(r.X + r.Width) && float.IsFinite(r.Y + r.Height));
+        return r;
+    }
+
+    internal static UiRect Map(UiRect r, UiTransform m)
+    {
+        // Match the native layout and the rectangular sprite submission path.
+        // Never substitute an axis-aligned hit box for a rotated visual.
+        Check(m.M01 == 0 && m.M10 == 0 && m.M00 > 0 && m.M11 > 0);
+        return Rect(new(r.X * m.M00 + m.M02, r.Y * m.M11 + m.M12, r.Width * m.M00, r.Height * m.M11));
+    }
+
+    internal static UiRect Intersect(UiRect a, UiRect b)
+    {
+        if (a.X >= b.X && a.Y >= b.Y && a.X + a.Width <= b.X + b.Width &&
+            a.Y + a.Height <= b.Y + b.Height) return a;
+        float x = Math.Max(a.X, b.X), y = Math.Max(a.Y, b.Y);
+        return new(x, y, Math.Max(0, Math.Min(a.X + a.Width, b.X + b.Width) - x),
+                         Math.Max(0, Math.Min(a.Y + a.Height, b.Y + b.Height) - y));
+    }
+
+    internal static bool Contains(UiRect r, float x, float y) =>
+        x >= r.X && y >= r.Y && x < r.X + r.Width && y < r.Y + r.Height;
+}
+
+/// <summary>One immutable frame. A candidate has no submission until the host confirms presentation.</summary>
+public sealed class UiDisplay
+{
+    private readonly record struct Region(UiRect Area, UiPointer Hit);
+    private readonly Region[] regions;
+    public UiFrame Frame { get; }
+    public ulong Submission { get; }
+    public IReadOnlyList<UiControl> Controls { get; }
+    public IReadOnlyList<UiCommand> Commands { get; }
+
+    private UiDisplay(UiDisplay candidate, ulong submission)
+    {
+        Frame = candidate.Frame;
+        Submission = submission;
+        Controls = candidate.Controls;
+        Commands = candidate.Commands;
+        regions = candidate.regions;
+    }
+
+    internal UiDisplay Confirm(ulong submission) => new(this, submission);
+
+    internal UiDisplay(UiFrame frame, IReadOnlyList<UiControl> controls, UiSnapshot? layout)
+    {
+        Frame = frame;
+        UiInsets safe = frame.Safe;
+        UiGeometry.Check(frame.Instance != 0 && frame.Frame != 0 && frame.Version != 0 &&
+                         frame.Target != 0 && frame.TargetGeneration != 0 && frame.BindingGeneration != 0 &&
+                         frame.Width > 0 && frame.Height > 0 && frame.Scale > 0 && float.IsFinite(frame.Scale) &&
+                         safe.Left >= 0 && safe.Top >= 0 && safe.Right >= 0 && safe.Bottom >= 0);
+        var viewport = UiGeometry.Rect(new(safe.Left, safe.Top, frame.Width - safe.Left - safe.Right,
+                                           frame.Height - safe.Top - safe.Bottom));
+        // The same template-local control can appear through different placement chains.
+        var owners = new HashSet<(ulong World, ulong Instance, ulong Local, string? Root, string Path)>();
+        UiGeometry.Check(controls.Count <= 65536, UiStatus.Capacity);
+        var rows = new UiControl[controls.Count];
+        var commands = new List<UiCommand>();
+        regions = new Region[rows.Length];
+        for (int i = 0; i < rows.Length; ++i)
+        {
+            UiControl control = controls[i] ?? throw new UiException(UiStatus.InvalidTree);
+            if (layout != null && control.Layout != null && !ReferenceEquals(layout, control.Layout))
+                throw new UiException(UiStatus.Stale);
+            if (control.Parts == null) throw new UiException(UiStatus.InvalidTree);
+            UiOwner owner = control.Owner ?? throw new UiException(UiStatus.InvalidTree);
+            UiGeometry.Check(owner.World != 0 && owner.Instance != 0 && owner.LocalId != 0 &&
+                             owner.Generation != 0, UiStatus.InvalidTree);
+            bool known = false;
+            string placements = "";
+            if (owner.Source is FloatSlot slot)
+            {
+                if (slot.Placements == null) throw new UiException(UiStatus.InvalidTree);
+                UiGeometry.Check(slot.Placements.Count <= 256, UiStatus.Capacity);
+                known = control.Input != null && !string.IsNullOrWhiteSpace(slot.RootGuid) &&
+                        !string.IsNullOrWhiteSpace(slot.Node) && !string.IsNullOrWhiteSpace(slot.Component) &&
+                        !string.IsNullOrWhiteSpace(slot.TypeGuid) && !string.IsNullOrWhiteSpace(slot.Field) &&
+                        !string.IsNullOrWhiteSpace(slot.StableId);
+                var path = new string[slot.Placements.Count];
+                for (int n = 0; n < path.Length; ++n)
+                {
+                    path[n] = slot.Placements[n];
+                    known &= !string.IsNullOrWhiteSpace(path[n]);
+                }
+                owner = owner with { Source = slot with { Placements = Array.AsReadOnly(path) } };
+                placements = string.Join('/', path);
+            }
+            UiGeometry.Check(owners.Add((owner.World, owner.Instance, owner.LocalId,
+                                         owner.Source?.RootGuid, placements)), UiStatus.InvalidTree);
+            UiInput policy = control.Input ?? UiInput.Pass;
+            UiGeometry.Check(Enum.IsDefined(policy) && Enum.IsDefined(control.Blend) &&
+                             control.Opacity is >= 0 and <= 1);
+            UiTransform transform = control.Transform ?? UiGeometry.Identity;
+            UiRect area = UiGeometry.Map(UiGeometry.Rect(control.Bounds), transform);
+            UiRect clip = viewport;
+            if (control.Clip is UiRect outer) clip = UiGeometry.Intersect(clip, UiGeometry.Rect(outer));
+            if (control.InnerClip is UiRect inner) clip = UiGeometry.Intersect(clip, UiGeometry.Rect(inner));
+            UiRect visible = UiGeometry.Intersect(area, clip);
+            if (!control.Enabled && policy == UiInput.Receive) policy = UiInput.Block;
+            ulong action = policy == UiInput.Receive ? control.Action : 0;
+            var parts = new UiPart[control.Parts.Count];
+            for (int j = 0; j < parts.Length; ++j)
+            {
+                UiPart part = parts[j] = control.Parts[j];
+                UiGeometry.Check(Enum.IsDefined(part.Slot));
+                UiGeometry.Rect(part.Bounds);
+            }
+            rows[i] = control with { Owner = owner, Parts = Array.AsReadOnly(parts), Layout = null };
+            int start = commands.Count;
+            bool body = false;
+            for (var layer = UiPaintSlot.Background; layer <= UiPaintSlot.Foreground; ++layer)
+            {
+                foreach (UiPart part in parts)
+                {
+                    if (part.Slot != layer || control.Opacity == 0 || (part.Rgba & 255) == 0) continue;
+                    UiRect original = UiGeometry.Map(part.Bounds, transform);
+                    UiRect pixels = UiGeometry.Intersect(original, visible);
+                    if (pixels.Width <= 0 || pixels.Height <= 0) continue;
+                    UiRect uv = new((pixels.X - original.X) / original.Width, (pixels.Y - original.Y) / original.Height,
+                                    pixels.Width / original.Width, pixels.Height / original.Height);
+                    bool decoration = part.Decorative || layer == UiPaintSlot.Effect;
+                    body |= !decoration;
+                    commands.Add(new(owner, part, pixels, uv, clip, transform, decoration ? UiInput.Pass : policy,
+                                     decoration ? 0 : action, control.Opacity, control.Blend,
+                                     frame.Target, frame.TargetGeneration, known));
+                }
+            }
+            // A hidden control cannot capture. An explicit modal blocker may be transparent.
+            if (commands.Count == start && control.Input != UiInput.Block) visible = default;
+            if (!body && control.Input == UiInput.Receive) { action = 0; policy = UiInput.Pass; }
+            regions[i] = new(visible, new(UiStatus.Ok, policy, owner, action, policy != UiInput.Pass, false, known));
+        }
+        Controls = Array.AsReadOnly(rows);
+        Commands = commands.AsReadOnly();
+    }
+
+    /// <summary>Topmost first, retaining pass-through and obscured regions for observation.</summary>
+    public IReadOnlyList<UiPointer> HitStack(float x, float y)
+    {
+        UiGeometry.Check(float.IsFinite(x) && float.IsFinite(y));
+        var stack = new List<UiPointer>();
+        for (int i = regions.Length - 1; i >= 0; --i)
+            if (UiGeometry.Contains(regions[i].Area, x, y)) stack.Add(regions[i].Hit);
+        return stack.AsReadOnly();
+    }
+
+    internal UiPointer Route(float x, float y)
+    {
+        UiGeometry.Check(float.IsFinite(x) && float.IsFinite(y));
+        for (int i = regions.Length - 1; i >= 0; --i)
+            if (regions[i].Hit.Consumed && UiGeometry.Contains(regions[i].Area, x, y)) return regions[i].Hit;
+        return default;
+    }
+}
+
+/// <summary>One presentation stream per viewport. Only the host's last successful
+/// receipt can change routing. All mutations belong to the game thread.</summary>
+public sealed class UiViewport
+{
+    private static long nextGesture;
+    private readonly record struct Capture(UiPointer Hit, float X, float Y);
+    private readonly Dictionary<uint, Capture> pressed = new();
+    private readonly HashSet<uint> cancelled = new();
+    private readonly int thread = Environment.CurrentManagedThreadId;
+    private UiDisplay? pending;
+    private UiSession? activeSession;
+    private UiSession? candidateSession;
+    private UiSnapshot? candidateLayout;
+    private ulong lastFrame, lastVersion, lastSubmission, revoked;
+    private bool invalid;
+    public UiDisplay? Shown { get; private set; }
+
+    private void Verify()
+    {
+        if (Environment.CurrentManagedThreadId != thread)
+            throw new InvalidOperationException("The UI viewport belongs to its creating thread.");
+    }
+
+    private bool Active => !invalid && (activeSession == null || activeSession.ActiveVersion == Shown?.Frame.Version);
+
+    private void Discard()
+    {
+        candidateSession?.Discard(candidateLayout!);
+        pending = null;
+        candidateSession = null;
+        candidateLayout = null;
+    }
+
+    /// <summary>Build the whole candidate before making it eligible for a receipt.</summary>
+    public UiDisplay Prepare(UiFrame frame, IReadOnlyList<UiControl> controls) => Build(frame, controls, null, null);
+
+    /// <summary>Join a native layout to its skin. Present only through this viewport
+    /// so that input and drawing advance together on the same receipt.</summary>
+    public UiDisplay Prepare(UiFrame frame, IReadOnlyList<UiControl> controls, UiSession session, UiSnapshot layout)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+        ArgumentNullException.ThrowIfNull(layout);
+        return Build(frame, controls, session, layout);
+    }
+
+    private UiDisplay Build(UiFrame frame, IReadOnlyList<UiControl> controls, UiSession? session, UiSnapshot? layout)
+    {
+        Verify();
+        Discard();
+        ArgumentNullException.ThrowIfNull(frame);
+        ArgumentNullException.ThrowIfNull(controls);
+        try
+        {
+            if (layout != null && (!session!.Issued(layout) || layout.Frame != frame.Frame ||
+                layout.Version != frame.Version || layout.Target != frame.Target ||
+                layout.TargetGeneration != frame.TargetGeneration || layout.BindingGeneration != frame.BindingGeneration))
+                throw new UiException(UiStatus.Stale);
+            UiFrame? last = Shown?.Frame;
+            UiGeometry.Check(frame.Frame != 0 && frame.Version != 0 && frame.BindingGeneration != 0);
+            if (frame.Version <= lastVersion || frame.Frame < lastFrame || frame.BindingGeneration <= revoked ||
+                (last != null && (frame.Target != last.Target || frame.TargetGeneration < last.TargetGeneration ||
+                                  frame.BindingGeneration < last.BindingGeneration)))
+                throw new UiException(UiStatus.Stale);
+            var display = new UiDisplay(frame, controls, layout);
+            lastVersion = frame.Version;
+            lastFrame = frame.Frame;
+            candidateSession = session;
+            candidateLayout = layout;
+            return pending = display;
+        }
+        catch
+        {
+            session?.Discard(layout!);
+            throw;
+        }
+    }
+
+    private static bool SameBinding(UiFrame a, UiFrame b) =>
+        a.Target == b.Target && a.TargetGeneration == b.TargetGeneration && a.Instance == b.Instance &&
+        a.BindingGeneration == b.BindingGeneration;
+
+    private static bool SameOwner(UiOwner? a, UiOwner? b)
+    {
+        if (a == null || b == null || a.World != b.World || a.Instance != b.Instance ||
+            a.LocalId != b.LocalId || a.Generation != b.Generation || a.Key != b.Key) return false;
+        FloatSlot? x = a.Source, y = b.Source;
+        if (x == null || y == null) return x == y;
+        if (x.RootGuid != y.RootGuid || x.Node != y.Node || x.Component != y.Component ||
+            x.TypeGuid != y.TypeGuid || x.StableId != y.StableId || x.Field != y.Field ||
+            x.Placements.Count != y.Placements.Count) return false;
+        for (int i = 0; i < x.Placements.Count; ++i)
+            if (x.Placements[i] != y.Placements[i]) return false;
+        return true;
+    }
+
+    private static bool Matches(UiPointer down, UiPointer now) =>
+        down.Input == UiInput.Receive && now.Input == UiInput.Receive &&
+        down.Action == now.Action && SameOwner(down.Owner, now.Owner);
+
+    /// <summary>Pass zero and false for a submission failure. A failed display
+    /// consumes the candidate without advancing the previous visible frame.</summary>
+    public UiStatus Present(UiDisplay candidate, ulong submission, bool presented)
+    {
+        Verify();
+        if (pending == null || !ReferenceEquals(pending, candidate)) return UiStatus.Stale;
+        if (submission == 0 || submission <= lastSubmission)
+        {
+            Discard();
+            if (submission != 0) return UiStatus.Stale;
+            return presented ? UiStatus.InvalidArgument : UiStatus.NotPresented;
+        }
+        lastSubmission = submission;
+        bool keep = Active && Shown != null && activeSession == candidateSession &&
+                    SameBinding(Shown.Frame, candidate.Frame);
+        UiSession? session = candidateSession;
+        UiDisplay? published = presented ? candidate.Confirm(submission) : null;
+        UiStatus status;
+        try
+        {
+            status = session?.Present(candidateLayout!, submission, presented) ??
+                     (presented ? UiStatus.Ok : UiStatus.NotPresented);
+        }
+        finally { Discard(); }
+        if (status != UiStatus.Ok) return status;
+        if (!keep) CancelCaptures();
+        else
+        {
+            // A modal, disabled control or recycled row invalidates the old
+            // press permanently, even if a later frame uncovers it again.
+            foreach (var item in pressed)
+            {
+                Capture saved = item.Value;
+                if (!Matches(saved.Hit, candidate.Route(saved.X, saved.Y)))
+                {
+                    cancelled.Add(item.Key);
+                    pressed.Remove(item.Key);
+                }
+            }
+        }
+        activeSession = session;
+        Shown = published;
+        invalid = false;
+        return UiStatus.Ok;
+    }
+
+    private static UiPointer Blocked(UiStatus status) =>
+        new(status, UiInput.Block, null, 0, true, false, false);
+
+    public UiPointer HitTest(float x, float y)
+    {
+        Verify();
+        return !Active ? Blocked(UiStatus.Stale) : Shown?.Route(x, y) ?? Blocked(UiStatus.Unavailable);
+    }
+
+    public UiPointer Press(uint pointer, float x, float y)
+    {
+        Verify();
+        if (pointer >= 64) return Blocked(UiStatus.InvalidArgument);
+        if (pressed.ContainsKey(pointer)) return Blocked(UiStatus.Stale);
+        UiPointer hit = HitTest(x, y);
+        cancelled.Remove(pointer);
+        if (hit.Consumed && hit.Status == UiStatus.Ok)
+        {
+            hit = hit with { Gesture = checked((ulong)System.Threading.Interlocked.Increment(ref nextGesture)) };
+            pressed.Add(pointer, new(hit, x, y));
+        }
+        return hit with { Action = 0 };
+    }
+
+    /// <summary>Reject stale or cross-viewport deliveries without disturbing a newer press.</summary>
+    public UiPointer Release(uint pointer, float x, float y, ulong gesture)
+    {
+        Verify();
+        if (gesture == 0 || !pressed.TryGetValue(pointer, out var saved) || saved.Hit.Gesture != gesture)
+            return Blocked(UiStatus.Stale);
+        return Release(pointer, x, y);
+    }
+
+    /// <summary>For ordered host events. Asynchronous adapters should return the gesture ticket.</summary>
+    public UiPointer Release(uint pointer, float x, float y)
+    {
+        Verify();
+        if (pointer >= 64) return Blocked(UiStatus.InvalidArgument);
+        if (cancelled.Remove(pointer)) return Blocked(UiStatus.Stale);
+        bool hadPress = pressed.Remove(pointer, out Capture saved);
+        UiPointer hit = HitTest(x, y);
+        if (!hadPress) return hit.Consumed ? Blocked(UiStatus.Stale) : hit;
+        if (!Matches(saved.Hit, hit)) return Blocked(UiStatus.Stale);
+        return hit with { Activated = hit.Action != 0, Gesture = saved.Hit.Gesture };
+    }
+
+    public bool Held(ulong action)
+    {
+        Verify();
+        if (!Active) return false;
+        foreach (Capture capture in pressed.Values)
+            if (action != 0 && capture.Hit.Action == action) return true;
+        return false;
+    }
+
+    public void CancelCaptures()
+    {
+        Verify();
+        foreach (uint pointer in pressed.Keys) cancelled.Add(pointer);
+        pressed.Clear();
+    }
+
+    public void Blur() => CancelCaptures();
+
+    /// <summary>Retain historical pixels for inspection, but reject input
+    /// until a replacement binding or target has actually been displayed.</summary>
+    public void Invalidate()
+    {
+        CancelCaptures();
+        Discard();
+        if (Shown != null) revoked = Shown.Frame.BindingGeneration;
+        if (Active) activeSession?.Invalidate();
+        invalid = true;
     }
 }

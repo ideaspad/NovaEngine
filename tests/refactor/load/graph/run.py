@@ -54,7 +54,8 @@ def cases(files):
     overlay = inner | {"placements": ["4"], "value": 0.5}
     yield "inner", changed(card, ("children", 0, "overrides"), [inner]), None
     yield "explicit", changed(sword, fields, {"opacity": 1}), None
-    yield "signedZero", {fx: files[fx].replace(b'"count": 12', b'"count": -0')}, None
+    yield "signedZero", {fx: files[fx].replace(b'"count": 12', b'"count": -0')}, "invalid_emitter_parameter"
+    yield "zeroCount", changed(fx, ["emitters", 0, "count"], 0), None
     yield "precision", {scene: files[scene].replace(b"0.5", b"5.00000000000000000000001e-1")}, None
     yield "texture", changed(scene, row[:-1], [overlay, overlay | {
         "component": "12", "field": "texture", "value": {"guid": f.IMAGE_GUID, "localId": "7"}}]), None
@@ -124,6 +125,9 @@ def verify(files, catalog, name, changes, expected, result, queries):
     if expected:
         assert result["Code"] == expected, (name, result)
         assert 0 <= result["Offset"] <= len(current[result["File"]])
+        if name == "signedZero":
+            assert (result["File"], result["Path"]) == (f.FX_PATH, "/emitters/0/count")
+            assert current[f.FX_PATH][result["Offset"]:].startswith(b"-0")
         if "duplicate " in name:
             assert result["Offset"] == 7 and result["Path"] == "/k"
         if expected in ("asset_cycle", "emitter_cycle"):
@@ -140,6 +144,8 @@ def verify(files, catalog, name, changes, expected, result, queries):
         graph = build_graph(assets, {f.META_PATH: current[f.META_PATH]}, current[f.HISTORY_PATH], catalog)
     except GraphError as exc:
         assert expected and exc.code == expected and result["File"] == exc.file, (name, result, exc)
+        if name == "signedZero":
+            assert pointer(exc.path) == result["Path"]
         assert result["Path"].startswith(pointer(exc.path)) or expected == "invalid_json", (name, exc, result)
         return
     assert not expected and "Code" not in result, (name, result)

@@ -33,7 +33,24 @@ public sealed class AssetGraph
     public IReadOnlyList<string> Order { get; }
     public IReadOnlyDictionary<string, IReadOnlyList<string>> EmitterOrder { get; }
 
+#if NOVA_PACK_ONLY
+    // CheckGraph also binds inputs that are not exposed as graph documents.
+    // A different alias history, root order or image can change consumption
+    // even when all structured definition bytes are identical.
+    internal string ManifestDigest { get; }
+    internal string LedgerDigest { get; }
+    internal IReadOnlyDictionary<string, string> ImageDigests { get; }
+#endif
+
+#if !NOVA_PACK_ONLY
     public AssetGraph(IReadOnlyDictionary<string, ReadOnlyMemory<byte>> files, FieldCatalog catalog)
+        : this(files, catalog, null) { }
+
+    internal AssetGraph(IReadOnlyDictionary<string, ReadOnlyMemory<byte>> files, FieldCatalog catalog,
+                        Action<string>? decoded)
+#else
+    public AssetGraph(IReadOnlyDictionary<string, ReadOnlyMemory<byte>> files, FieldCatalog catalog)
+#endif
     {
         this.catalog = catalog;
         try
@@ -57,6 +74,9 @@ public sealed class AssetGraph
                 bool meta = file.EndsWith(".png.meta", StringComparison.Ordinal);
                 if (meta) Require(files, file[..^5]);
                 else if (!file.EndsWith(".json", StringComparison.Ordinal)) throw new AssetFault("invalid_path", file);
+#if !NOVA_PACK_ONLY
+                if (!meta) decoded?.Invoke(file);
+#endif
                 var doc = SourceJson.Read(file, files[file]);
                 docs.Add(file, doc);
                 if (!meta)
@@ -80,9 +100,76 @@ public sealed class AssetGraph
                 .ToDictionary(p => p.Key, p => Sort(p.Value.Emitters, "emitter_cycle")).AsReadOnly();
             foreach (var (guid, definition) in definitions)
                 foreach (var row in definition.Overrides) Bind(guid, row);
+#if NOVA_PACK_ONLY
+            static string Digest(ReadOnlyMemory<byte> data) => Convert.ToHexStringLower(SHA256.HashData(data.Span));
+            ManifestDigest = Digest(files[Manifest]);
+            LedgerDigest = Digest(files[Ledger]);
+            ImageDigests = files.Where(p => p.Key.EndsWith(".png", StringComparison.Ordinal))
+                .ToDictionary(p => p.Key, p => Digest(p.Value), StringComparer.Ordinal).AsReadOnly();
+#endif
         }
         catch (AssetFault error) { throw SourceJson.Locate(error, files); }
     }
+
+#if !NOVA_PACK_ONLY
+    // Unchanged byte buffers are owned by the earlier, fully checked graph.
+    // Replacing a definition is safe only while the project pins, membership,
+    // identity ledger and cross-definition bindings all remain valid.
+    internal AssetGraph? UpdateValues(IReadOnlyDictionary<string, ReadOnlyMemory<byte>> files,
+                                      IReadOnlyList<string> changed, Action<string> decoded)
+    {
+        if (changed.Count == 0) return this;
+        var updates = new Dictionary<string, (JsonElement Doc, AssetReader Reader)>();
+        try
+        {
+            foreach (string file in changed)
+            {
+                if (!file.EndsWith(".json", StringComparison.Ordinal)) return null;
+                decoded(file);
+                var doc = SourceJson.Read(file, files[file]);
+                if (!doc.TryGetProperty("guid", out var id) || id.ValueKind != JsonValueKind.String ||
+                    !definitions.TryGetValue(id.GetString()!, out var previous) || previous.File != file) return null;
+                string guid = id.GetString()!;
+                var old = Assets[guid];
+                if (!doc.TryGetProperty("type", out var kind) || !JsonElement.DeepEquals(kind, old.GetProperty("type")) ||
+                    doc.TryGetProperty("key", out var key) != old.TryGetProperty("key", out var oldKey) ||
+                    key.ValueKind != JsonValueKind.Undefined && !JsonElement.DeepEquals(key, oldKey)) return null;
+                var reader = new AssetReader(file, catalog);
+                reader.Read(doc);
+                if (!reader.SameBindings(previous)) return null;
+                updates.Add(guid, (doc, reader));
+            }
+            return new AssetGraph(this, updates);
+        }
+        catch (AssetFault error) { throw SourceJson.Locate(error, files); }
+    }
+
+    private AssetGraph(AssetGraph source, Dictionary<string, (JsonElement Doc, AssetReader Reader)> updates)
+    {
+        catalog = source.catalog;
+        Identities = source.Identities;
+        placed = source.placed;
+        targets = source.targets;
+        Targets = source.Targets;
+        Order = source.Order;
+        Dependencies = source.Dependencies;
+        EmitterOrder = source.EmitterOrder;
+        // Copy only the tables that change. Remove each changed owner's map
+        // before Bind so a failed overlay cannot modify a published snapshot.
+        var assets = new Dictionary<string, JsonElement>(source.Assets);
+        definitions = new(source.definitions);
+        overrides = new(source.overrides);
+        foreach (var (guid, update) in updates)
+        {
+            assets[guid] = update.Doc;
+            definitions[guid] = update.Reader;
+            overrides.Remove(guid);
+        }
+        Assets = assets.AsReadOnly();
+        foreach (var (guid, update) in updates)
+            foreach (var row in update.Reader.Overrides) Bind(guid, row);
+    }
+#endif
 
     private static ReadOnlyMemory<byte> Require(IReadOnlyDictionary<string, ReadOnlyMemory<byte>> files, string key)
         => files.TryGetValue(key, out var raw) ? raw : throw new AssetFault("missing_input", key);
@@ -146,13 +233,15 @@ public sealed class AssetGraph
             var path = "/groups/" + group.Name;
             if (group.Value.ValueKind != JsonValueKind.Array || group.Name == "startup" && group.Value.GetArrayLength() == 0)
                 throw new AssetFault("invalid_group", Manifest, path);
+            var roots = new HashSet<string>(StringComparer.Ordinal);
             int index = 0;
             foreach (var item in group.Value.EnumerateArray())
             {
                 var site = path + "/" + index++;
                 if (item.ValueKind != JsonValueKind.String) throw new AssetFault("invalid_key", Manifest, site);
-                Identities.ResolveKey(item.GetString()!, Manifest, site);
+                roots.Add(Identities.ResolveKey(item.GetString()!, Manifest, site));
             }
+            if (roots.Count != index) throw new AssetFault("duplicate_root", Manifest, path);
         }
     }
 

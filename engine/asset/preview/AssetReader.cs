@@ -252,8 +252,9 @@ internal sealed class AssetReader(string file, FieldCatalog catalog)
             foreach (string k in new[] { "count", "lifetimeMs", "capacity", "seed" })
             {
                 var value = item.GetProperty(k);
-                if (value.ValueKind != JsonValueKind.Number || !value.TryGetInt64(out long n)
-                    || n < 0 || n > uint.MaxValue || n == 0 && k is "lifetimeMs" or "capacity")
+                // EffectPlan.FromGraph uses JsonElement.GetUInt32, which rejects the token -0.
+                if (value.ValueKind != JsonValueKind.Number || !value.TryGetUInt32(out uint n)
+                    || n == 0 && k is "lifetimeMs" or "capacity")
                     throw Error("invalid_emitter_parameter", at + "/" + k);
             }
             if (item.TryGetProperty("texture", out var image)) References.Add(new("Texture", image, at + "/texture"));
@@ -287,4 +288,29 @@ internal sealed class AssetReader(string file, FieldCatalog catalog)
         else if (kind == "VFX") Effects(root);
         else Children(root, "", kind == "UI");
     }
+
+#if !NOVA_PACK_ONLY
+    // The local parser has already validated this definition. Reuse an
+    // existing binding only if its ID owners and every outgoing edge (even
+    // a texture slice or an emitter dependency) are still identical.
+    internal bool SameBindings(AssetReader other)
+    {
+        if (Data?.Type != other.Data?.Type || !Nodes.SetEquals(other.Nodes) ||
+            Components.Count != other.Components.Count || References.Count != other.References.Count ||
+            !Emitters.Keys.SequenceEqual(other.Emitters.Keys)) return false;
+        foreach (var (id, current) in Components)
+            if (!other.Components.TryGetValue(id, out var old) || current.Type != old.Type ||
+                current.Parent != old.Parent || current.Path != old.Path) return false;
+        foreach (var (id, edges) in Emitters)
+            if (!edges.SequenceEqual(other.Emitters[id])) return false;
+        for (int i = 0; i < References.Count; i++)
+        {
+            var a = References[i];
+            var b = other.References[i];
+            if (a.Kind != b.Kind || a.Path != b.Path || a.Placement != b.Placement ||
+                !JsonElement.DeepEquals(a.Value, b.Value)) return false;
+        }
+        return true;
+    }
+#endif
 }

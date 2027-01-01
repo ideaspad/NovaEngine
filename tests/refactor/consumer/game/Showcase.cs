@@ -379,9 +379,16 @@ internal sealed class Showcase
     private void Buttons(Paint paint)
     {
         var rows = paint.Layout.Rows;
+        Labels = paint.Frame.Glyphs.Select(g => Caption(paint.Layout, g.Row)).ToArray();
+        int caption = 0;
         foreach (var quad in paint.Quads)
         {
             var row = rows[(int)quad.Row];
+            // Glyphs and quads follow the same layout order. Finish each button
+            // before the next opaque face can cover its caption.
+            if (row.Kind == UiKind.Button)
+                while (caption < Labels.Length && Labels[caption].Row < quad.Row)
+                    DrawCaption(caption++);
             if (row.Kind is UiKind.Text or UiKind.EffectSlot) continue;
             if (row.Kind == UiKind.Image)
             {
@@ -391,9 +398,8 @@ internal sealed class Showcase
             }
             else draw.Add(quad);
         }
-        Labels = paint.Frame.Glyphs.Select(g => Caption(paint.Layout, g.Row)).ToArray();
         Stars = paint.Frame.Particles.Select(trace => Spark(paint, trace)).ToArray();
-        for (int i = 0; i < Labels.Length; ++i) DrawCaption(i);
+        while (caption < Labels.Length) DrawCaption(caption++);
     }
 
     private void Hint(int x, string key, string title, uint selected = 0)

@@ -68,7 +68,18 @@ internal static class ExportDeclarations
         };
     }
 
-    static object Extract(string[] args)
+    static INamedTypeSymbol MultipleAttribute(CSharpCompilation compilation)
+    {
+        // Resolve against the referenced framework, never a lookalike in the project.
+        var scene = compilation.SourceModule.ReferencedAssemblySymbols
+            .Where(a => a.Identity.Name == "Nova.Scene").ToArray();
+        if (scene.Length != 1)
+            throw new InvalidDataException("Expected one Nova.Scene reference for component multiplicity.");
+        return scene[0].GetTypeByMetadataName("Nova.Gameplay.AllowMultipleAttribute")
+            ?? throw new InvalidDataException("Missing Nova.Gameplay.AllowMultipleAttribute in Nova.Scene.");
+    }
+
+    static object Extract(string[] args, Dictionary<string, bool>? multiplicity)
     {
         var paths = args.Where(p => !p.StartsWith("-r:", StringComparison.Ordinal)).ToArray();
         if (paths.Length == 0)
@@ -87,6 +98,7 @@ internal static class ExportDeclarations
         if (errors.Length > 0)
             throw new InvalidDataException(string.Join(Environment.NewLine, errors.Select(e => e.ToString())));
         var contract = (IAssemblySymbol)compilation.GetAssemblyOrModuleSymbol(library)!;
+        var multiple = multiplicity is null ? null : MultipleAttribute(compilation);
         var typeAttribute = contract.GetTypeByMetadataName(typeof(DeclaredTypeAttribute).FullName!)!;
         var fieldAttribute = contract.GetTypeByMetadataName(typeof(DeclaredFieldAttribute).FullName!)!;
         var types = new List<object>();
@@ -107,10 +119,14 @@ internal static class ExportDeclarations
             if (type.IsGenericType || type.IsStatic || type.ContainingType != null ||
                 type.DeclaredAccessibility != Accessibility.Public || type.IsRefLikeType)
                 throw Invalid(type, "expected a public, non-generic top-level class or struct");
+            string managedType = type.ToDisplayString();
+            // Match GameObject.AddComponent<T>: a direct opt-in on this exact class.
+            if (multiplicity is not null && !multiplicity.TryAdd(managedType, Annotation(type, multiple!) is not null))
+                throw Invalid(type, "duplicate component symbol");
             var values = data.ConstructorArguments;
             types.Add(new {
                 guid = values[0].Value, name = values[1].Value, provider = values[2].Value,
-                managedType = type.ToDisplayString(), isValueType = type.IsValueType,
+                managedType, isValueType = type.IsValueType,
                 retiredIds = Values(Named(data, "Retired")), fields
             });
         }
@@ -123,7 +139,18 @@ internal static class ExportDeclarations
     {
         try
         {
-            Console.WriteLine(JsonSerializer.Serialize(Extract(args)));
+            // The optional build-only output must not change the declaration schema or stdout.
+            const string option = "-scene-multiplicity:";
+            string? output = args.Length > 0 && args[0].StartsWith(option, StringComparison.Ordinal)
+                ? args[0][option.Length..] : null;
+            var rules = output is null ? null : new Dictionary<string, bool>(StringComparer.Ordinal);
+            var declarations = Extract(output is null ? args : args[1..], rules);
+            if (output is not null)
+            {
+                using var stream = new FileStream(output, FileMode.CreateNew, FileAccess.Write);
+                JsonSerializer.Serialize(stream, rules);
+            }
+            Console.WriteLine(JsonSerializer.Serialize(declarations));
             return 0;
         }
         catch (Exception error) when (error is IOException or InvalidDataException or ArgumentException)
