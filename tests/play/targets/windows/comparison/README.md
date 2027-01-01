@@ -2,7 +2,7 @@
 
 [PLPORT-01 的分端条件](../../../../../specs/012-game/contracts/targets.md) · [计时与缺测](../../../../../specs/012-game/data-model.md#cost) · [单轮统计](../../../desktop/soak_metrics/README.md)
 
-在原接收目录先用[冷启驱动](../../../desktop/boot_times/README.md)与[连续运行驱动](../../../desktop/soak/README.md)分别执行 replay。缩放直显路径按原运行提供同批图像和构建依据。保留失败和重测记录。聚合器只读原件，不启动游戏、设备或驱动，不复判图片，也不替代单轮回放。
+在原接收目录用[冷启驱动](../../../desktop/boot_times/README.md)与[连续运行驱动](../../../desktop/soak/README.md)分别执行 replay，或用下文的 `--replay` 逐份调用这两个驱动的离线复验入口。缩放直显路径按原运行提供同批图像和构建依据。保留失败和重测记录。默认聚合只核对报告和原件清单，未复判图片。两种模式均不启动游戏或访问 GPU。
 
 ## 输入
 
@@ -39,6 +39,22 @@ if ($LASTEXITCODE) { throw '请核对原始记录与覆盖范围' }
 python -I -B -S -O -X utf8 "$tool/aggregate.py" --index $index --out $out --verify-pin $comparisonPin
 python -I -B -S -X utf8 -m unittest discover -s $tool -v
 ~~~
+
+## 按索引逐份回放
+
+交接时另存索引文件的 SHA-256。可用 `--index-pin` 在读入任何报告前核对索引原始字节。下列命令在已有汇总上做完整复验。要从头生成，改用新目录并去掉 `--verify-pin` 及其值。缺组仍须显式使用 `--partial`。
+
+~~~powershell
+$inputs = @(
+    '--index', $index, '--index-pin', $indexPin, '--out', $out,
+    '--replay', '--oracle', $cards,
+    '--visible-pack', $packBuild, $packPixels,
+    '--visible-preview', $previewBuild, $previewPixels
+)
+python -I -B -S -O -X utf8 "$tool/aggregate.py" @inputs --verify-pin $comparisonPin
+~~~
+
+每份报告经摘要、批次、清单与统计口径检查后，按索引顺序串行复验。冷启只需原件，连续运行另需原冻结卡目录。星港两档的参数分别指向构建和像素证据目录，对应摘要从已核对的报告中取得。原来没有可见链证据的记录不会因提供了这些目录而获得新的显示值。各驱动只接收 replay 参数。驱动失败、回执摘要或路线不符均停止，保留错误路径，不生成部分通过的全批汇总。成功时终端回执中的 `replayed` 为本次实际复验的报告份数。
 
 ## 如何阅读
 

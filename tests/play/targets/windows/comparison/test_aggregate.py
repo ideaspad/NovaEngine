@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 from copy import deepcopy
 
 import aggregate as a
@@ -159,6 +160,77 @@ class Trial(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "incomplete 40"):
             self.run_index(False)
         self.assertFalse(self.run_index()["completeMatrix"])
+
+    def test_replay_pinned_index_before_writing(self):
+        self.generate(window="boot")
+        self.generate(route="port_play", version="B", scaled=True)
+        digest = save(self.index, dict(publicPin=a.pin(a.encode(self.public)), reports=self.items))
+        seen = []
+
+        def record(path, row):
+            seen.append((path.name, row["window"], row["reportPin"]))
+
+        with self.assertRaisesRegex(ValueError, "index pin"):
+            a.run(self.index, self.out, True, index_pin="0"*64, replay=record)
+        self.assertFalse(self.out.exists())
+        self.assertEqual(seen, [])
+        got = a.run(self.index, self.out, True, index_pin=digest, replay=record)
+        self.assertEqual(seen, [("report.json", kind, item["pin"])
+                                for kind, item in zip(("boot", "budget"), self.items)])
+        self.assertEqual(got, a.run(self.index, self.out, True, got["comparisonPin"]))
+
+    def test_original_replay_drivers_and_profile(self):
+        folders = {name: [self.root / (name + suffix) for suffix in ("-build", "-pixels")]
+                   for name in ("pack", "preview")}
+        for paths in folders.values():
+            for path in paths:
+                path.mkdir()
+        for route, window, profile in (("port_play", "boot", None), ("fall_pack", "soak", None),
+                                       ("port_pack", "budget", "pack"), ("port_play", "soak", "preview")):
+            with self.subTest(route=route, window=window), patch.object(a.subprocess, "run") as proc:
+                row = dict(route=route, version="A", window=window, reportPin="1"*64)
+                if profile:
+                    row["visibleProof"] = dict(buildPin="2"*64, pixelsPin="3"*64)
+                boot = window == "boot"
+                reply = dict(route=route, version="A", pin=row["reportPin"])
+                reply["ok" if boot else "verified"] = True
+                proc.return_value.returncode = 0
+                proc.return_value.stdout = a.encode(reply)
+                a.replay_report(self.root / "report.json", row, self.root, folders)
+                cmd = proc.call_args.args[0]
+                self.assertEqual(Path(cmd[cmd.index("replay")-1]).parent.name, "boot_times" if boot else "soak")
+                self.assertNotIn("live", cmd)
+                self.assertEqual("--oracle" in cmd, not boot)
+                self.assertEqual("--visible-build" in cmd, bool(profile))
+                if profile:
+                    self.assertEqual(cmd[-8:], ["--visible-build", str(folders[profile][0]),
+                                                "--build-pin", "2"*64, "--pixels", str(folders[profile][1]),
+                                                "--pixels-pin", "3"*64])
+
+    def test_driver_failure_and_wrong_receipt(self):
+        self.generate()
+        save(self.index, dict(publicPin=a.pin(a.encode(self.public)), reports=self.items))
+
+        def replay(path, row):
+            a.replay_report(path, row, self.root, {})
+
+        with patch.object(a.subprocess, "run") as proc:
+            proc.return_value.returncode = 5
+            with self.assertRaisesRegex(ValueError, "replay exited"):
+                a.run(self.index, self.out, True, replay=replay)
+            proc.return_value.returncode = 0
+            proc.return_value.stdout = a.encode(dict(verified=True, route="fall_pack", version="A", pin="0"*64))
+            with self.assertRaisesRegex(ValueError, "did not verify"):
+                a.run(self.index, self.out, True, replay=replay)
+        self.assertFalse(self.out.exists())
+
+    def test_missing_replay_inputs(self):
+        row = dict(route="port_play", version="B", window="budget", reportPin="1"*64,
+                   visibleProof=dict(buildPin="2"*64, pixelsPin="3"*64))
+        with self.assertRaisesRegex(ValueError, "--oracle"):
+            a.replay_report(self.index, row, None, {})
+        with self.assertRaisesRegex(ValueError, "--visible-preview"):
+            a.replay_report(self.index, row, self.root, dict(pack=[self.root, self.root]))
 
     def test_mixed_inputs(self):
         self.generate()

@@ -8,6 +8,8 @@ import math
 from pathlib import Path, PureWindowsPath
 import re
 from statistics import median
+import subprocess
+import sys
 
 ROOT = Path(__file__).resolve().parents[5]
 ROUTES = {tag + "_" + suffix: (game, profile)
@@ -318,8 +320,36 @@ def across(rows):
     return metrics
 
 
-def aggregate(index, partial, out):
+def replay_report(path, row, oracle, visible):
+    """Replay only with the repository's original drivers, never an executable from the index."""
+    booting = row["window"] == "boot"
+    driver = ROOT / "tests/play/desktop" / ("boot_times" if booting else "soak") / "run.py"
+    cmd = [sys.executable, "-I", "-B", "-S"]
+    if sys.flags.optimize:
+        cmd.append("-O")
+    cmd += ["-X", "utf8", str(driver), "replay", "--out", str(path.parent), "--pin", row["reportPin"]]
+    if not booting:
+        require(oracle is not None, "supply --oracle to replay a continuous run")
+        cmd += ["--oracle", str(oracle.resolve(strict=True))]
+        proof = row.get("visibleProof")
+        if proof:
+            profile = ROUTES[row["route"]][1]
+            require(visible.get(profile), f"supply --visible-{profile} BUILD PIXELS for this capture")
+            build, pixels = visible[profile]
+            cmd += ["--visible-build", str(build.resolve(strict=True)), "--build-pin", proof["buildPin"],
+                    "--pixels", str(pixels.resolve(strict=True)), "--pixels-pin", proof["pixelsPin"]]
+    result = subprocess.run(cmd, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+    require(result.returncode == 0, f"{driver.parent.name} replay exited with {result.returncode}")
+    reply = parse(result.stdout)
+    require(reply["pin"] == row["reportPin"] and reply["route"] == row["route"]
+            and reply["version"] == row["version"] and reply["ok" if booting else "verified"] is True,
+            "driver did not verify this report")
+
+
+def aggregate(index, partial, out, *, index_pin=None, replay=None):
     raw = index.read_bytes()
+    if index_pin is not None:
+        require(pin(raw) == index_pin, "index pin mismatch")
     obj = parse(raw)
     require(set(obj) <= {"publicPin", "reports", "uncovered"} and re.fullmatch("[0-9a-f]{64}", obj["publicPin"])
             and type(obj["reports"]) is list and len(obj["reports"]) <= 40, "invalid index")
@@ -335,6 +365,8 @@ def aggregate(index, partial, out):
         seen.add(item["pin"])
         try:
             row = load(path, item["pin"], obj["publicPin"], origins, launches)
+            if replay is not None:
+                replay(path, row)
         except (KeyError, TypeError, ValueError, OSError) as exc:
             raise ValueError(f"{path}: {exc}") from exc
         group = groups[row["route"], row["version"], row["window"]]
@@ -444,10 +476,10 @@ def markdown(result):
     return "\n".join(lines).encode("utf-8")
 
 
-def run(index, out, partial=False, verify_pin=None):
+def run(index, out, partial=False, verify_pin=None, *, index_pin=None, replay=None):
     out = out.resolve()
     require(not out.is_relative_to(ROOT), "use external output")
-    result = aggregate(index.resolve(strict=True), partial, out)
+    result = aggregate(index.resolve(strict=True), partial, out, index_pin=index_pin, replay=replay)
     md = markdown(result)
     data = encode(dict(result, markdownPin=pin(md)))
     if verify_pin is None:
@@ -466,8 +498,24 @@ if __name__ == "__main__":
     cli.add_argument("--out", type=Path, required=True)
     cli.add_argument("--partial", action="store_true")
     cli.add_argument("--verify-pin")
+    cli.add_argument("--index-pin")
+    cli.add_argument("--replay", action="store_true", help="invoke each original CPU replay before comparing")
+    cli.add_argument("--oracle", type=Path)
+    for profile in ("pack", "preview"):
+        cli.add_argument("--visible-" + profile, type=Path, nargs=2, metavar=("BUILD", "PIXELS"))
     args = cli.parse_args()
+    evidence = dict(pack=args.visible_pack, preview=args.visible_preview)
+    if not args.replay and (args.oracle or any(evidence.values())):
+        cli.error("use --replay with --oracle or visible evidence")
+
+    def replay_one(path, row):
+        replay_report(path, row, args.oracle, evidence)
+
     try:
-        print(json.dumps(run(args.index, args.out, args.partial, args.verify_pin)))
+        receipt = run(args.index, args.out, args.partial, args.verify_pin,
+                      index_pin=args.index_pin, replay=replay_one if args.replay else None)
+        if args.replay:
+            receipt["replayed"] = receipt["reports"]
+        print(json.dumps(receipt))
     except (ValueError, KeyError, TypeError, OSError, OverflowError) as error:
         cli.error(str(error))
