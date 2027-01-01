@@ -2,7 +2,7 @@
 
 按 [ADR-0030](adr/0030-pre-release-iteration.md)，首次正式发布前允许破坏式迭代。变更契约时同步更改生产端、消费者和测试，从源重建整套交付物。无需读取、迁移或回退前代制品。同代热换、失败恢复、平台分档及其验收继续执行。
 
-**研发入口**　[库式引擎基线](adr/0033-engine-library.md)与 [LIB 交接](../specs/010-library/plan.md) 保留原有范围。游戏团队与 Agent 的新工作从 [SPEC-011](../specs/011-refactor/plan.md) 进入。下文为目标架构。[现有能力对照](../specs/011-refactor/research.md)和[正式交付状态](engineering/PRODUCTION_READINESS.md)分别记录当前实现与平台验收。
+**研发入口**　[库式引擎基线](adr/0033-engine-library.md)与 [LIB 交接](../specs/010-library/plan.md) 保留原有范围。游戏框架和既有分端任务沿用 [SPEC-011](../specs/011-refactor/plan.md)。当前从 [SPEC-012 星潮与星港](../specs/012-game/plan.md) 与[仓库地图](architecture/repository.md)进入。下文为目标架构。[现有能力对照](../specs/011-refactor/research.md)和[正式交付状态](engineering/PRODUCTION_READINESS.md)分别记录当前实现与平台验收。
 
 NovaEngine 是用于长期开发、跨平台交付商业二维游戏的 C++ 引擎库。游戏选择能力、决定何时更新、持有业务数据。引擎处理资源、对象、输入与绘制等共性工作。外部 Agent 与开发者使用同一份工程、公开 API 和证据。没有统一编辑器也能完成编写、运行、定位、改动和验证。
 
@@ -106,6 +106,17 @@ flowchart TB
 | 如何让人和工具共用同一数据 | 显式声明派生 Schema、可查目录与绑定。字段显示名、可读序列化名和稳定号分别处理 | 身份不依赖下标。只改右侧实例时不得写入模板 |
 | 谁判断一次交互是否成功 | 引擎记录命中、来源与可见贡献，游戏提供独立业务结果 | 画面不能证明已经领奖。发行物剔除开发通道 |
 
+### 3.1 独立项目是默认开发路径的验收单位
+
+按 [ADR-0038](adr/0038-second-game.md) 和 [ADR-0039](adr/0039-repository-layout.md) 用一份可搬迁 SDK 分别接入[《星潮》《星港》](../games/README.md)。先在干净目录用现有项目加脚本、调试和导出，再验证自有类型、免构建改值、交互和冷启动更新。两款都须可单独复制和运行。原生消费者以同版安装物复测。仓外从零原创及盲测另有独立条件。[双游戏架构](architecture/second-game.md)给出各层责任和实例。
+
+| 改动 | 谁承担代价 | 验收限制 |
+| --- | --- | --- |
+| 新增公开组件 | 代码构建生成声明、绑定、工厂与匹配读取能力 | 项目无需改 SDK 或借类型。更新公开面须重建客户端组合 |
+| 只改现有值 | 开发宿主依赖校验与显式刷新，工具维护可重建的索引 | 不启动构建。结构和身份变化按需要扩大检查，失败保住旧局 |
+| 换肤、换关、业务结算 | 展示快照定义可交互内容，项目掌握行为与业务历史 | 游戏与独立验收者分开记录。授权工具沿同一次操作查回来源、动作和结果 |
+| 仅换已知契约内的规则 | 宿主在同一安装上冷启选择，语言适配器校验并执行，项目保证存档与外部效果可恢复 | 从安装后才制作的业务实测资格变化。真机、分发和产品批准分别判定 |
+
 ## 4. 子系统职责与技术契约
 
 各模块通过公开接口和值快照协作。跨模块共享的数据与时序见 §4.1，具体编译依赖见 §5。
@@ -132,6 +143,8 @@ flowchart TB
 
 ### 4.1 跨子系统共享不变量与预留边界
 
+目录调整不能改变资产身份、安装前缀下的公开名称、运行期实例归属或帧提交顺序。禁止把仓库相对路径和测试编号写进玩家存档或公开 API。工程、制品和运行版本的对应关系见[双游戏证据](../specs/012-game/data-model.md)。
+
 **表现扩展**　按 [ADR-0029](adr/0029-presentation.md) 保留领域 17 空位。仅从已提交状态驱动 [Spine、补间、粒子与界面](rfc/0016-presentation.md)。每实例绑定一个时间来源，多个视口和离屏目标只复用结果。表现回调不推进玩法，不代办游戏状态恢复。
 
 [ADR-0025](adr/0025-architecture-consistency.md) 要求每项对外决策有唯一归属。引入第三方或替换模块前，按[评审表](third-party.md)标出对象身份、生命周期、资源管理、调度及退出路径。第三方内部缓存可保留，外部消费者只使用所属模块的契约。
@@ -151,6 +164,8 @@ flowchart TB
 | **零信任外部输入** | 资产、内容包和译文逐项限制长度、深度、压缩比与权限并做 Fuzz。进程内原生插件拥有宿主权限，只装载审核过的产物。未审查输入在独立受限测试进程运行，凭据及个人信息不得入日志 |
 
 > **跨模块核对**　[公共契约](../specs/010-library/contracts/README.md) 约束启动、版本、提交与诊断，[数据模型](../specs/010-library/data-model.md) 区分源身份、运行句柄和观察记录。画面和 UI 保持单一推进来源，多次绘制复用结果。重新显示不触发游戏行为。
+
+**项目级一致性。** 场景归属、父子关系、显示与选中各自有明确身份。技术候选通过校验才提交，提交后的业务副作用不能靠撤回画面消除。自定义皮肤的绘制、裁剪和命中引用同一确认展示版本。帧号、资源版本、场景实例、请求号和跨版本领取资格分别校验，不能互相替代。[失败边界](architecture/second-game.md#commit)
 
 ### 4.2 25 个保留领域与 10 个排除系统
 
@@ -187,6 +202,10 @@ flowchart TB
 
 ### 5.1 编译依赖建议
 
+游戏选择公开 C# 框架或原生接口，框架经绑定消费 C++ 服务。宿主按配置装配，工具在运行库外工作。SDK 安装定义收集这些交付件。验证器可以调用正式工具，正式入口不得导入具体游戏、专项示例或测试驱动。依赖方向由构建输入和制品验证。
+
+默认工程的组合根在项目与宿主。游戏依赖公开 SDK 和选用的 C# 框架，项目声明的生成物由项目装配。引擎与生成器不依赖具体游戏。开发视口、Agent 和验收程序通过开发侧适配器读授权事实，玩家目标没有反向链接。独立原生入口可省去全部托管与开发设施。详见[依赖与安装物](architecture/second-game.md#composition)。
+
 [组合根](architecture/target/modules.md)位于项目或默认宿主，依赖应用入口、Runtime 接口和项目选定的模块。Runtime Core 只认识生命周期接口、基础值与服务契约。具体服务与跨模块桥在外层注入。开发会话通过开发适配器观察授权视图，构建工具从声明生成目标代码，二者都不构成核心链接依赖。
 
 [二维渲染实施规格](rfc/0013-rendering-architecture.md)沿用下表的单向边界。场景适配层抽取已提交快照，Renderer2D 确定相机输出和逻辑画序，Graphics2D 与 Batcher2D 消费有序元素，RenderCore 编译物理通道，RHI 管理提交和设备完成。着色器工具只交付离线数据，后端不解析资产包。具体交接见[运行时集成契约](architecture/RUNTIME_INTEGRATION.md)。
@@ -212,48 +231,16 @@ flowchart TB
 2. 原生无头应用不链接窗口、渲染、UI、语言运行时或 Probe。核对帧配对、输入、取消和资源寿命。空设备只能证明抽取和编码可调用。
 3. 替换图形后端时复用场景与脚本目标。更换项目内容时若还要改通用调度、宿主按钮列表或资源身份规则，按[职责边界](architecture/GAME_BOUNDARY.md)追查泄漏到核心的业务约定。
 
-### 5.2 拟议工程目录结构
+<a id="52-拟议工程目录结构"></a>
+### 5.2 仓库目录与迁移
 
-此图表示职责归属，实际基线与拟新增路径见[开发分工](../specs/coverage.md)。跨模块装配不要求同名物理目录。
+[仓库地图](architecture/repository.md#current)逐项区分当前代码位置和[长期目标](architecture/repository.md#target)，新工程从[游戏目录](../games/README.md)进入。指令、产品安装路径和仓库路径有各自的生命周期。
 
-```text
-GameEngine/
-├── CMakeLists.txt
-├── CMakePresets.json
-├── cmake/
-├── third_party/                    # 按目标选择，私有依赖不外泄至 SDK
-├── engine/
-│   ├── foundation/                 # 见 foundation.md 和 memory.md
-│   ├── kernel/                     # 见 kernel.md 和 job-system.md
-│   ├── platform/                   # 见 platform.md
-│   ├── reflection/                 # 见 scripting.md
-│   ├── scene/                      # 见 scene.md
-│   ├── scripting/                  # 见 scripting.md
-│   ├── extension/                  # 见 scripting.md
-│   ├── bridges/                    # 跨模块轻量适配桥
-│   ├── modules/
-│   │   └── coreclr/                # 首个语言适配器，具体目录待实施确认
-│   ├── rendering/
-│   │   ├── rhi/                    # 见 rhi.md (public/, core/, backends/)
-│   │   ├── shader/                 # 见 rhi.md (离线反射与管线缓存)
-│   │   ├── core/                   # RenderWorld, Viewport, Canvas, RenderTarget, IRenderPass, RenderPipeline
-│   │   └── renderer_2d/            # 见 renderer-2d.md
-│   ├── library/                    # 目标独立库入口，首包拟新增 public/、src/
-│   ├── runtime_2d/                 # 旧装配迁移入口，目标按能力拆出 Host 与 Runtime
-│   ├── ui/                         # 见 ui.md (含 window_stack/)
-│   ├── vfx/                        # 见 vfx.md
-│   ├── input/                      # 见 input.md
-│   ├── camera/                     # 见 camera.md
-│   ├── diagnostics/                # 见 diagnostics.md
-│   ├── localization/               # 见 localization.md
-│   ├── asset/                      # 见 asset.md
-│   ├── packaging/                  # 见 packaging.md (仅工具侧离线导出，不链接进游戏 Runtime)
-│   └── ai_probe/                   # 见 ai-probe.md (仅开发/测试档，严禁入 Shipping)
-├── ci/                             # 本地隔离构建、CTest 发现核验与性能回归门禁
-├── scripts/                        # 文档/STL/看板与门禁自检脚本
-├── templates/                      # 跨平台游戏导出模板（Web、Windows、Android、iOS）
-├── shells/                         # windows_dx12/、android/、ios/、web/、headless/
-├── tools/                          # 宿主机离线工具：shader_compiler/, binding_generator/, asset_baker/, project_builder/, qa_cli/
-├── tests/                          # 引擎与工具测试、回归检查及其输入
-└── docs/                           # 架构、模块契约、ADR/RFC、测试与部署规范
-```
+| 交付对象 | 当前入口 | 调整方向 |
+| --- | --- | --- |
+| 游戏工程与专项样例 | [星潮](../games/Starfall/README.md)、[星港](../games/Starport/README.md)、[样例](../samples/README.md) | 游戏自行声明源码与内容。测试只保管输入、判据和回归 |
+| 原生服务、托管框架与安装包 | [引擎](../engine/README.md)、[SDK](../sdk/README.md) | `engine/` 保持可嵌入。将官方框架源码分批移到 `framework/`，`sdk/` 负责交付 |
+| 可执行宿主、工程脚手架与工具 | [宿主清单](architecture/host-layout.md)、[正式工具](../tools/README.md) | 平台执行和共享循环移到 `hosts/`，模板保留可生成配置。打包不依赖样例与测试 |
+| 验证、实验与协作 | [测试](../tests/README.md)、[任务表](TASKS.md)、[决策](adr/0039-repository-layout.md) | 新路径按能力命名。用例和历史证据保留编号。每批核对失败与恢复，最后按原签收退出旧入口 |
+
+[分批迁移](../specs/012-game/contracts/layout.md)列出每步前置和回退条件。[双工程契约](../specs/012-game/contracts/dual-project.md)列出当前能执行的命令。所有在建路径只按[工作包](../specs/coverage.md)的实际交接开放写入。

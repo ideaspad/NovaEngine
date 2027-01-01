@@ -1,6 +1,6 @@
 # NovaEngine 协作入口
 
-适用于含本文件、`engine/`、`scripts/`、`specs/` 的 NovaEngine 项目根及子树，旧文档称 GameEngine。先读 [README](README.md) 和[旧实现交接](docs/HANDOFF.md)，后者用于核对历史基线与占用。**新架构开发从 [SPEC-010 交接](specs/010-library/plan.md)进入**，按 [ADR-0033](docs/adr/0033-engine-library.md)、[LIB 子项](specs/010-library/work.md)和[登记及交证示例](specs/010-library/contracts/dispatch.md)执行。多 Agent 指参与研发的协作者，区别于运行时的游戏 AI 和本地 Probe。
+适用于含本文件、`engine/`、`scripts/`、`specs/` 的 NovaEngine 项目根及子树，旧文档称 GameEngine。先读 [README](README.md) 和[旧实现交接](docs/HANDOFF.md)，后者用于核对历史基线与占用。先从[仓库地图](docs/architecture/repository.md)和[任务索引](docs/TASKS.md)确认归属。**双游戏主线从 [SPEC-012 PLAY](specs/012-game/plan.md)进入**，按[目录迁移](specs/012-game/contracts/layout.md)与[双工程契约](specs/012-game/contracts/dual-project.md)复核。框架任务沿用 [SPEC-011 REF](specs/011-refactor/plan.md)。库与平台任务从 [SPEC-010 交接](specs/010-library/plan.md)进入，按 [ADR-0033](docs/adr/0033-engine-library.md)、[LIB 子项](specs/010-library/work.md)和[登记及交证示例](specs/010-library/contracts/dispatch.md)执行。多 Agent 指参与研发的协作者，区别于运行时的游戏 AI 和本地 Probe。
 
 ## 共享工作区
 

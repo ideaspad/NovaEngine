@@ -2,6 +2,10 @@
 
 [工作包入口](../TASKS.md) · [功能覆盖表](../../specs/coverage.md) · [实现方案补充](IMPLEMENTATION.md) · [协作规程](COLLABORATION.md) · [测试](TESTING.md)
 
+## PLAY 星潮与星港双游戏重构
+
+在项目根执行 `python -B scripts/board.py --phase PLAY`。按[目录交接](../../specs/012-game/contracts/layout.md)区分源码位置、迁移批次与保留调用方，复核[两工程](../../specs/012-game/contracts/dual-project.md)后按[首个交付](../../specs/012-game/contracts/first-run.md)核对版本和可用输入。原包修复与 PLAY 新验收分开登记。PLRISK、PLPORT 与 PLVALUE 使用[独立子范围](../../specs/012-game/work.md#targets)。按[同版独立复核](../../specs/012-game/data-model.md)封存，已有设备写权不自动移交。
+
 ## REF 重构任务入口
 
 在项目根执行 `python -B scripts/board.py --phase REF`。按[计划](../../specs/011-refactor/plan.md)和[附加前置](../../specs/011-refactor/work.md)领取，13 包按[分端子范围](../../specs/011-refactor/work.md#分端写入范围)拆分，完整交付要等原 LIB 14 签收。REF 和 LIB 各自检查独立复核，两个阶段都要先查实际预约。
@@ -66,7 +70,7 @@ python -B scripts/board.py --phase LIB --html ../nova-board.html
 
 看板每次从本地文件重建，任何校验错误均停止导出。HTML 是离线快照，调度前重新生成。查看某一行可展开正常与反例、上游状态、模块章节、范围、工作包场景和证据。图按所选任务的直接依赖绘制，选择上游可继续回溯。默认统计正式子项，另列工作包，避免重复计算。
 
-看板单列 [REF 框架重构](../../specs/011-refactor/plan.md)、[LIB 库式引擎](../../specs/010-library/plan.md) 与两组历史计数。M0–M5 描述交付里程碑，IA–IE、IG 对应[各阶段共用的验收任务](../../specs/009-industrial/work.md)。两者都按真实前置与写入范围调度，独立工作可以并行。不要把它们分别上报成两份产品交付进度，也不要把两组 Done 相加计算完成率。
+看板单列 [PLAY 星潮与星港](../../specs/012-game/plan.md)、[REF 框架重构](../../specs/011-refactor/plan.md)、[LIB 库式引擎](../../specs/010-library/plan.md) 与两组历史计数。M0–M5 描述交付里程碑，IA–IE、IG 对应[各阶段共用的验收任务](../../specs/009-industrial/work.md)。两者都按真实前置与写入范围调度，独立工作可以并行。不要把它们分别上报成两份产品交付进度，也不要把两组 Done 相加计算完成率。
 
 [领域表](PRODUCTION_READINESS.md)提供另外三项全局指标。看板校验 01–16 和 18–26，允许保留 17 作为历史行。当前规划只保留 25 个领域，17 自研动画移出。方案与历史统计的映射见[迁移规划](../../specs/retired-0020.md)。L3 起须有正式接入，登记“就绪”须至少 L4、主项 Done 及复核证据，“已验证”须 L5。脚本检查结构和状态一致性，证据内容由独立复核人确认。筛选阶段不会改变领域总数，生产列不能替代逐目标批准。
 
@@ -82,7 +86,7 @@ python -B scripts/board.py --phase LIB --html ../nova-board.html
 - 量级 1、2、3 分别初估 0.5–1、1–3、3–5 人日，含实现、本地正反例和证据整理。基于单一目标、具备工具和熟悉模块的开发者估计，未用历史速度校准。等待设备、跨组评审、失败返工另记。超出范围应继续拆分，避免用合计人日承诺日历工期。
 - 输入为技术章节中的结构、所属场景 Given、前置任务交付物和行内操作。输出为本行交付物及[证据记录](../templates/EVIDENCE.md)。正常与失败都需记录第一处分歧、恢复后下一次操作和未覆盖目标。性能与兼容继承 [NFR](../architecture/NFR.md) 与[预算](../roadmap.md)对应行，缺指标不得填零。
 - 组内默认串行交接。不同组满足直接依赖后按独立路径并行。历史实验交回材料后仍需核实技术结论。LIB 关闭子项须按[验收记录](../../specs/010-library/contracts/dispatch.md#一包一份验收记录)核对实际通过的消费者和反例。包启动时先登记包级范围和协调人，同一包内部允许不同子项负责人，子项不得越界。公共头、共享设备与工作目录一律按[协作规程](COLLABORATION.md)登记。
-- “可准备”指 M0–M5 当前阶段或 IA–IE、IG、LIB 独立工作中无未完成前置且无已登记写集冲突的计划项。“待核环境”还需专用环境。只有人工核对输入、版本、设备和基线后才置 Ready。Blocked 写原因、负责人、恢复条件及记录链接。Review 与 Done 需相应证据。独立复核遵守[完成标准](DEFINITION_OF_DONE.md)。状态变更时先检查工作包、子项和下游。
+- “可准备”指 M0–M5 当前阶段或 IA–IE、IG、LIB、REF、PLAY 独立工作中无未完成前置且无已登记写集冲突的计划项。“待核环境”还需专用环境。只有人工核对输入、版本、设备和基线后才置 Ready。Blocked 写原因、负责人、恢复条件及记录链接。Review 与 Done 需相应证据。独立复核遵守[完成标准](DEFINITION_OF_DONE.md)。状态变更时先检查工作包、子项和下游。
 - 看板统计各行登记的状态。子项 Done 表示该行约定的交付已完成。若该行要求真实消费者或指定设备，只有夹具或其他平台记录时，保留已有结果，按实际进度登记待办或阻塞。工作包另按 FR 与 TEST 的完整场景复核，产品验收按[完成标准](DEFINITION_OF_DONE.md)和[二维交付审计](../../reports/m5/audit.md)逐项判定。
 - 依赖版本、构建配置或交付范围变化后，保留旧记录及其适用基线，在受影响行的证据栏注明待重测的行为和环境。重跑前不沿用旧结论，重跑后补上新记录并核对下游状态。
 - 历史 BASE、BRIDGE 子项随原包读取状态、负责人及证据，代表原批次的复核范围。没有逐条独立验收签字。需要拆开返工时，集成负责人先将对应行改成显式状态并登记范围。新增子项按组内两位连续尾号追加，禁止重用历史编号。

@@ -20,7 +20,7 @@
 - **Windows**　[原生图形](../adr/0026-native-graphics.md)采用 Win32 与 D3D12，验正式导出、系统输入、呈现和恢复。Windows 同时承担离线工具链。
 - **Android**　[原生图形](../adr/0028-android-vulkan11.md)分开验证 GLES3 与 Vulkan 1.1 及以上，提交目标 APK 或 AAB、签名和物理真机证据。
 - **iOS**　以 [ADR-0031](../adr/0031-ios-metal-baseline.md) 为准，使用原生 Metal。按[平台矩阵](target/platforms.md)分列构建、部署、签名、真机与恢复。
-- **纯核心仓库与不纳入当前范围的平台**：按 [ADR-0022](../adr/0022-showcase-regression.md) 保持纯核心引擎仓库定位，不在仓内维护内置 `examples/` 与 Showcase 专项；按 [ADR-0020](../adr/0020-core-scope.md) 微信/抖音小游戏平台保持退出状态；鸿蒙（HarmonyOS NEXT / `ohos`）不纳入当前支持范围（见已撤销的 [ADR-0027](../adr/0027-five-platform-delivery.md)）。将来如接入其他平台，须复用核心并通过 PAL、运行壳与 Packaging 独立适配验证。
+- **独立游戏与平台边界**　按 [ADR-0039](../adr/0039-repository-layout.md) 随仓维护[星潮和星港](../../games/README.md)，引擎核心与 SDK 仍可脱离具体工程独立消费。[ADR-0022](../adr/0022-showcase-regression.md) 的 `examples/` 和 Showcase 退役决定保留。按 [ADR-0020](../adr/0020-core-scope.md) 微信、抖音小游戏平台保持退出状态。鸿蒙（HarmonyOS NEXT / `ohos`）不纳入当前支持范围，见已撤销的 [ADR-0027](../adr/0027-five-platform-delivery.md)。将来接入其他平台须复用核心并通过 PAL、运行壳与 Packaging 独立适配验证。
 
 平台目标独立于领域编号。原领域 17 自研动画系统移出，保留空位，后续编号不变，18 号二维特效继续维护。
 

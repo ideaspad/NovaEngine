@@ -2,6 +2,24 @@
 
 NovaEngine 面向可长期维护、跨平台交付的商业二维游戏。目标是可嵌入的 C++ 引擎库，C# 首接 CoreCLR，Native 与 Web 同级。游戏控制业务和推进策略，开发者与外部 Agent 共用 SDK、开放工程与本地开发工具。
 
+**从两款游戏进入工程。** [《星潮》](games/Starfall/README.md)是横屏飞行射击，[《星港》](games/Starport/README.md)是竖屏火箭和双语交互。两款游戏各带自己的工程、C# 脚本和 PNG，随 Git 维护。从[正式工程与随包 A](docs/engineering/PLAY_APPLICATION.md)进入完整玩法，复核星潮领取和星港落稳。原作首件按[随包手册](sdk/packaging/GUIDE.md)仅解压自己的一款，创建工作区、命中断点并导出 Windows 玩家包。引擎维护者见[制作同版 SDK 与复验](docs/engineering/PLAY_SDK.md)和[游戏目录](games/README.md)。在仓库根执行以下命令可以只读查看工程和重构进度。
+
+~~~powershell
+python -B tools/project_builder/nova_game.py inspect --project games/Starfall
+python -B tools/project_builder/nova_game.py inspect --project games/Starport
+python -B scripts/board.py --phase PLAY
+~~~
+
+**按任务找代码。** [仓库地图](docs/architecture/repository.md) · [原生引擎](engine/README.md) · [C# 与 SDK](sdk/README.md) · [宿主](docs/architecture/host-layout.md) · [开发工具](tools/README.md) · [测试](tests/README.md) · [专项样例](samples/README.md)。
+
+**给场景挂组件和改值。** 从[星潮机库](games/authoring/Starfall/nova.project.json)和[星港按钮](games/authoring/Starport/nova.project.json)各取一份创作工程，按[创作手册](sdk/packaging/authoring/GUIDE.md)打开。C# 类型和工厂随代码构建，已有 JSON 字段直接读取。可验证调速、状态拆分、撤销与发行读包。复建工具或查本机实测见[交付指南](docs/engineering/PLAY_AUTHORING.md)。
+
+**试玩场景循环、UI 和特效。** [运行指南](docs/engineering/PLAY_RUNTIME.md)从星潮出发和返回机库、星港换语和升降开始。通过[开发会话](tests/play/session/cli/README.md)从已显示的画面找到放置和字段，预演一次修改，批准后重读并撤销。两作的独立验收程序与原工程分开。
+
+**重构主线。** [双游戏架构](docs/architecture/second-game.md)和 [SPEC-012 实施计划](specs/012-game/plan.md)从[现有工程复建](specs/012-game/contracts/dual-project.md)推进到干净安装、编辑、游戏运行、业务更新和四端交付。[目录迁移](specs/012-game/contracts/layout.md)随实际消费者推进。各项实测与待办见[看板源表](specs/012-game/work.md)。
+
+## 星辉商店专项练习
+
 **先玩一次。** [星辉商店体验包](tests/refactor/consumer/lab/README.md)把离线试玩、可改的 C# 工程、七组 JSON 和画面检查器放在一起。将 ZIP 解压到新目录，打开 `StarlightLab`，双击 `StarlightShop/Play.cmd`。试玩无需安装 SDK。完整步骤见[随包说明](tests/refactor/consumer/lab/Start.txt)。
 
 **只改右卡。** 在[试玩副本](tests/refactor/consumer/portable/README.md)里，给右侧卡片加一条 [JSON 覆盖](specs/011-refactor/data-model.md)，保存后按 F5。右剑与按钮上的宝石会一起变淡，左侧保持原样。无需重新构建内容包。试着把要求改成“宝石不许变”，用[两种验收目标](tests/refactor/consumer/lab/README.md#先约定范围再验收)检查同一对录制。
@@ -10,11 +28,11 @@ NovaEngine 面向可长期维护、跨平台交付的商业二维游戏。目标
 
 **试一条 C# 规则。** 取得[独立开发工程](tests/refactor/consumer/sourcekit/README.md)后，在解压目录用 .NET 10 SDK 执行 `dotnet run -c Release`。按[入门](tests/refactor/consumer/sourcekit/GUIDE.md)改两行，让玩家先领左卡才能领右卡。只重编游戏，不用构建引擎。
 
+## 现有框架与历史交接
+
 **游戏框架与 Agent 重构。** [SPEC-011 实施计划](specs/011-refactor/plan.md)连接 [C++ 直绘](engine/library/direct/public/nova/direct.hpp)、[可选 C# 场景框架](sdk/scene/Nova.Scene.cs)和[开发工具对照](tests/refactor/acceptance/trials/README.md)。[目标架构](docs/architecture/agent-native.md)说明职责，[执行子项](specs/011-refactor/work.md)记录验收状态。运行 `python -B scripts/board.py --phase REF` 查看前置。[各端更新验证](specs/011-refactor/evidence/TASK-011-13.md)尚有缺口，原默认模板与发行入口保留。
 
 **工具对照结果。** [正式试验](specs/011-refactor/evidence/TASK-011-14.md#正式一次对照的结果)两组各通过 0/60，暂停切换默认工具。[公开双卡练习](tests/refactor/acceptance/placement/README.md)把实例选择、项目授权、预览和写后重读分开。运行[离线复验](specs/011-refactor/plan.md#离线重验公开候选)可以核对原答，即使不调用模型也能检查错误目标和过期批准。
-
-**随仓测试游戏**　[游戏目录与检查命令](games/README.md) · [《星潮》横屏飞行射击](games/Starfall/README.md) · [《星港》竖屏火箭与双语交互](games/Starport/README.md)。两款游戏的 C# 源码和 PNG 素材随 Git 一起维护。
 
 **原有 LIB 研发与交付**　先看[总纲与架构图](docs/architecture.md)、[已定边界](docs/adr/0033-engine-library.md)，再按 [SPEC-010 开发交接](specs/010-library/plan.md)选择[可执行子项](specs/010-library/work.md)。用 `python -B scripts/board.py --phase LIB` 查前置，按[协作规程](docs/engineering/COLLABORATION.md)登记后写入。设计与平台可行性分开验收。
 

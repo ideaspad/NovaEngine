@@ -1,5 +1,9 @@
 # 架构决策登记册
 
+[ADR-0039 按交付职责组织仓库，以星潮和星港验证重构](0039-repository-layout.md) 已接受。见[仓库地图](../architecture/repository.md)和[迁移顺序](../../specs/012-game/contracts/layout.md)。
+
+[ADR-0038 以第二款独立游戏验收默认开发路径](0038-second-game.md) 已接受。保留独立消费、可迁移 SDK 与技术排险，工作样本和实施顺序按 ADR-0039 调整。
+
 [ADR-0033 库式引擎、应用所有权与 AI 开发边界](0033-engine-library.md) 为后续研发依据。A02 已取代，A03–A05、A09 仅保留适用部分。领域 19–22 的名称、驱动和事务范围按[总纲](../architecture.md)读取。
 
 [ADR-0034 C# 场景框架与业务逻辑更新边界](0034-csharp-game-api.md) 已接受。默认提供可选 C# 框架，独立更新业务实现，重启生效。见[接口行为](../rfc/0021-csharp-game-api.md)。

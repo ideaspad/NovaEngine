@@ -1,5 +1,9 @@
 # SPEC-011 引擎重构执行计划
 
+**与下一阶段的交接。** [SPEC-012 PLAY](../012-game/plan.md) 用[星潮和星港](../../games/README.md)验证这些能力能否组合。星辉保留原对照和失败输入。双工程复建、独立安装候选、内容迭代和接手可以先验证。RFPORT-04 保留 [Web 尝试记录中止反例](../../reports/architecture-639675f/evidence.md#e7)并在原写集修复，按[恢复条件](../012-game/contracts/recovery.md)补验。RFPORT-03、04、05 与 RFCUT-01、02、03 的前置和写权均不变。
+
+PLAY 的[分端及切换复核](../012-game/plan.md#legacy)消费原包结果。只有满足原 TEST-011-15 才能推进默认迁移，星辉通过或两款游戏能玩均不授予切换权。独立工具对照和发布审批仍分别判断。
+
 [需求与验收](spec.md) · [架构依据与差距](research.md) · [JSON 数据模型](data-model.md) · [契约索引](contracts/README.md) · [15 个工作包](tasks.md) · [45 个执行子项](work.md)
 
 **从游戏开始。** 先看[完整体验包](../../tests/refactor/consumer/lab/README.md)与[随包入门](../../tests/refactor/consumer/lab/Start.txt)。[星辉商店](../../tests/refactor/consumer/README.md)是使用安装版 SDK 的 Windows 双卡游戏。把试玩目录完整复制到新位置，启动 `Play.cmd`。在 `project/assets/scene.json` 里给右卡 `17` 的嵌套图标加一条 `opacity = 0.5` 覆盖，保存、按 F5。看右剑和宝石是否一起变淡、左卡是否保持原样，再试一次错误引用和修复。按 1、2、3 依次检查禁用、请求失败及成功时的显示和领取结果。新版开发副本还可将发射数从 12 改为 6 并按 F6，在同一窗口重新开局。详见[四类 JSON 的重开与拒绝验证](../../tests/refactor/consumer/reopen/README.md)。[14 包记录](evidence/TASK-011-14.md)区分可试玩的开发副本、包加载、独立观察与工具对照。

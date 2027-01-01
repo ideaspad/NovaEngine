@@ -8,10 +8,12 @@ MILESTONES = tuple(f"M{i}" for i in range(6))
 INDUSTRIAL = tuple("I" + letter for letter in "ABCDEG")
 LIBRARY = ("LIB",)
 REFACTOR = ("REF",)
-PHASES = MILESTONES + INDUSTRIAL + LIBRARY + REFACTOR
+GAME = ("PLAY",)
+PHASES = MILESTONES + INDUSTRIAL + LIBRARY + REFACTOR + GAME
 REVIEWED_PHASES = {
     "LIB": ("TASK-010-", "specs/010-library/"),
     "REF": ("TASK-011-", "specs/011-refactor/"),
+    "PLAY": ("TASK-012-", "specs/012-game/"),
 }
 RESERVED = {"Active", "Blocked", "Review"}
 STATES = RESERVED | {"Planned", "Ready", "Done"}
@@ -191,17 +193,20 @@ def _parallel_scopes(docs, name, rows, groups, check_scopes, errors):
 
 
 def _check_reviewed_evidence(docs, rows, packages, units, phases, errors):
-    """Require a current, independent review in the owning specification."""
+    """Check package report links and require independent review on completion."""
     tables = {}
     for key, item in (*packages.items(), *units.items()):
         parent = item.get("parent", key)
         phase = phases.get(parent)
-        if phase not in REVIEWED_PHASES or item["status"] != "Done":
+        report_states = ("Review", "Blocked", "Done") if phase == "PLAY" else ("Done",)
+        if phase not in REVIEWED_PHASES or item["status"] not in report_states:
             continue
         report = f"evidence/{parent}.md"
         links = re.findall(r"\[[^]]+\]\(([^)#]+)(?:#[^)]*)?\)", item["proof"])
         if report not in links:
             errors.append(f"{item['source']}: {key} needs a current {phase} report {report}")
+            continue
+        if item["status"] != "Done":
             continue
         if report not in tables:
             tables[report] = {}

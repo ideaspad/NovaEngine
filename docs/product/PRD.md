@@ -22,13 +22,29 @@ NovaEngine 面向需要长期迭代、多人协作和跨平台正式发行的商
 | PRD-008 | 内容团队需要直接编辑、生成、移动和复用资源 | 身份与位置分离。冷构建后引用正确，坏候选不影响在用资源，运行时无需回写工程 | TEST-010-08、TEST-010-09、TEST-010-10。REF 见 TEST-011-03、TEST-011-04、TEST-011-07、TEST-011-08、TEST-011-11 |
 | PRD-009 | SDK 和工具使用者需要一致的公开语义 | 对外类型可查询、可生成绑定，资源与代码遵守相同字段约束，错误能定位到输入 | TEST-010-01、TEST-010-04、TEST-010-05、TEST-010-06、TEST-010-08、TEST-010-09、TEST-010-11。REF 见 TEST-011-02、TEST-011-03、TEST-011-04、TEST-011-06、TEST-011-10、TEST-011-11 |
 
+## 星潮和星港如何检验九项要求
+
+[ADR-0039](../adr/0039-repository-layout.md) 和 [SPEC-012](../../specs/012-game/spec.md) 以两个可独立消费的工程检验开发路径。程序员在同一套 SDK 上增加业务代码，策划在视口选择机库中的一架飞船或中文地面按钮，Agent 交出可重放的变更。玩家在发行候选上独立游玩，下一次启动可应用更新。星潮已领权益应保留，星港解锁只在当局有效。原 LIB、REF 用例和仓外独立作品要求继续生效。
+
+| 产品编号 | 新增用例 |
+| --- | --- |
+| PRD-001 | TEST-012-11、TEST-012-12、TEST-012-14、TEST-012-15、TEST-012-18、TEST-012-19 |
+| PRD-002 | TEST-012-01、TEST-012-06、TEST-012-08、TEST-012-10、TEST-012-11、TEST-012-12、TEST-012-14 |
+| PRD-003 | TEST-012-07、TEST-012-08、TEST-012-12、TEST-012-14 |
+| PRD-004 | TEST-012-02、TEST-012-03、TEST-012-04、TEST-012-06、TEST-012-15、TEST-012-16、TEST-012-17、TEST-012-18、TEST-012-19 |
+| PRD-005 | TEST-012-07、TEST-012-08、TEST-012-12、TEST-012-14 |
+| PRD-006 | TEST-012-05、TEST-012-09、TEST-012-12、TEST-012-13、TEST-012-15、TEST-012-16 |
+| PRD-007 | TEST-012-01、TEST-012-10、TEST-012-11、TEST-012-13、TEST-012-14、TEST-012-15、TEST-012-16、TEST-012-17、TEST-012-19 |
+| PRD-008 | TEST-012-03、TEST-012-04、TEST-012-05、TEST-012-08、TEST-012-09、TEST-012-13、TEST-012-18 |
+| PRD-009 | TEST-012-02、TEST-012-03、TEST-012-04、TEST-012-05、TEST-012-09、TEST-012-17、TEST-012-18、TEST-012-19 |
+
 ## 目标边界
 
 **iOS 兼容范围**　PRD-001、PRD-005 按 [ADR-0031](../adr/0031-ios-metal-baseline.md) 使用 Xcode 27 起的工具链，原生 arm64 包最低部署到 iOS / iPadOS 15.0。GPU 须满足 Apple3 功能集合，按 [N03](../engineering/RENDERING_ACCEPTANCE.md#ios-metal-兼容性)核对安装、实际呈现和恢复。可选增强缺失时保留已验证的基础功能，内容声明的必需能力缺失时明确拒绝。
 
 **二维表现**　调用方能够从工程资产创建 Spine 角色，给武器挂载特效，将同一姿态用于世界与 RmlUi 预览，暂停、换装、关窗和重建后继续使用。按[选型决定](../adr/0029-presentation.md)和[技术方案](../rfc/0016-presentation.md)补充现有需求，含 RenderTexture、离屏渲染与动态二维绘图。逐项对应见[验收矩阵](../engineering/PRESENTATION_ACCEPTANCE.md)。
 
-按 [ADR-0020](../adr/0020-core-scope.md) 聚焦 25 个领域。当前研发目标为[纯核心引擎独立复用](../architecture.md)。调用方负责规则、内容与界面绑定，核心负责应用帧与技术操作的完整性、资源生命周期、通用交互和绘制。按 [ADR-0022](../adr/0022-showcase-regression.md) 不随引擎维护内置工程及其配套专项。按 [ADR-0024](../adr/0024-four-platform-delivery.md)（取代 [ADR-0021](../adr/0021-drop-native-windows.md)）、[ADR-0026](../adr/0026-native-graphics.md) 与 [ADR-0028](../adr/0028-android-vulkan11.md)，**Windows（Direct3D 12）、Android（GLES3 / Vulkan 1.1 及以上）、iOS（Metal）、Web（WASM + WebGL2）均为正式游戏交付与开发验证目标**（Web 制品分验桌面与移动浏览器；各原生平台正式导出、运行壳与真机验收按目标分别留证）。小游戏平台与鸿蒙当前不纳入支持范围。
+按 [ADR-0020](../adr/0020-core-scope.md) 聚焦 25 个领域。当前研发目标为[纯核心引擎独立复用](../architecture.md)。调用方负责规则、内容与界面绑定，核心负责应用帧与技术操作的完整性、资源生命周期、通用交互和绘制。按 [ADR-0022](../adr/0022-showcase-regression.md) 保留原 Showcase 退役决定。按 [ADR-0039](../adr/0039-repository-layout.md) 随仓维护两款独立游戏，通用 SDK 和宿主不自动附带游戏。按 [ADR-0024](../adr/0024-four-platform-delivery.md)（取代 [ADR-0021](../adr/0021-drop-native-windows.md)）、[ADR-0026](../adr/0026-native-graphics.md) 与 [ADR-0028](../adr/0028-android-vulkan11.md)，**Windows（Direct3D 12）、Android（GLES3 / Vulkan 1.1 及以上）、iOS（Metal）、Web（WASM + WebGL2）均为正式游戏交付与开发验证目标**（Web 制品分验桌面与移动浏览器；各原生平台正式导出、运行壳与真机验收按目标分别留证）。小游戏平台与鸿蒙当前不纳入支持范围。
 
 领域 17 自研动画退出，编号留空。保留现有表现功能及 UI 独立时间来源，本轮在既有表现范围内统一布局、输入、合成与来源的可验证行为。游戏可自选固定步与回放。存档系统按 [ADR-0016](../adr/0016-drop-save.md) 移出。保留可选的通用场景框架。统一编辑器、官方资源库和具体玩法框架仍在范围外。完整排除范围见[总纲 §4.2](../architecture.md)。
 

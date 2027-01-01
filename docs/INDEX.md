@@ -1,5 +1,11 @@
 # NovaEngine 文档地图
 
+**查目录与产品边界**　[仓库地图](architecture/repository.md) · [游戏](../games/README.md) · [引擎](../engine/README.md) · [SDK](../sdk/README.md) · [平台宿主](architecture/host-layout.md) · [工具](../tools/README.md) · [样例](../samples/README.md) · [验证](../tests/README.md) · [ADR-0039](adr/0039-repository-layout.md)
+
+**星潮与星港 · PLAY**　[正式工程与随包 A](engineering/PLAY_APPLICATION.md) · [业务结果复核](../tests/play/session/results/README.md) · [四档封存](../tools/cli/verify/seal/README.md) · [独立开发与调试](../sdk/packaging/GUIDE.md) · [制作 SDK 与离线交接](engineering/PLAY_SDK.md) · [场景创作](../sdk/packaging/authoring/GUIDE.md) · [类型、编辑与分包](engineering/PLAY_AUTHORING.md) · [机库、按钮与特效](engineering/PLAY_RUNTIME.md) · [开发会话与 Agent](../tests/play/session/cli/README.md) · [画面对照](../tests/play/view/reports/README.md) · [双游戏架构](architecture/second-game.md) · [实施计划](../specs/012-game/plan.md) · [迁移对照](../specs/012-game/contracts/layout.md) · [双工程](../specs/012-game/contracts/dual-project.md) · [首件接手](../specs/012-game/contracts/first-run.md) · [玩法判据](../specs/012-game/contracts/game.md) · [19 个工作包](../specs/012-game/tasks.md) · [75 个执行子项](../specs/012-game/work.md)
+
+**架构复审 · 639675f**　[给游戏团队与 Agent 的结论](../reports/architecture-639675f/README.md) · [职责与取舍](../reports/architecture-639675f/design.md) · [独立工程与实测反例](../reports/architecture-639675f/evidence.md) · [下一轮验证](../reports/architecture-639675f/validation.md)。原审查保留。采纳范围见 [RFC-0023](rfc/0023-second-game.md)，旧验收记录不变。
+
 **游戏框架与 Agent 重构**　[实施与复跑](../specs/011-refactor/plan.md) · [星辉商店体验包](../tests/refactor/consumer/lab/README.md) · [双卡游戏](../tests/refactor/consumer/README.md) · [独立 C# 开发工程](../tests/refactor/consumer/sourcekit/README.md) · [目标架构](architecture/agent-native.md) · [JSON 源资产与双卡示例](../specs/011-refactor/data-model.md) · [契约索引](../specs/011-refactor/contracts/README.md) · [审查反例](architecture/agent-review.md) · [实测记录](architecture/agent-validation.md) · [研发任务](../specs/011-refactor/tasks.md)
 
 **下一代架构和研发交接**　[负责人决定](adr/0033-engine-library.md) · [复核反例与备选](rfc/0020-engine-library.md) · [总纲、架构图和十篇详细设计](architecture.md) · [迁移对照](../specs/010-library/research.md)

@@ -2,6 +2,8 @@
 
 [架构总纲](../../architecture.md) · [ADR-0033](../../adr/0033-engine-library.md) · [实施规格](../../../specs/010-library/spec.md)
 
+**当前可执行路径**　[《星潮》《星港》](../../../games/README.md)各带 `nova.project.json`、常规 C# 工程和自有素材。先用 [nova_game.py](../../../tools/project_builder/nova_game.py) 只读检查，再按需准备源码和双主题内容。它的工程清单与现有打包流程的中间内容清单有各自的版本和读者，生成的中间文件不由作者维护。见[双工程契约](../../../specs/012-game/contracts/dual-project.md)和[目录归属](../repository.md)。
+
 **目标边界**　游戏拥有应用入口、业务模块和更新顺序。Builder 负责从工程文件得到可追溯的目标制品。程序员、美术工具和 Agent 均可直接编辑源文件。CLI、独立工具和 CI 共用检查与构建接口。无界面工程无需创建 UI、场景或占位资源。
 
 **重构后的开发入口**　按 [ADR-0036](../../adr/0036-data-assets.md) 和 [SPEC-011 预览契约](../../../specs/011-refactor/contracts/preview.md)，改普通 UI、VFX、Scene、Prefab 字段后，开发宿主直接从工程重读并准备实例。无需导出、增量烘焙或后台 Builder。下文构建图与 SPEC-010 的产物回执继续用于显式构建和交付。新路径需另行验证。

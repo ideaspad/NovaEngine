@@ -17,6 +17,9 @@ CPP_FENCE_LANGS = frozenset({"cpp", "c++", "cxx", "cc", "c", "hpp", "h"})
 STATES = {"Planned", "Ready", "Active", "Review", "Blocked", "Done"}
 RESERVED = {"Active", "Review", "Blocked"}
 PARTS = ("spec.md", "research.md", "plan.md", "data-model.md", "contracts/README.md", "tasks.md")
+# Source-tree entry points are navigation, not specifications or archived evidence.
+GUIDE_ROOTS = ("games", "samples", "tools", "sdk", "framework", "engine", "hosts", "shells",
+               "templates", "tests", "probes", "experiments", "ci", "cmake", "scripts")
 
 
 def _safe_print(text, *, stream=None):
@@ -94,9 +97,10 @@ def prose(body, *, name=None, errors=None):
 
 
 def check_links(root, docs, errors):
+    guide_paths = (p for folder in GUIDE_ROOTS for p in (root / folder).rglob("README.md"))
+    guides = _read_markdown(root, guide_paths, errors)
     graph = {}
-    for name in sorted(docs):
-        body = docs[name]
+    for name, body in sorted((docs | guides).items()):
         graph[name] = set()
         for number, line in prose(body, name=name, errors=errors):
             for url in RAW_LINK.findall(line):
@@ -118,16 +122,18 @@ def check_links(root, docs, errors):
                     target = (root / name).parent / raw
                     resolved_rel = target.resolve().relative_to(root).as_posix()
                     relative = Path(os.path.normpath(target)).relative_to(root).as_posix()
-                    is_file = target.is_file()
+                    # Guides may point directly to asset folders, spelled with a final slash.
+                    valid = (name in guides and target.is_dir()) if raw.endswith("/") else target.is_file()
                 except (ValueError, OSError):
                     relative = ""
                     resolved_rel = ""
-                    is_file = False
+                    valid = False
                 managed = "/" not in relative or relative.startswith(("docs/", "specs/"))
-                if (not relative or not is_file or resolved_rel != relative
+                if (not relative or not valid or resolved_rel != relative
                         or (managed and raw.lower().endswith(".md") and relative not in docs)):
                     errors.append(f"{name}:{number}: invalid local link {url}")
-                else:
+                elif name in docs:
+                    # Only a registry document can make another registry document reachable.
                     graph[name].add(relative)
 
     pending = ["docs/INDEX.md"]
@@ -327,10 +333,7 @@ def check_cpp(root, docs):
                 yield from cpp_violations(name, block_body, block_start)
 
 
-def check(root, *, board=None):
-    root = root.resolve()
-    errors = []
-    raw_paths = [*root.glob("*.md"), *(root / "docs").rglob("*.md"), *(root / "specs").rglob("*.md")]
+def _read_markdown(root, raw_paths, errors):
     paths = sorted(raw_paths, key=lambda p: p.relative_to(root).as_posix())
     docs = {}
     for p in paths:
@@ -347,6 +350,14 @@ def check(root, *, board=None):
             docs[rel] = p.read_text(encoding="utf-8-sig")
         except (UnicodeError, OSError) as exc:
             errors.append(f"{rel}: registry check failed: unreadable UTF-8 ({type(exc).__name__})")
+    return docs
+
+
+def check(root, *, board=None):
+    root = root.resolve()
+    errors = []
+    raw_paths = [*root.glob("*.md"), *(root / "docs").rglob("*.md"), *(root / "specs").rglob("*.md")]
+    docs = _read_markdown(root, raw_paths, errors)
     for name in ("AGENTS.md", "CLAUDE.md", "README.md", "CHANGELOG.md", "docs/INDEX.md",
                  "docs/CONSTITUTION.md", "docs/TASKS.md", "docs/HANDOFF.md", "specs/README.md"):
         if not docs.get(name, "").strip():

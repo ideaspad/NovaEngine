@@ -24,26 +24,29 @@ th{position:sticky;top:0;background:#f3f7fa;color:#526779;white-space:nowrap}
 tbody tr:hover{background:#f6fbfa}td:first-child{min-width:165px;width:23%}td:last-child{min-width:210px}
 td button{display:block;width:100%;color:#075c52;font-weight:600;padding:5px 7px}
 td code{display:block;margin-top:3px}td details{margin-top:4px;font-size:12px;color:#526779}
-nav{display:flex;flex-direction:column;gap:7px}nav div{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:7px}nav .industry{grid-template-columns:repeat(8,minmax(0,1fr))}
-@media(max-width:1050px){nav div,nav .industry{grid-template-columns:repeat(4,minmax(0,1fr))}#overview{grid-template-columns:repeat(2,minmax(0,1fr))}article{grid-template-columns:minmax(0,1.4fr) minmax(300px,1fr)}}
-@media(max-width:540px){nav div,nav .industry{grid-template-columns:repeat(3,minmax(0,1fr))}#overview{grid-template-columns:1fr}.metric{padding:8px 12px}#domains{padding:7px}}
+nav{display:flex;flex-direction:column;gap:7px}nav div{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:7px}nav .industry{grid-template-columns:repeat(9,minmax(0,1fr))}
+#playGroups:not([hidden]){display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:12px}
+#playGroups button{font-size:13px;padding:4px 9px}
+@media(max-width:1050px){nav div,nav .industry{grid-template-columns:repeat(3,minmax(0,1fr))}#overview{grid-template-columns:repeat(2,minmax(0,1fr))}article{grid-template-columns:minmax(0,1.4fr) minmax(300px,1fr)}}
+@media(max-width:540px){#overview{grid-template-columns:1fr}.metric{padding:8px 12px}#domains{padding:7px}}
 @media(max-width:800px){main{width:96%}header{display:block;padding:14px}article{display:block}section{height:40vh}aside{margin-top:10px;height:auto}.row{font-size:12px;padding:9px 6px;grid-template-columns:1fr 1.7fr 1fr}.row span:last-child{display:none}nav button{font-size:12px;padding:6px}code{font-size:11px}#tools>*{max-width:100%}}
 </style></head>
 <body>
-<header><div><strong>NOVAENGINE</strong><h1>研发任务看板</h1><small id="total"></small></div><small>离线快照　@BUILD@<br>可准备只核对登记表，写入前另查预约和工作区。<br>领域评级来自原实施基线，不计入 LIB 或 REF 交付。</small></header>
+<header><div><strong>NOVAENGINE</strong><h1>研发任务看板</h1><small id="total"></small></div><small>离线快照　@BUILD@<br>可准备只核对登记表，写入前另查预约和工作区。<br>领域评级来自原实施基线，不计入 LIB、REF 或 PLAY 交付。</small></header>
 <main>
 <div id="overview" role="region" aria-label="全局指标"></div>
 <details id="domains" hidden><summary id="domainTitle"></summary>
 <small>L0 未实现　L1 原型验证　L2 模块可用　L3 正式集成　L4 生产就绪　L5 生产验证</small>
 <div id="matrix"></div></details>
 <nav aria-label="选择阶段"></nav>
-<div id="tools"><input id="q" placeholder="搜索任务、负责人、编号、范围或章节" aria-label="搜索">
+<div id="playGroups" role="group" aria-label="双游戏重构快速筛选" hidden></div>
+<div id="tools"><input id="q" placeholder="搜索任务、游戏、负责人、编号、范围或章节" aria-label="搜索">
 <select id="module" aria-label="功能组"></select><select id="gate" aria-label="执行条件"></select>
 <select id="proof" aria-label="证据"><option value="">全部证据</option><option value="1">未附证据</option><option value="0">已附证据</option></select>
 <button id="reset">全部阶段</button></div>
 <div id="stats" aria-live="polite"></div>
 <article><section id="list" aria-label="任务列表"></section><aside id="detail" aria-label="任务详情"></aside></article>
-<footer class="dim">LIB 接手见 specs/010-library/plan.md。REF 接手见 specs/011-refactor/plan.md。生产验收须核对正式制品、设备与预算证据。工时为单人初估，不含等待。修改任务表后重新生成快照。</footer>
+<footer class="dim">PLAY 星潮与星港双游戏重构见 specs/012-game/plan.md。REF 接手见 specs/011-refactor/plan.md。LIB 接手见 specs/010-library/plan.md。生产验收须核对正式制品、设备与预算证据。工时为单人初估，不含等待。修改任务表后重新生成快照。</footer>
 </main>
 <script type="application/json" id="data">@REGISTRY@</script>
 <script>
@@ -52,6 +55,8 @@ const $=s=>document.querySelector(s), readiness=Array.isArray(data.readiness)?da
 const milestones={M0:'选型验证',M1:'无头核心',M2:'二维渲染',M3:'完整玩法',M4:'工具与性能',M5:'二维交付终审'};
 const library={LIB:'库式引擎'};
 const refactor={REF:'架构重构'};
+const game={PLAY:'星潮与星港双游戏重构'};
+const playContracts={PLTREE:'layout',PLPAIR:'dual-project',PLLAYOUT:'layout'};
 const industry={IA:'可靠性',IB:'正式集成',IC:'内容',ID:'预算',IE:'长稳兼容',IG:'独立验证'};
 const words={Planned:'已规划',Ready:'已就绪',Review:'待复核',Active:'执行中',Blocked:'已阻塞',Done:'已交付'};
 const label=s=>words[s]||s, esc=x=>String(x).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
@@ -59,9 +64,20 @@ const tag=s=>'<em class="'+(['Ready','可准备','Done'].includes(s)?'green':['�
 const cnt=(a,s)=>a.filter(u=>u.status===s).length;
 let phase=data.phase,selected='',shown=[],trail=[];
 const byId=new Map(all.map(x=>[x.id,x]));
+const groupsByCode=new Map();
+for(const x of all){
+ if(!groupsByCode.has(x.group))groupsByCode.set(x.group,[]);
+ groupsByCode.get(x.group).push(x)
+}
+const normalize=s=>s.toLowerCase().replaceAll('星潮','starfall').replaceAll('星港','starport');
+const searchIndex=new Map(all.map(x=>{
+ const p=packs[x.parent];
+ const text=[...Object.values(x),p.product,p.scenario].join(' ');
+ return [x.id,(text+' '+normalize(text)).toLowerCase()]
+}));
 const pick=(id,text)=>'<button class="link" data-key="'+esc(id)+'">'+esc(text)+'</button>';
 const mod=$('#module'), q=$('#q'), gate=$('#gate'), proof=$('#proof'), list=$('#list'), detail=$('#detail');
-$('#total').textContent=Object.keys(packs).length+' 个工作包　/　'+new Set(all.map(x=>x.group)).size+' 个功能组　/　'+all.length+' 个实施任务';
+$('#total').textContent=Object.keys(packs).length+' 个工作包　/　'+groupsByCode.size+' 个功能组　/　'+all.length+' 个实施任务';
 function overview(){
  const metric=(title,body)=>'<div class="metric"><h2>'+esc(title)+'</h2>'+body+'</div>';
  const progress=(title,stages)=>{
@@ -77,7 +93,7 @@ function overview(){
   }
   return '<div class="counts">'+[...counts].map(([k,v])=>'<span>'+esc(k)+' <strong>'+v+'</strong></span>').join('')+'</div>'
  };
- $('#overview').innerHTML=metric('任务交付 · Done / 总数',progress('REF 架构重构',refactor)+progress('LIB 库式引擎',library)+progress('M0–M5',milestones)+progress('工业化新增 IA–IE、IG',industry))
+ $('#overview').innerHTML=metric('任务交付 · Done / 总数',progress('PLAY '+game.PLAY,game)+progress('REF 架构重构',refactor)+progress('LIB 库式引擎',library)+progress('M0–M5',milestones)+progress('工业化新增 IA–IE、IG',industry))
   +metric('原领域初判 · L0–L5',distribution('level',['L0','L1','L2','L3','L4','L5']))
   +metric('原基线集成',distribution('integration'))+metric('原基线生产验收',distribution('release'));
  if(!readiness.length)return;
@@ -105,21 +121,42 @@ function options(sel,pairs){sel.replaceChildren(...pairs.map(([v,t])=>new Option
 options(gate,[['','全部执行条件'],...[...new Set(all.map(x=>x.gate))].map(k=>[k,label(k)])]);
 function scope(p,id=''){
  phase=p;trail=[];selected=id;q.value=gate.value=proof.value='';
- const groups=new Map(all.filter(u=>!phase||u.phase===phase).map(u=>{
- const siblings=all.filter(x=>x.group===u.group);
- return [u.group,u.group+' · '+u.module+' ('+cnt(siblings,'Done')+'/'+siblings.length+')']
- }));
+ const groups=new Map();
+ for(const [code,siblings] of groupsByCode){
+  const u=siblings[0];
+  if(!phase||u.phase===phase)groups.set(code,code+' · '+u.module+' ('+cnt(siblings,'Done')+'/'+siblings.length+')')
+ }
  options(mod,[['','全部功能组'],...groups]);
+ const shortcuts=$('#playGroups');
+ const codes=Object.keys(playContracts).filter(k=>groups.has(k));
+ shortcuts.hidden=phase!=='PLAY'||!codes.length;
+ shortcuts.innerHTML='<span class="dim">快速筛选</span>'+codes.map(k=>
+  '<button data-group="'+k+'">'+esc(groups.get(k))+'</button>').join('');
  const buttons=stages=>Object.entries(stages).map(([k,n])=>{
   const a=all.filter(x=>x.phase===k);
   return '<button data-phase="'+k+'" class="'+(k===p?'on':'')+'" aria-pressed="'+(k===p)+'"><b>'+k+'</b>'+n+'<small>'+cnt(a,'Done')+' / '+a.length+' 已交付</small></button>'
  }).join('');
- $('nav').innerHTML='<div>'+buttons(milestones)+'</div><div class="industry">'+buttons(refactor)+buttons(library)+buttons(industry)+'</div>';
+ $('nav').innerHTML='<div>'+buttons(milestones)+'</div><div class="industry">'+buttons(game)+buttons(refactor)+buttons(library)+buttons(industry)+'</div>';
  render()
 }
+function search(query){
+ const key=query.trim().toUpperCase();
+ // Exact identifiers should not also match downstream dependencies.
+ if(byId.has(key))return x=>x.id===key;
+ if(Object.hasOwn(packs,key))return x=>x.parent===key;
+ // PLAY is also the code for the historical M3 gameplay group.
+ if(key==='PLAY'&&phase!=='M3'&&mod.value!=='PLAY')return x=>x.phase==='PLAY';
+ if(groupsByCode.has(key))return x=>x.group===key;
+ const s=normalize(query.trim());
+ return x=>searchIndex.get(x.id).includes(s)
+}
 function render(){
- const s=q.value.trim().toLowerCase();
- shown=all.filter(x=>(!phase||phase===x.phase)&&(!mod.value||mod.value===x.group)&&(!gate.value||gate.value===x.gate)&&(!proof.value||+proof.value===+x.evidenceMissing)&&Object.values(x).join(' ').toLowerCase().includes(s));
+ const matches=search(q.value);
+ $('#playGroups').querySelectorAll('button').forEach(b=>{
+  const active=b.dataset.group===mod.value;
+  b.classList.toggle('on',active);b.setAttribute('aria-pressed',String(active))
+ });
+ shown=all.filter(x=>(!phase||phase===x.phase)&&(!mod.value||mod.value===x.group)&&(!gate.value||gate.value===x.gate)&&(!proof.value||+proof.value===+x.evidenceMissing)&&matches(x));
  $('#stats').textContent=shown.length+' 项　·　'+cnt(shown,'Done')+' 已交付　·　'+cnt(shown,'Review')+' 待复核　·　'+cnt(shown,'Blocked')+' 已阻塞　·　'+shown.filter(x=>x.evidenceMissing).length+' 未附证据';
  list.innerHTML='<div class="row label"><span>编号</span><span>交付与功能</span><span>执行条件</span><span>负责人</span></div>'+shown.map(u=>'<button class="row" data-id="'+esc(u.id)+'"><code>'+esc(u.id)+'</code><span>'+esc(u.title)+'<br><small>'+esc(u.phase+' · '+u.module)+'</small></span><span>'+tag(u.gate)+'</span><span>'+esc(u.owner==='-'?'未分配':u.owner)+'</span></button>').join('');
  list.scrollTop=0;trail=[];
@@ -152,9 +189,18 @@ function show(id){
  if((u&&u.phase==='REF')||id.startsWith('TASK-011-')){
   html+=line('接手','specs/011-refactor/plan.md')+line('登记','specs/011-refactor/work.md')
  }
+ if((u&&u.phase==='PLAY')||id.startsWith('TASK-012-')){
+  const contract=playContracts[(u||children[0]).group];
+  html+=line('接手','specs/012-game/plan.md')+line('登记','specs/012-game/work.md')+line('游戏','games/README.md');
+  if(contract)html+=line('契约','specs/012-game/contracts/'+contract+'.md')
+ }
  detail.innerHTML=html;detail.scrollTop=0
 }
 $('nav').onclick=e=>{const b=e.target.closest('button');if(b)scope(phase===b.dataset.phase?'':b.dataset.phase)};
+$('#playGroups').onclick=e=>{
+ const b=e.target.closest('button[data-group]');
+ if(b){mod.value=mod.value===b.dataset.group?'':b.dataset.group;render()}
+};
 list.onclick=e=>{const b=e.target.closest('button');if(b){trail=[];show(b.dataset.id)}};
 detail.onclick=e=>{const b=e.target.closest('button');if(!b)return;if(b.id==='back')show(trail.pop());else{trail.push(selected);show(b.dataset.key)}};
 $('#reset').onclick=()=>scope('');[q,gate,mod,proof].forEach(e=>e.oninput=render);scope(phase)

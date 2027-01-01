@@ -1,5 +1,9 @@
 # 方案提议与评审
 
+[RFC-0024 用星潮和星港校验整个工程目录](0024-repository-layout.md) 已结案。[ADR-0039](../adr/0039-repository-layout.md) 采纳双游戏主线、工程边界和分批迁移。
+
+[RFC-0023 用第二款独立游戏检验引擎的交付边界](0023-second-game.md) 已结案。[ADR-0038](../adr/0038-second-game.md) 采纳独立项目交付，样本选择由 RFC-0024 更新。
+
 [RFC-0022 从游戏内容的可验证修改出发重构 NovaEngine](0022-agent-native.md) 的工程边界与资产入口由 [ADR-0035](../adr/0035-agent-native.md)、[ADR-0036](../adr/0036-data-assets.md) 采纳，格式由 [ADR-0037](../adr/0037-structured-assets.md) 细化。保留[实验与反例](../architecture/agent-validation.md)。
 
 [RFC-0021 面向游戏团队的 C# API 与场景开发体验](0021-csharp-game-api.md) 的场景与业务更新边界由 [ADR-0034](../adr/0034-csharp-game-api.md) 采纳。实现及验收见 [SPEC-011](../../specs/011-refactor/plan.md)。

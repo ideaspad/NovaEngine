@@ -1,5 +1,7 @@
 # 功能覆盖与写入分工
 
+**PLAY 星潮与星港双游戏重构**　[19 个工作包](012-game/tasks.md)对应[75 个子项](012-game/work.md)。[仓库地图](../docs/architecture/repository.md)与[双工程](012-game/contracts/dual-project.md)已交接。[原作基线](012-game/evidence/TASK-012-01.md)和[同一 Windows SDK](012-game/evidence/TASK-012-02.md)已复核，[试改与离线首件](012-game/evidence/TASK-012-04.md)仍在验收。11、14、16 见[独立子范围](012-game/work.md#targets)。目录迁移按[原任务边界](012-game/plan.md#legacy)衔接 LIB 与 REF。
+
 **REF 重构范围**　[15 个工作包](011-refactor/tasks.md)对应[45 个子项](011-refactor/work.md)。REF 采用独立计数，保留 LIB 所有在途预约。按[领域契约](011-refactor/contracts/README.md)确认接口与串行交接。
 
 **LIB 实施范围**　表末 LB 组对应 [SPEC-010](010-library/tasks.md)。按所属包号查[详设索引](010-library/tasks.md)。07、13 按[分端写入范围](010-library/work.md#分端写入范围)分开登记。候选范围不代替逐路径预约。M0–M5 与 SPEC-009 保留原分母，新阶段单独计数。
@@ -167,3 +169,22 @@
 | RFPORT | REF | TASK-011-13 | 各端业务装载验证 | [architecture](../docs/architecture.md) §3,4.1,5.1 | probes/refactor/targets/,tests/refactor/targets/,probes/refactor/startup/Host/VerifiedPackage.cs | 5 |
 | RFFLOW | REF | TASK-011-14 | 双卡端到端与盲测 | [architecture](../docs/architecture.md) §3,4.1,5.1 | tests/refactor/consumer/,tests/refactor/acceptance/,engine/library/direct_preview/ | 3 |
 | RFCUT | REF | TASK-011-15 | 默认模板迁移与发行复核 | [architecture](../docs/architecture.md) §3,4.1,5.1 | templates/library/,sdk/csharp/,engine/modules/managed/,engine/modules/coreclr/,engine/scripting/,tools/project_builder/,shells/,cmake/library/,ci/library/,samples/library/,tests/refactor/release/ | 3 |
+| PLCASE | PLAY | TASK-012-01 | 星潮与星港独立基准 | [architecture](../docs/architecture.md) §3.1,4.1,5.1,5.2 | tests/play/acceptance/ | 3 |
+| PLKIT | PLAY | TASK-012-02 | 可搬迁的公开安装候选 | [architecture](../docs/architecture.md) §3.1,4.1,5.1,5.2 | sdk/packaging/,tools/cli/install/,tests/play/kit/ | 3 |
+| PLTYPE | PLAY | TASK-012-03 | 项目声明随代码构建 | [architecture](../docs/architecture.md) §3.1,4.1,5.1,5.2 | tools/binding_generator/,engine/asset/preview/Nova.Assets.props,sdk/packaging/authoring/,games/authoring/,tests/play/types/ | 3 |
+| PLFIRST | PLAY | TASK-012-04 | 双游戏首件与离线运行 | [architecture](../docs/architecture.md) §3.1,4.1,5.1,5.2 | tools/cli/export/,tests/play/first/ | 3 |
+| PLEDIT | PLAY | TASK-012-05 | 飞船实例与中文按钮编辑 | [architecture](../docs/architecture.md) §3.1,4.1,5.1,5.2 | tools/asset_baker/,engine/asset/preview/,engine/bridges/resources/,games/authoring/,sdk/packaging/authoring/,tests/play/edit/ | 4 |
+| PLLOOP | PLAY | TASK-012-06 | 场景提交与直接绘制 | [architecture](../docs/architecture.md) §3.1,4.1,5.1,5.2 | sdk/scene/,engine/library/direct/,engine/bridges/scene/,engine/asset/preview/SourceStore.cs,sdk/packaging/authoring/SceneClient/ProjectScene.cs,sdk/packaging/runtime/,tests/play/loop/ | 4 |
+| PLVIEW | PLAY | TASK-012-07 | 中文命中、星光和持续尾焰 | [architecture](../docs/architecture.md) §3.1,4.1,5.1,5.2 | engine/ui/library/,engine/vfx/library/,engine/rendering/glyphs/,sdk/presentation/,tests/refactor/effects/compose/native.py,tests/refactor/consumer/game/Showcase.cs,tests/play/view/ | 4 |
+| PLRACE | PLAY | TASK-012-08 | 星潮八波与星港起降 | [architecture](../docs/architecture.md) §3.1,4.1,5.1,5.2 | games/Starfall/,games/Starport/,hosts/windows/application/,sdk/packaging/application/,engine/library/direct_preview/,tests/refactor/consumer/native.py,tests/play/acceptance/origins/,tests/play/flow/ | 3 |
+| PLTRACE | PLAY | TASK-012-09 | 人和 Agent 共用开发会话 | [architecture](../docs/architecture.md) §3.1,4.1,5.1,5.2 | engine/bridges/dev_session/,engine/bridges/trace/,tools/qa_cli/,tests/play/session/ | 3 |
+| PLSTATE | PLAY | TASK-012-10 | 徽章到账与再次起飞 | [architecture](../docs/architecture.md) §3.1,4.1,5.1,5.2 | tests/play/settlement/ | 3 |
+| PLRISK | PLAY | TASK-012-11 | 固定宿主先行排险 | [architecture](../docs/architecture.md) §3.1,4.1,5.1,5.2 | tests/play/risks/ | 5 |
+| PLROUND | PLAY | TASK-012-12 | 双游戏桌面交付与恢复 | [architecture](../docs/architecture.md) §3.1,4.1,5.1,5.2 | tests/play/desktop/,tools/cli/verify/ | 3 |
+| PLHAND | PLAY | TASK-012-13 | 双案公开接手与误报复核 | [architecture](../docs/architecture.md) §3.1,4.1,5.1,5.2 | tests/play/handoff/ | 3 |
+| PLPORT | PLAY | TASK-012-14 | 星潮与星港逐端复验 | [architecture](../docs/architecture.md) §3.1,4.1,5.1,5.2 | tests/play/targets/ | 7 |
+| PLSHIP | PLAY | TASK-012-15 | 迁移与同批交接复核 | [architecture](../docs/architecture.md) §3.1,4.1,5.1,5.2 | tests/play/delivery/ | 3 |
+| PLVALUE | PLAY | TASK-012-16 | 独立原创、盲测与投入复核 | [architecture](../docs/architecture.md) §3.1,4.1,5.1,5.2 | tests/play/pilot/ | 4 |
+| PLTREE | PLAY | TASK-012-17 | 仓库地图、导航和依赖检查 | [architecture](../docs/architecture.md) §3.1,4.1,5.1,5.2 | AGENTS.md,README.md,docs/architecture.md,docs/architecture/repository.md,docs/architecture/host-layout.md,docs/INDEX.md,docs/TASKS.md,engine/README.md,sdk/README.md,tools/README.md,tests/README.md,samples/README.md,scripts/check_docs.py,scripts/test_repository_links.py,scripts/test_repository_layout.py,scripts/board.py,scripts/board.html,scripts/test_game_board.py | 4 |
+| PLPAIR | PLAY | TASK-012-18 | 双游戏工程与正式构建入口 | [architecture](../docs/architecture.md) §3.1,4.1,5.1,5.2 | games/,tools/project_builder/nova_game.py,tools/project_builder/nova_builder/managed_game.py,tools/project_builder/nova_builder/game_content.py,tools/project_builder/build_desktop_sdk.py,tools/project_builder/windows_sdk.cmake,samples/library/cook_starfall.py,samples/library/cook_starport.py,samples/library/cook_themes.py,tests/library/gameplay/,tests/library/starfall/,tests/library/starport/,tests/library/platform/build_desktop_sdk.py,tests/library/platform/windows_sdk.cmake,tests/library/platform/test_desktop_sdk.py,tests/library/platform/test_verify_game.py,ci/library/verify_game.py,docs/engineering/LIB_GAMEPLAY.md | 6 |
+| PLLAYOUT | PLAY | TASK-012-19 | 框架、宿主与整仓分批迁移 | [architecture](../docs/architecture.md) §3.1,4.1,5.1,5.2 | framework/,hosts/,engine/,sdk/,shells/,templates/,tools/,samples/,tests/,ci/,cmake/,CMakeLists.txt | 7 |

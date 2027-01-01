@@ -1,5 +1,7 @@
 # 统一交付任务索引
 
+**当前主线**　按 [SPEC-012 星潮与星港](../specs/012-game/plan.md)执行 `python -B scripts/board.py --phase PLAY`。先看[仓库地图](architecture/repository.md)、[双工程验收](../specs/012-game/contracts/dual-project.md)、[安装首件](../specs/012-game/contracts/first-run.md)和[子项](../specs/012-game/work.md)。[同一 Windows SDK](engineering/PLAY_SDK.md)已完成两作原版与试改开发版和发行版的[本机交互验收](../specs/012-game/evidence/TASK-012-04.md)，04 留待异机。03 [类型](../specs/012-game/evidence/TASK-012-03.md)与 05 [编辑](../specs/012-game/evidence/TASK-012-05.md)已交[同版创作工具与两份源工程](engineering/PLAY_AUTHORING.md)。06 游戏循环与 07 表现已通过 [Windows 独立验收](engineering/PLAY_RUNTIME.md)。09 的[选择、受限修改与撤销](../specs/012-game/evidence/TASK-012-09.md)已验证。[10 本地模拟结算与首降](../specs/012-game/evidence/TASK-012-10.md)已完成独立复核。[08 两款正式工程](../specs/012-game/evidence/TASK-012-08.md)和 [09 同次操作的业务结果](../specs/012-game/evidence/TASK-012-09.md)已通过本机验收。按[应用指南](engineering/PLAY_APPLICATION.md)复核 [12 四包随包 A](../specs/012-game/evidence/TASK-012-12.md)。后续由 PLROUND-02 单独制作 B，异机复验保留。PLAY 阶段的子项用 PL 前缀。历史 M3 的 PLAY 功能组和 GAME-01、GAME-02 保持原义。
+
 **重构实施**　按 [SPEC-011 重构计划](../specs/011-refactor/plan.md) 执行 `python -B scripts/board.py --phase REF`，从[任务表](../specs/011-refactor/tasks.md)和[子项](../specs/011-refactor/work.md)确认前置。既有 [LIB 交接](../specs/010-library/plan.md) 继续使用 `--phase LIB`，原平台与发行验收分别交证。两阶段共用[写入登记](engineering/COLLABORATION.md)。
 
 ## 既有任务和证据
@@ -50,6 +52,7 @@
 | --- | --- | --- | --- |
 | [LIB 库式引擎](../specs/010-library/plan.md) | 14 | [TASK-010-01 至 14](../specs/010-library/tasks.md) | 先做 LBBASE-01，按[执行子项](../specs/010-library/work.md)分别验证原生、托管、内容、开发会话和实机 |
 | [REF 研发体验与引擎重构](../specs/011-refactor/plan.md) | 15 | [TASK-011-01 至 15](../specs/011-refactor/tasks.md) | 先准备普通工程、声明、直接绘制和业务启动验证，再按[附加前置](../specs/011-refactor/work.md)汇合 |
+| [PLAY 星潮与星港双游戏重构](../specs/012-game/plan.md) | 19 | [TASK-012-01 至 19](../specs/012-game/tasks.md) | 先验目录和双工程，干净安装与各端排险并行，随后交付编辑、运行、更新和[同版复验](../specs/012-game/work.md) |
 | [M0 选型验证](../specs/001-m0/plan.md) | 10 | [TASK-001-00 至 09](../specs/001-m0/tasks.md) | 复核空壳和基础库，核对现行 Web 目标与 Shader，合并脚本与 UI 后同壳复测 |
 | [M1 无头核心](../specs/002-m1/plan.md) | 4 | [TASK-002-01 至 03、05](../specs/002-m1/tasks.md) | 装配 → 世界与本地回放 → 脚本 → 故障回归 |
 | [M2 二维渲染](../specs/003-m2/plan.md) | 3 | [TASK-003-01 至 03](../specs/003-m2/tasks.md) | 命令状态 → 两个真实后端与二维画序 |

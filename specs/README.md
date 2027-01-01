@@ -1,5 +1,7 @@
 # 交付规格索引
 
+**当前主线**　[SPEC-012 星潮与星港双游戏重构](012-game/plan.md) 在 LIB 与 REF 基础上增加 PLAY。按 [ADR-0039](../docs/adr/0039-repository-layout.md) 从[目录](012-game/contracts/layout.md)与[两款工程](012-game/contracts/dual-project.md)出发，验证独立安装、编辑、运行、业务冷启和公开接手。仓外原创与盲测分开验证。看[验收](012-game/spec.md)、[19 包](012-game/tasks.md)及[75 项](012-game/work.md)。
+
 **目标架构重构**　先读 [SPEC-011 计划](011-refactor/plan.md) 和[任务表](011-refactor/tasks.md)。执行 `python -B scripts/board.py --phase REF`，从普通工程、声明、原生直绘、冷启动四项准备工作起步。
 
 **已有 LIB 工作**　从 [SPEC-010 交接](010-library/plan.md)进入 LIB 独立阶段。首项按[消费者验收](010-library/contracts/first-consumer.md)和[登记示例](010-library/contracts/dispatch.md)执行。新需求和旧基线的差异见[迁移对照](010-library/research.md)。下列 CORE、专项和早期规格按原编号追溯。

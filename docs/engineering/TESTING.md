@@ -1,5 +1,11 @@
 # 验证指南与 Testing & CI
 
+**PLAY 双游戏验证**　从[验证导航](../../tests/README.md)查定位步骤。`python -B -m unittest discover -s tests/library/gameplay -p "test_*.py"` 校验工程与内容，`python -B scripts/board.py --phase PLAY` 查看交接。按[独立 SDK 指南](PLAY_SDK.md)复建、调试、复测故障和交付，或从[仓库开发指南](LIB_GAMEPLAY.md)分步构建两款游戏，用[工程契约](../../specs/012-game/contracts/dual-project.md)核对迁移前后制品，按[首件操作卡](../../specs/012-game/contracts/first-run.md)独立检查安装与断点。结构化工程和编辑工具见[创作开发包](PLAY_AUTHORING.md)，用[窗口对照](../../tests/play/edit/desktop/README.md)复核源变化和发行内容。仓内 CPU 回归、包校验、玩家实测和[逐端结果](../../specs/012-game/contracts/targets.md)分别记录。
+
+**PLAY 场景、UI 和反馈**　按[运行指南](PLAY_RUNTIME.md)复建同版运行库与 Agent，再按[桌面步骤](../../tests/play/view/desktop/README.md)录制或离线复核。把未提交、已在 GPU 呈现但客户区未更新、已显示三种结果分开。[精选回放](../../tests/play/view/reports/README.md)只收录原始样本的子集。开发工具能证明改值与撤销，追踪游戏结果还要核对[独立业务状态](../../specs/012-game/contracts/recovery.md)。
+
+**PLAY 正式工程与业务结果**　按[应用指南](PLAY_APPLICATION.md)和[本机矩阵](../../tests/play/flow/endtoend/README.md)从独立源包交付两款游戏。开发档比对实际提交、采集和独立证据。玩家档只用零参数进程、窗口、用户档和原始画面取证。另做[受限编辑](../../tests/play/flow/reload/README.md)、[业务事实复验](../../tests/play/session/results/README.md)、[错误安装恢复](../../tests/play/desktop/rejection/README.md)和[封存复算](../../tools/cli/verify/seal/README.md)。
+
 **REF 验证入口**　[重构计划](../../specs/011-refactor/plan.md) · [普通工程与局部改动](../../specs/011-refactor/contracts/agent.md) · [免构建预览](../../specs/011-refactor/contracts/preview.md) · [交互与合成](../../specs/011-refactor/contracts/presentation.md) · [冷启动](../../specs/011-refactor/contracts/updates.md)。`python -B scripts/board.py --phase REF` 检查排期。验收记录按 [TASK-011 工作包](../../specs/011-refactor/tasks.md) 独立存放。
 
 **LIB 验证入口**　[公共契约与首批测试向量](../../specs/010-library/contracts/README.md) · [E10–E14](../roadmap.md) · [分端矩阵](../architecture/target/platforms.md)。保留旧固定步、回放、daScript 与 Nano 的输入和历史记录，迁移时另验应用帧、C# 与同代技术恢复。新路径不得以旧解释器通过或生成 Web 模板代验。
@@ -14,7 +20,7 @@
 
 [正式游戏运行链复测](#正式游戏运行链复测)保留 TD-014 至 TD-023。[表现系统复审用例](#表现系统复审用例)补充 TD-024 至 TD-030 和重开的反例。按[派工说明](WORK.md#正式游戏运行链派工)并入原套件，保留原有断言和分母。
 
-按 [ADR-0020](../adr/0020-core-scope.md)、[ADR-0024](../adr/0024-four-platform-delivery.md)（取代 [ADR-0021](../adr/0021-drop-native-windows.md)）和 [ADR-0022 退役记录](../adr/0022-showcase-regression.md)，**Windows、Android、iOS、Web（WASM + WebGL2）均为正式游戏交付与开发验证目标**（当前不支持鸿蒙），本仓保持纯核心引擎定位，不恢复仓内自带游戏和退役专项。当前源码含 Windows D3D12、Android GLES3 与 Vulkan、iOS Metal 和 WebGL2 宿主。构建入口见[分端交付](../adr/0024-four-platform-delivery.md)。Windows 上的生成、静态检查和可移植测试不能替代 Xcode、Metal 或 Safari 的实际运行。产品验证按目标平台分别保存制品和实机证据。
+按 [ADR-0020](../adr/0020-core-scope.md)、[ADR-0024](../adr/0024-four-platform-delivery.md)（取代 [ADR-0021](../adr/0021-drop-native-windows.md)）和 [ADR-0022 退役记录](../adr/0022-showcase-regression.md)，**Windows、Android、iOS、Web（WASM + WebGL2）均为正式游戏交付与开发验证目标**（当前不支持鸿蒙），原 Showcase 专项保持退役。按 [ADR-0039](../adr/0039-repository-layout.md) 随仓维护星潮和星港，通用 SDK 不自动搭载游戏。当前源码含 Windows D3D12、Android GLES3 与 Vulkan、iOS Metal 和 WebGL2 宿主。构建入口见[分端交付](../adr/0024-four-platform-delivery.md)。Windows 上的生成、静态检查和可移植测试不能替代 Xcode、Metal 或 Safari 的实际运行。产品验证按目标平台分别保存制品和实机证据。
 
 ## 当前可运行的检查
 

@@ -11,7 +11,7 @@ import sys
 import tempfile
 
 from check_docs import ROOT, check
-from work_plan import INDUSTRIAL, LIBRARY, MILESTONES, PHASES, REFACTOR, REVIEWED_PHASES
+from work_plan import GAME, INDUSTRIAL, LIBRARY, MILESTONES, PHASES, REFACTOR, REVIEWED_PHASES
 
 ACTION_GATES = frozenset({"可准备", "待核环境", "Ready", "Blocked", "Active", "Review", "资源占用"})
 UNIT_STR_FIELDS = ("id", "phase", "status", "gate", "title", "resource", "owner")
@@ -245,14 +245,17 @@ def main():
             "实施项交付数仅用于调度。二维产品验收请核对 GAME、REG、AUD 和设备预算。",
         ]
         for name, stages in (("M0–M5", MILESTONES), ("IA–IE、IG", INDUSTRIAL),
-                             ("LIB", LIBRARY), ("REF", REFACTOR)):
+                             ("LIB", LIBRARY), ("REF", REFACTOR), ("PLAY", GAME)):
             items = [u for u in units if u["phase"] in stages]
             lines.append(f"{name} 研发交付 {sum(u['status'] == 'Done' for u in items)}/{len(items)}")
         if args.phase in REVIEWED_PHASES:
             folder = REVIEWED_PHASES[args.phase][1]
-            lines.append(f"{args.phase} 接手见 {folder}plan.md。可准备只核对登记表，写入前另查预约和工作区。")
+            name = "PLAY 星潮与星港双游戏重构" if args.phase == "PLAY" else args.phase
+            lines.append(f"{name} 接手见 {folder}plan.md。可准备只核对登记表，写入前另查预约和工作区。")
+            if args.phase == "PLAY":
+                lines.append(f"工程入口见 games/README.md，双工程验收见 {folder}contracts/dual-project.md，目录与迁移见 {folder}contracts/layout.md。")
         if readiness:
-            lines.append("以下领域评级来自原实施基线，不能据此判定 LIB 或 REF 已集成或已放行。")
+            lines.append("以下领域评级来自原实施基线，不能据此判定 LIB、REF 或 PLAY 已集成或已放行。")
         for key, name in (("level", "成熟度初判"), ("integration", "正式集成"), ("release", "生产验收")):
             counts = Counter(domain[key] for domain in readiness)
             summary_parts = " / ".join(f"{k} {v}" for k, v in sorted(counts.items()))
