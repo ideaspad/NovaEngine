@@ -46,11 +46,11 @@
 | PLRISK-05 | 目标与渠道复核表 | - | 为各目标登记候选地区、渠道、提交责任、复核点及证据来源，明确技术与实际获取路径 | 缺设备、缺渠道依据与技术不可达分列，未定不得默认可发，补证后重评 | 1 | - | Planned | - | - |
 | PLROUND-01 | 冻结两款游戏的开发与发行档 | PLRISK-01 | 分别锁定项目、声明、素材、框架、内容和业务 A，安装后重放水晶路线与起降换语 | 换声明、少业务模块或暗连源码树均须失败，恢复以后可脱源启动 | 2 | Windows-GPU | Done | 1bc89d64-3e71-48d1-ad1f-04f800f0e8ad | [本包证据](evidence/TASK-012-12.md) |
 | PLROUND-02 | 两套独立后制业务更新 | PLROUND-01 | 先封存各自已安装 A，再分别制作 B。暂存仍 A，重启后星潮领取由 6 到 8，星港首降后须换语再起飞 | 中止确认分测回 A 与保留 B，已确认 B 再遇坏 C 仍可用，另一游戏与旧档不受影响 | 3 | Windows-GPU | Review | 34c66c61-a3e5-4957-9805-672358909789 | [本包证据](evidence/TASK-012-12.md) |
-| PLROUND-03 | 玩家包隔离和首轮成本 | PLROUND-02,TASK-012-04 | 两作分别核对依赖、符号、端口和离线输入，同负载比较改值到正确展示、分配、内存、停顿和帧尾 | 注入开发控制作为负例必须检出，剔除后不可连接，换坏内容再恢复一次 | 2 | Windows-GPU | Planned | - | [本机预验](evidence/windows-94.md) |
+| PLROUND-03 | 玩家包隔离和首轮成本 | PLROUND-02,TASK-012-04 | 两作分别核对依赖、符号、端口和离线输入，同负载比较改值到正确展示、分配、内存、停顿和帧尾 | 注入开发控制作为负例必须检出，剔除后不可连接，换坏内容再恢复一次 | 2 | Windows-GPU | Planned | - | [首启对照](evidence/windows-95.md)与[本机复验](evidence/windows-96.md) |
 | PLHAND-01 | 陌生接收者从安装到改版 | - | 换机复跑双游戏首件，从画面选中目标飞船和中文地面按钮，限定范围调速或改宽、验证并撤销 | 仅靠原作者指导或手写映射才能完成要计接管，换机器改路径后再做 | 2 | Windows-GPU | Planned | - | - |
 | PLHAND-02 | 同题的人工与 Agent 接手 | PLHAND-01 | 在同一版本和预算下分别完成两款游戏的另一项改版，交差异、授权与业务证据 | 无法限定共享来源到一局时应拒绝，另测可做题，保留误拒与重试全记录 | 3 | Windows-GPU | Planned | - | - |
 | PLHAND-03 | 独立重放与修复去向 | PLHAND-02 | 另一位复核者独立应用变更并核对事实、成本和未变范围，原始失败不覆盖 | 混入改错飞船、只发星光未到账、按钮变宽却未命中或截图过期，均须报错并重测修复 | 2 | Windows-GPU | Planned | - | - |
-| PLPORT-01 | Windows 正式目标对照 | LBSHIP-01,PLRISK-01 | 用 D3D12 实机复跑桌面候选和长稳，核对手柄、DPI、退出和实际后端 | 最小化与设备重建后旧输入取消，新点击只执行一次，软件后端不能签收 | 2 | Windows-GPU | Planned | - | [本机预验](evidence/windows-94.md) |
+| PLPORT-01 | Windows 正式目标对照 | LBSHIP-01,PLRISK-01 | 用 D3D12 实机复跑桌面候选和长稳，核对手柄、DPI、退出和实际后端 | 最小化与设备重建后旧输入取消，新点击只执行一次，软件后端不能签收 | 2 | Windows-GPU | Planned | - | [首启对照](evidence/windows-95.md)与[本机复验](evidence/windows-96.md) |
 | PLPORT-02 | Android GLES3 | LBSHIP-04,PLRISK-04 | 两作签名安装、AAB 派生安装逐一复核，实测战斗与起降、更新、五次前后台与长稳 | 重建 Surface、旋转和强停后核对首次呈现与下一输入，升级失败可恢复 | 3 | Android-devices | Planned | - | - |
 | PLPORT-03 | Android Vulkan | LBSHIP-04,PLRISK-04 | 同摘要跨设备验证 Vulkan 基础、增强档与实际协商，复测长稳和业务恢复 | 只缺增强能力应走基础，缺基础应拒绝，禁止转 GLES 伪通过，补齐真机复验 | 3 | Android-devices | Planned | - | - |
 | PLPORT-04 | iPhone 与 iPad | LBSHIP-02,RFPORT-03,PLRISK-03 | 核对签名、Metal、裁剪和安装后才制作的 B，两类真机逐台复测长稳 | 部署下限与现代设备分列，升级未确认回旧版，重签整包不计入业务更新 | 3 | iOS-devices | Planned | - | - |
