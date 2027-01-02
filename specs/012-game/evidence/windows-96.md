@@ -429,3 +429,19 @@ FR-012-12、TEST-012-12，涉及 PLROUND-02、PLROUND-03 和 PLPORT-01。日期�
 `git -c core.autocrlf=true checkout-index --all --prefix=E:/Nova96/clean03/` 从 `2e7abc718bbfa04bb2cc5fa381e69838ecdeb310` 的无暂存差异索引导出。普通和 `-O` 均按独立目录调用 Python 的 unittest。共 109 个常规目录 1,085 项、4 个事务目录 58 项、安装 8 项。两种模式各 1,151 项，无跳过。共 228 份日志逐项核对摘要。仓外驱动 `suite96_current.py` 为 `daee9039d5aedd07d511ad291118741751f94795deff8a384cd3ccb0ae98017d`，`clean03-current/tests.json` 为 `7dc38b17d1cfe384a7ba48536ddfd9242aa1dab496785cc78a43fd2b9aa501e2`。
 
 首次整批执行遗漏确认与喷焰原件、语言 SDK、编译器环境，系统 dotnet 的离线引用包不全，安装检查还误用了应用包。单独重跑时 CMake 找不到 rc 和 mt。失败记录保存在 `clean03-suites`、`clean03-suites-retry`。改用 .NET 10.0.405、同批 NovaLanguage、MSVC 14.52 x64、Windows SDK 10.0.26100.0、CMake、Ninja 和既有原件。安装检查用 `--type-builds E:/NovaS2-1dc/types3` 的类型构建，喷焰回归按[旧图校准](../../../tests/play/view/plume/README.md)另给原始摘要。补跑后重新执行全部目录。迟到确认的 `test_joint.py` 需要逐案传入实物，见前述独立回归，不计入发现式测试。
+
+另把实物目录及独立摘要传入上述干净检出，分别重跑 `desktop/store_cut`、`desktop/commit_outcome`、`edit/desktop`、`risks/windows`。普通和优化模式各为 8、9、12、8 项通过，包含上述总数中的 3、5、11、7 项。实际各补 11 项。两套迟到确认的 `test_joint.py` 每种模式各拒绝 30 条反例。日志目录 `optional-clean03`。本批取 `E:/Nova96-cuts`，旧图另取 `E:/NovaS2-1dc/windows-final`，固定宿主风险回归取 `E:/NovaS4-Risk/r05`。后两组仅为既有原件复核。
+
+## Windows 逻辑设备移除与双游戏恢复边界
+
+针对窗口重建与真实逻辑设备移除的区别，以 `a13dded` 运行原 [RFCORE-02](../../011-refactor/evidence/TASK-011-05.md) 的独立隐藏窗口。机器为同一台 RTX 3060 Ti，独占图形设备时段。运行命令如下。
+
+~~~powershell
+python -B tests/refactor/native/mixed/run.py --out E:/Nova96/rf-mixed01 --vs-root D:/UnityBuildTools2022
+python -I -B -S -X utf8 -m unittest discover -s tests/refactor/native/mixed -p "test_link_audit.py"
+python -I -B -S -O -X utf8 -m unittest discover -s tests/refactor/native/mixed -p "test_link_audit.py"
+~~~
+
+- 两次链接审计各 7 项通过。新输入 `1c5b7b1b2d6e82fc0f2b04130d6adfc9ddc2210e5f2a801199e6f38ee88e8194`。独立图形 SDK `a06aedd2d144b1e7cbff5a87c8b93c8e374c11378cd56c3c26467535b06fbd07`。报告 `rf-mixed01/summary.json` 为 `fe96e70b424a2f7f28b67322c01087513ccf24c0a3301a5ba3c15d39a5dde853`。
+- [底层测试入口](../../../engine/rendering/rhi/backends/d3d12/d3d12_core.inc)只移除本进程专用、已呈现、空闲的测试设备。普通档 4 次读回，故障档 5 次。另核对 `logs/fault-draw.log` 两条真实诊断，设备 1 返回 `0x887a0005`，设备 2 返回 `0x00000000`。两条均开启验证，错误、警告、抑制、泄漏均为 0。设备 2 重绘第 3 帧时业务计数仍是 3，下一帧才推进到 4。重画前后 64×48 RGBA 逐字节一致，故障档 61,440 字节总摘要 `44bdc3e16adf616928dae3fc988b8ae2386f7c9f14c0a0102bfa74c0411a96b5`。
+- 本次没有重置整机驱动或移除硬件。RFCORE 走独立图形实现的恢复接口。[双游戏同实例重开](../../../tests/play/targets/windows/reopen/README.md)是主动关闭再建立。[正式窗口](../../../hosts/windows/application/window/Surface.cs)对遮挡返回单独处理，其他提交失败走异常路径，[启动器](../../../hosts/windows/application/Launcher.cs)捕获后返回 2。尚无正式玩家包设备丢失自动恢复的证据，不能把这两项合并签收。

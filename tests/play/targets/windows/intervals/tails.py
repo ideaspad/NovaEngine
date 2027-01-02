@@ -44,7 +44,7 @@ def records(raw, frequency, pid, chain, close):
     return calls, displayed
 
 
-def summarize(stream, samples, active, window, expected, events):
+def summarize(stream, samples, active, window, expected, events, *, include_slow=False):
     """Recompute the entire measured stream before selecting intervals to inspect."""
     actual, selected, pairs = budget.select(samples, active, frames=True)
     if stream == "presentCall":
@@ -74,14 +74,15 @@ def summarize(stream, samples, active, window, expected, events):
                     first=before, last=after, interveningRecords=after["record"]-before["record"]-1,
                     adjacent=adjacent)
 
+    count = max(TOP, actual["over100ms"]) if include_slow else TOP
     return dict(statistics=actual,
                 minutes=[dict(minute=i+1, intervals=len(gaps), topNs=max(gaps, default=None),
                               over50ms=sum(v > 50_000_000 for v in gaps),
                               over100ms=sum(v > 100_000_000 for v in gaps)) for i, gaps in enumerate(blocks)],
-                longest=[detail(p) for p in nlargest(TOP, pairs, key=lambda item: item[0])])
+                longest=[detail(p) for p in nlargest(count, pairs, key=lambda item: item[0])])
 
 
-def analyze(directory, report_pin):
+def analyze(directory, report_pin, *, include_slow=False):
     directory = directory.resolve(strict=True)
     path = directory / "report.json"
     raw = path.read_bytes()
@@ -115,7 +116,8 @@ def analyze(directory, report_pin):
     calls, displays = records(csv_bytes, observer["frequency"], trace["pid"],
                               int(pm["swapChain"], 16), ns(trace["closeTime"]))
     require(len(calls) == pm["rows"] and len(displays) == len(calls)-pm["dropped"], "row count mismatch")
-    streams = {name: summarize(name, rows, active, window, fg[name], trace["steps"])
+    streams = {name: summarize(name, rows, active, window, fg[name], trace["steps"],
+                               include_slow=include_slow)
                for name, rows in (("presentCall", calls), ("osDisplay", displays))}
     return dict(schema="nova.play.windows.intervals.v1", route=row["route"], version=row["version"],
                 window=row["window"], publicPin=plan["publicPin"], reportPin=report_pin, pid=trace["pid"],
