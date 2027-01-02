@@ -35,3 +35,24 @@ python -I -B -S -X utf8 -m unittest discover -s $suite -v
 - `games` 保留两款游戏各自的完整序列与摘要。`trials` 的 24 行按索引顺序记录，同档同版本按索引先后编号。每行保留原报告、CSV 和操作摘要、PID、原预算窗、前台段、所取操作段与实际时长。
 - 使用[原始时间戳核验](../intervals/README.md)复算完整前台统计，再按[原统计口径](../../../desktop/soak_metrics/README.md)分别裁剪提交调用 presentCall 和系统显示 osDisplay。已知丢弃计在提交侧，不生成显示戳。显示按真实系统时间裁剪，可能包含在起点前提交的画面。两路样本数之差不能代替丢弃数。
 - 每路保留样本数、有效间隔数、最近秩 P99、最大间隔、严格超过 50 和 100 ms 的次数、首尾缺口和未覆盖时间。firstRecord 和 lastRecord 为去掉表头后的 CSV 数据行序号，从 1 起算。fps 使用实际段长。按键和取图序列一致仍无法保证帧内工作量、执行节奏和系统负载相同，不能据此推断因果或物理出光时间。
+
+## 长稳的相同操作范围
+
+当固定的 1,800 秒先后落在最后一局的不同动作时，用 [soak_rounds.py](soak_rounds.py) 比较以下固定范围。它与上面的预算复算分别输出。保留原固定窗的操作数、序列摘要和实测结果。只有已经逐份回放的完整 40 组索引可用于本项，按下列命令另存到仓外新文件。
+
+~~~powershell
+$soak = @('--soak', '--index', $index, '--index-pin', $indexPin, '--out', $roundsFile)
+python -I -B -S -X utf8 "$suite/run.py" @soak
+python -I -B -S -O -X utf8 "$suite/run.py" @soak --check $roundsPin
+~~~
+
+其中 `$roundsPin` 是第一条命令返回的 pin。用例取自两作现行的连续实玩脚本。首项取 start，末项取 time。星港止于第 347 次降落的松开，后面的降落动画和下一局不在该范围内。
+
+| 游戏 | 起点 | 终点 | 点击 | 取图 | 最小化并恢复 |
+| --- | --- | --- | ---: | ---: | ---: |
+| 星潮 | hangar | r72-5-result | 601 | 83 | 8 |
+| 星港 | port-0001-pad | port-0347-land-up | 1,388 | 78 | 10 |
+
+- 每作四份的动作必须逐项相同。缺操作、截断点击、取图或坐标不同、选定范围超过原统计窗均拒绝。重新计算整个前台分布，原报告统计有差异时不生成对照。
+- 按原前台段分开统计，最小化开始到恢复结束不配对。每个保留段至少包含两个调用和两个系统显示记录。输出 `selectedForegroundNs`、各段 CSV 起止行、样本数和两端缺口。总时长 `durationMs` 包含主动中断，`activeMs` 只取前台。
+- 原先的 `windowActionsPin` 差异仍保留。局数和输入对齐不保证整机负载、呈现节奏或温度相同。比较不设发布阈值。

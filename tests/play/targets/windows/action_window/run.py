@@ -1,12 +1,14 @@
-"""Supplement the replayed PLPORT-01 budget matrix with fixed action windows."""
+"""Supplement the replayed PLPORT-01 budget and soak matrix with fixed action windows."""
 import argparse
 from collections import Counter
 import json
 from pathlib import Path
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "intervals"))
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE), str(HERE.parent / "intervals")]
 import tails
+import soak_rounds
 
 aggregate, budget = tails.aggregate, tails.budget
 parse, pin, require, ns = tails.parse, tails.pin, tails.require, tails.ns
@@ -65,10 +67,10 @@ def measure(stream, rows, bounds):
     return stats
 
 
-def trial(path, row, sequence, games):
+def trial(path, row, sequence, games, *, soak=False):
     """Called only after aggregate.load has checked this report and its complete inventory."""
     raw = path.read_bytes()
-    require(pin(raw) == row["reportPin"], "changed budget report")
+    require(pin(raw) == row["reportPin"], "changed session report")
     report = parse(raw)
     result = report["result"]
 
@@ -88,43 +90,56 @@ def trial(path, row, sequence, games):
                                     result["workload"]["foreground"])
     require(window == perf["windowNs"] and active == perf["foregroundNs"], "changed foreground")
     game = aggregate.ROUTES[row["route"]][0]
-    bounds, actions = action_window(game, trace["steps"], window, active)
+    streams = {}
+    if soak:
+        spans, actions = soak_rounds.prefix(game, trace["steps"], window, active)
+        bounds = [spans[0][0], spans[-1][1]]
+        streams.update(throughRound=soak_rounds.PREFIXES[game][2], selectedForegroundNs=spans,
+                       activeMs=budget.span(spans) / 1e6, originalWindowActionsPin=row["windowActionsPin"],
+                       originalWindowActions=sum(window[0] <= ns(s["start"]) <= window[1] for s in trace["steps"]))
+    else:
+        bounds, actions = action_window(game, trace["steps"], window, active)
     actions_pin = match(games, game, actions)
     csv = data("display/present.csv")
     require(pin(csv) == screen["files"]["present.csv"], "wrong CSV")
     calls, visible = tails.records(csv, observer["frequency"], trace["pid"],
                                    int(pm["swapChain"], 16), ns(trace["closeTime"]))
     require(len(calls) == pm["rows"] and len(visible) == len(calls) - pm["dropped"], "wrong record count")
-    streams = {}
     for key, rows in (("presentCall", calls), ("osDisplay", visible)):
         tails.summarize(key, rows, active, window, row["foreground"][key], trace["steps"])
-        streams[key] = measure(key, rows, bounds)
+        streams[key] = soak_rounds.measure(key, rows, spans) if soak else measure(key, rows, bounds)
     return dict(route=row["route"], version=row["version"], round=sequence, reportPin=row["reportPin"],
                 pid=trace["pid"], csvPin=screen["files"]["present.csv"], actionsPin=actions_pin,
                 originalWindowNs=window, foregroundNs=active, actionWindowNs=bounds,
                 durationMs=(bounds[1] - bounds[0]) / 1e6, **streams)
 
 
-def run(index, index_pin, out, check=None):
+def run(index, index_pin, out, check=None, *, soak=False):
     index, out = index.resolve(strict=True), out.resolve()
     require(isinstance(index_pin, str) and len(index_pin) == 64, "missing index pin")
     require(not out.is_relative_to(aggregate.ROOT) and out != index, "use a separate external JSON file")
     trials, games, counts = [], {}, Counter()
+    period = "soak" if soak else "budget"
 
     def inspect(path, row):
-        if row["window"] == "budget":
+        if row["window"] == period:
             key = row["route"], row["version"]
             counts[key] += 1
-            trials.append(trial(path, row, counts[key], games))
+            trials.append(trial(path, row, counts[key], games, soak=soak))
 
     # The callback receives the original verified path. It never invokes the live or replay drivers.
-    matrix = aggregate.aggregate(index, True, out, index_pin=index_pin, replay=inspect)
-    expected = {(route, version): 3 for route in aggregate.ROUTES for version in ("A", "B")}
+    matrix = aggregate.aggregate(index, not soak, out, index_pin=index_pin, replay=inspect)
+    expected = {(route, version): (1 if soak else 3) for route in aggregate.ROUTES for version in ("A", "B")}
     size = matrix["reports"]
-    require(size in (32, 40) and counts == expected
-            and all(g["missing"] == ({"soak": 1} if size == 32 else {}) for g in matrix["matrix"]),
-            "expected eight cold launch groups, 24 budgets and either zero or eight soak reports")
-    raw = aggregate.encode(dict(schema="nova.play.windows.action-window.v1", indexPin=index_pin,
+    if soak:
+        require(size == 40 and counts == expected and matrix["completeMatrix"], "expected eight full soaks")
+        schema = "nova.play.windows.soak-rounds.v1"
+    else:
+        require(size in (32, 40) and counts == expected
+                and all(g["missing"] == ({"soak": 1} if size == 32 else {}) for g in matrix["matrix"]),
+                "expected eight cold launch groups, 24 budgets and either zero or eight soak reports")
+        schema = "nova.play.windows.action-window.v1"
+    raw = aggregate.encode(dict(schema=schema, indexPin=index_pin,
                                 publicPin=matrix["publicPin"], sourceReports=size, games=games, trials=trials,
                                 physicalDisplay=None, releaseApproval=None))
     if check is None:
@@ -141,5 +156,6 @@ if __name__ == "__main__":
     parser.add_argument("--index-pin", required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--check")
+    parser.add_argument("--soak", action="store_true", help="compare fixed prefixes across all eight 30-minute runs")
     args = parser.parse_args()
-    print(json.dumps(run(args.index, args.index_pin, args.out, args.check)))
+    print(json.dumps(run(args.index, args.index_pin, args.out, args.check, soak=args.soak)))
